@@ -816,6 +816,7 @@ mod tests {
                         },
                     ],
                     gaps: Vec::new(),
+                    resume_roost_room_ids: BTreeSet::new(),
                 },
             )
             .expect("plan");
@@ -1049,6 +1050,7 @@ mod tests {
                         },
                     ],
                     gaps: Vec::new(),
+                    resume_roost_room_ids: BTreeSet::new(),
                 },
             )
             .expect("plan");

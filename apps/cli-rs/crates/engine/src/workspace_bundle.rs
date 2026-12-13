@@ -1139,7 +1139,9 @@ impl LoroEngineHub {
                 continue;
             }
 
+            let is_resumed_roost = is_roost && request.resume_roost_room_ids.contains(&entry.id);
             if is_roost
+                && !is_resumed_roost
                 && (target_meta
                     .get(vec![
                         Value::String("e".to_string()),
@@ -1693,6 +1695,7 @@ mod tests {
                         },
                     ],
                     gaps: Vec::new(),
+                    resume_roost_room_ids: BTreeSet::new(),
                 },
             )
             .expect("plan");

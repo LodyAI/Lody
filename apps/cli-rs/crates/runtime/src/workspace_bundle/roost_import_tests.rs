@@ -6,15 +6,103 @@ mod cases {
     use crate::roost_history::RoostHistoryService;
     use flock::{Flock, FormatConfig};
     use lody_ports::{
-        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortErrorKind, SessionHistoryRpcPort,
-        SessionId, VirtualClock, WorkspaceBundleGap, WorkspaceBundlePort, WorkspaceBundleRoomModel,
-        WorkspaceId,
+        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, PortError,
+        PortErrorKind, PortResult, SessionHistoryRpcPort, SessionId, VirtualClock,
+        WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleGap,
+        WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult, WorkspaceBundlePort,
+        WorkspaceBundleRoomModel, WorkspaceId, WorkspaceSecurityMode,
     };
     use loro::{ExportMode, LoroDoc, LoroMap};
     use serde_json::{Value, json};
     use std::fs;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
+
+    struct FailOnceRoostDp {
+        inner: Arc<dyn DataPlaneSyncPort>,
+        target_roost_room_id: String,
+        fail_next: AtomicBool,
+    }
+
+    impl DataPlaneSyncPort for FailOnceRoostDp {
+        fn export_room_delta(
+            &self,
+            workspace_id: &WorkspaceId,
+            room: &DataPlaneRoom,
+            have_version: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            self.inner
+                .export_room_delta(workspace_id, room, have_version)
+        }
+
+        fn import_room_delta(
+            &self,
+            workspace_id: &WorkspaceId,
+            room: &DataPlaneRoom,
+            payload: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            self.inner.import_room_delta(workspace_id, room, payload)
+        }
+
+        fn workspace_bundle_security_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            self.inner.workspace_bundle_security_mode(workspace_id)
+        }
+
+        fn export_workspace_bundle_rooms(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceBundleEngineExport> {
+            self.inner.export_workspace_bundle_rooms(workspace_id)
+        }
+
+        fn plan_workspace_bundle_import(
+            &self,
+            workspace_id: &WorkspaceId,
+            request: &WorkspaceBundleImportPlanRequest,
+        ) -> PortResult<WorkspaceBundleImportPlanResult> {
+            self.inner
+                .plan_workspace_bundle_import(workspace_id, request)
+        }
+
+        fn apply_workspace_bundle_room(
+            &self,
+            workspace_id: &WorkspaceId,
+            request: &WorkspaceBundleApplyRoomRequest<'_>,
+        ) -> PortResult<()> {
+            if request.model == WorkspaceBundleRoomModel::Roost
+                && request.source_room_id == self.target_roost_room_id
+                && self.fail_next.swap(false, Ordering::SeqCst)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "injected roost apply failure after meta write",
+                ));
+            }
+            self.inner
+                .apply_workspace_bundle_room(workspace_id, request)
+        }
+
+        fn write_workspace_bundle_receipt(
+            &self,
+            workspace_id: &WorkspaceId,
+            source_workspace_id: &str,
+            digest: &str,
+            actor_user_id: &str,
+            imported_at: &str,
+        ) -> PortResult<()> {
+            self.inner.write_workspace_bundle_receipt(
+                workspace_id,
+                source_workspace_id,
+                digest,
+                actor_user_id,
+                imported_at,
+            )
+        }
+    }
 
     fn build_meta_bytes(entries: &[(&[&str], Value)], deleted: &[&[&str]]) -> Vec<u8> {
         let mut meta = Flock::create(FormatConfig::v1(), "ts-meta-peer").expect("flock");
@@ -725,5 +813,384 @@ mod cases {
             .expect("read dual backend")
             .is_none()
         );
+    }
+
+    #[test]
+    fn resumes_roost_after_meta_failure_without_overwriting_existing_or_running_pending() {
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (dst_hub, _) = setup_service(dst_dir.path(), "m-dst");
+        let dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+        let ws_dst = WorkspaceId("ws_resume_dst".to_string());
+
+        // Pre-existing session in target must stay skipped as roost-exists across both attempts.
+        dp.flock_put_batch(
+            &ws_dst,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-existing"], &json!(true)),
+                (
+                    &["m", "session-existing", "title"],
+                    &json!("Existing Before Import"),
+                ),
+                (
+                    &["m", "session-existing", "historyBackend"],
+                    &json!("roost"),
+                ),
+            ],
+        )
+        .expect("seed existing");
+
+        let meta_bytes = build_meta_bytes(
+            &[
+                (&["e", "session-existing"], json!(true)),
+                (
+                    &["m", "session-existing", "title"],
+                    json!("Bundle Overwrite Attempt"),
+                ),
+                (&["m", "session-existing", "historyBackend"], json!("roost")),
+                (&["e", "session-crash"], json!(true)),
+                (&["m", "session-crash", "title"], json!("Crash Session")),
+                (&["m", "session-crash", "historyBackend"], json!("roost")),
+                (
+                    &["m", "session-crash", "latestUserMsgId"],
+                    json!("u-latest"),
+                ),
+            ],
+            &[],
+        );
+
+        let existing_roost =
+            br#"[{"id":"pre-1","role":"user","timestamp":"2026-11-19T00:00:00.000Z"}]"#;
+        let crash_roost = serde_json::to_vec(&json!([
+            {
+                "id": "u-earlier-pending",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:01.000Z",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "earlier pending prompt" }]
+            },
+            {
+                "id": "a1",
+                "role": "assistant",
+                "userTurnId": "u-earlier-pending",
+                "timestamp": "2026-11-19T00:00:02.000Z",
+                "finished": true,
+                "items": [{ "type": "text", "text": "reply" }]
+            },
+            {
+                "id": "u-latest",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:03.000Z",
+                "status": "prepared",
+                "items": [
+                    { "type": "text", "text": "latest prompt" },
+                    { "type": "file", "transport": "local", "fileId": "att-crash" }
+                ]
+            }
+        ]))
+        .expect("crash roost json");
+
+        let crash_doc = LoroDoc::new();
+        crash_doc
+            .get_map("session")
+            .insert("id", "crash")
+            .expect("id");
+        crash_doc.commit();
+        let crash_doc_bytes = crash_doc.export(ExportMode::Snapshot).expect("snapshot");
+        let blob_bytes = b"crash-attachment-bytes";
+
+        let bundle_path = out_dir.path().join("crash-recovery.lodybundle");
+        {
+            let mut w = BundleWriter::create(&bundle_path).expect("writer");
+            w.add_room(
+                "meta",
+                WorkspaceBundleRoomModel::Meta,
+                "meta/v1",
+                "flock-file/v1",
+                &meta_bytes,
+            )
+            .expect("meta");
+            w.add_room(
+                "session-crash",
+                WorkspaceBundleRoomModel::Loro,
+                "session/v1",
+                "loro-snapshot/v1",
+                &crash_doc_bytes,
+            )
+            .expect("crash doc");
+            w.add_room(
+                "roost:session-existing",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                existing_roost,
+            )
+            .expect("existing roost");
+            w.add_room(
+                "roost:session-crash",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                &crash_roost,
+            )
+            .expect("crash roost");
+            w.add_blob(
+                "session-file",
+                Some("crash.txt".to_string()),
+                Some("text/plain".to_string()),
+                vec!["session-file:crash/att-crash".to_string()],
+                blob_bytes,
+            )
+            .expect("blob");
+            w.finish(BundleSource {
+                workspace_id: "ws_resume_src".to_string(),
+                exporter_user_id: "local-oss".to_string(),
+                exporter_machine_id: "m-src".to_string(),
+                lody_version: "0.118.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        }
+
+        let failing_dp = Arc::new(FailOnceRoostDp {
+            inner: dst_hub.clone(),
+            target_roost_room_id: "roost:session-crash".to_string(),
+            fail_next: AtomicBool::new(true),
+        });
+        let svc = LocalWorkspaceBundleService::new(
+            "m-dst".to_string(),
+            Arc::new(VirtualClock::default()),
+        );
+        svc.attach_data_plane(failing_dp);
+        svc.set_data_dir(dst_dir.path().to_path_buf());
+
+        // Attempt 1 writes session-crash + meta, then fails on roost:session-crash.
+        let err = svc
+            .import_bundle(&ws_dst, &bundle_path, false)
+            .expect_err("attempt 1 must fail at roost:session-crash");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+        assert_eq!(
+            dp.flock_get_value(
+                &ws_dst,
+                &DataPlaneRoom::Meta,
+                &["m", "session-crash", "historyBackend"]
+            )
+            .expect("mid backend"),
+            Some(json!("roost"))
+        );
+
+        // Dry-run re-plan must still see roost:session-crash as merge and roost:session-existing as skip.
+        let dry = svc
+            .import_bundle(&ws_dst, &bundle_path, true)
+            .expect("dryRun on partial journal");
+        let crash_dry = dry
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "roost:session-crash")
+            .expect("crash room in dryRun");
+        assert_eq!(crash_dry.action, "merge");
+        let existing_dry = dry
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "roost:session-existing")
+            .expect("existing room in dryRun");
+        assert_eq!(existing_dry.action, "skip");
+        assert_eq!(existing_dry.reason.as_deref(), Some("roost-exists"));
+
+        // Retry completes through runtime re-plan without touching pre-existing data or un-fencing pending turns.
+        let retry = svc
+            .import_bundle(&ws_dst, &bundle_path, false)
+            .expect("retry completes roost rewrite");
+        let counts = retry.result.expect("counts");
+        assert!(counts.resumed >= 2);
+        assert_eq!(counts.imported, 1);
+
+        assert_eq!(
+            dp.flock_get_value(
+                &ws_dst,
+                &DataPlaneRoom::Meta,
+                &["m", "session-crash", "historyBackend"]
+            )
+            .expect("final backend"),
+            Some(json!("loro"))
+        );
+        let history = dp
+            .read_loro_session_history_entries(&ws_dst, "crash")
+            .expect("history");
+        assert_eq!(history.len(), 3);
+
+        let fence = dp
+            .flock_get_value(
+                &ws_dst,
+                &DataPlaneRoom::Meta,
+                &["m", "session-crash", "importFence"],
+            )
+            .expect("fence")
+            .expect("fence present");
+        let fence_ids = fence["turnIds"].as_array().expect("turnIds");
+        assert!(fence_ids.iter().any(|v| v == "u-earlier-pending"));
+        assert!(fence_ids.iter().any(|v| v == "u-latest"));
+        assert!(
+            dp.read_pending_loro_session_turns(&ws_dst, "crash")
+                .expect("pending after retry")
+                .is_empty()
+        );
+
+        let restored_blob = dst_dir
+            .path()
+            .join("session-files")
+            .join("ws_resume_dst")
+            .join("crash")
+            .join("att-crash");
+        assert_eq!(fs::read(restored_blob).expect("blob"), blob_bytes);
+
+        assert_eq!(
+            dp.flock_get_value(
+                &ws_dst,
+                &DataPlaneRoom::Meta,
+                &["m", "session-existing", "title"]
+            )
+            .expect("existing title"),
+            Some(json!("Existing Before Import"))
+        );
+        assert_eq!(
+            dp.flock_get_value(
+                &ws_dst,
+                &DataPlaneRoom::Meta,
+                &["m", "session-existing", "historyBackend"]
+            )
+            .expect("existing backend"),
+            Some(json!("roost"))
+        );
+
+        // Subsequent import after journal completion now skips roost:session-crash as roost-exists.
+        let third = svc
+            .import_bundle(&ws_dst, &bundle_path, false)
+            .expect("completed import re-run");
+        assert_eq!(third.result.expect("counts").imported, 0);
+    }
+
+    #[test]
+    fn resumed_roost_after_meta_failure_detects_local_conflict_instead_of_skipping() {
+        let dst_dir = TempDir::new().expect("dst");
+        let out_dir = TempDir::new().expect("out");
+        let (dst_hub, _) = setup_service(dst_dir.path(), "m-dst");
+        let dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
+        let ws = WorkspaceId("ws_resume_conflict".to_string());
+
+        let meta_bytes = build_meta_bytes(
+            &[
+                (&["e", "session-c1"], json!(true)),
+                (&["m", "session-c1", "title"], json!("Conflict Session")),
+                (&["m", "session-c1", "historyBackend"], json!("roost")),
+            ],
+            &[],
+        );
+        let c1_doc = LoroDoc::new();
+        c1_doc.get_map("session").insert("id", "c1").expect("id");
+        c1_doc.commit();
+        let c1_bytes = c1_doc.export(ExportMode::Snapshot).expect("snapshot");
+
+        let bundle_path = out_dir.path().join("resume-conflict.lodybundle");
+        {
+            let mut w = BundleWriter::create(&bundle_path).expect("writer");
+            w.add_room(
+                "meta",
+                WorkspaceBundleRoomModel::Meta,
+                "meta/v1",
+                "flock-file/v1",
+                &meta_bytes,
+            )
+            .expect("meta");
+            w.add_room(
+                "session-c1",
+                WorkspaceBundleRoomModel::Loro,
+                "session/v1",
+                "loro-snapshot/v1",
+                &c1_bytes,
+            )
+            .expect("doc");
+            w.add_room(
+                "roost:session-c1",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                br#"[{"id":"roost-u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","items":[{"type":"text","text":"from roost"}]}]"#,
+            )
+            .expect("roost");
+            w.finish(BundleSource {
+                workspace_id: "ws_conflict_src".to_string(),
+                exporter_user_id: "local-oss".to_string(),
+                exporter_machine_id: "m-src".to_string(),
+                lody_version: "0.118.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        }
+
+        let failing_dp = Arc::new(FailOnceRoostDp {
+            inner: dst_hub.clone(),
+            target_roost_room_id: "roost:session-c1".to_string(),
+            fail_next: AtomicBool::new(true),
+        });
+        let svc = LocalWorkspaceBundleService::new(
+            "m-dst".to_string(),
+            Arc::new(VirtualClock::default()),
+        );
+        svc.attach_data_plane(failing_dp);
+        svc.set_data_dir(dst_dir.path().to_path_buf());
+
+        let err = svc
+            .import_bundle(&ws, &bundle_path, false)
+            .expect_err("attempt 1 fails at roost");
+        assert_eq!(err.kind, PortErrorKind::Unavailable);
+
+        // Local conflicting Loro turn appears before retry.
+        let local_doc = LoroDoc::new();
+        let t = local_doc
+            .get_list("history")
+            .push_container(LoroMap::new())
+            .expect("push");
+        t.insert("id", "local-turn-1").expect("id");
+        t.insert("role", "user").expect("role");
+        local_doc.commit();
+        dp.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-c1".to_string(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    local_doc.export(ExportMode::Snapshot).expect("snapshot"),
+                ),
+            },
+        )
+        .expect("inject local turn");
+
+        // Retry must not skip roost:session-c1 as roost-exists and must reject with Conflict.
+        let retry_err = svc
+            .import_bundle(&ws, &bundle_path, false)
+            .expect_err("retry must detect Loro conflict");
+        assert_eq!(retry_err.kind, PortErrorKind::Conflict);
+        assert_eq!(
+            dp.flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["m", "session-c1", "historyBackend"]
+            )
+            .expect("backend stays roost"),
+            Some(json!("roost"))
+        );
+        let history = dp
+            .read_loro_session_history_entries(&ws, "c1")
+            .expect("local turn preserved");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["id"], "local-turn-1");
     }
 }

@@ -205,37 +205,99 @@ struct JournalHeader {
     target_workspace_id: String,
 }
 
+#[derive(Debug, Default)]
+struct ImportJournalState {
+    done: BTreeSet<String>,
+    roost_merges: BTreeSet<String>,
+    has_roost_merges: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JournalRoostMergesLine {
+    roost_merges: Vec<String>,
+}
+
+fn parse_journal_text(
+    text: &str,
+    digest: &str,
+    target_workspace_id: &str,
+) -> PortResult<ImportJournalState> {
+    let mut lines = text.split('\n');
+    let header_line = lines.next().unwrap_or("");
+    let header: JournalHeader = serde_json::from_str(header_line).map_err(|e| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid import journal header: {e}"),
+        )
+    })?;
+    if header.version != 2
+        || header.digest != digest
+        || header.target_workspace_id != target_workspace_id
+    {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "Import journal belongs to another bundle or workspace",
+        ));
+    }
+    let mut state = ImportJournalState::default();
+    for line in lines {
+        if let Ok(Value::String(id)) = serde_json::from_str::<Value>(line) {
+            state.done.insert(id);
+        } else if let Ok(record) = serde_json::from_str::<JournalRoostMergesLine>(line) {
+            state.has_roost_merges = true;
+            state.roost_merges.extend(record.roost_merges);
+        }
+    }
+    Ok(state)
+}
+
+fn read_existing_journal(
+    journal_path: &Path,
+    digest: &str,
+    target_workspace_id: &str,
+) -> PortResult<Option<ImportJournalState>> {
+    match fs::read_to_string(journal_path) {
+        Ok(text) => Ok(Some(parse_journal_text(
+            &text,
+            digest,
+            target_workspace_id,
+        )?)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(PortError::new(PortErrorKind::Unavailable, err.to_string())),
+    }
+}
+
+fn append_journal_line<T: Serialize>(journal_path: &Path, entry: &T) -> PortResult<()> {
+    let encoded = serde_json::to_string(entry)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(journal_path)
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    file.write_all(format!("\n{encoded}").as_bytes())
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+    Ok(())
+}
+
 fn read_or_init_journal(
     journal_path: &Path,
     digest: &str,
     target_workspace_id: &str,
+    planned_roost_merges: &[String],
 ) -> PortResult<BTreeSet<String>> {
     match fs::read_to_string(journal_path) {
         Ok(text) => {
-            let mut lines = text.split('\n');
-            let header_line = lines.next().unwrap_or("");
-            let header: JournalHeader = serde_json::from_str(header_line).map_err(|e| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    format!("invalid import journal header: {e}"),
-                )
-            })?;
-            if header.version != 2
-                || header.digest != digest
-                || header.target_workspace_id != target_workspace_id
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "Import journal belongs to another bundle or workspace",
-                ));
+            let state = parse_journal_text(&text, digest, target_workspace_id)?;
+            if !state.has_roost_merges && !state.done.contains(BUNDLE_META_ROOM_ID) {
+                append_journal_line(
+                    journal_path,
+                    &JournalRoostMergesLine {
+                        roost_merges: planned_roost_merges.to_vec(),
+                    },
+                )?;
             }
-            let mut done = BTreeSet::new();
-            for line in lines {
-                if let Ok(Value::String(id)) = serde_json::from_str::<Value>(line) {
-                    done.insert(id);
-                }
-            }
-            Ok(done)
+            Ok(state.done)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if let Some(parent) = journal_path.parent() {
@@ -255,6 +317,11 @@ fn read_or_init_journal(
                 target_workspace_id: target_workspace_id.to_string(),
             })
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            let roost_line = serde_json::to_string(&JournalRoostMergesLine {
+                roost_merges: planned_roost_merges.to_vec(),
+            })
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            let initial_contents = format!("{header}\n{roost_line}");
             let tmp = journal_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -266,7 +333,7 @@ fn read_or_init_journal(
             let mut f = opts
                 .open(&tmp)
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-            f.write_all(header.as_bytes())
+            f.write_all(initial_contents.as_bytes())
                 .and_then(|_| f.sync_all())
                 .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
             drop(f);
@@ -279,15 +346,7 @@ fn read_or_init_journal(
 }
 
 fn append_journal_room(journal_path: &Path, room_id: &str) -> PortResult<()> {
-    let encoded = serde_json::to_string(room_id)
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(journal_path)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    file.write_all(format!("\n{encoded}").as_bytes())
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    Ok(())
+    append_journal_line(journal_path, &room_id)
 }
 
 fn bundle_has_restorable_blobs(
@@ -590,6 +649,25 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             })
             .collect();
         let actor = effective_actor_user_id(actor_user_id);
+        let data_dir = self.data_dir.read().clone();
+        let journal_path = data_dir.as_ref().map(|dir| {
+            dir.join("workspace-imports").join(format!(
+                "{}-{}.json",
+                workspace_id.0, bundle.manifest.digest
+            ))
+        });
+        let resume_roost_room_ids: BTreeSet<String> = match journal_path.as_deref() {
+            Some(path) => read_existing_journal(path, &bundle.manifest.digest, &workspace_id.0)?
+                .map(|state| {
+                    state
+                        .roost_merges
+                        .difference(&state.done)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => BTreeSet::new(),
+        };
 
         let planned = dp.plan_workspace_bundle_import(
             workspace_id,
@@ -599,6 +677,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 actor_user_id: actor.to_string(),
                 rooms: rooms_input.clone(),
                 gaps: bundle.manifest.gaps.clone(),
+                resume_roost_room_ids,
             },
         )?;
 
@@ -611,7 +690,6 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             })
             .filter_map(|room| room.target_id.strip_prefix("session-").map(str::to_string))
             .collect();
-        let data_dir = self.data_dir.read().clone();
         let needs_unrestorable_blobs =
             data_dir.is_none() && bundle_has_restorable_blobs(&bundle, &imported_session_ids);
         if planned.has_unsupported_roost_writes {
@@ -635,12 +713,21 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             });
         }
 
-        let journal_path = data_dir.as_ref().map(|dir| {
-            dir.join("workspace-imports")
-                .join(format!("{}-{}.json", workspace_id.0, planned.plan.digest))
-        });
+        let planned_roost_merges: Vec<String> = planned
+            .ordered_rooms
+            .iter()
+            .filter(|room| {
+                room.plan.action == "merge" && room.model == WorkspaceBundleRoomModel::Roost
+            })
+            .map(|room| room.plan.id.clone())
+            .collect();
         let mut done = match journal_path.as_deref() {
-            Some(path) => read_or_init_journal(path, &planned.plan.digest, &workspace_id.0)?,
+            Some(path) => read_or_init_journal(
+                path,
+                &planned.plan.digest,
+                &workspace_id.0,
+                &planned_roost_merges,
+            )?,
             None => BTreeSet::new(),
         };
 
