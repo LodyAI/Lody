@@ -37,7 +37,11 @@ pub(super) fn err_resp(code: &str, message: impl Into<String>, retryable: bool) 
     })
 }
 
-pub(super) fn err_struct(code: &str, message: impl Into<String>, retryable: bool) -> McpStructuredError {
+pub(super) fn err_struct(
+    code: &str,
+    message: impl Into<String>,
+    retryable: bool,
+) -> McpStructuredError {
     McpStructuredError::new(code, message, retryable)
 }
 
@@ -2779,10 +2783,11 @@ impl DaemonRuntime {
                 false,
             ));
         };
-        let Some((updated, did_cancel)) =
-            self.deps
-                .inbox
-                .cancel_operation_for_requester(&req.invoking_session_id.0, op_id, now_ms)?
+        let Some((updated, did_cancel)) = self.deps.inbox.cancel_operation_for_requester(
+            &req.invoking_session_id.0,
+            op_id,
+            now_ms,
+        )?
         else {
             return Ok(err_resp(
                 "OPERATION_NOT_FOUND",

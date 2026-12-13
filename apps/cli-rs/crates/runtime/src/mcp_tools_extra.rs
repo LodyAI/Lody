@@ -160,15 +160,14 @@ impl DaemonRuntime {
                 owner_user_id: None,
                 protocol_capabilities: json!({}),
             });
-        let local_project_id = if meta.execution_context.get("kind").and_then(Value::as_str)
-            == Some("local")
-        {
-            meta.execution_context
-                .get("projectId")
-                .and_then(Value::as_str)
-        } else {
-            None
-        };
+        let local_project_id =
+            if meta.execution_context.get("kind").and_then(Value::as_str) == Some("local") {
+                meta.execution_context
+                    .get("projectId")
+                    .and_then(Value::as_str)
+            } else {
+                None
+            };
         let allowed = self
             .can_access_machine(workspace_id, requester_uid, &machine, local_project_id)
             .map_err(map_port_err)?;
@@ -221,34 +220,36 @@ impl DaemonRuntime {
             }
         }
 
-        let selected_machine_id = match self
-            .resolve_machine_filter(req.machine_id.as_deref(), &authorized_machines)
-        {
-            Ok(Some(mid)) => {
-                if !authorized_machines.iter().any(|m| m.id == mid) {
-                    return Ok(err_resp(
-                        "MACHINE_NOT_FOUND",
-                        format!("Machine '{mid}' is unavailable or unauthorized"),
-                        false,
-                    ));
+        let selected_machine_id =
+            match self.resolve_machine_filter(req.machine_id.as_deref(), &authorized_machines) {
+                Ok(Some(mid)) => {
+                    if !authorized_machines.iter().any(|m| m.id == mid) {
+                        return Ok(err_resp(
+                            "MACHINE_NOT_FOUND",
+                            format!("Machine '{mid}' is unavailable or unauthorized"),
+                            false,
+                        ));
+                    }
+                    mid
                 }
-                mid
-            }
-            Ok(None) => {
-                if authorized_machines.iter().any(|m| m.id == current_machine_id) {
-                    current_machine_id.clone()
-                } else if let Some(first) = authorized_machines.first() {
-                    first.id.clone()
-                } else {
-                    return Ok(err_resp(
-                        "MACHINE_NOT_FOUND",
-                        "No authorized machines are available",
-                        false,
-                    ));
+                Ok(None) => {
+                    if authorized_machines
+                        .iter()
+                        .any(|m| m.id == current_machine_id)
+                    {
+                        current_machine_id.clone()
+                    } else if let Some(first) = authorized_machines.first() {
+                        first.id.clone()
+                    } else {
+                        return Ok(err_resp(
+                            "MACHINE_NOT_FOUND",
+                            "No authorized machines are available",
+                            false,
+                        ));
+                    }
                 }
-            }
-            Err(err) => return Ok(mcp_outcome_err(err)),
-        };
+                Err(err) => return Ok(mcp_outcome_err(err)),
+            };
 
         let selected_machine = authorized_machines
             .iter()
@@ -421,7 +422,10 @@ impl DaemonRuntime {
             row.insert("name".to_string(), json!(name));
             row.insert("rootPath".to_string(), json!(root_path));
             if selected_machine_id == self.deps.machine_id.0 {
-                let summary = self.deps.worktree.inspect_git_summary(Path::new(&root_path));
+                let summary = self
+                    .deps
+                    .worktree
+                    .inspect_git_summary(Path::new(&root_path));
                 row.insert("isGit".to_string(), json!(summary.git));
                 if summary.git {
                     if let Some(cur_branch) = summary.current_branch {
@@ -504,7 +508,10 @@ impl DaemonRuntime {
         }
         resp.insert("machines".to_string(), Value::Array(machines_json));
         resp.insert("agentConfigs".to_string(), Value::Array(agent_configs_json));
-        resp.insert("localProjects".to_string(), Value::Array(local_projects_json));
+        resp.insert(
+            "localProjects".to_string(),
+            Value::Array(local_projects_json),
+        );
         resp.insert(
             "githubRepos".to_string(),
             json!({
@@ -1215,8 +1222,8 @@ impl DaemonRuntime {
                         let mut visited = BTreeSet::from([root_sid.clone()]);
                         let mut cursor = resolve_logical_parent_id(root_meta);
                         while let Some(c) = cursor {
-                            let c_root =
-                                resolve_root_conversation_id(&c, &metas).unwrap_or_else(|| c.clone());
+                            let c_root = resolve_root_conversation_id(&c, &metas)
+                                .unwrap_or_else(|| c.clone());
                             if c_root == target_sid {
                                 return Ok(err_resp(
                                     "COMMAND_REJECTED",
@@ -1318,34 +1325,27 @@ impl DaemonRuntime {
                 }
                 Ok(ok_json(json!({ "items": items })))
             }
-            McpSessionManageAction::PrLink { url } => {
-                self.handle_pr_link_write(
-                    dp.as_ref(),
-                    &req.workspace_id,
-                    &req.invoking_session_id.0,
-                    &url,
-                    true,
-                    &metas,
-                    &raw_fields,
-                )
-            }
-            McpSessionManageAction::PrUnlink { url } => {
-                self.handle_pr_link_write(
-                    dp.as_ref(),
-                    &req.workspace_id,
-                    &req.invoking_session_id.0,
-                    &url,
-                    false,
-                    &metas,
-                    &raw_fields,
-                )
-            }
+            McpSessionManageAction::PrLink { url } => self.handle_pr_link_write(
+                dp.as_ref(),
+                &req.workspace_id,
+                &req.invoking_session_id.0,
+                &url,
+                true,
+                &metas,
+                &raw_fields,
+            ),
+            McpSessionManageAction::PrUnlink { url } => self.handle_pr_link_write(
+                dp.as_ref(),
+                &req.workspace_id,
+                &req.invoking_session_id.0,
+                &url,
+                false,
+                &metas,
+                &raw_fields,
+            ),
             McpSessionManageAction::PrList => {
-                let items = self.list_session_pr_links(
-                    &req.invoking_session_id.0,
-                    &metas,
-                    &raw_fields,
-                );
+                let items =
+                    self.list_session_pr_links(&req.invoking_session_id.0, &metas, &raw_fields);
                 Ok(ok_json(json!({ "items": items })))
             }
         }

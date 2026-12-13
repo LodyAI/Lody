@@ -33,14 +33,14 @@ pub(crate) async fn handle_lody_mcp_configure(
     caller: VerifiedPrincipal,
     args: &Value,
 ) -> Value {
-    let req = match parse_lody_mcp_configure_call(
-        ctx.workspace_id.clone(),
-        ctx.session_id.clone(),
-        args,
-    ) {
-        Ok(req) => req,
-        Err(err) => return mcp_envelope_result(&json!(McpErrorEnvelope::from_error(err)), true),
-    };
+    let req =
+        match parse_lody_mcp_configure_call(ctx.workspace_id.clone(), ctx.session_id.clone(), args)
+        {
+            Ok(req) => req,
+            Err(err) => {
+                return mcp_envelope_result(&json!(McpErrorEnvelope::from_error(err)), true);
+            }
+        };
     let cmd = AppCommand::McpConfigureServer { req };
     let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
     render_orchestration_response(res)
@@ -52,14 +52,13 @@ pub(crate) async fn handle_lody_agent_role(
     caller: VerifiedPrincipal,
     args: &Value,
 ) -> Value {
-    let req = match parse_lody_agent_role_call(
-        ctx.workspace_id.clone(),
-        ctx.session_id.clone(),
-        args,
-    ) {
-        Ok(req) => req,
-        Err(err) => return mcp_envelope_result(&json!(McpErrorEnvelope::from_error(err)), true),
-    };
+    let req =
+        match parse_lody_agent_role_call(ctx.workspace_id.clone(), ctx.session_id.clone(), args) {
+            Ok(req) => req,
+            Err(err) => {
+                return mcp_envelope_result(&json!(McpErrorEnvelope::from_error(err)), true);
+            }
+        };
     let cmd = AppCommand::McpAgentRolePropose { req };
     let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
     render_orchestration_response(res)

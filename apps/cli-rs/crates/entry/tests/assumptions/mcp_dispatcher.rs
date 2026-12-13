@@ -1110,6 +1110,62 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
             "unimplemented tool {unimplemented} must not be exposed"
         );
     }
+    let manage_tool = tools
+        .iter()
+        .find(|t| t["name"] == "lody_session_manage")
+        .expect("lody_session_manage advertised");
+    let expected_manage_actions = json!([
+        "rename",
+        "archive",
+        "set_parent",
+        "settle",
+        "pr_link",
+        "pr_unlink",
+        "pr_list"
+    ]);
+    assert_eq!(
+        manage_tool["inputSchema"]["properties"]["action"]["enum"],
+        expected_manage_actions
+    );
+    assert!(
+        !manage_tool["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("share"),
+        "lody_session_manage description must not advertise share"
+    );
+    assert!(
+        !manage_tool["inputSchema"]["properties"]["action"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("share"),
+        "lody_session_manage action description must not advertise share"
+    );
+    let help_resp = dispatcher
+        .dispatch_jsonrpc(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "lody_help", "arguments": { "command": "lody_session_manage" } }
+            }),
+        )
+        .await
+        .expect("lody_help lody_session_manage");
+    assert_eq!(help_resp["result"]["isError"], false);
+    let help_env = parse_text_env(&help_resp);
+    assert_eq!(
+        help_env["tool"]["inputSchema"]["properties"]["action"]["enum"],
+        expected_manage_actions
+    );
+    assert!(
+        !help_env["tool"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("share"),
+        "lody_help description must not advertise share"
+    );
     let mut readonly_names: Vec<&str> = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == true)
@@ -1152,6 +1208,18 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
             "lody_session_manage",
             json!({ "action": "rename", "arguments": { "sessionId": "s_1", "title": "t", "items": [] } }),
         ),
+        (
+            "lody_session_manage",
+            json!({ "action": "share", "arguments": {} }),
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "share", "arguments": { "requestId": "req_s1", "purpose": "review" } }),
+        ),
+        (
+            "lody_session_manage",
+            json!({ "action": "bogus", "arguments": {} }),
+        ),
     ];
     for (idx, (tool, bad_args)) in invalid_cases.into_iter().enumerate() {
         let resp = dispatcher
@@ -1166,8 +1234,21 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
             )
             .await
             .expect("invalid call");
-        assert_eq!(resp["result"]["isError"], true, "case {idx} ({tool}): {resp}");
-        assert_eq!(parse_text_env(&resp)["error"]["code"], "INVALID_INPUT");
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "case {idx} ({tool}): {resp}"
+        );
+        let env = parse_text_env(&resp);
+        assert_eq!(env["error"]["code"], "INVALID_INPUT");
+        if tool == "lody_session_manage" {
+            let msg = env["error"]["message"].as_str().unwrap_or_default();
+            if let Some((_, supported)) = msg.split_once("actions:") {
+                assert!(
+                    !supported.contains("share"),
+                    "lody_session_manage help must not list share: {msg}"
+                );
+            }
+        }
     }
     assert!(
         stub.calls.lock().unwrap().is_empty(),
@@ -1232,7 +1313,10 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
             )
             .await
             .expect("valid call");
-        assert_eq!(resp["result"]["isError"], false, "case {idx} ({tool}): {resp}");
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "case {idx} ({tool}): {resp}"
+        );
         assert_eq!(parse_text_env(&resp)["routed"], expected);
     }
 }

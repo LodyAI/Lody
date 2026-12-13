@@ -633,10 +633,7 @@ pub(crate) fn cancel_operation_for_requester(
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     let now_iso = format_iso_millis(now_ms);
     let standalone = op.items.iter().any(|item| item.standalone);
-    let source_turn_id = op
-        .items
-        .first()
-        .and_then(|item| item.user_turn_id.clone());
+    let source_turn_id = op.items.first().and_then(|item| item.user_turn_id.clone());
     op.state = OperationState::Finished;
     op.completion_json = Some(completion_json.clone());
     op.finished_at = Some(now_iso.clone());

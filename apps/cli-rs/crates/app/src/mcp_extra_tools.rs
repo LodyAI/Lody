@@ -39,7 +39,9 @@ fn reject_unknown_keys(
 ) -> Result<(), McpStructuredError> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
-            return Err(invalid_input(format!("unknown {context} parameter '{key}'")));
+            return Err(invalid_input(format!(
+                "unknown {context} parameter '{key}'"
+            )));
         }
     }
     Ok(())
@@ -296,7 +298,8 @@ pub fn parse_lody_mcp_configure_call(
             "The name \"lody\" is reserved for the built-in Lody MCP server.",
         ));
     }
-    let description = opt_trimmed_nonempty_str(obj, "description", Some(MAX_MCP_DESCRIPTION_LENGTH))?;
+    let description =
+        opt_trimmed_nonempty_str(obj, "description", Some(MAX_MCP_DESCRIPTION_LENGTH))?;
     let conn_val = obj
         .get("connection")
         .ok_or_else(|| invalid_input("connection is required"))?;
@@ -489,7 +492,11 @@ pub enum McpAgentRoleProposalCommand {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none", rename = "promptPrefix")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "promptPrefix"
+        )]
         prompt_prefix: Option<String>,
         #[serde(rename = "machineId")]
         machine_id: String,
@@ -594,7 +601,11 @@ pub fn parse_lody_agent_role_call(
             }
         }
         "update" => {
-            reject_unknown_keys(sub, &["requestId", "roleId", "patch"], "lody_agent_role.update")?;
+            reject_unknown_keys(
+                sub,
+                &["requestId", "roleId", "patch"],
+                "lody_agent_role.update",
+            )?;
             let request_id = req_trimmed_nonempty_str(sub, "requestId", Some(128))?;
             let role_id = req_trimmed_nonempty_str(sub, "roleId", Some(128))?;
             let patch_val = sub
@@ -777,11 +788,7 @@ pub fn parse_lody_session_manage_call(
                 }
                 McpSessionManageAction::RenameMany { items }
             } else {
-                reject_unknown_keys(
-                    sub,
-                    &["sessionId", "title"],
-                    "lody_session_manage.rename",
-                )?;
+                reject_unknown_keys(sub, &["sessionId", "title"], "lody_session_manage.rename")?;
                 let session_id = opt_trimmed_nonempty_str(sub, "sessionId", None)?;
                 let title =
                     req_trimmed_nonempty_str(sub, "title", Some(MAX_MCP_SESSION_TITLE_CHARS))?;
@@ -886,27 +893,9 @@ pub fn parse_lody_session_manage_call(
             reject_unknown_keys(sub, &[], "lody_session_manage.pr_list")?;
             McpSessionManageAction::PrList
         }
-        "share" => {
-            reject_unknown_keys(
-                sub,
-                &["requestId", "purpose", "sessionIds"],
-                "lody_session_manage.share",
-            )?;
-            let request_id = req_trimmed_nonempty_str(sub, "requestId", Some(128))?;
-            let purpose = req_trimmed_nonempty_str(sub, "purpose", Some(500))?;
-            let session_ids = match sub.get("sessionIds") {
-                Some(val) => parse_unique_nonempty_session_ids(val, "sessionIds")?,
-                None => Vec::new(),
-            };
-            McpSessionManageAction::Share {
-                request_id,
-                purpose,
-                session_ids,
-            }
-        }
         other => {
             return Err(invalid_input(format!(
-                "Unknown action '{other}'. lody_session_manage actions: rename, archive, set_parent, settle, share, pr_link, pr_unlink, pr_list."
+                "Unknown action '{other}'. lody_session_manage actions: rename, archive, set_parent, settle, pr_link, pr_unlink, pr_list."
             )));
         }
     };

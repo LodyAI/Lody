@@ -625,14 +625,14 @@ fn builtin_mcp_tool_definitions() -> Value {
         },
         {
             "name": "lody_session_manage",
-            "description": "Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
+            "description": "Manage Sessions: rename, archive, settle, change logical parent, and link, unlink or list pull requests (PR) of this Session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["rename", "archive", "set_parent", "settle", "share", "pr_link", "pr_unlink", "pr_list"],
-                        "description": "archive{sessionId|sessionIds} | rename{sessionId?,title|items} | settle | set_parent | share | pr_link | pr_unlink | pr_list"
+                        "enum": ["rename", "archive", "set_parent", "settle", "pr_link", "pr_unlink", "pr_list"],
+                        "description": "archive{sessionId|sessionIds} | rename{sessionId?,title|items} | settle | set_parent | pr_link | pr_unlink | pr_list"
                     },
                     "arguments": {
                         "type": "object",

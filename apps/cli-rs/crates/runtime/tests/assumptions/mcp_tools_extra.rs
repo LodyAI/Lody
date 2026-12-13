@@ -1,9 +1,9 @@
 use super::*;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpOrchestrationOutcome,
-    McpStructuredError, parse_lody_agent_role_call, parse_lody_mcp_configure_call,
-    parse_lody_operation_cancel_call, parse_lody_session_create_options_call,
-    parse_lody_session_manage_call,
+    McpSessionManageAction, McpSessionManageRequest, McpStructuredError,
+    parse_lody_agent_role_call, parse_lody_mcp_configure_call, parse_lody_operation_cancel_call,
+    parse_lody_session_create_options_call, parse_lody_session_manage_call,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
@@ -287,7 +287,13 @@ fn seed_extra_session(
         .expect("seed session fields");
 }
 
-fn seed_extra_agent_config(hub: &LoroEngineHub, ws: &WorkspaceId, mid: &str, cid: &str, name: &str) {
+fn seed_extra_agent_config(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    mid: &str,
+    cid: &str,
+    name: &str,
+) {
     let mf = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", ws.0),
     };
@@ -389,7 +395,13 @@ fn mcp_create_options_and_configure_server_contracts() {
     assert_eq!(opts["defaultMachineId"], mid);
     assert_eq!(opts["defaultAgentConfigId"], "cfg-default");
     assert_eq!(opts["current"]["git"]["branchName"], "feat/d20");
-    assert_eq!(opts["current"]["git"]["pullRequests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        opts["current"]["git"]["pullRequests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(opts["agentConfigs"].as_array().unwrap().len(), 1);
     assert_eq!(opts["agentConfigs"][0]["id"], "cfg-codex");
     assert_eq!(opts["localProjects"][0]["isGit"], true);
@@ -430,7 +442,10 @@ fn mcp_create_options_and_configure_server_contracts() {
         .expect("scan mcpServer");
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].1["enabledByDefault"], false);
-    assert_eq!(stored[0].1["connection"]["env"]["LINEAR_KEY"], "${LINEAR_KEY}");
+    assert_eq!(
+        stored[0].1["connection"]["env"]["LINEAR_KEY"],
+        "${LINEAR_KEY}"
+    );
 
     let dup_req = parse_lody_mcp_configure_call(
         ws,
@@ -501,7 +516,12 @@ fn mcp_agent_role_proposal_writes_idempotent_system_notice_and_guards_ownership(
     .expect("parse role create");
     let first = unwrap_orch_json(
         runtime
-            .execute(&caller, AppCommand::McpAgentRolePropose { req: create_req.clone() })
+            .execute(
+                &caller,
+                AppCommand::McpAgentRolePropose {
+                    req: create_req.clone(),
+                },
+            )
             .expect("create role proposal"),
     );
     assert_eq!(first["pending"], true);
@@ -546,7 +566,10 @@ fn mcp_agent_role_proposal_writes_idempotent_system_notice_and_guards_ownership(
     .expect("parse conflict");
     let conflict_err = unwrap_orch_err(
         runtime
-            .execute(&caller, AppCommand::McpAgentRolePropose { req: conflict_req })
+            .execute(
+                &caller,
+                AppCommand::McpAgentRolePropose { req: conflict_req },
+            )
             .expect("conflict execute"),
     );
     assert_eq!(conflict_err.code, "CONFLICT");
@@ -567,7 +590,12 @@ fn mcp_agent_role_proposal_writes_idempotent_system_notice_and_guards_ownership(
     .expect("parse foreign update");
     let denied = unwrap_orch_err(
         runtime
-            .execute(&caller, AppCommand::McpAgentRolePropose { req: foreign_update })
+            .execute(
+                &caller,
+                AppCommand::McpAgentRolePropose {
+                    req: foreign_update,
+                },
+            )
             .expect("foreign update execute"),
     );
     assert_eq!(denied.code, "SESSION_PERMISSION_DENIED");
@@ -779,18 +807,41 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
     .expect("parse pr_list after");
     let listed_after = unwrap_orch_json(
         runtime
-            .execute(&caller, AppCommand::McpSessionManage { req: list_after_req })
+            .execute(
+                &caller,
+                AppCommand::McpSessionManage {
+                    req: list_after_req,
+                },
+            )
             .expect("pr_list after"),
     );
     assert_eq!(listed_after["items"], json!([]));
 
-    // 6. share action stays fail-closed as UNAVAILABLE.
-    let share_req = parse_lody_session_manage_call(
-        ws.clone(),
-        SessionId("sess-root".to_string()),
-        &json!({ "action": "share", "arguments": {} }),
-    )
-    .expect("parse share");
+    // 6. share is not advertised in MCP parser and direct runtime execution stays UNAVAILABLE.
+    for bad_share in [
+        json!({ "action": "share", "arguments": {} }),
+        json!({ "action": "share", "arguments": { "requestId": "req-share-1", "purpose": "review" } }),
+    ] {
+        let parse_err = parse_lody_session_manage_call(
+            ws.clone(),
+            SessionId("sess-root".to_string()),
+            &bad_share,
+        )
+        .expect_err("share must be rejected at parse boundary");
+        assert_eq!(parse_err.code, "INVALID_INPUT");
+        if let Some((_, supported)) = parse_err.message.split_once("actions:") {
+            assert!(!supported.contains("share"));
+        }
+    }
+    let share_req = McpSessionManageRequest {
+        workspace_id: ws.clone(),
+        invoking_session_id: SessionId("sess-root".to_string()),
+        action: McpSessionManageAction::Share {
+            request_id: "req-share-1".to_string(),
+            purpose: "handoff".to_string(),
+            session_ids: Vec::new(),
+        },
+    };
     let share_err = unwrap_orch_err(
         runtime
             .execute(&caller, AppCommand::McpSessionManage { req: share_req })

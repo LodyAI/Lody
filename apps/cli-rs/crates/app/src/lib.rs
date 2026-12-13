@@ -76,9 +76,9 @@ pub use mcp_extra_tools::{
     McpAgentRoleProposalRequest, McpConfigureConnection, McpConfigureServerRequest,
     McpOperationCancelRequest, McpSessionCreateOptionsRequest, McpSessionManageAction,
     McpSessionManageRequest, McpSessionRenameItem, is_valid_env_var_name,
-    normalize_agent_role_mention_slug, parse_lody_agent_role_call,
-    parse_lody_mcp_configure_call, parse_lody_operation_cancel_call,
-    parse_lody_session_create_options_call, parse_lody_session_manage_call,
+    normalize_agent_role_mention_slug, parse_lody_agent_role_call, parse_lody_mcp_configure_call,
+    parse_lody_operation_cancel_call, parse_lody_session_create_options_call,
+    parse_lody_session_manage_call,
 };
 pub use mcp_session_orchestration::{
     McpChatRequest, McpCreateRequest, McpOperationGetRequest, McpOperationListRequest,
@@ -1169,9 +1169,7 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
                     "agent session principal can only list its own operations",
                 ));
             }
-            AppQuery::McpSessionCreateOptions { req }
-                if &req.invoking_session_id != caller_sid =>
-            {
+            AppQuery::McpSessionCreateOptions { req } if &req.invoking_session_id != caller_sid => {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "agent session principal can only query create options from its own session",
