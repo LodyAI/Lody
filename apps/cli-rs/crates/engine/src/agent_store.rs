@@ -560,6 +560,63 @@ impl LoroEngineHub {
         })
     }
 
+    pub(crate) fn owner_list_unmigrated_agent_configs(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<Vec<Value>> {
+        if !self.is_ordinary_workspace(ws) {
+            return Ok(Vec::new());
+        }
+        let path = self.owner_path(ws)?;
+        let stores = self.agents.lock();
+        if let Some(store) = stores.get(ws)
+            && store.migrated
+        {
+            return Ok(Vec::new());
+        }
+        let root = self.data_dir().ok_or_else(unavailable)?;
+        let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+        if store.migrated
+            || (!path.try_exists().map_err(|_| unavailable())? && store.rows.is_empty())
+        {
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .rows
+            .iter()
+            .filter(|r| {
+                r["key"][0] == "agentConfig"
+                    && r["key"][1].as_str().is_some_and(|id| {
+                        !store.deleted.contains(id) && !store.has_pending_review(id)
+                    })
+            })
+            .map(|r| r["value"].clone())
+            .collect())
+    }
+
+    fn publish_machine_protocol_capabilities(&self, ws: &WorkspaceId, mid: &str) -> PortResult<()> {
+        let meta = RoomKey::meta();
+        let machine = format!("machine-{mid}");
+        let key = ["m", &machine, "protocolCapabilities"];
+        if let Some(mut caps) = self.flock_get_optional(ws, &meta, &key)?
+            && caps.is_object()
+        {
+            let orig = caps.clone();
+            for cap_key in [
+                "machineAgentConfig",
+                "machineDiskStatus",
+                "rpcSecretV2",
+                "providerSetup",
+            ] {
+                caps[cap_key] = json!(1)
+            }
+            if orig != caps {
+                self.flock_put(ws, &meta, &key, &caps)?;
+            }
+        }
+        Ok(())
+    }
+
     fn collect_legacy_meta_agent_configs(
         &self,
         ws: &WorkspaceId,
@@ -622,17 +679,60 @@ impl LoroEngineHub {
         let mid = &self.machine_id().0;
         let file = self.owner_path(ws)?;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let action = op["action"].as_str();
+        let is_read_only = matches!(action, Some("list" | "approvals" | "_jobs" | "_attempt"));
         let mut stores = self.agents.lock();
         if !stores.contains_key(ws) {
+            let file_exists = file.try_exists().map_err(|_| unavailable())?;
             let mut initial =
                 AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, &file)?;
-            if !file.try_exists().map_err(|_| unavailable())? || !initial.migrated {
+            let has_local_legacy = !initial.rows.is_empty()
+                || !initial.operations.is_empty()
+                || !initial.revisions.is_empty();
+            if !file_exists || !initial.migrated {
                 let mut migrated = self.collect_legacy_meta_agent_configs(ws, mid)?;
                 for (key, row) in self.flock_scan_prefix(ws, &room, &["agentConfig"])? {
                     let Some(id) = key.get(1) else { continue };
                     if valid_migrated_agent_config(&row, id, mid) {
                         migrated.insert(id.clone(), row);
                     }
+                }
+                let setups: Vec<(String, Value)> = self
+                    .flock_scan_prefix(ws, &room, &["providerSetup"])?
+                    .into_iter()
+                    .filter_map(|(key, row)| {
+                        let id = key.get(1)?.clone();
+                        if initial.deleted.contains(&id)
+                            || initial.revisions.contains_key(&id)
+                            || initial.has_pending_review(&id)
+                            || initial.get("agentConfig", &id).is_some()
+                            || initial.get("providerSetup", &id).is_some()
+                            || row.get("needsReview").and_then(Value::as_bool) == Some(true)
+                            || !valid_migrated_agent_config(&row["config"], &id, mid)
+                        {
+                            None
+                        } else {
+                            Some((id, row))
+                        }
+                    })
+                    .collect();
+                let has_importable_shared = migrated.keys().any(|id| {
+                    !initial.deleted.contains(id)
+                        && !initial.revisions.contains_key(id)
+                        && !initial.has_pending_review(id)
+                        && initial.get("agentConfig", id).is_none()
+                }) || !setups.is_empty();
+                if is_read_only && !file_exists && !has_local_legacy && !has_importable_shared {
+                    drop(stores);
+                    self.publish_machine_protocol_capabilities(ws, mid)?;
+                    return Ok(match action {
+                        Some("list") => initial.list(),
+                        Some("approvals") => {
+                            json!({"ok":true,"approvals":{"awaiting":[],"approved":[]}})
+                        }
+                        Some("_jobs") => json!([]),
+                        _ => Value::Null,
+                    });
                 }
                 for (id, cfg) in migrated {
                     if initial.deleted.contains(&id)
@@ -646,19 +746,8 @@ impl LoroEngineHub {
                     initial.revisions.insert(id.clone(), initial.sequence);
                     initial.put("agentConfig", &id, cfg);
                 }
-                for (key, row) in self.flock_scan_prefix(ws, &room, &["providerSetup"])? {
-                    let Some(id) = key.get(1) else { continue };
-                    if initial.deleted.contains(id)
-                        || initial.revisions.contains_key(id)
-                        || initial.has_pending_review(id)
-                        || initial.get("agentConfig", id).is_some()
-                        || initial.get("providerSetup", id).is_some()
-                        || row.get("needsReview").and_then(Value::as_bool) == Some(true)
-                        || !valid_migrated_agent_config(&row["config"], id, mid)
-                    {
-                        continue;
-                    }
-                    initial.put("providerSetup", id, row);
+                for (id, row) in setups {
+                    initial.put("providerSetup", &id, row);
                 }
                 initial.migrated = true;
                 initial.persist(&file)?;
@@ -796,25 +885,7 @@ impl LoroEngineHub {
                 self.flock_put(ws, &room, &[family, &id], &v)?;
             }
         }
-        let meta = RoomKey::meta();
-        let machine = format!("machine-{mid}");
-        let key = ["m", &machine, "protocolCapabilities"];
-        if let Some(mut caps) = self.flock_get_optional(ws, &meta, &key)?
-            && caps.is_object()
-        {
-            let orig = caps.clone();
-            for key in [
-                "machineAgentConfig",
-                "machineDiskStatus",
-                "rpcSecretV2",
-                "providerSetup",
-            ] {
-                caps[key] = json!(1)
-            }
-            if orig != caps {
-                self.flock_put(ws, &meta, &key, &caps)?;
-            }
-        }
+        self.publish_machine_protocol_capabilities(ws, mid)?;
         Ok(result)
     }
 }

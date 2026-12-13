@@ -2683,3 +2683,244 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     });
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_startup_list_then_shared_flock_and_unmigrated_private_turn_launch() {
+    use lody_ports::DataPlaneSyncPort;
+    use sha2::{Digest, Sha256};
+
+    // 1. Startup `list` + `_jobs` on an empty ordinary workspace must not prevent a
+    // remotely-synced Flock agentConfig arriving afterwards from launching its first turn.
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-cloud-startup".to_string());
+    let mid = MachineId("m_rec".to_string());
+    let sid = SessionId("sess-cloud-late".to_string());
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    assert_eq!(
+        hub.control_machine_agents(&ws, json!({ "action": "list" }))
+            .unwrap()["ok"],
+        true
+    );
+    assert_eq!(
+        hub.control_machine_agents(&ws, json!({ "action": "_jobs" }))
+            .unwrap(),
+        json!([])
+    );
+
+    hub.flock_put_batch(
+        &ws,
+        &mf_room,
+        &[(
+            &["agentConfig", "cfg-cloud-late"],
+            &json!({
+                "id": "cfg-cloud-late",
+                "machineId": mid.0,
+                "name": "Cloud Late",
+                "cliType": "custom",
+                "agentType": "mock-parity-v2",
+                "customAcp": { "command": "/opt/lody-test/cloud-late", "args": ["--cloud"] },
+                "env": { "CLOUD_TOKEN": "late-secret" },
+            }),
+        )],
+    )
+    .unwrap();
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess-cloud-late"], &json!(true)),
+            (
+                &["m", "session-sess-cloud-late"],
+                &json!({
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "mock-parity-v2",
+                    "agentConfigId": "cfg-cloud-late",
+                    "historyBackend": "loro",
+                }),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let acp = Arc::new(RecordingAcpState::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime = runtime.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let prompt_sent = acp.prompt_notify.subscribe_next();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            serde_json::from_value(json!({
+                "turnId": "turn-cloud-late-1",
+                "prompt": "run late flock config",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent)
+        .await
+        .expect("late shared Flock config after empty startup list must launch");
+    {
+        let specs = acp.launch_specs.lock().unwrap();
+        assert_eq!(specs[0].command, PathBuf::from("/opt/lody-test/cloud-late"));
+        assert_eq!(
+            specs[0].env.get("CLOUD_TOKEN").map(String::as_str),
+            Some("late-secret")
+        );
+    }
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+
+    // 2. Unmigrated TS v1 store with only private A launches default turn (no agentConfigId),
+    // then survives `list` migration + reopen.
+    let ws_priv = WorkspaceId("ws-unmigrated-priv".to_string());
+    let sid_priv = SessionId("sess-unmigrated-priv".to_string());
+    let priv_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(
+            json!([ws_priv.0, mid.0]).to_string().as_bytes()
+        ))
+    ));
+    std::fs::create_dir_all(priv_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &priv_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "migrated": false,
+            "sequence": 1,
+            "rows": [{
+                "key": ["agentConfig", "cfg-priv-a"],
+                "value": {
+                    "id": "cfg-priv-a",
+                    "machineId": mid.0,
+                    "name": "Private Unmigrated A",
+                    "cliType": "custom",
+                    "agentType": "custom-unmigrated",
+                    "customAcp": { "command": "/opt/lody-test/private-a", "args": [] },
+                    "env": { "PRIV_KEY": "priv-val" },
+                }
+            }],
+            "revisions": {},
+            "deleted": [],
+            "pendingReview": [],
+            "awaiting": {},
+            "approved": {},
+            "operations": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.flock_put_batch(
+        &ws_priv,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess-unmigrated-priv"], &json!(true)),
+            (
+                &["m", "session-sess-unmigrated-priv"],
+                &json!({
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "custom-unmigrated",
+                    "historyBackend": "loro",
+                }),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let prompt_sent_2 = acp.prompt_notify.subscribe_next();
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws_priv,
+            &sid_priv,
+            serde_json::from_value(json!({
+                "turnId": "turn-priv-1",
+                "prompt": "default select unmigrated private A",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let sink_2 = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent_2)
+        .await
+        .expect("default turn with only private A in unmigrated store must launch");
+    {
+        let specs = acp.launch_specs.lock().unwrap();
+        assert_eq!(specs[1].command, PathBuf::from("/opt/lody-test/private-a"));
+        assert_eq!(
+            specs[1].env.get("PRIV_KEY").map(String::as_str),
+            Some("priv-val")
+        );
+    }
+    sink_2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    runtime.shutdown().await;
+
+    assert_eq!(
+        hub.control_machine_agents(&ws_priv, json!({ "action": "list" }))
+            .unwrap()["ok"],
+        true
+    );
+    drop(hub);
+
+    let reopened =
+        lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub after migrate");
+    let acp_reopen = Arc::new(RecordingAcpState::default());
+    let (runtime_reopen, _, _) = build_recording_runtime(
+        Arc::clone(&acp_reopen),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime_reopen =
+        runtime_reopen.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    let prompt_sent_3 = acp_reopen.prompt_notify.subscribe_next();
+    runtime_reopen
+        .dispatch_session_turn(
+            &caller,
+            &ws_priv,
+            &sid_priv,
+            serde_json::from_value(json!({
+                "turnId": "turn-priv-2",
+                "prompt": "run migrated private A after reopen",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let sink_3 = wait_for_acp_sink(&acp_reopen).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent_3)
+        .await
+        .expect("migrated private A must still launch after reopen");
+    assert_eq!(
+        acp_reopen.launch_specs.lock().unwrap()[0].command,
+        PathBuf::from("/opt/lody-test/private-a")
+    );
+    sink_3.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    runtime_reopen.shutdown().await;
+}
