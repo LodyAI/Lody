@@ -233,17 +233,21 @@ function assertTsBaselineDirValid(tsDir) {
 }
 
 function resolveMirroredTarget(srcEntry, entryName, sourceRoots, worktreeDir, acpCoreRealDir) {
+  const srcStat = lstatSync(srcEntry, { throwIfNoEntry: false });
   const realSrc = existsSync(srcEntry) ? realpathSync(srcEntry) : srcEntry;
   if (entryName === 'acp-extension-core' || realSrc === acpCoreRealDir) {
     return acpCoreRealDir;
   }
-  for (const root of sourceRoots) {
-    const sourcePackagesPrefix = join(root, 'packages') + '/';
-    if (realSrc.startsWith(sourcePackagesPrefix)) {
-      const relPkg = realSrc.slice(sourcePackagesPrefix.length).split('/')[0];
-      const worktreePkg = join(worktreeDir, 'packages', relPkg);
-      if (existsSync(join(worktreePkg, 'package.json'))) {
-        return worktreePkg;
+  if (srcStat?.isSymbolicLink()) {
+    for (const root of sourceRoots) {
+      const sourcePackagesPrefix = join(root, 'packages') + '/';
+      if (realSrc.startsWith(sourcePackagesPrefix)) {
+        const remainder = realSrc.slice(sourcePackagesPrefix.length);
+        const relPkg = remainder.split('/')[0];
+        const worktreePkg = join(worktreeDir, 'packages', relPkg);
+        if (relPkg && remainder === relPkg && existsSync(join(worktreePkg, 'package.json'))) {
+          return worktreePkg;
+        }
       }
     }
   }
@@ -252,8 +256,8 @@ function resolveMirroredTarget(srcEntry, entryName, sourceRoots, worktreeDir, ac
 
 /**
  * Mirrors installed node_modules directories from read-only `sourceRoot` (never mutated) into
- * the detached `3878436b5` `worktreeDir`, repointing `@lody/*` and workspace `packages/*` entries
- * to `worktreeDir/packages/*`.
+ * the detached `3878436b5` `worktreeDir`, repointing `@lody/*` and workspace `packages/*` symlinks
+ * to `worktreeDir/packages/*` while preserving real `@scope` subdirectories (such as `@loro-dev`).
  */
 function mirrorNodeModules(
   srcDir,
@@ -268,18 +272,45 @@ function mirrorNodeModules(
   for (const entry of readdirSync(srcDir)) {
     const srcEntry = join(srcDir, entry);
     const dstEntry = join(dstDir, entry);
-    if (entry === '@lody') {
+    const srcStat = lstatSync(srcEntry, { throwIfNoEntry: false });
+    if (entry.startsWith('@') && srcStat?.isDirectory() && !srcStat.isSymbolicLink()) {
       mkdirSync(dstEntry, { recursive: true });
       for (const pkgName of readdirSync(srcEntry)) {
         const pkgSrc = join(srcEntry, pkgName);
-        if (!existsSync(pkgSrc)) continue;
         const pkgDst = join(dstEntry, pkgName);
-        const worktreePkg = join(worktreeDir, 'packages', pkgName);
-        const target = existsSync(join(worktreePkg, 'package.json'))
-          ? worktreePkg
-          : realpathSync(pkgSrc);
+        if (!existsSync(pkgSrc)) {
+          if (`${entry}/${pkgName}` === 'acp-extension-core' && !existsSync(pkgDst)) {
+            symlinkSync(acpCoreRealDir, pkgDst, 'dir');
+            createdSymlinks.push(pkgDst);
+          }
+          continue;
+        }
+        let target;
+        if (entry === '@lody') {
+          const worktreePkg = join(worktreeDir, 'packages', pkgName);
+          target = existsSync(join(worktreePkg, 'package.json'))
+            ? worktreePkg
+            : resolveMirroredTarget(
+                pkgSrc,
+                `${entry}/${pkgName}`,
+                sourceRoots,
+                worktreeDir,
+                acpCoreRealDir
+              );
+        } else {
+          target = resolveMirroredTarget(
+            pkgSrc,
+            `${entry}/${pkgName}`,
+            sourceRoots,
+            worktreeDir,
+            acpCoreRealDir
+          );
+        }
         if (!existsSync(pkgDst)) {
-          symlinkSync(target, pkgDst, 'dir');
+          const targetType = statSync(target, { throwIfNoEntry: false })?.isDirectory()
+            ? 'dir'
+            : 'file';
+          symlinkSync(target, pkgDst, targetType);
           createdSymlinks.push(pkgDst);
         }
       }
@@ -442,19 +473,21 @@ function runInteropSuite(deps) {
     if (res.stdout) process.stdout.write(res.stdout);
     if (res.stderr) process.stderr.write(res.stderr);
     if (res.error) {
-      fail(`Failed to run cargo test: ${res.error.message}`);
+      throw new Error(`Failed to run cargo test: ${res.error.message}`);
     }
     if (res.status !== 0) {
-      fail(`cargo test exited with code ${res.status}`);
+      throw new Error(`cargo test exited with code ${res.status}`);
     }
     const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
     if (!combined.includes(`test ${RUST_INTEROP_TEST_PATH} ... ok`)) {
-      fail(
+      throw new Error(
         `cargo test did not report passing exact test '${RUST_INTEROP_TEST_PATH}'; refusing potential 0-test false pass`
       );
     }
     if (!/\b1 passed;\s*0 failed\b/.test(combined)) {
-      fail(`cargo test summary did not match '1 passed; 0 failed'; refusing ambiguous summary`);
+      throw new Error(
+        `cargo test summary did not match '1 passed; 0 failed'; refusing ambiguous summary`
+      );
     }
   } finally {
     process.removeListener('SIGINT', handleSignal);
@@ -509,7 +542,11 @@ if (!parsed.tsDirArg) {
 
 assertTsCommitAvailable();
 const deps = assertTsBaselineDirValid(parsed.tsDirArg);
-runInteropSuite(deps);
+try {
+  runInteropSuite(deps);
+} catch (error) {
+  fail(error instanceof Error ? error.message : String(error));
+}
 console.log(
   `[ts-e2ee-interop] TS (${TS_BASELINE_COMMIT}) <-> Rust E2EE interop test passed.`
 );

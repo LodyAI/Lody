@@ -107,6 +107,12 @@ function findEnclosingPackageVersion(entryPath: string, expectedName: string): s
 const sharedReq = createRequire(
   assertWorkspacePathProvenance(path.join(TS_ROOT, 'packages/shared/package.json'), 'packages/shared/package.json')
 );
+const e2eeCoreReq = createRequire(
+  assertWorkspacePathProvenance(
+    path.join(TS_ROOT, 'packages/e2ee-core/package.json'),
+    'packages/e2ee-core/package.json'
+  )
+);
 const clientE2eeReq = createRequire(
   assertWorkspacePathProvenance(
     path.join(TS_ROOT, 'packages/client-e2ee/package.json'),
@@ -129,7 +135,7 @@ const importPkg = (req: NodeRequire, specifier: string) => {
 };
 
 const streamsClientEntry = assertDependencyPathProvenance(
-  sharedReq.resolve('@loro-dev/streams-client'),
+  e2eeCoreReq.resolve('@loro-dev/streams-client'),
   '@loro-dev/streams-client'
 );
 const streamsClientVersion = findEnclosingPackageVersion(streamsClientEntry, '@loro-dev/streams-client');
@@ -1184,10 +1190,10 @@ async function handleAttachWorkspace() {
       const ledgerState = view.inspectState();
       const admittedDevices = [...ledgerState.devices.values()].map((entry: {
         deviceId: { toBytes(): Uint8Array };
-        signingPublicKey: Uint8Array;
+        keyBundle: { signingPublicKey: Uint8Array };
       }) => ({
         deviceId: entry.deviceId.toBytes(),
-        publicKey: new Uint8Array(entry.signingPublicKey),
+        publicKey: new Uint8Array(entry.keyBundle.signingPublicKey),
       }));
       await repoClient.keyringConfigure(workspaceId, (genesis as { toBytes(): Uint8Array }).toBytes(), { contentVersion: 1 });
       await repoClient.keyringAdmitDevices(workspaceId, admittedDevices);
