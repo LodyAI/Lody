@@ -8,12 +8,11 @@ use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, AuthMethodDescriptor, BackendNetworkPolicy,
     BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
     DataPlaneSyncPort, LocalMachineRegistration, LocalProjectId, LocalProjectRecord,
-    MachineAccessCheck, MachineAccessDecision, MachineId, OperationItemError, OperationItemRecord,
-    OperationItemStatus, OperationState, PortError, PortErrorKind, PortResult, ProfileId,
-    ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration,
-    SequentialIdGenerator, StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, UserId,
-    VirtualClock, WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
-    build_operation_completion_value, format_iso_millis,
+    MachineAccessCheck, MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus,
+    OperationState, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
+    RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator,
+    StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, UserId, VirtualClock,
+    WellKnownDiscoveryDocument, WorkspaceId, build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,11 +38,15 @@ struct CountingRemoteAcpLauncher {
 }
 
 impl AcpLauncherPort for CountingRemoteAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        1
+    }
+
     fn launch_session(
         &self,
-        _spec: AcpSpawnSpec,
+        _spec: &AcpSpawnSpec,
         _sink: Arc<dyn AcpEventSink>,
-    ) -> PortResult<Arc<dyn AcpSessionPort>> {
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
         self.launches.fetch_add(1, Ordering::SeqCst);
         Err(PortError::new(
             PortErrorKind::Unavailable,
@@ -825,9 +828,8 @@ fn build_remote_runtime_from_stores(
     )
 }
 
-fn setup_remote_env_with_clock(
-    cp: RemoteTestControlPlane,
-    with_backend: bool,
+fn setup_remote_env_with_backend(
+    backend: Option<Arc<dyn BackendPort>>,
     encrypted: bool,
 ) -> (
     DaemonRuntime,
@@ -853,11 +855,11 @@ fn setup_remote_env_with_clock(
     let inbox = Arc::new(InMemoryOperationInbox::default());
     let launches = Arc::new(AtomicUsize::new(0));
     let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
-    let runtime = build_remote_runtime_with_clock(
+    let runtime = build_remote_runtime_with_backend(
         &caller_hub,
         &inbox,
         &launches,
-        with_backend.then_some(cp),
+        backend,
         Arc::clone(&clock),
     );
 
@@ -868,7 +870,6 @@ fn setup_remote_env_with_clock(
     runtime.set_data_plane_push_sink(Arc::clone(&remote_handle) as Arc<dyn DataPlanePushSink>);
     runtime.set_remote_sync_handle(Arc::clone(&remote_handle) as Arc<dyn RemoteSyncHandle>);
 
-    // Register caller machine + seed active invoking session on caller.
     caller_hub
         .register_local_machine(
             &ws,
@@ -897,7 +898,6 @@ fn setup_remote_env_with_clock(
         .create_loro_session_meta(&ws, "seed-sess-1", &seed_meta)
         .expect("create seed meta");
 
-    // Register remote machine + real remote project + agent config in remote hub only.
     remote_hub
         .register_local_machine(
             &ws,
@@ -913,36 +913,31 @@ fn setup_remote_env_with_clock(
     let remote_mf = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{}", ws.0, remote_mid.0),
     };
+    let proj_val = json!({
+        "id": "remote-proj-1",
+        "name": "Remote Repo",
+        "rootPath": "/srv/remote/repo",
+        "machineId": remote_mid.0,
+    });
+    let cfg_val = json!({
+        "id": "cfg-remote-1",
+        "name": "Remote Mock Agent",
+        "machineId": remote_mid.0,
+        "cliType": "custom",
+        "agentType": "custom",
+        "enabled": true,
+    });
     remote_hub
         .flock_put_batch(
             &ws,
             &remote_mf,
             &[
-                (
-                    vec!["localProject", "remote-proj-1"],
-                    json!({
-                        "id": "remote-proj-1",
-                        "name": "Remote Repo",
-                        "rootPath": "/srv/remote/repo",
-                        "machineId": remote_mid.0,
-                    }),
-                ),
-                (
-                    vec!["agentConfig", "cfg-remote-1"],
-                    json!({
-                        "id": "cfg-remote-1",
-                        "name": "Remote Mock Agent",
-                        "machineId": remote_mid.0,
-                        "cliType": "custom",
-                        "agentType": "custom",
-                        "enabled": true,
-                    }),
-                ),
+                (&["localProject", "remote-proj-1"], &proj_val),
+                (&["agentConfig", "cfg-remote-1"], &cfg_val),
             ],
         )
         .expect("populate remote flock");
 
-    // Propagate remote machine registration in Meta to caller hub (as Meta SSE would).
     remote_handle
         .refresh_workspace_meta(&ws.0)
         .expect("sync meta");
@@ -957,6 +952,69 @@ fn setup_remote_env_with_clock(
         launches,
         clock,
     )
+}
+
+fn setup_remote_env_with_clock(
+    cp: RemoteTestControlPlane,
+    with_backend: bool,
+    encrypted: bool,
+) -> (
+    DaemonRuntime,
+    Arc<LoroEngineHub>,
+    Arc<LoroEngineHub>,
+    Arc<BridgedRemoteSyncHandle>,
+    Arc<InMemoryOperationInbox>,
+    Arc<AtomicUsize>,
+    Arc<VirtualClock>,
+) {
+    let backend =
+        with_backend.then(|| Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>);
+    setup_remote_env_with_backend(backend, encrypted)
+}
+
+fn complete_remote_assistant_turn(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    assistant_id: &str,
+    user_turn_id: &str,
+    text: &str,
+    ts: &str,
+) {
+    hub.mutate_loro_session_doc(
+        ws,
+        sid,
+        false,
+        &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: assistant_id.to_string(),
+            user_turn_id: user_turn_id.to_string(),
+            timestamp: ts.to_string(),
+            started_at: 1_760_000_000_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure assistant turn");
+    hub.mutate_loro_session_doc(
+        ws,
+        sid,
+        false,
+        &lody_ports::LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: assistant_id.to_string(),
+            text: text.to_string(),
+        },
+    )
+    .expect("append assistant text");
+    hub.mutate_loro_session_doc(
+        ws,
+        sid,
+        false,
+        &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: assistant_id.to_string(),
+            ended_at: 1_760_000_001_000,
+            error_text: None,
+        },
+    )
+    .expect("finish assistant turn");
 }
 
 fn setup_remote_env(
@@ -1195,26 +1253,15 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
             },
         )
         .expect("mark turn 1 handled");
-    remote_hub
-        .mutate_loro_session_doc(
-            &ws,
-            &target_sid,
-            false,
-            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                turn_id: "asst-turn-1".to_string(),
-                user_turn_id: turn1_id.clone(),
-                text: "Remote turn 1 done".to_string(),
-                finished: true,
-                status: Some("completed".to_string()),
-                timestamp: "2026-12-13T10:00:05.000Z".to_string(),
-                items: None,
-                model_id: None,
-                model_name: None,
-                agent_config_id: None,
-                completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
-            },
-        )
-        .expect("write assistant turn 1");
+    complete_remote_assistant_turn(
+        &remote_hub,
+        &ws,
+        &target_sid,
+        "asst-turn-1",
+        &turn1_id,
+        "Remote turn 1 done",
+        "2026-12-13T10:00:05.000Z",
+    );
     remote_handle
         .ensure_remote_session_synced(&ws.0, &target_sid)
         .expect("sync assistant turn back to caller");
@@ -1655,7 +1702,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             .unwrap()
             .expect("remote meta present after retry");
         assert_eq!(
-            remote_meta.get("latestUserMsgId").and_then(Value::as_str),
+            remote_meta.latest_user_msg_id.as_deref(),
             Some(tid.as_str())
         );
         (sid, tid, caller_hub, remote_hub, inbox, launches)
@@ -1739,7 +1786,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             .unwrap()
             .expect("remote meta recovered on startup");
         assert_eq!(
-            remote_meta.get("latestUserMsgId").and_then(Value::as_str),
+            remote_meta.latest_user_msg_id.as_deref(),
             Some(tid2.as_str())
         );
     }
@@ -1764,26 +1811,15 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
         runtime_chat.set_remote_sync_handle(Arc::clone(&handle_chat) as Arc<dyn RemoteSyncHandle>);
 
         // Mark turn 1 completed so chat sees idle target.
-        remote_hub
-            .mutate_loro_session_doc(
-                &ws,
-                &sess_retry_sid,
-                false,
-                &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                    turn_id: "asst-turn-retry-1".to_string(),
-                    user_turn_id: turn_retry_id.clone(),
-                    text: "done".to_string(),
-                    finished: true,
-                    status: Some("completed".to_string()),
-                    timestamp: "2026-12-13T10:00:05.000Z".to_string(),
-                    items: None,
-                    model_id: None,
-                    model_name: None,
-                    agent_config_id: None,
-                    completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
-                },
-            )
-            .expect("complete turn 1");
+        complete_remote_assistant_turn(
+            &remote_hub_c,
+            &ws,
+            &sess_retry_sid,
+            "asst-turn-retry-1",
+            &turn_retry_id,
+            "done",
+            "2026-12-13T10:00:05.000Z",
+        );
         handle_chat.refresh_workspace_meta(&ws.0).expect("meta");
         handle_chat
             .ensure_remote_session_synced(&ws.0, &sess_retry_sid)
@@ -1897,7 +1933,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             .unwrap()
             .expect("remote meta updated");
         assert_eq!(
-            remote_meta.get("latestUserMsgId").and_then(Value::as_str),
+            remote_meta.latest_user_msg_id.as_deref(),
             Some(turn3_id.as_str())
         );
     }
@@ -2025,26 +2061,15 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
                 },
             )
             .expect("seed remote user turn");
-        remote_hub_c
-            .mutate_loro_session_doc(
-                &ws,
-                &sid_c,
-                false,
-                &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                    turn_id: "asst-already-done".to_string(),
-                    user_turn_id: tid_c.clone(),
-                    text: "Already finished on remote".to_string(),
-                    finished: true,
-                    status: Some("completed".to_string()),
-                    timestamp: "2026-12-13T10:00:05.000Z".to_string(),
-                    items: None,
-                    model_id: None,
-                    model_name: None,
-                    agent_config_id: None,
-                    completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
-                },
-            )
-            .expect("seed remote assistant turn");
+        complete_remote_assistant_turn(
+            &remote_hub_c,
+            &ws,
+            &sid_c,
+            "asst-already-done",
+            &tid_c,
+            "Already finished on remote",
+            "2026-12-13T10:00:05.000Z",
+        );
 
         let dispatch_count_before = handle_c.dispatched_sessions.lock().expect("disp").len();
         let settled = extract_json_payload(
@@ -2174,26 +2199,15 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
 
         // Simulate remote executor finishing turn without pushing SSE; `lody_operation` pulls
         // via sync_room_for_read_blocking, settles Succeeded, and releases observer.
-        remote_hub
-            .mutate_loro_session_doc(
-                &ws,
-                &sid,
-                false,
-                &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                    turn_id: "asst-poll-done".to_string(),
-                    user_turn_id: tid.clone(),
-                    text: "Remote completed".to_string(),
-                    finished: true,
-                    status: Some("completed".to_string()),
-                    timestamp: "2026-12-13T10:00:05.000Z".to_string(),
-                    items: None,
-                    model_id: None,
-                    model_name: None,
-                    agent_config_id: None,
-                    completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
-                },
-            )
-            .expect("write remote assistant reply");
+        complete_remote_assistant_turn(
+            &remote_hub,
+            &ws,
+            &sid,
+            "asst-poll-done",
+            &tid,
+            "Remote completed",
+            "2026-12-13T10:00:05.000Z",
+        );
 
         let syncs_before = remote_handle
             .session_sync_calls
@@ -2279,7 +2293,7 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
         assert_eq!(created["items"][0]["inputDurable"], json!(false));
 
         // Simulate cloud reconnect Meta room update.
-        runtime.handle_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
         let recovered = inbox
             .wait_for_op("seed-sess-1", "op-reconnect-wake", |op| {
@@ -2314,7 +2328,21 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
                 1_770_000_005_000,
             )
             .expect("cancel op");
-        runtime.sync_held_delegated_operation_watches();
+        drop(
+            runtime
+                .query_async(
+                    &principal,
+                    AppQuery::McpOperationGet {
+                        req: McpOperationGetRequest {
+                            workspace_id: ws.clone(),
+                            invoking_session_id: SessionId("seed-sess-1".to_string()),
+                            operation_id: "op-reconnect-wake".to_string(),
+                        },
+                    },
+                )
+                .await
+                .expect("query cancelled op releases held observer"),
+        );
         assert_eq!(
             remote_handle.observer_count(&sid),
             0,
@@ -2419,7 +2447,7 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
             Some("machine-remote"),
             Some("remote-proj-1"),
         );
-        req.deadline_seconds = Some(90);
+        req.deadline_seconds = Some(json!(90));
         let created = extract_json_payload(
             runtime
                 .execute_async(&principal, AppCommand::McpSessionCreate { req })
@@ -2528,26 +2556,15 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
 
     // 3. Remote completes turn 1 after >120s (`finished: true`); SSE room update settles op1,
     //    writes completion receipt, and decrements observer refcount 2 -> 1 (keeping op2 live!).
-    remote_hub
-        .mutate_loro_session_doc(
-            &ws,
-            &sid,
-            false,
-            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                turn_id: "asst-long-1".to_string(),
-                user_turn_id: tid1.clone(),
-                text: "Done after 3 minutes".to_string(),
-                finished: true,
-                status: None,
-                timestamp: "2026-12-13T10:03:00.000Z".to_string(),
-                items: None,
-                model_id: None,
-                model_name: None,
-                agent_config_id: None,
-                completed_at: Some("2026-12-13T10:03:00.000Z".to_string()),
-            },
-        )
-        .expect("remote complete turn 1");
+    complete_remote_assistant_turn(
+        &remote_hub,
+        &ws,
+        &sid,
+        "asst-long-1",
+        &tid1,
+        "Done after 3 minutes",
+        "2026-12-13T10:03:00.000Z",
+    );
     remote_handle
         .sync_room_from_remote(
             &ws,
@@ -2556,7 +2573,7 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
             },
         )
         .expect("deliver turn 1 SSE delta");
-    runtime.handle_data_plane_room_changed(
+    runtime.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
@@ -2580,26 +2597,15 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
     );
 
     // 4. Remote completes turn 2 -> receipt emitted and final observer ref released (1 -> 0).
-    remote_hub
-        .mutate_loro_session_doc(
-            &ws,
-            &sid,
-            false,
-            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                turn_id: "asst-long-2".to_string(),
-                user_turn_id: tid2,
-                text: "Turn 2 complete".to_string(),
-                finished: true,
-                status: Some("completed".to_string()),
-                timestamp: "2026-12-13T10:03:30.000Z".to_string(),
-                items: None,
-                model_id: None,
-                model_name: None,
-                agent_config_id: None,
-                completed_at: Some("2026-12-13T10:03:30.000Z".to_string()),
-            },
-        )
-        .expect("remote complete turn 2");
+    complete_remote_assistant_turn(
+        &remote_hub,
+        &ws,
+        &sid,
+        "asst-long-2",
+        &tid2,
+        "Turn 2 complete",
+        "2026-12-13T10:03:30.000Z",
+    );
     remote_handle
         .sync_room_from_remote(
             &ws,
@@ -2608,7 +2614,7 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
             },
         )
         .expect("deliver turn 2 SSE delta");
-    runtime.handle_data_plane_room_changed(
+    runtime.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
             doc_id: format!("session-{sid}"),
@@ -2783,105 +2789,10 @@ fn setup_dynamic_remote_env(
     Arc<AtomicUsize>,
     Arc<VirtualClock>,
 ) {
-    let caller_mid = MachineId("machine-caller".to_string());
-    let remote_mid = MachineId("machine-remote".to_string());
-    let ws = WorkspaceId("ws-remote-1".to_string());
-    let caller_hub = LoroEngineHub::in_memory(caller_mid.clone());
-    let remote_hub = LoroEngineHub::in_memory(remote_mid.clone());
-    let inbox = Arc::new(InMemoryOperationInbox::default());
-    let launches = Arc::new(AtomicUsize::new(0));
-    let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
     let slot = DynamicControlPlaneSlot::new(cp);
     let backend: Arc<dyn BackendPort> = Arc::new(DynamicRemoteBackend::new(Arc::clone(&slot)));
-    let runtime = build_remote_runtime_with_backend(
-        &caller_hub,
-        &inbox,
-        &launches,
-        Some(backend),
-        Arc::clone(&clock),
-    );
-    let remote_handle = Arc::new(BridgedRemoteSyncHandle::new(
-        Arc::clone(&caller_hub),
-        Arc::clone(&remote_hub),
-    ));
-    runtime.set_data_plane_push_sink(Arc::clone(&remote_handle) as Arc<dyn DataPlanePushSink>);
-    runtime.set_remote_sync_handle(Arc::clone(&remote_handle) as Arc<dyn RemoteSyncHandle>);
-
-    caller_hub
-        .register_local_machine(
-            &ws,
-            &LocalMachineRegistration {
-                machine_id: caller_mid.0.clone(),
-                machine_name: "Caller Machine".to_string(),
-                owner_user_id: "user-1".to_string(),
-                cli_version: "0.0.0-test".to_string(),
-                os: "macos".to_string(),
-            },
-        )
-        .expect("register caller");
-    let mut seed_meta = BTreeMap::new();
-    seed_meta.insert("id".to_string(), json!("seed-sess-1"));
-    seed_meta.insert("machineId".to_string(), json!(caller_mid.0));
-    seed_meta.insert("userId".to_string(), json!("user-1"));
-    seed_meta.insert("cliType".to_string(), json!("custom"));
-    seed_meta.insert("agentType".to_string(), json!("custom"));
-    seed_meta.insert("agentConfigId".to_string(), json!("cfg-seed"));
-    seed_meta.insert("title".to_string(), json!("Seed Session"));
-    seed_meta.insert("historyBackend".to_string(), json!("loro"));
-    seed_meta.insert("status".to_string(), json!({ "type": "running" }));
-    seed_meta.insert("processingUserMsgId".to_string(), json!("seed-turn-1"));
-    caller_hub
-        .create_loro_session_meta(&ws, "seed-sess-1", &seed_meta)
-        .expect("create seed meta");
-
-    remote_hub
-        .register_local_machine(
-            &ws,
-            &LocalMachineRegistration {
-                machine_id: remote_mid.0.clone(),
-                machine_name: "Remote Executor".to_string(),
-                owner_user_id: "user-1".to_string(),
-                cli_version: "0.0.0-test".to_string(),
-                os: "linux".to_string(),
-            },
-        )
-        .expect("register remote");
-    let remote_mf = DataPlaneRoom::FlockDoc {
-        flock_doc_id: format!("{}:mf:{}", ws.0, remote_mid.0),
-    };
-    remote_hub
-        .flock_put_batch(
-            &ws,
-            &remote_mf,
-            &[
-                (
-                    vec!["localProject", "remote-proj-1"],
-                    json!({
-                        "id": "remote-proj-1",
-                        "name": "Remote Repo",
-                        "rootPath": "/srv/remote/repo",
-                        "machineId": remote_mid.0,
-                    }),
-                ),
-                (
-                    vec!["agentConfig", "cfg-remote-1"],
-                    json!({
-                        "id": "cfg-remote-1",
-                        "name": "Remote Mock Agent",
-                        "machineId": remote_mid.0,
-                        "cliType": "custom",
-                        "agentType": "custom",
-                        "enabled": true,
-                    }),
-                ),
-            ],
-        )
-        .expect("populate remote flock");
-    remote_handle
-        .refresh_workspace_meta(&ws.0)
-        .expect("sync meta");
-    remote_handle.set_presence(&remote_mid.0, RemoteMachinePresence::Online);
-
+    let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches, clock) =
+        setup_remote_env_with_backend(Some(backend), false);
     (
         runtime,
         slot,
@@ -2904,7 +2815,7 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
             fail_kind: None,
         });
     let ws = WorkspaceId("ws-remote-1".to_string());
-    let principal = auth_principal();
+    let principal = caller_principal("user-1");
 
     let accepted = extract_json_payload(
         runtime
@@ -2950,7 +2861,7 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
     // Re-authenticate with the owning account and rebuild workspace link -> Meta room change triggers revalidation + rebuild.
     cp_slot.cp.lock().expect("cp").auth_user = Some("user-1".to_string());
     remote_handle.simulate_workspace_rebuild();
-    runtime.handle_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
     for _ in 0..8 {
         if remote_handle.observer_count(&sid) == 1 {
@@ -2975,30 +2886,19 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
     tokio::task::yield_now().await;
     assert_eq!(remote_handle.observer_count(&sid), 1);
 
-    remote_hub
-        .mutate_loro_session_doc(
-            &ws,
-            &sid,
-            false,
-            &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
-                turn_id: "asst-rebuild-1".to_string(),
-                user_turn_id: tid,
-                text: "Completed after link rebuild".to_string(),
-                finished: true,
-                status: Some("completed".to_string()),
-                timestamp: "2026-12-13T10:03:00.000Z".to_string(),
-                items: None,
-                model_id: None,
-                model_name: None,
-                agent_config_id: None,
-                completed_at: Some("2026-12-13T10:03:00.000Z".to_string()),
-            },
-        )
-        .expect("remote complete");
+    complete_remote_assistant_turn(
+        &remote_hub,
+        &ws,
+        &sid,
+        "asst-rebuild-1",
+        &tid,
+        "Completed after link rebuild",
+        "2026-12-13T10:03:00.000Z",
+    );
     remote_handle
         .sync_room_from_remote(&ws, &room)
         .expect("deliver remote completion");
-    runtime.handle_data_plane_room_changed(&ws, &room);
+    runtime.notify_data_plane_room_changed(&ws, &room);
 
     let settled = inbox
         .wait_for_op("seed-sess-1", "op-rebuild-1", |op| {
@@ -3021,7 +2921,7 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
             fail_kind: None,
         });
     let ws = WorkspaceId("ws-remote-1".to_string());
-    let principal = auth_principal();
+    let principal = caller_principal("user-1");
 
     // 1. Revoked machine permission must refuse re-subscribing after link rebuild.
     let op1 = extract_json_payload(
@@ -3043,6 +2943,9 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
         .as_str()
         .unwrap()
         .to_string();
+    let room1 = DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid1}"),
+    };
     assert_eq!(remote_handle.observer_count(&sid1), 1);
 
     remote_handle.simulate_workspace_teardown();
@@ -3053,7 +2956,7 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
         .denied_machines
         .insert("machine-remote".to_string());
     remote_handle.simulate_workspace_rebuild();
-    runtime.handle_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
@@ -3062,9 +2965,9 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
         0,
         "revoked machine permission must never re-acquire observer on rebuild"
     );
-    assert!(
-        !runtime.has_live_delegated_operation_watch("seed-sess-1", "op-revoked-rebuild"),
-        "revoked op must not stay registered as live watch"
+    assert_eq!(
+        remote_handle.room_observer_generation(&ws.0, &room1),
+        RoomObserverGeneration::Inactive
     );
 
     // 2. Restore machine access, create op2, then switch account -> must refuse cross-account re-subscribe.
@@ -3088,12 +2991,15 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
         .as_str()
         .unwrap()
         .to_string();
+    let room2 = DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid2}"),
+    };
     assert_eq!(remote_handle.observer_count(&sid2), 1);
 
     remote_handle.simulate_workspace_teardown();
     cp_slot.cp.lock().expect("cp").auth_user = Some("user-other".to_string());
     remote_handle.simulate_workspace_rebuild();
-    runtime.handle_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
@@ -3102,15 +3008,15 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
         0,
         "account switch must never re-subscribe another user's delegated session"
     );
-    assert!(
-        !runtime.has_live_delegated_operation_watch("seed-sess-1", "op-account-switch"),
-        "cross-account op must not hold live watch"
+    assert_eq!(
+        remote_handle.room_observer_generation(&ws.0, &room2),
+        RoomObserverGeneration::Inactive
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
-    let (runtime, _cp_slot, caller_hub, remote_hub, remote_handle, _inbox, _launches, _clock) =
+    let (runtime, _cp_slot, caller_hub, remote_hub, remote_handle, _inbox, _launches, clock) =
         setup_dynamic_remote_env(RemoteTestControlPlane {
             auth_user: Some("user-1".to_string()),
             denied_machines: BTreeSet::new(),
@@ -3118,20 +3024,17 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
             fail_kind: None,
         });
     let ws = WorkspaceId("ws-remote-1".to_string());
-    let principal = auth_principal();
+    let principal = caller_principal("user-1");
 
+    let mut req1 = make_create_req(
+        "op-stale-release",
+        Some("machine-remote"),
+        Some("remote-proj-1"),
+    );
+    req1.deadline_seconds = Some(json!(5));
     let accepted = extract_json_payload(
         runtime
-            .execute_async(
-                &principal,
-                AppCommand::McpSessionCreate {
-                    req: make_create_req(
-                        "op-stale-release",
-                        Some("machine-remote"),
-                        Some("remote-proj-1"),
-                    ),
-                },
-            )
+            .execute_async(&principal, AppCommand::McpSessionCreate { req: req1 })
             .await
             .expect("accepted"),
     );
@@ -3147,7 +3050,7 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
         RoomObserverGeneration::Active(1)
     );
 
-    // Rebuild link (generation 2) and retain a fresh subscriber on the new link BEFORE releasing old hold.
+    // Rebuild link (generation 2) and retain a fresh subscriber on the new link BEFORE old hold expires.
     remote_handle.simulate_workspace_teardown();
     remote_handle.simulate_workspace_rebuild();
     remote_handle.retain_room_observer(&ws.0, room.clone());
@@ -3157,8 +3060,25 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
         RoomObserverGeneration::Active(2)
     );
 
-    // Delayed release from the un-rebuilt gen-1 operation must NOT release gen-2's observer.
-    runtime.release_delegated_operation_watch("seed-sess-1", "op-stale-release");
+    // Advance past deadline and reconcile via official McpOperationGet so gen-1 hold expires & cleans up;
+    // gen-2's active observer must remain untouched.
+    clock.advance_ms(10_000);
+    let expired1 = extract_json_payload(
+        runtime
+            .query_async(
+                &principal,
+                AppQuery::McpOperationGet {
+                    req: McpOperationGetRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId("seed-sess-1".to_string()),
+                        operation_id: "op-stale-release".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("query expired op1"),
+    );
+    assert_eq!(expired1["state"], json!("finished"));
     assert_eq!(
         remote_handle.observer_count(&sid),
         1,
@@ -3170,18 +3090,15 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
     );
 
     // Same guarantee when push sink handle itself is swapped out.
+    let mut req2 = make_create_req(
+        "op-sink-swap",
+        Some("machine-remote"),
+        Some("remote-proj-1"),
+    );
+    req2.deadline_seconds = Some(json!(5));
     let op2 = extract_json_payload(
         runtime
-            .execute_async(
-                &principal,
-                AppCommand::McpSessionCreate {
-                    req: make_create_req(
-                        "op-sink-swap",
-                        Some("machine-remote"),
-                        Some("remote-proj-1"),
-                    ),
-                },
-            )
+            .execute_async(&principal, AppCommand::McpSessionCreate { req: req2 })
             .await
             .expect("op2 accepted"),
     );
@@ -3196,7 +3113,23 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
     sink2.retain_room_observer(&ws.0, room2.clone());
     runtime.set_data_plane_push_sink(Arc::clone(&sink2) as Arc<dyn DataPlanePushSink>);
 
-    runtime.release_delegated_operation_watch("seed-sess-1", "op-sink-swap");
+    clock.advance_ms(10_000);
+    let expired2 = extract_json_payload(
+        runtime
+            .query_async(
+                &principal,
+                AppQuery::McpOperationGet {
+                    req: McpOperationGetRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId("seed-sess-1".to_string()),
+                        operation_id: "op-sink-swap".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("query expired op2"),
+    );
+    assert_eq!(expired2["state"], json!("finished"));
     assert_eq!(
         sink2.observer_count(&sid2),
         1,

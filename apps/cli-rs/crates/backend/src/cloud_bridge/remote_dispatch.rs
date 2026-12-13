@@ -1,6 +1,6 @@
 //! Remote machine presence, flock synchronization, and session dispatch helpers
 //! for [`super::CloudCoordinator`] and [`super::CloudSyncHandle`].
-use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink};
+use super::{CloudCoordinator, DataPlaneRoom, RoomSyncEntry, WorkspaceCloudLink};
 use crate::loro_streams::{
     SseEvent, machine_flock_stream_url, meta_stream_url, session_doc_stream_url,
 };

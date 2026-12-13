@@ -1364,7 +1364,7 @@ impl DaemonRuntime {
             }
         }
 
-        let (project_value, agent_cfg, mcp_server_ids) = if is_remote {
+        let (target_machine_id, project_value, agent_cfg, mcp_server_ids) = if is_remote {
             let prepared = match self
                 .prepare_remote_create_target(
                     &data_plane,
@@ -1384,7 +1384,15 @@ impl DaemonRuntime {
                     ));
                 }
             };
+            if prepared.target_machine_id != target_machine_id {
+                return Ok(err_resp(
+                    "SESSION_PERMISSION_DENIED",
+                    "Prepared remote target machine does not match requested machineId",
+                    false,
+                ));
+            }
             (
+                prepared.target_machine_id,
                 prepared.project_value,
                 prepared.agent_config,
                 prepared.mcp_server_ids,
@@ -1550,7 +1558,7 @@ impl DaemonRuntime {
                 },
                 None => None,
             };
-            (project_value, agent_cfg, mcp_server_ids)
+            (target_machine_id, project_value, agent_cfg, mcp_server_ids)
         };
         let resolved_agent_config_id = agent_cfg
             .get("id")
@@ -2122,81 +2130,102 @@ impl DaemonRuntime {
             ));
         };
 
-        let (local_runner_opt, entries, agent_cfg, mcp_server_ids, remote_target_busy) =
-            if is_remote {
-                let prepared = match self
-                    .prepare_remote_chat_target(
-                        &data_plane,
-                        &req.workspace_id,
-                        &requester_uid,
-                        &target_sid,
-                        target_meta,
-                        delivery_mode,
-                        req.mcp_server_ids.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error: e },
-                        ));
-                    }
-                };
-                (
-                    None,
-                    prepared.entries,
-                    prepared.agent_config,
-                    prepared.mcp_server_ids,
-                    Some(prepared.target_busy),
+        let (
+            target_machine_id,
+            local_runner_opt,
+            entries,
+            agent_cfg,
+            mcp_server_ids,
+            remote_target_busy,
+        ) = if is_remote {
+            let prepared = match self
+                .prepare_remote_chat_target(
+                    &data_plane,
+                    &req.workspace_id,
+                    &requester_uid,
+                    &target_sid,
+                    target_meta,
+                    delivery_mode,
+                    req.mcp_server_ids.as_deref(),
                 )
-            } else {
-                let Some(runner) = &self.loro_runner else {
-                    return Ok(err_resp(
-                        "UNAVAILABLE",
-                        "Loro session runner is not running on this daemon",
-                        true,
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: e },
                     ));
-                };
-                let (entries, _) = self
-                    .read_session_raw_history_entries(
-                        &req.workspace_id,
-                        &target_sid,
-                        target_meta.history_backend.as_deref(),
-                    )
-                    .await
-                    .unwrap_or_default();
-                let agent_cfg = match resolve_agent_config(
+                }
+            };
+            if prepared.target_machine_id != target_machine_id {
+                return Ok(err_resp(
+                    "SESSION_PERMISSION_DENIED",
+                    "Prepared remote target machine does not match target session machineId",
+                    false,
+                ));
+            }
+            (
+                prepared.target_machine_id,
+                None,
+                prepared.entries,
+                prepared.agent_config,
+                prepared.mcp_server_ids,
+                Some(prepared.target_busy),
+            )
+        } else {
+            let Some(runner) = &self.loro_runner else {
+                return Ok(err_resp(
+                    "UNAVAILABLE",
+                    "Loro session runner is not running on this daemon",
+                    true,
+                ));
+            };
+            let (entries, _) = self
+                .read_session_raw_history_entries(
+                    &req.workspace_id,
+                    &target_sid,
+                    target_meta.history_backend.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
+            let agent_cfg = match resolve_agent_config(
+                &data_plane,
+                &req.workspace_id,
+                &local_machine_id,
+                &agent_config_id,
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: e },
+                    ));
+                }
+            };
+            let mcp_server_ids = match req.mcp_server_ids.as_deref() {
+                Some(ids) => match normalize_mcp_server_ids(
                     &data_plane,
                     &req.workspace_id,
                     &local_machine_id,
-                    &agent_config_id,
+                    ids,
                 ) {
-                    Ok(cfg) => cfg,
+                    Ok(v) => Some(v),
                     Err(e) => {
                         return Ok(AppResponse::McpOrchestration(
                             McpOrchestrationOutcome::Error { error: e },
                         ));
                     }
-                };
-                let mcp_server_ids = match req.mcp_server_ids.as_deref() {
-                    Some(ids) => match normalize_mcp_server_ids(
-                        &data_plane,
-                        &req.workspace_id,
-                        &local_machine_id,
-                        ids,
-                    ) {
-                        Ok(v) => Some(v),
-                        Err(e) => {
-                            return Ok(AppResponse::McpOrchestration(
-                                McpOrchestrationOutcome::Error { error: e },
-                            ));
-                        }
-                    },
-                    None => None,
-                };
-                (Some(runner), entries, agent_cfg, mcp_server_ids, None)
+                },
+                None => None,
             };
+            (
+                target_machine_id,
+                Some(runner),
+                entries,
+                agent_cfg,
+                mcp_server_ids,
+                None,
+            )
+        };
 
         let (last_mode, last_model, last_cov, last_mcp) = last_user_input_defaults(&entries);
         let cli_type = target_raw_fields
