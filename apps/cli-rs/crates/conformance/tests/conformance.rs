@@ -1227,3 +1227,436 @@ mod e2ee_sorbet_ipc_conformance {
 fn runs_e2ee_remote_rpc_sorbet_ipc_conformance() {
     e2ee_sorbet_ipc_conformance::e2ee_remote_rpc_sorbet_ipc_conformance_end_to_end();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_across_restarts() {
+    use lody_app::{
+        AppCommand, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+        ArtifactRegistryPort, DiffCaptureScope, DiffStorePort, EnginePort, HistoryPort,
+        HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
+        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
+        SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity,
+        SteerVerdict, StorageLeaseMode, TurnDiffSummary, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
+        WorktreeLease, WorktreePort,
+    };
+    use lody_runtime::{DaemonDependencies, DaemonRuntime};
+    use lody_sqlite::{SqliteDataLayout, SqliteStore};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::watch;
+
+    struct WatchSignal {
+        tx: watch::Sender<u64>,
+    }
+    impl Default for WatchSignal {
+        fn default() -> Self {
+            Self {
+                tx: watch::channel(0).0,
+            }
+        }
+    }
+    impl WatchSignal {
+        fn signal(&self) {
+            self.tx.send_modify(|n| *n += 1);
+        }
+        async fn wait_for_len<T>(signal: &Self, lock: &Mutex<Vec<T>>, target: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut rx = signal.tx.subscribe();
+                loop {
+                    if lock.lock().expect("lock").len() >= target {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        panic!("watch closed");
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for prompt");
+        }
+    }
+
+    #[derive(Default)]
+    struct RecAcp {
+        prompts: Mutex<Vec<String>>,
+        notify: WatchSignal,
+    }
+    struct RecSession {
+        state: Arc<RecAcp>,
+        sink: Arc<dyn AcpEventSink>,
+    }
+    impl AcpSessionPort for RecSession {
+        fn acp_session_id(&self) -> &str {
+            "acp_ts_fence_conf"
+        }
+        fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+            self.state
+                .prompts
+                .lock()
+                .expect("prompts")
+                .push(prompt.to_string());
+            self.state.notify.signal();
+            self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: format!("ack:{prompt}"),
+            });
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    struct RecLauncher(Arc<RecAcp>);
+    impl AcpLauncherPort for RecLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Ok(Box::new(RecSession {
+                state: Arc::clone(&self.0),
+                sink,
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct ConfHistory(Mutex<Vec<HistoryTurnRecord>>);
+    impl HistoryPort for ConfHistory {
+        fn backend_name(&self) -> &'static str {
+            "conf"
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(self
+                .0
+                .lock()
+                .expect("hist")
+                .iter()
+                .any(|r| &r.turn_id == tid))
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Ok(self.0.lock().expect("hist").clone())
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            rec: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            let mut g = self.0.lock().expect("hist");
+            if let Some(pos) = g.iter().position(|r| r.turn_id == rec.turn_id) {
+                g[pos] = rec.clone();
+            } else {
+                g.push(rec.clone());
+            }
+            Ok(())
+        }
+    }
+    struct NoopProjects;
+    impl ProjectStorePort for NoopProjects {
+        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
+            Err(PortError::capability_unavailable("projects"))
+        }
+        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+    struct NoopDiffs;
+    impl DiffStorePort for NoopDiffs {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+    struct NoopArtifacts(ManagedArtifactSource);
+    impl ArtifactRegistryPort for NoopArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.0
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::capability_unavailable("artifacts"))
+        }
+    }
+    struct NoopWorktree;
+    impl WorktreePort for NoopWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                session_id: sid.clone(),
+                project_id: pid.clone(),
+                branch_name: "main".to_string(),
+                base_branch: base.map(ToOwned::to_owned),
+                worktree_path: root.to_path_buf(),
+            })
+        }
+        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("mach_ts_handoff_conf".to_string());
+    let ws = WorkspaceId("ws_ts_handoff_conf".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000781".to_string());
+    let uid = UserId("u_ts_handoff_conf".to_string());
+    let layout = SqliteDataLayout::with_machine_id(tmp.path(), &mid.0);
+
+    // Seed DB with TS `inbox.accept -> begin -> prepare -> fence` state (submitting + active_execution).
+    drop(SqliteStore::open(layout.clone()).expect("init db"));
+    {
+        let conn = rusqlite::Connection::open(layout.operations_db()).expect("open sql");
+        conn.execute(
+            "INSERT INTO inbox_modes (workspace_id, owner, protocol) VALUES (?1, 'ts-host-1', 2)",
+            rusqlite::params![&ws.0],
+        )
+        .expect("mode");
+        conn.execute(
+            "INSERT INTO inbox_sessions
+             (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+             VALUES (?1, ?2, ?3, 1, 0, 0, 'exec_ts_handoff', 't_old_ts_fenced', 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("session");
+        conn.execute(
+            "INSERT INTO inbox_inputs
+             (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+             VALUES (?1, ?2, ?3, 't_old_ts_fenced', 'human', 1, 0, 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("input");
+        conn.execute(
+            "INSERT INTO inbox_results
+             (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+              source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+             VALUES (1, ?1, ?2, ?3, 'op_ts_handoff_1', 'delegated_task', 't_child', 0,
+                     '{\"type\":\"result\",\"value\":{\"items\":[]}}', 1, 'ts-fenced-uuid', 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("result");
+        conn.execute(
+            "INSERT INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state, cause)
+             VALUES ('ts-fenced-uuid', ?1, ?2, ?3, 't_old_ts_fenced', 'human',
+                     '{\"prompt\":\"OLD-FENCED-BATCH-BODY\"}', 1, 'ts-host-1', 1, 1, 0, 'submitting', NULL)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("batch");
+        conn.execute(
+            "INSERT INTO inbox_members (batch_id, sequence) VALUES ('ts-fenced-uuid', 1)",
+            [],
+        )
+        .expect("member");
+    }
+
+    let build_runtime = |acp: Arc<RecAcp>, history: Arc<ConfHistory>, inbox: Arc<SqliteStore>| {
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: Some("default".to_string()),
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .expect("upsert meta");
+        DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(StaticMachineIdentity(mid.clone())),
+                default_cwd: PathBuf::from("."),
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine,
+                history,
+                inbox,
+                projects: Arc::new(NoopProjects),
+                schedule_repo: Arc::new(UnavailableScheduleRepo),
+                schedule_ledger: Arc::new(UnavailableScheduleLedger),
+                automation_store: Arc::new(UnavailableAutomationStore),
+                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+                pr_poller_store: Arc::new(UnavailablePrPollerStore),
+                github_poller: Arc::new(UnavailableGithubPollerClient),
+                diff_store: Arc::new(NoopDiffs),
+                artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+                acp: Arc::new(RecLauncher(acp)),
+                pty: Arc::new(UnavailablePtyPort),
+                worktree: Arc::new(NoopWorktree),
+                backend: None,
+                clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+                ids: Arc::new(SequentialIdGenerator::default()),
+            },
+            Duration::from_millis(50),
+        )
+    };
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+
+    // Cold boot #1: send ONLY independent SendChat; ACP must see ONLY NEW-SYNTHETIC-CHAT.
+    let inbox_1 = Arc::new(SqliteStore::open(layout.clone()).expect("open 1"));
+    assert!(
+        inbox_1
+            .is_input_ended(&ws, &sid, &TurnId("t_old_ts_fenced".to_string()))
+            .expect("ended")
+    );
+    let acp_1 = Arc::new(RecAcp::default());
+    let history_1 = Arc::new(ConfHistory::default());
+    let rt_1 = build_runtime(
+        Arc::clone(&acp_1),
+        Arc::clone(&history_1),
+        Arc::clone(&inbox_1),
+    );
+    rt_1.execute_async(
+        &caller,
+        AppCommand::SendChat {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: TurnId("t_new_chat".to_string()),
+            custom_acp: None,
+            mcp_server_ids: Vec::new(),
+            prompt: "NEW-SYNTHETIC-CHAT".to_string(),
+        },
+    )
+    .await
+    .expect("send new chat");
+    WatchSignal::wait_for_len(&acp_1.notify, &acp_1.prompts, 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !inbox_1
+            .is_input_ended(&ws, &sid, &TurnId("t_new_chat".to_string()))
+            .expect("ended new")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new chat settle");
+    assert_eq!(
+        acp_1.prompts.lock().expect("prompts").as_slice(),
+        &["NEW-SYNTHETIC-CHAT".to_string()]
+    );
+    rt_1.shutdown().await;
+
+    // Cold boot #2 on SAME DB: old TS batch stays ended/unknown; follow-up SendChat works cleanly.
+    let inbox_2 = Arc::new(SqliteStore::open(layout.clone()).expect("open 2"));
+    assert!(
+        inbox_2
+            .is_input_ended(&ws, &sid, &TurnId("t_old_ts_fenced".to_string()))
+            .expect("ended stays true")
+    );
+    let acp_2 = Arc::new(RecAcp::default());
+    let history_2 = Arc::new(ConfHistory::default());
+    let rt_2 = build_runtime(
+        Arc::clone(&acp_2),
+        Arc::clone(&history_2),
+        Arc::clone(&inbox_2),
+    );
+    rt_2.execute_async(
+        &caller,
+        AppCommand::SendChat {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: TurnId("t_after_restart".to_string()),
+            custom_acp: None,
+            mcp_server_ids: Vec::new(),
+            prompt: "AFTER-RESTART-CHAT".to_string(),
+        },
+    )
+    .await
+    .expect("send followup chat");
+    WatchSignal::wait_for_len(&acp_2.notify, &acp_2.prompts, 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !inbox_2
+            .is_input_ended(&ws, &sid, &TurnId("t_after_restart".to_string()))
+            .expect("ended followup")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("followup settle");
+    assert_eq!(
+        acp_2.prompts.lock().expect("prompts").as_slice(),
+        &["AFTER-RESTART-CHAT".to_string()]
+    );
+    rt_2.shutdown().await;
+}

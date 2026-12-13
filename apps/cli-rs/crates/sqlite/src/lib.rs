@@ -199,33 +199,89 @@ pub(crate) fn restrict_private_db_files(db_path: &Path) {
     }
 }
 
+struct InterruptedBatchRow {
+    batch_id: String,
+    workspace_id: String,
+    session_id: String,
+    input_id: String,
+    state: String,
+    uncertain_fenced_or_external: bool,
+}
+
+struct ActiveSessionRow {
+    workspace_id: String,
+    session_id: String,
+    user_id: String,
+    active_execution: Option<String>,
+    active_input: Option<String>,
+}
+
 fn recover_interrupted_inbox_batches(conn: &mut Connection) -> PortResult<()> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_sql_err)?;
-    let interrupted: Vec<(String, String, String, String, String)> = {
+    let interrupted: Vec<InterruptedBatchRow> = {
         let mut stmt = tx
             .prepare(
-                "SELECT b.batch_id, b.workspace_id, b.session_id, b.input_id, b.state
+                "SELECT b.batch_id,
+                        b.workspace_id,
+                        b.session_id,
+                        b.input_id,
+                        b.state,
+                        (
+                            EXISTS(
+                                SELECT 1 FROM inbox_sessions s
+                                WHERE s.workspace_id = b.workspace_id
+                                  AND s.session_id = b.session_id
+                                  AND (
+                                      s.blocked != 0
+                                      OR (
+                                          s.active_execution IS NOT NULL
+                                          AND (
+                                              s.active_input = b.input_id
+                                              OR s.active_input IS NULL
+                                              OR b.kind = 'automatic'
+                                          )
+                                      )
+                                  )
+                            )
+                            OR EXISTS(
+                                SELECT 1 FROM inbox_resources r
+                                WHERE r.workspace_id = b.workspace_id
+                                  AND r.session_id = b.session_id
+                                  AND r.state = 'active'
+                            )
+                            OR EXISTS(
+                                SELECT 1 FROM inbox_intents t
+                                WHERE t.batch_id = b.batch_id
+                                  AND t.state IN ('pending', 'prepared')
+                            )
+                            OR EXISTS(
+                                SELECT 1 FROM inbox_modes m
+                                WHERE m.workspace_id = b.workspace_id
+                                  AND m.owner <> b.owner
+                            )
+                        ) AS uncertain_fenced_or_external
                  FROM inbox_batches b
-                 JOIN inbox_inputs i
+                 LEFT JOIN inbox_inputs i
                    ON i.workspace_id = b.workspace_id
                   AND i.session_id = b.session_id
                   AND i.input_id = b.input_id
                  WHERE b.state IN ('submitting', 'submitted')
-                   AND i.canceled = 0
-                   AND i.finished = 0",
+                   AND COALESCE(i.canceled, 0) = 0
+                   AND COALESCE(i.finished, 0) = 0",
             )
             .map_err(map_sql_err)?;
         let rows = stmt
             .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
+                Ok(InterruptedBatchRow {
+                    batch_id: r.get(0)?,
+                    workspace_id: r.get(1)?,
+                    session_id: r.get(2)?,
+                    input_id: r.get(3)?,
+                    state: r.get(4)?,
+                    uncertain_fenced_or_external: r.get::<_, i64>(5)? != 0,
+                })
             })
             .map_err(map_sql_err)?;
         let mut collected = Vec::new();
@@ -235,27 +291,27 @@ fn recover_interrupted_inbox_batches(conn: &mut Connection) -> PortResult<()> {
         collected
     };
 
-    for (batch_id, workspace_id, session_id, input_id, state) in interrupted {
-        if state == "submitting" {
+    for row in interrupted {
+        if row.state == "submitting" && !row.uncertain_fenced_or_external {
             tx.execute(
                 "UPDATE inbox_batches SET state = 'prepared'
                  WHERE batch_id = ?1 AND state = 'submitting'",
-                params![&batch_id],
+                params![&row.batch_id],
             )
             .map_err(map_sql_err)?;
-        } else if state == "submitted" {
+        } else {
             tx.execute(
                 "UPDATE inbox_batches
                  SET state = 'unknown',
                      cause = COALESCE(cause, 'Previous owner exited without a final receipt')
-                 WHERE batch_id = ?1 AND state = 'submitted'",
-                params![&batch_id],
+                 WHERE batch_id = ?1 AND state = ?2",
+                params![&row.batch_id, &row.state],
             )
             .map_err(map_sql_err)?;
             tx.execute(
                 "UPDATE inbox_inputs SET finished = 1
                  WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND finished = 0",
-                params![&workspace_id, &session_id, &input_id],
+                params![&row.workspace_id, &row.session_id, &row.input_id],
             )
             .map_err(map_sql_err)?;
             tx.execute(
@@ -263,10 +319,113 @@ fn recover_interrupted_inbox_batches(conn: &mut Connection) -> PortResult<()> {
                  SET consumed = 1,
                      consumed_at = COALESCE(consumed_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                  WHERE claim = ?1 AND consumed = 0",
-                params![&batch_id],
+                params![&row.batch_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_intents
+                 SET state = 'settled'
+                 WHERE batch_id = ?1 AND state = 'prepared'",
+                params![&row.batch_id],
             )
             .map_err(map_sql_err)?;
         }
+    }
+
+    // Mirror TS `activate()` cleanup for interrupted active executions on `inbox_sessions`.
+    let active_sessions: Vec<ActiveSessionRow> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT workspace_id, session_id, user_id, active_execution, active_input
+                 FROM inbox_sessions
+                 WHERE active_execution IS NOT NULL OR blocked != 0",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ActiveSessionRow {
+                    workspace_id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    user_id: r.get(2)?,
+                    active_execution: r.get(3)?,
+                    active_input: r.get(4)?,
+                })
+            })
+            .map_err(map_sql_err)?;
+        let mut collected = Vec::new();
+        for row in rows {
+            collected.push(row.map_err(map_sql_err)?);
+        }
+        collected
+    };
+
+    for row in active_sessions {
+        let workspace_id = row.workspace_id;
+        let session_id = row.session_id;
+        let user_id = row.user_id;
+        let active_execution = row.active_execution;
+        let active_input = row.active_input;
+        if let Some(ref input_id) = active_input {
+            tx.execute(
+                "UPDATE inbox_results
+                 SET claim = NULL
+                 WHERE claim IN (
+                     SELECT batch_id FROM inbox_batches
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND state = 'prepared'
+                 )",
+                params![&workspace_id, &session_id, input_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_batches
+                 SET state = 'superseded'
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND state = 'prepared'",
+                params![&workspace_id, &session_id, input_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_intents
+                 SET state = 'superseded'
+                 WHERE batch_id IN (
+                     SELECT batch_id FROM inbox_batches
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND state = 'superseded'
+                 ) AND state = 'prepared'",
+                params![&workspace_id, &session_id, input_id],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute(
+                "UPDATE inbox_inputs SET finished = 1
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND input_id = ?3 AND finished = 0",
+                params![&workspace_id, &session_id, input_id],
+            )
+            .map_err(map_sql_err)?;
+        }
+        if let Some(ref exec_id) = active_execution {
+            let wm: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence), 0)
+                     FROM inbox_results
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3",
+                    params![&workspace_id, &session_id, &user_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_sql_err)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO inbox_releases
+                 (workspace_id, session_id, user_id, execution_id, outcome, watermark)
+                 VALUES (?1, ?2, ?3, ?4, 'failed', ?5)",
+                params![&workspace_id, &session_id, &user_id, exec_id, wm],
+            )
+            .map_err(map_sql_err)?;
+        }
+        tx.execute(
+            "UPDATE inbox_sessions
+             SET blocked = 0, active_execution = NULL, active_input = NULL, revision = revision + 1
+             WHERE workspace_id = ?1 AND session_id = ?2 AND user_id = ?3
+               AND (active_execution IS NOT NULL OR blocked != 0)",
+            params![&workspace_id, &session_id, &user_id],
+        )
+        .map_err(map_sql_err)?;
     }
 
     tx.commit().map_err(map_sql_err)?;
