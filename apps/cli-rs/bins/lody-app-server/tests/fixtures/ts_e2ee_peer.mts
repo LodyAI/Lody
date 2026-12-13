@@ -743,7 +743,7 @@ async function handleInit(params: {
     sqliteDistributionJournal({ path: path.join(sqliteDir, 'distribution.sqlite'), mode: 'create-or-open' }),
     sqliteDeliveryOutbox({ path: path.join(sqliteDir, 'outbox.sqlite'), mode: 'create-or-open' }),
     sqliteEpochCandidateStore({ path: path.join(sqliteDir, 'epoch-candidates.sqlite'), mode: 'create-or-open' })
-  );
+  ).pipe(Layer.provide(wsScopeLayer));
 
   let currentInstallation: Record<string, unknown> | null = null;
   const retiredInstallations: Record<string, unknown>[] = [];
@@ -814,7 +814,7 @@ async function handleInit(params: {
     sqliteLedgerFeedStore({ path: path.join(sqliteDir, 'ledger-feed.sqlite'), mode: 'create-or-open' }),
     sqliteLedgerPinStore({ path: path.join(sqliteDir, 'ledger-pin.sqlite'), mode: 'create-or-open' }),
     sqliteSubmissionJournal({ path: path.join(sqliteDir, 'submissions.sqlite') })
-  );
+  ).pipe(Layer.provideMerge(wsScopeLayer));
 
   // Prepare the initial installation, credential packet, pairing original, and sealed epoch 0 key.
   await Effect.runPromise(
@@ -919,7 +919,7 @@ async function handleInit(params: {
         const body = new Uint8Array(purpose.length + 32 + 32 + 4 + 32 + 32);
         body.set(purpose);
         body.set(genesis.toBytes(), purpose.length);
-        body.set(browserDevice.publicKey.toBytes(), purpose.length + 32);
+        body.set(deviceId.toBytes(), purpose.length + 32);
         new DataView(body.buffer).setUint32(purpose.length + 64, 0);
         body.set(commitment.toBytes(), purpose.length + 68);
         body.set(epoch0Key, purpose.length + 100);
