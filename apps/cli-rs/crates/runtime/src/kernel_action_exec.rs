@@ -2,7 +2,6 @@ use crate::DaemonDependencies;
 use crate::McpStdioMountBuilder;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
 use crate::loro_prompt_blocks::{build_loro_prompt_blocks, prepend_agent_switch_replay_block};
-use crate::mcp_mounts::build_session_mcp_mounts;
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
     apply_turn_config_options, execute_native_completion_sink, map_native_activity,
@@ -17,8 +16,7 @@ use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneRoom,
     DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
     LoroSessionDocMutation, McpServerMount, PermissionDecision, PortError, PortErrorKind,
-    SessionAttachmentPort, SessionId, SessionLiveActivity, SessionLiveStatus, WorkspaceId,
-    WorktreeLease,
+    SessionAttachmentPort, SessionLiveActivity, SessionLiveStatus, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::{Mutex, RwLock};
@@ -100,6 +98,7 @@ pub(crate) struct SessionSlot {
     pub turn_cancel: CancellationToken,
     pub settling_mutex: Arc<tokio::sync::Mutex<()>>,
     pub drain_wake: Arc<Notify>,
+    pub history_sync_tx: watch::Sender<u64>,
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
@@ -120,6 +119,7 @@ impl SessionSlot {
         state.permission_timeout_ms = permission_timeout_ms;
         let (native_watch_tx, _) = watch::channel((NativeSessionActivity::Unsupported, false));
         let (drain_active_tx, _) = watch::channel(false);
+        let (history_sync_tx, _) = watch::channel(0u64);
         Self {
             state,
             warm: None,
@@ -132,6 +132,7 @@ impl SessionSlot {
             turn_cancel: CancellationToken::new(),
             settling_mutex: Arc::new(tokio::sync::Mutex::new(())),
             drain_wake: Arc::new(Notify::new()),
+            history_sync_tx,
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
@@ -1195,14 +1196,15 @@ pub(crate) fn map_idle_acp_event_to_kernel(
     }
 }
 
-pub(crate) async fn launch_loro_acp_session_port(
+pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
     sink_for_spawn: Arc<dyn AcpEventSink>,
-) -> Result<Arc<dyn AcpSessionPort>, String> {
+    strict_resume: bool,
+) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         let mut spec = deps
             .artifacts
@@ -1213,11 +1215,14 @@ pub(crate) async fn launch_loro_acp_session_port(
         }
         spec.env = merged_env;
         spec.resume_session_id = resume_owned;
-        deps.acp.launch_session(&spec, sink_for_spawn)
+        if strict_resume {
+            deps.acp.launch_session_strict_resume(&spec, sink_for_spawn)
+        } else {
+            deps.acp.launch_session(&spec, sink_for_spawn)
+        }
     })
     .await
-    .map_err(|e| format!("{e}"))?
-    .map_err(|e| e.message)?;
+    .map_err(|e| PortError::new(PortErrorKind::Internal, format!("{e}")))??;
     Ok(Arc::from(launched))
 }
 
@@ -1387,40 +1392,12 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub slot: &'a Arc<Mutex<SessionSlot>>,
 }
 
-pub(crate) async fn spawn_and_install_warm_agent(
-    req: WarmAgentSpawnRequest<'_>,
+pub(crate) async fn install_warm_acp_port(
+    req: &WarmAgentSpawnRequest<'_>,
+    port: Arc<dyn AcpSessionPort>,
+    active_generation: Arc<AtomicU64>,
+    ev_rx: mpsc::UnboundedReceiver<TaggedAcpEvent>,
 ) -> Result<WarmAgentHandle, String> {
-    if req.shutdown_token.is_cancelled() {
-        return Err("runner is shutting down".to_string());
-    }
-    let mcp_mounts = build_session_mcp_mounts(
-        req.mcp_endpoint,
-        req.mcp_stdio_mount_builder,
-        &req.deps.machine_id,
-        req.workspace_id,
-        &SessionId(req.session_id.to_owned()),
-        req.cwd,
-        req.external_mcp_mounts,
-    );
-    let resume_owned = req
-        .resume_session_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let active_generation = Arc::new(AtomicU64::new(req.generation.0));
-    let sink = PersistentAcpSink::new(ev_tx, Arc::clone(&active_generation));
-    let sink_for_spawn = Arc::clone(&sink) as Arc<dyn AcpEventSink>;
-
-    let port = launch_loro_acp_session_port(
-        Arc::clone(req.deps),
-        req.cfg.clone(),
-        req.cwd.to_path_buf(),
-        mcp_mounts,
-        resume_owned,
-        sink_for_spawn,
-    )
-    .await?;
     let seq = req.warm_agent_seq.fetch_add(1, Ordering::Relaxed);
     let instance_id = format!("loro-warm-{seq}");
     let exited = Arc::new(AtomicBool::new(false));

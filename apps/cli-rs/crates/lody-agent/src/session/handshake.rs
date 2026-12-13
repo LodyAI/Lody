@@ -10,7 +10,7 @@ use crate::extensions::{
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::OpenPreference;
 use lody_ports::{
-    AcpAuthMethodSummary, AcpFailure, AcpProtocolVersion, AcpSessionArchiveMode,
+    AcpAuthMethodSummary, AcpFailure, AcpOp, AcpProtocolVersion, AcpSessionArchiveMode,
     AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
 };
 use serde_json::{Value, json};
@@ -525,11 +525,12 @@ fn build_mcp_servers_and_bridges(
     (servers, bridges)
 }
 
-pub(crate) fn open_session(
+pub(crate) fn open_session_with_policy(
     rpc: &RpcChannel,
     spec: &AcpSpawnSpec,
     negotiated: &NegotiatedAcpCapabilities,
     timeout: Duration,
+    allow_resume_fallback: bool,
 ) -> Result<String, AcpFailure> {
     rpc.apply_and_run(ConnEvent::BeginOpening)
         .map_err(|e| AcpFailure::ProtocolNegotiation {
@@ -543,13 +544,24 @@ pub(crate) fn open_session(
         st.quirks.open_preference() == OpenPreference::PreferResume
     };
 
+    let requested_resume = spec
+        .resume_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let open_plan = select_session_open_plan(
         negotiated.protocol_version,
         negotiated.session_resume,
         negotiated.session_load_legacy,
         provider_prefers_resume,
-        spec.resume_session_id.as_deref(),
+        requested_resume,
     );
+    if !allow_resume_fallback
+        && requested_resume.is_some()
+        && matches!(open_plan, SessionOpenPlan::New)
+    {
+        return Err(AcpFailure::Unsupported(AcpOp::SessionResume));
+    }
 
     let setup_meta = |sid_hint: Option<&str>| {
         rpc.state
@@ -586,15 +598,16 @@ pub(crate) fn open_session(
             }
             // AuthRequired and transient/internal errors MUST NEVER fall back silently to session/new!
             Err(err)
-                if matches!(
-                    err,
-                    AcpFailure::SessionNotFound { .. }
-                        | AcpFailure::Unsupported(_)
-                        | AcpFailure::AgentRpc {
-                            code: -32001 | -32601,
-                            ..
-                        }
-                ) =>
+                if allow_resume_fallback
+                    && matches!(
+                        err,
+                        AcpFailure::SessionNotFound { .. }
+                            | AcpFailure::Unsupported(_)
+                            | AcpFailure::AgentRpc {
+                                code: -32001 | -32601,
+                                ..
+                            }
+                    ) =>
             {
                 lody_telemetry::tracing::warn!(
                     adapter_id = %rpc.supervisor.adapter_id(),
@@ -606,6 +619,14 @@ pub(crate) fn open_session(
                 );
                 Ok(None)
             }
+            Err(AcpFailure::AgentRpc {
+                code: -32001,
+                message,
+                ..
+            }) if !allow_resume_fallback => Err(AcpFailure::SessionNotFound {
+                session_id: existing_sid.to_string(),
+                detail: message,
+            }),
             Err(err) => Err(err),
         }
     };

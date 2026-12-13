@@ -2518,6 +2518,9 @@ async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_lor
     runtime.shutdown().await;
 }
 
+#[path = "acp_resume_continuity.rs"]
+mod acp_resume_continuity;
+
 #[path = "session_turn_controls.rs"]
 mod session_turn_controls;
 

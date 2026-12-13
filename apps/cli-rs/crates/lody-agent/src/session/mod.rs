@@ -10,7 +10,7 @@ pub mod terminal;
 use crate::extensions::{AcknowledgedSteerCapability, SteerTransport};
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::ProviderQuirks;
-use handshake::{NegotiateOptions, negotiate, open_session, source_version_hint};
+use handshake::{NegotiateOptions, negotiate, open_session_with_policy, source_version_hint};
 use lody_ports::{
     AcpEventSink, AcpFailure, AcpInboundEvent, AcpPhase, AcpPromptBlock, AcpProtocolVersion,
     AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind, PortResult,
@@ -952,6 +952,33 @@ impl StdioAcpSession {
         version_cache: Option<&ProtocolVersionCache>,
         terminal_enabled_override: Option<bool>,
     ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_policy(
+            spec,
+            sink,
+            handshake_timeout,
+            version_cache,
+            terminal_enabled_override,
+            true,
+        )
+    }
+
+    pub fn spawn_strict_resume_with_cache(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+    ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_policy(spec, sink, handshake_timeout, version_cache, None, false)
+    }
+
+    fn spawn_with_policy(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        terminal_enabled_override: Option<bool>,
+        allow_resume_fallback: bool,
+    ) -> Result<Self, AcpFailure> {
         let quirks = ProviderQuirks::from_adapter_id(&spec.adapter_id);
         let terminal_enabled =
             terminal_enabled_override.unwrap_or_else(|| quirks.default_terminal_enabled());
@@ -988,7 +1015,13 @@ impl StdioAcpSession {
                     },
                     cache_tuple,
                 )?;
-                let sid = open_session(&rpc, spec, &negotiated, handshake_timeout)?;
+                let sid = open_session_with_policy(
+                    &rpc,
+                    spec,
+                    &negotiated,
+                    handshake_timeout,
+                    allow_resume_fallback,
+                )?;
                 Ok((sid, negotiated))
             })();
 
