@@ -44,21 +44,35 @@ pub(crate) struct RemoteRetryCoordinator {
     inflight: parking_lot::Mutex<BTreeSet<(String, String)>>,
     held_session_watches: parking_lot::Mutex<BTreeMap<(String, String), HeldRemoteWatch>>,
     deadline_reaper_running: parking_lot::Mutex<bool>,
-    reconnect_notify: tokio::sync::Notify,
-    deadline_notify: tokio::sync::Notify,
+    reconnect_tx: tokio::sync::watch::Sender<u64>,
+    deadline_tx: tokio::sync::watch::Sender<u64>,
     recovery_semaphore: tokio::sync::Semaphore,
 }
 
 impl Default for RemoteRetryCoordinator {
     fn default() -> Self {
+        let (reconnect_tx, _reconnect_rx) = tokio::sync::watch::channel(0u64);
+        let (deadline_tx, _deadline_rx) = tokio::sync::watch::channel(0u64);
         Self {
             inflight: parking_lot::Mutex::new(BTreeSet::new()),
             held_session_watches: parking_lot::Mutex::new(BTreeMap::new()),
             deadline_reaper_running: parking_lot::Mutex::new(false),
-            reconnect_notify: tokio::sync::Notify::new(),
-            deadline_notify: tokio::sync::Notify::new(),
+            reconnect_tx,
+            deadline_tx,
             recovery_semaphore: tokio::sync::Semaphore::new(MAX_CONCURRENT_REMOTE_RECOVERY),
         }
+    }
+}
+
+impl RemoteRetryCoordinator {
+    fn bump_reconnect_epoch(&self) {
+        self.reconnect_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    fn bump_deadline_epoch(&self) {
+        self.deadline_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -1101,6 +1115,7 @@ impl DaemonRuntime {
                 generation: recorded_gen,
             },
         );
+        self.remote_retry_state.bump_deadline_epoch();
         self.ensure_remote_deadline_reaper_running();
     }
 
@@ -1116,7 +1131,7 @@ impl DaemonRuntime {
             .remove(&(requester_session_id.to_string(), operation_id.to_string()));
         if let Some(entry) = removed {
             self.release_watch_if_matching_sink(entry);
-            self.remote_retry_state.deadline_notify.notify_one();
+            self.remote_retry_state.bump_deadline_epoch();
         }
     }
 
@@ -1126,7 +1141,7 @@ impl DaemonRuntime {
             let mut held = self.remote_retry_state.held_session_watches.lock();
             std::mem::take(&mut *held).into_values().collect()
         };
-        self.remote_retry_state.deadline_notify.notify_waiters();
+        self.remote_retry_state.bump_deadline_epoch();
         for entry in drained {
             self.release_watch_if_matching_sink(entry);
         }
@@ -1154,6 +1169,7 @@ impl DaemonRuntime {
             *self.remote_retry_state.deadline_reaper_running.lock() = false;
             return;
         };
+        let mut deadline_rx = self.remote_retry_state.deadline_tx.subscribe();
         let this = self.clone();
         drop(rt.spawn(async move {
             let _guard = DeadlineReaperGuard {
@@ -1164,6 +1180,9 @@ impl DaemonRuntime {
                     this.release_all_delegated_operation_watches();
                     return;
                 }
+                // Observe watch state BEFORE scanning inbox and held watches so concurrent
+                // insertions or releases never miss a wakeup between scan and select!.
+                drop(deadline_rx.borrow_and_update());
                 let now_ms = this.deps.clock.now_epoch_ms().as_i64();
                 this.deps
                     .inbox
@@ -1180,7 +1199,17 @@ impl DaemonRuntime {
                         .cloned()
                         .collect();
                     if held_keys.is_empty() {
-                        return;
+                        let mut running = this.remote_retry_state.deadline_reaper_running.lock();
+                        if this
+                            .remote_retry_state
+                            .held_session_watches
+                            .lock()
+                            .is_empty()
+                        {
+                            *running = false;
+                            return;
+                        }
+                        continue;
                     }
                     let min_remaining_ms = this
                         .deps
@@ -1207,7 +1236,11 @@ impl DaemonRuntime {
                         this.release_all_delegated_operation_watches();
                         return;
                     }
-                    _ = this.remote_retry_state.deadline_notify.notified() => {}
+                    changed = deadline_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(next_wait_ms)) => {}
                 }
             }
@@ -1667,6 +1700,7 @@ impl DaemonRuntime {
             self.remote_retry_state.inflight.lock().remove(&key);
             return;
         };
+        let mut reconnect_rx = self.remote_retry_state.reconnect_tx.subscribe();
         let this = self.clone();
         drop(rt.spawn(async move {
             let _guard = InflightRetryGuard {
@@ -1703,7 +1737,11 @@ impl DaemonRuntime {
 
                 tokio::select! {
                     _ = this.root_cancel.cancelled() => return,
-                    _ = this.remote_retry_state.reconnect_notify.notified() => {}
+                    changed = reconnect_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
                 }
                 if this.root_cancel.is_cancelled() {
@@ -1717,6 +1755,9 @@ impl DaemonRuntime {
                         return;
                     };
                     let _op_guard = this.acquire_mcp_op_lock(&key.0, &key.1).await;
+                    // Observe watch state BEFORE reading inbox + running recovery so any reconnect
+                    // or Meta change landing during recovery wakes the next backoff immediately.
+                    drop(reconnect_rx.borrow_and_update());
                     let Ok(Some(cur)) = this.deps.inbox.get_operation_for_requester(&key.0, &key.1)
                     else {
                         return;
@@ -1832,7 +1873,7 @@ impl DaemonRuntime {
 
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
         *self.remote_sync_handle.write() = Some(handle);
-        self.remote_retry_state.reconnect_notify.notify_waiters();
+        self.remote_retry_state.bump_reconnect_epoch();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -1863,7 +1904,7 @@ impl DaemonRuntime {
                 }
             }
             DataPlaneRoom::Meta => {
-                self.remote_retry_state.reconnect_notify.notify_waiters();
+                self.remote_retry_state.bump_reconnect_epoch();
                 if let Ok(active) = self.deps.inbox.list_active_operations()
                     && let Ok(rt) = tokio::runtime::Handle::try_current()
                 {
@@ -1891,5 +1932,52 @@ impl DaemonRuntime {
             }
             DataPlaneRoom::FlockDoc { .. } => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retry_coordinator_watch_retains_prior_signals_without_busy_waiting() {
+        let coord = RemoteRetryCoordinator::default();
+        let mut r1 = coord.reconnect_tx.subscribe();
+        let mut r2 = coord.reconnect_tx.subscribe();
+        let mut d1 = coord.deadline_tx.subscribe();
+        let mut d2 = coord.deadline_tx.subscribe();
+
+        // Emit before awaiting changed(): both subscribers must receive the wakeup (zero signal loss).
+        coord.bump_reconnect_epoch();
+        coord.bump_deadline_epoch();
+        assert!(r1.changed().await.is_ok());
+        assert!(r2.changed().await.is_ok());
+        assert!(d1.changed().await.is_ok());
+        assert!(d2.changed().await.is_ok());
+
+        // Observing watch state prior to reading clears pending edge cleanly without busy-waiting.
+        coord.bump_reconnect_epoch();
+        coord.bump_deadline_epoch();
+        drop(r1.borrow_and_update());
+        drop(d1.borrow_and_update());
+        let mut idle_r1 = false;
+        tokio::select! {
+            biased;
+            _ = r1.changed() => panic!("seen reconnect epoch must not busy-wait"),
+            _ = tokio::task::yield_now() => { idle_r1 = true; }
+        }
+        assert!(idle_r1);
+
+        let mut idle_d1 = false;
+        tokio::select! {
+            biased;
+            _ = d1.changed() => panic!("seen deadline epoch must not busy-wait"),
+            _ = tokio::task::yield_now() => { idle_d1 = true; }
+        }
+        assert!(idle_d1);
+
+        // Unobserved subscriber r2 still wakes immediately on the earlier bump.
+        assert!(r2.changed().await.is_ok());
+        assert!(d2.changed().await.is_ok());
     }
 }
