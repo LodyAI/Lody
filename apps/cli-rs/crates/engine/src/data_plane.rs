@@ -935,7 +935,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
         mid: &str,
         id: &str,
     ) -> PortResult<Option<Value>> {
-        if mid != self.machine_id().0 || self.workspace_e2ee_state(ws).is_some() {
+        if mid != self.machine_id().0 || !self.is_ordinary_workspace(ws) {
             return Ok(None);
         }
         Ok(self.owner_read(ws, id, true)?.flatten())
@@ -948,7 +948,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Option<Vec<Value>>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.workspace_e2ee_state(workspace_id).is_none()
+            && self.is_ordinary_workspace(workspace_id)
         {
             return self.owner_list_agent_configs(workspace_id);
         }
@@ -961,9 +961,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
         machine_id: &str,
         config_id: &str,
     ) -> PortResult<Option<Value>> {
+        let is_ordinary = self.is_ordinary_workspace(workspace_id);
+        if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
+            return Ok(None);
+        }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.workspace_e2ee_state(workspace_id).is_none()
+            && is_ordinary
             && let Some(config) = self.owner_read(workspace_id, config_id, false)?
         {
             return Ok(config);
@@ -976,6 +980,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
             && val.get("needsReview").and_then(Value::as_bool) != Some(true)
         {
             return Ok(Some(val));
+        }
+
+        if !is_ordinary {
+            return Ok(None);
         }
 
         let agent_room_id = format!("agent-{config_id}");
@@ -998,7 +1006,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     map.insert(key[2].clone(), val);
                 }
             }
-            if !map.is_empty() && map.get("needsReview").and_then(Value::as_bool) != Some(true) {
+            if !map.is_empty()
+                && map.get("machineId").and_then(Value::as_str) == Some(machine_id)
+                && map.get("needsReview").and_then(Value::as_bool) != Some(true)
+            {
                 map.entry("id".to_string())
                     .or_insert_with(|| json!(config_id));
                 return Ok(Some(Value::Object(map)));
