@@ -234,6 +234,77 @@ impl BackendPort for RemoteTestBackend {
     }
 }
 
+struct WallTimeoutGuard {
+    cancel_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    timeout_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl WallTimeoutGuard {
+    fn new(timeout: Duration) -> Self {
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(false);
+        let handle = std::thread::Builder::new()
+            .name("mcp-remote-wall-guard".to_string())
+            .spawn(move || {
+                if matches!(
+                    cancel_rx.recv_timeout(timeout),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    drop(timeout_tx.send(true));
+                }
+            })
+            .expect("spawn wall timeout guard");
+        Self {
+            cancel_tx: Some(cancel_tx),
+            handle: Some(handle),
+            timeout_rx,
+        }
+    }
+}
+
+impl Drop for WallTimeoutGuard {
+    fn drop(&mut self) {
+        drop(self.cancel_tx.take());
+        if let Some(h) = self.handle.take() {
+            drop(h.join());
+        }
+    }
+}
+
+async fn wait_watch_until<T: Send + Sync>(
+    rx: &mut tokio::sync::watch::Receiver<T>,
+    mut pred: impl FnMut() -> bool,
+    timeout: Duration,
+    context: &str,
+) {
+    if pred() {
+        return;
+    }
+    let guard = WallTimeoutGuard::new(timeout);
+    let mut timeout_rx = guard.timeout_rx.clone();
+    loop {
+        if pred() {
+            return;
+        }
+        if *timeout_rx.borrow_and_update() {
+            panic!("timed out waiting for {context}");
+        }
+        tokio::select! {
+            changed = rx.changed() => {
+                changed.unwrap_or_else(|_| panic!("watch closed while waiting for {context}"));
+            }
+            expired = timeout_rx.wait_for(|v| *v) => {
+                drop(expired);
+                if pred() {
+                    return;
+                }
+                panic!("timed out waiting for {context}");
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct InMemoryOperationInbox {
     inner: MemoryInbox,
@@ -267,24 +338,41 @@ impl InMemoryOperationInbox {
     where
         F: FnMut(&StoredOperationRecord) -> bool,
     {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let notified = self.notify.notified();
-                if let Some(op) = self
-                    .ops
-                    .lock()
-                    .expect("ops")
-                    .get(&(requester_sid.to_string(), op_id.to_string()))
-                    .cloned()
-                    && pred(&op)
-                {
-                    return op;
-                }
-                notified.await;
+        let guard = WallTimeoutGuard::new(Duration::from_secs(5));
+        let mut timeout_rx = guard.timeout_rx.clone();
+        loop {
+            let notified = self.notify.notified();
+            if let Some(op) = self
+                .ops
+                .lock()
+                .expect("ops")
+                .get(&(requester_sid.to_string(), op_id.to_string()))
+                .cloned()
+                && pred(&op)
+            {
+                return op;
             }
-        })
-        .await
-        .expect("timed out waiting for operation transition")
+            if *timeout_rx.borrow_and_update() {
+                panic!("timed out waiting for operation transition");
+            }
+            tokio::select! {
+                () = notified => {}
+                expired = timeout_rx.wait_for(|v| *v) => {
+                    drop(expired);
+                    if let Some(op) = self
+                        .ops
+                        .lock()
+                        .expect("ops")
+                        .get(&(requester_sid.to_string(), op_id.to_string()))
+                        .cloned()
+                        && pred(&op)
+                    {
+                        return op;
+                    }
+                    panic!("timed out waiting for operation transition");
+                }
+            }
+        }
     }
 }
 
@@ -556,10 +644,12 @@ struct BridgedRemoteSyncHandle {
     fail_meta_push_remaining: Mutex<usize>,
     link_gen: AtomicU64,
     link_torn_down: AtomicBool,
+    observer_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl BridgedRemoteSyncHandle {
     fn new(caller_hub: Arc<LoroEngineHub>, remote_hub: Arc<LoroEngineHub>) -> Self {
+        let (observer_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             caller_hub,
             remote_hub,
@@ -573,7 +663,52 @@ impl BridgedRemoteSyncHandle {
             fail_meta_push_remaining: Mutex::new(0),
             link_gen: AtomicU64::new(1),
             link_torn_down: AtomicBool::new(false),
+            observer_tx,
         }
+    }
+
+    fn subscribe_observer_events(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.observer_tx.subscribe()
+    }
+
+    async fn wait_for_observer_count(
+        &self,
+        rx: &mut tokio::sync::watch::Receiver<u64>,
+        session_id: &str,
+        expected: usize,
+    ) {
+        wait_watch_until(
+            rx,
+            || self.observer_count(session_id) == expected,
+            Duration::from_secs(5),
+            &format!("observer_count({session_id}) == {expected}"),
+        )
+        .await;
+    }
+
+    async fn wait_for_observer_state(
+        &self,
+        rx: &mut tokio::sync::watch::Receiver<u64>,
+        workspace_id: &str,
+        session_id: &str,
+        expected_count: usize,
+        expected_gen: RoomObserverGeneration,
+    ) {
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        wait_watch_until(
+            rx,
+            || {
+                self.observer_count(session_id) == expected_count
+                    && self.room_observer_generation(workspace_id, &room) == expected_gen
+            },
+            Duration::from_secs(5),
+            &format!(
+                "observer_count({session_id}) == {expected_count} and generation == {expected_gen:?}"
+            ),
+        )
+        .await;
     }
 
     fn simulate_workspace_teardown(&self) {
@@ -582,6 +717,7 @@ impl BridgedRemoteSyncHandle {
             .lock()
             .expect("retained_observers")
             .clear();
+        self.observer_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn simulate_workspace_rebuild(&self) {
@@ -591,6 +727,7 @@ impl BridgedRemoteSyncHandle {
             .clear();
         self.link_gen.fetch_add(1, Ordering::SeqCst);
         self.link_torn_down.store(false, Ordering::SeqCst);
+        self.observer_tx.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn observer_count(&self, session_id: &str) -> usize {
@@ -650,6 +787,8 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
         if let DataPlaneRoom::Doc { doc_id } = room {
             let mut map = self.retained_observers.lock().expect("retained_observers");
             *map.entry(doc_id).or_insert(0) += 1;
+            drop(map);
+            self.observer_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 
@@ -666,6 +805,8 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
                     *count -= 1;
                 }
             }
+            drop(map);
+            self.observer_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
     }
 
@@ -1395,7 +1536,7 @@ async fn remote_create_chat_settle_idempotency_and_single_executor() {
         json!("succeeded")
     );
     assert_eq!(
-        op_snap["completion"]["value"]["items"][0]["output"],
+        op_snap["completion"]["value"]["items"][0]["output"]["text"],
         json!("Remote turn 1 done")
     );
     assert!(inbox.is_acked("seed-sess-1", "op-create-1"));
@@ -2350,7 +2491,7 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
             json!("succeeded")
         );
         assert_eq!(
-            finished["completion"]["value"]["items"][0]["outputText"],
+            finished["completion"]["value"]["items"][0]["output"]["text"],
             json!("Remote completed")
         );
         assert!(
@@ -2409,6 +2550,7 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
         assert_eq!(created["items"][0]["inputDurable"], json!(false));
 
         // Simulate cloud reconnect Meta room update.
+        let mut observer_rx = remote_handle.subscribe_observer_events();
         runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
         let recovered = inbox
@@ -2417,6 +2559,9 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
             })
             .await;
         assert_eq!(recovered.state, OperationState::Active);
+        remote_handle
+            .wait_for_observer_count(&mut observer_rx, &sid, 1)
+            .await;
         assert_eq!(remote_handle.observer_count(&sid), 1);
         assert_eq!(
             remote_hub
@@ -2517,6 +2662,7 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
 
         // Advance through 62s of simulated virtual time + clock while 5xx failures clear after
         // 5 retry attempts (1+2+4+8+16=31s -> 6th attempt at 61s succeeds).
+        let mut observer_rx = remote_handle.subscribe_observer_events();
         for step_ms in [1_000u64, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
             clock.advance_ms(step_ms);
             tokio::time::advance(Duration::from_millis(step_ms)).await;
@@ -2529,6 +2675,9 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
             })
             .await;
         assert_eq!(recovered.state, OperationState::Active);
+        remote_handle
+            .wait_for_observer_count(&mut observer_rx, &sid, 1)
+            .await;
         assert_eq!(remote_handle.observer_count(&sid), 1);
         assert_eq!(
             remote_hub
@@ -2575,6 +2724,7 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
             .unwrap()
             .to_string();
 
+        let mut observer_rx = remote_handle.subscribe_observer_events();
         for step_ms in [1_000u64, 2_000, 4_000, 8_000, 16_000, 30_000, 35_000] {
             clock.advance_ms(step_ms);
             tokio::time::advance(Duration::from_millis(step_ms)).await;
@@ -2587,6 +2737,9 @@ async fn remote_dispatch_recovers_after_60s_outage_and_expires_past_deadline() {
             })
             .await;
         assert_eq!(timed_out.items[0].status, OperationItemStatus::TimedOut);
+        remote_handle
+            .wait_for_observer_count(&mut observer_rx, &sid, 0)
+            .await;
         assert_eq!(remote_handle.observer_count(&sid), 0);
         assert!(
             remote_hub
@@ -2689,6 +2842,7 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
             },
         )
         .expect("deliver turn 1 SSE delta");
+    let mut observer_rx = remote_handle.subscribe_observer_events();
     runtime.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
@@ -2706,6 +2860,9 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
         inbox.has_receipt("seed-sess-1", "op-long-1"),
         "remote completion without polling must emit inbox receipt automatically"
     );
+    remote_handle
+        .wait_for_observer_count(&mut observer_rx, &sid, 1)
+        .await;
     assert_eq!(
         remote_handle.observer_count(&sid),
         1,
@@ -2730,6 +2887,7 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
             },
         )
         .expect("deliver turn 2 SSE delta");
+    let mut observer_rx = remote_handle.subscribe_observer_events();
     runtime.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
@@ -2744,6 +2902,9 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
         .await;
     assert_eq!(settled2.items[0].status, OperationItemStatus::Succeeded);
     assert!(inbox.has_receipt("seed-sess-1", "op-long-2"));
+    remote_handle
+        .wait_for_observer_count(&mut observer_rx, &sid, 0)
+        .await;
     assert_eq!(
         remote_handle.observer_count(&sid),
         0,
@@ -2783,6 +2944,8 @@ async fn remote_dispatch_long_turn_over_120s_auto_settles_receipt_multi_op_and_s
 struct DynamicControlPlaneSlot {
     cp: Mutex<RemoteTestControlPlane>,
     profile: BackendProfile,
+    auth_checks_tx: tokio::sync::watch::Sender<u64>,
+    delegated_checks_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl DynamicControlPlaneSlot {
@@ -2794,10 +2957,52 @@ impl DynamicControlPlaneSlot {
             fail_kind: None,
         })
         .profile;
+        let (auth_checks_tx, _) = tokio::sync::watch::channel(0u64);
+        let (delegated_checks_tx, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             cp: Mutex::new(cp),
             profile,
+            auth_checks_tx,
+            delegated_checks_tx,
         })
+    }
+
+    fn subscribe_auth_checks(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.auth_checks_tx.subscribe()
+    }
+
+    fn subscribe_delegated_checks(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.delegated_checks_tx.subscribe()
+    }
+
+    async fn wait_for_auth_checks_since(
+        &self,
+        rx: &mut tokio::sync::watch::Receiver<u64>,
+        min_count: u64,
+    ) {
+        let probe = rx.clone();
+        wait_watch_until(
+            rx,
+            || *probe.borrow() >= min_count,
+            Duration::from_secs(5),
+            "control plane authenticated_user_id revalidation",
+        )
+        .await;
+    }
+
+    async fn wait_for_delegated_checks_since(
+        &self,
+        rx: &mut tokio::sync::watch::Receiver<u64>,
+        min_count: u64,
+    ) {
+        let probe = rx.clone();
+        wait_watch_until(
+            rx,
+            || *probe.borrow() >= min_count,
+            Duration::from_secs(5),
+            "control plane verify_delegated_machine_access revalidation",
+        )
+        .await;
     }
 }
 
@@ -2815,11 +3020,16 @@ impl ControlPlanePort for DynamicControlPlanePort {
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision> {
-        self.0
+        let out = self
+            .0
             .cp
             .lock()
             .expect("dynamic cp")
-            .verify_delegated_machine_access(check)
+            .verify_delegated_machine_access(check);
+        self.0
+            .delegated_checks_tx
+            .send_modify(|n| *n = n.wrapping_add(1));
+        out
     }
 
     fn register_machine(&self, ws: &WorkspaceId, mid: &MachineId) -> PortResult<()> {
@@ -2861,11 +3071,16 @@ impl ControlPlanePort for DynamicControlPlanePort {
     }
 
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
-        self.0
+        let out = self
+            .0
             .cp
             .lock()
             .expect("dynamic cp")
-            .authenticated_user_id()
+            .authenticated_user_id();
+        self.0
+            .auth_checks_tx
+            .send_modify(|n| *n = n.wrapping_add(1));
+        out
     }
 }
 
@@ -2978,15 +3193,18 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
     // Re-authenticate with the owning account and rebuild workspace link -> Meta room change triggers revalidation + rebuild.
     cp_slot.cp.lock().expect("cp").auth_user = Some("user-1".to_string());
     remote_handle.simulate_workspace_rebuild();
+    let mut observer_rx = remote_handle.subscribe_observer_events();
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
-    for _ in 0..8 {
-        if remote_handle.observer_count(&sid) == 1 {
-            break;
-        }
-        tokio::time::advance(Duration::from_millis(50)).await;
-        tokio::task::yield_now().await;
-    }
+    remote_handle
+        .wait_for_observer_state(
+            &mut observer_rx,
+            &ws.0,
+            &sid,
+            1,
+            RoomObserverGeneration::Active(2),
+        )
+        .await;
     assert_eq!(
         remote_handle.observer_count(&sid),
         1,
@@ -3002,6 +3220,10 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
     tokio::time::advance(Duration::from_secs(180)).await;
     tokio::task::yield_now().await;
     assert_eq!(remote_handle.observer_count(&sid), 1);
+    assert_eq!(
+        remote_handle.room_observer_generation(&ws.0, &room),
+        RoomObserverGeneration::Active(2)
+    );
 
     complete_remote_assistant_turn(
         &remote_hub,
@@ -3015,6 +3237,7 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
     remote_handle
         .sync_room_from_remote(&ws, &room)
         .expect("deliver remote completion");
+    let mut observer_rx = remote_handle.subscribe_observer_events();
     runtime.notify_data_plane_room_changed(&ws, &room);
 
     let settled = inbox
@@ -3024,6 +3247,9 @@ async fn remote_connection_rebuild_revalidates_and_resumes_observer_past_120s() 
         .await;
     assert_eq!(settled.items[0].status, OperationItemStatus::Succeeded);
     assert!(inbox.has_receipt("seed-sess-1", "op-rebuild-1"));
+    remote_handle
+        .wait_for_observer_count(&mut observer_rx, &sid, 0)
+        .await;
     assert_eq!(remote_handle.observer_count(&sid), 0);
     assert_eq!(launches.load(Ordering::SeqCst), 0);
 }
@@ -3074,8 +3300,13 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
         .denied_machines
         .insert("machine-remote".to_string());
     remote_handle.simulate_workspace_rebuild();
+    let mut delegated_rx = cp_slot.subscribe_delegated_checks();
+    let expected_delegated = *delegated_rx.borrow_and_update() + 1;
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
+    cp_slot
+        .wait_for_delegated_checks_since(&mut delegated_rx, expected_delegated)
+        .await;
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
     assert_eq!(
@@ -3117,8 +3348,13 @@ async fn remote_connection_rebuild_refuses_resubscribe_when_revoked_or_cross_acc
     remote_handle.simulate_workspace_teardown();
     cp_slot.cp.lock().expect("cp").auth_user = Some("user-other".to_string());
     remote_handle.simulate_workspace_rebuild();
+    let mut auth_rx = cp_slot.subscribe_auth_checks();
+    let expected_auth = *auth_rx.borrow_and_update() + 1;
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
 
+    cp_slot
+        .wait_for_auth_checks_since(&mut auth_rx, expected_auth)
+        .await;
     tokio::time::advance(Duration::from_secs(5)).await;
     tokio::task::yield_now().await;
     assert_eq!(
