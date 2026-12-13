@@ -363,11 +363,11 @@ fn mcp_create_options_and_configure_server_contracts() {
             ("agentConfigId", json!("cfg-default")),
             ("cliType", json!("builtin")),
             ("agentType", json!("claude")),
-            ("branch", json!("feat/d20")),
+            ("branchName", json!("feat/d20")),
             ("baseBranch", json!("main")),
             (
-                "executionContext",
-                json!({ "kind": "local", "projectId": "proj-git" }),
+                "project",
+                json!({ "kind": "local", "localProjectId": "proj-git" }),
             ),
             (
                 "pullRequests",
@@ -395,6 +395,10 @@ fn mcp_create_options_and_configure_server_contracts() {
     assert_eq!(opts["defaultMachineId"], mid);
     assert_eq!(opts["defaultAgentConfigId"], "cfg-default");
     assert_eq!(opts["current"]["git"]["branchName"], "feat/d20");
+    assert_eq!(
+        opts["current"]["workContext"],
+        json!({ "kind": "local", "projectId": "proj-git" })
+    );
     assert_eq!(
         opts["current"]["git"]["pullRequests"]
             .as_array()
@@ -490,6 +494,7 @@ fn mcp_agent_role_proposal_writes_idempotent_system_notice_and_guards_ownership(
             &json!({
                 "id": "role-other",
                 "name": "Other Role",
+                "visibility": "workspace",
                 "ownerUserId": "user-2",
                 "machineId": mid,
                 "agentConfigId": "cfg-1",
@@ -646,7 +651,7 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             ("machineId", json!(mid)),
             ("ownerUserId", json!("user-1")),
             ("createdAt", json!(1_760_000_000_000_i64)),
-            ("lastActivity", json!(1_760_000_002_000_i64)),
+            ("lastActivityAt", json!(1_760_000_002_000_i64)),
         ],
     );
     seed_extra_session(
@@ -848,6 +853,28 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             .expect("share"),
     );
     assert_eq!(share_err.code, "UNAVAILABLE");
+
+    let wrong_caller = extra_agent_caller(&ws, "sess-root", mid, "user-wrong");
+    let mismatch_req = parse_lody_session_manage_call(
+        ws.clone(),
+        SessionId("sess-root".to_string()),
+        &json!({ "action": "rename", "arguments": { "title": "Unauthorized" } }),
+    )
+    .expect("parse unauthorized rename");
+    let mismatch_err = unwrap_orch_err(
+        runtime
+            .execute(
+                &wrong_caller,
+                AppCommand::McpSessionManage { req: mismatch_req },
+            )
+            .expect("unauthorized caller rejected"),
+    );
+    assert_eq!(mismatch_err.code, "SESSION_PERMISSION_DENIED");
+    assert!(
+        mismatch_err
+            .message
+            .contains("MCP caller account does not match invoking session owner")
+    );
 
     // 7. archive cascades to child tabs (sess-tab under sess-target).
     let archive_req = parse_lody_session_manage_call(
