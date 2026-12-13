@@ -3,6 +3,7 @@ import { popup as linkPopup } from '@lody/ui/popup/popup.tokens.stylex';
 import { control, radius as uiRadius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useCallback, useMemo, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import { Spinner } from '@lody/ui/spinner';
 import { toast } from '@/lib/toast';
 import {
   AlarmClock,
@@ -36,6 +37,7 @@ import {
   type GitHubCheckRun,
   type GitHubMergeMethod,
   type LineChange,
+  type MachineId,
   type PendingScheduledTask,
   type PrStatus,
   type SessionGoalCommand,
@@ -563,9 +565,13 @@ export function ScheduleSourceChip({
 
 export function StatusChip({
   state,
+  onWakeCloudMachine,
   ...itemMode
-}: { state: SessionStatusStripState } & InfoBarItemMode) {
-  const presentation = useSessionStatusPresentation(state);
+}: {
+  state: SessionStatusStripState;
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
+} & InfoBarItemMode) {
+  const presentation = useSessionStatusPresentation(state, { onWakeCloudMachine });
   if (!presentation) return null;
   const { Icon, text, warning, action } = presentation;
   const textClassName = stylex.props(warning ? styles.textWarning : styles.textMuted).className;
@@ -592,9 +598,11 @@ export function StatusChip({
             type="button"
             variant="secondary"
             size="mini"
+            disabled={action.disabled}
             aria-label={action.ariaLabel}
             onClick={action.onClick}
           >
+            {action.pending ? <Spinner size="small" /> : null}
             {action.label}
           </Button>
         ) : null

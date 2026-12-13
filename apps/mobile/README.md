@@ -182,6 +182,11 @@ cd ..
 
 See the [Android README](android/README.md) for device setup and runtime ownership.
 
+Android Nightly includes [Firebase Crashlytics](android/README.md#nightly-crash-reporting).
+It sends full reports on restart only after checking the same account's usage-sharing
+preference. The [report ownership decision](../../.agents/notes/implemented/architecture/2026-12-13-android-crash-reports.md)
+explains the limits of the device-wide queue and why local Diagnostics remains separate.
+
 ## Conversation images
 
 Agents can send images into a conversation (`image` / `image_group` items, for

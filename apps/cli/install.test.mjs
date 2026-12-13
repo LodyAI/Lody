@@ -71,6 +71,7 @@ if [ "$1" = __sea-install-node ]; then test -f "$2" || exit 1; else printf '%s\\
     spawnSync('/bin/sh', [source, ...args], {
       env: {
         PATH: bin,
+        HOME: path.join(root, 'home'),
         LODY_INSTALL_BASE_URL: 'http://127.0.0.1:12345',
         LODY_INSTALL_FIXTURE: root,
       },
@@ -154,6 +155,43 @@ test(
       fs.writeFileSync(partial, source.slice(0, source.lastIndexOf('main "$@"')));
       assert.equal(f.run([], partial).status, 0);
       assert.equal(fs.existsSync(path.join(f.root, 'requests')), false);
+    } finally {
+      fs.rmSync(f.root, { recursive: true, force: true });
+    }
+  }
+);
+test(
+  '--uninstall runs the installed program offline, or the verified current release when it is missing',
+  { skip: process.platform === 'win32' },
+  () => {
+    const f = fixture();
+    try {
+      const invocation = () =>
+        fs.readFileSync(path.join(f.root, 'invocation')).toString().split('\0').slice(0, -1);
+      const service = path.join(f.root, 'home', '.lody', 'daemon-managed', 'service');
+      fs.mkdirSync(path.dirname(service), { recursive: true });
+      fs.writeFileSync(
+        service,
+        `#!/bin/sh\nprintf '%s\\0' installed "$@" > "$LODY_INSTALL_FIXTURE/invocation"\n`,
+        { mode: 0o700 }
+      );
+      const local = f.run(['--uninstall', '--purge', '--keep-account']);
+      assert.equal(local.status, 0, local.stderr);
+      assert.deepEqual(invocation(), ['installed', 'uninstall', '--purge', '--keep-account']);
+      assert.equal(fs.existsSync(path.join(f.root, 'requests')), false);
+
+      fs.rmSync(service);
+      const fallback = f.run(['--uninstall', '--yes']);
+      assert.equal(fallback.status, 0, fallback.stderr);
+      assert.deepEqual(invocation(), ['uninstall', '--yes']);
+      assert.match(fallback.stdout, /installed Lody program was not found/);
+
+      for (const args of [['--purge'], ['--uninstall', '--auth', 'synthetic']]) {
+        fs.rmSync(path.join(f.root, 'invocation'), { force: true });
+        const refused = f.run(args);
+        assert.notEqual(refused.status, 0, args.join(' '));
+        assert.equal(fs.existsSync(path.join(f.root, 'invocation')), false);
+      }
     } finally {
       fs.rmSync(f.root, { recursive: true, force: true });
     }

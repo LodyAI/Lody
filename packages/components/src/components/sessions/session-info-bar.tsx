@@ -8,6 +8,7 @@ import { Button } from '@lody/ui/button';
 import type {
   PendingScheduledTask,
   LineChange,
+  MachineId,
   SessionGoalCommand,
   SessionGoalMessage,
   SessionPullRequestCiState,
@@ -58,6 +59,8 @@ export type SessionInfoBarProps = {
   machine?: SessionMachineInfo | null;
   /** Mobile keeps the target as an icon; its full name remains in the card. */
   compactMachineInfo?: boolean;
+  /** Manual wake handler for a sleeping cloud machine target. */
+  onWakeCloudMachine?: (machineId: MachineId) => Promise<void> | void;
   /** The schedule that started this session; the chip is the way back to it. */
   scheduleSource?: { title: string; onOpen: () => void } | null;
   /**
@@ -283,6 +286,7 @@ export function SessionInfoBar({
   status,
   machine,
   compactMachineInfo = false,
+  onWakeCloudMachine,
   goal,
   goalCommands,
   goalPendingCommand,
@@ -433,7 +437,9 @@ export function SessionInfoBar({
         : ({ mode: 'stage' } as const);
     switch (key) {
       case 'status':
-        return status ? <StatusChip key={key} state={status} {...itemMode} /> : null;
+        return status ? (
+          <StatusChip key={key} state={status} onWakeCloudMachine={onWakeCloudMachine} {...itemMode} />
+        ) : null;
       case 'goal':
         return hasGoal && goal ? (
           <GoalChip
@@ -526,6 +532,7 @@ export function SessionInfoBar({
               key={machine.machineId}
               machine={machine}
               compact={compactMachineInfo}
+              onWake={onWakeCloudMachine}
             />
           ) : null}
           {privateAccessStatus ? (
