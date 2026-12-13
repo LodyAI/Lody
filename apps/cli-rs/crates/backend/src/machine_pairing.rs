@@ -15,10 +15,10 @@ use crate::cloud_link::SecretString;
 use crate::e2ee_backend::ConvexE2eeBackend;
 use async_trait::async_trait;
 use lody_core::{
-    E2eeMachineBootstrapReply, E2eeMachinePairingClaimRequest, E2eeMachinePairingCompleteReply,
-    LocalE2eePrepareResponseV2, RemoteMachineCommandV2, RemoteMachineOfferV2,
-    RemoteMachinePairingPort, RemoteMachinePairingState, RemoteMachineStatusV2, ServerProfile,
-    normalize_https_origin, normalize_server_origin,
+    E2eeMachineBootstrapReply, E2eeMachineBootstrapWorkspace, E2eeMachinePairingClaimRequest,
+    E2eeMachinePairingCompleteReply, LocalE2eePrepareResponseV2, RemoteMachineCommandV2,
+    RemoteMachineOfferV2, RemoteMachinePairingPort, RemoteMachinePairingState,
+    RemoteMachineStatusV2, ServerProfile, normalize_https_origin, normalize_server_origin,
 };
 use lody_ports::{ErrorCode, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId};
 use reqwest::StatusCode;
@@ -27,7 +27,6 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use url::Url;
 
 const CLAIM_RETRY_BASE_MS: u64 = 1_500;
 const CLAIM_RETRY_MAX_MS: u64 = 15_000;
@@ -201,53 +200,17 @@ fn port_err_to_pairing_err(err: PortError) -> MachinePairingError {
     }
 }
 
-/// Derives the Convex HTTP actions site origin from `convex_url`
-/// (`.convex.cloud` -> `.convex.site`), mirroring `packages/shared/src/convex-site-url.ts`.
-pub(crate) fn derive_convex_site_origin(convex_url: &str) -> Result<String, MachinePairingError> {
-    let parsed = Url::parse(convex_url.trim()).map_err(|e| MachinePairingError::Fatal {
-        code: "e2ee_untrusted_service_origin",
-        kind: MachinePairingFatalKind::Forbidden,
-        detail: format!("invalid control_api_url: {e}"),
-    })?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| MachinePairingError::Fatal {
-            code: "e2ee_untrusted_service_origin",
-            kind: MachinePairingFatalKind::Forbidden,
-            detail: "control_api_url missing host".to_string(),
-        })?;
-    if host.ends_with(".convex.cloud") {
-        let mut rewritten = parsed.clone();
-        let site_host = format!("{}.convex.site", host.trim_end_matches(".convex.cloud"));
-        rewritten
-            .set_host(Some(&site_host))
-            .map_err(|e| MachinePairingError::Fatal {
-                code: "e2ee_untrusted_service_origin",
-                kind: MachinePairingFatalKind::Forbidden,
-                detail: format!("failed to derive convex site origin: {e}"),
-            })?;
-        return Ok(rewritten.origin().ascii_serialization());
-    }
-    normalize_server_origin(convex_url).map_err(port_err_to_pairing_err)
-}
-
-/// Resolves the verified ingress origin pinned to `profile` (`site_origin`, else `.convex.site`, else `server_origin`).
+/// Resolves the verified ingress origin pinned to `profile` (`profile.server_origin`),
+/// matching TS `VITE_SERVER_URL` / `LODY_SERVER_URL` without confusing it with `discovery.site_origin`
+/// or `discovery.control_api_url`.
 pub(crate) fn resolve_profile_ingress_origin(
     profile: &ServerProfile,
 ) -> Result<String, MachinePairingError> {
-    if let Some(ref site) = profile.discovery.site_origin {
-        return normalize_server_origin(site).map_err(port_err_to_pairing_err);
-    }
-    let derived = derive_convex_site_origin(&profile.discovery.control_api_url)?;
-    let control_origin = normalize_server_origin(&profile.discovery.control_api_url)
-        .map_err(port_err_to_pairing_err)?;
-    if derived != control_origin {
-        return Ok(derived);
-    }
     normalize_server_origin(&profile.server_origin).map_err(port_err_to_pairing_err)
 }
 
-/// Verifies that an untrusted `offer` pins the exact HTTPS origins configured in `profile`.
+/// Verifies that an untrusted `offer` pins the exact HTTPS origins configured in `profile`:
+/// `offer.deployment_url == control_api_url` and `offer.ingress_url == server_origin`.
 ///
 /// Rejects before any network request if `profile` lacks canonical HTTPS origins or if either
 /// `offer.deployment_url` or `offer.ingress_url` diverges from `profile`.
@@ -267,7 +230,7 @@ pub(crate) fn verify_offer_matches_profile(
         normalize_https_origin(Some(&ingress_raw)).ok_or_else(|| MachinePairingError::Fatal {
             code: "e2ee_untrusted_service_origin",
             kind: MachinePairingFatalKind::Forbidden,
-            detail: "configured server profile ingress origin is not a canonical https origin"
+            detail: "configured server profile server_origin is not a canonical https origin"
                 .to_string(),
         })?;
     if offer.deployment_url != expected_deployment || offer.ingress_url != expected_ingress {
@@ -980,19 +943,21 @@ impl ConvexE2eeBackend {
                     .to_string(),
             });
         }
-        if let Some(E2eeMachineBootstrapReply::Authorized { ref workspaces, .. }) = reply.bootstrap
-            && !workspaces.iter().any(|ws| ws.id == self.workspace_id())
-        {
-            return Err(MachinePairingError::Fatal {
-                code: "e2ee_binding_conflict",
-                kind: MachinePairingFatalKind::Conflict,
-                detail: "inline bootstrap reply does not authorize the bound workspace".to_string(),
-            });
+        if let Some(ref boot @ E2eeMachineBootstrapReply::Authorized { .. }) = reply.bootstrap {
+            drop(
+                boot.verify_workspace_scope(None, self.workspace_id(), None)
+                    .map_err(port_err_to_pairing_err)?,
+            );
         }
         Ok(reply)
     }
 
     /// Queries the machine's credential-scoped authorization snapshot (`e2eeMachinePairing:bootstrap`).
+    ///
+    /// Enforces single-workspace scope (`workspaces.len() == 1` matching `self.workspace_id()`) on
+    /// `Authorized` replies; callers should invoke `verify_workspace_scope` with expected
+    /// `account_id` and pinned `genesis_hash` (or [`Self::machine_pairing_bootstrap_verified`])
+    /// before treating the machine as joined.
     pub async fn machine_pairing_bootstrap(
         &self,
         machine_id: &str,
@@ -1024,16 +989,33 @@ impl ConvexE2eeBackend {
                 tokio::time::sleep,
             )
             .await?;
-        if let E2eeMachineBootstrapReply::Authorized { ref workspaces, .. } = reply
-            && !workspaces.iter().any(|ws| ws.id == self.workspace_id())
-        {
-            return Err(MachinePairingError::Fatal {
-                code: "e2ee_binding_conflict",
-                kind: MachinePairingFatalKind::Conflict,
-                detail: "bootstrap reply does not include the bound workspace".to_string(),
-            });
+        if let E2eeMachineBootstrapReply::Authorized { .. } = reply {
+            drop(
+                reply
+                    .verify_workspace_scope(None, self.workspace_id(), None)
+                    .map_err(port_err_to_pairing_err)?,
+            );
         }
         Ok(reply)
+    }
+
+    /// Queries `e2eeMachinePairing:bootstrap` and enforces full account, single-workspace, and
+    /// pinned `genesis_hash` scope before returning the authorized workspace descriptor.
+    pub async fn machine_pairing_bootstrap_verified(
+        &self,
+        expected_account_id: &str,
+        expected_genesis_hash: [u8; 32],
+        machine_id: &str,
+    ) -> Result<E2eeMachineBootstrapWorkspace, MachinePairingError> {
+        let reply = self.machine_pairing_bootstrap(machine_id).await?;
+        reply
+            .verify_workspace_scope(
+                Some(expected_account_id),
+                self.workspace_id(),
+                Some(expected_genesis_hash),
+            )
+            .cloned()
+            .map_err(port_err_to_pairing_err)
     }
 }
 
@@ -1151,23 +1133,31 @@ mod tests {
     struct MockRelayState {
         calls: Vec<(String, HeaderMap, Value)>,
         claim_calls: Vec<(HeaderMap, Value)>,
+        unexpected_claim_on_control: usize,
+        unexpected_rpc_on_ingress: usize,
+        site_origin_hits: usize,
         claim_transient_failures: usize,
         claim_redirect_once: bool,
         gateway_503_before_ok: usize,
         reject_include_bootstrap: bool,
         return_other_machine_material: bool,
+        return_multi_workspace_bootstrap: bool,
     }
 
-    fn https_profile() -> ServerProfile {
+    /// Profile with three pairwise-distinct origins matching TS production layout:
+    /// - `server_origin` (`VITE_SERVER_URL` = pairing ingress)
+    /// - `control_api_url` (`VITE_CONVEX_DEPLOY_URL` = Convex deployment)
+    /// - `site_origin` (`VITE_CONVEX_SITE_URL` / recovery site origin)
+    fn https_profile_three_way_distinct() -> ServerProfile {
         ServerProfile {
             server_id: ServerId("test-e2ee".to_string()),
-            server_origin: "https://streams.lody.test".to_string(),
+            server_origin: "https://server.lody.test".to_string(),
             discovery: WellKnownDiscoveryDoc {
                 schema_version: 1,
                 instance_id: "test-e2ee".to_string(),
-                control_api_url: "https://api.lody.test".to_string(),
-                auth_issuer_url: "https://api.lody.test".to_string(),
-                site_origin: Some("https://streams.lody.test".to_string()),
+                control_api_url: "https://happy-otter-123.convex.cloud".to_string(),
+                auth_issuer_url: "https://auth.lody.test".to_string(),
+                site_origin: Some("https://site.lody.test".to_string()),
                 auth_methods: Vec::new(),
                 streams_sync_url: None,
                 blob_service_url: None,
@@ -1180,6 +1170,50 @@ mod tests {
                 },
             },
             network: BackendNetworkPolicy::default(),
+        }
+    }
+
+    fn sign_ts_style_command(
+        deployment_url: &str,
+        ingress_url: &str,
+        expires_at: u64,
+    ) -> RemoteMachineCommandV2 {
+        let seed = [0x42u8; 32];
+        let profile = loro_e2ee_core::ProtocolProfile::LODY_V1;
+        let keypair = loro_e2ee_core::pq_sig::derive_device_p384_key(&seed, &profile);
+        let pk: [u8; 97] = keypair
+            .public_key()
+            .to_vec()
+            .try_into()
+            .expect("97-byte SEC1 P-384 pk");
+        let mut offer = RemoteMachineOfferV2 {
+            account_id: "acct_01TSVECT".to_string(),
+            workspace_id: "ws_01TSVECT".to_string(),
+            genesis_hash: [0xaa; 32],
+            membership_id: [0xbb; 16],
+            approver_device_id: [0x7a; 32],
+            approver_signing_public_key: pk,
+            checkpoint_position: 258,
+            checkpoint_hash: [0xdd; 32],
+            pairing_session_id: [0xee; 16],
+            deployment_url: deployment_url.to_string(),
+            ingress_url: ingress_url.to_string(),
+            expires_at,
+            token: [0x12; 32],
+            signature: [0u8; 96],
+        };
+        let payload = offer.signing_payload_bytes().expect("signing payload");
+        offer.signature = loro_e2ee_core::pq_sig::device_sign(
+            &seed,
+            &profile,
+            lody_core::MACHINE_OFFER_V2_DOMAIN,
+            &payload,
+        )
+        .expect("sign offer");
+        offer.verify_signature().expect("offer signature valid");
+        RemoteMachineCommandV2 {
+            offer,
+            claim_secret: Some([0xcd; 32]),
         }
     }
 
@@ -1299,29 +1333,72 @@ mod tests {
                     Json(json!({ "status": "success", "value": value })),
                 )
             }
-            "e2eeMachinePairing:bootstrap" => (
-                StatusCode::OK,
-                Json(json!({
-                    "status": "success",
-                    "value": {
-                        "status": "authorized",
-                        "userId": "acct_01TSVECT",
-                        "workspaces": [{
-                            "id": "ws_01TSVECT",
-                            "name": "TS Vector WS",
-                            "slug": null,
-                            "role": "member",
-                            "contentMode": "e2ee",
-                            "genesisHash": "aa".repeat(32)
-                        }]
-                    }
-                })),
-            ),
+            "e2eeMachinePairing:bootstrap" => {
+                let mut workspaces = vec![json!({
+                    "id": "ws_01TSVECT",
+                    "name": "TS Vector WS",
+                    "slug": null,
+                    "role": "member",
+                    "contentMode": "e2ee",
+                    "genesisHash": "aa".repeat(32)
+                })];
+                if guard.return_multi_workspace_bootstrap {
+                    workspaces.push(json!({
+                        "id": "ws_extra",
+                        "name": "Extra WS",
+                        "slug": "extra",
+                        "role": "member",
+                        "contentMode": "e2ee",
+                        "genesisHash": "bb".repeat(32)
+                    }));
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "status": "success",
+                        "value": {
+                            "status": "authorized",
+                            "userId": "acct_01TSVECT",
+                            "workspaces": workspaces
+                        }
+                    })),
+                )
+            }
             _ => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "status": "error", "errorMessage": "unknown" })),
             ),
         }
+    }
+
+    async fn mock_unexpected_claim_on_control(
+        State(st): State<Arc<parking_lot::Mutex<MockRelayState>>>,
+    ) -> (StatusCode, Json<Value>) {
+        st.lock().unexpected_claim_on_control += 1;
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "claim routed to control_api_url instead of server_origin" })),
+        )
+    }
+
+    async fn mock_unexpected_rpc_on_ingress(
+        State(st): State<Arc<parking_lot::Mutex<MockRelayState>>>,
+    ) -> (StatusCode, Json<Value>) {
+        st.lock().unexpected_rpc_on_ingress += 1;
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "convex rpc routed to ingress instead of control_api_url" })),
+        )
+    }
+
+    async fn mock_site_origin_trap(
+        State(st): State<Arc<parking_lot::Mutex<MockRelayState>>>,
+    ) -> (StatusCode, Json<Value>) {
+        st.lock().site_origin_hits += 1;
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "machine pairing must never dial site_origin" })),
+        )
     }
 
     async fn mock_claim_handler(
@@ -1369,38 +1446,133 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn begin_claim_with_retry_complete_bootstrap_and_origin_pinning() {
-        let (ts_vec, cmd, material) = load_ts_fixture();
+        let (ts_vec, _ts_vec_cmd, material) = load_ts_fixture();
+        let cmd = sign_ts_style_command(
+            "https://happy-otter-123.convex.cloud",
+            "https://server.lody.test",
+            1_900_000_000_000,
+        );
         let state = Arc::new(parking_lot::Mutex::new(MockRelayState::default()));
-        let app = Router::new()
+
+        let control_app = Router::new()
             .route("/api/query", post(mock_convex_handler))
             .route("/api/mutation", post(mock_convex_handler))
-            .route("/api/e2ee/machine-pairing/claim", post(mock_claim_handler))
+            .route(
+                "/api/e2ee/machine-pairing/claim",
+                post(mock_unexpected_claim_on_control),
+            )
             .with_state(Arc::clone(&state));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let origin = format!("http://{}", listener.local_addr().expect("addr"));
-        let server = tokio::spawn(async move {
-            drop(axum::serve(listener, app).await);
+        let control_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind control");
+        let control_origin = format!("http://{}", control_listener.local_addr().expect("addr"));
+        let control_server = tokio::spawn(async move {
+            drop(axum::serve(control_listener, control_app).await);
+        });
+
+        let ingress_app = Router::new()
+            .route("/api/e2ee/machine-pairing/claim", post(mock_claim_handler))
+            .route("/api/query", post(mock_unexpected_rpc_on_ingress))
+            .route("/api/mutation", post(mock_unexpected_rpc_on_ingress))
+            .with_state(Arc::clone(&state));
+        let ingress_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ingress");
+        let ingress_origin = format!("http://{}", ingress_listener.local_addr().expect("addr"));
+        let ingress_server = tokio::spawn(async move {
+            drop(axum::serve(ingress_listener, ingress_app).await);
+        });
+
+        let site_app = Router::new()
+            .route(
+                "/api/e2ee/machine-pairing/claim",
+                post(mock_site_origin_trap),
+            )
+            .route("/api/query", post(mock_site_origin_trap))
+            .route("/api/mutation", post(mock_site_origin_trap))
+            .with_state(Arc::clone(&state));
+        let site_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind site");
+        let _site_origin = format!("http://{}", site_listener.local_addr().expect("addr"));
+        let site_server = tokio::spawn(async move {
+            drop(axum::serve(site_listener, site_app).await);
         });
 
         let clock = Arc::new(VirtualClock::new(1_899_999_000_000));
         let backend = ConvexE2eeBackend::from_profile(
-            https_profile(),
+            https_profile_three_way_distinct(),
             "ws_01TSVECT",
             Some("secret-bearer-tok".to_string()),
             Some("de".repeat(32)),
             Arc::clone(&clock) as Arc<dyn ClockPort>,
         )
         .expect("backend");
-        backend.set_loopback_transport_urls(&origin, &origin);
+        backend.set_loopback_transport_urls(&control_origin, &ingress_origin);
 
-        // 1. begin strips claimSecret and passes strict status validation.
+        // 0. Three-way distinct origins: site_origin=None + control=.convex.cloud + server_origin must
+        // accept TS offer (`deploymentUrl=.convex.cloud`, `ingressUrl=server_origin`), and reject
+        // `.convex.site`, `site_origin`, or `server_origin` used as deployment.
+        let mut no_site_profile = https_profile_three_way_distinct();
+        no_site_profile.discovery.site_origin = None;
+        verify_offer_matches_profile(&no_site_profile, &cmd.offer)
+            .expect("TS offer passes when site_origin is None");
+
+        for (bad_deploy, bad_ingress, desc) in [
+            (
+                "https://happy-otter-123.convex.cloud",
+                "https://happy-otter-123.convex.site",
+                "ingress equal to convex.site must be rejected",
+            ),
+            (
+                "https://happy-otter-123.convex.cloud",
+                "https://site.lody.test",
+                "ingress equal to site_origin must be rejected",
+            ),
+            (
+                "https://server.lody.test",
+                "https://server.lody.test",
+                "deployment equal to server_origin must be rejected",
+            ),
+            (
+                "https://site.lody.test",
+                "https://server.lody.test",
+                "deployment equal to site_origin must be rejected",
+            ),
+        ] {
+            let bad_cmd = sign_ts_style_command(bad_deploy, bad_ingress, 1_900_000_000_000);
+            assert!(
+                matches!(
+                    backend.machine_pairing_begin(&bad_cmd.offer).await,
+                    Err(MachinePairingError::Fatal {
+                        code: "e2ee_untrusted_service_origin",
+                        ..
+                    })
+                ),
+                "begin: {desc}"
+            );
+            assert!(
+                matches!(
+                    backend
+                        .machine_pairing_claim_once(&bad_cmd, &material)
+                        .await,
+                    Err(MachinePairingError::Fatal {
+                        code: "e2ee_untrusted_service_origin",
+                        ..
+                    })
+                ),
+                "claim: {desc}"
+            );
+        }
+        assert_eq!(state.lock().calls.len(), 0);
+        assert_eq!(state.lock().claim_calls.len(), 0);
+
+        // 1. begin strips claimSecret and hits ONLY control_api_url.
         let begin_status = backend
             .machine_pairing_begin(&cmd.offer)
             .await
             .expect("begin");
         assert_eq!(begin_status.status, RemoteMachinePairingState::Pending);
 
-        // 2. Transient 429 on claim retries deterministically using VirtualClock without wall sleep.
+        // 2. Transient 429 on claim retries deterministically using VirtualClock and hits ONLY server_origin.
         state.lock().claim_transient_failures = 2;
         let clock_ref = Arc::clone(&clock);
         let claim_status = backend
@@ -1414,6 +1586,19 @@ mod tests {
         assert_eq!(claim_status.status, RemoteMachinePairingState::Claimed);
         let claim_calls = state.lock().claim_calls.clone();
         assert_eq!(claim_calls.len(), 3);
+        let expected_mac_hex = hex::encode(
+            remote_machine_claim_mac_v1(
+                &cmd.claim_secret.expect("secret"),
+                &cmd.offer.pairing_session_id,
+                &cmd.offer.genesis_hash,
+                &material,
+            )
+            .expect("mac"),
+        );
+        assert_eq!(
+            expected_mac_hex,
+            ts_vec["claimMac"].as_str().expect("ts mac")
+        );
         for (hdrs, body) in &claim_calls {
             assert!(
                 hdrs.get(axum::http::header::AUTHORIZATION).is_none(),
@@ -1421,27 +1606,15 @@ mod tests {
             );
             assert_eq!(
                 body["claimMac"].as_str(),
-                ts_vec["claimMac"].as_str(),
-                "claimMac must match TS vector"
+                Some(expected_mac_hex.as_str()),
+                "claimMac must match TS computation"
             );
         }
 
-        // Verify approver did not leak claimSecret and claimMac matches TS.
+        // Verify approver did not leak claimSecret and routing separation held.
         let calls = state.lock().calls.clone();
         assert!(calls[0].2["offer"].get("claimSecret").is_none());
         let secret = cmd.claim_secret.expect("secret");
-        assert_eq!(
-            hex::encode(
-                remote_machine_claim_mac_v1(
-                    &secret,
-                    &cmd.offer.pairing_session_id,
-                    &cmd.offer.genesis_hash,
-                    &material,
-                )
-                .expect("mac")
-            ),
-            ts_vec["claimMac"].as_str().expect("mac")
-        );
 
         // 3. Reject 3xx redirect rather than following.
         state.lock().claim_redirect_once = true;
@@ -1537,8 +1710,32 @@ mod tests {
         )
         .expect("bootstrap workspace scope");
 
+        let verified_ws = port
+            .bootstrap_verified(
+                &ws,
+                "acct_01TSVECT",
+                cmd.offer.genesis_hash,
+                &MachineId("machine/ts-é".to_string()),
+            )
+            .await
+            .expect("bootstrap_verified");
+        assert_eq!(verified_ws.id, "ws_01TSVECT");
+
+        state.lock().return_multi_workspace_bootstrap = true;
+        assert!(
+            matches!(
+                backend.machine_pairing_bootstrap("machine/ts-é").await,
+                Err(MachinePairingError::Fatal {
+                    code: "e2ee_binding_conflict",
+                    ..
+                })
+            ),
+            "multi-workspace authorized bootstrap must fail closed"
+        );
+        state.lock().return_multi_workspace_bootstrap = false;
+
         // 6. Untagged/untrusted offer URLs are refused with 0 additional HTTP calls.
-        let mut wrong_profile = https_profile();
+        let mut wrong_profile = https_profile_three_way_distinct();
         wrong_profile.discovery.control_api_url = "https://other.lody.test".to_string();
         assert!(verify_offer_matches_profile(&wrong_profile, &cmd.offer).is_err());
 
@@ -1564,19 +1761,15 @@ mod tests {
             }
         ));
 
-        server.abort();
-    }
+        {
+            let g = state.lock();
+            assert_eq!(g.unexpected_claim_on_control, 0);
+            assert_eq!(g.unexpected_rpc_on_ingress, 0);
+            assert_eq!(g.site_origin_hits, 0);
+        }
 
-    #[test]
-    fn derive_convex_site_origin_matches_ts_shared() {
-        assert_eq!(
-            derive_convex_site_origin("https://happy-otter-123.convex.cloud")
-                .expect("convex.cloud"),
-            "https://happy-otter-123.convex.site"
-        );
-        assert_eq!(
-            derive_convex_site_origin("https://selfhost.example/api").expect("selfhost"),
-            "https://selfhost.example"
-        );
+        control_server.abort();
+        ingress_server.abort();
+        site_server.abort();
     }
 }

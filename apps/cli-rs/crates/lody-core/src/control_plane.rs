@@ -1,6 +1,7 @@
 use crate::e2ee::{
-    E2eeMachineBootstrapReply, E2eeMachinePairingCompleteReply, LocalE2eePrepareResponseV2,
-    RemoteMachineCommandV2, RemoteMachineOfferV2, RemoteMachineStatusV2,
+    E2eeMachineBootstrapReply, E2eeMachineBootstrapWorkspace, E2eeMachinePairingCompleteReply,
+    LocalE2eePrepareResponseV2, RemoteMachineCommandV2, RemoteMachineOfferV2,
+    RemoteMachineStatusV2,
 };
 use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
@@ -214,6 +215,11 @@ pub trait RemoteMachinePairingPort: Send + Sync {
     ) -> PortResult<RemoteMachineStatusV2>;
 
     /// Marks pairing complete and optionally returns inline bootstrap authorization (`e2eeMachinePairing:complete`).
+    ///
+    /// Returning `Ok` does not by itself authorize workspace activation: callers must still verify
+    /// `status` is `Admitted` | `Ready`, replay ledger history from the pinned `genesis_hash`, and
+    /// validate any inline or queried bootstrap with `verify_workspace_scope` /
+    /// `E2eeMachinePairingCompleteReply::verify_complete_authorized`.
     async fn complete(
         &self,
         workspace_id: &WorkspaceId,
@@ -221,11 +227,34 @@ pub trait RemoteMachinePairingPort: Send + Sync {
     ) -> PortResult<E2eeMachinePairingCompleteReply>;
 
     /// Queries the machine's credential-scoped authorization snapshot (`e2eeMachinePairing:bootstrap`).
+    ///
+    /// Callers MUST validate `Authorized` replies with [`E2eeMachineBootstrapReply::verify_workspace_scope`]
+    /// (exact single workspace, `user_id == expected_account_id`, matching `genesis_hash`) or call
+    /// [`Self::bootstrap_verified`] before treating the machine as joined.
     async fn bootstrap(
         &self,
         workspace_id: &WorkspaceId,
         machine_id: &MachineId,
     ) -> PortResult<E2eeMachineBootstrapReply>;
+
+    /// Queries `e2eeMachinePairing:bootstrap` and fails closed unless it authorizes the exact single
+    /// `(expected_account_id, workspace_id, expected_genesis_hash)` machine scope.
+    async fn bootstrap_verified(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_account_id: &str,
+        expected_genesis_hash: [u8; 32],
+        machine_id: &MachineId,
+    ) -> PortResult<E2eeMachineBootstrapWorkspace> {
+        let reply = self.bootstrap(workspace_id, machine_id).await?;
+        reply
+            .verify_workspace_scope(
+                Some(expected_account_id),
+                &workspace_id.0,
+                Some(expected_genesis_hash),
+            )
+            .cloned()
+    }
 }
 
 /// Vendor-neutral control-plane root port consumed by `lody-client` and `lody-daemon`.

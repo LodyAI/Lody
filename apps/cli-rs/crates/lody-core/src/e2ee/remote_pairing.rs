@@ -1203,7 +1203,7 @@ impl<'de> Deserialize<'de> for E2eeMachineBootstrapWorkspace {
         let genesis_hash =
             decode_hex_array(&take_required_str(&mut obj, "genesisHash").map_err(serde_err)?)
                 .map_err(serde_err)?;
-        reject_unknown_keys(&obj, "E2eeMachineBootstrapWorkspace").map_err(serde_err)?;
+        // Match TS `machineBootstrapWorkspaceSchema` (`z.object`, non-strict): ignore additive server fields.
         Ok(Self {
             id,
             name,
@@ -1287,8 +1287,7 @@ impl<'de> Deserialize<'de> for E2eeMachineBootstrapReply {
                     take_required_key(&mut obj, "workspaces").map_err(serde_err)?;
                 let workspaces: Vec<E2eeMachineBootstrapWorkspace> =
                     serde_json::from_value(workspaces_val).map_err(serde::de::Error::custom)?;
-                reject_unknown_keys(&obj, "E2eeMachineBootstrapAuthorizedReply")
-                    .map_err(serde_err)?;
+                // Match TS `machineBootstrapReplySchema` (`z.object`, non-strict): ignore additive server fields.
                 Ok(Self::Authorized {
                     user_id,
                     workspaces,
@@ -1296,8 +1295,6 @@ impl<'de> Deserialize<'de> for E2eeMachineBootstrapReply {
             }
             "unauthorized" => {
                 let reason = take_required_str(&mut obj, "reason").map_err(serde_err)?;
-                reject_unknown_keys(&obj, "E2eeMachineBootstrapUnauthorizedReply")
-                    .map_err(serde_err)?;
                 Ok(Self::Unauthorized { reason })
             }
             other => Err(serde::de::Error::custom(format!(
@@ -1359,6 +1356,46 @@ impl E2eeMachineBootstrapReply {
 pub struct E2eeMachinePairingCompleteReply {
     pub status: RemoteMachineStatusV2,
     pub bootstrap: Option<E2eeMachineBootstrapReply>,
+}
+
+impl E2eeMachinePairingCompleteReply {
+    /// Fail-closed check ensuring completion status (`Admitted` | `Ready`) and inline
+    /// bootstrap both bind `(expected_account_id, expected_workspace_id, expected_genesis_hash)`.
+    /// Callers must additionally verify ledger history from `expected_genesis_hash` before activation.
+    pub fn verify_complete_authorized(
+        &self,
+        expected_account_id: &str,
+        expected_workspace_id: &str,
+        expected_genesis_hash: [u8; 32],
+        expected_pairing_session_id: [u8; 16],
+    ) -> PortResult<&E2eeMachineBootstrapWorkspace> {
+        if self.status.pairing_session_id != expected_pairing_session_id {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_pairing_conflict",
+            ));
+        }
+        if !matches!(
+            self.status.status,
+            RemoteMachinePairingState::Admitted | RemoteMachinePairingState::Ready
+        ) {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "e2ee_pairing_unconfirmed",
+            ));
+        }
+        let Some(ref bootstrap) = self.bootstrap else {
+            return Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                "e2ee_pairing_bootstrap_required",
+            ));
+        };
+        bootstrap.verify_workspace_scope(
+            Some(expected_account_id),
+            expected_workspace_id,
+            Some(expected_genesis_hash),
+        )
+    }
 }
 
 impl Serialize for E2eeMachinePairingCompleteReply {
@@ -2007,7 +2044,74 @@ mod tests {
                 .is_err()
         );
 
+        let authorized_with_ext = json!({
+            "status": "authorized",
+            "userId": "acct_01JTEST",
+            "futureServerField": "ignored-like-ts-zod",
+            "workspaces": [{
+                "id": "ws_01JTEST",
+                "name": "Encrypted Workspace",
+                "slug": null,
+                "role": "member",
+                "contentMode": "e2ee",
+                "genesisHash": "21".repeat(32),
+                "futureWorkspaceExt": 42,
+            }]
+        });
+        let auth_with_ext_reply: E2eeMachineBootstrapReply =
+            serde_json::from_value(authorized_with_ext).expect("additive fields allowed");
+        assert_eq!(auth_with_ext_reply, auth_reply);
+
+        let unauth_with_ext: E2eeMachineBootstrapReply = serde_json::from_value(json!({
+            "status": "unauthorized",
+            "reason": "revoked",
+            "extra": true
+        }))
+        .expect("unauthorized reply ignores additive server fields");
+        assert_eq!(
+            unauth_with_ext,
+            E2eeMachineBootstrapReply::Unauthorized {
+                reason: "revoked".to_string()
+            }
+        );
+
+        let multi_ws_reply: E2eeMachineBootstrapReply = serde_json::from_value(json!({
+            "status": "authorized",
+            "userId": "acct_01JTEST",
+            "workspaces": [
+                {
+                    "id": "ws_01JTEST",
+                    "name": "W1",
+                    "slug": null,
+                    "role": "member",
+                    "contentMode": "e2ee",
+                    "genesisHash": "21".repeat(32),
+                },
+                {
+                    "id": "ws_02EXTRA",
+                    "name": "W2",
+                    "slug": null,
+                    "role": "member",
+                    "contentMode": "e2ee",
+                    "genesisHash": "22".repeat(32),
+                }
+            ]
+        }))
+        .expect("parse multi-workspace");
+        assert_eq!(
+            multi_ws_reply
+                .verify_workspace_scope(Some("acct_01JTEST"), "ws_01JTEST", Some([0x21u8; 32]))
+                .expect_err("machine scope requires exactly one workspace")
+                .kind,
+            PortErrorKind::Conflict
+        );
+
         for bad_boot in [
+            json!({
+                "status": "authorized",
+                "userId": "",
+                "workspaces": []
+            }),
             json!({
                 "status": "authorized",
                 "userId": "acct_01JTEST",
@@ -2032,9 +2136,7 @@ mod tests {
                 }]
             }),
             json!({
-                "status": "unauthorized",
-                "reason": "revoked",
-                "extra": true
+                "status": "unauthorized"
             }),
         ] {
             assert!(
@@ -2048,6 +2150,29 @@ mod tests {
         let complete_reply: E2eeMachinePairingCompleteReply =
             serde_json::from_value(complete_json).expect("complete reply");
         assert_eq!(complete_reply.bootstrap.as_ref(), Some(&auth_reply));
+        // Non-admitted status (`claimed`) must fail `verify_complete_authorized`.
+        assert_eq!(
+            complete_reply
+                .verify_complete_authorized(
+                    "acct_01JTEST",
+                    "ws_01JTEST",
+                    [0x21u8; 32],
+                    cmd.offer.pairing_session_id,
+                )
+                .expect_err("claimed must not satisfy verify_complete_authorized")
+                .kind,
+            PortErrorKind::Unauthorized
+        );
+        let mut ready_complete = complete_reply.clone();
+        ready_complete.status.status = RemoteMachinePairingState::Ready;
+        ready_complete
+            .verify_complete_authorized(
+                "acct_01JTEST",
+                "ws_01JTEST",
+                [0x21u8; 32],
+                cmd.offer.pairing_session_id,
+            )
+            .expect("ready + single-workspace authorized passes");
         let complete_rt: E2eeMachinePairingCompleteReply = serde_json::from_value(
             serde_json::to_value(&complete_reply).expect("serialize complete"),
         )

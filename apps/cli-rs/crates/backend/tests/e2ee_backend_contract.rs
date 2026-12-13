@@ -1640,6 +1640,7 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
     struct RemotePairingMockState {
         calls: Vec<(String, HeaderMap, Value)>,
         reject_include_bootstrap: bool,
+        multi_workspace_bootstrap: bool,
         revoked: bool,
         key_revoked_refusal_once: bool,
         gateway_502_once: bool,
@@ -1771,6 +1772,24 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
                         })),
                     );
                 }
+                let mut workspaces = vec![json!({
+                    "id": "ws_01TSVECT",
+                    "name": "TS Vector WS",
+                    "slug": null,
+                    "role": "member",
+                    "contentMode": "e2ee",
+                    "genesisHash": "aa".repeat(32)
+                })];
+                if guard.multi_workspace_bootstrap {
+                    workspaces.push(json!({
+                        "id": "ws_extra",
+                        "name": "Extra WS",
+                        "slug": null,
+                        "role": "member",
+                        "contentMode": "e2ee",
+                        "genesisHash": "bb".repeat(32)
+                    }));
+                }
                 (
                     StatusCode::OK,
                     Json(json!({
@@ -1778,14 +1797,7 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
                         "value": {
                             "status": "authorized",
                             "userId": "acct_01TSVECT",
-                            "workspaces": [{
-                                "id": "ws_01TSVECT",
-                                "name": "TS Vector WS",
-                                "slug": null,
-                                "role": "member",
-                                "contentMode": "e2ee",
-                                "genesisHash": "aa".repeat(32)
-                            }]
+                            "workspaces": workspaces
                         }
                     })),
                 )
@@ -1919,6 +1931,26 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         inline_reply.bootstrap,
         Some(E2eeMachineBootstrapReply::Authorized { .. })
     ));
+    inline_reply
+        .verify_complete_authorized(
+            "acct_01TSVECT",
+            "ws_01TSVECT",
+            cmd.offer.genesis_hash,
+            cmd.offer.pairing_session_id,
+        )
+        .expect("ready inline complete verifies single-workspace scope");
+    assert_eq!(
+        inline_reply
+            .verify_complete_authorized(
+                "acct_other",
+                "ws_01TSVECT",
+                cmd.offer.genesis_hash,
+                cmd.offer.pairing_session_id,
+            )
+            .expect_err("account mismatch must fail complete scope check")
+            .kind,
+        lody_ports::PortErrorKind::Unauthorized
+    );
 
     state.lock().reject_include_bootstrap = true;
     let legacy_reply = port
@@ -1927,7 +1959,7 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         .expect("complete legacy fallback");
     assert!(legacy_reply.bootstrap.is_none());
 
-    // 4. Bootstrap authorized and unauthorized replies.
+    // 4. Bootstrap authorized, multi-workspace conflict, and unauthorized replies.
     let machine_id = MachineId("machine/ts-é".to_string());
     let boot_ok = port
         .bootstrap(&ws, &machine_id)
@@ -1940,6 +1972,26 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
             Some(cmd.offer.genesis_hash),
         )
         .expect("authorized bootstrap workspace scope");
+    let verified_ws = port
+        .bootstrap_verified(&ws, "acct_01TSVECT", cmd.offer.genesis_hash, &machine_id)
+        .await
+        .expect("bootstrap_verified succeeds");
+    assert_eq!(verified_ws.id, "ws_01TSVECT");
+    assert_eq!(
+        port.bootstrap_verified(&ws, "acct_other", cmd.offer.genesis_hash, &machine_id)
+            .await
+            .expect_err("wrong userId must fail bootstrap_verified")
+            .kind,
+        lody_ports::PortErrorKind::Unauthorized
+    );
+
+    state.lock().multi_workspace_bootstrap = true;
+    let multi_err = port
+        .bootstrap(&ws, &machine_id)
+        .await
+        .expect_err("multi-workspace bootstrap must fail closed");
+    assert_eq!(multi_err.code, Some(ErrorCode::Conflict));
+    state.lock().multi_workspace_bootstrap = false;
 
     state.lock().revoked = true;
     let boot_revoked = port
@@ -1950,6 +2002,13 @@ async fn remote_machine_pairing_port_and_cloud_contract() {
         boot_revoked,
         E2eeMachineBootstrapReply::Unauthorized { .. }
     ));
+    assert_eq!(
+        port.bootstrap_verified(&ws, "acct_01TSVECT", cmd.offer.genesis_hash, &machine_id)
+            .await
+            .expect_err("unauthorized bootstrap must fail bootstrap_verified")
+            .kind,
+        lody_ports::PortErrorKind::Unauthorized
+    );
     let scope_err = boot_revoked
         .verify_workspace_scope(Some("acct_01TSVECT"), "ws_01TSVECT", None)
         .expect_err("unauthorized bootstrap must fail scope check");
