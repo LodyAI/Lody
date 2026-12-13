@@ -1,0 +1,1030 @@
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '../../../../../..');
+
+const sharedReq = createRequire(path.join(REPO_ROOT, 'packages/shared/package.json'));
+const clientE2eeReq = createRequire(path.join(REPO_ROOT, 'packages/client-e2ee/package.json'));
+
+const importFromRepo = (relPath: string) =>
+  import(pathToFileURL(path.join(REPO_ROOT, relPath)).href);
+const importPkg = (req: NodeRequire, specifier: string) =>
+  import(pathToFileURL(req.resolve(specifier)).href);
+
+const [
+  effectMod,
+  convexServerMod,
+  loroCrdtMod,
+  loroRepoClientMod,
+  riverrunMod,
+  cloudApiMod,
+  e2eeCoreProto,
+  e2eeCoreServices,
+  e2eeCoreNodeSqlite,
+  e2eeCoreBrowserCrypto,
+  e2eeCorePqWasm,
+  e2eeClientMod,
+  e2eeClientAccountPairing,
+  e2eeClientAccountRequester,
+  clientE2eeNetwork,
+  clientE2eeAccountPairing,
+  nativeRepoMod,
+  nativeEncryptedMod,
+  nativeDocsMod,
+] = await Promise.all([
+  importPkg(sharedReq, 'effect'),
+  importPkg(clientE2eeReq, 'convex/server'),
+  importPkg(sharedReq, 'loro-crdt'),
+  importPkg(sharedReq, '@loro-dev/loro-repo-client'),
+  importPkg(sharedReq, '@loro-dev/sqlite-riverrun'),
+  importFromRepo('packages/cloud-api/src/index.ts'),
+  importFromRepo('packages/e2ee-core/src/protocol/index.ts'),
+  importFromRepo('packages/e2ee-core/src/services/index.ts'),
+  importFromRepo('packages/e2ee-core/src/adapters/node-sqlite/index.ts'),
+  importFromRepo('packages/e2ee-core/src/adapters/browser-crypto/index.ts'),
+  importFromRepo('packages/e2ee-core/src/internal/crypto/pq-signature-wasm.ts'),
+  importFromRepo('packages/e2ee-client/src/index.ts'),
+  importFromRepo('packages/e2ee-client/src/account-pairing.ts'),
+  importFromRepo('packages/e2ee-client/src/account-requester.ts'),
+  importFromRepo('packages/client-e2ee/src/network.ts'),
+  importFromRepo('packages/client-e2ee/src/account-pairing.ts'),
+  importFromRepo('packages/shared/src/node/native-repo.ts'),
+  importFromRepo('packages/shared/src/node/native-encrypted-workspace.ts'),
+  importFromRepo('packages/shared/src/node/native-docs.ts'),
+]);
+
+const { Context, Effect, Layer, Result } = effectMod;
+const { getFunctionName } = convexServerMod;
+const { LoroDoc, LoroList, LoroMap, LoroText } = loroCrdtMod;
+const { META_ROOM } = loroRepoClientMod;
+const { startDevServer } = riverrunMod;
+const { api } = cloudApiMod;
+const {
+  Bytes,
+  accountUserId,
+  commitEpochKey,
+  prepareDeviceAdmission,
+  signDeviceCredentialBinding,
+  signGenesisRecord,
+  verifyLedger,
+  hashRecordBytes,
+  deviceIdHex,
+} = e2eeCoreProto;
+const {
+  CLIENT_IDENTITY_PURPOSES,
+  ClientApprovalEvidenceStore,
+  ClientCustodyWriter,
+  ClientIdentityOriginals,
+  ClientInstallationStore,
+  ClientKeyCustody,
+  ClientPairingOriginalStore,
+  WorkspaceScope,
+} = e2eeCoreServices;
+const {
+  sqliteDeliveryOutbox,
+  sqliteDistributionJournal,
+  sqliteEpochCandidateStore,
+  sqliteInstalledKeyStore,
+  sqliteLedgerFeedStore,
+  sqliteLedgerPinStore,
+  sqliteReceiveJournal,
+  sqliteRepairJournal,
+  sqliteSubmissionJournal,
+} = e2eeCoreNodeSqlite;
+const { importBrowserDevice } = e2eeCoreBrowserCrypto;
+const { wasmP384Key } = e2eeCorePqWasm;
+const {
+  accountPairingOffer,
+  credentialPacket,
+  makeOwnedPersonalDeviceHost,
+  makePersonalWorkspaceRuntime,
+  openLedgerSigner,
+  personalLedgerControl,
+} = e2eeClientMod;
+const { makeAccountPairing } = e2eeClientAccountPairing;
+const { makePortableAccountPairingApprover } = e2eeClientAccountRequester;
+const { makePersonalCloudNetwork } = clientE2eeNetwork;
+const { makePersonalCloudAccountPairingPorts } = clientE2eeAccountPairing;
+const { connectNativeRepo, nativeWriteOptions } = nativeRepoMod;
+const {
+  NATIVE_CONTENT_REMOTE_ID,
+  attachNativeEncryptedWorkspace,
+  nativeLocalIdentities,
+  nativePendingWipeMarker,
+} = nativeEncryptedMod;
+const { commitDocUpdates, createDocRoom } = nativeDocsMod;
+
+const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
+const unhex = (value: string): Uint8Array => new Uint8Array(Buffer.from(value, 'hex'));
+const sha256Hex = (value: Uint8Array | string): string =>
+  createHash('sha256').update(value).digest('hex');
+
+const nativeRepoHostLauncher = () => ({
+  command: process.execPath,
+  args: [
+    '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON',
+    '--experimental-strip-types',
+    '--import',
+    path.join(REPO_ROOT, 'apps/electron/scripts/node-test-ts-resolve.mjs'),
+    path.join(REPO_ROOT, 'packages/shared/tests/fixtures/native-repo-host.mjs'),
+  ],
+});
+
+function createLoopbackConvexClient(origin: string, bearerToken: string) {
+  const invoke = async (kind: 'query' | 'mutation' | 'action', ref: unknown, args: unknown) => {
+    const fnName = getFunctionName(ref as Parameters<typeof getFunctionName>[0]);
+    const resp = await fetch(`${origin}/api/${kind}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bearerToken}`,
+      },
+      body: JSON.stringify({ path: fnName, args: args ?? {} }),
+    });
+    const text = await resp.text();
+    let payload: {
+      status?: string;
+      value?: unknown;
+      errorMessage?: string;
+      errorData?: unknown;
+    };
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new Error(`convex_${kind}_${fnName}_bad_json_${resp.status}: ${text}`);
+    }
+    if (!resp.ok || payload.status !== 'success') {
+      const err = Object.assign(
+        new Error(payload.errorMessage ?? `convex ${kind} ${fnName} failed (${resp.status})`),
+        {
+          ...(payload.errorData !== undefined ? { data: payload.errorData } : {}),
+        }
+      );
+      throw err;
+    }
+    return payload.value;
+  };
+  return {
+    query: (ref: unknown, args: unknown) => invoke('query', ref, args),
+    mutation: (ref: unknown, args: unknown) => invoke('mutation', ref, args),
+    action: (ref: unknown, args: unknown) => invoke('action', ref, args),
+  };
+}
+
+function makeTestAesCustody() {
+  let kek: CryptoKey | null = null;
+  const originals = new Map<string, Uint8Array>();
+
+  const aadBytes = (installationId: string, purpose: string) =>
+    new TextEncoder().encode(`${installationId}:${purpose}`);
+
+  return (binding: { readonly installationId: string }) =>
+    Layer.mergeAll(
+      Layer.succeed(ClientKeyCustody, {
+        binding,
+        status: () => Effect.sync(() => (kek ? ('available' as const) : ('missing' as const))),
+        create: () =>
+          Effect.promise(async () => {
+            kek ??= await crypto.subtle.generateKey(
+              { name: 'AES-GCM', length: 256 },
+              false,
+              ['encrypt', 'decrypt']
+            );
+          }),
+        wrap: (purpose: string, body: Uint8Array) =>
+          Effect.promise(async () => {
+            if (!kek) throw new Error('e2ee_missing_kek');
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const ct = new Uint8Array(
+              await crypto.subtle.encrypt(
+                { name: 'AES-GCM', iv, additionalData: aadBytes(binding.installationId, purpose) },
+                kek,
+                new Uint8Array(body)
+              )
+            );
+            const blob = new Uint8Array(1 + iv.length + ct.length);
+            blob[0] = 1;
+            blob.set(iv, 1);
+            blob.set(ct, 1 + iv.length);
+            if (
+              (CLIENT_IDENTITY_PURPOSES as readonly string[]).includes(purpose) &&
+              !originals.has(purpose)
+            ) {
+              originals.set(purpose, new Uint8Array(blob));
+            }
+            return blob;
+          }),
+        unwrap: (purpose: string, blob: Uint8Array) =>
+          Effect.promise(async () => {
+            if (!kek) throw new Error('e2ee_missing_kek');
+            const iv = blob.subarray(1, 13);
+            const ct = blob.subarray(13);
+            return new Uint8Array(
+              await crypto.subtle.decrypt(
+                { name: 'AES-GCM', iv, additionalData: aadBytes(binding.installationId, purpose) },
+                kek,
+                new Uint8Array(ct)
+              )
+            );
+          }),
+        delete: () =>
+          Effect.sync(() => {
+            kek = null;
+          }),
+      }),
+      Layer.succeed(ClientIdentityOriginals, {
+        binding,
+        read: () =>
+          Effect.sync(() =>
+            [...originals.entries()].map(([purpose, blob]) => ({
+              purpose,
+              blob: new Uint8Array(blob),
+            }))
+          ),
+      })
+    );
+}
+
+function makeMemoryAccountPairingStore() {
+  const terminal = new Map<string, string>();
+  const requests: unknown[] = [];
+  const joined = new Map<string, Set<string>>();
+  const approved = new Map<string, { request: Uint8Array; requestTag: string }>();
+  const admissions = new Map<string, Record<string, unknown>>();
+  const key = (wsId: string, signingKey: string) => `${wsId}\u0000${signingKey}`;
+  return {
+    terminal: (id: string) => Effect.sync(() => terminal.get(id) ?? null),
+    settle: (id: string, _role: string, state: string) =>
+      Effect.sync(() => {
+        if (!terminal.has(id)) terminal.set(id, state);
+      }),
+    latestRequest: () => Effect.sync(() => requests.at(-1) ?? null),
+    hasRequest: (id: string) =>
+      Effect.sync(() => requests.some((item: { lookupId?: string }) => item.lookupId === id)),
+    insertRequest: (record: unknown) =>
+      Effect.sync(() => {
+        requests.push(record);
+      }),
+    joined: (id: string) => Effect.sync(() => new Set(joined.get(id) ?? [])),
+    addJoined: (id: string, wsId: string) =>
+      Effect.sync(() => void joined.set(id, new Set([...(joined.get(id) ?? []), wsId]))),
+    approvedRequest: (id: string) => Effect.sync(() => approved.get(id) ?? null),
+    putApprovedRequest: (id: string, request: Uint8Array, requestTag: string) =>
+      Effect.sync(() => {
+        if (!approved.has(id)) approved.set(id, { request, requestTag });
+      }),
+    admission: (wsId: string, signingKey: string) =>
+      Effect.sync(() => admissions.get(key(wsId, signingKey)) ?? null),
+    insertAdmission: (record: { workspaceId: string; signingKey: string }) =>
+      Effect.sync(() => {
+        admissions.set(key(record.workspaceId, record.signingKey), record);
+      }),
+    deleteAdmission: (wsId: string, signingKey: string, requestId: string) =>
+      Effect.sync(() => {
+        const cur = admissions.get(key(wsId, signingKey)) as { requestId?: string } | undefined;
+        if (cur?.requestId === requestId) admissions.delete(key(wsId, signingKey));
+      }),
+    admissionCount: (lookupId: string) =>
+      Effect.sync(
+        () => [...admissions.values()].filter((r: { lookupId?: string }) => r.lookupId === lookupId).length
+      ),
+  };
+}
+
+interface State {
+  streamsServer: { baseUrl: string; close(): Promise<void> } | null;
+  nativeConn: { client: unknown; close(): Promise<void> } | null;
+  nativeHandle: { refresh(): Promise<void>; close(): void } | null;
+  runtime: {
+    open: (...args: unknown[]) => Promise<unknown>;
+    close: (...args: unknown[]) => Promise<void>;
+    refresh: (...args: unknown[]) => Promise<unknown>;
+    ledgerView: (id: string) => Promise<{ status: unknown; recordsHex: string[] }>;
+    contentStreamsToken: (id: string, rejected?: string) => Promise<{
+      token: string;
+      bucketId: string;
+      gatewayBaseUrl: string;
+      expiresIn: number;
+    }>;
+    accountApproval: () => Promise<unknown>;
+  } | null;
+  accountPairing: {
+    inspectAccountPairing: (code: string) => Promise<{
+      requestId: string;
+      workspaces: { workspaceId: string; name: string }[];
+    } | null>;
+    approveAccountPairing: (opts: {
+      pairingString: string;
+      requestId: string;
+      workspaceIds: string[];
+    }) => Promise<unknown>;
+  } | null;
+  workspaceId: string;
+  genesisHash: string;
+  accountId: string;
+  tsDeviceId: string;
+  tsSigningPublicKey: string;
+  fatalErrors: string[];
+  closeAll: (() => Promise<void>) | null;
+}
+
+const state: State = {
+  streamsServer: null,
+  nativeConn: null,
+  nativeHandle: null,
+  runtime: null,
+  accountPairing: null,
+  workspaceId: '',
+  genesisHash: '',
+  accountId: '',
+  tsDeviceId: '',
+  tsSigningPublicKey: '',
+  fatalErrors: [],
+  closeAll: null,
+};
+
+async function handleInit(params: {
+  tempDir: string;
+  convexOrigin: string;
+  bearerToken: string;
+  accountId: string;
+  workspaceId: string;
+  workspaceName: string;
+  bucketId: string;
+}) {
+  const { tempDir, convexOrigin, bearerToken, accountId, workspaceId, workspaceName, bucketId } =
+    params;
+
+  const sqliteDir = path.join(tempDir, 'ts-e2ee-sqlite');
+  const repoDir = path.join(tempDir, 'ts-native-repo');
+  const riverrunDir = path.join(tempDir, 'ts-riverrun');
+  await fs.mkdir(sqliteDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(repoDir, { recursive: true, mode: 0o700 });
+  await fs.mkdir(riverrunDir, { recursive: true, mode: 0o700 });
+
+  const streamsServer = await startDevServer({
+    host: '127.0.0.1',
+    port: 0,
+    dbPath: path.join(riverrunDir, 'riverrun.sqlite'),
+    protocol: 'http1',
+  });
+  state.streamsServer = streamsServer;
+  const bucketResp = await fetch(`${streamsServer.baseUrl}/ds/${bucketId}`, { method: 'PUT' });
+  if (!bucketResp.ok && bucketResp.status !== 204 && bucketResp.status !== 409) {
+    throw new Error(`failed to create Durable Streams bucket ${bucketId}: ${bucketResp.status}`);
+  }
+
+  const signatureSeed = randomBytes(32);
+  const signingPrivate = randomBytes(32);
+  const encryptionPrivate = randomBytes(32);
+  const epoch0Key = randomBytes(32);
+  const credentialBytes = randomBytes(32);
+  const membershipIdBytes = randomBytes(16);
+
+  const userId = Result.getOrThrow(accountUserId(accountId));
+  const browserDevice = await Effect.runPromise(
+    importBrowserDevice({
+      signingPrivate,
+      encryptionPrivate,
+    })
+  );
+  const ledgerSigner = await Effect.runPromise(openLedgerSigner(signatureSeed, browserDevice));
+  const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
+  const signedGenesis = await Effect.runPromise(
+    signGenesisRecord({
+      signer: ledgerSigner,
+      initialKey: Result.getOrThrow(Bytes.epochKey(epoch0Key)),
+      userId,
+      membershipId: Result.getOrThrow(Bytes.membershipId(membershipIdBytes)),
+    })
+  );
+
+  const genesis = signedGenesis.genesis;
+  const genesisHash = hex(genesis.toBytes());
+  const genesisRecordHex = hex(signedGenesis.record);
+  const membershipIdHex = hex(membershipIdBytes);
+  const tsDeviceId = hex(deviceId.toBytes());
+  const tsSigningPublicKey = hex(browserDevice.publicKey.toBytes());
+  const credentialHex = hex(credentialBytes);
+  const credentialHash = sha256Hex(credentialBytes);
+
+  const convexClient = createLoopbackConvexClient(convexOrigin, bearerToken);
+  const createReply = (await convexClient.action(api.e2eeWorkspaces.create, {
+    workspaceId,
+    name: workspaceName,
+    slug: workspaceId,
+    requestId: `create-${workspaceId}`,
+    genesisRecordHex,
+    genesisHash,
+    membershipId: membershipIdHex,
+    deviceId: tsDeviceId,
+    credentialHash,
+  })) as { workspaceId: string; genesisHash: string };
+
+  if (createReply.workspaceId !== workspaceId || createReply.genesisHash !== genesisHash) {
+    throw new Error('loopback e2eeWorkspaces:create returned mismatched binding');
+  }
+
+  const scopeBinding = {
+    accountId,
+    workspaceId,
+    genesis,
+    device: browserDevice.publicKey,
+    deviceId,
+    installationId: sha256Hex(`lody-e2ee/interop/v1\0${accountId}\0${workspaceId}`),
+  };
+
+  const offer = accountPairingOffer(
+    { workspaceId, genesis },
+    { genesisRecordHex, membershipId: membershipIdHex }
+  );
+
+  const aesCustody = makeTestAesCustody();
+  const wsScopeLayer = Layer.succeed(WorkspaceScope, { genesis });
+  const keyStoresLayer = Layer.mergeAll(
+    sqliteInstalledKeyStore({ path: path.join(sqliteDir, 'installed-keys.sqlite'), mode: 'create-or-open' }),
+    sqliteReceiveJournal({ path: path.join(sqliteDir, 'receive.sqlite'), mode: 'create-or-open' }),
+    sqliteRepairJournal({ path: path.join(sqliteDir, 'repair.sqlite'), mode: 'create-or-open' }),
+    sqliteDistributionJournal({ path: path.join(sqliteDir, 'distribution.sqlite'), mode: 'create-or-open' }),
+    sqliteDeliveryOutbox({ path: path.join(sqliteDir, 'outbox.sqlite'), mode: 'create-or-open' }),
+    sqliteEpochCandidateStore({ path: path.join(sqliteDir, 'epoch-candidates.sqlite'), mode: 'create-or-open' })
+  );
+
+  let currentInstallation: Record<string, unknown> | null = null;
+  const retiredInstallations: Record<string, unknown>[] = [];
+  const installationStoreLayer = Layer.succeed(ClientInstallationStore, {
+    scope: { accountId, workspaceId, genesis },
+    read: () => Effect.sync(() => currentInstallation),
+    readRetired: (b: { installationId: string; device: { equals(x: unknown): boolean } }) =>
+      Effect.sync(
+        () =>
+          retiredInstallations.find(
+            (row: { binding: { installationId: string; device: unknown } }) =>
+              row.binding.installationId === b.installationId && row.binding.device.equals(b.device)
+          ) ?? null
+      ),
+    compareAndSet: (expected: number | null, next: Record<string, unknown>) =>
+      Effect.sync(() => {
+        const curRev = (currentInstallation as { revision?: number } | null)?.revision ?? null;
+        if (curRev !== expected) throw new Error('installation_cas_conflict');
+        currentInstallation = next;
+      }),
+    replace: (expected: number, next: Record<string, unknown>) =>
+      Effect.sync(() => {
+        const curRev = (currentInstallation as { revision?: number } | null)?.revision;
+        if (curRev !== expected || !currentInstallation) throw new Error('installation_cas_conflict');
+        retiredInstallations.push({ ...currentInstallation, phase: 'retired' });
+        currentInstallation = next;
+      }),
+  });
+
+  const writerLayer = Layer.succeed(ClientCustodyWriter, {
+    scope: { accountId, workspaceId, genesis },
+    run: (work: unknown) => work,
+  });
+
+  const pairingOriginals = new Map<string, { key: unknown; value: unknown }>();
+  const pairingKeyStr = (k: {
+    accountId: string;
+    workspaceId: string;
+    pairingSessionId: string;
+    purpose: string;
+  }) => `${k.accountId}:${k.workspaceId}:${k.pairingSessionId}:${k.purpose}`;
+  const pairingOrigLayer = Layer.succeed(ClientPairingOriginalStore, {
+    load: (k: Parameters<typeof pairingKeyStr>[0]) =>
+      Effect.sync(() => pairingOriginals.get(pairingKeyStr(k))?.value ?? null),
+    compareAndSet: (
+      k: Parameters<typeof pairingKeyStr>[0],
+      expectedRev: number | null,
+      next: { revision: number; original: Uint8Array; receipt: Uint8Array | null }
+    ) =>
+      Effect.sync(() => {
+        const id = pairingKeyStr(k);
+        const cur = (pairingOriginals.get(id)?.value as { revision?: number } | undefined) ?? null;
+        if ((cur?.revision ?? null) !== expectedRev) throw new Error('pairing_orig_cas_conflict');
+        pairingOriginals.set(id, { key: k, value: next });
+      }),
+    list: () => Effect.sync(() => ({ entries: [...pairingOriginals.values()], next: null })),
+  });
+
+  const evidencePages = new Map<string, readonly Uint8Array[]>();
+  const localRecords: Uint8Array[] = [signedGenesis.record];
+
+  const network = makePersonalCloudNetwork({
+    client: convexClient,
+    currentAccount: () => Effect.succeed(accountId),
+    scope: { accountId, workspaceId, genesis },
+  });
+
+  const baseSqliteStores = Layer.mergeAll(
+    sqliteLedgerFeedStore({ path: path.join(sqliteDir, 'ledger-feed.sqlite'), mode: 'create-or-open' }),
+    sqliteLedgerPinStore({ path: path.join(sqliteDir, 'ledger-pin.sqlite'), mode: 'create-or-open' }),
+    sqliteSubmissionJournal({ path: path.join(sqliteDir, 'submissions.sqlite') })
+  );
+
+  // Prepare the initial installation, credential packet, pairing original, and sealed epoch 0 key.
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const storesLayer = Layer.mergeAll(installationStoreLayer, writerLayer, pairingOrigLayer);
+        const storesCtx = yield* Layer.build(storesLayer);
+        const custodyCtx = yield* Layer.build(
+          aesCustody(scopeBinding).pipe(Layer.provide(Layer.succeedContext(storesCtx)))
+        );
+        const custody = Context.get(custodyCtx, ClientKeyCustody);
+        yield* custody.create();
+        const packet = yield* Effect.fromResult(
+          credentialPacket(scopeBinding, offer, credentialBytes)
+        );
+        const wrapped = [
+          {
+            purpose: 'signature-seed',
+            blob: yield* custody.wrap('signature-seed', signatureSeed),
+          },
+          {
+            purpose: 'transport-private-key',
+            blob: yield* custody.wrap('transport-private-key', signingPrivate),
+          },
+          {
+            purpose: 'encryption-private-key',
+            blob: yield* custody.wrap('encryption-private-key', encryptionPrivate),
+          },
+          {
+            purpose: 'device-credential',
+            blob: yield* custody.wrap('device-credential', packet),
+          },
+        ];
+        const installations = Context.get(storesCtx, ClientInstallationStore);
+        yield* installations.compareAndSet(null, {
+          binding: scopeBinding,
+          revision: 0,
+          phase: 'ready',
+          wrapped,
+        });
+
+        const proof = yield* prepareDeviceAdmission({
+          genesis,
+          membershipId: Result.getOrThrow(Bytes.membershipId(membershipIdBytes)),
+          kind: 'personal',
+          signer: ledgerSigner,
+        });
+        const bound = yield* signDeviceCredentialBinding({
+          genesis,
+          pairingSessionId: unhex(offer.pairingSessionId),
+          credentialHash: unhex(credentialHash),
+          signer: ledgerSigner,
+        });
+        const requestHex = hex(
+          new TextEncoder().encode(
+            JSON.stringify({
+              ...offer,
+              deviceId: tsDeviceId,
+              signingPublicKey: tsSigningPublicKey,
+              encryptionPublicKey: hex(browserDevice.enc.toBytes()),
+              credentialHash,
+              possessionEvidence: hex(proof.evidence),
+              bindingSignature: hex(bound),
+              protection: 'web-crypto',
+            })
+          )
+        );
+        const pairings = Context.get(storesCtx, ClientPairingOriginalStore);
+        yield* pairings.compareAndSet(
+          {
+            ...scopeBinding,
+            pairingSessionId: offer.pairingSessionId,
+            purpose: 'request',
+          },
+          null,
+          {
+            revision: 1,
+            original: new TextEncoder().encode(
+              JSON.stringify({
+                version: 1,
+                binding: {
+                  accountId,
+                  workspaceId,
+                  genesis: genesisHash,
+                  device: tsSigningPublicKey,
+                  deviceId: tsDeviceId,
+                  installationId: scopeBinding.installationId,
+                },
+                offer,
+                requestHex,
+                replacing: null,
+              })
+            ),
+            receipt: null,
+          }
+        );
+
+        const purpose = new TextEncoder().encode('lody-e2ee/local-epoch-key/v1\0');
+        const commitment = Result.getOrThrow(
+          commitEpochKey(genesis, 0, Result.getOrThrow(Bytes.epochKey(epoch0Key)))
+        );
+        const body = new Uint8Array(purpose.length + 32 + 32 + 4 + 32 + 32);
+        body.set(purpose);
+        body.set(genesis.toBytes(), purpose.length);
+        body.set(browserDevice.publicKey.toBytes(), purpose.length + 32);
+        new DataView(body.buffer).setUint32(purpose.length + 64, 0);
+        body.set(commitment.toBytes(), purpose.length + 68);
+        body.set(epoch0Key, purpose.length + 100);
+        const epochBlob = yield* custody.wrap('installed-epoch-key', body);
+        body.fill(0);
+
+        const initialKeyStoreLayer = sqliteInstalledKeyStore({
+          path: path.join(sqliteDir, 'installed-keys.sqlite'),
+          mode: 'create-or-open',
+        }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              wsScopeLayer,
+              Layer.succeed(e2eeCoreServices.DeviceIdentity, {
+                signer: browserDevice,
+                ledgerSigner,
+                encryptionKeyPair: browserDevice.encryption,
+              })
+            )
+          )
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const keyCtx = yield* Layer.build(initialKeyStoreLayer);
+            const installedKeyStore = Context.get(keyCtx, e2eeCoreServices.InstalledKeyStore);
+            yield* installedKeyStore.insertIfAbsent(0, epochBlob);
+          })
+        );
+      })
+    )
+  );
+
+  const platformLayer = Layer.succeed(e2eeClientMod.PersonalHostPlatform, {
+    scope: { accountId, workspaceId, genesis },
+    protection: 'web-crypto',
+    custody: (b: { readonly installationId: string }) => aesCustody(b),
+    control: (_b: unknown, credentialBytesArg: Uint8Array, approval: unknown) => {
+      const ledgerPorts = network.ledger(hex(credentialBytesArg));
+      return personalLedgerControl({ approval }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            wsScopeLayer,
+            baseSqliteStores,
+            Layer.succeed(e2eeCoreServices.LedgerFeedSource, ledgerPorts.feed),
+            Layer.succeed(e2eeCoreServices.LedgerLog, ledgerPorts.log)
+          )
+        )
+      );
+    },
+    keys: (_b: unknown, credArg: Uint8Array) => {
+      const credHexArg = hex(credArg);
+      return Layer.mergeAll(
+        keyStoresLayer,
+        Layer.succeed(e2eeCoreServices.KeyMailbox, network.mailbox(credHexArg)),
+        Layer.succeed(e2eeCoreServices.EpochStagingStore, network.staging(credHexArg)),
+        Layer.succeed(e2eeCoreServices.EpochPublicationSource, {
+          current: () =>
+            Effect.tryPromise(() => network.allHistory(credHexArg).then((p: unknown) => p)).pipe(
+              Effect.map(() => localRecords[0]!)
+            ),
+        })
+      );
+    },
+    evidence: () =>
+      Layer.succeed(ClientApprovalEvidenceStore, {
+        load: (sessionId: string) => Effect.sync(() => evidencePages.get(sessionId) ?? null),
+        retain: (sessionId: string, pages: readonly Uint8Array[]) =>
+          Effect.sync(() => {
+            const copy = pages.map((page) => new Uint8Array(page));
+            evidencePages.set(sessionId, copy);
+            return copy;
+          }),
+      }),
+    contentToken: (_binding: unknown, credArg: Uint8Array, req: { rejectedToken?: string }) =>
+      network.contentToken(hex(credArg), req),
+  });
+
+  const remoteLayer = Layer.succeed(e2eeClientMod.PersonalHostRemote, {
+    accountId,
+    exchange: network.remote.exchange,
+    joinSource: network.remote.joinSource,
+  });
+
+  const hostPorts = Layer.mergeAll(
+    platformLayer,
+    remoteLayer,
+    installationStoreLayer,
+    writerLayer,
+    pairingOrigLayer
+  );
+
+  // Accept the workspace history into the host once before opening the workspace runtime.
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const host = yield* makeOwnedPersonalDeviceHost(hostPorts);
+        yield* host.acceptAccountHistory({
+          genesisRecordHex,
+          membershipId: membershipIdHex,
+          pages: [
+            {
+              workspaceId,
+              genesisHash,
+              checkpoint: { length: 1, headHash: genesisHash },
+              startIndex: 0,
+              recordsHex: [genesisRecordHex],
+              position: 'genesis',
+              nextCursor: null,
+            },
+          ],
+        });
+        yield* host.close();
+      })
+    )
+  );
+
+  const runtimeScope = Effect.runSync(effectMod.Scope.make());
+  const runtime = await Effect.runPromise(
+    makePersonalWorkspaceRuntime({
+      accountId,
+      workspaceId,
+      genesisHash,
+      ports: hostPorts,
+      retainedOffer: () => Effect.succeed(offer),
+      account: () => Effect.succeed({ userId: accountId, source: 'network' as const }),
+      ledgerRecords: () =>
+        Effect.sync(() => localRecords.map((record, position) => ({ position, record }))),
+      run: (program: unknown) => Effect.runPromise(program as never),
+    }).pipe(effectMod.Scope.provide(runtimeScope))
+  );
+  state.runtime = runtime as State['runtime'];
+  await state.runtime!.open(workspaceId, undefined, accountId, 'ts-approver');
+
+  const pairingPorts = makePersonalCloudAccountPairingPorts({
+    client: convexClient,
+    currentAccount: () => Effect.succeed(accountId),
+  });
+  const approverWorkspaces = makePortableAccountPairingApprover({
+    workspaces: () => [{ workspaceId, name: workspaceName, genesisHash }],
+    session: (wsId: string) =>
+      wsId === workspaceId
+        ? Effect.tryPromise(() => state.runtime!.accountApproval() as Promise<never>)
+        : Effect.succeed(null),
+    appendRecord: (req: unknown) => Effect.tryPromise(() => pairingPorts.appendRecord(req)),
+    historyBatch: (items: unknown) => Effect.tryPromise(() => pairingPorts.historyBatch(items)),
+    appendRecordsBatch: (items: unknown) =>
+      Effect.tryPromise(() => pairingPorts.appendRecordsBatch(items)),
+  });
+  state.accountPairing = makeAccountPairing({
+    store: makeMemoryAccountPairingStore(),
+    now: () => Date.now(),
+    account: accountId,
+    deviceName: 'TS Creator Device',
+    relay: pairingPorts.relay,
+    approverWorkspaces,
+    requesterWorkspaces: () => Effect.succeed([]),
+  });
+
+  // Connect TS native repo engine and attach the encrypted workspace backed by @loro-dev/sqlite-riverrun.
+  const nativeConn = await connectNativeRepo({ launcher: nativeRepoHostLauncher, dataDir: repoDir });
+  state.nativeConn = nativeConn;
+  const repoClient = nativeConn.client as {
+    keyringConfigure: (ws: string, genesisBytes: Uint8Array, opts: { contentVersion: number }) => Promise<void>;
+    keyringAdmitDevices: (ws: string, devices: { deviceId: Uint8Array; publicKey: Uint8Array }[]) => Promise<void>;
+    keyringInstallEpoch: (ws: string, epoch: number, key: Uint8Array) => Promise<void>;
+    keyringSetDeviceSigner: (ws: string, writer: string, devId: Uint8Array, pkcs8: Uint8Array) => Promise<void>;
+    keyringSetSealEpoch: (ws: string, epoch: number) => Promise<void>;
+    flockBatch: (ws: string, room: unknown, ops: unknown[], opts: unknown) => Promise<unknown>;
+    syncNamespace: (ws: string, remoteId: string) => Promise<{ blockedRooms: number; pushedFrames: number }>;
+  };
+
+  const p384DeviceKey = wasmP384Key(signatureSeed, 'device');
+  if (!p384DeviceKey) {
+    throw new Error('e2ee_wasm_p384_device_key_unavailable');
+  }
+  const writer = `personal:${tsSigningPublicKey}`;
+  const nativeHandle = await attachNativeEncryptedWorkspace({
+    client: nativeConn.client,
+    workspaceId,
+    genesisHash,
+    writer,
+    contentToken: (rejectedToken?: string) => state.runtime!.contentStreamsToken(workspaceId, rejectedToken),
+    syncKeyring: async () => {
+      const lv = await state.runtime!.ledgerView(workspaceId);
+      const records = lv.recordsHex.map(unhex);
+      const view = Result.getOrThrow(
+        verifyLedger({
+          anchor: genesis,
+          records,
+          checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+        })
+      );
+      const ledgerState = view.inspectState();
+      const admittedDevices = [...ledgerState.devices.values()].map((entry: {
+        deviceId: { toBytes(): Uint8Array };
+        signingPublicKey: Uint8Array;
+      }) => ({
+        deviceId: entry.deviceId.toBytes(),
+        publicKey: new Uint8Array(entry.signingPublicKey),
+      }));
+      await repoClient.keyringConfigure(workspaceId, genesis.toBytes(), { contentVersion: 1 });
+      await repoClient.keyringAdmitDevices(workspaceId, admittedDevices);
+      await repoClient.keyringInstallEpoch(workspaceId, 0, epoch0Key);
+      await repoClient.keyringSetDeviceSigner(workspaceId, writer, deviceId.toBytes(), p384DeviceKey.pkcs8);
+      await repoClient.keyringSetSealEpoch(workspaceId, 0);
+      return { mayWrite: true };
+    },
+    onInstallFailure: (error: unknown) => {
+      state.fatalErrors.push(
+        `install: ${error instanceof Error ? error.message : String(error)}`
+      );
+    },
+    onRemoteConfigureFailure: (error: unknown) => {
+      state.fatalErrors.push(
+        `remoteConfigure: ${error instanceof Error ? error.message : String(error)}`
+      );
+    },
+    pendingWipe: nativePendingWipeMarker(repoDir, workspaceId),
+    identities: nativeLocalIdentities(repoDir, workspaceId),
+    webSocket: false,
+  });
+  if (state.fatalErrors.length > 0) {
+    throw new Error(`TS native encrypted workspace attach failed: ${state.fatalErrors.join('; ')}`);
+  }
+  state.nativeHandle = nativeHandle;
+
+  state.workspaceId = workspaceId;
+  state.genesisHash = genesisHash;
+  state.accountId = accountId;
+  state.tsDeviceId = tsDeviceId;
+  state.tsSigningPublicKey = tsSigningPublicKey;
+  state.closeAll = async () => {
+    nativeHandle.close();
+    await nativeConn.close().catch(() => {});
+    await state.runtime?.close(workspaceId, accountId, 'ts-approver').catch(() => {});
+    await streamsServer.close().catch(() => {});
+    signatureSeed.fill(0);
+    signingPrivate.fill(0);
+    encryptionPrivate.fill(0);
+    epoch0Key.fill(0);
+    credentialBytes.fill(0);
+  };
+
+  return {
+    workspaceId,
+    genesisHash,
+    memberId: membershipIdHex,
+    userIdHex: hex(userId.toBytes()),
+    tsDeviceId,
+    tsSigningPublicKey,
+    streamsBaseUrl: streamsServer.baseUrl,
+    bucketId,
+  };
+}
+
+async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
+  if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
+  const preview = await state.accountPairing.inspectAccountPairing(params.pairingCode);
+  if (!preview) throw new Error('inspectAccountPairing returned null');
+  if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
+    throw new Error(`pairing preview missing workspace ${params.workspaceId}`);
+  }
+  const approval = await state.accountPairing.approveAccountPairing({
+    pairingString: params.pairingCode,
+    requestId: preview.requestId,
+    workspaceIds: [params.workspaceId],
+  });
+  await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
+  await state.nativeHandle?.refresh();
+  return {
+    requestId: preview.requestId,
+    approval,
+  };
+}
+
+async function handleVerifyLedger(params: { workspaceId: string; expectedRustDeviceId: string }) {
+  if (!state.runtime) throw new Error('peer not initialized');
+  await state.runtime.refresh(params.workspaceId);
+  const lv = await state.runtime.ledgerView(params.workspaceId);
+  const genesis = Result.getOrThrow(Bytes.genesisHash(unhex(state.genesisHash)));
+  const records = lv.recordsHex.map(unhex);
+  const view = Result.getOrThrow(
+    verifyLedger({
+      anchor: genesis,
+      records,
+      checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
+    })
+  );
+  const activeDeviceIds = [...view.inspectState().devices.values()].map((d: { deviceId: unknown }) =>
+    deviceIdHex(d.deviceId)
+  );
+  if (!activeDeviceIds.includes(state.tsDeviceId)) {
+    throw new Error(`TS device ${state.tsDeviceId} missing from TS verified ledger`);
+  }
+  if (!activeDeviceIds.includes(params.expectedRustDeviceId)) {
+    throw new Error(`Rust device ${params.expectedRustDeviceId} missing from TS verified ledger`);
+  }
+  return {
+    recordCount: records.length,
+    activeDeviceIds,
+  };
+}
+
+async function handlePublishDoc(params: {
+  workspaceId: string;
+  sessionId: string;
+  title: string;
+  messageText: string;
+}) {
+  if (!state.nativeConn) throw new Error('native connection not initialized');
+  const repoClient = state.nativeConn.client as {
+    flockBatch: (ws: string, room: unknown, ops: unknown[], opts: unknown) => Promise<unknown>;
+    syncNamespace: (ws: string, remoteId: string) => Promise<{ blockedRooms: number; pushedFrames: number }>;
+  };
+  const { workspaceId, sessionId, title, messageText } = params;
+  const roomId = `session-${sessionId}`;
+
+  await repoClient.flockBatch(
+    workspaceId,
+    META_ROOM,
+    [
+      { op: 'put', key: ['e', roomId], value: true },
+      { op: 'put', key: ['m', roomId, 'id'], value: sessionId },
+      { op: 'put', key: ['m', roomId, 'title'], value: title },
+    ],
+    nativeWriteOptions(repoClient, workspaceId)
+  );
+
+  await createDocRoom(repoClient, workspaceId, roomId);
+  const doc = new LoroDoc();
+  const sessionMap = doc.getMap('session');
+  sessionMap.set('id', sessionId);
+  sessionMap.set('note', messageText);
+  const history = doc.getList('history');
+  const turn = history.pushContainer(new LoroMap());
+  turn.set('id', 'u_ts_1');
+  turn.set('role', 'user');
+  turn.set('timestamp', '2026-12-13T00:00:00.000Z');
+  const items = turn.setContainer('items', new LoroList());
+  const textItem = items.pushContainer(new LoroMap());
+  textItem.set('type', 'text');
+  const text = textItem.setContainer('text', new LoroText());
+  text.insert(0, messageText);
+  doc.commit();
+
+  await commitDocUpdates(repoClient, workspaceId, roomId, [doc.export({ mode: 'update' })]);
+  if (state.fatalErrors.length > 0) {
+    throw new Error(`TS native encrypted workspace failed: ${state.fatalErrors.join('; ')}`);
+  }
+  const report = await repoClient.syncNamespace(workspaceId, NATIVE_CONTENT_REMOTE_ID);
+  if (state.fatalErrors.length > 0) {
+    throw new Error(`TS native encrypted workspace failed: ${state.fatalErrors.join('; ')}`);
+  }
+  if (report.blockedRooms !== 0) {
+    throw new Error(`TS encrypted sync left blockedRooms=${report.blockedRooms}`);
+  }
+  return {
+    sessionId,
+    roomId,
+    pushedFrames: report.pushedFrames,
+  };
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+for await (const line of rl) {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+  let req: { id: number; op: string; params?: Record<string, unknown> };
+  try {
+    req = JSON.parse(trimmed);
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ id: 0, ok: false, error: String(err) }) + '\n');
+    continue;
+  }
+  try {
+    let result: unknown;
+    if (req.op === 'init') result = await handleInit(req.params as Parameters<typeof handleInit>[0]);
+    else if (req.op === 'approve_pairing')
+      result = await handleApprovePairing(req.params as Parameters<typeof handleApprovePairing>[0]);
+    else if (req.op === 'verify_ledger')
+      result = await handleVerifyLedger(req.params as Parameters<typeof handleVerifyLedger>[0]);
+    else if (req.op === 'publish_doc')
+      result = await handlePublishDoc(req.params as Parameters<typeof handlePublishDoc>[0]);
+    else if (req.op === 'shutdown') {
+      await state.closeAll?.();
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result: { stopped: true } }) + '\n');
+      process.exit(0);
+    } else {
+      throw new Error(`unknown op: ${req.op}`);
+    }
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\n');
+  } catch (err) {
+    const message = err instanceof Error ? err.stack || err.message : String(err);
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: message }) + '\n');
+  }
+}
