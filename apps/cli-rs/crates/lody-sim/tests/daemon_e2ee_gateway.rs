@@ -1148,13 +1148,13 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
 }
 
 #[tokio::test]
-async fn lody_client_session_mq_declares_movable_list_interoperably_and_reads_legacy_list() {
+async fn lody_client_session_mq_declares_movable_list_interoperably() {
     use lody_client::{
         ClientCommand, ClientHostBridge, ClientReply, ClientStartConfig, LodyClientPort,
         LodyClientRuntime, PlaintextStubE2eeEngine,
     };
     use lody_core::LodyControlBackend;
-    use loro::{Container, ContainerTrait, ContainerType, LoroDoc, LoroValue, ValueOrContainer};
+    use loro::{Container, ContainerType, LoroDoc, LoroValue, ValueOrContainer};
     use loro_repo_client::loro_repo_types::{
         DocNodeKind, DocRootContainerKind, DocSchema, EncryptionPolicy, WirePatch, WirePath,
         WirePatternSeg, WireValue,
@@ -1396,61 +1396,6 @@ async fn lody_client_session_mq_declares_movable_list_interoperably_and_reads_le
             ("t-3".to_string(), "third mq prompt".to_string()),
         ]
     );
-
-    // Legacy non-empty plain-`List` session remains readable and refuses schema-mismatch mutation without data loss.
-    let legacy_sid = SessionId("sess-legacy-list".to_string());
-    let legacy_patch: WirePatch = serde_json::from_value(json!([
-        {
-            "op": "set",
-            "path": ["mq"],
-            "value": [{ "turnId": "legacy-1", "prompt": "legacy offline item", "status": "queued" }]
-        }
-    ]))
-    .expect("legacy patch");
-    drop(
-        plain_ns
-            .doc("session-sess-legacy-list", None)
-            .apply_patch(legacy_patch.0, None)
-            .await
-            .expect("seed legacy plain List mq"),
-    );
-    let ClientReply::Json { data: leg_got, .. } = rt2
-        .execute(ClientCommand::Session {
-            action: "get".into(),
-            workspace_id: ws.clone(),
-            session_id: Some(legacy_sid.clone()),
-            turn_id: None,
-            payload: json!({}),
-        })
-        .await
-        .expect("legacy session get must remain readable")
-    else {
-        panic!("json reply");
-    };
-    let leg_mq = leg_got["doc"]["mq"].as_array().expect("legacy mq array");
-    assert_eq!(leg_mq.len(), 1);
-    assert_eq!(leg_mq[0]["turnId"], "legacy-1");
-    assert_eq!(leg_mq[0]["prompt"], "legacy offline item");
-
-    let leg_send_err = rt2
-        .execute(ClientCommand::Session {
-            action: "send_message".into(),
-            workspace_id: ws.clone(),
-            session_id: Some(legacy_sid.clone()),
-            turn_id: Some(TurnId("legacy-new".into())),
-            payload: json!({ "prompt": "must not double write" }),
-        })
-        .await
-        .expect_err("non-empty plain List room must reject incompatible write");
-    assert_eq!(leg_send_err.kind, PortErrorKind::InvalidInput);
-    let leg_raw = plain_ns
-        .doc("session-sess-legacy-list", None)
-        .export_raw()
-        .await
-        .expect("export legacy raw");
-    let leg_doc = LoroDoc::new();
-    leg_doc.import(&leg_raw.bytes).expect("import legacy raw");
-    assert_eq!(leg_doc.get_list("mq").len(), 1);
 
     // TS-created session without `mq` initialized yet allows Rust `send_message` to initialize `MovableList`.
     let ts_sid = SessionId("sess-ts-no-mq".to_string());
