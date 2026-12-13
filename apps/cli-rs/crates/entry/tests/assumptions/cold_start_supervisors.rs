@@ -229,14 +229,63 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
                 "userTurnId": "turn-prep-seed-1",
                 "acpSessionConfig": {
                     "cliType": "custom",
-                    "command": acp_bin,
-                    "args": [&prep_event_log],
+                    "customAcp": {
+                        "command": acp_bin,
+                        "args": [&prep_event_log],
+                    },
+                    "prompt": "[SCRIPTED:REPLY:seeded]"
                 },
-                "prompt": "[SCRIPTED:REPLY:seeded]"
             })),
         )
         .unwrap();
         assert_eq!(sc_code, 200, "{sc_body}");
+        let prep_settled_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let prompt_ends = fs::read_to_string(&prep_event_log)
+                .ok()
+                .map(|raw| {
+                    raw.lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .filter(|e| e.get("event").and_then(Value::as_str) == Some("prompt-end"))
+                        .count()
+                })
+                .unwrap_or(0);
+            let handled = if prompt_ends >= 1 {
+                let (h_code, h_body) = send_unix_http(
+                    Path::new(&prep_meta.control_socket_path),
+                    "POST",
+                    "/session-control",
+                    prep_tok,
+                    Some(&json!({
+                        "type": "session/history",
+                        "workspaceId": ws_active,
+                        "sessionId": "00000000-0000-4000-8000-00000000d239",
+                    })),
+                )
+                .unwrap();
+                h_code == 200
+                    && serde_json::from_str::<Value>(&h_body)
+                        .ok()
+                        .and_then(|v| {
+                            v["responses"][0]["items"].as_array().map(|items| {
+                                items.iter().any(|item| {
+                                    item["id"] == "turn-prep-seed-1" && item["status"] == "handled"
+                                })
+                            })
+                        })
+                        .unwrap_or(false)
+            } else {
+                false
+            };
+            if handled {
+                break;
+            }
+            assert!(
+                Instant::now() < prep_settled_deadline,
+                "prep session turn-prep-seed-1 did not finish before snapshot shutdown"
+            );
+            std::thread::yield_now();
+        }
         let (sd_code, sd_body) = send_unix_http(
             Path::new(&prep_meta.control_socket_path),
             "POST",
@@ -249,10 +298,120 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         let _ = prep_child.wait();
     }
 
+    let prep_prompt_ends_before = fs::read_to_string(&prep_event_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e.get("event").and_then(Value::as_str) == Some("prompt-end"))
+        .count();
+    assert_eq!(prep_prompt_ends_before, 1);
+
+    let seed_ts_receipt_with_turn = |ws_id: &str,
+                                     owner: &str,
+                                     rcpt_id: &str,
+                                     target_sid: &str,
+                                     turn_id: &str| {
+        let path = hex_sha256(ws_id);
+        let conn = Connection::open(&path).unwrap();
+        let now_old = 1_000i64;
+        let rcpt = json!({
+            "id": rcpt_id,
+            "deliveryId": format!("del_{rcpt_id}"),
+            "state": "submitting",
+            "reason": "automation begin",
+            "rule": {
+                "id": format!("rule_{rcpt_id}"),
+                "revision": 1,
+                "ownerUserId": owner,
+                "scope": { "workspaceId": ws_id, "sessionId": target_sid }
+            },
+            "event": {
+                "id": format!("ev_{rcpt_id}"),
+                "source": "automation/ts",
+                "type": "automation.condition.completed",
+                "data": { "resumeText": "resume" }
+            },
+            "intent": {
+                "key": "resume",
+                "action": {
+                    "kind": "agent.invoke",
+                    "parameters": {
+                        "target": { "kind": "existing", "sessionId": target_sid, "onUnavailable": "blocked" }
+                    }
+                }
+            },
+            "sessionId": target_sid,
+            "turnId": turn_id,
+            "attempts": 1,
+            "retryAt": now_old,
+            "createdAt": now_old,
+            "updatedAt": now_old
+        });
+        conn.execute(
+                "INSERT INTO receipts (id, delivery_id, state, updated_at, owner_user_id, scope_session_id, session_id, rule_id, action_kind, retry_at, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    rcpt_id,
+                    format!("del_{rcpt_id}"),
+                    "submitting",
+                    now_old,
+                    owner,
+                    target_sid,
+                    target_sid,
+                    format!("rule_{rcpt_id}"),
+                    "agent.invoke",
+                    now_old,
+                    rcpt.to_string(),
+                ],
+            )
+            .unwrap();
+    };
+
     let seeded_sid = "00000000-0000-4000-8000-00000000d239";
     let missing_sid = "00000000-0000-4000-8000-00000000d23a";
-    seed_ts_submitting_db(ws_active, uid, "rcpt_d23_active", seeded_sid);
-    seed_ts_submitting_db(ws_active, uid, "rcpt_d23_unknown", missing_sid);
+    let unconfirmed_turn_id = "turn_unconfirmed_rcpt_d23_active";
+    // Seed an interrupted inbox_inputs entry (finished=1 without any terminal history/doc outcome)
+    // matching #4298 recovery for an unconfirmed `submitting` automation turn on `seeded_sid`.
+    let ops_db = data_dir
+        .join("orchestration")
+        .join(&hex_sha256_bytes(mid.as_bytes())[..24])
+        .join("operations.sqlite3");
+    {
+        let ops_conn = Connection::open(&ops_db).unwrap();
+        ops_conn
+            .execute(
+                "INSERT INTO inbox_inputs (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished) VALUES (?1, ?2, ?3, ?4, 'automation', 1, 0, 1)",
+                params![ws_active, seeded_sid, uid, unconfirmed_turn_id],
+            )
+            .unwrap();
+    }
+
+    seed_ts_submitting_db(ws_active, uid, "rcpt_d23_settled", seeded_sid);
+    {
+        let conn = Connection::open(hex_sha256(ws_active)).unwrap();
+        conn.execute("DELETE FROM receipts WHERE id = 'rcpt_d23_settled'", [])
+            .unwrap();
+    }
+    seed_ts_receipt_with_turn(
+        ws_active,
+        uid,
+        "rcpt_d23_settled",
+        seeded_sid,
+        "turn-prep-seed-1",
+    );
+    seed_ts_receipt_with_turn(
+        ws_active,
+        uid,
+        "rcpt_d23_active",
+        seeded_sid,
+        unconfirmed_turn_id,
+    );
+    seed_ts_receipt_with_turn(
+        ws_active,
+        uid,
+        "rcpt_d23_unknown",
+        missing_sid,
+        "turn_missing_rcpt_d23_unknown",
+    );
     seed_ts_submitting_db(ws_disabled, uid, "rcpt_d23_disabled", seeded_sid);
     seed_ts_submitting_db(ws_archived, uid, "rcpt_d23_archived", seeded_sid);
     seed_ts_submitting_db(ws_e2ee, uid, "rcpt_d23_e2ee", seeded_sid);
@@ -307,8 +466,12 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
     );
 
     // Without ANY /session-control session/create, /automation-control activities on ws_active
-    // must already report `rcpt_d23_active` re-dispatched & `settled` (and `rcpt_d23_unknown`
-    // targeting a missing session reconciled to `unknown`).
+    // must distinguish:
+    // - `rcpt_d23_settled` (real completed turn `turn-prep-seed-1`) -> `settled`, `attempts=1`
+    // - `rcpt_d23_active` (unconfirmed interrupted `submitting`, no delivery/history proof) ->
+    //   `unknown`, `reason=input_delivery_unconfirmed`, `attempts=1` (no re-dispatch)
+    // - `rcpt_d23_unknown` (missing target session) -> `unknown`, `reason=target_unavailable`,
+    //   `attempts=1` (no re-dispatch)
     let reconcile_deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let (ac_code, ac_body) = send_unix_http(
@@ -326,31 +489,51 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         .unwrap();
         assert_eq!(ac_code, 200, "{ac_body}");
         let ac_json: Value = serde_json::from_str(&ac_body).unwrap();
-        let active_settled = ac_json["result"]["items"]
-            .as_array()
-            .and_then(|arr| arr.iter().find(|r| r["id"] == "rcpt_d23_active"))
-            .and_then(|r| r["state"].as_str())
-            == Some("settled");
-        let unknown_state: Option<String> =
+        let items = ac_json["result"]["items"].as_array();
+        let find_item = |id: &str| items.and_then(|arr| arr.iter().find(|r| r["id"] == id));
+        let settled_ok = find_item("rcpt_d23_settled").is_some_and(|r| {
+            r["state"] == "settled" && r["attempts"] == 1 && r["retryAt"].is_null()
+        });
+        let unconfirmed_ok = find_item("rcpt_d23_active").is_some_and(|r| {
+            r["state"] == "unknown"
+                && r["reason"] == "input_delivery_unconfirmed"
+                && r["attempts"] == 1
+        });
+        let unknown_row: Option<(String, Option<String>, i64)> =
             Connection::open(hex_sha256(ws_active))
                 .ok()
                 .and_then(|conn| {
                     conn.query_row(
-                        "SELECT state FROM receipts WHERE id = 'rcpt_d23_unknown'",
+                        "SELECT state, json_extract(payload, '$.reason'), json_extract(payload, '$.attempts') FROM receipts WHERE id = 'rcpt_d23_unknown'",
                         [],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .ok()
                 });
-        if active_settled && unknown_state.as_deref() == Some("unknown") {
+        let missing_target_ok = matches!(
+            unknown_row.as_ref(),
+            Some((state, Some(reason), 1)) if state == "unknown" && reason == "target_unavailable"
+        );
+        if settled_ok && unconfirmed_ok && missing_target_ok {
             break;
         }
         assert!(
             Instant::now() < reconcile_deadline,
-            "cold-started daemon did not reconcile ws_active TS submitting receipts without session/create: {ac_body} (unknown_state={unknown_state:?})"
+            "cold-started daemon did not reconcile ws_active TS submitting receipts without session/create: {ac_body} (unknown_row={unknown_row:?})"
         );
         std::thread::yield_now();
     }
+
+    let prep_prompt_ends_after = fs::read_to_string(&prep_event_log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|e| e.get("event").and_then(Value::as_str) == Some("prompt-end"))
+        .count();
+    assert_eq!(
+        prep_prompt_ends_after, prep_prompt_ends_before,
+        "cold-start reconciliation must not re-dispatch unconfirmed or already-completed receipts"
+    );
 
     for (ws_bad, rcpt_id) in [
         (ws_disabled, "rcpt_d23_disabled"),
@@ -362,16 +545,17 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         (ws_unregistered, "rcpt_d23_unregistered"),
     ] {
         let conn = Connection::open(hex_sha256(ws_bad)).unwrap();
-        let state: String = conn
+        let (state, attempts): (String, i64) = conn
             .query_row(
-                "SELECT state FROM receipts WHERE id = ?1",
+                "SELECT state, json_extract(payload, '$.attempts') FROM receipts WHERE id = ?1",
                 params![rcpt_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
         assert_eq!(
             state, "submitting",
             "untrusted/inactive workspace {ws_bad} must not reconcile on cold start"
         );
+        assert_eq!(attempts, 1);
     }
 }
