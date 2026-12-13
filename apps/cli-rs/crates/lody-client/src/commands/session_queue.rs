@@ -416,18 +416,22 @@ async fn read_session_mq_state(doc: &DocHandle) -> PortResult<(TxId, TxId, Optio
     }
 }
 
+struct SessionQueueContext<'a> {
+    runtime: &'a LodyClientRuntime,
+    workspace_id: &'a WorkspaceId,
+    ns: &'a Namespace,
+    doc: &'a DocHandle,
+    doc_id: &'a str,
+}
+
 async fn enqueue_session_mq_item(
-    runtime: &LodyClientRuntime,
-    workspace_id: &WorkspaceId,
-    ns: &Namespace,
-    doc: &DocHandle,
-    doc_id: &str,
+    ctx: &SessionQueueContext<'_>,
     turn_id: &TurnId,
     item: Value,
 ) -> PortResult<EnqueueMqOutcome> {
     let mut meta_pulled = false;
     for attempt in 0..SESSION_DOC_CAS_RETRIES {
-        let (expected_room_tx_id, doc_tx_id, mq_state) = read_session_mq_state(doc).await?;
+        let (expected_room_tx_id, doc_tx_id, mq_state) = read_session_mq_state(ctx.doc).await?;
         let existing_in_mq = mq_state.as_ref().and_then(|items| {
             items
                 .iter()
@@ -446,11 +450,11 @@ async fn enqueue_session_mq_item(
                 ));
             }
             let meta_state = read_session_meta_keys(
-                runtime,
-                workspace_id,
-                ns,
-                doc_id,
-                session_mq_meta_selectors(doc_id)?,
+                ctx.runtime,
+                ctx.workspace_id,
+                ctx.ns,
+                ctx.doc_id,
+                session_mq_meta_selectors(ctx.doc_id)?,
                 !meta_pulled,
             )
             .await?;
@@ -458,7 +462,7 @@ async fn enqueue_session_mq_item(
             if meta_state.deleted {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
-                    format!("session '{doc_id}' has been deleted"),
+                    format!("session '{}' has been deleted", ctx.doc_id),
                 ));
             }
             return Ok(EnqueueMqOutcome {
@@ -469,11 +473,11 @@ async fn enqueue_session_mq_item(
             });
         }
         let meta_state = read_session_meta_keys(
-            runtime,
-            workspace_id,
-            ns,
-            doc_id,
-            session_mq_meta_selectors(doc_id)?,
+            ctx.runtime,
+            ctx.workspace_id,
+            ctx.ns,
+            ctx.doc_id,
+            session_mq_meta_selectors(ctx.doc_id)?,
             !meta_pulled,
         )
         .await?;
@@ -481,14 +485,15 @@ async fn enqueue_session_mq_item(
         if meta_state.deleted {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
-                format!("session '{doc_id}' has been deleted"),
+                format!("session '{}' has been deleted", ctx.doc_id),
             ));
         }
         // Boundary: without adding new persisted fields or protocol, only `lastHandledUserMsgId`
         // (proven terminal state) guards against re-enqueueing once a turn leaves `mq`; once later
         // turns advance `lastHandledUserMsgId` past it, re-enqueueing cannot be blocked reliably
         // from durable receipts alone. Never treat `latestUserMsgId` or missing records as settled.
-        if meta_doc_string_field(&meta_state.snapshot, doc_id, "lastHandledUserMsgId").as_deref()
+        if meta_doc_string_field(&meta_state.snapshot, ctx.doc_id, "lastHandledUserMsgId")
+            .as_deref()
             == Some(turn_id.0.as_str())
         {
             return Ok(EnqueueMqOutcome {
@@ -501,12 +506,12 @@ async fn enqueue_session_mq_item(
         let pre_enqueue_receipt = PreEnqueueMetaReceipt {
             latest_user_msg_id: meta_doc_string_field(
                 &meta_state.snapshot,
-                doc_id,
+                ctx.doc_id,
                 "latestUserMsgId",
             ),
             mq_updated_at: meta_doc_u64_field(
                 &meta_state.snapshot,
-                doc_id,
+                ctx.doc_id,
                 "messageQueueUpdatedAt",
             ),
         };
@@ -531,7 +536,7 @@ async fn enqueue_session_mq_item(
         let pre = WritePrecondition::Cas {
             expected_room_tx_id,
         };
-        match doc.apply_patch(patch.0, Some(pre)).await {
+        match ctx.doc.apply_patch(patch.0, Some(pre)).await {
             Ok(ack) => {
                 return Ok(EnqueueMqOutcome {
                     tx_id: ack.tx_id,
@@ -553,39 +558,35 @@ async fn enqueue_session_mq_item(
 }
 
 async fn publish_queued_meta_cas(
-    runtime: &LodyClientRuntime,
-    workspace_id: &WorkspaceId,
-    ns: &Namespace,
-    doc: &DocHandle,
-    doc_id: &str,
+    ctx: &SessionQueueContext<'_>,
     turn_id: &TurnId,
     outcome: &EnqueueMqOutcome,
     now_ms: u64,
 ) -> PortResult<bool> {
     for attempt in 0..SESSION_DOC_CAS_RETRIES {
         let meta_state = read_session_meta_keys(
-            runtime,
-            workspace_id,
-            ns,
-            doc_id,
-            session_mq_meta_selectors(doc_id)?,
+            ctx.runtime,
+            ctx.workspace_id,
+            ctx.ns,
+            ctx.doc_id,
+            session_mq_meta_selectors(ctx.doc_id)?,
             attempt == 0 && !outcome.meta_pulled,
         )
         .await?;
         if meta_state.deleted {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
-                format!("session '{doc_id}' has been deleted"),
+                format!("session '{}' has been deleted", ctx.doc_id),
             ));
         }
         let last_handled =
-            meta_doc_string_field(&meta_state.snapshot, doc_id, "lastHandledUserMsgId");
+            meta_doc_string_field(&meta_state.snapshot, ctx.doc_id, "lastHandledUserMsgId");
         if last_handled.as_deref() == Some(turn_id.0.as_str()) {
             return Ok(false);
         }
-        let cur_latest = meta_doc_string_field(&meta_state.snapshot, doc_id, "latestUserMsgId");
+        let cur_latest = meta_doc_string_field(&meta_state.snapshot, ctx.doc_id, "latestUserMsgId");
         let cur_mq_updated_at =
-            meta_doc_u64_field(&meta_state.snapshot, doc_id, "messageQueueUpdatedAt");
+            meta_doc_u64_field(&meta_state.snapshot, ctx.doc_id, "messageQueueUpdatedAt");
         // Without a queue receipt (`messageQueueUpdatedAt`), a pre-seeded `latestUserMsgId=A`
         // before first enqueue cannot be treated as already notified if the first publish failed.
         // Note: without new schema/protocol, a pre-existing TS item with only `latestUserMsgId=A`
@@ -604,7 +605,7 @@ async fn publish_queued_meta_cas(
         if already_published {
             return Ok(false);
         }
-        let (_, _, mq_state) = read_session_mq_state(doc).await?;
+        let (_, _, mq_state) = read_session_mq_state(ctx.doc).await?;
         let is_still_tail = mq_state.is_some_and(|items| {
             items.last().and_then(mq_item_turn_id) == Some(turn_id.0.as_str())
         });
@@ -614,17 +615,18 @@ async fn publish_queued_meta_cas(
         let pre = WritePrecondition::Cas {
             expected_room_tx_id: meta_state.room_tx_id,
         };
-        match ns
+        match ctx
+            .ns
             .meta()
             .batch(
                 vec![
                     set_doc_meta_field(
-                        doc_id,
+                        ctx.doc_id,
                         "latestUserMsgId",
                         wire_value_from_json(&Value::String(turn_id.0.clone()))?,
                     ),
                     set_doc_meta_field(
-                        doc_id,
+                        ctx.doc_id,
                         "messageQueueUpdatedAt",
                         wire_value_from_json(&json!(now_ms))?,
                     ),
@@ -740,21 +742,17 @@ pub(super) async fn send_session_message(
     if let Some(blocks) = input_blocks {
         item["inputBlocks"] = blocks;
     }
-    let outcome =
-        enqueue_session_mq_item(runtime, workspace_id, ns, &doc, &doc_id, &tid, item).await?;
+    let ctx = SessionQueueContext {
+        runtime,
+        workspace_id,
+        ns,
+        doc: &doc,
+        doc_id: &doc_id,
+    };
+    let outcome = enqueue_session_mq_item(&ctx, &tid, item).await?;
     if outcome.should_check_meta_publish {
         let now_ms = runtime.clock().now_epoch_ms().as_u64();
-        let published = publish_queued_meta_cas(
-            runtime,
-            workspace_id,
-            ns,
-            &doc,
-            &doc_id,
-            &tid,
-            &outcome,
-            now_ms,
-        )
-        .await?;
+        let published = publish_queued_meta_cas(&ctx, &tid, &outcome, now_ms).await?;
         if published {
             drop(runtime.event_bus().emit(ClientEventKind::Session(
                 SessionEvent::ActivityChanged {
