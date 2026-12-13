@@ -182,6 +182,15 @@ async function generateFixture(outputPath: string): Promise<void> {
   await nodeBackend.applyAgentBatch({
     targetAssistantEntryId: 'a-node-1',
     entryBound: true,
+    notifications: [
+      {
+        sessionId: nodeSessionId,
+        update: {
+          sessionUpdate: 'session_info_update',
+          _meta: { lody: { turnId: 'acp-node-1' } },
+        },
+      },
+    ],
     contents: [{ type: 'text', text: 'status now.' }],
   });
   const nodePermAccepted = await nodeBackend.respondPermission(
@@ -206,8 +215,7 @@ async function generateFixture(outputPath: string): Promise<void> {
   });
   const replaced = await nodeBackend.replaceEditableTail({
     expectedUserTurnId: 'u-node-2',
-    expectedForkTurnId: undefined,
-    operationId: 'op-edit-tail',
+    expectedForkTurnId: 'acp-node-1',
     replacement: {
       id: 'u-node-2-edited',
       role: 'user',
@@ -219,8 +227,20 @@ async function generateFixture(outputPath: string): Promise<void> {
     },
   });
   expect(replaced.status).toBe('accepted');
+  if (replaced.status === 'accepted') {
+    expect(replaced.previousUserTurnId).toBe('u-node-1');
+  }
   await nodeBackend.flushLocalWrites();
-  const nodeExpectedVisible = JSON.parse(JSON.stringify(await nodeBackend.readHistory()));
+  const nodeExpectedVisible = JSON.parse(JSON.stringify(await nodeBackend.readHistory())) as Array<
+    Record<string, unknown>
+  >;
+  expect(nodeExpectedVisible.map((entry) => entry.id)).toEqual([
+    'u-node-1',
+    'a-node-1',
+    'u-node-2-edited',
+  ]);
+  expect(nodeExpectedVisible[1]?.acpTurnId).toBe('acp-node-1');
+  expect(nodeExpectedVisible[1]?.finished).toBe(true);
   const nodeStreamId = getLoroSessionHistoryStreamId(nodeWorkspaceId, nodeSessionId);
   const nodeOwner = await acquireRoostStreamsSyncOwner({ dbPath: nodeDbPath, seed: nodeSeed });
   cleanups.push(() => nodeOwner.release());
