@@ -18,6 +18,18 @@ pub enum ScheduleCommandWire {
     },
     #[serde(rename = "show", rename_all = "camelCase")]
     Show { schedule_id: String },
+    #[serde(rename = "create", rename_all = "camelCase")]
+    Create {
+        schedule_id: String,
+        request_id: String,
+        draft: Value,
+    },
+    #[serde(rename = "edit", rename_all = "camelCase")]
+    Edit {
+        schedule_id: String,
+        request_id: String,
+        draft: Value,
+    },
     #[serde(rename = "pause", rename_all = "camelCase")]
     Pause {
         schedule_id: String,
@@ -140,4 +152,11 @@ pub struct SchedulePauseResult {
     pub schedule_id: String,
     pub paused: bool,
     pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleMutationResult {
+    pub ok: bool,
+    pub schedule_id: String,
 }

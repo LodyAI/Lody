@@ -15,18 +15,18 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-const MAX_SCHEDULE_DATE_MS: i64 = 8_640_000_000_000_000;
+pub(super) const MAX_SCHEDULE_DATE_MS: i64 = 8_640_000_000_000_000;
 
 pub struct EngineScheduleRepo {
-    hub: Arc<LoroEngineHub>,
-    clock: Option<Arc<dyn ClockPort>>,
+    pub(super) hub: Arc<LoroEngineHub>,
+    pub(super) clock: Option<Arc<dyn ClockPort>>,
 }
 
-fn schedule_registry_room(workspace_id: &WorkspaceId) -> RoomKey {
+pub(super) fn schedule_registry_room(workspace_id: &WorkspaceId) -> RoomKey {
     RoomKey::flock(format!("{}:sr", workspace_id.0))
 }
 
-fn schedule_doc_room(schedule_id: &str) -> RoomKey {
+pub(super) fn schedule_doc_room(schedule_id: &str) -> RoomKey {
     RoomKey::doc(format!("schedule-{schedule_id}"))
 }
 
@@ -115,7 +115,7 @@ impl EngineScheduleRepo {
         )
     }
 
-    fn flock_get_with_tx(
+    pub(super) fn flock_get_with_tx(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
@@ -147,7 +147,7 @@ impl EngineScheduleRepo {
         }
     }
 
-    fn doc_read_with_tx(
+    pub(super) fn doc_read_with_tx(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
@@ -211,7 +211,7 @@ impl EngineScheduleRepo {
         Ok(Some(doc.into_schedule_record(workspace_id, &row)))
     }
 
-    fn rust_doc_matches_record(
+    pub(super) fn rust_doc_matches_record(
         &self,
         workspace_id: &WorkspaceId,
         schedule_id: &str,
@@ -235,7 +235,7 @@ impl EngineScheduleRepo {
             && doc_rec.definition_fingerprint == rec.definition_fingerprint)
     }
 
-    fn put_schedule_row_cas(
+    pub(super) fn put_schedule_row_cas(
         &self,
         workspace_id: &WorkspaceId,
         schedule_id: &str,
@@ -295,24 +295,24 @@ impl EngineScheduleRepo {
     }
 }
 
-struct TsScheduleRegistryRow {
-    schedule_id: String,
-    title: String,
-    owner_id: String,
-    machine_id: String,
-    enabled: bool,
-    activation_id: String,
-    active_from: i64,
-    trigger: Value,
-    destination: ScheduleDestination,
-    agent_config_id: String,
-    definition_fingerprint: String,
-    elevated_permissions: bool,
-    created_at: Option<i64>,
-    updated_at: Option<i64>,
-    scheduled_message: Option<bool>,
-    project_kind: Option<String>,
-    project_key: Option<String>,
+pub(super) struct TsScheduleRegistryRow {
+    pub(super) schedule_id: String,
+    pub(super) title: String,
+    pub(super) owner_id: String,
+    pub(super) machine_id: String,
+    pub(super) enabled: bool,
+    pub(super) activation_id: String,
+    pub(super) active_from: i64,
+    pub(super) trigger: Value,
+    pub(super) destination: ScheduleDestination,
+    pub(super) agent_config_id: String,
+    pub(super) definition_fingerprint: String,
+    pub(super) elevated_permissions: bool,
+    pub(super) created_at: Option<i64>,
+    pub(super) updated_at: Option<i64>,
+    pub(super) scheduled_message: Option<bool>,
+    pub(super) project_kind: Option<String>,
+    pub(super) project_key: Option<String>,
 }
 
 impl TsScheduleRegistryRow {
@@ -361,7 +361,7 @@ fn rust_record_to_summary(rec: ScheduleRecord) -> ScheduleSummary {
     }
 }
 
-fn json_values_canonically_equal(a: &Value, b: &Value) -> bool {
+pub(super) fn json_values_canonically_equal(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Null, Value::Null) => true,
         (Value::Bool(ba), Value::Bool(bb)) => ba == bb,
@@ -395,7 +395,7 @@ fn json_values_canonically_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn write_canonical_json(val: &Value, out: &mut String) -> Result<(), serde_json::Error> {
+pub(super) fn write_canonical_json(val: &Value, out: &mut String) -> Result<(), serde_json::Error> {
     match val {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -437,7 +437,7 @@ fn write_canonical_json(val: &Value, out: &mut String) -> Result<(), serde_json:
     Ok(())
 }
 
-fn ts_definition_fingerprint(
+pub(super) fn ts_definition_fingerprint(
     def_obj: &Map<String, Value>,
     doc_prompt: &str,
     message_payload: Option<&Value>,
@@ -469,17 +469,17 @@ fn ts_definition_fingerprint(
     Some(hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+pub(super) fn non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-fn trimmed_non_empty_str(val: Option<&Value>) -> Option<&str> {
+pub(super) fn trimmed_non_empty_str(val: Option<&Value>) -> Option<&str> {
     val.and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn json_as_i64(val: &Value) -> Option<i64> {
+pub(super) fn json_as_i64(val: &Value) -> Option<i64> {
     if let Some(i) = val.as_i64() {
         Some(i)
     } else if let Some(u) = val.as_u64() {
@@ -497,7 +497,7 @@ fn json_as_i64(val: &Value) -> Option<i64> {
     }
 }
 
-fn json_as_u64(val: &Value) -> Option<u64> {
+pub(super) fn json_as_u64(val: &Value) -> Option<u64> {
     if let Some(u) = val.as_u64() {
         Some(u)
     } else if let Some(i) = val.as_i64() {
@@ -598,7 +598,7 @@ fn parse_ts_retry_policy(val: Option<&Value>) -> Option<ScheduleRetryPolicy> {
     })
 }
 
-fn parse_ts_scheduled_message_prompt(payload: &Value) -> Option<String> {
+pub(super) fn parse_ts_scheduled_message_prompt(payload: &Value) -> Option<String> {
     let obj = payload.as_object()?;
     let blocks = obj
         .get("inputBlocks")
@@ -622,7 +622,7 @@ fn parse_ts_scheduled_message_prompt(payload: &Value) -> Option<String> {
     has_content.then(|| text_parts.join("\n"))
 }
 
-fn parse_ts_registry_row(key_id: &str, val: &Value) -> Option<TsScheduleRegistryRow> {
+pub(super) fn parse_ts_registry_row(key_id: &str, val: &Value) -> Option<TsScheduleRegistryRow> {
     let obj = val.as_object()?;
     let schedule_id = non_empty_str(obj.get("scheduleId"))?;
     if schedule_id != key_id {
@@ -668,35 +668,35 @@ fn parse_ts_registry_row(key_id: &str, val: &Value) -> Option<TsScheduleRegistry
     })
 }
 
-struct TsTimelineEntry {
-    id: String,
-    kind: String,
-    actor_id: String,
-    requester_session_id: Option<String>,
+pub(super) struct TsTimelineEntry {
+    pub(super) id: String,
+    pub(super) kind: String,
+    pub(super) actor_id: String,
+    pub(super) requester_session_id: Option<String>,
 }
 
-struct ParsedTsScheduleDoc {
-    definition_obj: Map<String, Value>,
-    schedule_id: String,
-    owner_id: String,
-    machine_id: String,
-    title: String,
-    enabled: bool,
-    activation_id: String,
-    active_from: i64,
-    trigger: Value,
-    misfire_policy: ScheduleMisfirePolicy,
-    overlap_policy: ScheduleOverlapPolicy,
-    destination: ScheduleDestination,
-    retry_policy: ScheduleRetryPolicy,
-    adapter_id: String,
-    prompt_text: String,
-    message_payload: Option<Value>,
-    timeline_len: usize,
-    timeline: Vec<TsTimelineEntry>,
-    content_revision: u64,
-    updated_at: Option<i64>,
-    computed_fingerprint: String,
+pub(super) struct ParsedTsScheduleDoc {
+    pub(super) definition_obj: Map<String, Value>,
+    pub(super) schedule_id: String,
+    pub(super) owner_id: String,
+    pub(super) machine_id: String,
+    pub(super) title: String,
+    pub(super) enabled: bool,
+    pub(super) activation_id: String,
+    pub(super) active_from: i64,
+    pub(super) trigger: Value,
+    pub(super) misfire_policy: ScheduleMisfirePolicy,
+    pub(super) overlap_policy: ScheduleOverlapPolicy,
+    pub(super) destination: ScheduleDestination,
+    pub(super) retry_policy: ScheduleRetryPolicy,
+    pub(super) adapter_id: String,
+    pub(super) prompt_text: String,
+    pub(super) message_payload: Option<Value>,
+    pub(super) timeline_len: usize,
+    pub(super) timeline: Vec<TsTimelineEntry>,
+    pub(super) content_revision: u64,
+    pub(super) updated_at: Option<i64>,
+    pub(super) computed_fingerprint: String,
 }
 
 impl ParsedTsScheduleDoc {
@@ -732,7 +732,10 @@ impl ParsedTsScheduleDoc {
     }
 }
 
-fn parse_ts_schedule_doc(schedule_id: &str, doc_val: &Value) -> Option<ParsedTsScheduleDoc> {
+pub(super) fn parse_ts_schedule_doc(
+    schedule_id: &str,
+    doc_val: &Value,
+) -> Option<ParsedTsScheduleDoc> {
     let doc_obj = doc_val.as_object()?;
     let def_obj = doc_obj.get("definition").and_then(Value::as_object)?;
     if non_empty_str(def_obj.get("scheduleId"))? != schedule_id {
@@ -859,7 +862,10 @@ fn parse_ts_schedule_doc(schedule_id: &str, doc_val: &Value) -> Option<ParsedTsS
     })
 }
 
-fn ts_doc_matches_registry_row(row: &TsScheduleRegistryRow, doc: &ParsedTsScheduleDoc) -> bool {
+pub(super) fn ts_doc_matches_registry_row(
+    row: &TsScheduleRegistryRow,
+    doc: &ParsedTsScheduleDoc,
+) -> bool {
     row.owner_id == doc.owner_id
         && row.machine_id == doc.machine_id
         && row.title == doc.title
@@ -882,7 +888,7 @@ enum ScheduleScope {
 }
 
 impl EngineScheduleRepo {
-    fn now_pause_timestamp_ms(&self, min_floor_ms: i64) -> i64 {
+    pub(super) fn now_pause_timestamp_ms(&self, min_floor_ms: i64) -> i64 {
         let clock_ms = self
             .clock
             .as_ref()
@@ -1502,6 +1508,47 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             &request_id,
             (flock_tx_id, &flock_val),
         )
+    }
+
+    fn create_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        request_id: &str,
+        draft: &Value,
+    ) -> PortResult<()> {
+        self.create_schedule_impl(workspace_id, author, schedule_id, request_id, draft)
+    }
+
+    fn edit_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        request_id: &str,
+        draft: &Value,
+    ) -> PortResult<()> {
+        self.edit_schedule_impl(workspace_id, author, schedule_id, request_id, draft)
+    }
+
+    fn resume_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        request_id: &str,
+    ) -> PortResult<bool> {
+        self.resume_schedule_impl(workspace_id, author, schedule_id, request_id)
+    }
+
+    fn delete_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+    ) -> PortResult<()> {
+        self.delete_schedule_impl(workspace_id, author, schedule_id)
     }
 }
 

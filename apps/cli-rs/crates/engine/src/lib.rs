@@ -7,6 +7,7 @@ pub mod hub;
 pub mod projects;
 pub mod repo_client;
 pub mod schedules;
+mod schedules_mutations;
 mod session_loro;
 mod session_read;
 mod workspace_bundle;

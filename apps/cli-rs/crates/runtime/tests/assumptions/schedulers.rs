@@ -2225,3 +2225,290 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_and_persistence() {
+    use flock::{Flock, FormatConfig};
+    use lody_app::ApplicationService as _;
+    use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, VirtualClock};
+
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_rt_sched".to_string());
+    let ws = WorkspaceId("ws_rt_sched".to_string());
+    let owner = UserId("u_rt_owner".to_string());
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let mut mf_flock = Flock::create(FormatConfig::v1(), "rt-peer".to_string()).unwrap();
+    mf_flock
+        .put(
+            vec![json!("agentConfig"), json!("cfg_codex")],
+            json!({ "id": "cfg_codex", "machineId": mid.0, "cliType": "codex" }),
+            None,
+        )
+        .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(mf_flock.export_json(None, None, None)).unwrap(),
+        },
+    )
+    .unwrap();
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let schedule_repo =
+        Arc::new(EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _));
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::clone(&schedule_repo) as Arc<dyn ScheduleRepoPort>,
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(100),
+    );
+    let svc = &runtime;
+
+    let draft = json!({
+        "title": "Runtime Schedule",
+        "machineId": mid.0,
+        "trigger": { "kind": "cron", "expression": "15 4 * * *", "timeZone": "UTC" },
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "cfg_codex" },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run runtime test"
+    });
+    let human = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(owner.clone()),
+    };
+    let agent = VerifiedPrincipal::AgentSession {
+        session_id: SessionId("sess_agent_1".to_string()),
+        workspace_id: ws.clone(),
+        machine_id: mid.clone(),
+        account_id: Some(owner.clone()),
+    };
+
+    // 1) AgentSession principal cannot create/edit/resume/delete.
+    assert_eq!(
+        svc.execute(
+            &agent,
+            AppCommand::CreateSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_s1".to_string(),
+                request_id: "rt_r1".to_string(),
+                draft: draft.clone(),
+            },
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Forbidden
+    );
+
+    // 2) LocalHost with invoking_session_id (requesterSessionId) must be rejected.
+    assert_eq!(
+        svc.execute(
+            &human,
+            AppCommand::CreateSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: Some(SessionId("sess_agent_1".to_string())),
+                schedule_id: "rt_s1".to_string(),
+                request_id: "rt_r1".to_string(),
+                draft: draft.clone(),
+            },
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Forbidden
+    );
+
+    // 3) Invalid cron/timezone caught by kernel trigger validator.
+    let mut bad_tz = draft.clone();
+    bad_tz["trigger"] =
+        json!({ "kind": "cron", "expression": "15 4 * * *", "timeZone": "Mars/Olympus" });
+    assert_eq!(
+        svc.execute(
+            &human,
+            AppCommand::CreateSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_s1".to_string(),
+                request_id: "rt_r_bad".to_string(),
+                draft: bad_tz,
+            },
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::InvalidInput
+    );
+
+    // 4) Local TS create fails closed as Unavailable with zero partial writes;
+    //    executable Rust-native schedules still support pause -> resume -> delete.
+    assert_eq!(
+        svc.execute(
+            &human,
+            AppCommand::CreateSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_s1".to_string(),
+                request_id: "rt_r1".to_string(),
+                draft: draft.clone(),
+            },
+        )
+        .unwrap_err()
+        .kind,
+        PortErrorKind::Unavailable
+    );
+    let AppResponse::ScheduleRead {
+        schedule: after_unavail,
+    } = svc
+        .query(
+            &human,
+            AppQuery::GetSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_s1".to_string(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected empty schedule read after Unavailable create");
+    };
+    assert!(after_unavail.is_none());
+
+    let native = ScheduleRecord {
+        schedule_id: "rt_rust_1".to_string(),
+        workspace_id: ws.clone(),
+        session_id: None,
+        author_user_id: owner.clone(),
+        machine_id: mid.clone(),
+        title: "Runtime Native Schedule".to_string(),
+        rule: json!({ "kind": "cron", "expression": "15 4 * * *", "timeZone": "UTC" }),
+        prompt_text: "Run native schedule".to_string(),
+        enabled: true,
+        activation_id: "rt_act_1".to_string(),
+        active_from: 1_700_000_000_000,
+        misfire_policy: ScheduleMisfirePolicy::Skip,
+        overlap_policy: ScheduleOverlapPolicy::Skip,
+        destination: ScheduleDestination::NewSession,
+        retry_policy: ScheduleRetryPolicy {
+            max_attempts: 2,
+            dispatch_max_age_ms: 300_000,
+        },
+        adapter_id: "cfg_codex".to_string(),
+        definition_fingerprint: "fp-rt-rust-1".to_string(),
+        content_revision: 1,
+    };
+    schedule_repo.upsert_schedule(&native).unwrap();
+    assert!(matches!(
+        svc.execute(
+            &human,
+            AppCommand::PauseSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_rust_1".to_string(),
+                request_id: "rt_p1".to_string(),
+            },
+        )
+        .unwrap(),
+        AppResponse::SchedulePaused { changed: true, .. }
+    ));
+    assert_eq!(
+        svc.execute(
+            &human,
+            AppCommand::ResumeSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_rust_1".to_string(),
+                request_id: "rt_res1".to_string(),
+            },
+        )
+        .unwrap(),
+        AppResponse::ScheduleMutated {
+            schedule_id: "rt_rust_1".to_string()
+        }
+    );
+    let AppResponse::ScheduleRead {
+        schedule: Some(rec_after_resume),
+    } = svc
+        .query(
+            &human,
+            AppQuery::GetSchedule {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "rt_rust_1".to_string(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected resumed Rust-native schedule");
+    };
+    assert!(rec_after_resume.enabled);
+    assert!(
+        schedule_repo
+            .get_managed_schedule(&ws, "rt_rust_1")
+            .unwrap()
+            .is_some_and(|r| r.enabled)
+    );
+
+    svc.execute(
+        &human,
+        AppCommand::DeleteSchedule {
+            workspace_id: ws.clone(),
+            invoking_session_id: None,
+            schedule_id: "rt_rust_1".to_string(),
+        },
+    )
+    .unwrap();
+    let AppResponse::ScheduleRead {
+        schedule: after_del,
+    } = svc
+        .query(
+            &human,
+            AppQuery::GetSchedule {
+                workspace_id: ws,
+                invoking_session_id: None,
+                schedule_id: "rt_rust_1".to_string(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected empty schedule read after delete");
+    };
+    assert!(after_del.is_none());
+    assert!(!data_dir.join("schedules.sqlite").exists());
+
+    runtime.shutdown().await;
+}
