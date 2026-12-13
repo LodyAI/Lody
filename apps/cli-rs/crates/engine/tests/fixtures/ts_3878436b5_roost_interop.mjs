@@ -214,9 +214,7 @@ function assertTsBaselineDirValid(tsDir) {
     !existsSync(sharedRoostPkg)
       ? 'packages/shared/node_modules/@loro-dev/roost/package.json'
       : null,
-    !existsSync(cliRoostNodePkg)
-      ? 'apps/cli/node_modules/@loro-dev/roost-node/package.json'
-      : null,
+    !existsSync(cliRoostNodePkg) ? 'apps/cli/node_modules/@loro-dev/roost-node/package.json' : null,
     !existsSync(sharedRepoEnginePkg)
       ? 'packages/shared/node_modules/@loro-dev/loro-repo-engine/package.json'
       : null,
