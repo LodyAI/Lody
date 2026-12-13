@@ -1983,7 +1983,7 @@ impl DaemonRuntime {
             check.expected_fingerprint,
             &check.requester_uid.0,
             check.source_turn_id,
-        ) || crate::mcp_operation_reconcile::parse_canonical_command_object(
+        ) || crate::mcp_session_orchestration::parse_canonical_command_object(
             &existing_op.canonical_command_json,
         )
         .is_none()

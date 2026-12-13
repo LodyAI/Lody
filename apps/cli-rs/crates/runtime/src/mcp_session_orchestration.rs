@@ -25,6 +25,7 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;
+pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
