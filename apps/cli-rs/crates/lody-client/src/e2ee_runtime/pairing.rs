@@ -3,7 +3,7 @@ use super::binding::{
     parse_optional_membership_id, parse_user_id_or_default, require_str,
 };
 use super::{DEFAULT_OFFER_TTL_MS, DEFAULT_PAIRING_TTL_MS, LoroE2eeRuntimeEngine};
-use crate::e2ee::{ClientE2eeEngine, ClientSessionGate, E2EE_REASON_PAIRING, SessionOpTicket};
+use crate::e2ee::{ClientE2eeEngine, E2EE_REASON_PAIRING, SessionOpTicket};
 use crate::port::E2eeState;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -16,6 +16,7 @@ use loro_e2ee::loro_e2ee_core::protocol::pairing::MemberOfferMode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{read_to_string, symlink_metadata};
+use std::sync::Arc;
 
 fn is_valid_workspace_path_segment(id: &str) -> bool {
     (1..=128).contains(&id.len())
