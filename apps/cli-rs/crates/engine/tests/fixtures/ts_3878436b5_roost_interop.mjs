@@ -2,16 +2,13 @@
 /**
  * Portable, reproducible TS (`3878436b569d637749037c9a0eaf06d582f6c6ea`) <-> Rust Roost interop driver.
  *
- * Ensures TS runs strictly against `3878436b569d637749037c9a0eaf06d582f6c6ea` lockfile/deps (never mixing
- * dependencies from a divergent Rust branch checkout):
- *   - Recommended: pass `--ts-dir <path>` (or `ROOST_INTEROP_TS_DIR=<path>`) pointing to an already
- *     installed & built checkout of `3878436b569d637749037c9a0eaf06d582f6c6ea` (never mutated).
- *   - Alternative: pass `--offline-install` to run `pnpm install --frozen-lockfile --offline` inside
- *     a clean temporary detached worktree of `3878436b569d637749037c9a0eaf06d582f6c6ea`.
+ * Runs TS strictly against an already installed & built `3878436b569d637749037c9a0eaf06d582f6c6ea`
+ * checkout supplied via `--ts-dir <path>` or `ROOST_INTEROP_TS_DIR=<path>` (never mutated, never mixed
+ * with a divergent Rust branch's `node_modules`). Execution always happens inside a fresh detached
+ * temporary `git worktree` of `3878436b569d637749037c9a0eaf06d582f6c6ea`.
  *
  * Usage:
  *   node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --ts-dir <path>
- *   node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --offline-install
  *   node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --generate --ts-dir <path>
  *   node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --verify-rust --ts-dir <path>
  */
@@ -192,6 +189,7 @@ function assertTsBaselineDirValid(tsDir) {
   }
 
   const rootNodeModules = join(resolvedTsDir, 'node_modules');
+  const pnpmModulesLock = join(rootNodeModules, '.pnpm', 'lock.yaml');
   const cliNodeModules = join(resolvedTsDir, 'apps', 'cli', 'node_modules');
   const sharedNodeModules = join(resolvedTsDir, 'packages', 'shared', 'node_modules');
   const cliVitestPkg = join(cliNodeModules, 'vitest', 'package.json');
@@ -209,6 +207,7 @@ function assertTsBaselineDirValid(tsDir) {
 
   const missing = [
     !existsSync(rootNodeModules) ? 'node_modules' : null,
+    !existsSync(pnpmModulesLock) ? 'node_modules/.pnpm/lock.yaml' : null,
     !existsSync(cliNodeModules) ? 'apps/cli/node_modules' : null,
     !existsSync(sharedNodeModules) ? 'packages/shared/node_modules' : null,
     !existsSync(cliVitestPkg) ? 'apps/cli/node_modules/vitest/package.json' : null,
@@ -397,74 +396,27 @@ function unlinkSymlinks(paths) {
   }
 }
 
-function prepareOfflineInstallWorktree(worktreeDir) {
-  const createdSymlinks = [];
-  const acpCoreRealDir = resolveAcpCoreSource(repoRoot);
-  if (!acpCoreRealDir) {
-    fail(
-      `--offline-install requires packages/acp-extension-core checked out at ${EXPECTED_ACP_CORE_REV} with built dist/index.js in ${repoRoot}`
-    );
-  }
-  const worktreeAcpCore = join(worktreeDir, 'packages', 'acp-extension-core');
-  if (
-    existsSync(worktreeAcpCore) &&
-    lstatSync(worktreeAcpCore).isDirectory() &&
-    readdirSync(worktreeAcpCore).length === 0
-  ) {
-    rmdirSync(worktreeAcpCore);
-    symlinkSync(acpCoreRealDir, worktreeAcpCore, 'dir');
-    createdSymlinks.push(worktreeAcpCore);
-  }
-  const packagesDir = join(repoRoot, 'packages');
-  if (existsSync(packagesDir)) {
-    for (const pkg of readdirSync(packagesDir)) {
-      if (pkg === 'acp-extension-core') continue;
-      const dstPkg = join(worktreeDir, 'packages', pkg);
-      const srcPkg = join(packagesDir, pkg);
-      if (
-        existsSync(dstPkg) &&
-        lstatSync(dstPkg).isDirectory() &&
-        readdirSync(dstPkg).length === 0 &&
-        existsSync(join(srcPkg, 'package.json'))
-      ) {
-        rmdirSync(dstPkg);
-        symlinkSync(realpathSync(srcPkg), dstPkg, 'dir');
-        createdSymlinks.push(dstPkg);
-      }
-    }
-  }
-  execFileSync('pnpm', ['install', '--frozen-lockfile', '--offline'], {
-    cwd: worktreeDir,
-    stdio: 'inherit',
-  });
-  assertTsBaselineDirValid(worktreeDir);
-  return { createdSymlinks, cliNodeModules: join(worktreeDir, 'apps', 'cli', 'node_modules') };
-}
-
-function resolveTsRunStrategy(tsDirArg, offlineInstall) {
+function resolveTsBaselineDeps(tsDirArg) {
   if (tsDirArg) {
-    return { kind: 'prepared-ts-dir', deps: assertTsBaselineDirValid(tsDirArg) };
-  }
-  if (offlineInstall) {
-    return { kind: 'offline-install' };
+    return assertTsBaselineDirValid(tsDirArg);
   }
   const repoMismatches = findLockfileMismatch(repoRoot);
   if (repoMismatches.length === 0) {
-    return { kind: 'prepared-ts-dir', deps: assertTsBaselineDirValid(repoRoot) };
+    return assertTsBaselineDirValid(repoRoot);
   }
   fail(
     `Current checkout ${repoRoot} manifests/lockfile do not match TS baseline ${TS_BASELINE_COMMIT} ` +
       `(${repoMismatches.join(', ')}); reusing its node_modules would mix incompatible dependency versions.\n` +
-      `Use one of the supported isolated TS ${TS_BASELINE_COMMIT} entrypoints:\n` +
-      `  1. Point to an already installed & built ${TS_BASELINE_COMMIT} checkout (never mutated):\n` +
-      `       node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --ts-dir <ts-3878436b5-dir>\n` +
-      `     (or set ROOST_INTEROP_TS_DIR=<ts-3878436b5-dir>)\n` +
-      `  2. Install strictly from the local pnpm store in a fresh temporary ${TS_BASELINE_COMMIT} worktree (offline, requires prepared packages/acp-extension-core):\n` +
-      `       node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --offline-install`
+      `Prepare an isolated ${TS_BASELINE_COMMIT} worktree with matching locked dependencies:\n` +
+      `  1. Check out ${TS_BASELINE_COMMIT} + submodule packages/acp-extension-core@${EXPECTED_ACP_CORE_REV}\n` +
+      `  2. Run \`pnpm install --frozen-lockfile\` and build \`packages/acp-extension-core\` (` +
+      `producing dist/index.js)\n` +
+      `  3. Pass that read-only directory via --ts-dir (or env ROOST_INTEROP_TS_DIR):\n` +
+      `       node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --ts-dir <ts-3878436b5-dir>`
   );
 }
 
-function runWorkerInTsBaseline(mode, extraEnv, strategy) {
+function runWorkerInTsBaseline(mode, extraEnv, deps) {
   const worktreeDir = mkdtempSync(join(tmpdir(), 'lody-ts-3878436b5-worktree-'));
   let createdSymlinks = [];
   try {
@@ -475,16 +427,8 @@ function runWorkerInTsBaseline(mode, extraEnv, strategy) {
         stdio: 'inherit',
       }
     );
-    let vitestBin;
-    if (strategy.kind === 'prepared-ts-dir') {
-      createdSymlinks = linkWorkspaceNodeModules(worktreeDir, strategy.deps);
-      vitestBin = join(strategy.deps.cliNodeModules, 'vitest', 'vitest.mjs');
-    } else {
-      const prepared = prepareOfflineInstallWorktree(worktreeDir);
-      createdSymlinks = prepared.createdSymlinks;
-      vitestBin = join(prepared.cliNodeModules, 'vitest', 'vitest.mjs');
-    }
-
+    createdSymlinks = linkWorkspaceNodeModules(worktreeDir, deps);
+    const vitestBin = join(deps.cliNodeModules, 'vitest', 'vitest.mjs');
     const workerTarget = join(
       worktreeDir,
       'apps',
@@ -518,10 +462,10 @@ function runWorkerInTsBaseline(mode, extraEnv, strategy) {
   }
 }
 
-function runGeneratePhase(strategy) {
+function runGeneratePhase(deps) {
   rmSync(tsFixturePath, { force: true });
   const startedAtMs = Date.now();
-  runWorkerInTsBaseline('generate', { ROOST_INTEROP_OUTPUT: tsFixturePath }, strategy);
+  runWorkerInTsBaseline('generate', { ROOST_INTEROP_OUTPUT: tsFixturePath }, deps);
   if (!existsSync(tsFixturePath)) {
     fail(`TS generator finished without writing ${tsFixturePath}`);
   }
@@ -582,7 +526,6 @@ function runRustInteropTest() {
 function parseCliArgs(argv) {
   let mode = null;
   let tsDirArg = process.env.ROOST_INTEROP_TS_DIR || null;
-  let offlineInstall = false;
   let help = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -594,8 +537,6 @@ function parseCliArgs(argv) {
         fail(`Conflicting mode flags: ${mode} and ${arg}`);
       }
       mode = arg;
-    } else if (arg === '--offline-install') {
-      offlineInstall = true;
     } else if (arg === '--ts-dir') {
       const next = argv[i + 1];
       if (!next || next.startsWith('--')) {
@@ -614,7 +555,7 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { mode, tsDirArg, offlineInstall, help };
+  return { mode, tsDirArg, help };
 }
 
 const parsed = parseCliArgs(process.argv.slice(2));
@@ -622,29 +563,28 @@ if (parsed.help || !parsed.mode) {
   console.log(
     'Usage:\n' +
       '  node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --ts-dir <ts-3878436b5-dir>\n' +
-      '  node apps/cli-rs/crates/engine/tests/fixtures/ts_3878436b5_roost_interop.mjs --roundtrip --offline-install\n' +
-      '  Options: --generate | --verify-rust | --roundtrip, --ts-dir <path> (or env ROOST_INTEROP_TS_DIR), --offline-install'
+      '  Options: --generate | --verify-rust | --roundtrip, --ts-dir <path> (or env ROOST_INTEROP_TS_DIR)'
   );
   process.exit(parsed.help ? 0 : 1);
 }
 
 assertCargoLockPinned();
 assertTsCommitAvailable();
-const strategy = resolveTsRunStrategy(parsed.tsDirArg, parsed.offlineInstall);
+const deps = resolveTsBaselineDeps(parsed.tsDirArg);
 mkdirSync(interopDir, { recursive: true });
 
 if (parsed.mode === '--generate') {
-  runGeneratePhase(strategy);
+  runGeneratePhase(deps);
   console.log(`[roost-interop] Generated real TS fixture: ${tsFixturePath}`);
 } else if (parsed.mode === '--verify-rust') {
   if (!existsSync(rustBatchesPath)) {
     fail(`Missing Rust-exported batches at ${rustBatchesPath}; run Rust interop test first.`);
   }
-  runWorkerInTsBaseline('verify-rust', { ROOST_INTEROP_INPUT: rustBatchesPath }, strategy);
+  runWorkerInTsBaseline('verify-rust', { ROOST_INTEROP_INPUT: rustBatchesPath }, deps);
   console.log(`[roost-interop] Verified Rust -> TS decode on ${rustBatchesPath}`);
 } else if (parsed.mode === '--roundtrip') {
-  runGeneratePhase(strategy);
+  runGeneratePhase(deps);
   runRustInteropTest();
-  runWorkerInTsBaseline('verify-rust', { ROOST_INTEROP_INPUT: rustBatchesPath }, strategy);
+  runWorkerInTsBaseline('verify-rust', { ROOST_INTEROP_INPUT: rustBatchesPath }, deps);
   console.log('[roost-interop] Real TS <-> Rust Roost bidirectional roundtrip succeeded.');
 }

@@ -343,15 +343,49 @@ async function generateFixture(outputPath: string): Promise<void> {
   await writeFile(outputPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
+function assertRustWrittenEntriesDecoded(
+  entries: Array<Record<string, unknown>>,
+  firstUserId: string
+): void {
+  const firstUser = entries.find((entry) => entry.id === firstUserId);
+  expect(firstUser).toBeDefined();
+  expect(firstUser?.role).toBe('user');
+  expect(firstUser?.status).toBe('handled');
+  expect(firstUser?.read).toBe(true);
+
+  const rsUser = entries.find((entry) => entry.id === 'u-rs-written-1');
+  expect(rsUser).toBeDefined();
+  expect(rsUser).toMatchObject({
+    id: 'u-rs-written-1',
+    role: 'user',
+    userId: 'user-rs-peer',
+    status: 'pending',
+    read: false,
+    items: [{ type: 'text', text: 'authored by Rust' }],
+  });
+
+  const rsAsst = entries.find((entry) => entry.id === 'a-rs-written-1');
+  expect(rsAsst).toBeDefined();
+  expect(rsAsst).toMatchObject({
+    id: 'a-rs-written-1',
+    role: 'assistant',
+    userTurnId: 'u-rs-written-1',
+    finished: true,
+    items: [{ type: 'text', text: 'streaming done' }],
+  });
+}
+
 async function verifyRustFixture(inputPath: string): Promise<void> {
   const fixture = JSON.parse(await readFile(inputPath, 'utf8')) as {
     readonly workspaceId: WorkspaceId;
     readonly sessionId: SessionId;
     readonly streamId: string;
+    readonly firstUserId: string;
     readonly batches_b64: readonly string[];
     readonly expectedVisible: unknown[];
   };
   expect(fixture.batches_b64.length).toBeGreaterThan(0);
+  expect(fixture.firstUserId).toBeTruthy();
   const rawBatches = fixture.batches_b64.map((b64) => new Uint8Array(Buffer.from(b64, 'base64')));
 
   // 1. Decode via `apps/cli/src/session/roost-node-session.ts`.
@@ -371,8 +405,11 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   const backend = await factory(sessionDoc, { historyBackend: 'roost' });
   cleanups.push(async () => backend.dispose?.());
   await backend.initialize({ skipAutoRead: false });
-  const nodeActual = JSON.parse(JSON.stringify(await backend.readHistory()));
+  const nodeActual = JSON.parse(JSON.stringify(await backend.readHistory())) as Array<
+    Record<string, unknown>
+  >;
   expect(nodeActual).toEqual(fixture.expectedVisible);
+  assertRustWrittenEntriesDecoded(nodeActual, fixture.firstUserId);
 
   // 2. Decode via `packages/shared/src/node/native-roost-session.ts`.
   const nativeDir = await mkdtemp(join(tmpdir(), 'lody-roost-native-verify-'));
@@ -391,8 +428,11 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   });
   const handle = createNativeRoostSessionHandle(adapter, fixture.workspaceId, fixture.sessionId);
   cleanups.push(async () => handle.close());
-  const nativeActual = JSON.parse(JSON.stringify(await handle.readSnapshot()));
+  const nativeActual = JSON.parse(JSON.stringify(await handle.readSnapshot())) as Array<
+    Record<string, unknown>
+  >;
   expect(nativeActual).toEqual(fixture.expectedVisible);
+  assertRustWrittenEntriesDecoded(nativeActual, fixture.firstUserId);
 }
 
 describe('TS 3878436b5 real Roost interop worker', () => {
