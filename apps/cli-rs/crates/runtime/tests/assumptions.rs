@@ -1920,6 +1920,8 @@ mod e2ee_sorbet;
 mod inv_fix_2;
 #[path = "assumptions/loro_archive_restore.rs"]
 mod loro_archive_restore;
+#[path = "assumptions/loro_chat_failed_notice.rs"]
+mod loro_chat_failed_notice;
 #[path = "assumptions/loro_worktree_terminal.rs"]
 mod loro_worktree_terminal;
 #[path = "assumptions/mcp_session_read.rs"]

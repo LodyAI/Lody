@@ -2704,5 +2704,144 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
     );
 }
 
+#[test]
+fn upsert_system_notice_persists_inside_turn_slice_dedups_and_survives_reopen() {
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+    use loro::{ExportMode, LoroDoc, LoroList, LoroMap};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("lw_sys_notice".to_string());
+    let mid = MachineId("m_sys_notice".to_string());
+    let sid = "s_sys_notice";
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    let doc = LoroDoc::new();
+    let history = doc.get_list("history");
+    for (tid, prompt) in [("u1", "first failed"), ("u2", "later turn")] {
+        let m = history.push_container(LoroMap::new()).unwrap();
+        m.insert("id", tid).unwrap();
+        m.insert("role", "user").unwrap();
+        m.insert("status", "pending").unwrap();
+        m.insert("read", false).unwrap();
+        m.insert("timestamp", "2026-12-12T10:00:00.000Z").unwrap();
+        m.insert_container("fileDiff", LoroList::new()).unwrap();
+        let items = m.insert_container("items", LoroList::new()).unwrap();
+        let item = items.push_container(LoroMap::new()).unwrap();
+        item.insert("type", "text").unwrap();
+        item.insert("text", prompt).unwrap();
+    }
+    doc.commit();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+        DataPlaneDelta::DocUpdate {
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                doc.export(ExportMode::Snapshot).unwrap(),
+            ),
+        },
+    )
+    .unwrap();
+
+    let first_write = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id: "agent-config-resolution-failed-u1".to_string(),
+                user_turn_id: Some("u1".to_string()),
+                timestamp: "2026-12-12T10:00:01.000Z".to_string(),
+                name: "chat_failed".to_string(),
+                meta: json!({
+                    "reason": "turn_pre_prompt_failed",
+                    "message": "Agent configuration could not be resolved; this turn was not started.",
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        first_write.as_deref(),
+        Some("agent-config-resolution-failed-u1")
+    );
+
+    // Same notice_id or second notice_id for the same turn must not duplicate.
+    let dup_same_id = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id: "agent-config-resolution-failed-u1".to_string(),
+                user_turn_id: Some("u1".to_string()),
+                timestamp: "2026-12-12T10:00:02.000Z".to_string(),
+                name: "chat_failed".to_string(),
+                meta: json!({ "reason": "turn_pre_prompt_failed", "message": "dup1" }),
+            },
+        )
+        .unwrap();
+    assert_eq!(dup_same_id, None);
+    let dup_same_turn = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id: "second-notice-u1".to_string(),
+                user_turn_id: Some("u1".to_string()),
+                timestamp: "2026-12-12T10:00:03.000Z".to_string(),
+                name: "chat_failed".to_string(),
+                meta: json!({ "reason": "turn_pre_prompt_failed", "message": "dup2" }),
+            },
+        )
+        .unwrap();
+    assert_eq!(dup_same_turn, None);
+
+    // Finishing an absent assistant must remain a no-op (never create fake assistant row).
+    hub.mutate_loro_session_doc(
+        &ws,
+        sid,
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "assistant-u1".to_string(),
+            ended_at: 1_765_000_000_000,
+            error_text: Some("no assistant".to_string()),
+        },
+    )
+    .unwrap();
+
+    drop(hub);
+    let reopened = LoroEngineHub::open_dir(temp.path(), mid).unwrap();
+    let entries = reopened
+        .read_loro_session_history_entries(&ws, sid)
+        .unwrap();
+    let ids: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["u1", "agent-config-resolution-failed-u1", "u2"],
+        "system notice must sit inside u1 slice before u2 and survive reopen"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.get("role").and_then(Value::as_str) == Some("assistant")),
+        "no fake assistant entry may be created"
+    );
+    assert_eq!(entries[1]["role"], "system");
+    assert_eq!(entries[1]["userTurnId"], "u1");
+    assert_eq!(entries[1]["fileDiff"], json!([]));
+    assert_eq!(entries[1]["items"][0]["type"], "system_notice");
+    assert_eq!(entries[1]["items"][0]["name"], "chat_failed");
+    assert_eq!(
+        entries[1]["items"][0]["meta"]["reason"],
+        "turn_pre_prompt_failed"
+    );
+}
+
 #[path = "assumptions/agent_store.rs"]
 mod agent_store;

@@ -855,6 +855,14 @@ pub enum LoroSessionDocMutation {
         text: String,
         timestamp: String,
     },
+    UpsertSystemNotice {
+        notice_id: String,
+        #[serde(default)]
+        user_turn_id: Option<String>,
+        timestamp: String,
+        name: String,
+        meta: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

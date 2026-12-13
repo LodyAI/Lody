@@ -459,8 +459,8 @@ pub(crate) async fn fail_loro_workdir_resolution(
         error = %error.message(),
         "refusing to start a session with unresolvable working directory"
     );
-    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
-    slot.lock().resolve_cancel_waiters();
+    // Persist the durable chat_failed notice before stamping failed/idle state so
+    // history readers observing the settled turn never miss the explanation.
     sink.record_chat_failed_notice(
         turn_id,
         assistant_id,
@@ -469,6 +469,8 @@ pub(crate) async fn fail_loro_workdir_resolution(
         &message,
     )
     .await;
+    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
+    slot.lock().resolve_cancel_waiters();
 }
 
 #[allow(clippy::too_many_arguments)]
