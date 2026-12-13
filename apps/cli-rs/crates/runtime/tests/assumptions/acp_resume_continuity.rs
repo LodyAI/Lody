@@ -1,9 +1,11 @@
 use super::*;
 use lody_agent::StdioAcpLauncher;
+use lody_app::VerifiedPrincipal;
 use lody_engine::LoroEngineHub;
 use lody_ports::{
-    AcpFailure, AcpSessionPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError,
-    PortErrorKind, SteerVerdict, UnavailableGithubPollerClient, UnavailablePtyPort,
+    AcpFailure, AcpSessionPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    LoroPendingUserTurn, PortError, PortErrorKind, SessionId, SteerVerdict,
+    UnavailableGithubPollerClient, UnavailablePtyPort,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1137,6 +1139,20 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
         Some("t1"),
     );
     append_roost_user_turn(&hub, &ws, sid_timeout, "t2", "turn 2 without history", None);
+    // Trailing steer/pending row after t2 must NOT bypass empty-history timeout or unblock restore.
+    hub.roost_upsert_raw_entry(
+        &ws,
+        sid_timeout,
+        &json!({
+            "id": "t3",
+            "role": "user",
+            "userId": "u_host",
+            "status": "pending_apply",
+            "timestamp": "2026-01-01T00:00:01.000Z",
+            "items": [{ "type": "text", "text": "trailing steer after t2 must not unblock" }],
+        }),
+    )
+    .expect("trailing t3 steer row");
     let mut resume_rx = acp_state.strict_resume_hit.subscribe();
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1196,7 +1212,10 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
             .any(|e| e["items"][0]["name"] == "resume_from_external_chat_history")
     );
 
-    // 2. Arrival-barrier case: runner pauses waiting for history, test delivers [u1, a1] and wakes Doc room.
+    // 2. Arrival-barrier case: t2 arrives via RPC before history syncs; runner waits on barrier,
+    //    test syncs [t1, assistant-t1, t2, t3] in order and wakes Doc room. t2 must replay only t1/a1
+    //    (never trailing t3), then t3 runs cleanly as its own follow-up turn.
+    runtime.set_history_sync_timeout(Duration::from_secs(60));
     let sid_arrive = "s-sync-arrive";
     seed_session_meta(
         &hub,
@@ -1210,9 +1229,33 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
         Some("t2"),
         Some("t1"),
     );
-    append_roost_user_turn(&hub, &ws, sid_arrive, "t2", "turn 2 after sync", None);
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let dispatch_res = runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &SessionId(sid_arrive.to_string()),
+            LoroPendingUserTurn {
+                turn_id: "t2".to_string(),
+                user_id: Some("u_host".to_string()),
+                prompt: "turn 2 after sync".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: None,
+                cli_type: Some("custom".to_string()),
+                agent_type: Some("cfg-sync".to_string()),
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect("offer rpc turn t2");
+    assert_eq!(dispatch_res, "accepted");
     let mut resume_rx2 = acp_state.strict_resume_hit.subscribe();
-    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(3), async {
         while acp_state.strict_resumes.lock().expect("strict").len() < 2 {
             resume_rx2.changed().await.unwrap();
@@ -1227,7 +1270,7 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
         "must wait on barrier before launching session/new"
     );
 
-    // Now simulate delayed history sync arriving while runner waits!
+    // Now simulate delayed history sync arriving in order [t1, assistant-t1, t2] plus trailing t3!
     hub.roost_upsert_raw_entry(
         &ws,
         sid_arrive,
@@ -1240,6 +1283,21 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
         &json!({ "id": "assistant-t1", "role": "assistant", "finished": true, "items": [{ "type": "text", "text": "synced a1" }] }),
     )
     .expect("a1");
+    append_roost_user_turn(&hub, &ws, sid_arrive, "t2", "turn 2 after sync", None);
+    append_roost_user_turn(
+        &hub,
+        &ws,
+        sid_arrive,
+        "t3",
+        "trailing t3 must not leak into t2",
+        None,
+    );
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid_arrive,
+        &BTreeMap::from([("latestUserMsgId".to_string(), json!("t3"))]),
+    )
+    .expect("publish latestUserMsgId t3");
     runtime.notify_data_plane_room_changed(
         &ws,
         &DataPlaneRoom::Doc {
@@ -1248,6 +1306,7 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     );
 
     wait_for_turn_settled(&hub, &push_sig, &ws, sid_arrive, "t2").await;
+    wait_for_turn_settled(&hub, &push_sig, &ws, sid_arrive, "t3").await;
     assert_eq!(acp_state.new_launches.load(Ordering::SeqCst), 1);
     let meta_arrive = hub
         .read_session_meta_entry(&ws, sid_arrive)
@@ -1256,12 +1315,16 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     assert_eq!(meta_arrive.acp_session_id.as_deref(), Some("acp-fresh-1"));
     {
         let prompts = acp_state.prompts.lock().expect("prompts");
-        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts.len(), 2);
         assert!(
             prompts[0].1.contains("synced u1")
                 && prompts[0].1.contains("synced a1")
                 && prompts[0].1.contains("turn 2 after sync")
+                && !prompts[0].1.contains("trailing t3 must not leak into t2"),
+            "t2 replay must exclude trailing t3: {}",
+            prompts[0].1
         );
+        assert_eq!(prompts[1].1, "trailing t3 must not leak into t2");
     }
     let arrive_entries = hub.roost_read_raw_entries(&ws, sid_arrive).unwrap();
     assert_eq!(
