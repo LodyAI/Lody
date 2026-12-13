@@ -3156,6 +3156,113 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
         fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
+    #[derive(Default)]
+    struct BridgeEventVisitor {
+        message: Option<String>,
+        workspace_id: Option<String>,
+        parity_json: Option<String>,
+    }
+
+    impl lody_telemetry::tracing::field::Visit for BridgeEventVisitor {
+        fn record_str(&mut self, field: &lody_telemetry::tracing::field::Field, value: &str) {
+            match field.name() {
+                "message" => self.message = Some(value.to_string()),
+                "workspace_id" => self.workspace_id = Some(value.to_string()),
+                "parity_json" => self.parity_json = Some(value.to_string()),
+                _ => {}
+            }
+        }
+
+        fn record_debug(
+            &mut self,
+            field: &lody_telemetry::tracing::field::Field,
+            value: &dyn std::fmt::Debug,
+        ) {
+            let rendered = format!("{value:?}");
+            let unquoted = rendered
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(&rendered)
+                .to_string();
+            match field.name() {
+                "message" if self.message.is_none() => self.message = Some(unquoted),
+                "workspace_id" if self.workspace_id.is_none() => self.workspace_id = Some(unquoted),
+                "parity_json" if self.parity_json.is_none() => self.parity_json = Some(unquoted),
+                _ => {}
+            }
+        }
+    }
+
+    struct BridgeEventSubscriber {
+        ws_a_stopped_tx: tokio::sync::watch::Sender<u32>,
+        bootstrapped_tx: tokio::sync::watch::Sender<u32>,
+        catalog_refused_tx: tokio::sync::watch::Sender<u32>,
+    }
+
+    impl lody_telemetry::tracing::Subscriber for BridgeEventSubscriber {
+        fn enabled(&self, _metadata: &lody_telemetry::tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(
+            &self,
+            _span: &lody_telemetry::tracing::span::Attributes<'_>,
+        ) -> lody_telemetry::tracing::span::Id {
+            lody_telemetry::tracing::span::Id::from_u64(1)
+        }
+
+        fn record(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _values: &lody_telemetry::tracing::span::Record<'_>,
+        ) {
+        }
+
+        fn record_follows_from(
+            &self,
+            _span: &lody_telemetry::tracing::span::Id,
+            _follows: &lody_telemetry::tracing::span::Id,
+        ) {
+        }
+
+        fn event(&self, event: &lody_telemetry::tracing::Event<'_>) {
+            let mut visitor = BridgeEventVisitor::default();
+            event.record(&mut visitor);
+            let msg = visitor.message.as_deref().unwrap_or("");
+            if msg == "cloud workspace bootstrap stopped due to terminal auth/permission error"
+                && visitor.workspace_id.as_deref() == Some("ws_a")
+            {
+                let next = self.ws_a_stopped_tx.borrow().saturating_add(1);
+                drop(self.ws_a_stopped_tx.send(next));
+            }
+            if event.metadata().target() == lody_telemetry::PARITY_TRACE_TARGET
+                && visitor
+                    .parity_json
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains("cloud_stream_bootstrapped"))
+            {
+                let next = self.bootstrapped_tx.borrow().saturating_add(1);
+                drop(self.bootstrapped_tx.send(next));
+            }
+            if msg == "cloud catalog refresh refused; stopping catalog discovery" {
+                let next = self.catalog_refused_tx.borrow().saturating_add(1);
+                drop(self.catalog_refused_tx.send(next));
+            }
+        }
+
+        fn enter(&self, _span: &lody_telemetry::tracing::span::Id) {}
+        fn exit(&self, _span: &lody_telemetry::tracing::span::Id) {}
+    }
+
+    let (ws_a_stopped_tx, mut ws_a_stopped_rx) = tokio::sync::watch::channel(0u32);
+    let (bootstrapped_tx, mut bootstrapped_rx) = tokio::sync::watch::channel(0u32);
+    let (catalog_refused_tx, mut catalog_refused_rx) = tokio::sync::watch::channel(0u32);
+    let _sub_guard = lody_telemetry::tracing::subscriber::set_default(BridgeEventSubscriber {
+        ws_a_stopped_tx,
+        bootstrapped_tx,
+        catalog_refused_tx,
+    });
+
     let handle = bridge
         .start(RemoteSyncContext {
             provider_check: None,
@@ -3176,11 +3283,10 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
 
     // 1. Single-workspace 401 on ws_a stops ws_a without marking the account revoked; ws_b stays usable.
     wait_watch_at_least(&mut ws_a_401_rx, 1, 30).await;
+    wait_watch_at_least(&mut ws_a_stopped_rx, 1, 30).await;
     wait_watch_at_least(&mut ws_b_sse_rx, 1, 30).await;
+    wait_watch_at_least(&mut bootstrapped_rx, 1, 30).await;
     wait_http_idle(&state.in_flight, &mut idle_rx, 30).await;
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
 
     assert_eq!(
         backend.control_plane().has_authenticated_session(),
@@ -3220,14 +3326,8 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
     state.catalog_revoked.store(true, Ordering::SeqCst);
     advance_virtual(Duration::from_secs(65)).await;
     wait_watch_at_least(&mut catalog_401_rx, 1, 30).await;
+    wait_watch_at_least(&mut catalog_refused_rx, 1, 30).await;
     wait_http_idle(&state.in_flight, &mut idle_rx, 30).await;
-
-    let mut guard = WallGuard::new(5);
-    while backend.control_plane().has_authenticated_session() != Some(false)
-        && !guard.is_timed_out()
-    {
-        tokio::task::yield_now().await;
-    }
     assert_eq!(
         backend.control_plane().has_authenticated_session(),
         Some(false),

@@ -854,4 +854,75 @@ mod tests {
         };
         assert_eq!(conflict_err.kind, PortErrorKind::Conflict);
     }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn official_cloud_discovery_sample_with_desktop_default_urls_starts_unisolated() {
+        let home = tempfile::tempdir().unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let cloud_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.path().to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            lody_env::keys::LODY_PLATFORM => Some("cloud".to_string()),
+            lody_env::keys::LODY_SERVER_URL => Some("https://api.lody.ai".to_string()),
+            lody_env::keys::LODY_AUTH_URL => Some("https://api.lody.ai".to_string()),
+            lody_env::keys::LODY_AUTH_SITE_URL => Some("https://lody.ai".to_string()),
+            _ => None,
+        })
+        .expect("valid official cloud host env");
+
+        // Matches official cloud ServerProfile sample from app_server_e2e / profile tests.
+        let official_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "lody-cloud",
+            "controlApiUrl": "https://api.lody.ai/api",
+            "authIssuerUrl": "https://lody.ai",
+            "siteOrigin": "https://lody.ai",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let profile = lody_backend::ServerProfile::from_discovery_json(
+            "https://api.lody.ai",
+            official_doc,
+            lody_ports::BackendNetworkPolicy::default(),
+        )
+        .expect("official cloud profile");
+        assert!(profile.server_id.is_official_cloud());
+
+        std::fs::create_dir_all(&cloud_env.data_dir).unwrap();
+        lody_backend::save_server_profile(&cloud_env.data_dir, &profile)
+            .expect("save official cloud profile");
+        std::fs::write(
+            cloud_env.data_dir.join("credentials.json"),
+            serde_json::json!({
+                "token": "tok_official_synthetic",
+                "user": { "id": "u_official" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (resolved, bridge_opt) =
+            resolve_connected_composition(&cloud_env, &clock).expect("official cloud composes");
+        assert_eq!(resolved.effective_data_dir, cloud_env.data_dir);
+        assert!(!resolved.has_isolated_backend_profile);
+        let backend = resolved.backend.expect("official backend");
+        assert_eq!(backend.profile().server_origin, "https://api.lody.ai");
+        let bridge = bridge_opt.expect("official sync bridge");
+        assert_eq!(bridge.api_base_url(), "https://api.lody.ai");
+        assert_eq!(bridge.convex_base_url(), "https://api.lody.ai/api");
+        assert_eq!(bridge.auth_base_url(), "https://lody.ai");
+
+        let (runtime, _) = compose_runtime(
+            &cloud_env,
+            resolved.effective_data_dir,
+            resolved.has_isolated_backend_profile,
+            Some(backend),
+            StorageLeaseMode::StorageOnly,
+            Arc::clone(&clock),
+            Arc::new(SystemIdGenerator::new()),
+        )
+        .expect("compose runtime with official cloud profile and desktop default URLs");
+        assert!(runtime.is_connected_composition());
+        drop(runtime);
+    }
 }
