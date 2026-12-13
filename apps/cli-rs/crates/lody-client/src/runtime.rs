@@ -214,6 +214,10 @@ impl LodyClientRuntime {
         &self.event_bus
     }
 
+    pub(crate) fn repo_client(&self) -> &Arc<RepoClient> {
+        &self.repo_client
+    }
+
     pub(crate) fn read_only_offline(&self) -> bool {
         self.state
             .lock()

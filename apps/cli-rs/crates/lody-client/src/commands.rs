@@ -21,20 +21,191 @@ use loro_repo_client::loro_repo_types::repo_meta::{
     mark_doc_deleted, set_doc_meta_field, upsert_doc,
 };
 use loro_repo_client::loro_repo_types::{
-    FlockScanQuery, RepoError, RoostBatchWrite, RoostQuery, TextIndexDefinition, TxId,
+    ClientRequest, FlockReadBudget, FlockReadSelector, FlockScanQuery, FlockStateEntry, RepoError,
+    RoomKey, RoostBatchWrite, RoostQuery, RpcResult, TextIndexDefinition, TxId, WireValue,
     WritePrecondition,
 };
 use loro_repo_client::{
     ClientError, EphemeralSetOpts, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const REPLY_SCHEMA_VERSION: u32 = 1;
 const SESSION_DOC_CAS_RETRIES: usize = 8;
 
 fn is_precondition_failed(err: &ClientError) -> bool {
     matches!(err, ClientError::Rpc(RepoError::PreconditionFailed { .. }))
+}
+
+fn flock_state_key_field(entry: &FlockStateEntry, doc_id: &str) -> Option<String> {
+    if entry.key.len() != 3 {
+        return None;
+    }
+    let parts: Vec<String> = entry
+        .key
+        .iter()
+        .filter_map(|k| serde_json::to_value(k).ok())
+        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+        .collect();
+    match parts.as_slice() {
+        [head, id, field] if head == "m" && id == doc_id => Some(field.clone()),
+        _ => None,
+    }
+}
+
+async fn read_session_meta_cas_state(
+    runtime: &LodyClientRuntime,
+    workspace_id: &WorkspaceId,
+    doc_id: &str,
+) -> PortResult<(TxId, TxId, Option<bool>, BTreeSet<String>)> {
+    let res = runtime
+        .repo_client()
+        .raw_call(ClientRequest::FlockReadMany {
+            namespace: workspace_id.0.clone(),
+            room: RoomKey::meta(),
+            selectors: vec![
+                FlockReadSelector::Key {
+                    key: flock_key(&["e", doc_id]),
+                },
+                FlockReadSelector::Prefix {
+                    prefix: flock_key(&["m", doc_id]),
+                },
+            ],
+            budget: FlockReadBudget {
+                max_rows: 4096,
+                max_bytes: 1024 * 1024,
+            },
+        })
+        .await
+        .map_err(crate::error::map_client_err)?;
+    let RpcResult::FlockReadMany {
+        tx_id,
+        room_tx_id,
+        results,
+        ..
+    } = res
+    else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected rpc result for flock_read_many on session meta",
+        ));
+    };
+    let [exists_rows, meta_rows] = results.as_slice() else {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            "unexpected selector count for session meta read",
+        ));
+    };
+    let exists = exists_rows
+        .iter()
+        .filter(|entry| !entry.deleted)
+        .filter_map(|entry| json_from_wire_value(entry.value.clone()).ok())
+        .find_map(|v| v.as_bool());
+    let live_fields = meta_rows
+        .iter()
+        .filter(|entry| !entry.deleted)
+        .filter_map(|entry| flock_state_key_field(entry, doc_id))
+        .collect();
+    Ok((tx_id, room_tx_id, exists, live_fields))
+}
+
+fn complete_session_create_reply(
+    runtime: &LodyClientRuntime,
+    ns: &loro_repo_client::Namespace,
+    workspace_id: &WorkspaceId,
+    sid: &SessionId,
+    doc_tx_id: TxId,
+    meta_tx_id: TxId,
+) -> PortResult<ClientReply> {
+    runtime.ensure_session_observers(workspace_id, sid, ns);
+    drop(
+        runtime
+            .event_bus()
+            .emit(ClientEventKind::Catalog(CatalogEvent::SessionListUpdated {
+                workspace_id: workspace_id.clone(),
+            })),
+    );
+    json_reply(json!({
+        "workspaceId": workspace_id.0,
+        "sessionId": sid.0,
+        "docTxId": doc_tx_id.0,
+        "metaTxId": meta_tx_id.0,
+    }))
+}
+
+async fn execute_session_create(
+    runtime: &LodyClientRuntime,
+    ns: &loro_repo_client::Namespace,
+    workspace_id: &WorkspaceId,
+    sid: &SessionId,
+    fields: Vec<(String, WireValue)>,
+) -> PortResult<ClientReply> {
+    let doc_id = session_doc_id(sid);
+    drop(
+        ns.meta()
+            .read(ReadMode::PullOnce)
+            .await
+            .map_err(crate::error::map_client_err)?,
+    );
+
+    let mut cached_doc_tx_id: Option<TxId> = None;
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let (meta_tx_id, room_tx_id, exists, live_fields) =
+            read_session_meta_cas_state(runtime, workspace_id, &doc_id).await?;
+        if exists == Some(false) {
+            return json_reply(json!({
+                "workspaceId": workspace_id.0,
+                "sessionId": sid.0,
+                "docTxId": 0,
+                "metaTxId": meta_tx_id.0,
+            }));
+        }
+        let doc_tx_id = match cached_doc_tx_id {
+            Some(id) => id,
+            None => ensure_session_doc_created(&session_doc(ns, sid), sid).await?,
+        };
+        if exists == Some(true) {
+            return complete_session_create_reply(
+                runtime,
+                ns,
+                workspace_id,
+                sid,
+                doc_tx_id,
+                meta_tx_id,
+            );
+        }
+        cached_doc_tx_id = Some(doc_tx_id);
+        let missing_fields: Vec<(String, WireValue)> = fields
+            .iter()
+            .filter(|(k, _)| !live_fields.contains(k))
+            .cloned()
+            .collect();
+        let ops = upsert_doc(doc_id.clone(), missing_fields, std::iter::empty::<String>());
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: room_tx_id,
+        };
+        match ns.meta().batch(ops, Some(pre)).await {
+            Ok(meta_ack) => {
+                return complete_session_create_reply(
+                    runtime,
+                    ns,
+                    workspace_id,
+                    sid,
+                    doc_tx_id,
+                    meta_ack.tx_id,
+                );
+            }
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session meta create conflicted after bounded CAS retries",
+    ))
 }
 
 async fn ensure_session_doc_created(
@@ -759,8 +930,7 @@ async fn execute_session(
         }
         "create" => {
             let sid = require_session_id(session_id, &payload)?;
-            let doc_id = session_doc_id(&sid);
-            let mut fields: Vec<(String, _)> = Vec::new();
+            let mut fields: Vec<(String, WireValue)> = Vec::new();
             if let Some(obj) = payload.as_object() {
                 for (k, v) in obj {
                     if k != "sessionId" {
@@ -768,25 +938,7 @@ async fn execute_session(
                     }
                 }
             }
-            let doc_tx_id = ensure_session_doc_created(&session_doc(&ns, &sid), &sid).await?;
-            let ops = upsert_doc(doc_id, fields, std::iter::empty::<String>());
-            let meta_ack = ns
-                .meta()
-                .batch(ops, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
-            runtime.ensure_session_observers(&workspace_id, &sid, &ns);
-            drop(runtime.event_bus().emit(ClientEventKind::Catalog(
-                CatalogEvent::SessionListUpdated {
-                    workspace_id: workspace_id.clone(),
-                },
-            )));
-            json_reply(json!({
-                "workspaceId": workspace_id.0,
-                "sessionId": sid.0,
-                "docTxId": doc_tx_id.0,
-                "metaTxId": meta_ack.tx_id.0,
-            }))
+            execute_session_create(runtime, &ns, &workspace_id, &sid, fields).await
         }
         "get" | "read_meta" => {
             let sid = require_session_id(session_id, &payload)?;
