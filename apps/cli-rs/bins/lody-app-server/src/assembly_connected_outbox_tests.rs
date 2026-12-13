@@ -199,8 +199,11 @@ mod cases {
             let g = hub_state.lock().await;
             assert!(
                 g.http_calls[pre_off..].is_empty(),
-                "offline transition/edits made HTTP calls: {:?}",
-                &g.http_calls[pre_off..]
+                "offline transition/edits made HTTP calls ({})",
+                summarize_http_calls(
+                    "outbox_offline_transition_and_edits",
+                    &g.http_calls[pre_off..]
+                )
             );
             assert!(g.streams_appends.is_empty());
         }
@@ -227,12 +230,13 @@ mod cases {
                 "expected replayed stream frames, got {}",
                 g.streams_appends.len()
             );
+            let non_empty_streams = g.streams_chunks.values().filter(|c| !c.is_empty()).count();
             assert!(
                 g.streams_chunks
                     .iter()
                     .any(|(p, c)| p.contains("today-alpha-outbox") && !c.is_empty()),
-                "expected advanced doc stream cursor: {:?}",
-                g.streams_chunks.keys().collect::<Vec<_>>()
+                "expected advanced doc stream cursor (tracked_streams={} non_empty_streams={non_empty_streams})",
+                g.streams_chunks.len()
             );
         }
         Box::pin(test_ws_sync(&rt_b, &ws_a))
@@ -244,10 +248,12 @@ mod cases {
             .await
             .expect("peer B open doc");
         let texts_b = decode_today_doc_texts(&clock, &snap_b);
+        let has_online_1 = texts_b.iter().any(|t| t == "outbox-online-fail-1");
+        let has_offline_2 = texts_b.iter().any(|t| t == "outbox-offline-2");
         assert!(
-            texts_b.iter().any(|t| t == "outbox-online-fail-1")
-                && texts_b.iter().any(|t| t == "outbox-offline-2"),
-            "peer B must read both failed-online and offline writes: {texts_b:?}"
+            has_online_1 && has_offline_2,
+            "peer B must read both failed-online and offline writes (text_count={} has_online_write={has_online_1} has_offline_write={has_offline_2})",
+            texts_b.len()
         );
         let ClientReply::Json { data: sess_b, .. } = rt_b
             .execute(ClientCommand::Session {
@@ -263,10 +269,12 @@ mod cases {
             panic!("json");
         };
         let mq = sess_b["doc"]["mq"].as_array().expect("mq array");
+        let has_prompt_1 = mq.iter().any(|m| m["prompt"] == "online-prompt-1");
+        let has_prompt_2 = mq.iter().any(|m| m["prompt"] == "offline-prompt-2");
         assert!(
-            mq.iter().any(|m| m["prompt"] == "online-prompt-1")
-                && mq.iter().any(|m| m["prompt"] == "offline-prompt-2"),
-            "peer B must read both queued session turns: {mq:?}"
+            has_prompt_1 && has_prompt_2,
+            "peer B must read both queued session turns (mq_len={} has_online_prompt={has_prompt_1} has_offline_prompt={has_prompt_2})",
+            mq.len()
         );
         rt_a.stop().await.expect("stop A");
         rt_b.stop().await.expect("stop B");

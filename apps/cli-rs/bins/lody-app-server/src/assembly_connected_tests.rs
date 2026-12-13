@@ -138,11 +138,11 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    type SharedKekMap = HashMap<(String, String), Vec<u8>>;
+    pub(super) type SharedKekMap = HashMap<(String, String), Vec<u8>>;
 
     #[cfg(feature = "connected")]
     #[derive(Clone, Default)]
-    struct SharedKekPort(Arc<Mutex<SharedKekMap>>);
+    pub(super) struct SharedKekPort(Arc<Mutex<SharedKekMap>>);
 
     #[cfg(feature = "connected")]
     #[async_trait]
@@ -891,6 +891,38 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
+    pub(super) fn summarize_http_calls(phase: &str, calls: &[(String, String)]) -> String {
+        let mut streams_get = 0usize;
+        let mut streams_write = 0usize;
+        let mut content_auth = 0usize;
+        let mut catalog = 0usize;
+        let mut other = 0usize;
+        for (path, _) in calls {
+            let (base, query) = path.split_once('?').unwrap_or((path, ""));
+            if base == "/api/loro-streams/token" || path.starts_with("e2eeContent:") {
+                content_auth += 1;
+            } else if base.starts_with("/streams/") {
+                if !query.is_empty() || base.ends_with("/bootstrap") {
+                    streams_get += 1;
+                } else {
+                    streams_write += 1;
+                }
+            } else if path.starts_with("deviceAuth:")
+                || path.starts_with("e2eeMembers:")
+                || path.starts_with("e2eeWorkspaces:")
+            {
+                catalog += 1;
+            } else {
+                other += 1;
+            }
+        }
+        format!(
+            "phase={phase} total={} streams_get={streams_get} streams_post_put={streams_write} content_auth={content_auth} catalog={catalog} other={other}",
+            calls.len(),
+        )
+    }
+
+    #[cfg(feature = "connected")]
     pub(super) async fn test_ws_sync(rt: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
         drop(
             rt.execute(ClientCommand::Workspace {
@@ -1269,15 +1301,16 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
+        let fence_calls = hub_state.lock().await;
         assert!(
-            !hub_state
-                .lock()
-                .await
+            !fence_calls
                 .http_calls
                 .iter()
                 .any(|(p, _)| p != "deviceAuth:listMyWorkspacesForCliToken"),
-            "fenced runtime must send zero workspace HTTP requests after cross-account verify"
+            "fenced runtime must send zero workspace HTTP requests after cross-account verify ({})",
+            summarize_http_calls("cross_account_fence", &fence_calls.http_calls)
         );
+        drop(fence_calls);
         drop(
             rt_a1
                 .doc_bridge()
@@ -1364,7 +1397,13 @@ mod cases {
                 .kind,
             PortErrorKind::Unauthorized
         );
-        assert!(hub_state.lock().await.http_calls.is_empty());
+        let logout_calls = hub_state.lock().await;
+        assert!(
+            logout_calls.http_calls.is_empty(),
+            "logout sync/read must make 0 HTTP calls ({})",
+            summarize_http_calls("logout_offline", &logout_calls.http_calls)
+        );
+        drop(logout_calls);
 
         // Same runtime stop()->start() restores lifecycle cleanliness after fence.
         rt_out.stop().await.expect("stop out");
@@ -2134,10 +2173,17 @@ mod cases {
                 .await
                 .expect("same-account offline switch"),
         );
-        assert!(
-            hub_state.lock().await.http_calls[pre_offline_http..].is_empty(),
-            "switch_profile(true) itself must make 0 HTTP calls"
-        );
+        {
+            let switch_calls = hub_state.lock().await;
+            assert!(
+                switch_calls.http_calls[pre_offline_http..].is_empty(),
+                "switch_profile(true) itself must make 0 HTTP calls ({})",
+                summarize_http_calls(
+                    "same_account_switch_offline",
+                    &switch_calls.http_calls[pre_offline_http..],
+                )
+            );
+        }
         let unlocked = test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
             .await
             .expect("same-account offline unlock");
@@ -2168,10 +2214,12 @@ mod cases {
             .await
             .expect("read back same-account offline write");
         let texts_off_2 = decode_today_doc_texts(&clock, &snap_off_2);
+        let has_off_1 = texts_off_2.iter().any(|t| t == "offline-write-1");
+        let has_off_2 = texts_off_2.iter().any(|t| t == "offline-write-2");
         assert!(
-            texts_off_2.iter().any(|t| t == "offline-write-1")
-                && texts_off_2.iter().any(|t| t == "offline-write-2"),
-            "expected both offline writes in doc A, got {texts_off_2:?}"
+            has_off_1 && has_off_2,
+            "expected both offline writes in doc A (count={} has_write_1={has_off_1} has_write_2={has_off_2})",
+            texts_off_2.len()
         );
         drop(
             rt.doc_bridge()
@@ -2179,7 +2227,17 @@ mod cases {
                 .await
                 .expect("offline plain open"),
         );
-        assert!(hub_state.lock().await.http_calls[pre_offline_http..].is_empty());
+        {
+            let same_acct_calls = hub_state.lock().await;
+            assert!(
+                same_acct_calls.http_calls[pre_offline_http..].is_empty(),
+                "same-account offline ops must make 0 HTTP calls ({})",
+                summarize_http_calls(
+                    "same_account_offline_ops",
+                    &same_acct_calls.http_calls[pre_offline_http..],
+                )
+            );
+        }
 
         // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject pair_discover_workspaces & unlock without HTTP calls or rebinding.
         *host_tok.lock() = Some("tok-beta-1".into());
@@ -2214,7 +2272,17 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        assert!(hub_state.lock().await.http_calls[pre_offline_http..].is_empty());
+        {
+            let switched_calls = hub_state.lock().await;
+            assert!(
+                switched_calls.http_calls[pre_offline_http..].is_empty(),
+                "switched-account offline ops must make 0 HTTP calls ({})",
+                summarize_http_calls(
+                    "switched_account_offline_ops",
+                    &switched_calls.http_calls[pre_offline_http..],
+                )
+            );
+        }
 
         // 4. Signed-out host (None) + profile/switch(readOnlyOffline=true) must also reject all cached E2EE access offline with 0 HTTP calls.
         *host_tok.lock() = None;
@@ -2244,7 +2312,17 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        assert!(hub_state.lock().await.http_calls[pre_offline_http..].is_empty());
+        {
+            let signed_out_calls = hub_state.lock().await;
+            assert!(
+                signed_out_calls.http_calls[pre_offline_http..].is_empty(),
+                "signed-out offline ops must make 0 HTTP calls ({})",
+                summarize_http_calls(
+                    "signed_out_offline_ops",
+                    &signed_out_calls.http_calls[pre_offline_http..],
+                )
+            );
+        }
 
         // 5. Re-unlock online as A, verify persisted content excluded rejected writes, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
         *host_tok.lock() = Some("tok-alpha-1".into());
@@ -2264,16 +2342,18 @@ mod cases {
             .await
             .expect("read back E2EE A after online re-unlock");
         let texts_off_online = decode_today_doc_texts(&clock, &snap_off_online);
+        let has_reopen_1 = texts_off_online.iter().any(|t| t == "offline-write-1");
+        let has_reopen_2 = texts_off_online.iter().any(|t| t == "offline-write-2");
+        let has_switched_rej = texts_off_online
+            .iter()
+            .any(|t| t == "switched-offline-reject");
+        let has_signed_out_rej = texts_off_online
+            .iter()
+            .any(|t| t == "signed-out-offline-reject");
         assert!(
-            texts_off_online.iter().any(|t| t == "offline-write-1")
-                && texts_off_online.iter().any(|t| t == "offline-write-2")
-                && !texts_off_online
-                    .iter()
-                    .any(|t| t == "switched-offline-reject")
-                && !texts_off_online
-                    .iter()
-                    .any(|t| t == "signed-out-offline-reject"),
-            "unexpected offline E2EE doc A texts after re-unlock: {texts_off_online:?}"
+            has_reopen_1 && has_reopen_2 && !has_switched_rej && !has_signed_out_rej,
+            "unexpected offline E2EE doc A texts after re-unlock (count={} has_write_1={has_reopen_1} has_write_2={has_reopen_2} has_switched_reject={has_switched_rej} has_signed_out_reject={has_signed_out_rej})",
+            texts_off_online.len()
         );
         *host_tok.lock() = Some("tok-beta-1".into());
         let pre_direct_off = hub_state.lock().await.http_calls.len();
@@ -2309,7 +2389,17 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        assert!(hub_state.lock().await.http_calls[pre_direct_off..].is_empty());
+        {
+            let direct_calls = hub_state.lock().await;
+            assert!(
+                direct_calls.http_calls[pre_direct_off..].is_empty(),
+                "direct offline start and rejected ops must make 0 HTTP calls ({})",
+                summarize_http_calls(
+                    "direct_start_offline_ops",
+                    &direct_calls.http_calls[pre_direct_off..],
+                )
+            );
+        }
         rt.stop().await.expect("stop");
 
         srv_task.abort();
@@ -2819,23 +2909,24 @@ mod cases {
             .await
             .expect("plaintext sync uses live host token");
         let plain_calls = hub_state.lock().await.http_calls.clone();
+        let plain_summary = summarize_http_calls("connected_plaintext_live_token", &plain_calls);
         assert!(
             plain_calls
                 .iter()
                 .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-beta-1"),
-            "expected /api/loro-streams/token with live tok-beta-1, got {plain_calls:?}"
+            "expected live plaintext streams token mint ({plain_summary})"
         );
         assert!(
             !plain_calls
                 .iter()
                 .any(|(p, t)| p == "/api/loro-streams/token" && t == "tok-alpha-1"),
-            "stale tok-alpha-1 must not be used for connected plaintext token mint: {plain_calls:?}"
+            "stale token must not be used for connected plaintext token mint ({plain_summary})"
         );
         assert!(
             plain_calls
                 .iter()
                 .any(|(p, t)| p.starts_with("/streams/") && t == "plain-stream-tok-beta-1-ws-plain"),
-            "expected /streams/ request carrying minted plaintext stream token: {plain_calls:?}"
+            "expected streams request carrying minted plaintext stream token ({plain_summary})"
         );
         rt_plain.stop().await.expect("stop plain");
 
