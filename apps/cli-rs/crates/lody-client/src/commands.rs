@@ -329,7 +329,7 @@ async fn execute_workspace(
         }
         "sync" => {
             let ws_id = require_workspace_id(runtime, workspace_id)?;
-            let ns = runtime.open_namespace(&ws_id).await?;
+            let ns = runtime.open_namespace_for_sync(&ws_id).await?;
             let remote_id = optional_str(&payload, "remoteId");
             let report = ns
                 .sync_all(remote_id)

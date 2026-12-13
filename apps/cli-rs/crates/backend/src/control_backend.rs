@@ -3,10 +3,11 @@ use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
-    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
-    NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
-    SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
-    WELL_KNOWN_CONFIGURATION_PATH, normalize_server_origin,
+    AuthAndAccessPort, BlobStorePort, E2eeControlPort, EncryptedContentTokenGrant,
+    EntitlementControlPort, LodyControlBackend, NotificationPort, PreviewTunnelPort,
+    PushDeviceRegistration, ScmControlPort, ServerProfile, SessionSharePublishRequest,
+    SessionShareRecord, SessionSharingPort, StreamsTokenPort, WELL_KNOWN_CONFIGURATION_PATH,
+    normalize_server_origin,
 };
 use lody_ports::{
     BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest, ClockPort,
@@ -51,6 +52,8 @@ struct ConvexWorkspaceListReply {
 #[serde(rename_all = "camelCase")]
 struct ConvexE2eeContentTokenReply {
     token: String,
+    #[serde(default)]
+    bucket_id: Option<String>,
     #[serde(default)]
     gateway_base_url: String,
     #[serde(default)]
@@ -432,13 +435,13 @@ impl StreamsTokenPort for ConvexControlBackend {
     }
 }
 
-#[async_trait]
-impl E2eeControlPort for ConvexControlBackend {
-    async fn mint_encrypted_content_token(
+impl ConvexControlBackend {
+    async fn mint_encrypted_content_grant_inner(
         &self,
         workspace_id: &WorkspaceId,
         credential: &str,
-    ) -> PortResult<StreamsSyncToken> {
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
         if !self.profile.supports(PlatformCapability::CloudSync) {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
@@ -458,6 +461,14 @@ impl E2eeControlPort for ConvexControlBackend {
         {
             obj.insert("cliToken".to_string(), Value::String(tok.to_string()));
         }
+        if let Some(rejected) = rejected_token.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "rejectedToken".to_string(),
+                Value::String(rejected.to_string()),
+            );
+        }
         let val = self
             .convex
             .call_convex("action", "e2eeContent:contentStreamsToken", args)
@@ -469,7 +480,7 @@ impl E2eeControlPort for ConvexControlBackend {
                 e,
             )
         })?;
-        let sync_url = {
+        let gateway_base_url = {
             let trimmed = reply.gateway_base_url.trim().trim_end_matches('/');
             if !trimmed.is_empty() {
                 trimmed.to_string()
@@ -485,17 +496,52 @@ impl E2eeControlPort for ConvexControlBackend {
                     .to_string()
             }
         };
+        let bucket_id = reply
+            .bucket_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         let expires_at_epoch_ms = reply.expires_at.unwrap_or_else(|| {
             self.clock
                 .now_epoch_ms()
                 .as_u64()
                 .saturating_add(reply.expires_in.unwrap_or(3600).saturating_mul(1_000))
         });
-        Ok(StreamsSyncToken {
+        Ok(EncryptedContentTokenGrant {
             token: reply.token,
-            sync_url,
+            gateway_base_url,
+            bucket_id,
             expires_at_epoch_ms,
         })
+    }
+}
+
+#[async_trait]
+impl E2eeControlPort for ConvexControlBackend {
+    async fn mint_encrypted_content_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        let grant = self
+            .mint_encrypted_content_grant_inner(workspace_id, credential, None)
+            .await?;
+        Ok(StreamsSyncToken {
+            token: grant.token,
+            sync_url: grant.gateway_base_url,
+            expires_at_epoch_ms: grant.expires_at_epoch_ms,
+        })
+    }
+
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        self.mint_encrypted_content_grant_inner(workspace_id, credential, rejected_token)
+            .await
     }
 
     fn iroh_relays(&self) -> Option<&IrohRelaySet> {
@@ -1264,6 +1310,16 @@ mod tests {
             .expect("mint e2ee content token");
         assert_eq!(e2ee_tok.token, "e2ee_stream_tok");
         assert_eq!(e2ee_tok.sync_url, format!("{origin}/e2ee-streams"));
+        let e2ee_grant = e2ee
+            .mint_encrypted_content_grant(&WorkspaceId("ws_1".to_string()), "dev-cred", Some("old"))
+            .await
+            .expect("mint e2ee content grant");
+        assert_eq!(e2ee_grant.token, "e2ee_stream_tok");
+        assert_eq!(
+            e2ee_grant.gateway_base_url,
+            format!("{origin}/e2ee-streams")
+        );
+        assert_eq!(e2ee_grant.bucket_id.as_deref(), Some("bucket_1"));
 
         // BlobStorePort
         let plan = backend

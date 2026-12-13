@@ -12,9 +12,10 @@ use lody_client::{
 };
 use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, E2eeControlPort,
-    LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2,
-    RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile, StreamsTokenPort,
-    WellKnownDiscoveryDoc, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    EncryptedContentTokenGrant, LodyControlBackend, RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+    RpcSecretEnvelopeV2, RpcSecretPublicKeyV2, RpcSecretRecipientV2, ServerId, ServerProfile,
+    StreamsTokenPort, WellKnownDiscoveryDoc, agent_config_exchange_context,
+    encrypt_rpc_secret_v2_with_max_chars,
 };
 use lody_ports::{
     AuthMethodDescriptor, CapabilitySet, ClockPort, IrohRelaySet, MachineAccessCheck,
@@ -250,6 +251,7 @@ impl StreamsTokenPort for MockStreamsTokens {
 
 struct MockE2eeControl {
     relays: IrohRelaySet,
+    clock: Option<Arc<dyn ClockPort>>,
 }
 
 #[async_trait]
@@ -259,10 +261,31 @@ impl E2eeControlPort for MockE2eeControl {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken> {
+        let now_ms = self
+            .clock
+            .as_ref()
+            .map_or(1_760_000_000_000, |c| c.now_epoch_ms().as_u64());
         Ok(StreamsSyncToken {
             token: format!("enc-tok:{}:{credential}", workspace_id.0),
             sync_url: "https://streams.invalid".to_string(),
-            expires_at_epoch_ms: 1_760_000_120_000,
+            expires_at_epoch_ms: now_ms.saturating_add(120_000),
+        })
+    }
+
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        _rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let tok = self
+            .mint_encrypted_content_token(workspace_id, credential)
+            .await?;
+        Ok(EncryptedContentTokenGrant {
+            token: tok.token,
+            gateway_base_url: tok.sync_url,
+            bucket_id: Some(format!("e2ee-bucket-{}", workspace_id.0)),
+            expires_at_epoch_ms: tok.expires_at_epoch_ms,
         })
     }
 
@@ -598,6 +621,10 @@ fn spawn_keyring_repo_server() -> (Arc<RepoClient>, Arc<Mutex<WireServerLog>>) {
 }
 
 fn make_backend() -> Arc<MockControlBackend> {
+    make_backend_with_clock(None)
+}
+
+fn make_backend_with_clock(clock: Option<Arc<dyn ClockPort>>) -> Arc<MockControlBackend> {
     Arc::new(MockControlBackend {
         profile: test_profile(),
         auth: MockAuthAccess,
@@ -607,6 +634,7 @@ fn make_backend() -> Arc<MockControlBackend> {
                 urls: vec!["https://relay.lody.ai".to_string()],
                 bearer_token: None,
             },
+            clock,
         },
     })
 }
@@ -622,7 +650,7 @@ fn make_client_with_store_and_kek(
     Arc<LoroE2eeRuntimeEngine>,
 ) {
     let (repo_client, wire_log) = spawn_keyring_repo_server();
-    let backend = make_backend();
+    let backend = make_backend_with_clock(Some(Arc::clone(&clock) as Arc<dyn ClockPort>));
     let host_bridge = Arc::new(TestHostBridge {
         token: Some("auth-token-1".to_string()),
         kek,

@@ -2,7 +2,7 @@ use crate::host_bridge::ClientHostBridge;
 use async_trait::async_trait;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use lody_core::{E2eeControlPort, LodyControlBackend};
+use lody_core::{E2eeControlPort, EncryptedContentTokenGrant, LodyControlBackend};
 use lody_ports::{IrohRelaySet, PortError, PortResult, StreamsSyncToken, WorkspaceId};
 use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId};
 use loro_e2ee::{
@@ -119,6 +119,20 @@ impl ControlBackendE2eeAdapter {
             .e2ee_port()
             .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
         port.mint_encrypted_content_token(workspace_id, credential)
+            .await
+    }
+
+    /// Mints an encrypted-content access grant carrying gateway URL and isolated bucket ID.
+    pub async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let port = self
+            .e2ee_port()
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
+        port.mint_encrypted_content_grant(workspace_id, credential, rejected_token)
             .await
     }
 

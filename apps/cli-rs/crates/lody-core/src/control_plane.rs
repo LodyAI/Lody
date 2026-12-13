@@ -71,6 +71,26 @@ pub trait StreamsTokenPort: Send + Sync {
     ) -> PortResult<StreamsSyncToken>;
 }
 
+/// Encrypted Loro Streams content grant returned by [`E2eeControlPort::mint_encrypted_content_grant`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncryptedContentTokenGrant {
+    pub token: String,
+    pub gateway_base_url: String,
+    pub bucket_id: Option<String>,
+    pub expires_at_epoch_ms: u64,
+}
+
+impl std::fmt::Debug for EncryptedContentTokenGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EncryptedContentTokenGrant")
+            .field("token", &"[REDACTED]")
+            .field("gateway_base_url", &self.gateway_base_url)
+            .field("bucket_id", &self.bucket_id)
+            .field("expires_at_epoch_ms", &self.expires_at_epoch_ms)
+            .finish()
+    }
+}
+
 /// Encrypted-workspace control-plane port (content tokens and Iroh relays).
 #[async_trait]
 pub trait E2eeControlPort: Send + Sync {
@@ -80,6 +100,25 @@ pub trait E2eeControlPort: Send + Sync {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken>;
+
+    /// Mints an encrypted-content access grant carrying gateway URL and optional isolated bucket ID,
+    /// optionally forwarding a rejected token so retries avoid reusing invalidated credentials.
+    async fn mint_encrypted_content_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        credential: &str,
+        _rejected_token: Option<&str>,
+    ) -> PortResult<EncryptedContentTokenGrant> {
+        let tok = self
+            .mint_encrypted_content_token(workspace_id, credential)
+            .await?;
+        Ok(EncryptedContentTokenGrant {
+            token: tok.token,
+            gateway_base_url: tok.sync_url,
+            bucket_id: None,
+            expires_at_epoch_ms: tok.expires_at_epoch_ms,
+        })
+    }
 
     /// Returns relay endpoints configured for this control plane.
     fn iroh_relays(&self) -> Option<&IrohRelaySet>;
