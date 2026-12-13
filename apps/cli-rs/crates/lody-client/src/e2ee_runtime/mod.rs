@@ -66,6 +66,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
@@ -111,6 +112,7 @@ impl LoroE2eeRuntimeEngine {
             event_sink_v2: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: RwLock::new(BTreeMap::new()),
+            unlocked_workspaces: RwLock::new(BTreeSet::new()),
             workspaces: AsyncMutex::new(BTreeMap::new()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
@@ -157,6 +159,20 @@ impl LoroE2eeRuntimeEngine {
         self.verify_and_pin_mode(&workspace_id, &mode)
     }
 
+    /// Resolves and unseals the active, unlocked, unrevoked 32-byte device credential (returned as
+    /// 64 lowercase hex chars inside `Zeroizing<String>`) scoped to `workspace_id`.
+    ///
+    /// Never shares credentials across workspaces and never awaits on inner `E2eeRuntime` locks,
+    /// avoiding deadlocks when invoked from `E2eeBackend` callbacks inside runtime mutations.
+    pub async fn resolve_active_device_credential_hex(
+        &self,
+        workspace_id: &WorkspaceId,
+        expected_genesis_hex: Option<&str>,
+    ) -> PortResult<zeroize::Zeroizing<String>> {
+        binding::resolve_active_device_credential_hex(self, workspace_id, expected_genesis_hex)
+            .await
+    }
+
     /// Returns the shared [`RepoClient`] bound to this engine.
     pub fn repo_client(&self) -> &Arc<RepoClient> {
         &self.repo_client
@@ -170,11 +186,11 @@ impl LoroE2eeRuntimeEngine {
     pub(super) fn control_adapter(&self, workspace_id: &WorkspaceId) -> ControlBackendE2eeAdapter {
         let mut backend_adapter =
             ControlBackendE2eeAdapter::from_control_backend(Arc::clone(&self.control_backend));
-        let resolved_blind = self
-            .blind_backend
-            .as_ref()
-            .map(Arc::clone)
-            .or_else(|| self.blind_backend_factory.as_ref().and_then(|f| f(workspace_id)));
+        let resolved_blind = self.blind_backend.as_ref().map(Arc::clone).or_else(|| {
+            self.blind_backend_factory
+                .as_ref()
+                .and_then(|f| f(workspace_id))
+        });
         if let Some(blind) = resolved_blind {
             backend_adapter = backend_adapter.with_blind_backend(blind);
         }

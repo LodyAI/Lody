@@ -47,6 +47,22 @@ const MAX_CACHED_STAGED_GROUPS: usize = 64;
 const MAX_EPOCH_PROBE_PAGES: usize = 32;
 const DELIVERY_ID_DOMAIN: &[u8] = b"lody-e2ee/local-epoch-delivery/v0";
 
+/// Resolves an unlocked, unrevoked device credential (`64` lowercase hex chars) scoped to a
+/// specific `(workspace_id, genesis_hash_opt)` without sharing credentials across workspaces.
+///
+/// Implementers return `Err(BackendError::NotFound)` only when the workspace is locked or has no
+/// persisted custody yet, and fail closed with `BackendError::Unauthorized` /
+/// `BackendError::Protocol` when revoked, wiped, upgrade-halted, missing encrypted credential,
+/// or mismatched in genesis.
+#[async_trait]
+pub trait DeviceCredentialResolver: Send + Sync {
+    async fn resolve_device_credential(
+        &self,
+        workspace_id: &str,
+        genesis_hash: Option<&str>,
+    ) -> Result<SecretString, BackendError>;
+}
+
 /// Configuration for [`ConvexE2eeBackend`].
 #[derive(Clone)]
 pub struct ConvexE2eeBackendConfig {
@@ -101,7 +117,8 @@ pub struct ConvexE2eeBackend {
     http: reqwest::Client,
     auth_token: RwLock<Option<SecretString>>,
     cli_token: RwLock<Option<SecretString>>,
-    device_credential: RwLock<Option<SecretString>>,
+    workspace_credentials: RwLock<BTreeMap<String, SecretString>>,
+    credential_resolver: Option<Arc<dyn DeviceCredentialResolver>>,
     clock: Arc<dyn ClockPort>,
     protocol_profile: ProtocolProfile,
     known_max_epoch: Mutex<Option<u32>>,
@@ -118,8 +135,12 @@ impl std::fmt::Debug for ConvexE2eeBackend {
             .field("has_auth_token", &self.auth_token.read().is_some())
             .field("has_cli_token", &self.cli_token.read().is_some())
             .field(
-                "has_device_credential",
-                &self.device_credential.read().is_some(),
+                "has_credential_resolver",
+                &self.credential_resolver.is_some(),
+            )
+            .field(
+                "static_workspace_credential_count",
+                &self.workspace_credentials.read().len(),
             )
             .finish()
     }
@@ -144,6 +165,10 @@ impl ConvexE2eeBackend {
             .trim_end_matches('/')
             .to_string();
         let http = build_async_http_client(&config.profile.network, Some(E2EE_REQUEST_TIMEOUT))?;
+        let mut workspace_credentials = BTreeMap::new();
+        if let Some(cred) = sanitize_secret(config.device_credential) {
+            workspace_credentials.insert(workspace_id.clone(), cred);
+        }
         Ok(Self {
             profile: config.profile,
             workspace_id,
@@ -151,7 +176,8 @@ impl ConvexE2eeBackend {
             http,
             auth_token: RwLock::new(sanitize_secret(config.auth_token)),
             cli_token: RwLock::new(sanitize_secret(config.cli_token)),
-            device_credential: RwLock::new(sanitize_secret(config.device_credential)),
+            workspace_credentials: RwLock::new(workspace_credentials),
+            credential_resolver: None,
             clock: config.clock,
             protocol_profile: ProtocolProfile::LODY_V1,
             known_max_epoch: Mutex::new(None),
@@ -179,6 +205,27 @@ impl ConvexE2eeBackend {
         })
     }
 
+    /// Convenience constructor injecting a runtime per-workspace [`DeviceCredentialResolver`].
+    pub fn from_profile_with_resolver(
+        profile: ServerProfile,
+        workspace_id: impl Into<String>,
+        auth_token: Option<String>,
+        resolver: Arc<dyn DeviceCredentialResolver>,
+        clock: Arc<dyn ClockPort>,
+    ) -> PortResult<Self> {
+        Ok(
+            Self::from_profile(profile, workspace_id, auth_token, None, clock)?
+                .with_credential_resolver(resolver),
+        )
+    }
+
+    /// Attaches a per-workspace [`DeviceCredentialResolver`] for dynamic unlocked credentials.
+    #[must_use]
+    pub fn with_credential_resolver(mut self, resolver: Arc<dyn DeviceCredentialResolver>) -> Self {
+        self.credential_resolver = Some(resolver);
+        self
+    }
+
     /// Configures an optional `cliToken` sent alongside `E2eeDeviceAccess` and history calls.
     #[must_use]
     pub fn with_cli_token(self, cli_token: Option<String>) -> Self {
@@ -191,9 +238,27 @@ impl ConvexE2eeBackend {
         *self.auth_token.write() = sanitize_secret(auth_token);
     }
 
-    /// Updates the bound 32-byte device credential hex used for device-authenticated endpoints.
+    /// Updates the explicit device credential scoped solely to `self.workspace_id`.
     pub fn set_device_credential(&self, device_credential: Option<String>) {
-        *self.device_credential.write() = sanitize_secret(device_credential);
+        self.set_workspace_credential(self.workspace_id.clone(), device_credential);
+    }
+
+    /// Updates or removes an explicit per-workspace device credential for `workspace_id`.
+    pub fn set_workspace_credential(
+        &self,
+        workspace_id: impl Into<String>,
+        device_credential: Option<String>,
+    ) {
+        let ws = workspace_id.into();
+        let mut guard = self.workspace_credentials.write();
+        match sanitize_secret(device_credential) {
+            Some(cred) => {
+                guard.insert(ws, cred);
+            }
+            None => {
+                guard.remove(&ws);
+            }
+        }
     }
 
     /// Returns the bound workspace ID.
@@ -257,7 +322,9 @@ impl ConvexE2eeBackend {
         let parsed: E2eeWorkspaceLedgerHeadDto = serde_json::from_value(val)
             .map_err(|e| BackendError::Protocol(format!("decode ledgerHead reply: {e}")))?;
         if parsed.workspace_id != self.workspace_id {
-            return Err(BackendError::Protocol("ledgerHead workspace mismatch".into()));
+            return Err(BackendError::Protocol(
+                "ledgerHead workspace mismatch".into(),
+            ));
         }
         Ok(parsed)
     }
@@ -270,18 +337,55 @@ impl ConvexE2eeBackend {
         self.cli_token.read().clone()
     }
 
-    fn device_credential(&self) -> Option<SecretString> {
-        self.device_credential.read().clone()
-    }
-
     fn require_auth_token(&self) -> Result<SecretString, BackendError> {
         self.auth_token()
             .ok_or_else(|| BackendError::Unauthorized("missing backend auth token".into()))
     }
 
-    fn require_device_credential(&self) -> Result<SecretString, BackendError> {
-        self.device_credential()
-            .ok_or_else(|| BackendError::Unauthorized("missing e2ee device credential".into()))
+    async fn resolve_required_credential(
+        &self,
+        workspace_id: &str,
+        genesis_hash: Option<&str>,
+    ) -> Result<SecretString, BackendError> {
+        if let Some(ref resolver) = self.credential_resolver {
+            return match resolver
+                .resolve_device_credential(workspace_id, genesis_hash)
+                .await
+            {
+                Ok(cred) => Ok(cred),
+                Err(BackendError::NotFound) => Err(BackendError::Unauthorized(format!(
+                    "missing or locked e2ee device credential for workspace '{workspace_id}'"
+                ))),
+                Err(other) => Err(other),
+            };
+        }
+        self.workspace_credentials
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| {
+                BackendError::Unauthorized(format!(
+                    "missing e2ee device credential for workspace '{workspace_id}'"
+                ))
+            })
+    }
+
+    async fn resolve_optional_credential(
+        &self,
+        workspace_id: &str,
+        genesis_hash: Option<&str>,
+    ) -> Result<Option<SecretString>, BackendError> {
+        if let Some(ref resolver) = self.credential_resolver {
+            return match resolver
+                .resolve_device_credential(workspace_id, genesis_hash)
+                .await
+            {
+                Ok(cred) => Ok(Some(cred)),
+                Err(BackendError::NotFound) => Ok(None),
+                Err(other) => Err(other),
+            };
+        }
+        Ok(self.workspace_credentials.read().get(workspace_id).cloned())
     }
 
     fn observe_epoch(&self, epoch: u32) {
@@ -373,6 +477,18 @@ impl ConvexE2eeBackend {
         args: Value,
         bearer: Option<SecretString>,
     ) -> Result<Value, BackendError> {
+        self.call_convex_with_redactions(kind, path, args, bearer, &[])
+            .await
+    }
+
+    async fn call_convex_with_redactions(
+        &self,
+        kind: &str,
+        path: &str,
+        args: Value,
+        bearer: Option<SecretString>,
+        redacted_secrets: &[SecretString],
+    ) -> Result<Value, BackendError> {
         let url = format!("{}/api/{kind}", self.convex_base_url);
         let mut req = self.http.post(&url).json(&json!({
             "path": path,
@@ -392,8 +508,23 @@ impl ConvexE2eeBackend {
         if let Some(ref tok) = bearer {
             body = body.replace(tok.expose_secret(), "[redacted]");
         }
-        if let Some(cred) = self.device_credential() {
-            body = body.replace(cred.expose_secret(), "[redacted]");
+        for secret in redacted_secrets {
+            if !secret.is_empty() {
+                body = body.replace(secret.expose_secret(), "[redacted]");
+            }
+        }
+        {
+            let static_creds: Vec<SecretString> = self
+                .workspace_credentials
+                .read()
+                .values()
+                .cloned()
+                .collect();
+            for cred in &static_creds {
+                if !cred.is_empty() {
+                    body = body.replace(cred.expose_secret(), "[redacted]");
+                }
+            }
         }
         if let Some(cli_tok) = self.cli_token() {
             body = body.replace(cli_tok.expose_secret(), "[redacted]");
@@ -432,7 +563,21 @@ impl ConvexE2eeBackend {
         args: Value,
         bearer: Option<SecretString>,
     ) -> Result<Resp, BackendError> {
-        let val = self.call_convex(kind, path, args, bearer).await?;
+        self.call_typed_with_redactions(kind, path, args, bearer, &[])
+            .await
+    }
+
+    async fn call_typed_with_redactions<Resp: DeserializeOwned>(
+        &self,
+        kind: &str,
+        path: &str,
+        args: Value,
+        bearer: Option<SecretString>,
+        redacted_secrets: &[SecretString],
+    ) -> Result<Resp, BackendError> {
+        let val = self
+            .call_convex_with_redactions(kind, path, args, bearer, redacted_secrets)
+            .await?;
         serde_json::from_value(val)
             .map_err(|e| BackendError::Protocol(format!("{path} response decode error: {e}")))
     }
@@ -441,7 +586,9 @@ impl ConvexE2eeBackend {
         &self,
         key: &EpochStagedGroupKeyDto,
     ) -> Result<Option<EpochStagedGroupDto>, BackendError> {
-        let cred = self.require_device_credential()?;
+        let cred = self
+            .resolve_required_credential(&self.workspace_id, Some(&key.genesis))
+            .await?;
         let cli_tok = self.cli_token();
         let auth = self.auth_token();
         let mut args = json!({
@@ -455,7 +602,13 @@ impl ConvexE2eeBackend {
             obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
         }
         let val = self
-            .call_convex("query", "e2eeEpochStaging:readGroup", args, auth)
+            .call_convex_with_redactions(
+                "query",
+                "e2eeEpochStaging:readGroup",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+            )
             .await?;
         if val.is_null() {
             return Ok(None);
@@ -513,12 +666,7 @@ impl ConvexE2eeBackend {
         }
 
         let reply: E2eeAppendRecordReplyDto = self
-            .call_typed(
-                "action",
-                "e2eeWorkspaces:appendRecord",
-                args,
-                Some(token),
-            )
+            .call_typed("action", "e2eeWorkspaces:appendRecord", args, Some(token))
             .await?;
 
         if reply.record_hash != request_id {
@@ -574,8 +722,15 @@ impl ConvexE2eeBackend {
         Ok((*self.known_max_epoch.lock()).unwrap_or(0))
     }
 
-    async fn put_mailbox_envelope(&self, id: &str, frame_hex: &str) -> Result<(), BackendError> {
-        let cred = self.require_device_credential()?;
+    async fn put_mailbox_envelope(
+        &self,
+        genesis_hex: &str,
+        id: &str,
+        frame_hex: &str,
+    ) -> Result<(), BackendError> {
+        let cred = self
+            .resolve_required_credential(&self.workspace_id, Some(genesis_hex))
+            .await?;
         let cli_tok = self.cli_token();
         let auth = self.auth_token();
         let mut args = json!({
@@ -591,7 +746,13 @@ impl ConvexE2eeBackend {
             obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
         }
         let val = self
-            .call_convex("mutation", "e2eeMailbox:put", args, auth)
+            .call_convex_with_redactions(
+                "mutation",
+                "e2eeMailbox:put",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+            )
             .await?;
         if !val.is_null() {
             let receipt: E2eeMailboxPutReceiptDto = serde_json::from_value(val)
@@ -615,7 +776,10 @@ impl E2eeBackend for ConvexE2eeBackend {
         limit: u32,
     ) -> Result<LedgerPage, BackendError> {
         let auth = self.auth_token();
-        let cred = self.device_credential();
+        let expected_genesis = to_lower_hex(group);
+        let cred = self
+            .resolve_optional_credential(&self.workspace_id, Some(&expected_genesis))
+            .await?;
         let cli_tok = self.cli_token();
         if auth.is_none() && cred.is_none() && cli_tok.is_none() {
             return Err(BackendError::Unauthorized(
@@ -647,11 +811,11 @@ impl E2eeBackend for ConvexE2eeBackend {
             }
         }
 
+        let redacted: Vec<SecretString> = cred.into_iter().collect();
         let page: E2eeWorkspaceHistoryPageDto = self
-            .call_typed("action", "e2eeWorkspaces:history", args, auth)
+            .call_typed_with_redactions("action", "e2eeWorkspaces:history", args, auth, &redacted)
             .await?;
 
-        let expected_genesis = to_lower_hex(group);
         if page.workspace_id != self.workspace_id || page.genesis_hash != expected_genesis {
             return Err(BackendError::Protocol(
                 "history page workspace or genesis mismatch".into(),
@@ -757,7 +921,10 @@ impl E2eeBackend for ConvexE2eeBackend {
         recipient: &DeviceId,
         cursor: Option<&str>,
     ) -> Result<EnvelopePage, BackendError> {
-        let cred = self.require_device_credential()?;
+        let expected_genesis = to_lower_hex(group);
+        let cred = self
+            .resolve_required_credential(&self.workspace_id, Some(&expected_genesis))
+            .await?;
         let cli_tok = self.cli_token();
         let auth = self.auth_token();
 
@@ -788,10 +955,15 @@ impl E2eeBackend for ConvexE2eeBackend {
         }
 
         let page: E2eeMailboxFetchReplyDto = self
-            .call_typed("query", "e2eeMailbox:fetch", args, auth)
+            .call_typed_with_redactions(
+                "query",
+                "e2eeMailbox:fetch",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+            )
             .await?;
 
-        let expected_genesis = to_lower_hex(group);
         let expected_recipient = to_lower_hex(recipient);
         if let Some(ref slot) = page.slot
             && (slot.genesis != expected_genesis
@@ -838,9 +1010,12 @@ impl E2eeBackend for ConvexE2eeBackend {
         _recipient: &DeviceId,
         _ids: &[String],
     ) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported(
-            "ack_envelopes_requires_signed_installation_report",
-        ))
+        // Convex e2eeMailbox retains frames and exposes no delete/ack endpoint
+        // (`packages/cloud-api/src/e2ee-device.ts`); `loro_e2ee::E2eeRuntime::sync_envelopes`
+        // deduplicates installed epochs locally via `seen_epochs` and requires ack `Ok(())`
+        // before running `session.apply_keyring()`. Signed `e2eeMailbox:report` remains
+        // separate until `E2eeBackend` surfaces a signed `InstallationReportV2`.
+        Ok(())
     }
 
     async fn stage_epoch(
@@ -855,7 +1030,7 @@ impl E2eeBackend for ConvexE2eeBackend {
             return Err(BackendError::Protocol("staged epoch mismatch".into()));
         }
         let envelopes = decode_candidate_envelopes_cbor(&envelopes_cbor)
-        .map_err(|e| BackendError::Protocol(format!("invalid staged envelopes: {e}")))?;
+            .map_err(|e| BackendError::Protocol(format!("invalid staged envelopes: {e}")))?;
 
         let dto = EpochStagedGroupDto {
             genesis: to_lower_hex(group),
@@ -879,14 +1054,16 @@ impl E2eeBackend for ConvexE2eeBackend {
         group: &GroupId,
         staged: EpochStagedGroupDto,
     ) -> Result<StageToken, BackendError> {
-        let cred = self.require_device_credential()?;
-        let cli_tok = self.cli_token();
-        let auth = self.auth_token();
-
         let core_group = staged.to_core()?;
         if &core_group.key.genesis != group {
             return Err(BackendError::Protocol("staged genesis mismatch".into()));
         }
+        let cred = self
+            .resolve_required_credential(&self.workspace_id, Some(&staged.genesis))
+            .await?;
+        let cli_tok = self.cli_token();
+        let auth = self.auth_token();
+
         self.observe_epoch(core_group.key.epoch);
 
         let key = EpochStagedGroupKeyDto {
@@ -909,7 +1086,13 @@ impl E2eeBackend for ConvexE2eeBackend {
         }
 
         let reply: StageEpochGroupReply = self
-            .call_typed("mutation", "e2eeEpochStaging:stageGroup", args, auth)
+            .call_typed_with_redactions(
+                "mutation",
+                "e2eeEpochStaging:stageGroup",
+                args,
+                auth,
+                std::slice::from_ref(&cred),
+            )
             .await?;
         if !reply.ok {
             return Err(BackendError::Protocol(
@@ -990,7 +1173,8 @@ impl E2eeBackend for ConvexE2eeBackend {
                 &routing.sender_device_id,
                 &routing.recipient_device_id,
             )?;
-            self.put_mailbox_envelope(&delivery_id, &env.frame_hex)
+            let genesis_hex = to_lower_hex(&routing.genesis);
+            self.put_mailbox_envelope(&genesis_hex, &delivery_id, &env.frame_hex)
                 .await?;
         }
 
@@ -1022,8 +1206,13 @@ impl E2eeBackend for ConvexE2eeBackend {
 
     async fn pairing_list_pending(&self) -> Result<Vec<AccountPairingSummary>, BackendError> {
         let token = self.require_auth_token()?;
-        self.call_typed("query", "e2eeAccountPairing:pending", json!({}), Some(token))
-            .await
+        self.call_typed(
+            "query",
+            "e2eeAccountPairing:pending",
+            json!({}),
+            Some(token),
+        )
+        .await
     }
 
     async fn pairing_read(
@@ -1071,13 +1260,15 @@ impl E2eeBackend for ConvexE2eeBackend {
         req: AccountPairingPublishRequest,
     ) -> Result<AccountPairingPublishReply, BackendError> {
         let token = self.require_auth_token()?;
-        let cred = self.require_device_credential()?;
         let cli_tok = self.cli_token();
 
-        let invitations: Vec<CloudPublishInvitation> = req
-            .invitations
-            .into_iter()
-            .map(|inv| CloudPublishInvitation {
+        let mut invitations = Vec::with_capacity(req.invitations.len());
+        let mut redacted_creds = Vec::with_capacity(req.invitations.len());
+        for inv in req.invitations {
+            let cred = self
+                .resolve_required_credential(&inv.workspace_id, Some(&inv.genesis_hash))
+                .await?;
+            invitations.push(CloudPublishInvitation {
                 workspace_id: inv.workspace_id,
                 credential: cred.expose_secret().to_string(),
                 cli_token: cli_tok.as_ref().map(|t| t.expose_secret().to_string()),
@@ -1087,8 +1278,9 @@ impl E2eeBackend for ConvexE2eeBackend {
                     id: d.id,
                     frame_hex: d.frame_hex,
                 }),
-            })
-            .collect();
+            });
+            redacted_creds.push(cred);
+        }
 
         let body = CloudPublishRequest {
             lookup_id: req.lookup_id,
@@ -1098,8 +1290,14 @@ impl E2eeBackend for ConvexE2eeBackend {
         };
         let args = serde_json::to_value(body)
             .map_err(|e| BackendError::Protocol(format!("serialize pairing_publish: {e}")))?;
-        self.call_typed("mutation", "e2eeAccountPairing:publish", args, Some(token))
-            .await
+        self.call_typed_with_redactions(
+            "mutation",
+            "e2eeAccountPairing:publish",
+            args,
+            Some(token),
+            &redacted_creds,
+        )
+        .await
     }
 
     async fn pairing_claim(
@@ -1492,8 +1690,8 @@ fn classify_convex_envelope(
             return err;
         }
         match code.to_ascii_uppercase().as_str() {
-            "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_EXPIRED" | "AUTH_REVOKED" | "TOKEN_EXPIRED"
-            | "FORBIDDEN" | "NOT_A_MEMBER" => {
+            "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_EXPIRED" | "AUTH_REVOKED"
+            | "TOKEN_EXPIRED" | "FORBIDDEN" | "NOT_A_MEMBER" => {
                 return BackendError::Unauthorized(format!("{path}: {code}"));
             }
             "CONFLICT" => return BackendError::Conflict,
