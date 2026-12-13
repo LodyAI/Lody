@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
+use crate::mcp_envelope::{
+    mcp_envelope_result, mcp_raw_text_result, mcp_structured_error_result, port_error_to_mcp_result,
+};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, MAX_MCP_STATUS_BATCH_SIZE,
     McpErrorEnvelope, McpSessionCancelOutcome, McpSessionHistoryQuery, McpSessionListQuery,
-    McpSessionReadOutcome, McpStructuredError, PortError, PortErrorKind, SessionId,
-    VerifiedPrincipal, WorkspaceId,
+    McpSessionReadOutcome, SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -19,48 +21,6 @@ struct SessionStatusManyArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SessionCancelArgs {
     session_id: String,
-}
-
-fn mcp_raw_text_result(text: String, is_error: bool) -> Value {
-    let mut text_block = serde_json::Map::new();
-    text_block.insert("type".to_string(), Value::String("text".to_string()));
-    text_block.insert("text".to_string(), Value::String(text));
-
-    let mut root = serde_json::Map::new();
-    root.insert(
-        "content".to_string(),
-        Value::Array(vec![Value::Object(text_block)]),
-    );
-    root.insert("isError".to_string(), Value::Bool(is_error));
-    Value::Object(root)
-}
-
-fn mcp_envelope_result<T: serde::Serialize>(payload: &T, is_error: bool) -> Value {
-    let text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
-    mcp_raw_text_result(text, is_error)
-}
-
-fn mcp_structured_error_result(code: &str, message: impl Into<String>, retryable: bool) -> Value {
-    mcp_envelope_result(
-        &McpErrorEnvelope::from_error(McpStructuredError::new(code, message, retryable)),
-        true,
-    )
-}
-
-fn port_error_to_mcp_result(err: &PortError) -> Value {
-    let (code, retryable) = match err.kind {
-        PortErrorKind::Unauthorized | PortErrorKind::Forbidden => ("FORBIDDEN", false),
-        PortErrorKind::NotFound => ("NOT_FOUND", false),
-        PortErrorKind::Conflict => ("CONFLICT", false),
-        PortErrorKind::InvalidInput => ("INVALID_INPUT", false),
-        PortErrorKind::Unavailable
-        | PortErrorKind::CapabilityUnavailable
-        | PortErrorKind::Timeout => ("UNAVAILABLE", true),
-        PortErrorKind::EntitlementReadOnly | PortErrorKind::Internal => {
-            (crate::error_map::mcp_tool_error_code(err), false)
-        }
-    };
-    mcp_structured_error_result(code, err.message.clone(), retryable)
 }
 
 fn normalize_object_args(args: &Value) -> Result<Value, Value> {
