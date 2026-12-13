@@ -22,6 +22,7 @@ export function appendSessionUserTurn(
   prompt: string,
   opts: {
     userId?: string;
+    agentType?: string;
     modelId?: string;
     modeId?: string;
     configOptionValues?: Record<string, unknown>;
@@ -58,7 +59,7 @@ export function appendSessionUserTurn(
   const inputCfg = turnMap.setContainer('inputConfig', new LoroMap());
   inputCfg.set('prompt', prompt);
   inputCfg.set('cliType', 'custom');
-  inputCfg.set('agentType', 'mock-parity-v2');
+  inputCfg.set('agentType', opts.agentType ?? 'mock-parity-v2');
   inputCfg.set('modelId', opts.modelId ?? 'v2-pro');
   inputCfg.set('modeId', opts.modeId ?? 'agent');
   if (opts.configOptionValues) {
