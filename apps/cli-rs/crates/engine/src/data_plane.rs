@@ -1809,6 +1809,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<bool> {
         crate::session_loro::has_ready_mq_entry(self, workspace_id, session_id)
     }
+
+    fn repair_user_turn_status_if_matches(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        request: &lody_ports::LoroUserTurnStatusRepair,
+    ) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
+        crate::session_loro::repair_user_turn_status_if_matches(
+            self,
+            workspace_id,
+            session_id,
+            request,
+        )
+    }
 }
 
 #[cfg(test)]

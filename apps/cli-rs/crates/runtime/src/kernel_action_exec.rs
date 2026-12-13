@@ -86,12 +86,23 @@ impl Drop for DrainActiveGuard {
     }
 }
 
+pub(crate) struct InFlightTurnGuard {
+    pub slot: Arc<Mutex<SessionSlot>>,
+}
+
+impl Drop for InFlightTurnGuard {
+    fn drop(&mut self) {
+        self.slot.lock().in_flight_turn_id = None;
+    }
+}
+
 pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
     pub idle_pump: Option<IdlePumpHandle>,
     pub drain_active: bool,
     pub drain_rescan_requested: bool,
+    pub doc_repair_requested: bool,
     pub interrupt_cancel: bool,
     pub queued_inputs: usize,
     pub is_roost: bool,
@@ -106,6 +117,9 @@ pub(crate) struct SessionSlot {
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
     pub active_assistant_id: Option<String>,
+    pub in_flight_turn_id: Option<String>,
+    pub pre_submit_canceled_turn_id: Option<String>,
+    pub ownership_lost: bool,
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
     pub cancel_drain_deadline_ms: Option<u64>,
@@ -129,6 +143,7 @@ impl SessionSlot {
             idle_pump: None,
             drain_active: false,
             drain_rescan_requested: false,
+            doc_repair_requested: false,
             interrupt_cancel: false,
             queued_inputs: 0,
             is_roost: false,
@@ -143,6 +158,9 @@ impl SessionSlot {
             native_watch_tx,
             turn_generation_active: None,
             active_assistant_id: None,
+            in_flight_turn_id: None,
+            pre_submit_canceled_turn_id: None,
+            ownership_lost: false,
             worktree_lease: None,
             resolved_workdir: None,
             cancel_drain_deadline_ms: None,

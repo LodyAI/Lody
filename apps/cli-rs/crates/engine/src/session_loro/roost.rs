@@ -16,6 +16,14 @@ use std::sync::OnceLock;
 
 #[path = "roost_index.rs"]
 mod roost_index;
+#[path = "roost_repair.rs"]
+mod roost_repair;
+
+pub(super) use roost_repair::repair_roost_user_turn_status_if_matches;
+#[cfg(test)]
+pub(super) use roost_repair::{
+    roost_test_create_turn_with_seed, roost_test_edit_turn_at_seq, roost_test_seed_legacy_raw_turn,
+};
 
 pub(crate) struct RoostStoredEntry {
     pub(crate) roost_turn_id: String,
@@ -103,12 +111,13 @@ fn roost_room_has_turns(
         .is_some_and(|arr| !arr.is_empty()))
 }
 
-fn roost_room_exists(
+#[cfg(test)]
+pub(super) fn roost_test_room_exists(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
 ) -> PortResult<bool> {
-    Ok(roost_read_query(hub, workspace_id, room, RoostQuery::Changes)?.is_some())
+    roost_room_exists(hub, workspace_id, room)
 }
 
 /// Resolves the active `RoostStream` room without migrating or double-writing:
@@ -1635,12 +1644,12 @@ pub(crate) fn roost_read_stored_entries(
 }
 
 #[cfg(test)]
-pub(super) fn roost_test_turn_next_seq(
+fn roost_test_turn_header(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
     roost_turn_id: &str,
-) -> PortResult<u64> {
+) -> PortResult<(u64, bool)> {
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     let Some(val) = roost_read_query(
         hub,
@@ -1662,7 +1671,8 @@ pub(super) fn roost_test_turn_next_seq(
             format!("Roost turn '{roost_turn_id}' not found"),
         ));
     }
-    val.pointer("/header/next_seq")
+    let next_seq = val
+        .pointer("/header/next_seq")
         .and_then(|v| {
             v.as_u64()
                 .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
@@ -1672,7 +1682,32 @@ pub(super) fn roost_test_turn_next_seq(
                 PortErrorKind::Internal,
                 format!("Roost turn '{roost_turn_id}' header missing next_seq"),
             )
-        })
+        })?;
+    let sealed = val
+        .pointer("/header/sealed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((next_seq, sealed))
+}
+
+#[cfg(test)]
+pub(super) fn roost_test_turn_next_seq(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    roost_turn_id: &str,
+) -> PortResult<u64> {
+    Ok(roost_test_turn_header(hub, workspace_id, session_id, roost_turn_id)?.0)
+}
+
+#[cfg(test)]
+pub(super) fn roost_test_turn_sealed(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    roost_turn_id: &str,
+) -> PortResult<bool> {
+    Ok(roost_test_turn_header(hub, workspace_id, session_id, roost_turn_id)?.1)
 }
 
 pub(crate) fn roost_read_raw_entries(
@@ -2501,7 +2536,7 @@ fn append_with_projection(
     })
 }
 
-fn roost_append_raw_entry_with_seal(
+pub(super) fn roost_append_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
@@ -2706,21 +2741,7 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
 
     // In-place primary edit when unsealed, locally owned, and no state segment overlays it.
     if !found.sealed && found.latest_state.is_none() && found.owner_hex == local_owner_hex {
-        let ops = if found.uses_lody_envelope {
-            vec![RoostBatchWriteOp::Set {
-                path: vec![RoostPathSegment::Key("content".to_string())],
-                value_json: serde_json::to_string(entry)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
-            }]
-        } else if found.uses_raw_entry {
-            vec![RoostBatchWriteOp::Set {
-                path: vec![RoostPathSegment::Key("rawEntry".to_string())],
-                value_json: serde_json::to_string(entry)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
-            }]
-        } else {
-            build_direct_object_edit_ops(&found.primary_entry, entry)?
-        };
+        let ops = roost_repair::build_primary_inplace_edit_ops(&found, entry)?;
         let (_next_seq, _sealed) = edit_existing_turn(
             RoostRoomWriter {
                 hub,
