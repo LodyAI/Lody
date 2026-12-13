@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { RequestPermissionRequest, SessionConfigOption } from '@agentclientprotocol/sdk/unstable';
+import type {
+  RequestPermissionRequest,
+  SessionConfigOption,
+} from '@agentclientprotocol/sdk/unstable';
 import type { AcpSessionNotification } from '@lody/shared';
 import {
   V1AntigravityPlanTracker,
