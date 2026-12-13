@@ -2442,9 +2442,12 @@ mod connected_interop {
                 .await
                 .map_err(|e| format!("read doc stream after rust writeback: {e}"))?;
         ensure!(
-            doc_after.status == 200 && !doc_after.body.is_empty(),
-            "writeback doc stream must exist with encrypted payload after rust writeback (status={}, bytes={})",
+            doc_after.status == 200
+                && !doc_after.next_offset.is_empty()
+                && !doc_after.body.is_empty(),
+            "writeback doc stream must exist with encrypted payload after rust writeback (status={}, has_offset={}, bytes={})",
             doc_after.status,
+            !doc_after.next_offset.is_empty(),
             doc_after.body.len()
         );
         ensure!(

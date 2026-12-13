@@ -330,6 +330,17 @@ async fn proxy_single_streams_exchange(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(500);
+    let raw_path = target.split('?').next().unwrap_or("");
+    let path = percent_decode_str(raw_path);
+    // Record before forwarding response bytes so clients observe the event once `.await` resolves.
+    state.lock().events.push(StreamGatewayEvent {
+        method,
+        path,
+        status,
+        req_body_bytes,
+        cred_role,
+    });
+
     let rewritten_resp = rewrite_http1_headers(resp_hdr_str, None);
     client
         .write_all(&rewritten_resp)
@@ -345,16 +356,6 @@ async fn proxy_single_streams_exchange(
         .await
         .map_err(|e| format!("copy upstream response body: {e}"))?;
     drop(client.shutdown().await);
-
-    let raw_path = target.split('?').next().unwrap_or("");
-    let path = percent_decode_str(raw_path);
-    state.lock().events.push(StreamGatewayEvent {
-        method,
-        path,
-        status,
-        req_body_bytes,
-        cred_role,
-    });
     Ok(())
 }
 
