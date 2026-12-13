@@ -54,12 +54,9 @@ export function resolveSettledSinceMs(meta: SessionMeta, nowMs: number): number 
   const tier = statusViewTier(tierInput, nowMs);
   const effectiveMessageMs = statusViewActivityAt(activityAt, tierInput.snoozedUntil, nowMs);
   if (tier === 'settled') {
-    // Settled is only ever an explicit settle with no newer activity.
     return tierInput.settledAt;
   }
 
-  // Seven quiet days no longer settle a conversation in the list (it is only marked
-  // idle there), but an idle root's build artifacts stay eligible for cleanup.
   if (!statusViewIdle(tierInput, nowMs)) {
     return null;
   }
