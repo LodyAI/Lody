@@ -363,7 +363,7 @@ impl HostSessionGuard {
                             Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen))
                         }
                     }
-                    Ok(Some(_other_user)) | Ok(None) => {
+                    Ok(Some(_)) | Ok(None) => {
                         Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen))
                     }
                     Err(err)

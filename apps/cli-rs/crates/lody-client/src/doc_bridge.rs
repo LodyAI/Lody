@@ -1,5 +1,5 @@
 use crate::auth::LodyAuthTokenProvider;
-use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee::{ClientE2eeEngine, ClientSessionGate};
 use crate::encrypted_remote::EncryptedRemoteCoordinator;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
