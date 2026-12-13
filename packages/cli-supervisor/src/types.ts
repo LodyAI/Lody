@@ -65,6 +65,7 @@ export type SupervisorState = {
   updatedAtMs: number;
   runtime?: CliRuntimeState;
   runtimeOwnership?: 'owned' | 'external';
+  probeUnavailable?: true;
   message?: string;
   retryAttempt?: number;
   retryInMs?: number;

@@ -1,4 +1,5 @@
 import {
+  AGENT_CONFIG_DOC_PREFIX,
   getAcpCapabilityCacheKey,
   getAgentConfigRoomId,
   getMachineFlockAcpCapabilities,
@@ -255,8 +256,18 @@ export async function deleteLoroRepoMetaAgentConfigIfPresent(
   await repo.flush();
 }
 
+const AGENT_CONFIG_EXISTENCE_RANGE = {
+  start: AGENT_CONFIG_DOC_PREFIX,
+  end: 'agent.',
+} as const;
+
+const MACHINE_EXISTENCE_RANGE = {
+  start: MACHINE_DOC_PREFIX,
+  end: 'machine.',
+} as const;
+
 export async function listLoroRepoMetaAgentConfigs(repo: LoroRepo): Promise<AgentConfigMeta[]> {
-  const roomIds = await listAliveDocIds(repo, isAgentConfigDocRoomId);
+  const roomIds = await listAliveDocIds(repo, isAgentConfigDocRoomId, AGENT_CONFIG_EXISTENCE_RANGE);
   const configs = await Promise.all(
     roomIds.map(async (roomId) => {
       const record = await repo.getDocMeta(roomId);
@@ -270,24 +281,30 @@ export async function listLoroRepoMetaAgentConfigs(repo: LoroRepo): Promise<Agen
 }
 
 async function listMachineIds(repo: LoroRepo): Promise<MachineId[]> {
-  const roomIds = await listAliveDocIds(repo, isMachineDocRoomId);
+  const roomIds = await listAliveDocIds(repo, isMachineDocRoomId, MACHINE_EXISTENCE_RANGE);
   return roomIds.map((roomId) => roomId.slice(MACHINE_DOC_PREFIX.length) as MachineId);
 }
 
 async function listAliveDocIds(
   repo: LoroRepo,
-  predicate: (docId: string) => boolean
+  predicate: (docId: string) => boolean,
+  existenceRange: { readonly start: string; readonly end: string }
 ): Promise<string[]> {
   const external = await listExternalActiveDocIds(repo, predicate);
   if (external) return external;
   const scanner = repo.getMeta();
   if (!scanner) return [];
-  const rows = await scanner.scan({ prefix: ['m'] });
+  const rows = await scanner.scan({
+    prefix: ['e'],
+    start: { kind: 'inclusive', key: ['e', existenceRange.start] },
+    end: { kind: 'exclusive', key: ['e', existenceRange.end] },
+    includeRaw: false,
+  });
   const ids = new Set<string>();
   for (const row of rows) {
     const key = row.key;
     if (!Array.isArray(key) || key.length < 2) continue;
-    if (key[0] !== 'm') continue;
+    if (key[0] !== 'e' || row.value !== true) continue;
     const docId = key[1];
     if (typeof docId !== 'string') continue;
     if (!predicate(docId)) continue;

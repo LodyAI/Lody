@@ -79,7 +79,10 @@ export interface NodeProcessApi {
    * enumerate them. Scans the whole process table, so it is for the rare
    * check after a bounded wait, never for a polling loop.
    */
-  readonly listProcessGroup?: (pgid: number) => readonly ProcessGroupMember[] | null;
+  readonly listProcessGroup?: (
+    pgid: number,
+    signal?: AbortSignal
+  ) => readonly ProcessGroupMember[] | null | Promise<readonly ProcessGroupMember[] | null>;
   /** Optional `/proc` reader override for deterministic Linux process-table tests. */
   readonly readProcFile?: (filePath: string) => string | null;
 }
@@ -184,21 +187,90 @@ const listLinuxProcessGroup = (pgid: number): readonly ProcessGroupMember[] | nu
   return members;
 };
 
-/** Other POSIX hosts (macOS): one bounded `ps` over every process. */
-const listPsProcessGroup = (pgid: number): readonly ProcessGroupMember[] | null => {
-  const result = spawn.sync('ps', ['-axo', 'pid=,pgid=,stat='], {
-    encoding: 'buffer',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 2_000,
+const PS_PROCESS_GROUP_TIMEOUT_MS = 2_000;
+const PS_PROCESS_GROUP_MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+
+/** Other POSIX hosts (macOS): one async bounded `ps` over every process without blocking the event loop. */
+const listPsProcessGroup = (
+  pgid: number,
+  signal?: AbortSignal
+): Promise<readonly ProcessGroupMember[] | null> => {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let child: ChildProcess;
+    try {
+      child = spawn('ps', ['-axo', 'pid=,pgid=,stat='], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+
+    const killChild = () => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Already exited or inaccessible.
+      }
+    };
+
+    const finish = (value: readonly ProcessGroupMember[] | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+
+    const onAbort = () => {
+      killChild();
+      finish(null);
+    };
+
+    const timer = setTimeout(() => {
+      killChild();
+      finish(null);
+    }, PS_PROCESS_GROUP_TIMEOUT_MS);
+    timer.unref?.();
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > PS_PROCESS_GROUP_MAX_STDOUT_BYTES) {
+        killChild();
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    child.once('error', () => {
+      finish(null);
+    });
+
+    child.once('close', (code, exitSignal) => {
+      if (settled) return;
+      if (code !== 0 || exitSignal !== null) {
+        finish(null);
+        return;
+      }
+      const stdout = Buffer.concat(chunks).toString('utf8');
+      const members: ProcessGroupMember[] = [];
+      for (const line of stdout.split('\n')) {
+        const [pid, group, state] = line.trim().split(/\s+/u);
+        if (!pid || !state || Number(group) !== pgid) continue;
+        members.push({ pid: Number(pid), zombie: state.startsWith('Z') });
+      }
+      finish(members);
+    });
   });
-  if (result.error || result.status !== 0) return null;
-  const members: ProcessGroupMember[] = [];
-  for (const line of result.stdout.toString('utf8').split('\n')) {
-    const [pid, group, state] = line.trim().split(/\s+/u);
-    if (!pid || !state || Number(group) !== pgid) continue;
-    members.push({ pid: Number(pid), zombie: state.startsWith('Z') });
-  }
-  return members;
 };
 
 export const nodeProcessLive: NodeProcessApi = {
@@ -224,9 +296,11 @@ export const nodeProcessLive: NodeProcessApi = {
   kill: (pid, signal) => {
     process.kill(pid, signal);
   },
-  listProcessGroup: (pgid) => {
+  listProcessGroup: (pgid, signal) => {
     if (process.platform === 'win32') return null;
-    return process.platform === 'linux' ? listLinuxProcessGroup(pgid) : listPsProcessGroup(pgid);
+    return process.platform === 'linux'
+      ? listLinuxProcessGroup(pgid)
+      : listPsProcessGroup(pgid, signal);
   },
 };
 
@@ -366,14 +440,17 @@ export const posixGroupTree = (np: NodeProcessApi, pgid: number): ProcessTree =>
     isAlive,
     ...(listMembers
       ? {
-          hasRunningMembers: Effect.suspend(() => {
-            const members = listMembers(pgid);
+          hasRunningMembers: Effect.gen(function* () {
+            const members = yield* Effect.tryPromise({
+              try: (signal) => Promise.resolve(listMembers(pgid, signal)),
+              catch: () => null,
+            }).pipe(Effect.catch(() => Effect.succeed(null)));
             if (members === null || members.some((member) => !member.zombie)) {
-              return Effect.succeed(true);
+              return true;
             }
             // Nothing visible: the group emptied after the wait, or a member is
             // hidden from this user (`hidepid`). Only the kernel can tell.
-            return members.length > 0 ? Effect.succeed(false) : isAlive;
+            return members.length > 0 ? false : yield* isAlive;
           }),
         }
       : {}),
@@ -934,7 +1011,10 @@ const acquireProcess = Effect.fnUntraced(function* (
             } catch {
               // Best-effort EOF before signalling the owned connector PID.
             }
-            if (policy.graceMs > 0 && (yield* waitUntilGone(tree, Math.min(policy.graceMs, 3000)))) {
+            if (
+              policy.graceMs > 0 &&
+              (yield* waitUntilGone(tree, Math.min(policy.graceMs, 3000)))
+            ) {
               return;
             }
             yield* terminateTree(tree, policy);

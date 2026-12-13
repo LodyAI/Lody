@@ -428,6 +428,8 @@ export type ElectronCliState = {
   connectivity?: CliRuntimeConnectivity;
   runtime?: CliRuntimeState;
   runtimeOwnership?: 'owned' | 'external';
+  /** True when the supervised process or lease is alive, but status probes are currently failing/timing out. */
+  probeUnavailable?: true;
   message?: string;
   /**
    * Fatal because a Host owns the runtime endpoint but refuses this desktop

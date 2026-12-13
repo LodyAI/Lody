@@ -1069,20 +1069,92 @@ describe('CliSupervisor lifecycle actor', () => {
     mode = 'timeout';
     await vi.advanceTimersByTimeAsync(7_900);
     expect(supervisor.getState().phase).toBe('running');
+    expect(supervisor.getState().probeUnavailable).toBeUndefined();
     await vi.advanceTimersByTimeAsync(1_000);
     expect(supervisor.getState().phase).toBe('reconnecting');
-    expect(supervisor.getState().runtime).toBeUndefined();
+    expect(supervisor.getState().probeUnavailable).toBe(true);
+    expect(supervisor.getState().runtime?.pid).toBe(runtime.pid);
 
     mode = 'healthy';
     await vi.advanceTimersByTimeAsync(1_000);
     expect(supervisor.getState().phase).toBe('running');
+    expect(supervisor.getState().probeUnavailable).toBeUndefined();
     mode = 'disconnected';
     await vi.advanceTimersByTimeAsync(1_000);
     expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(supervisor.getState().probeUnavailable).toBeUndefined();
+    expect(supervisor.getState().runtime?.pid).toBe(runtime.pid);
+
+    mode = 'timeout';
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(supervisor.getState().probeUnavailable).toBeUndefined();
+    expect(supervisor.getState().runtime?.pid).toBe(runtime.pid);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(supervisor.getState().probeUnavailable).toBe(true);
     expect(supervisor.getState().runtime?.pid).toBe(runtime.pid);
 
     const stop = supervisor.stop();
     run.exit({ code: 0, stdout: '', stderr: '' });
+    await stop;
+    expect(supervisor.getState().runtime).toBeUndefined();
+  });
+
+  it('retains attached external runtime identity on probe timeout while its lease holds, and clears when the lease disappears', async () => {
+    const owner = { instanceId: 'daemon-1', pid: 820, mode: 'daemon' as const };
+    const externalRuntime: CliRuntimeState = {
+      schemaVersion: 1,
+      phase: 'running',
+      pid: 821,
+      machineId: 'machine-ext-1',
+      updatedAtMs: 1,
+      issues: [],
+      supervisor: { instanceId: owner.instanceId, pid: owner.pid, launchMode: owner.mode },
+    };
+    let leaseOwner: typeof owner | null = owner;
+    let probeMode: 'ok' | 'timeout' | 'gone' = 'ok';
+    const replacement = createRun(822);
+    const spawn = vi.fn(() => replacement.handle);
+
+    const supervisor = createSupervisor(async () => ({ spawn }), {
+      existingRuntimePolicy: 'attach',
+      ownership: {
+        acquire: async () =>
+          leaseOwner ? { status: 'occupied', owner: leaseOwner } : { status: 'acquired' },
+        inspect: async () => leaseOwner,
+        release: vi.fn(),
+      },
+      probeIntervalMs: 1_000,
+      probeTimeoutMs: 800,
+      probeFailureThreshold: 2,
+      fetchRuntimeState: async ({ timeoutMs, onTimeout }) => {
+        if (probeMode === 'ok') return externalRuntime;
+        if (probeMode === 'gone') return null;
+        await new Promise<void>((resolve) => setTimeout(resolve, timeoutMs));
+        onTimeout?.();
+        return null;
+      },
+    });
+
+    await supervisor.start();
+    expect(supervisor.getState().runtime?.machineId).toBe('machine-ext-1');
+    expect(supervisor.getState().runtimeOwnership).toBe('external');
+
+    probeMode = 'timeout';
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(supervisor.getState().phase).toBe('reconnecting');
+    expect(supervisor.getState().probeUnavailable).toBe(true);
+    expect(supervisor.getState().runtime?.machineId).toBe('machine-ext-1');
+    expect(spawn).not.toHaveBeenCalled();
+
+    leaseOwner = null;
+    probeMode = 'gone';
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flushMicrotasks();
+    expect(spawn).toHaveBeenCalledOnce();
+    expect(supervisor.getActiveChild()).toBe(replacement.child);
+
+    const stop = supervisor.stop();
+    replacement.exit({ code: 0, stdout: '', stderr: '' });
     await stop;
   });
 
