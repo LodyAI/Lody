@@ -3,8 +3,8 @@ use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     DelegatedResultRecord, EnginePort, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionDocMutation, McpServerMount, McpServerTransport, PermissionDecision,
-    SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
+    LoroSessionControlSnapshot, LoroSessionDocMutation, McpServerMount, McpServerTransport,
+    PermissionDecision, SessionLiveStatus, SteerVerdict, WorkspaceSecurityMode,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -49,6 +49,18 @@ struct RecordingInbox {
     inner: MemoryInbox,
     delegated: Mutex<Vec<DelegatedResultRecord>>,
     delegated_notify: WatchSignal,
+    paused_states: Mutex<BTreeMap<(WorkspaceId, SessionId), bool>>,
+}
+
+impl RecordingInbox {
+    fn is_paused(&self, ws: &WorkspaceId, sid: &SessionId) -> bool {
+        self.paused_states
+            .lock()
+            .expect("paused_states")
+            .get(&(ws.clone(), sid.clone()))
+            .copied()
+            .unwrap_or(false)
+    }
 }
 
 impl InboxStorePort for RecordingInbox {
@@ -77,7 +89,19 @@ impl InboxStorePort for RecordingInbox {
     fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
         self.inner.is_input_ended(ws, sid, tid)
     }
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        self.inner.input_presence(ws, sid, tid)
+    }
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
+        self.paused_states
+            .lock()
+            .expect("paused_states")
+            .insert((ws.clone(), sid.clone()), paused);
         self.inner.set_inbox_paused(ws, sid, paused)
     }
     fn record_delegated_result(&self, rec: &DelegatedResultRecord) -> PortResult<bool> {
@@ -92,9 +116,12 @@ impl InboxStorePort for RecordingInbox {
 
 struct RecordingAcpState {
     actions: Mutex<Vec<String>>,
+    subagent_cancels: Mutex<Vec<String>>,
     mcp_mounts: Mutex<Vec<Vec<McpServerMount>>>,
+    launch_specs: Mutex<Vec<AcpSpawnSpec>>,
     reply_notify: WatchSignal,
     cancel_notify: WatchSignal,
+    subagent_cancel_notify: WatchSignal,
     sink_notify: WatchSignal,
     prompt_notify: WatchSignal,
     steer_entered: WatchSignal,
@@ -106,9 +133,12 @@ impl Default for RecordingAcpState {
     fn default() -> Self {
         Self {
             actions: Mutex::new(Vec::new()),
+            subagent_cancels: Mutex::new(Vec::new()),
             mcp_mounts: Mutex::new(Vec::new()),
+            launch_specs: Mutex::new(Vec::new()),
             reply_notify: WatchSignal::default(),
             cancel_notify: WatchSignal::default(),
+            subagent_cancel_notify: WatchSignal::default(),
             sink_notify: WatchSignal::default(),
             prompt_notify: WatchSignal::default(),
             steer_entered: WatchSignal::default(),
@@ -178,6 +208,16 @@ impl AcpSessionPort for RecordingAcpSession {
         Ok(())
     }
 
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        self.state
+            .subagent_cancels
+            .lock()
+            .expect("subagent_cancels")
+            .push(task_id.to_string());
+        self.state.subagent_cancel_notify.signal();
+        Ok(())
+    }
+
     fn terminate(&self) -> PortResult<()> {
         Ok(())
     }
@@ -202,6 +242,11 @@ impl AcpLauncherPort for RecordingAcpLauncher {
             .lock()
             .expect("MCP mounts")
             .push(spec.mcp_mounts.clone());
+        self.state
+            .launch_specs
+            .lock()
+            .expect("launch specs")
+            .push(spec.clone());
         self.state
             .sinks
             .lock()
@@ -292,6 +337,7 @@ struct StubDataPlane {
     agent_configs: Mutex<BTreeMap<(String, String), Value>>,
     session_metas: Mutex<BTreeMap<(String, String), LoroMetaSessionInfo>>,
     meta_fields: Mutex<BTreeMap<(String, String), BTreeMap<String, Value>>>,
+    loro_controls: Mutex<BTreeMap<(String, String), LoroSessionControlSnapshot>>,
     roost_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     loro_entries: Mutex<BTreeMap<(String, String), Vec<Value>>>,
     idle_notify: WatchSignal,
@@ -432,6 +478,21 @@ impl DataPlaneSyncPort for StubDataPlane {
         Ok(None)
     }
 
+    fn read_agent_config(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(self
+            .agent_configs
+            .lock()
+            .expect("agent configs")
+            .get(&(ws.0.clone(), machine_id.to_string()))
+            .filter(|cfg| cfg.get("id").and_then(Value::as_str) == Some(config_id))
+            .cloned())
+    }
+
     fn list_machine_sessions_needing_dispatch(
         &self,
         ws: &WorkspaceId,
@@ -505,7 +566,8 @@ impl DataPlaneSyncPort for StubDataPlane {
                 .unwrap_or("")
                 .to_string();
             out.push(LoroPendingUserTurn {
-                mcp_server_ids: Vec::new(),
+                mcp_server_ids: lody_ports::read_turn_mcp_server_ids(e.get("inputConfig")),
+                agent_config_id: lody_ports::read_turn_agent_config_id(e.get("inputConfig")),
                 turn_id: turn_id.to_string(),
                 user_id: e
                     .get("userId")
@@ -544,6 +606,21 @@ impl DataPlaneSyncPort for StubDataPlane {
             }
             if let Some(v) = fields.get("latestUserMsgId").and_then(Value::as_str) {
                 meta.latest_user_msg_id = Some(v.to_string());
+            }
+            if let Some(v) = fields.get("lastCanceledTurn").and_then(Value::as_str) {
+                meta.last_canceled_turn = Some(v.to_string());
+            }
+            if let Some(v) = fields.get("agentConfigId").and_then(Value::as_str) {
+                meta.agent_config_id = Some(v.to_string());
+            }
+            if let Some(v) = fields.get("cliType").and_then(Value::as_str) {
+                meta.cli_type = v.to_string();
+            }
+            if let Some(v) = fields.get("agentType").and_then(Value::as_str) {
+                meta.agent_type = v.to_string();
+            }
+            if let Some(v) = fields.get("acpSessionId").and_then(Value::as_str) {
+                meta.acp_session_id = Some(v.to_string());
             }
         }
         self.meta_fields_notify.signal();
@@ -681,6 +758,27 @@ impl DataPlaneSyncPort for StubDataPlane {
                 }
                 return Ok(Some(continuation_turn_id.clone()));
             }
+            LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id,
+                entry,
+                before_turn_id,
+            } => {
+                if !list
+                    .iter()
+                    .any(|e| e.get("id").and_then(Value::as_str) == Some(notice_id.as_str()))
+                {
+                    let idx = before_turn_id.as_deref().and_then(|tid| {
+                        list.iter()
+                            .position(|e| e.get("id").and_then(Value::as_str) == Some(tid))
+                    });
+                    if let Some(pos) = idx {
+                        list.insert(pos, entry.clone());
+                    } else {
+                        list.push(entry.clone());
+                    }
+                }
+                return Ok(Some(notice_id.clone()));
+            }
             _ => {}
         }
         Ok(None)
@@ -724,6 +822,20 @@ impl DataPlaneSyncPort for StubDataPlane {
         list.push(entry.clone());
         Ok(())
     }
+
+    fn read_loro_session_control(
+        &self,
+        ws: &WorkspaceId,
+        sid: &str,
+    ) -> PortResult<LoroSessionControlSnapshot> {
+        Ok(self
+            .loro_controls
+            .lock()
+            .expect("loro_controls")
+            .get(&(ws.0.clone(), sid.to_string()))
+            .cloned()
+            .unwrap_or_default())
+    }
 }
 
 struct StubArtifacts;
@@ -738,11 +850,15 @@ impl lody_ports::ArtifactRegistryPort for StubArtifacts {
         cwd: &Path,
         mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
+        let (command, args) = match &cfg.custom_acp {
+            Some(custom) => (custom.command.clone(), custom.args.clone()),
+            None => (PathBuf::from("true"), Vec::new()),
+        };
         Ok(AcpSpawnSpec {
             adapter_id: cfg.agent_type.clone(),
-            command: PathBuf::from("true"),
-            args: Vec::new(),
-            env: BTreeMap::new(),
+            command,
+            args,
+            env: cfg.env.clone(),
             cwd: cwd.to_path_buf(),
             mcp_mounts,
             resume_session_id: None,
@@ -953,6 +1069,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                     prompt: "hello".to_owned(),
                     input_blocks: vec![],
                     mcp_server_ids,
+                    agent_config_id: None,
                     cli_type: None,
                     agent_type: None,
                     mode_id: None,
@@ -1009,6 +1126,295 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and_applied_steer() {
+    struct DocChanges(WatchSignal);
+    impl lody_ports::DataPlanePushSink for DocChanges {
+        fn notify_room_updated(&self, _: &str, room: DataPlaneRoom) {
+            if matches!(room, DataPlaneRoom::Doc { .. }) {
+                self.0.signal();
+            }
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+    for is_roost in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dp =
+            lody_engine::LoroEngineHub::open_dir(temp.path(), MachineId("m_rec".into())).unwrap();
+        let ws = WorkspaceId("local".into());
+        let sid = SessionId("permission".into());
+        let room = DataPlaneRoom::Doc {
+            doc_id: "session-permission".into(),
+        };
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-permission"], &json!(true)),
+                (
+                    &["m", "session-permission"],
+                    &json!({
+                        "machineId": "m_rec", "cliType": "builtin", "agentType": "ok",
+                        "historyBackend": if is_roost { "roost" } else { "loro" },
+                    }),
+                ),
+            ],
+        )
+        .unwrap();
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: "local:mf:m_rec".into(),
+            },
+            &[(
+                &["agentConfig", "test"],
+                &json!({
+                    "id": "test", "machineId": "m_rec", "cliType": "builtin",
+                    "agentType": "ok", "name": "test", "env": {}
+                }),
+            )],
+        )
+        .unwrap();
+        let acp = Arc::new(RecordingAcpState::default());
+        let (runtime, _, _) = build_recording_runtime(
+            Arc::clone(&acp),
+            Arc::new(MemoryHistory::default()),
+            vec![],
+            Duration::from_secs(60),
+        );
+        let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+        let changes = Arc::new(DocChanges(WatchSignal::default()));
+        runtime.set_data_plane_push_sink(changes.clone());
+        let prompt = acp.prompt_notify.subscribe_next();
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: None,
+        };
+        runtime.dispatch_session_turn(&caller, &ws, &sid, serde_json::from_value(json!({
+            "turnId": "active", "prompt": "ask", "configOptionValues": {}, "status": "pending",
+        })).unwrap()).unwrap();
+        let sink = wait_for_acp_sink(&acp).await;
+        tokio::time::timeout(Duration::from_secs(5), prompt)
+            .await
+            .unwrap();
+
+        let options = vec![
+            json!({"optionId":"allow", "kind":"allow_once", "name":"Allow"}),
+            json!({"optionId":"deny", "kind":"reject_once", "name":"Deny"}),
+        ];
+        let ask = |id: &str| {
+            sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+                request_id: id.into(),
+                tool_call_id: id.into(),
+                title: "Apply?".into(),
+                options: options.clone(),
+            })
+        };
+        let answer = |assistant: &str, tool: &str, req: &str, choice: &str| {
+            dp.mutate_loro_session_doc(
+                &ws,
+                &sid.0,
+                is_roost,
+                &LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant.into(),
+                    tool_call_id: tool.into(),
+                    title: None,
+                    status: "pending".into(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: vec![],
+                    tool_name: None,
+                    now_ms: 1000,
+                    permission_request: Some(json!({
+                        "requestId": req, "options": options,
+                        "outcome": {"outcome":"selected", "optionId":choice, "_meta":{"kept":true}}
+                    })),
+                },
+            )
+            .unwrap();
+        };
+        let read_active = || {
+            if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid.0)
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row["id"] == "assistant-active")
+                    .unwrap()
+            } else {
+                dp.read_loro_session_history_entry(&ws, &sid.0, "assistant-active")
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        // A reconnect can replay a request after the client has already answered.
+        // No notification follows the early write.
+        answer("assistant-active", "early", "early", "deny");
+        let early = acp.reply_notify.subscribe_next();
+        ask("early");
+        tokio::time::timeout(Duration::from_secs(5), early)
+            .await
+            .expect("adopt early rejection");
+        assert_eq!(
+            read_active()["items"][0]["permissionRequest"]["outcome"]["_meta"]["kept"],
+            true
+        );
+
+        // Neither an old turn nor a different tool on the active turn owns this prompt.
+        dp.mutate_loro_session_doc(
+            &ws,
+            &sid.0,
+            is_roost,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "assistant-old".into(),
+                user_turn_id: "old".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                started_at: 1,
+                model_info: None,
+            },
+        )
+        .unwrap();
+        answer("assistant-old", "late", "late", "deny");
+        answer("assistant-active", "other-tool", "late", "deny");
+        let mut rx = changes.0.subscribe();
+        ask("late");
+        // The next ACP update is a barrier after the post-publication history check.
+        sink.on_acp_event(AcpInboundEvent::ToolStatus {
+            tool_call_id: "barrier".into(),
+            title: "Ready".into(),
+            status: "pending".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_active()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["toolCallId"] == "barrier")
+            {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let late = acp.reply_notify.subscribe_next();
+        answer("assistant-active", "late", "late", "allow");
+        runtime.notify_data_plane_room_changed(&ws, &room);
+        runtime.notify_data_plane_room_changed(&ws, &room);
+        tokio::time::timeout(Duration::from_secs(5), late)
+            .await
+            .expect("forward late approval");
+
+        let steered = runtime
+            .execute_async(
+                &caller,
+                AppCommand::SteerTurn {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId("steer".into()),
+                    prompt: "redirect".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            steered,
+            AppResponse::TurnSteered {
+                verdict: SteerVerdict::Applied,
+                ..
+            }
+        ));
+        // A row named after the steer ID must not supply a decision for the original prompt.
+        dp.mutate_loro_session_doc(
+            &ws,
+            &sid.0,
+            is_roost,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "assistant-steer".into(),
+                user_turn_id: "steer".into(),
+                timestamp: "2026-01-01T00:00:01Z".into(),
+                started_at: 2,
+                model_info: None,
+            },
+        )
+        .unwrap();
+        answer("assistant-steer", "doc", "doc", "deny");
+        ask("doc");
+        ask("rpc");
+        sink.on_acp_event(AcpInboundEvent::ToolStatus {
+            tool_call_id: "after-steer".into(),
+            title: "Ready".into(),
+            status: "pending".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !read_active()["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["toolCallId"] == "after-steer")
+            {
+                rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("both prompts persisted on the original assistant row");
+
+        let by_history = acp.reply_notify.subscribe_next();
+        answer("assistant-active", "doc", "doc", "allow");
+        runtime.notify_data_plane_room_changed(&ws, &room);
+        tokio::time::timeout(Duration::from_secs(5), by_history)
+            .await
+            .expect("post-steer history approval reaches ACP");
+
+        let rpc = || AppCommand::ReplyPermission {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            decision: PermissionDecision {
+                request_id: "rpc".into(),
+                selected_option_id: Some("deny".into()),
+                cancelled: false,
+                notes: None,
+            },
+        };
+        runtime
+            .execute_async(&caller, rpc())
+            .await
+            .expect("post-steer RPC rejection reaches ACP");
+        let active = read_active();
+        let request = &active["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["toolCallId"] == "rpc")
+            .unwrap()["permissionRequest"];
+        assert_eq!(request["outcome"]["optionId"], "deny");
+        assert_eq!(request["options"], json!(options));
+        let stale = runtime
+            .execute_async(&caller, rpc())
+            .await
+            .expect_err("stale RPC must not acknowledge a second decision");
+        assert_eq!(stale.kind, PortErrorKind::Conflict);
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".into(),
+        });
+        runtime.shutdown().await;
+        let actions = acp.actions.lock().unwrap();
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.starts_with("reply_permission:"))
+                .collect::<Vec<_>>(),
+            [
+                "reply_permission:early:deny",
+                "reply_permission:late:allow",
+                "reply_permission:doc:allow",
+                "reply_permission:rpc:deny"
+            ]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     let acp_state = Arc::new(RecordingAcpState::default());
     let history = Arc::new(MemoryHistory::default());
@@ -1047,7 +1453,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     let handle = runtime.session_handle(&ws, &sid).expect("actor handle");
     wait_for_running_or_idle(&handle, true).await;
     let acp_sink = wait_for_acp_sink(&acp_state).await;
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
+    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_1".to_string(),
         tool_call_id: "tc_1".to_string(),
         title: "Execute?".to_string(),
@@ -1070,6 +1476,9 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -1156,7 +1565,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
 
     // autoResolveAt already in the past relative to wall clock -> fires immediately without waiting 60s.
     let notified = acp_state.reply_notify.subscribe_next();
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
+    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_auto".to_string(),
         tool_call_id: "tc_auto".to_string(),
         title: "Confirm?".to_string(),
@@ -1333,6 +1742,9 @@ async fn manual_stop_child_never_sends_receipt_and_background_activity_defers_co
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: stopped_child_sid,
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -1445,15 +1857,25 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
             latest_user_msg_id: Some("u_crash_1".to_string()),
             last_handled_user_msg_id: None,
+            processing_user_msg_id: Some("u_crash_1".to_string()),
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1473,15 +1895,25 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
             latest_user_msg_id: Some("u_crash_enc".to_string()),
             last_handled_user_msg_id: None,
+            processing_user_msg_id: Some("u_crash_enc".to_string()),
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1595,15 +2027,25 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
             latest_user_msg_id: Some("u_silent_1".to_string()),
             last_handled_user_msg_id: None,
+            processing_user_msg_id: None,
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1656,15 +2098,25 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             agent_config_id: None,
             cli_type: "builtin".to_string(),
             agent_type: "ok".to_string(),
+            project_kind: None,
             local_project_id: None,
             local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
+            parent_session_id: None,
+            repo_full_name: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
             latest_user_msg_id: Some("u_loro_cancel".to_string()),
             last_handled_user_msg_id: None,
+            processing_user_msg_id: None,
             last_canceled_turn: None,
             is_archived: false,
+            is_deleted: false,
         },
     );
     dp.insert_roost_user_turn(
@@ -1693,7 +2145,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         }
         tokio::task::yield_now().await;
     }
-    acp_sink.on_acp_event(AcpInboundEvent::PermissionOptions {
+    acp_sink.on_acp_event(AcpInboundEvent::PermissionRequest {
         request_id: "perm_loro".to_string(),
         tool_call_id: "tc_loro".to_string(),
         title: "Allow?".to_string(),
@@ -1727,6 +2179,9 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             AppCommand::CancelSession {
                 workspace_id: ws_plain.clone(),
                 session_id: SessionId("s_loro_cancel".to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: true,
             },
         )
@@ -1825,6 +2280,9 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         ),
@@ -1841,4 +2299,654 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
     assert!(steer_res.is_ok());
 
     runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn roost_history_rpc_copy_history_and_cursor_pagination_roundtrip_with_loro_engine() {
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::SessionRunStatus;
+
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let (runtime_base, _, _) =
+        build_recording_runtime(acp_state, history, Vec::new(), Duration::from_secs(60));
+    let hub = LoroEngineHub::in_memory(MachineId("m_roost_rpc".to_string()));
+    let engine = RepoEngineClient::new(Arc::clone(&hub));
+    let ws = WorkspaceId("ws_roost_rpc".to_string());
+    let sid = SessionId("sess_roost_rpc".to_string());
+
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_roost".to_string()),
+            owner_machine_id: MachineId("m_roost_rpc".to_string()),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("seed session existence in meta");
+    let mut meta_fields = BTreeMap::new();
+    meta_fields.insert("historyBackend".to_string(), json!("roost"));
+    hub.update_loro_session_meta_fields(&ws, &sid.0, &meta_fields)
+        .expect("seed roost historyBackend");
+
+    let runtime = runtime_base.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let rpc = runtime
+        .session_history_rpc()
+        .expect("runtime exposes session_history_rpc");
+
+    let x = json!({
+        "id": "x",
+        "role": "user",
+        "timestamp": "2026-12-13T00:00:00Z",
+        "status": "handled",
+        "items": [{ "type": "text", "text": "entry x" }],
+    });
+    let y = json!({
+        "id": "y",
+        "role": "assistant",
+        "userTurnId": "x",
+        "timestamp": "2026-12-13T00:00:01Z",
+        "finished": true,
+        "items": [{ "type": "text", "text": "entry y" }],
+    });
+
+    // D06: append x, then copy_history { history: [y] } returns { copied: 1 } and reads back [x, y].
+    let app_res = rpc
+        .write_history(&ws, &sid, "append", &json!({ "entry": x }))
+        .expect("append x");
+    assert_eq!(app_res.history_revision, 1);
+
+    let copy_res = rpc
+        .write_history(&ws, &sid, "copy_history", &json!({ "history": [y] }))
+        .expect("copy_history [y]");
+    assert_eq!(copy_res.result, Some(json!({ "copied": 1 })));
+    assert_eq!(copy_res.history_revision, 2);
+    assert_eq!(copy_res.history_count, 2);
+
+    // Colliding copy_history must fail without bumping revision or modifying stored history.
+    let dup_err = rpc
+        .write_history(&ws, &sid, "copy_history", &json!({ "history": [x] }))
+        .expect_err("duplicate copy_history must fail");
+    assert_eq!(dup_err.kind, PortErrorKind::InvalidInput);
+
+    let after_dup = rpc
+        .read_history(&ws, &sid, &json!({ "kind": "readAll" }))
+        .expect("readAll after failed copy");
+    assert_eq!(after_dup.history_revision, 2);
+    assert_eq!(after_dup.result, json!([x, y]));
+
+    // Append 3 more entries to verify cursor-addressed Roost hex cursors & pagination.
+    for idx in 1..=3 {
+        let entry = json!({
+            "id": format!("z-{idx}"),
+            "role": "user",
+            "timestamp": format!("2026-12-13T00:00:0{}Z", idx + 1),
+            "items": [{ "type": "text", "text": format!("msg z-{idx}") }],
+        });
+        rpc.write_history(&ws, &sid, "append", &json!({ "entry": entry }))
+            .expect("append z entry");
+    }
+
+    // D07: readLatestPage with limit/withCheckpoint/cursorAddressed emits rows/cursor/checkpoint/hasMoreOlder + page_turns.
+    let page1 = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({
+                "kind": "readLatestPage",
+                "limit": 2,
+                "withCheckpoint": true,
+                "cursorAddressed": true,
+            }),
+        )
+        .expect("readLatestPage");
+    assert_eq!(page1.history_revision, 5);
+    assert_eq!(page1.history_count, 5);
+    let cp5 = page1.result["checkpoint"]
+        .as_str()
+        .expect("checkpoint string");
+    assert!(
+        cp5.starts_with("gen:") && cp5.ends_with(":rev:5"),
+        "expected generation-scoped rev:5 checkpoint, got {cp5}"
+    );
+    let same_gen_changes = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({ "kind": "readChanges", "checkpoint": cp5 }),
+        )
+        .expect("same-gen readChanges");
+    assert_eq!(same_gen_changes.result["state"], json!("ready"));
+    assert_eq!(same_gen_changes.result["ids"], json!([]));
+    let legacy_changes = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({ "kind": "readChanges", "checkpoint": "rev:5" }),
+        )
+        .expect("legacy checkpoint readChanges");
+    assert_eq!(
+        legacy_changes.result,
+        json!({ "state": "reset", "checkpoint": cp5 })
+    );
+    assert_eq!(page1.result["hasMoreOlder"], json!(true));
+    assert!(page1.result.get("startPosition").is_none());
+    assert!(page1.result.get("totalCount").is_none());
+    let rows1 = page1.result["rows"].as_array().expect("rows1");
+    assert_eq!(rows1.len(), 2);
+    assert_eq!(rows1[0]["turnId"], json!("z-2"));
+    assert_eq!(rows1[1]["turnId"], json!("z-3"));
+    let cursor1 = page1.result["cursor"].as_str().expect("cursor1");
+    assert!(!cursor1.is_empty());
+    assert_eq!(rows1[0]["cursor"].as_str(), Some(cursor1));
+    let turns1 = page1.page_turns.expect("page_turns1");
+    assert_eq!(turns1.len(), 2);
+    assert_eq!(turns1[0]["id"], json!("z-2"));
+    assert_eq!(turns1[1]["id"], json!("z-3"));
+
+    // Subsequent readOlderPage via real Roost physical cursor.
+    let page2 = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({
+                "kind": "readOlderPage",
+                "cursor": cursor1,
+                "limit": 2,
+                "withCheckpoint": true,
+                "cursorAddressed": true,
+            }),
+        )
+        .expect("readOlderPage page2");
+    assert_eq!(page2.result["hasMoreOlder"], json!(true));
+    assert_eq!(page2.result["rows"][0]["turnId"], json!("y"));
+    assert_eq!(page2.result["rows"][1]["turnId"], json!("z-1"));
+    let cursor2 = page2.result["cursor"].as_str().expect("cursor2");
+
+    let page3 = rpc
+        .read_history(
+            &ws,
+            &sid,
+            &json!({
+                "kind": "readOlderPage",
+                "cursor": cursor2,
+                "limit": 2,
+                "withCheckpoint": true,
+                "cursorAddressed": true,
+            }),
+        )
+        .expect("readOlderPage page3");
+    assert_eq!(page3.result["hasMoreOlder"], json!(false));
+    assert_eq!(page3.result["cursor"], Value::Null);
+    assert_eq!(page3.result["rows"].as_array().expect("rows3").len(), 1);
+    assert_eq!(page3.result["rows"][0]["turnId"], json!("x"));
+
+    runtime.shutdown().await;
+}
+
+#[path = "session_turn_controls.rs"]
+mod session_turn_controls;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let ws = WorkspaceId("ws_custom_reopen".to_string());
+    let ws_e2ee = WorkspaceId("ws_e2ee_isolated".to_string());
+    let mid = MachineId("m_rec".to_string());
+    let sid = SessionId("sess_custom_reopen".to_string());
+
+    let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    hub.configure_workspace_e2ee(&ws_e2ee, [1u8; 32], [2u8; 32], &[])
+        .expect("configure e2ee workspace");
+    assert!(
+        hub.control_machine_agents(&ws_e2ee, json!({"action": "list"}))
+            .is_err(),
+        "encrypted workspace must stay isolated from ordinary private agent store"
+    );
+    assert!(
+        hub.read_private_machine_agent_configs(&ws_e2ee, &mid.0)
+            .expect("e2ee read returns None")
+            .is_none()
+    );
+
+    let saved = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": Value::Null,
+                "operationId": "11111111-1111-4111-8111-111111111111",
+                "config": {
+                    "id": "cfg-custom-reopen",
+                    "machineId": mid.0,
+                    "name": "Custom Reopen",
+                    "cliType": "custom",
+                    "agentType": "custom-reopen",
+                    "customAcp": {
+                        "command": "/opt/lody-test/custom-acp",
+                        "args": ["--acp", "--stdio"],
+                    },
+                    "env": {
+                        "LODY_TEST_LAUNCH_TOKEN": "private-launch-value",
+                    },
+                },
+            }),
+        )
+        .expect("save custom provider");
+    assert_eq!(saved["ok"], true);
+    let saved_v2 = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": Value::Null,
+                "operationId": "11111111-1111-4111-8111-111111111112",
+                "config": {
+                    "id": "cfg-custom-switch",
+                    "machineId": mid.0,
+                    "name": "Custom Switch",
+                    "cliType": "custom",
+                    "agentType": "custom-reopen",
+                    "customAcp": {
+                        "command": "/opt/lody-test/custom-acp-v2",
+                        "args": ["--v2"],
+                    },
+                    "env": {
+                        "LODY_TEST_LAUNCH_TOKEN": "switched-launch-value",
+                    },
+                },
+            }),
+        )
+        .expect("save switch provider");
+    assert_eq!(saved_v2["ok"], true);
+
+    let shared_display = hub
+        .flock_get_value(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+            },
+            &["agentConfig", "cfg-custom-reopen"],
+        )
+        .expect("read shared flock row")
+        .expect("display row published");
+    assert!(shared_display.get("customAcp").is_none());
+    assert_eq!(shared_display["env"], json!({}));
+
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess_custom_reopen"], &json!(true)),
+            (
+                &["m", "session-sess_custom_reopen"],
+                &json!({
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "custom-reopen",
+                    "agentConfigId": "cfg-custom-reopen",
+                    "historyBackend": "loro",
+                }),
+            ),
+        ],
+    )
+    .expect("seed session meta");
+    drop(hub);
+
+    let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
+    let acp = Arc::new(RecordingAcpState::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime = runtime.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    let prompt_sent = acp.prompt_notify.subscribe_next();
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            serde_json::from_value(json!({
+                "turnId": "turn-reopen-1",
+                "prompt": "verify private launch config",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .expect("pending turn"),
+        )
+        .expect("dispatch first turn after reopen");
+
+    let sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent)
+        .await
+        .expect("first turn must reach ACP launcher");
+
+    {
+        let specs = acp.launch_specs.lock().expect("launch specs");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].command, PathBuf::from("/opt/lody-test/custom-acp"));
+        assert_eq!(
+            specs[0].args,
+            vec!["--acp".to_string(), "--stdio".to_string()]
+        );
+        assert_eq!(
+            specs[0]
+                .env
+                .get("LODY_TEST_LAUNCH_TOKEN")
+                .map(String::as_str),
+            Some("private-launch-value")
+        );
+    }
+
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+
+    // #4295 per-turn explicit agentConfigId switch on the same provider type also resolves from private store.
+    let prompt_sent_2 = acp.prompt_notify.subscribe_next();
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            serde_json::from_value(json!({
+                "turnId": "turn-reopen-2",
+                "prompt": "switch to v2",
+                "agentConfigId": "cfg-custom-switch",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .expect("pending turn 2"),
+        )
+        .expect("dispatch switched turn");
+    let sink_2 = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent_2)
+        .await
+        .expect("second turn must reach ACP launcher");
+
+    {
+        let specs = acp.launch_specs.lock().expect("launch specs");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(
+            specs[1].command,
+            PathBuf::from("/opt/lody-test/custom-acp-v2")
+        );
+        assert_eq!(specs[1].args, vec!["--v2".to_string()]);
+        assert_eq!(
+            specs[1]
+                .env
+                .get("LODY_TEST_LAUNCH_TOKEN")
+                .map(String::as_str),
+            Some("switched-launch-value")
+        );
+    }
+
+    sink_2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_late_flock() {
+    use lody_ports::DataPlaneSyncPort;
+    use sha2::{Digest, Sha256};
+
+    // 1. Once `control_machine_agents` establishes a `migrated: true` private store,
+    // a later Flock-only write must be rejected rather than falling back to shared Flock.
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-migrated-empty".to_string());
+    let mid = MachineId("m_rec".to_string());
+    let sid = SessionId("sess-migrated-empty".to_string());
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    assert_eq!(
+        hub.control_machine_agents(&ws, json!({ "action": "list" }))
+            .unwrap()["ok"],
+        true
+    );
+
+    hub.flock_put_batch(
+        &ws,
+        &mf_room,
+        &[(
+            &["agentConfig", "cfg-cloud-late"],
+            &json!({
+                "id": "cfg-cloud-late",
+                "machineId": mid.0,
+                "name": "Late Shared Rejected",
+                "cliType": "custom",
+                "agentType": "mock-parity-v2",
+                "customAcp": { "command": "/opt/lody-test/cloud-late", "args": ["--cloud"] },
+                "env": { "CLOUD_TOKEN": "late-secret" },
+            }),
+        )],
+    )
+    .unwrap();
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess-migrated-empty"], &json!(true)),
+            (
+                &["m", "session-sess-migrated-empty"],
+                &json!({
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "mock-parity-v2",
+                    "agentConfigId": "cfg-cloud-late",
+                    "historyBackend": "loro",
+                }),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let acp = Arc::new(RecordingAcpState::default());
+    let (runtime, _, _) = build_recording_runtime(
+        Arc::clone(&acp),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime = runtime.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            serde_json::from_value(json!({
+                "turnId": "turn-cloud-late-1",
+                "prompt": "must not launch late flock after migrated:true",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut failed_noticed = false;
+    for _ in 0..80 {
+        if let Some(last_failed) = hub
+            .flock_get_value(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &["m", "session-sess-migrated-empty", "lastFailedUserMsgId"],
+            )
+            .unwrap()
+            && last_failed == json!("turn-cloud-late-1")
+        {
+            failed_noticed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        failed_noticed,
+        "turn must fail when private store is migrated:true and empty"
+    );
+    assert!(
+        acp.launch_specs.lock().unwrap().is_empty(),
+        "late shared Flock row must never launch once migrated:true private store exists"
+    );
+
+    // 2. Unmigrated TS v1 store with only private A launches default turn (no agentConfigId),
+    // then survives `list` migration + reopen.
+    let ws_priv = WorkspaceId("ws-unmigrated-priv".to_string());
+    let sid_priv = SessionId("sess-unmigrated-priv".to_string());
+    let priv_path = temp.path().join("agent-configs").join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(
+            json!([ws_priv.0, mid.0]).to_string().as_bytes()
+        ))
+    ));
+    std::fs::create_dir_all(priv_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &priv_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "migrated": false,
+            "sequence": 1,
+            "rows": [{
+                "key": ["agentConfig", "cfg-priv-a"],
+                "value": {
+                    "id": "cfg-priv-a",
+                    "machineId": mid.0,
+                    "name": "Private Unmigrated A",
+                    "cliType": "custom",
+                    "agentType": "custom-unmigrated",
+                    "customAcp": { "command": "/opt/lody-test/private-a", "args": [] },
+                    "env": { "PRIV_KEY": "priv-val" },
+                }
+            }],
+            "revisions": {},
+            "deleted": [],
+            "pendingReview": [],
+            "awaiting": {},
+            "approved": {},
+            "operations": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.flock_put_batch(
+        &ws_priv,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess-unmigrated-priv"], &json!(true)),
+            (
+                &["m", "session-sess-unmigrated-priv"],
+                &json!({
+                    "machineId": mid.0,
+                    "cliType": "custom",
+                    "agentType": "custom-unmigrated",
+                    "historyBackend": "loro",
+                }),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let prompt_sent_2 = acp.prompt_notify.subscribe_next();
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws_priv,
+            &sid_priv,
+            serde_json::from_value(json!({
+                "turnId": "turn-priv-1",
+                "prompt": "default select unmigrated private A",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let sink_2 = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent_2)
+        .await
+        .expect("default turn with only private A in unmigrated store must launch");
+    {
+        let specs = acp.launch_specs.lock().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].command, PathBuf::from("/opt/lody-test/private-a"));
+        assert_eq!(
+            specs[0].env.get("PRIV_KEY").map(String::as_str),
+            Some("priv-val")
+        );
+    }
+    sink_2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    runtime.shutdown().await;
+
+    assert_eq!(
+        hub.control_machine_agents(&ws_priv, json!({ "action": "list" }))
+            .unwrap()["ok"],
+        true
+    );
+    drop(hub);
+
+    let reopened =
+        lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub after migrate");
+    let acp_reopen = Arc::new(RecordingAcpState::default());
+    let (runtime_reopen, _, _) = build_recording_runtime(
+        Arc::clone(&acp_reopen),
+        Arc::new(MemoryHistory::default()),
+        vec![],
+        Duration::from_secs(60),
+    );
+    let runtime_reopen =
+        runtime_reopen.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    let prompt_sent_3 = acp_reopen.prompt_notify.subscribe_next();
+    runtime_reopen
+        .dispatch_session_turn(
+            &caller,
+            &ws_priv,
+            &sid_priv,
+            serde_json::from_value(json!({
+                "turnId": "turn-priv-2",
+                "prompt": "run migrated private A after reopen",
+                "configOptionValues": {},
+                "status": "pending",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let sink_3 = wait_for_acp_sink(&acp_reopen).await;
+    tokio::time::timeout(Duration::from_secs(5), prompt_sent_3)
+        .await
+        .expect("migrated private A must still launch after reopen");
+    assert_eq!(
+        acp_reopen.launch_specs.lock().unwrap()[0].command,
+        PathBuf::from("/opt/lody-test/private-a")
+    );
+    sink_3.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    runtime_reopen.shutdown().await;
 }

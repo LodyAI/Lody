@@ -8,6 +8,8 @@ pub mod projects;
 pub mod repo_client;
 pub mod schedules;
 mod session_loro;
+mod session_read;
+mod workspace_bundle;
 
 pub use history::RoostHistoryStore;
 pub use hub::{LoroEngineHub, WorkspaceE2eeState};

@@ -4,9 +4,10 @@ use crate::session_loro::{
 };
 use lody_ports::{
     EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
-    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
-    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnId, UserId, WorkspaceId,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
+    SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionPullRequestLink,
+    SessionRunStatus, TurnId, UserId, WorkspaceId, WorkspaceRemoteSyncConfig,
+    WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{
@@ -57,6 +58,160 @@ fn schedule_doc_room(schedule_id: &str) -> RoomKey {
     RoomKey::doc(format!("schedule-{schedule_id}"))
 }
 
+fn pull_request_url_key(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest_with_query) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let without_frag = rest_with_query.split(['?', '#']).next()?;
+    let (host_port, path) = without_frag.split_once('/')?;
+    let host_lower = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .to_ascii_lowercase();
+    if scheme_lower == "https" && host_lower == "github.com" {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 3
+            && segs[2] == "pull"
+            && let Some(num_str) = segs.get(3)
+            && let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+            && segs[0] != "."
+            && segs[0] != ".."
+            && segs[1] != "."
+            && segs[1] != ".."
+        {
+            return Some(format!(
+                "https://github.com/{}/{}/pull/{num}",
+                segs[0].to_ascii_lowercase(),
+                segs[1].to_ascii_lowercase()
+            ));
+        }
+    }
+    if (scheme_lower == "https" || scheme_lower == "http")
+        && let Some((before_mr, after_mr)) = path.split_once("/-/merge_requests/")
+    {
+        let num_seg = after_mr.split('/').next().unwrap_or("");
+        if let Ok(num) = num_seg.parse::<u64>()
+            && num > 0
+        {
+            let repo_segs: Vec<&str> = before_mr
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .collect();
+            if !repo_segs.is_empty() {
+                return Some(format!(
+                    "{scheme_lower}://{}/{}/-/merge_requests/{num}",
+                    host_port.to_ascii_lowercase(),
+                    repo_segs.join("/").to_ascii_lowercase()
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn is_pull_request_unlinked(fields: &serde_json::Map<String, Value>, url: &str) -> bool {
+    let Some(key) = pull_request_url_key(url) else {
+        return false;
+    };
+    let field_name = format!("prLink:{key}");
+    let Some(obj) = fields.get(&field_name).and_then(Value::as_object) else {
+        return false;
+    };
+    let k = obj.get("k").and_then(Value::as_str);
+    let o = obj.get("o").and_then(Value::as_str);
+    let t_valid = obj
+        .get("t")
+        .and_then(Value::as_f64)
+        .is_some_and(f64::is_finite);
+    k == Some("u") && matches!(o, Some("s" | "u" | "a")) && t_valid
+}
+
+fn read_pull_request_lifecycle_status(
+    fields: &serde_json::Map<String, Value>,
+    url: &str,
+) -> Option<String> {
+    let key = pull_request_url_key(url)?;
+    let mut best: Option<(i64, String)> = None;
+    for source in ["machine", "webhook"] {
+        let field_name = format!("prLifecycle:{source}:{key}");
+        let Some(obj) = fields.get(&field_name).and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(s) = obj
+            .get("s")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "draft" | "open" | "closed" | "merged"))
+        else {
+            continue;
+        };
+        let Some(u) = obj.get("u").and_then(Value::as_i64).filter(|u| *u > 0) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(best_u, _)| u > *best_u) {
+            best = Some((u, s.to_string()));
+        }
+    }
+    best.map(|(_, s)| s)
+}
+
+fn parse_pull_request_links_array(val: &Value) -> Vec<SessionPullRequestLink> {
+    let Some(items) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(url) = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(status) = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        out.push(SessionPullRequestLink {
+            url: url.to_string(),
+            status: status.to_string(),
+        });
+    }
+    out
+}
+
+fn resolve_session_pull_request_links(
+    fields: &serde_json::Map<String, Value>,
+) -> Vec<SessionPullRequestLink> {
+    if let Some(prs_val) = fields.get("pullRequests").filter(|v| !v.is_null()) {
+        return parse_pull_request_links_array(prs_val)
+            .into_iter()
+            .filter(|pr| !is_pull_request_unlinked(fields, &pr.url))
+            .map(|mut pr| {
+                if let Some(lifecycle_status) = read_pull_request_lifecycle_status(fields, &pr.url)
+                {
+                    pr.status = lifecycle_status;
+                }
+                pr
+            })
+            .collect();
+    }
+    fields
+        .get("linkedPullRequests")
+        .filter(|v| !v.is_null())
+        .map(parse_pull_request_links_array)
+        .unwrap_or_default()
+}
+
 fn meta_fields_to_snapshot(
     workspace_id: &WorkspaceId,
     session_id: &str,
@@ -70,10 +225,8 @@ fn meta_fields_to_snapshot(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     };
-    let is_archived = fields
-        .get("isArchived")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let is_archived_field = fields.get("isArchived").and_then(Value::as_bool);
+    let is_archived = is_archived_field.unwrap_or(false);
     let status = if is_archived {
         SessionRunStatus::Archived
     } else {
@@ -85,7 +238,7 @@ fn meta_fields_to_snapshot(
             Some("preparing") => SessionRunStatus::Preparing,
             Some("running") => SessionRunStatus::Running,
             Some("settling") => SessionRunStatus::Settling,
-            Some("archived") => SessionRunStatus::Archived,
+            Some("archived") if is_archived_field != Some(false) => SessionRunStatus::Archived,
             _ => SessionRunStatus::Idle,
         }
     };
@@ -102,11 +255,7 @@ fn meta_fields_to_snapshot(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| LocalProjectId(s.to_string()));
-    let linked_pull_requests = fields
-        .get("linkedPullRequests")
-        .cloned()
-        .and_then(|v| serde_json::from_value::<Vec<SessionPullRequestLink>>(v).ok())
-        .unwrap_or_default();
+    let linked_pull_requests = resolve_session_pull_request_links(fields);
     let root_session_id = str_field("rootSessionId").unwrap_or_else(|| session_id.to_string());
     let queued_count = fields
         .get("queuedCount")
@@ -340,13 +489,29 @@ impl EnginePort for RepoEngineClient {
             Value::String(meta.root_session_id.0.clone()),
         );
         if let Some(pid) = &meta.local_project_id {
-            fields.insert(
-                "project".to_string(),
-                json!({
-                    "kind": "local",
-                    "localProjectId": pid.0,
-                }),
-            );
+            let mut project_obj = match read_session_meta_fields(
+                &self.hub,
+                &meta.workspace_id,
+                &meta.session_id.0,
+            )? {
+                Some(existing) => existing
+                    .get("project")
+                    .and_then(Value::as_object)
+                    .filter(|obj| {
+                        obj.get("localProjectId")
+                            .or_else(|| obj.get("id"))
+                            .and_then(Value::as_str)
+                            == Some(pid.0.as_str())
+                    })
+                    .cloned()
+                    .unwrap_or_default(),
+                None => serde_json::Map::new(),
+            };
+            project_obj
+                .entry("kind".to_string())
+                .or_insert_with(|| Value::String("local".to_string()));
+            project_obj.insert("localProjectId".to_string(), Value::String(pid.0.clone()));
+            fields.insert("project".to_string(), Value::Object(project_obj));
         }
         fields.insert(
             "baseBranch".to_string(),
@@ -405,7 +570,7 @@ impl EnginePort for RepoEngineClient {
                 .unwrap_or(Value::Null),
         );
         fields.insert(
-            "linkedPullRequests".to_string(),
+            "pullRequests".to_string(),
             serde_json::to_value(&meta.linked_pull_requests)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?,
         );
@@ -563,5 +728,21 @@ impl EnginePort for RepoEngineClient {
         remote_id: &str,
     ) -> PortResult<()> {
         self.hub.remove_remote(workspace_id, remote_id)
+    }
+
+    fn probe_session_doc_automation_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        receipt_id: &str,
+        turn_id: &TurnId,
+    ) -> PortResult<Option<SessionDocAutomationTurnProbe>> {
+        crate::session_read::probe_session_doc_automation_turn(
+            &self.hub,
+            workspace_id,
+            &session_id.0,
+            receipt_id,
+            &turn_id.0,
+        )
     }
 }

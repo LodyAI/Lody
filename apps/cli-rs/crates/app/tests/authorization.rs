@@ -67,6 +67,15 @@ fn remote_principal_cannot_register_local_projects_or_mutate_backend_profile() {
         machine_id: MachineId("m_local".to_string()),
         account_id: None,
     };
+    for caller in [&remote_caller, &mcp_caller] {
+        assert_eq!(
+            enforce_query_policy(caller, &AppQuery::ListProjectCatalog { requested: None })
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden,
+            "only the local host can enumerate projects across workspaces"
+        );
+    }
     assert_eq!(
         enforce_command_policy(&mcp_caller, &register, None)
             .unwrap_err()
@@ -173,6 +182,9 @@ fn x10_requires_local_host_authority_uses_explicit_allowlist_and_blocks_remote_s
     let agent_allowed = AppCommand::CancelSession {
         workspace_id: WorkspaceId("ws_1".to_string()),
         session_id: SessionId("s_1".to_string()),
+        turn_id: None,
+        subagent_task_id: None,
+        cancel_id: None,
         pause_inbox: false,
     };
     assert!(!agent_allowed.requires_local_host_authority());

@@ -689,3 +689,200 @@ fn worktree_rejects_traversal_and_option_injection_and_prunes_stale_registration
     assert!(lease2.worktree_path.exists());
     mgr.release_worktree(&lease2).unwrap();
 }
+
+#[test]
+fn worktree_acquisition_decodes_branch_selectors_and_rejects_non_git_or_missing_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let non_git = dir.path().join("non-git");
+    let repos_root = dir.path().join("repos");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&non_git).unwrap();
+    init_git_repo(&repo);
+
+    let mgr = GitWorktreeManager::new(&repos_root);
+    let pid = LocalProjectId("local-project-sel".to_string());
+
+    let sid_sel = SessionId("00000000-0000-4000-8000-000000000s01".to_string());
+    let lease = mgr
+        .acquire_worktree(&pid, &repo, &sid_sel, Some("lody:branch:local:main"))
+        .expect("lody:branch:local:main selector should resolve");
+    assert_eq!(lease.base_branch.as_deref(), Some("main"));
+    assert!(lease.worktree_path.is_dir());
+
+    let sid_bad_branch = SessionId("00000000-0000-4000-8000-000000000s02".to_string());
+    let bad_branch_err = mgr
+        .acquire_worktree(&pid, &repo, &sid_bad_branch, Some("nonexistent-branch"))
+        .unwrap_err();
+    assert!(
+        bad_branch_err.message.contains("git worktree add failed"),
+        "unexpected error: {}",
+        bad_branch_err.message
+    );
+
+    let non_git_err = mgr
+        .acquire_worktree(&pid, &non_git, &sid_bad_branch, Some("main"))
+        .unwrap_err();
+    assert_eq!(non_git_err.kind, PortErrorKind::Internal);
+}
+
+#[test]
+fn restore_uses_recorded_branch_name_at_original_commit_and_fails_explicitly_when_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo-restore-branch");
+    let repos_root = dir.path().join("repos");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let commit_a = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // Create a TS-style branch at A with zero unique commits, then advance main to B.
+    run_git(&repo, &["branch", "lody/recovered-work", &commit_a]);
+    fs::write(repo.join("upstream.txt"), "advanced B\n").unwrap();
+    run_git(&repo, &["add", "upstream.txt"]);
+    run_git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@lody.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-m",
+            "feat: advance main to B",
+        ],
+    );
+    let commit_b = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_ne!(commit_a, commit_b);
+
+    let mgr = GitWorktreeManager::new(&repos_root);
+    let pid = LocalProjectId("local-project-restore-branch".to_string());
+    let sid_custom = SessionId("s_restore_custom".to_string());
+
+    // 1. Missing worktree dir + recorded TS branch: must restore on `lody/recovered-work` at A, not B.
+    let restored = mgr
+        .acquire_or_restore_worktree(
+            &pid,
+            &repo,
+            &sid_custom,
+            Some("main"),
+            Some("lody/recovered-work"),
+        )
+        .expect("restore existing recorded branch");
+    assert_eq!(restored.branch_name, "lody/recovered-work");
+    let restored_head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&restored.worktree_path)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(
+        restored_head, commit_a,
+        "restored worktree must stay at A, not jump to main=B"
+    );
+    assert!(
+        !Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/session/s_restore_custom"
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success(),
+        "must not silently create session/s_restore_custom"
+    );
+
+    // 2. Missing worktree dir + missing recorded branch: must fail explicitly rather than rebuild on B.
+    let sid_missing = SessionId("s_restore_missing".to_string());
+    let missing_err = mgr
+        .acquire_or_restore_worktree(
+            &pid,
+            &repo,
+            &sid_missing,
+            Some("main"),
+            Some("lody/deleted-branch"),
+        )
+        .unwrap_err();
+    assert_eq!(missing_err.kind, PortErrorKind::NotFound);
+    assert!(
+        missing_err
+            .message
+            .contains("Session restore branch not found: lody/deleted-branch"),
+        "unexpected error: {}",
+        missing_err.message
+    );
+    assert!(
+        !mgr.resolve_session_worktree_path(&pid.0, &sid_missing)
+            .unwrap()
+            .exists()
+    );
+    assert!(
+        !Command::new("git")
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/session/s_restore_missing"
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success(),
+        "missing restore branch must not silently create a new session branch on B"
+    );
+
+    // 3. Reject unsafe flag-like restore branch names.
+    let bad_err = mgr
+        .acquire_or_restore_worktree(&pid, &repo, &sid_missing, Some("main"), Some("--orphan"))
+        .unwrap_err();
+    assert_eq!(bad_err.kind, PortErrorKind::InvalidInput);
+
+    // 4. First launch (no restore branch) still creates a fresh session branch at main=B.
+    let sid_fresh = SessionId("s_fresh_b".to_string());
+    let fresh = mgr
+        .acquire_or_restore_worktree(&pid, &repo, &sid_fresh, Some("main"), None)
+        .expect("fresh session worktree");
+    assert_eq!(fresh.branch_name, "session/s_fresh_b");
+    let fresh_head = String::from_utf8(
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&fresh.worktree_path)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    assert_eq!(fresh_head, commit_b);
+}

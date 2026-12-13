@@ -113,6 +113,7 @@ fn compose_runtime(
     cfg.backend = backend;
     cfg.storage_lease_mode = lease_mode;
     cfg.enable_mcp_stdio_mount = true;
+    cfg.launch_mode = Some("daemon".to_string());
 
     let host = lody_entry::open_standard_daemon_host!(
         config: cfg,

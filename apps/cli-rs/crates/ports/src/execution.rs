@@ -462,15 +462,13 @@ pub enum AcpInboundEvent {
     PlanUpdated {
         entries: Vec<Value>,
     },
+    /// A prompt is immediately actionable. Its options travel in the same event.
+    #[serde(alias = "PermissionOptions")]
     PermissionRequest {
         request_id: String,
         tool_call_id: String,
         title: String,
-    },
-    PermissionOptions {
-        request_id: String,
-        tool_call_id: String,
-        title: String,
+        #[serde(default)]
         options: Vec<Value>,
     },
     SessionActivity {
@@ -507,6 +505,18 @@ pub enum AcpPromptBlock {
         #[serde(rename = "mimeType")]
         mime_type: String,
     },
+    ResourceLink {
+        uri: String,
+        name: String,
+        #[serde(rename = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
 }
 
 pub trait AcpEventSink: Send + Sync {
@@ -527,7 +537,7 @@ pub trait AcpSessionPort: Send + Sync {
             .iter()
             .filter_map(|b| match b {
                 AcpPromptBlock::Text { text } => Some(text.as_str()),
-                AcpPromptBlock::Image { .. } => None,
+                AcpPromptBlock::Image { .. } | AcpPromptBlock::ResourceLink { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -536,6 +546,9 @@ pub trait AcpSessionPort: Send + Sync {
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;
     fn cancel_turn(&self) -> PortResult<()>;
+    fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
+        Err(PortError::capability_unavailable("subagentCancel"))
+    }
     fn terminate(&self) -> PortResult<()>;
 }
 
@@ -820,6 +833,16 @@ pub trait WorktreePort: Send + Sync {
         session_id: &SessionId,
         base_branch: Option<&str>,
     ) -> PortResult<WorktreeLease>;
+    fn acquire_or_restore_worktree(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+        _restore_branch_name: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.acquire_worktree(project_id, project_root, session_id, base_branch)
+    }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()

@@ -15,7 +15,7 @@ use lody_ports::{
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
 
-struct StaticScheduleRepo(Vec<ScheduleRecord>);
+pub(super) struct StaticScheduleRepo(pub(super) Vec<ScheduleRecord>);
 impl ScheduleRepoPort for StaticScheduleRepo {
     fn list_schedules(
         &self,
@@ -56,7 +56,7 @@ impl ScheduleRepoPort for StaticScheduleRepo {
 }
 
 #[derive(Default)]
-struct MemoryScheduleLedger {
+pub(super) struct MemoryScheduleLedger {
     cursors: Mutex<HashMap<(WorkspaceId, String, String), ScheduleCursorRecord>>,
     runs: Mutex<HashMap<String, ScheduleLedgerRunRecord>>,
 }
@@ -139,12 +139,13 @@ impl ScheduleLedgerPort for MemoryScheduleLedger {
     }
 }
 
-struct MemoryAutomationStore {
-    logs_dir: PathBuf,
-    waits: Mutex<HashMap<String, AutomationWaitRecord>>,
-    receipts: Mutex<HashMap<String, AutomationReceiptRecord>>,
-    sources: Mutex<HashMap<String, Value>>,
-    capacity: Mutex<HashMap<String, Value>>,
+pub(super) struct MemoryAutomationStore {
+    pub(super) logs_dir: PathBuf,
+    pub(super) waits: Mutex<HashMap<String, AutomationWaitRecord>>,
+    pub(super) receipts: Mutex<HashMap<String, AutomationReceiptRecord>>,
+    pub(super) rules_enabled: Mutex<HashMap<String, bool>>,
+    pub(super) sources: Mutex<HashMap<String, Value>>,
+    pub(super) capacity: Mutex<HashMap<String, Value>>,
 }
 impl Default for MemoryAutomationStore {
     fn default() -> Self {
@@ -152,14 +153,117 @@ impl Default for MemoryAutomationStore {
     }
 }
 impl MemoryAutomationStore {
-    fn with_logs_dir(logs_dir: PathBuf) -> Self {
+    pub(super) fn with_logs_dir(logs_dir: PathBuf) -> Self {
         Self {
             logs_dir,
             waits: Mutex::new(HashMap::new()),
             receipts: Mutex::new(HashMap::new()),
+            rules_enabled: Mutex::new(HashMap::new()),
             sources: Mutex::new(HashMap::new()),
             capacity: Mutex::new(HashMap::new()),
         }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn seed_synthetic_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        rule_id: &str,
+        rcpt_id: &str,
+        owner_uid: &UserId,
+        target_session: Option<SessionId>,
+        intent_session: &SessionId,
+        action_kind: &str,
+        state: AutomationReceiptState,
+        reason: Option<&str>,
+        resume_text: &str,
+        turn_id: &str,
+        now_ms: i64,
+    ) {
+        self.receipts.lock().unwrap().insert(
+            rcpt_id.to_string(),
+            AutomationReceiptRecord {
+                id: rcpt_id.to_string(),
+                delivery_id: format!("del_{rcpt_id}"),
+                evidence: None,
+                causal: None,
+                state,
+                reason: reason.map(ToOwned::to_owned),
+                rule: json!({
+                    "id": rule_id,
+                    "revision": 1,
+                    "ownerUserId": owner_uid.0,
+                    "scope": { "workspaceId": scope.workspace_id.0, "sessionId": intent_session.0 }
+                }),
+                event: json!({
+                    "id": format!("ev_{rcpt_id}"),
+                    "source": format!("automation/{rule_id}"),
+                    "type": "automation.condition.completed",
+                    "data": { "resumeText": resume_text }
+                }),
+                intent: json!({
+                    "key": "resume",
+                    "action": {
+                        "kind": action_kind,
+                        "parameters": {
+                            "target": { "kind": "existing", "sessionId": intent_session.0, "onUnavailable": "blocked" },
+                            "input": { "kind": "external_event", "ref": rule_id }
+                        }
+                    }
+                }),
+                session_id: target_session,
+                turn_id: Some(TurnId(turn_id.to_string())),
+                attempts: 1,
+                retry_at: Some(0),
+                capacity_wake_revision: None,
+                prepared: None,
+                created_at: now_ms,
+                updated_at: now_ms,
+                extra: Default::default(),
+            },
+        );
+    }
+    pub(super) fn seed_matched_wait(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        wait_id: &str,
+        rcpt_id: &str,
+        sid: &SessionId,
+        uid: &UserId,
+        now_ms: i64,
+    ) {
+        self.waits.lock().unwrap().insert(
+            wait_id.to_string(),
+            AutomationWaitRecord {
+                id: wait_id.to_string(),
+                session_id: sid.clone(),
+                workspace_id: scope.workspace_id.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: scope.machine_id.clone(),
+                key: Some(wait_id.to_string()),
+                program: Some("async () => false".to_string()),
+                run: None,
+                causal: None,
+                reason: Some("ts check".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+                created_at: now_ms - 1_000,
+                updated_at: now_ms,
+                next_check_at: now_ms + 60_000,
+                checks: 1,
+                consecutive_errors: 0,
+                state: AutomationWaitState::Matched,
+                last_error: None,
+                result: None,
+                invocation_id: Some(rcpt_id.to_string()),
+                reads: None,
+                evidence: None,
+                extra: Default::default(),
+            },
+        );
+        self.rules_enabled
+            .lock()
+            .unwrap()
+            .insert(wait_id.to_string(), true);
     }
 }
 impl AutomationStorePort for MemoryAutomationStore {
@@ -182,8 +286,10 @@ impl AutomationStorePort for MemoryAutomationStore {
             workspace_id: scope.workspace_id.clone(),
             owner_user_id: uid.clone(),
             owner_machine_id: scope.machine_id.clone(),
+            key: input.key.clone(),
             program: Some(input.program.clone()),
             run: None,
+            causal: None,
             reason: input.reason.clone(),
             interval_ms: input.interval_ms,
             expires_at: input.expires_at,
@@ -198,6 +304,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             invocation_id: None,
             reads: None,
             evidence: None,
+            extra: std::collections::BTreeMap::new(),
         };
         g.insert(id, rec.clone());
         Ok(rec)
@@ -219,6 +326,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             workspace_id: scope.workspace_id.clone(),
             owner_user_id: uid.clone(),
             owner_machine_id: scope.machine_id.clone(),
+            key: None,
             program: None,
             run: Some(AutomationManagedRun {
                 command: input.command.clone(),
@@ -230,6 +338,7 @@ impl AutomationStorePort for MemoryAutomationStore {
                 pid: None,
                 exit: None,
             }),
+            causal: None,
             reason: input.reason.clone(),
             interval_ms: 60_000,
             expires_at: None,
@@ -244,6 +353,7 @@ impl AutomationStorePort for MemoryAutomationStore {
             invocation_id: None,
             reads: None,
             evidence: None,
+            extra: std::collections::BTreeMap::new(),
         };
         g.insert(id, rec.clone());
         Ok(rec)
@@ -392,6 +502,8 @@ impl AutomationStorePort for MemoryAutomationStore {
         let rcpt = AutomationReceiptRecord {
             id: rcpt_id.clone(),
             delivery_id: format!("del_{}", w.id),
+            evidence: None,
+            causal: None,
             state: AutomationReceiptState::Accepted,
             reason: None,
             rule: json!({ "ownerUserId": w.owner_user_id.0 }),
@@ -403,8 +515,11 @@ impl AutomationStorePort for MemoryAutomationStore {
             turn_id: Some(TurnId(format!("turn_{rcpt_id}"))),
             attempts: 0,
             retry_at: Some(0),
+            capacity_wake_revision: None,
+            prepared: None,
             created_at: comp.now_ms,
             updated_at: comp.now_ms,
+            extra: std::collections::BTreeMap::new(),
         };
         self.receipts.lock().unwrap().insert(rcpt_id, rcpt.clone());
         Ok(Some(rcpt))
@@ -455,10 +570,9 @@ impl AutomationStorePort for MemoryAutomationStore {
             .unwrap()
             .values()
             .filter(|r| {
-                matches!(
-                    r.state,
-                    AutomationReceiptState::Accepted | AutomationReceiptState::Waiting
-                ) && r.retry_at.unwrap_or(0) <= now_ms
+                !r.state.is_terminal()
+                    && r.state != AutomationReceiptState::Blocked
+                    && r.retry_at.unwrap_or(0) <= now_ms
             })
             .cloned()
             .collect())
@@ -476,6 +590,15 @@ impl AutomationStorePort for MemoryAutomationStore {
             r.attempts = patch.attempts;
             r.retry_at = patch.retry_at;
             r.updated_at = patch.now_ms;
+            if r.state.is_terminal()
+                && let Some(rule_id) = r.rule.get("id").and_then(Value::as_str)
+                && self.waits.lock().unwrap().contains_key(rule_id)
+            {
+                self.rules_enabled
+                    .lock()
+                    .unwrap()
+                    .insert(rule_id.to_string(), false);
+            }
         }
         Ok(())
     }
@@ -698,6 +821,7 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
                 target_session_id: None,
                 registration: AutomationRegistrationInput {
                     program: "() => MATCH".to_string(),
+                    key: None,
                     reason: Some("test stop barrier".to_string()),
                     interval_ms: 5_000,
                     expires_at: None,
@@ -1129,6 +1253,7 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             &uid,
             &AutomationRegistrationInput {
                 program: "async () => false".to_string(),
+                key: None,
                 reason: Some("wait for real CI + capacity".to_string()),
                 interval_ms: 5_000,
                 expires_at: None,

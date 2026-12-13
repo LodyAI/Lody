@@ -194,7 +194,7 @@ fn resolve_run_target_ids(
     let sched = runtime
         .deps
         .schedule_repo
-        .get_schedule(workspace_id, &run.schedule_id)
+        .get_managed_schedule(workspace_id, &run.schedule_id)
         .ok()
         .flatten()?;
     let dest = sched
@@ -309,7 +309,7 @@ fn reconcile_single_run(
             let max_age_ms = runtime
                 .deps
                 .schedule_repo
-                .get_schedule(workspace_id, &run.schedule_id)
+                .get_managed_schedule(workspace_id, &run.schedule_id)
                 .ok()
                 .flatten()
                 .map_or(DEFAULT_DISPATCH_MAX_AGE_MS, |s| {
@@ -394,7 +394,7 @@ pub async fn tick_workspace_schedules(
     let schedules = match runtime
         .deps
         .schedule_repo
-        .list_schedules(workspace_id, None, 1_000, 0)
+        .list_managed_schedules(workspace_id, 1_000, 0)
     {
         Ok(list) => list,
         Err(err) if err.kind == PortErrorKind::Unavailable => return Ok(earliest_wake),
@@ -656,7 +656,7 @@ async fn process_single_active_run(
     let live_schedule = runtime
         .deps
         .schedule_repo
-        .get_schedule(workspace_id, &run.schedule_id)?;
+        .get_managed_schedule(workspace_id, &run.schedule_id)?;
     let expected_act = payload
         .get("activationId")
         .and_then(Value::as_str)
@@ -878,7 +878,7 @@ async fn process_single_active_run(
     let recheck = runtime
         .deps
         .schedule_repo
-        .get_schedule(workspace_id, &run.schedule_id)?;
+        .get_managed_schedule(workspace_id, &run.schedule_id)?;
     if !recheck.is_some_and(|latest| schedule_matches_record(&schedule, &latest)) {
         mark_run_state(
             runtime,

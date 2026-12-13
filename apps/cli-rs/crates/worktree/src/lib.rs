@@ -205,17 +205,94 @@ fn resolve_default_worktree_base(project_root: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-impl WorktreePort for GitWorktreeManager {
-    fn supports_git_worktree(&self) -> bool {
-        true
+fn normalize_worktree_base_branch(raw: Option<&str>) -> PortResult<Option<(String, String)>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:local:") {
+        let Some(branch) =
+            project_fs::percent_decode(enc).filter(|s| !s.is_empty() && !s.starts_with('-'))
+        else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid local base_branch selector: {trimmed}"),
+            ));
+        };
+        let git_ref = format!("refs/heads/{branch}");
+        return Ok(Some((git_ref, branch)));
     }
+    if let Some(enc) = trimmed.strip_prefix("lody:branch:remote:") {
+        if let Some((rem_enc, br_enc)) = enc.split_once(':')
+            && let (Some(rem), Some(br)) = (
+                project_fs::percent_decode(rem_enc),
+                project_fs::percent_decode(br_enc),
+            )
+            && !rem.is_empty()
+            && !rem.starts_with('-')
+            && !br.is_empty()
+            && !br.starts_with('-')
+        {
+            return Ok(Some((
+                format!("refs/remotes/{rem}/{br}"),
+                format!("{rem}/{br}"),
+            )));
+        }
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid remote base_branch selector: {trimmed}"),
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid base_branch: must not start with '-'",
+        ));
+    }
+    Ok(Some((trimmed.to_string(), trimmed.to_string())))
+}
 
-    fn acquire_worktree(
+fn validate_restore_branch_name(raw: Option<&str>) -> PortResult<Option<String>> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.starts_with('-')
+        || trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains("..")
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid restore branch name: '{trimmed}'"),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn current_worktree_branch_name(worktree_path: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .current_dir(worktree_path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(out.stdout).ok()?;
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+impl GitWorktreeManager {
+    fn acquire_worktree_inner(
         &self,
         project_id: &LocalProjectId,
         project_root: &Path,
         session_id: &SessionId,
         base_branch: Option<&str>,
+        restore_branch_name: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         use lody_telemetry::ResultObserveExt as _;
         if !is_safe_project_id_segment(&project_id.0) {
@@ -224,21 +301,21 @@ impl WorktreePort for GitWorktreeManager {
                 "invalid project_id for worktree path",
             ));
         }
-        let normalized_base = base_branch
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        if normalized_base
-            .as_deref()
-            .is_some_and(|b| b.starts_with('-'))
-        {
+        if !project_root.is_dir() {
             return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "invalid base_branch: must not start with '-'",
+                PortErrorKind::Unavailable,
+                format!(
+                    "project directory does not exist: {}",
+                    project_root.display()
+                ),
             ));
         }
+        let parsed_base = normalize_worktree_base_branch(base_branch)?;
+        let normalized_display_base = parsed_base.as_ref().map(|(_, display)| display.clone());
+        let normalized_start_ref = parsed_base.map(|(git_ref, _)| git_ref);
         let sanitized_sid = sanitize_worktree_session_id(session_id)?;
-        let branch_name = format!("session/{sanitized_sid}");
+        let restore_branch = validate_restore_branch_name(restore_branch_name)?;
+        let default_branch_name = format!("session/{sanitized_sid}");
         let worktree_path = self
             .repos_root
             .join(&project_id.0)
@@ -255,11 +332,14 @@ impl WorktreePort for GitWorktreeManager {
 
         if worktree_path.exists() {
             if verify_existing_worktree_belongs_to_repo(&worktree_path, project_root) {
+                let branch_name = current_worktree_branch_name(&worktree_path)
+                    .or(restore_branch)
+                    .unwrap_or(default_branch_name);
                 return Ok(WorktreeLease {
                     session_id: session_id.clone(),
                     project_id: project_id.clone(),
                     branch_name,
-                    base_branch: normalized_base,
+                    base_branch: normalized_display_base,
                     worktree_path,
                 });
             }
@@ -272,9 +352,30 @@ impl WorktreePort for GitWorktreeManager {
             ));
         }
 
-        let effective_base = normalized_base
-            .or_else(|| resolve_default_worktree_base(project_root))
-            .filter(|b| !b.starts_with('-'));
+        let (branch_name, existing_branch, start_ref, lease_base) = match restore_branch {
+            Some(ref restore_br) => {
+                // Match TS `resolveRestoreBranchName`: a recorded session branch must exist
+                // locally rather than silently cutting a fresh branch from an advanced base.
+                if !branch_exists(project_root, restore_br)? {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("Session restore branch not found: {restore_br}"),
+                    ));
+                }
+                (restore_br.clone(), true, None, normalized_display_base)
+            }
+            None => {
+                let default_base = if normalized_start_ref.is_none() {
+                    resolve_default_worktree_base(project_root).filter(|b| !b.starts_with('-'))
+                } else {
+                    None
+                };
+                let start_ref = normalized_start_ref.or_else(|| default_base.clone());
+                let lease_base = normalized_display_base.or(default_base);
+                let existing_branch = branch_exists(project_root, &default_branch_name)?;
+                (default_branch_name, existing_branch, start_ref, lease_base)
+            }
+        };
 
         if let Some(parent) = worktree_path.parent() {
             fs::create_dir_all(parent)
@@ -282,18 +383,17 @@ impl WorktreePort for GitWorktreeManager {
         }
 
         let wt_str = worktree_path.to_string_lossy();
-        let existing_branch = branch_exists(project_root, &branch_name)?;
         let mut cmd = Command::new("git");
         cmd.arg("worktree").arg("add");
         if existing_branch {
-            // Preserve existing commits on `session/<sid>` when restoring an archived session (`P-06`).
+            // Preserve existing commits and exact base point when restoring a session branch (`P-06`).
             cmd.arg("--").arg(wt_str.as_ref()).arg(&branch_name);
         } else {
             cmd.arg("-b")
                 .arg(&branch_name)
                 .arg("--")
                 .arg(wt_str.as_ref());
-            if let Some(ref base) = effective_base {
+            if let Some(ref base) = start_ref {
                 cmd.arg(base);
             }
         }
@@ -317,9 +417,42 @@ impl WorktreePort for GitWorktreeManager {
             session_id: session_id.clone(),
             project_id: project_id.clone(),
             branch_name,
-            base_branch: effective_base,
+            base_branch: lease_base,
             worktree_path,
         })
+    }
+}
+
+impl WorktreePort for GitWorktreeManager {
+    fn supports_git_worktree(&self) -> bool {
+        true
+    }
+
+    fn acquire_worktree(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.acquire_worktree_inner(project_id, project_root, session_id, base_branch, None)
+    }
+
+    fn acquire_or_restore_worktree(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+        restore_branch_name: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.acquire_worktree_inner(
+            project_id,
+            project_root,
+            session_id,
+            base_branch,
+            restore_branch_name,
+        )
     }
 
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {

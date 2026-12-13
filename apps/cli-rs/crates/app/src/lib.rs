@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod history_query;
+pub mod mcp_session_read;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
 pub use lody_kernel::KernelError;
@@ -21,22 +23,24 @@ pub use lody_ports::{
     LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
     LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
     LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineId,
-    MachineIdentityRestoreOutcome, MachineMonitorObserverState, MachineMonitorResourceUsage,
-    MachineMonitorSampler, MachineMonitorSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
+    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
+    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
+    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
     McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
     PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
     PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
-    RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, ResolveLocalImageRequest,
-    RoomChangedNotifier, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
-    SESSION_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
-    ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
-    SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
-    SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
-    SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
+    RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, ResolveLocalAttachmentRequest,
+    ResolveLocalImageRequest, ResolvedLocalAttachment, RoomChangedNotifier, RoostRawEntryRecord,
+    SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES,
+    SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch,
+    ScheduleListResult, ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest,
+    SentLocalFileRecord, SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult,
+    SessionHistoryRpcPort, SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId,
+    SessionLiveActivity, SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
     TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
     TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
     VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
@@ -44,6 +48,14 @@ pub use lody_ports::{
     WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode,
     encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
     platform_machine_monitor_sample_ms,
+};
+pub use mcp_session_read::{
+    DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
+    DEFAULT_MCP_SESSION_LIST_LIMIT, MAX_MCP_SESSION_HISTORY_BYTES, MAX_MCP_SESSION_HISTORY_CHARS,
+    MAX_MCP_SESSION_HISTORY_LIMIT, MAX_MCP_SESSION_HISTORY_TOKENS, MAX_MCP_SESSION_LIST_LIMIT,
+    MAX_MCP_STATUS_BATCH_SIZE, McpErrorEnvelope, McpExecutionContextFilter, McpPullRequestFilter,
+    McpSessionArchiveScope, McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
+    McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -137,6 +149,12 @@ pub enum AppCommand {
     CancelSession {
         workspace_id: WorkspaceId,
         session_id: SessionId,
+        #[serde(default)]
+        turn_id: Option<TurnId>,
+        #[serde(default)]
+        subagent_task_id: Option<String>,
+        #[serde(default)]
+        cancel_id: Option<String>,
         pause_inbox: bool,
     },
     ReplyPermission {
@@ -334,6 +352,10 @@ pub enum AppQuery {
     ResolveProjectWorkspace {
         requested: Option<WorkspaceId>,
     },
+    /// The host can list projects grouped by workspace without selecting a write target.
+    ListProjectCatalog {
+        requested: Option<WorkspaceId>,
+    },
     ListWorkspaceProjects {
         workspace_id: WorkspaceId,
     },
@@ -425,6 +447,18 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         session_id: SessionId,
     },
+    McpListSessions {
+        workspace_id: WorkspaceId,
+        params: McpSessionListQuery,
+    },
+    McpGetSessionStatuses {
+        workspace_id: WorkspaceId,
+        session_ids: Vec<String>,
+    },
+    McpGetSessionHistory {
+        workspace_id: WorkspaceId,
+        params: McpSessionHistoryQuery,
+    },
     GetTurnDiff {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -505,6 +539,9 @@ impl AppQuery {
             | Self::ListSessions { workspace_id }
             | Self::GetSessionStatuses { workspace_id, .. }
             | Self::GetSessionHistory { workspace_id, .. }
+            | Self::McpListSessions { workspace_id, .. }
+            | Self::McpGetSessionStatuses { workspace_id, .. }
+            | Self::McpGetSessionHistory { workspace_id, .. }
             | Self::GetTurnDiff { workspace_id, .. }
             | Self::ListSchedules { workspace_id, .. }
             | Self::GetSchedule { workspace_id, .. }
@@ -521,6 +558,7 @@ impl AppQuery {
             | Self::ListAttachedWorkspaces
             | Self::ListProjects
             | Self::ResolveProjectWorkspace { .. }
+            | Self::ListProjectCatalog { .. }
             | Self::PrepareProjectAdd { .. }
             | Self::ListBrowseRoots { .. }
             | Self::BrowseLocalDirectory { .. }
@@ -548,6 +586,14 @@ pub struct AttachedWorkspaceView {
     pub active_session_count: usize,
 }
 
+/// Projects registered on this machine in a single visible workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceProjects {
+    pub workspace_id: WorkspaceId,
+    pub workspace_name: String,
+    pub projects: Vec<LocalProjectRecord>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AppResponse {
@@ -571,6 +617,9 @@ pub enum AppResponse {
     ProjectWorkspaceResolved {
         workspace_id: WorkspaceId,
         name: String,
+    },
+    ProjectCatalogListed {
+        workspaces: Vec<WorkspaceProjects>,
     },
     ProjectRegistered(LocalProjectRecord),
     ProjectDeleted(LocalProjectRecord),
@@ -621,6 +670,7 @@ pub enum AppResponse {
     SessionHistory {
         turns: Vec<HistoryTurnRecord>,
     },
+    McpSessionRead(McpSessionReadOutcome),
     TurnDiff {
         diff: Option<TurnDiffSummary>,
     },
@@ -628,7 +678,7 @@ pub enum AppResponse {
         index: ScannedFileIndex,
     },
     SchedulesListed {
-        schedules: Vec<ScheduleRecord>,
+        result: ScheduleListResult,
     },
     ScheduleRead {
         schedule: Option<ScheduleRecord>,
@@ -765,8 +815,10 @@ pub fn enforce_command_policy(
 }
 
 pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> PortResult<()> {
-    if matches!(query, AppQuery::ResolveProjectWorkspace { .. })
-        && !caller.has_local_host_authority()
+    if matches!(
+        query,
+        AppQuery::ResolveProjectWorkspace { .. } | AppQuery::ListProjectCatalog { .. }
+    ) && !caller.has_local_host_authority()
     {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -935,6 +987,23 @@ pub trait ApplicationService: Send + Sync {
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         None
+    }
+    fn machine_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        _include_disk: bool,
+    ) -> PortResult<MachineStatusSnapshot> {
+        if caller.is_remote() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "remote principals cannot query local machine status directly",
+            ));
+        }
+        Ok(MachineStatusSnapshot {
+            resources: None,
+            disk: None,
+            lifecycle: MachineLifecycleCapability::unsupported_for_mode("unknown"),
+        })
     }
     fn session_live_status(
         &self,

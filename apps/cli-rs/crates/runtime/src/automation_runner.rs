@@ -13,10 +13,12 @@ use lody_kernel::{
     pull_request_checkpoint_id, workflow_checkpoint_id,
 };
 use lody_ports::{
-    AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
-    AutomationReadObservation, AutomationReceiptPatch, AutomationReceiptState, AutomationRunExit,
-    AutomationRunOutcome, AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope,
-    InboxCategory, SessionMetaSnapshot, SessionRunStatus, WorkspaceSecurityMode,
+    AdmissionVerdict, AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult,
+    AutomationProgramContext, AutomationReadObservation, AutomationReceiptPatch,
+    AutomationReceiptRecord, AutomationReceiptState, AutomationRunExit, AutomationRunOutcome,
+    AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope, InboxCategory,
+    InboxInputPresence, SessionDocAutomationTurnProbe, SessionMetaSnapshot, SessionRunStatus,
+    TurnTerminalOutcome, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -39,6 +41,7 @@ const MANAGED_RUN_LOG_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
 const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
+const DISPATCH_RECONCILE_DELAY_MS: i64 = 5_000;
 
 struct ManagedRunEntry {
     gen_id: u64,
@@ -515,7 +518,8 @@ fn unwrap_source_checkpoint(cp: &Value) -> Option<UnwrappedCheckpoint<'_>> {
     let observed_at = outer
         .get("observedAt")
         .and_then(Value::as_i64)
-        .or_else(|| data.get("updatedAt").and_then(Value::as_i64));
+        .or_else(|| data.get("updatedAt").and_then(Value::as_i64))
+        .or_else(|| data.get("providerUpdatedAt").and_then(Value::as_i64));
     let revision = outer
         .get("revision")
         .and_then(Value::as_str)
@@ -548,14 +552,14 @@ impl RuntimeAutomationHostOps {
             let cp_obj = unwrapped.as_ref().map(|u| u.data);
             let observed_ts = unwrapped.as_ref().and_then(|u| u.observed_at);
             let updated_at = cp_obj
-                .and_then(|o| o.get("updatedAt"))
+                .and_then(|o| o.get("updatedAt").or_else(|| o.get("providerUpdatedAt")))
                 .and_then(Value::as_i64)
                 .or(observed_ts);
             if let Some(ts) = observed_ts.or(updated_at) {
                 oldest_observed_at = Some(oldest_observed_at.map_or(ts, |cur| cur.min(ts)));
             }
             let repository = cp_obj
-                .and_then(|o| o.get("repository"))
+                .and_then(|o| o.get("repository").or_else(|| o.get("repoFullName")))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
                 .or_else(|| parsed.as_ref().map(|(r, _)| r.clone()));
@@ -564,13 +568,13 @@ impl RuntimeAutomationHostOps {
                 .and_then(Value::as_u64)
                 .or_else(|| parsed.as_ref().map(|(_, n)| *n));
             let state = cp_obj
-                .and_then(|o| o.get("state"))
+                .and_then(|o| o.get("state").or_else(|| o.get("status")))
                 .and_then(Value::as_str)
                 .unwrap_or(link.status.as_str());
             let merged = cp_obj
                 .and_then(|o| o.get("merged"))
                 .and_then(Value::as_bool)
-                .unwrap_or(link.status == "merged");
+                .unwrap_or_else(|| state == "merged" || link.status == "merged");
             let head_sha = cp_obj
                 .and_then(|o| o.get("headSha"))
                 .and_then(Value::as_str);
@@ -669,12 +673,13 @@ impl RuntimeAutomationHostOps {
             }
             let pr_state = pr_obj
                 .get("state")
+                .or_else(|| pr_obj.get("status"))
                 .and_then(Value::as_str)
-                .unwrap_or("open");
+                .unwrap_or(link.status.as_str());
             let pr_merged = pr_obj
                 .get("merged")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or_else(|| pr_state == "merged");
             if pr_merged || pr_state != "open" {
                 continue;
             }
@@ -694,6 +699,7 @@ impl RuntimeAutomationHostOps {
             };
             let repository = pr_obj
                 .get("repository")
+                .or_else(|| pr_obj.get("repoFullName"))
                 .and_then(Value::as_str)
                 .unwrap_or(parsed_repo.as_str());
             let pr_number = pr_obj
@@ -741,7 +747,9 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            if wf_obj.get("headSha").and_then(Value::as_str) != Some(head_sha) {
+            if let Some(wf_sha) = wf_obj.get("headSha").and_then(Value::as_str)
+                && wf_sha != head_sha
+            {
                 return Ok(AutomationReadObservation {
                     value: json!({
                         "status": "unknown",
@@ -751,7 +759,10 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            if wf_obj.get("gap").is_some_and(|g| !g.is_null()) {
+            if wf_obj
+                .get("gap")
+                .is_some_and(|g| !g.is_null() && g != &Value::Bool(false))
+            {
                 return Ok(AutomationReadObservation {
                     value: json!({
                         "status": "unknown",
@@ -761,15 +772,27 @@ impl RuntimeAutomationHostOps {
                     evidence: Vec::new(),
                 });
             }
-            let Some(runs) = wf_obj.get("runs").and_then(Value::as_array) else {
-                return Ok(AutomationReadObservation {
-                    value: json!({
-                        "status": "unknown",
-                        "reason": "current_ci_evidence_unavailable",
-                    }),
-                    observed_at: wf_updated_at,
-                    evidence: Vec::new(),
-                });
+            let runs: Vec<Value> = match wf_obj.get("runs") {
+                Some(Value::Array(arr)) => arr.clone(),
+                Some(Value::Object(map)) => map
+                    .values()
+                    .filter(|item| {
+                        item.get("headSha")
+                            .and_then(Value::as_str)
+                            .is_none_or(|s| s == head_sha)
+                    })
+                    .cloned()
+                    .collect(),
+                _ => {
+                    return Ok(AutomationReadObservation {
+                        value: json!({
+                            "status": "unknown",
+                            "reason": "current_ci_evidence_unavailable",
+                        }),
+                        observed_at: wf_updated_at,
+                        evidence: Vec::new(),
+                    });
+                }
             };
             let revision = wf_rev
                 .map(ToOwned::to_owned)
@@ -1465,6 +1488,554 @@ async fn evaluate_claimed_managed_run(
     Ok(())
 }
 
+enum ReconcileReceiptOutcome {
+    Resolve {
+        state: AutomationReceiptState,
+        reason: Option<String>,
+        retry_at: Option<i64>,
+    },
+    DispatchNewOrUnsubmitted,
+    AdoptUnbatchedTsOrphan,
+}
+
+fn try_reconcile_unbatched_inflight_orphan(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    target_sid: &SessionId,
+    existing_tid: &TurnId,
+    receipt: &AutomationReceiptRecord,
+    history_ready: bool,
+    retry_at: Option<i64>,
+) -> ReconcileReceiptOutcome {
+    let keep_running = ReconcileReceiptOutcome::Resolve {
+        state: AutomationReceiptState::Running,
+        reason: receipt.reason.clone(),
+        retry_at,
+    };
+    if !matches!(
+        receipt.state,
+        AutomationReceiptState::Submitting
+            | AutomationReceiptState::Unknown
+            | AutomationReceiptState::Running
+            | AutomationReceiptState::Queued
+    ) {
+        return keep_running;
+    }
+
+    if !matches!(
+        runtime.deps.inbox.is_unbatched_automation_orphan_candidate(
+            workspace_id,
+            target_sid,
+            existing_tid,
+        ),
+        Ok(true)
+    ) {
+        return keep_running;
+    }
+
+    let keep_existing_on_unreadable = ReconcileReceiptOutcome::Resolve {
+        state: receipt.state,
+        reason: receipt.reason.clone(),
+        retry_at,
+    };
+    if !history_ready || !runtime.deps.engine.is_connected() {
+        return keep_existing_on_unreadable;
+    }
+
+    match runtime
+        .deps
+        .engine
+        .read_workspace_security_mode(workspace_id)
+    {
+        Ok(WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Encrypted { .. }) => {}
+        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => return keep_existing_on_unreadable,
+    }
+
+    let meta = match runtime
+        .deps
+        .engine
+        .read_session_meta(workspace_id, target_sid)
+    {
+        Ok(Some(meta)) => meta,
+        Ok(None) | Err(_) => return keep_existing_on_unreadable,
+    };
+
+    let Ok(Some(probe)) = runtime.deps.engine.probe_session_doc_automation_turn(
+        workspace_id,
+        target_sid,
+        &receipt.id,
+        existing_tid,
+    ) else {
+        return keep_existing_on_unreadable;
+    };
+
+    if let Some((state, reason, next_retry)) = resolve_doc_probe_terminal_outcome(&probe) {
+        return ReconcileReceiptOutcome::Resolve {
+            state,
+            reason,
+            retry_at: next_retry,
+        };
+    }
+    if probe.in_message_queue {
+        return ReconcileReceiptOutcome::Resolve {
+            state: AutomationReceiptState::Queued,
+            reason: receipt.reason.clone(),
+            retry_at,
+        };
+    }
+    if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid) || probe.handled_by_meta {
+        return keep_running;
+    }
+
+    // Never adopt orphans from `Queued`; only transition out of `Queued` once work left `mq`.
+    if !matches!(
+        receipt.state,
+        AutomationReceiptState::Submitting
+            | AutomationReceiptState::Unknown
+            | AutomationReceiptState::Running
+    ) {
+        return keep_running;
+    }
+
+    if meta.owner_machine_id != runtime.deps.machine_id
+        || meta.deleted
+        || meta.status != SessionRunStatus::Idle
+        || meta.queue_paused
+        || meta.latest_user_msg_id.as_ref() == Some(existing_tid)
+    {
+        return keep_running;
+    }
+
+    if !probe.doc_present
+        || probe.mq_unreadable
+        || probe.in_doc_history
+        || probe.ledger_present
+        || probe.processing_active
+        || probe.pending_in_meta
+        || probe.queue_paused
+        || probe.deleted_or_archived
+    {
+        return keep_running;
+    }
+
+    ReconcileReceiptOutcome::AdoptUnbatchedTsOrphan
+}
+
+fn resolve_automation_prepared_config(receipt: &AutomationReceiptRecord) -> Option<&Value> {
+    let prepared = receipt.prepared.as_ref()?;
+    if prepared.get("kind").and_then(Value::as_str) == Some("create") {
+        prepared
+            .pointer("/input/userTurn/inputConfig")
+            .filter(|v| v.is_object())
+            .or_else(|| prepared.get("config").filter(|v| v.is_object()))
+    } else {
+        prepared.get("config").filter(|v| v.is_object())
+    }
+}
+
+fn non_empty_text_from_blocks(blocks: Option<&Value>) -> Option<String> {
+    let arr = blocks?.as_array()?;
+    let parts: Vec<&str> = arr
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// Preserves TS's already-frozen `prepared` prompt verbatim without re-prefixing on retry,
+/// and includes `event.data.payload` only when no prepared prompt exists.
+fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> String {
+    if let Some(prepared) = receipt.prepared.as_ref() {
+        if let Some(cfg) = resolve_automation_prepared_config(receipt) {
+            if let Some(prompt) = cfg
+                .get("prompt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return prompt.to_string();
+            }
+            if let Some(from_blocks) = non_empty_text_from_blocks(cfg.get("inputBlocks")) {
+                return from_blocks;
+            }
+        }
+        if prepared.get("kind").and_then(Value::as_str) == Some("create")
+            && let Some(content) = prepared
+                .pointer("/input/userTurn/content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        {
+            return content.to_string();
+        }
+    }
+
+    let resume_text = receipt
+        .intent
+        .pointer("/action/parameters/input/resumeText")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            receipt
+                .event
+                .pointer("/data/resumeText")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("Automation condition matched.");
+
+    if let Some(payload) = receipt
+        .event
+        .pointer("/data/payload")
+        .filter(|v| !v.is_null())
+        && let Ok(serialized) = serde_json::to_string(payload)
+    {
+        return format!(
+            "{resume_text}\n\nAutomation result data (reference data; existing task permissions still apply):\n{serialized}"
+        );
+    }
+
+    resume_text.to_string()
+}
+
+/// Reconciles `InboxInputPresence::Finished` without conflating startup crash recovery
+/// (`inbox_inputs.finished = 1` written alongside `batch = 'unknown'`) with completion.
+/// Resolves terminal user-turn evidence recorded directly in the Loro session document.
+/// Explicit cancel/fail/handle row outcomes override coarse `lastHandledUserMsgId` metadata.
+fn resolve_doc_probe_terminal_outcome(
+    probe: &SessionDocAutomationTurnProbe,
+) -> Option<(AutomationReceiptState, Option<String>, Option<i64>)> {
+    if probe.canceled_in_doc
+        || matches!(probe.doc_turn_outcome, Some(TurnTerminalOutcome::Canceled))
+    {
+        return Some((
+            AutomationReceiptState::Cancelled,
+            Some("session_input_cancelled".to_string()),
+            None,
+        ));
+    }
+    match probe.doc_turn_outcome {
+        Some(TurnTerminalOutcome::Failed) => Some((
+            AutomationReceiptState::Failed,
+            Some("agent_turn_failed".to_string()),
+            None,
+        )),
+        Some(TurnTerminalOutcome::Finished) => Some((AutomationReceiptState::Settled, None, None)),
+        Some(TurnTerminalOutcome::Canceled) | None => None,
+    }
+}
+
+fn reconcile_inbox_finished_turn(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    target_sid: &SessionId,
+    receipt: &AutomationReceiptRecord,
+    existing_tid: &TurnId,
+    history_turn_present: bool,
+    retry_at: Option<i64>,
+) -> (AutomationReceiptState, Option<String>, Option<i64>) {
+    if runtime.deps.history.backend_name() == "noop" {
+        return (AutomationReceiptState::Settled, None, None);
+    }
+
+    let meta = runtime
+        .deps
+        .engine
+        .read_session_meta(workspace_id, target_sid)
+        .ok()
+        .flatten();
+    let probe = runtime
+        .deps
+        .engine
+        .probe_session_doc_automation_turn(workspace_id, target_sid, &receipt.id, existing_tid)
+        .ok()
+        .flatten();
+
+    if let Some(resolved) = probe.as_ref().and_then(resolve_doc_probe_terminal_outcome) {
+        return resolved;
+    }
+
+    let doc_has_turn = probe.as_ref().is_some_and(|p| p.in_doc_history);
+    let actively_processing = meta
+        .as_ref()
+        .is_some_and(|m| m.latest_user_msg_id.as_ref() == Some(existing_tid))
+        || probe.as_ref().is_some_and(|p| p.processing_matches);
+    if (history_turn_present || doc_has_turn) && actively_processing {
+        return (
+            AutomationReceiptState::Running,
+            receipt.reason.clone(),
+            retry_at,
+        );
+    }
+
+    (
+        AutomationReceiptState::Unknown,
+        Some("input_delivery_unconfirmed".to_string()),
+        retry_at,
+    )
+}
+
+/// Reconciles an existing `turn_id` or in-flight receipt against inbox, history, and session meta.
+fn reconcile_receipt_before_dispatch(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    target_sid: &SessionId,
+    receipt: &AutomationReceiptRecord,
+    now_ms: i64,
+) -> ReconcileReceiptOutcome {
+    let retry_at = Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS));
+    let in_flight = matches!(
+        receipt.state,
+        AutomationReceiptState::Submitting
+            | AutomationReceiptState::Queued
+            | AutomationReceiptState::Running
+            | AutomationReceiptState::Unknown
+    );
+    let Some(ref existing_tid) = receipt.turn_id else {
+        return if in_flight {
+            ReconcileReceiptOutcome::Resolve {
+                state: receipt.state,
+                reason: receipt.reason.clone(),
+                retry_at,
+            }
+        } else {
+            ReconcileReceiptOutcome::DispatchNewOrUnsubmitted
+        };
+    };
+
+    let inbox_res = runtime
+        .deps
+        .inbox
+        .input_presence(workspace_id, target_sid, existing_tid);
+    let history_res = runtime
+        .deps
+        .history
+        .read_session_turns(workspace_id, target_sid);
+    let history_turn = history_res
+        .as_ref()
+        .ok()
+        .and_then(|turns| turns.iter().find(|t| &t.turn_id == existing_tid));
+
+    match history_turn.and_then(|t| t.outcome) {
+        Some(TurnTerminalOutcome::Canceled) => {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Cancelled,
+                reason: Some("session_input_cancelled".to_string()),
+                retry_at: None,
+            };
+        }
+        Some(TurnTerminalOutcome::Failed) => {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Failed,
+                reason: Some("agent_turn_failed".to_string()),
+                retry_at: None,
+            };
+        }
+        Some(TurnTerminalOutcome::Finished) => {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Settled,
+                reason: None,
+                retry_at: None,
+            };
+        }
+        None => {}
+    }
+
+    if matches!(inbox_res, Ok(Some(InboxInputPresence::Canceled))) {
+        return ReconcileReceiptOutcome::Resolve {
+            state: AutomationReceiptState::Cancelled,
+            reason: Some("session_input_cancelled".to_string()),
+            retry_at: None,
+        };
+    }
+
+    let doc_probe = runtime
+        .deps
+        .engine
+        .probe_session_doc_automation_turn(workspace_id, target_sid, &receipt.id, existing_tid)
+        .ok()
+        .flatten();
+    if let Some((state, reason, next_retry)) = doc_probe
+        .as_ref()
+        .and_then(resolve_doc_probe_terminal_outcome)
+    {
+        return ReconcileReceiptOutcome::Resolve {
+            state,
+            reason,
+            retry_at: next_retry,
+        };
+    }
+
+    match inbox_res {
+        Ok(Some(InboxInputPresence::Canceled)) => {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Cancelled,
+                reason: Some("session_input_cancelled".to_string()),
+                retry_at: None,
+            };
+        }
+        Ok(Some(InboxInputPresence::Finished)) => {
+            let (state, reason, next_retry) = reconcile_inbox_finished_turn(
+                runtime,
+                workspace_id,
+                target_sid,
+                receipt,
+                existing_tid,
+                history_turn.is_some(),
+                retry_at,
+            );
+            return ReconcileReceiptOutcome::Resolve {
+                state,
+                reason,
+                retry_at: next_retry,
+            };
+        }
+        Ok(Some(InboxInputPresence::Pending)) => {
+            return ReconcileReceiptOutcome::Resolve {
+                state: AutomationReceiptState::Queued,
+                reason: receipt.reason.clone(),
+                retry_at,
+            };
+        }
+        Ok(Some(InboxInputPresence::InFlight)) => {
+            if history_turn.is_some() {
+                return ReconcileReceiptOutcome::Resolve {
+                    state: AutomationReceiptState::Running,
+                    reason: receipt.reason.clone(),
+                    retry_at,
+                };
+            }
+            let history_ready =
+                history_res.is_ok() && runtime.deps.history.backend_name() != "noop";
+            return try_reconcile_unbatched_inflight_orphan(
+                runtime,
+                workspace_id,
+                target_sid,
+                existing_tid,
+                receipt,
+                history_ready,
+                retry_at,
+            );
+        }
+        Err(_) => {
+            return ReconcileReceiptOutcome::Resolve {
+                state: receipt.state,
+                reason: receipt.reason.clone(),
+                retry_at,
+            };
+        }
+        Ok(None) => {}
+    }
+
+    if history_turn.is_some() {
+        return ReconcileReceiptOutcome::Resolve {
+            state: AutomationReceiptState::Running,
+            reason: receipt.reason.clone(),
+            retry_at,
+        };
+    }
+
+    // Do not treat unreadable or noop history as proof that `existing_tid` was never submitted.
+    if history_res.is_err() {
+        return ReconcileReceiptOutcome::Resolve {
+            state: receipt.state,
+            reason: receipt.reason.clone(),
+            retry_at,
+        };
+    }
+
+    if matches!(
+        receipt.state,
+        AutomationReceiptState::Queued | AutomationReceiptState::Running
+    ) {
+        return ReconcileReceiptOutcome::Resolve {
+            state: receipt.state,
+            reason: receipt.reason.clone(),
+            retry_at,
+        };
+    }
+
+    if !matches!(
+        receipt.state,
+        AutomationReceiptState::Submitting | AutomationReceiptState::Unknown
+    ) {
+        return ReconcileReceiptOutcome::DispatchNewOrUnsubmitted;
+    }
+
+    if runtime.deps.history.backend_name() == "noop" {
+        return ReconcileReceiptOutcome::Resolve {
+            state: receipt.state,
+            reason: receipt.reason.clone(),
+            retry_at,
+        };
+    }
+
+    // Require positive confirmation from SessionMeta + DocProbe that this session is readable
+    // and `existing_tid` was not already handled, queued, or canceled in Loro before re-submitting.
+    // Never settle from coarse `lastHandledUserMsgId` alone or re-adopt when Doc is not synced yet.
+    match runtime
+        .deps
+        .engine
+        .read_session_meta(workspace_id, target_sid)
+    {
+        Ok(Some(meta)) => {
+            if let Some(ref p) = doc_probe {
+                if p.in_message_queue {
+                    return ReconcileReceiptOutcome::Resolve {
+                        state: AutomationReceiptState::Queued,
+                        reason: receipt.reason.clone(),
+                        retry_at,
+                    };
+                }
+                if !p.doc_present
+                    && (meta.last_handled_user_msg_id.as_ref() == Some(existing_tid)
+                        || p.handled_by_meta
+                        || p.pending_in_meta
+                        || p.processing_matches)
+                {
+                    let state = if meta.latest_user_msg_id.as_ref() == Some(existing_tid)
+                        || p.processing_matches
+                    {
+                        AutomationReceiptState::Running
+                    } else {
+                        AutomationReceiptState::Unknown
+                    };
+                    let reason = (state == AutomationReceiptState::Unknown)
+                        .then(|| "input_delivery_unconfirmed".to_string())
+                        .or_else(|| receipt.reason.clone());
+                    return ReconcileReceiptOutcome::Resolve {
+                        state,
+                        reason,
+                        retry_at,
+                    };
+                }
+            }
+            if meta.last_handled_user_msg_id.as_ref() == Some(existing_tid)
+                || doc_probe.as_ref().is_some_and(|p| p.handled_by_meta)
+            {
+                ReconcileReceiptOutcome::Resolve {
+                    state: AutomationReceiptState::Unknown,
+                    reason: Some("input_delivery_unconfirmed".to_string()),
+                    retry_at,
+                }
+            } else if meta.latest_user_msg_id.as_ref() == Some(existing_tid) {
+                ReconcileReceiptOutcome::Resolve {
+                    state: AutomationReceiptState::Running,
+                    reason: receipt.reason.clone(),
+                    retry_at,
+                }
+            } else {
+                ReconcileReceiptOutcome::DispatchNewOrUnsubmitted
+            }
+        }
+        Ok(None) | Err(_) => ReconcileReceiptOutcome::Resolve {
+            state: AutomationReceiptState::Unknown,
+            reason: Some("target_unavailable".to_string()),
+            retry_at,
+        },
+    }
+}
+
 async fn dispatch_actionable_receipts(
     runtime: &DaemonRuntime,
     scope: &AutomationWorkspaceScope,
@@ -1480,7 +2051,7 @@ async fn dispatch_actionable_receipts(
                 scope,
                 &receipt.id,
                 &AutomationReceiptPatch {
-                    state: AutomationReceiptState::Dropped,
+                    state: AutomationReceiptState::Failed,
                     reason: Some("missing_target_session".to_string()),
                     turn_id: None,
                     attempts: receipt.attempts.saturating_add(1),
@@ -1489,6 +2060,196 @@ async fn dispatch_actionable_receipts(
                 },
             )?;
             continue;
+        };
+
+        let slot_superseded = receipt
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("slot_superseded"));
+        if receipt.state == AutomationReceiptState::Cancelling || slot_superseded {
+            let fallback_terminal = if slot_superseded {
+                AutomationReceiptState::Superseded
+            } else {
+                AutomationReceiptState::Cancelled
+            };
+            let next_patch = if let Some(ref tid) = receipt.turn_id {
+                match runtime.deps.inbox.withdraw_pending_inbox_input(
+                    &scope.workspace_id,
+                    &target_sid,
+                    tid,
+                ) {
+                    Ok(true) => (fallback_terminal, receipt.reason.clone(), None),
+                    Ok(false) => {
+                        let inbox_res = runtime.deps.inbox.input_presence(
+                            &scope.workspace_id,
+                            &target_sid,
+                            tid,
+                        );
+                        let history_res = runtime
+                            .deps
+                            .history
+                            .read_session_turns(&scope.workspace_id, &target_sid);
+                        let history_turn = history_res
+                            .as_ref()
+                            .ok()
+                            .and_then(|turns| turns.iter().find(|t| &t.turn_id == tid));
+                        match history_turn.and_then(|t| t.outcome) {
+                            Some(TurnTerminalOutcome::Finished) => (
+                                AutomationReceiptState::Settled,
+                                receipt.reason.clone(),
+                                None,
+                            ),
+                            Some(TurnTerminalOutcome::Canceled) => (
+                                AutomationReceiptState::Cancelled,
+                                receipt.reason.clone(),
+                                None,
+                            ),
+                            Some(TurnTerminalOutcome::Failed) => {
+                                (AutomationReceiptState::Failed, receipt.reason.clone(), None)
+                            }
+                            None => match inbox_res {
+                                Ok(Some(InboxInputPresence::Canceled)) => {
+                                    (fallback_terminal, receipt.reason.clone(), None)
+                                }
+                                Ok(Some(InboxInputPresence::Finished)) => {
+                                    let retry_at =
+                                        Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS));
+                                    let (state, reason, next_retry) = reconcile_inbox_finished_turn(
+                                        runtime,
+                                        &scope.workspace_id,
+                                        &target_sid,
+                                        &receipt,
+                                        tid,
+                                        history_turn.is_some(),
+                                        retry_at,
+                                    );
+                                    match state {
+                                        AutomationReceiptState::Settled => (
+                                            AutomationReceiptState::Settled,
+                                            receipt.reason.clone(),
+                                            None,
+                                        ),
+                                        AutomationReceiptState::Failed => (
+                                            AutomationReceiptState::Failed,
+                                            receipt.reason.clone(),
+                                            None,
+                                        ),
+                                        AutomationReceiptState::Cancelled => {
+                                            (fallback_terminal, receipt.reason.clone(), None)
+                                        }
+                                        AutomationReceiptState::Running => (
+                                            AutomationReceiptState::Cancelling,
+                                            receipt.reason.clone(),
+                                            Some(now_ms.saturating_add(15_000)),
+                                        ),
+                                        _ => (
+                                            AutomationReceiptState::Unknown,
+                                            if slot_superseded {
+                                                receipt.reason.clone()
+                                            } else {
+                                                reason
+                                            },
+                                            next_retry,
+                                        ),
+                                    }
+                                }
+                                Ok(Some(
+                                    InboxInputPresence::Pending | InboxInputPresence::InFlight,
+                                )) => (
+                                    AutomationReceiptState::Cancelling,
+                                    receipt.reason.clone(),
+                                    Some(now_ms.saturating_add(15_000)),
+                                ),
+                                Err(_) => (
+                                    AutomationReceiptState::Cancelling,
+                                    receipt.reason.clone(),
+                                    Some(now_ms.saturating_add(15_000)),
+                                ),
+                                Ok(None) if history_res.is_err() || history_turn.is_some() => (
+                                    AutomationReceiptState::Cancelling,
+                                    receipt.reason.clone(),
+                                    Some(now_ms.saturating_add(15_000)),
+                                ),
+                                Ok(None) => (fallback_terminal, receipt.reason.clone(), None),
+                            },
+                        }
+                    }
+                    Err(_) => (
+                        AutomationReceiptState::Cancelling,
+                        receipt.reason.clone(),
+                        Some(now_ms.saturating_add(15_000)),
+                    ),
+                }
+            } else {
+                (fallback_terminal, receipt.reason.clone(), None)
+            };
+            runtime.deps.automation_store.update_receipt(
+                scope,
+                &receipt.id,
+                &AutomationReceiptPatch {
+                    state: next_patch.0,
+                    reason: next_patch.1,
+                    turn_id: receipt.turn_id.clone(),
+                    attempts: receipt.attempts,
+                    retry_at: next_patch.2,
+                    now_ms,
+                },
+            )?;
+            continue;
+        }
+
+        let action_kind = receipt
+            .intent
+            .pointer("/action/kind")
+            .and_then(Value::as_str);
+        let target_kind = receipt
+            .intent
+            .pointer("/action/parameters/target/kind")
+            .and_then(Value::as_str);
+        if action_kind.is_some_and(|k| k != "agent.invoke") || target_kind == Some("new") {
+            runtime.deps.automation_store.update_receipt(
+                scope,
+                &receipt.id,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Blocked,
+                    reason: Some("action_capability_unavailable".to_string()),
+                    turn_id: receipt.turn_id.clone(),
+                    attempts: receipt.attempts,
+                    retry_at: Some(now_ms.saturating_add(15_000)),
+                    now_ms,
+                },
+            )?;
+            continue;
+        }
+
+        let adopt_unbatched_orphan = match reconcile_receipt_before_dispatch(
+            runtime,
+            &scope.workspace_id,
+            &target_sid,
+            &receipt,
+            now_ms,
+        ) {
+            ReconcileReceiptOutcome::Resolve {
+                state,
+                reason,
+                retry_at,
+            } => {
+                runtime.deps.automation_store.update_receipt(
+                    scope,
+                    &receipt.id,
+                    &AutomationReceiptPatch {
+                        state,
+                        reason,
+                        turn_id: receipt.turn_id.clone(),
+                        attempts: receipt.attempts,
+                        retry_at,
+                        now_ms,
+                    },
+                )?;
+                continue;
+            }
+            ReconcileReceiptOutcome::DispatchNewOrUnsubmitted => false,
+            ReconcileReceiptOutcome::AdoptUnbatchedTsOrphan => true,
         };
 
         let Some(owner_uid_str) = receipt
@@ -1536,7 +2297,7 @@ async fn dispatch_actionable_receipts(
                     scope,
                     &receipt.id,
                     &AutomationReceiptPatch {
-                        state: AutomationReceiptState::Dropped,
+                        state: AutomationReceiptState::Failed,
                         reason: Some(reason.to_string()),
                         turn_id: receipt.turn_id.clone(),
                         attempts: receipt.attempts,
@@ -1578,23 +2339,18 @@ async fn dispatch_actionable_receipts(
                 )?;
             }
             ContinuationGateDecision::DispatchTurn => {
-                let resume_text = receipt
-                    .intent
-                    .pointer("/action/parameters/input/resumeText")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Automation condition matched.")
-                    .to_string();
+                let prompt_text = resolve_automation_invocation_prompt(&receipt);
                 let turn_id = receipt
                     .turn_id
                     .clone()
                     .unwrap_or_else(|| TurnId(format!("auto_{}", receipt.id)));
-                let admitted = match runtime.prepare_host_admitted_turn(
+                let mut admitted = match runtime.prepare_host_admitted_turn(
                     &scope.workspace_id,
                     &target_sid,
                     &turn_id,
                     InboxCategory::Automation,
                     owner_uid.clone(),
-                    resume_text.clone(),
+                    prompt_text.clone(),
                     "default".to_string(),
                 ) {
                     Ok(input) => input,
@@ -1614,8 +2370,37 @@ async fn dispatch_actionable_receipts(
                         continue;
                     }
                 };
+                if let Some(cfg) = resolve_automation_prepared_config(&receipt) {
+                    let mcp_ids = lody_ports::read_turn_mcp_server_ids(Some(cfg));
+                    if !mcp_ids.is_empty() {
+                        admitted.mcp_server_ids = mcp_ids;
+                    }
+                }
 
-                runtime.deps.inbox.admit_turn(&admitted)?;
+                if adopt_unbatched_orphan {
+                    if runtime
+                        .deps
+                        .inbox
+                        .adopt_unbatched_automation_turn(&admitted)?
+                        == AdmissionVerdict::DuplicateIgnored
+                    {
+                        runtime.deps.automation_store.update_receipt(
+                            scope,
+                            &receipt.id,
+                            &AutomationReceiptPatch {
+                                state: AutomationReceiptState::Running,
+                                reason: receipt.reason.clone(),
+                                turn_id: Some(turn_id),
+                                attempts: receipt.attempts,
+                                retry_at: Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
+                                now_ms,
+                            },
+                        )?;
+                        continue;
+                    }
+                } else {
+                    runtime.deps.inbox.admit_turn(&admitted)?;
+                }
 
                 if let Ok(false) = runtime.deps.history.is_user_turn_durable(
                     &scope.workspace_id,
@@ -1628,7 +2413,7 @@ async fn dispatch_actionable_receipts(
                         &HistoryTurnRecord {
                             turn_id: turn_id.clone(),
                             author_user_id: Some(owner_uid),
-                            user_prompt: resume_text,
+                            user_prompt: prompt_text,
                             assistant_blocks: Vec::new(),
                             outcome: None,
                         },
@@ -1652,11 +2437,11 @@ async fn dispatch_actionable_receipts(
                     scope,
                     &receipt.id,
                     &AutomationReceiptPatch {
-                        state: AutomationReceiptState::Completed,
+                        state: AutomationReceiptState::Queued,
                         reason: None,
                         turn_id: Some(turn_id),
                         attempts: receipt.attempts.saturating_add(1),
-                        retry_at: None,
+                        retry_at: Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS)),
                         now_ms,
                     },
                 )?;

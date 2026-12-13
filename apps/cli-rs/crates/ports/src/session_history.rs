@@ -80,4 +80,9 @@ pub trait SessionHistoryRpcPort: Send + Sync {
 
     fn close_subscription(&self, session_id: &SessionId, subscription_id: &str)
     -> PortResult<bool>;
+
+    /// Opaque instance generation scoped to checkpoint strings (`gen:<id>:rev:<n>`).
+    fn checkpoint_generation(&self) -> Option<&str> {
+        None
+    }
 }

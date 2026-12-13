@@ -491,8 +491,22 @@ pub(crate) fn resolve_builtin_raw(
             let mut args = vec![entry.to_string_lossy().into_owned()];
             args.extend(spec.default_args.iter().cloned());
             args.extend(req.extra_args.iter().cloned());
-            let pkg_name = spec.package_name.as_deref().unwrap_or("@sorbetai/acp");
-            let pkg_ver = spec.package_version.as_deref().unwrap_or("0.1.0-alpha.43");
+            let pkg_name = spec
+                .package_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AcpFailure::LaunchConfig {
+                    agent_type: spec.agent_type.clone(),
+                    detail: "missing packageName in builtin launch spec".to_string(),
+                })?;
+            let pkg_ver = spec
+                .package_version
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AcpFailure::LaunchConfig {
+                    agent_type: spec.agent_type.clone(),
+                    detail: "missing packageVersion in builtin launch spec".to_string(),
+                })?;
             ResolvedBuiltinRaw {
                 command: PathBuf::from("node"),
                 args,

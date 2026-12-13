@@ -1,0 +1,2011 @@
+use super::*;
+use lody_app::ApplicationService as _;
+use lody_ports::{
+    AcpInboundEvent, DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LoroPendingUserTurn,
+    McpServerMount, PermissionDecision, SteerVerdict,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use tokio::sync::watch;
+
+struct WatchSignal {
+    tx: watch::Sender<u64>,
+}
+
+impl Default for WatchSignal {
+    fn default() -> Self {
+        Self {
+            tx: watch::channel(0).0,
+        }
+    }
+}
+
+impl WatchSignal {
+    fn signal(&self) {
+        self.tx.send_modify(|n| *n += 1);
+    }
+
+    fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    fn subscribe_next(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.tx.subscribe();
+        let target = *rx.borrow() + 1;
+        async move {
+            while *rx.borrow() < target {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecordingAcpState {
+    actions: Mutex<Vec<String>>,
+    launch_cwds: Mutex<Vec<PathBuf>>,
+    mcp_mounts: Mutex<Vec<Vec<McpServerMount>>>,
+    reply_notify: WatchSignal,
+    cancel_notify: WatchSignal,
+    terminate_notify: WatchSignal,
+    sink_notify: WatchSignal,
+    prompt_notify: WatchSignal,
+    launch_entered: WatchSignal,
+    launch_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    sinks: Mutex<VecDeque<Arc<dyn AcpEventSink>>>,
+}
+
+struct RecordingAcpSession {
+    state: Arc<RecordingAcpState>,
+    sink: Arc<dyn AcpEventSink>,
+}
+
+impl AcpSessionPort for RecordingAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-rec-1"
+    }
+
+    fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state
+            .actions
+            .lock()
+            .expect("actions")
+            .push(format!("send_prompt:{prompt}"));
+        self.state.prompt_notify.signal();
+        Ok(())
+    }
+
+    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+
+    fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        let tag = if decision.cancelled {
+            "cancelled".to_string()
+        } else {
+            decision
+                .selected_option_id
+                .clone()
+                .unwrap_or_else(|| "selected".to_string())
+        };
+        self.state
+            .actions
+            .lock()
+            .expect("actions")
+            .push(format!("reply_permission:{}:{tag}", decision.request_id));
+        self.state.reply_notify.signal();
+        Ok(())
+    }
+
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.state
+            .actions
+            .lock()
+            .expect("actions")
+            .push("cancel_turn".to_string());
+        self.state.cancel_notify.signal();
+        self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
+        Ok(())
+    }
+
+    fn terminate(&self) -> PortResult<()> {
+        self.state
+            .actions
+            .lock()
+            .expect("actions")
+            .push("terminate".to_string());
+        self.state.terminate_notify.signal();
+        Ok(())
+    }
+}
+
+struct StubArtifacts;
+
+impl lody_ports::ArtifactRegistryPort for StubArtifacts {
+    fn source(&self) -> &ManagedArtifactSource {
+        &ManagedArtifactSource::Disabled
+    }
+
+    fn resolve_acp_launch_spec(
+        &self,
+        cfg: &lody_ports::AgentConfigRecord,
+        cwd: &Path,
+        mcp_mounts: Vec<McpServerMount>,
+    ) -> PortResult<AcpSpawnSpec> {
+        Ok(AcpSpawnSpec {
+            adapter_id: cfg.agent_type.clone(),
+            command: PathBuf::from("true"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: cwd.to_path_buf(),
+            mcp_mounts,
+            resume_session_id: None,
+        })
+    }
+
+    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+        Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+    }
+}
+
+struct RecordingAcpLauncher {
+    state: Arc<RecordingAcpState>,
+}
+
+impl AcpLauncherPort for RecordingAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+
+    fn launch_session(
+        &self,
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .mcp_mounts
+            .lock()
+            .expect("MCP mounts")
+            .push(spec.mcp_mounts.clone());
+        self.state
+            .launch_cwds
+            .lock()
+            .expect("launch_cwds")
+            .push(spec.cwd.clone());
+        let gate_rx = self.state.launch_gate.lock().expect("launch_gate").take();
+        if let Some(rx) = gate_rx {
+            self.state.launch_entered.signal();
+            assert!(rx.recv().is_ok());
+        }
+        self.state
+            .sinks
+            .lock()
+            .expect("sinks")
+            .push_back(Arc::clone(&sink));
+        self.state.sink_notify.signal();
+        Ok(Box::new(RecordingAcpSession {
+            state: Arc::clone(&self.state),
+            sink,
+        }))
+    }
+}
+
+async fn wait_for_acp_sink(state: &RecordingAcpState) -> Arc<dyn AcpEventSink> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut rx = state.sink_notify.subscribe();
+        loop {
+            if let Some(sink) = state.sinks.lock().expect("sinks").pop_front() {
+                return sink;
+            }
+            if rx.changed().await.is_err() {
+                panic!("sink watch closed");
+            }
+        }
+    })
+    .await
+    .expect("ACP sink was never registered")
+}
+
+struct WatchPushSink {
+    meta_notify: WatchSignal,
+    presence_notify: WatchSignal,
+    last_presences: Mutex<Vec<(String, Option<Value>)>>,
+}
+
+impl Default for WatchPushSink {
+    fn default() -> Self {
+        Self {
+            meta_notify: WatchSignal::default(),
+            presence_notify: WatchSignal::default(),
+            last_presences: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl lody_ports::DataPlanePushSink for WatchPushSink {
+    fn notify_room_updated(&self, _workspace_id: &str, room: DataPlaneRoom) {
+        if matches!(room, DataPlaneRoom::Meta) {
+            self.meta_notify.signal();
+        }
+    }
+
+    fn push_session_presence(&self, _workspace_id: &str, session_id: &str, status: Option<Value>) {
+        self.last_presences
+            .lock()
+            .expect("presences")
+            .push((session_id.to_string(), status));
+        self.presence_notify.signal();
+    }
+}
+
+fn build_real_loro_runtime(
+    data_dir: &Path,
+    mid: &MachineId,
+    acp_state: Arc<RecordingAcpState>,
+    history: Arc<MemoryHistory>,
+    inbox: Arc<dyn InboxStorePort>,
+) -> (
+    DaemonRuntime,
+    Arc<lody_engine::LoroEngineHub>,
+    Arc<lody_engine::RepoEngineClient>,
+    Arc<WatchPushSink>,
+) {
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(data_dir, mid.clone()).expect("open LoroEngineHub");
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let push_sink = Arc::new(WatchPushSink::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
+            history,
+            inbox,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher { state: acp_state }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime
+        .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
+    (runtime, hub, repo, push_sink)
+}
+
+fn seed_loro_session_with_agent(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    mid: &MachineId,
+    sid: &str,
+    is_archived: bool,
+) {
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    let cfg_val = json!({
+        "id": "cfg-1",
+        "machineId": mid.0,
+        "cliType": "custom",
+        "agentType": "ok",
+        "name": "Ok"
+    });
+    hub.flock_put_batch(ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
+        .expect("seed agentConfig");
+
+    let meta_room = DataPlaneRoom::Meta;
+    let room_id = format!("session-{sid}");
+    hub.flock_put_batch(
+        ws,
+        &meta_room,
+        &[
+            (&["e", &room_id], &json!(true)),
+            (&["m", &room_id, "id"], &json!(sid)),
+            (&["m", &room_id, "machineId"], &json!(mid.0)),
+            (&["m", &room_id, "userId"], &json!("u_host")),
+            (&["m", &room_id, "cliType"], &json!("custom")),
+            (&["m", &room_id, "agentType"], &json!("ok")),
+            (&["m", &room_id, "agentConfigId"], &json!("cfg-1")),
+            (&["m", &room_id, "isArchived"], &json!(is_archived)),
+            (&["m", &room_id, "status"], &json!({ "type": "idle" })),
+        ],
+    )
+    .expect("seed session meta");
+}
+
+fn set_loro_session_archived(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    archived: bool,
+) {
+    let room_id = format!("session-{sid}");
+    hub.flock_put_batch(
+        ws,
+        &DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "isArchived"], &json!(archived))],
+    )
+    .expect("update isArchived");
+}
+
+fn seed_stale_machine_commands(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    mid: &MachineId,
+    sid: &str,
+) {
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    let val = json!({ "v": 1, "requestedAt": 1 });
+    hub.flock_put_batch(
+        ws,
+        &mf_room,
+        &[
+            (&["cmd", "archiveSession", sid], &val),
+            (&["cmd", "deleteSession", sid], &val),
+        ],
+    )
+    .expect("seed stale machine commands");
+}
+
+async fn wait_until_loro_handled(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    expected_turn_id: &str,
+    push_sink: &WatchPushSink,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut rx = push_sink.meta_notify.subscribe();
+        loop {
+            if let Ok(Some(info)) = hub.read_session_meta_entry(ws, sid)
+                && info.last_handled_user_msg_id.as_deref() == Some(expected_turn_id)
+            {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                panic!("meta notify closed");
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for Loro session turn handled");
+}
+
+async fn wait_until_live_state(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    expected_state: &str,
+    push_sink: &WatchPushSink,
+) {
+    let mut last_state = String::new();
+    let res = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut rx = push_sink.presence_notify.subscribe();
+        loop {
+            let live = runtime
+                .session_live_status(caller, ws, sid, false)
+                .expect("live status query");
+            last_state = live.state.clone();
+            if live.state == expected_state {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        res.is_ok(),
+        "timed out waiting for session {} live state '{expected_state}' (last observed '{last_state}')",
+        sid.0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_archive_restore_uses_fresh_slot_blocks_archived_and_stale_commands_cannot_steal() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_restore_test".to_string());
+    let ws = WorkspaceId("lw_restore_test".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime, hub, repo, push_sink) = build_real_loro_runtime(
+        temp.path(),
+        &mid,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        inbox,
+    );
+
+    let sid_main = SessionId("s_restore_main".to_string());
+    let sid_child = SessionId("s_restore_child".to_string());
+    let sid_stop = SessionId("s_active_stop".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_main.0, false);
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_child.0, true);
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_stop.0, false);
+
+    // 1. Run Turn 1 on s_main to completion (populating a live warm slot).
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    let disp1 = runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid_main,
+            LoroPendingUserTurn {
+                turn_id: "t_main_1".to_string(),
+                user_id: Some("u_host".to_string()),
+                prompt: "turn 1 before archive".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: None,
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect("dispatch turn 1");
+    assert_eq!(disp1, "accepted");
+    let sink1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("turn 1 prompt sent");
+    sink1.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply 1".to_string(),
+    });
+    sink1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid_main.0, "t_main_1", &push_sink).await;
+
+    // 2. Archive s_main via Meta and confirm terminated slot is evicted & blocks turns.
+    let presence_wait = push_sink.presence_notify.subscribe_next();
+    set_loro_session_archived(&hub, &ws, &sid_main.0, true);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(2), presence_wait)
+        .await
+        .expect("archive presence cleared");
+    wait_until_live_state(&runtime, &caller, &ws, &sid_main, "unknown", &push_sink).await;
+
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_main,
+                LoroPendingUserTurn {
+                    turn_id: "t_while_archived".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "must not run while archived".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("offer_rpc_turn while archived"),
+        "not-owned"
+    );
+    let send_err = runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid_main.clone(),
+                turn_id: TurnId("t_chat_while_archived".to_string()),
+                custom_acp: None,
+                prompt: "chat while archived".to_string(),
+            },
+        )
+        .await
+        .expect_err("SendChat while archived must fail");
+    assert_eq!(send_err.code(), ErrorCode::SessionArchived);
+
+    // Child session stays archived and ignores Doc triggers too.
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_child,
+                LoroPendingUserTurn {
+                    turn_id: "t_child_archived".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "archived child must not run".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("offer_rpc_turn on archived child"),
+        "not-owned"
+    );
+
+    let prompts_before_restore = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .count();
+    assert_eq!(prompts_before_restore, 1);
+
+    // 3. Restore s_main (leaving s_child archived), inject stale Flock commands, and run Turn 2.
+    set_loro_session_archived(&hub, &ws, &sid_main.0, false);
+    seed_stale_machine_commands(&hub, &ws, &mid, &sid_main.0);
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    runtime.notify_data_plane_room_changed(&ws, &mf_room);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    let disp2 = runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid_main,
+            LoroPendingUserTurn {
+                turn_id: "t_main_2".to_string(),
+                user_id: Some("u_host".to_string()),
+                prompt: "turn 2 after restore".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: None,
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect("dispatch turn 2 after restore");
+    assert_eq!(disp2, "accepted");
+
+    let sink2 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("turn 2 prompt sent on fresh slot");
+
+    // Re-inject stale archive/delete commands mid-turn to prove they cannot steal the running request.
+    seed_stale_machine_commands(&hub, &ws, &mid, &sid_main.0);
+    runtime.notify_data_plane_room_changed(&ws, &mf_room);
+
+    sink2.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply 2".to_string(),
+    });
+    sink2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid_main.0, "t_main_2", &push_sink).await;
+
+    let main_after = hub
+        .read_session_meta_entry(&ws, &sid_main.0)
+        .expect("read main meta")
+        .expect("main session must still exist after stale commands");
+    assert!(!main_after.is_archived);
+    assert_eq!(
+        hub.flock_get_value(&ws, &mf_room, &["cmd", "archiveSession", &sid_main.0])
+            .expect("check stale archive cleared"),
+        None
+    );
+    assert_eq!(
+        hub.flock_get_value(&ws, &mf_room, &["cmd", "deleteSession", &sid_main.0])
+            .expect("check stale delete cleared"),
+        None
+    );
+
+    // Child session remains archived even after parent/main restore.
+    assert!(
+        hub.read_session_meta_entry(&ws, &sid_child.0)
+            .expect("read child meta")
+            .expect("child exists")
+            .is_archived
+    );
+
+    // 4. Deletion boundary: deleting s_main in Meta releases its slot and blocks future turns.
+    let mut del_snap = repo
+        .read_session_meta(&ws, &sid_main)
+        .expect("read meta")
+        .expect("meta present");
+    del_snap.deleted = true;
+    repo.upsert_session_meta(&del_snap).expect("delete meta");
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    wait_until_live_state(&runtime, &caller, &ws, &sid_main, "unknown", &push_sink).await;
+
+    // 5. Active Stop boundary: active Stop on s_stop cancels turn and Meta event does not clear it.
+    let prompt_stop = acp_state.prompt_notify.subscribe_next();
+    let disp_stop = runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid_stop,
+            LoroPendingUserTurn {
+                turn_id: "t_stop_1".to_string(),
+                user_id: Some("u_host".to_string()),
+                prompt: "turn to be stopped".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: None,
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect("dispatch turn on s_stop");
+    assert_eq!(disp_stop, "accepted");
+    let sink_stop = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_stop)
+        .await
+        .expect("stop target prompt sent");
+    let cancel_wait = acp_state.cancel_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid_stop.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("cancel s_stop");
+    tokio::time::timeout(Duration::from_secs(2), cancel_wait)
+        .await
+        .expect("ACP cancel_turn called");
+    sink_stop.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "cancelled".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid_stop.0, "t_stop_1", &push_sink).await;
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let all_prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        all_prompts,
+        vec![
+            "send_prompt:turn 1 before archive",
+            "send_prompt:turn 2 after restore",
+            "send_prompt:turn to be stopped",
+        ]
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_command_archive_then_loro_restore_allows_new_send_chat_on_fresh_actor() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_actor_restore".to_string());
+    let ws = WorkspaceId("lw_actor_restore".to_string());
+    let sid = SessionId("s_actor_restore".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime, hub, _, push_sink) = build_real_loro_runtime(
+        temp.path(),
+        &mid,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        inbox,
+    );
+
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_actor_1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor turn 1".to_string(),
+            },
+        )
+        .await
+        .expect("create session");
+    let handle1 = runtime.session_handle(&ws, &sid).expect("actor 1");
+    let sink1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("actor prompt 1");
+    sink1.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "actor reply 1".to_string(),
+    });
+    sink1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle1, false).await;
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+            },
+        )
+        .await
+        .expect("archive session");
+    assert!(handle1.is_closed(), "archived actor must close");
+
+    let blocked = runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_actor_blocked".to_string()),
+                custom_acp: None,
+                prompt: "must fail while archived".to_string(),
+            },
+        )
+        .await
+        .expect_err("SendChat while archived must fail");
+    assert_eq!(blocked.code(), ErrorCode::SessionArchived);
+
+    set_loro_session_archived(&hub, &ws, &sid.0, false);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    let _ = push_sink;
+
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_actor_2".to_string()),
+                custom_acp: None,
+                prompt: "actor turn 2 after restore".to_string(),
+            },
+        )
+        .await
+        .expect("SendChat after restore must succeed");
+    let handle2 = runtime
+        .session_handle(&ws, &sid)
+        .expect("fresh actor spawned after restore");
+    assert!(!handle2.is_closed());
+    let sink2 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("actor prompt 2");
+    sink2.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "actor reply 2".to_string(),
+    });
+    sink2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle2, false).await;
+
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            "send_prompt:actor turn 1",
+            "send_prompt:actor turn 2 after restore",
+        ]
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_during_active_loro_turn_unwind_then_restore_runs_next_turn_cleanly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_active_arch".to_string());
+    let ws = WorkspaceId("lw_active_arch".to_string());
+    let sid = SessionId("s_active_arch".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox = Arc::new(MemoryInbox::default());
+    let (runtime, hub, _, push_sink) = build_real_loro_runtime(
+        temp.path(),
+        &mid,
+        Arc::clone(&acp_state),
+        Arc::clone(&history),
+        inbox,
+    );
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid.0, false);
+
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .dispatch_session_turn(
+            &caller,
+            &ws,
+            &sid,
+            LoroPendingUserTurn {
+                turn_id: "t_inflight_1".to_string(),
+                user_id: Some("u_host".to_string()),
+                prompt: "in flight turn".to_string(),
+                input_blocks: Vec::new(),
+                mcp_server_ids: Vec::new(),
+                agent_config_id: None,
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect("dispatch turn 1");
+    let _sink1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("turn 1 running");
+
+    // Archive mid-turn, then restore and dispatch Turn 2.
+    set_loro_session_archived(&hub, &ws, &sid.0, true);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    wait_until_live_state(&runtime, &caller, &ws, &sid, "unknown", &push_sink).await;
+
+    let entries_after_archive = hub
+        .read_loro_session_history_entries(&ws, &sid.0)
+        .expect("read entries after archive");
+    assert!(
+        !entries_after_archive.iter().any(|e| {
+            e.get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("ACP disconnected before responding"))
+        }),
+        "archive mid-turn must not record a spurious ACP disconnect failure: {entries_after_archive:?}"
+    );
+
+    set_loro_session_archived(&hub, &ws, &sid.0, false);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid,
+                LoroPendingUserTurn {
+                    turn_id: "t_after_unwind_2".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "turn 2 after unwind restore".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch turn 2"),
+        "accepted"
+    );
+    let sink2 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("turn 2 prompt sent");
+    sink2.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done".to_string(),
+    });
+    sink2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid.0, "t_after_unwind_2", &push_sink).await;
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compound_child_archive_parent_worktree_lease_restore_permission_and_stale_cancel() {
+    use lody_engine::FlockProjectStore;
+    use lody_ports::{LoroSessionDocMutation, ProjectStorePort as _};
+    use lody_worktree::GitWorktreeManager;
+    use std::process::Command;
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-compound");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]);
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lody.local"]);
+    run_git_cmd(&repo_root, &["config", "user.name", "Lody Test"]);
+    std::fs::write(repo_root.join(".gitignore"), ".env\n").unwrap();
+    run_git_cmd(&repo_root, &["add", ".gitignore"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "init"]);
+
+    let mid = MachineId("m_compound_arch".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(data_dir.join("engine"), mid.clone())
+        .expect("open LoroEngineHub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let project = projects
+        .register_project("compound-repo", &repo_root)
+        .expect("register project");
+    let worktree_mgr = Arc::new(GitWorktreeManager::new(&repos_root));
+    let wt_for_assert = GitWorktreeManager::new(&repos_root);
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let push_sink = Arc::new(WatchPushSink::default());
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let home_str = fake_home.to_string_lossy().to_string();
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(move |_| {
+                BTreeMap::from([("HOME".to_string(), home_str.clone())])
+            }),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(projects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: worktree_mgr as Arc<dyn WorktreePort>,
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime
+        .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
+
+    let parent_sid = SessionId("s_comp_parent".to_string());
+    let child_sid = SessionId("s_comp_child".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &parent_sid.0, false);
+    seed_loro_session_with_agent(&hub, &ws, &mid, &child_sid.0, false);
+    let project_cfg = json!({
+        "kind": "local",
+        "localProjectId": project.project_id.0,
+        "useWorktree": true,
+        "branch": "main",
+    });
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (
+                &["m", &format!("session-{}", parent_sid.0), "localProjectId"],
+                &json!(project.project_id.0),
+            ),
+            (
+                &["m", &format!("session-{}", parent_sid.0), "useWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", parent_sid.0), "baseBranch"],
+                &json!("main"),
+            ),
+            (
+                &["m", &format!("session-{}", parent_sid.0), "project"],
+                &project_cfg,
+            ),
+            (
+                &["m", &format!("session-{}", child_sid.0), "parentSessionId"],
+                &json!(parent_sid.0),
+            ),
+        ],
+    )
+    .expect("seed worktree project fields");
+
+    // 1. Parent Turn 1 acquires its own real worktree; keep an in-flight Turn 2 running.
+    let prompt_p1 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &parent_sid,
+                LoroPendingUserTurn {
+                    turn_id: "t_p1".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "parent turn 1".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch p1"),
+        "accepted"
+    );
+    let sink_p = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_p1)
+        .await
+        .expect("p1 prompt");
+    sink_p.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &parent_sid.0, "t_p1", &push_sink).await;
+
+    let expected_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &parent_sid)
+        .expect("parent worktree path");
+    assert!(expected_wt.is_dir(), "parent worktree created");
+    std::fs::write(expected_wt.join(".env"), "TOKEN=fixture_only\n").unwrap();
+
+    // Start parent in-flight Turn 2 before child runs and is archived.
+    let prompt_p2 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &parent_sid,
+                LoroPendingUserTurn {
+                    turn_id: "t_p2".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "parent inflight t2".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch p2"),
+        "accepted"
+    );
+    tokio::time::timeout(Duration::from_secs(2), prompt_p2)
+        .await
+        .expect("p2 prompt");
+
+    // 2. Child enters Turn 1 (with an active permission prompt) in parent's worktree, then is archived.
+    let prompt_c1 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &child_sid,
+                LoroPendingUserTurn {
+                    turn_id: "t_c1".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "child turn 1".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch c1"),
+        "accepted"
+    );
+    let sink_c = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_c1)
+        .await
+        .expect("c1 prompt");
+    sink_c.on_acp_event(AcpInboundEvent::PermissionRequest {
+        request_id: "perm-child-1".to_string(),
+        tool_call_id: "tc-child-1".to_string(),
+        title: "Child perm?".to_string(),
+        options: vec![json!({"optionId":"allow","kind":"allow_once","name":"Allow"})],
+    });
+    wait_until_live_state(&runtime, &caller, &ws, &child_sid, "waiting", &push_sink).await;
+
+    let term_wait = acp_state.terminate_notify.subscribe_next();
+    set_loro_session_archived(&hub, &ws, &child_sid.0, true);
+    seed_stale_machine_commands(&hub, &ws, &mid, &child_sid.0);
+    seed_stale_machine_commands(&hub, &ws, &mid, &parent_sid.0);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(2), term_wait)
+        .await
+        .expect("child agent terminated on archive");
+    wait_until_live_state(&runtime, &caller, &ws, &child_sid, "unknown", &push_sink).await;
+
+    // Parent worktree, `.env`, branch, and in-flight turn remain intact.
+    assert!(
+        expected_wt.is_dir(),
+        "child archive must keep parent worktree"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).unwrap(),
+        "TOKEN=fixture_only\n"
+    );
+    assert!(
+        run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", parent_sid.0)]
+        )
+        .contains(&parent_sid.0)
+    );
+    sink_p.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &parent_sid.0, "t_p2", &push_sink).await;
+
+    // Archive parent directly with gitignored `.env` still present; TS parity preserves worktree,
+    // ignored files, and branch across archive/restore rather than deleting immediately.
+    let parent_term_wait = acp_state.terminate_notify.subscribe_next();
+    set_loro_session_archived(&hub, &ws, &parent_sid.0, true);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(2), parent_term_wait)
+        .await
+        .expect("parent agent terminated on archive");
+    wait_until_live_state(&runtime, &caller, &ws, &parent_sid, "unknown", &push_sink).await;
+    assert!(
+        expected_wt.is_dir(),
+        "archiving parent must preserve its worktree directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env preserved on archive"),
+        "TOKEN=fixture_only\n"
+    );
+    assert!(
+        run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", parent_sid.0)]
+        )
+        .contains(&parent_sid.0),
+        "archiving parent must preserve its session branch"
+    );
+
+    // 3. Restore parent, seed legacy Flock commands + stale cancelRequest for t_p1, run Turn 3 with permission (#4289) + stale D04 cancel.
+    set_loro_session_archived(&hub, &ws, &parent_sid.0, false);
+    seed_stale_machine_commands(&hub, &ws, &mid, &parent_sid.0);
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &[
+                "m",
+                &format!("session-{}", parent_sid.0),
+                "lastCanceledTurn",
+            ],
+            &json!("t_p1"),
+        )],
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_p3 = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &parent_sid,
+                LoroPendingUserTurn {
+                    turn_id: "t_p3".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "parent restored turn 3".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    agent_config_id: None,
+                    cli_type: None,
+                    agent_type: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch p3 after restore"),
+        "accepted"
+    );
+    let sink_p3 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_p3)
+        .await
+        .expect("p3 prompt on restored slot + rebuilt worktree");
+    assert!(expected_wt.is_dir(), "restored parent recreated worktree");
+
+    // Stale D04 cancel targeting old `t_p1` (both Meta marker and targeted CancelSession RPC)
+    // must NOT interrupt active `t_p3` on the restored session.
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &[
+                "m",
+                &format!("session-{}", parent_sid.0),
+                "lastCanceledTurn",
+            ],
+            &json!("t_p1"),
+        )],
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: parent_sid.clone(),
+                turn_id: Some(TurnId("t_p1".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("stale-rpc-c1".to_string()),
+                pause_inbox: true,
+            },
+        )
+        .await
+        .expect("stale targeted cancel returns Ok without interrupting t_p3");
+
+    // #4289 Permission request + decision on restored Turn 3 works on the fresh slot.
+    let reply_wait = acp_state.reply_notify.subscribe_next();
+    let options = vec![json!({"optionId":"allow","kind":"allow_once","name":"Allow"})];
+    sink_p3.on_acp_event(AcpInboundEvent::PermissionRequest {
+        request_id: "perm-p3".to_string(),
+        tool_call_id: "tc-p3".to_string(),
+        title: "Run tool on restored worktree?".to_string(),
+        options: options.clone(),
+    });
+    wait_until_live_state(&runtime, &caller, &ws, &parent_sid, "waiting", &push_sink).await;
+    hub.mutate_loro_session_doc(
+        &ws,
+        &parent_sid.0,
+        false,
+        &LoroSessionDocMutation::UpsertAssistantToolCall {
+            assistant_id: "assistant-t_p3".to_string(),
+            tool_call_id: "tc-p3".to_string(),
+            title: Some("Run tool on restored worktree?".to_string()),
+            status: "waiting_permission".to_string(),
+            kind: None,
+            raw_input: None,
+            raw_output: None,
+            content: None,
+            meta: None,
+            locations: vec![],
+            tool_name: Some("Bash".to_string()),
+            now_ms: 10,
+            permission_request: Some(json!({
+                "requestId": "perm-p3",
+                "options": options,
+                "outcome": { "outcome": "selected", "optionId": "allow" }
+            })),
+        },
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", parent_sid.0),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(2), reply_wait)
+        .await
+        .expect("permission reply delivered on restored session");
+
+    sink_p3.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &parent_sid.0, "t_p3", &push_sink).await;
+
+    let actions = acp_state.actions.lock().expect("actions").clone();
+    let t3_pos = actions
+        .iter()
+        .position(|a| a == "send_prompt:parent restored turn 3")
+        .expect("Turn 3 prompt recorded");
+    let actions_after_t3 = &actions[t3_pos..];
+    assert!(
+        actions_after_t3.contains(&"reply_permission:perm-p3:allow".to_string()),
+        "restored session must deliver #4289 permission reply: {actions:?}"
+    );
+    assert!(
+        !actions_after_t3.contains(&"cancel_turn".to_string()),
+        "stale cancelRequest for archived/old turn must not cancel restored turn: {actions:?}"
+    );
+
+    let cwds = acp_state.launch_cwds.lock().expect("launch_cwds").clone();
+    assert_eq!(cwds.len(), 3);
+    let expected_wt_canon = std::fs::canonicalize(&expected_wt).unwrap();
+    assert_eq!(std::fs::canonicalize(&cwds[0]).unwrap(), expected_wt_canon);
+    assert_eq!(std::fs::canonicalize(&cwds[1]).unwrap(), expected_wt_canon);
+    assert_eq!(std::fs::canonicalize(&cwds[2]).unwrap(), expected_wt_canon);
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env survives restore"),
+        "TOKEN=fixture_only\n"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_restore_recycled_worktree_attaches_recorded_ts_branch_at_original_commit_and_fails_if_deleted()
+ {
+    use lody_engine::FlockProjectStore;
+    use lody_ports::ProjectStorePort as _;
+    use lody_worktree::GitWorktreeManager;
+    use std::process::Command;
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-recycled-branch");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]);
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lody.local"]);
+    run_git_cmd(&repo_root, &["config", "user.name", "Lody Test"]);
+    std::fs::write(repo_root.join("base.txt"), "at A\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "base.txt"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit A"]);
+    let commit_a = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+
+    // Recorded TS-style branch at A with 0 unique commits while main advances to B.
+    run_git_cmd(&repo_root, &["branch", "lody/recovered-work", &commit_a]);
+    std::fs::write(repo_root.join("base.txt"), "at B\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "base.txt"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit B"]);
+    let commit_b = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    let mid = MachineId("m_restore_custom_br".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(data_dir.join("engine"), mid.clone())
+        .expect("open hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let project = projects
+        .register_project("recycled-branch-repo", &repo_root)
+        .expect("register project");
+    let worktree_mgr = Arc::new(GitWorktreeManager::new(&repos_root));
+    let wt_for_assert = GitWorktreeManager::new(&repos_root);
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let push_sink = Arc::new(WatchPushSink::default());
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let home_str = fake_home.to_string_lossy().to_string();
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(move |_| {
+                BTreeMap::from([("HOME".to_string(), home_str.clone())])
+            }),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(projects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: worktree_mgr as Arc<dyn WorktreePort>,
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime
+        .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
+
+    // 1. Existing recorded branch `lody/recovered-work`, missing worktree dir on disk.
+    let sid_custom = SessionId("s_restore_custom".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_custom.0, false);
+    let project_cfg = json!({
+        "kind": "local",
+        "localProjectId": project.project_id.0,
+        "useWorktree": true,
+        "branch": "main",
+    });
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (
+                &["m", &format!("session-{}", sid_custom.0), "localProjectId"],
+                &json!(project.project_id.0),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "useWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "isWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "baseBranch"],
+                &json!("main"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "branchName"],
+                &json!("lody/recovered-work"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_custom.0), "project"],
+                &project_cfg,
+            ),
+        ],
+    )
+    .expect("seed custom restore branch meta");
+
+    let prompt_custom = acp_state.prompt_notify.subscribe_next();
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_custom,
+                LoroPendingUserTurn {
+                    turn_id: "t_custom_1".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "continue on recovered branch".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    cli_type: None,
+                    agent_type: None,
+                    agent_config_id: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch custom restore"),
+        "accepted"
+    );
+    let sink_custom = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_custom)
+        .await
+        .expect("custom prompt ran");
+    sink_custom.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_until_loro_handled(&hub, &ws, &sid_custom.0, "t_custom_1", &push_sink).await;
+
+    let custom_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &sid_custom)
+        .expect("custom worktree path");
+    assert_eq!(
+        run_git_cmd(&custom_wt, &["rev-parse", "HEAD"]),
+        commit_a,
+        "restored worktree must checkout commit A rather than B"
+    );
+    assert_eq!(
+        run_git_cmd(&custom_wt, &["symbolic-ref", "--short", "HEAD"]),
+        "lody/recovered-work"
+    );
+    assert!(
+        run_git_cmd(
+            &repo_root,
+            &["branch", "--list", "session/s_restore_custom"]
+        )
+        .is_empty(),
+        "must not silently create session/s_restore_custom"
+    );
+    assert_eq!(
+        hub.read_session_meta_entry(&ws, &sid_custom.0)
+            .unwrap()
+            .unwrap()
+            .branch_name
+            .as_deref(),
+        Some("lody/recovered-work")
+    );
+
+    // 2. Recorded branch deleted from git: restore fails explicitly without creating branch on B.
+    let sid_gone = SessionId("s_restore_gone".to_string());
+    seed_loro_session_with_agent(&hub, &ws, &mid, &sid_gone.0, false);
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (
+                &["m", &format!("session-{}", sid_gone.0), "localProjectId"],
+                &json!(project.project_id.0),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "useWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "isWorktree"],
+                &json!(true),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "baseBranch"],
+                &json!("main"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "branchName"],
+                &json!("lody/missing-branch"),
+            ),
+            (
+                &["m", &format!("session-{}", sid_gone.0), "project"],
+                &project_cfg,
+            ),
+        ],
+    )
+    .expect("seed missing restore branch meta");
+    assert_eq!(
+        runtime
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_gone,
+                LoroPendingUserTurn {
+                    turn_id: "t_gone_1".to_string(),
+                    user_id: Some("u_host".to_string()),
+                    prompt: "must fail explicitly".to_string(),
+                    input_blocks: Vec::new(),
+                    mcp_server_ids: Vec::new(),
+                    cli_type: None,
+                    agent_type: None,
+                    agent_config_id: None,
+                    mode_id: None,
+                    model_id: None,
+                    config_option_values: BTreeMap::new(),
+                    status: "pending".to_string(),
+                },
+            )
+            .expect("dispatch gone restore"),
+        "accepted"
+    );
+    wait_until_loro_handled(&hub, &ws, &sid_gone.0, "t_gone_1", &push_sink).await;
+    assert!(
+        !wt_for_assert
+            .resolve_session_worktree_path(&project.project_id.0, &sid_gone)
+            .unwrap()
+            .exists(),
+        "missing restore branch must not create worktree on B"
+    );
+    assert!(
+        run_git_cmd(&repo_root, &["branch", "--list", "session/s_restore_gone"]).is_empty(),
+        "missing restore branch must not silently cut session/s_restore_gone at B"
+    );
+    assert_eq!(
+        acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .filter(|a| a.starts_with("send_prompt:"))
+            .count(),
+        1,
+        "ACP must not be invoked when recorded restore branch is missing"
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare_race() {
+    use lody_engine::FlockProjectStore;
+    use lody_ports::ProjectStorePort as _;
+    use lody_worktree::GitWorktreeManager;
+    use std::process::Command;
+
+    fn run_git_cmd(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fake_home = temp.path().join("home");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-actor-arch");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    run_git_cmd(&repo_root, &["init", "-b", "main"]);
+    run_git_cmd(&repo_root, &["config", "user.email", "test@lody.local"]);
+    run_git_cmd(&repo_root, &["config", "user.name", "Lody Test"]);
+    std::fs::write(repo_root.join(".gitignore"), ".env\n").unwrap();
+    run_git_cmd(&repo_root, &["add", ".gitignore"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit A"]);
+    let commit_a = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+
+    let mid = MachineId("m_actor_wt_arch".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let hub = lody_engine::LoroEngineHub::open_dir(data_dir.join("engine"), mid.clone())
+        .expect("open hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let project = projects
+        .register_project("actor-arch-repo", &repo_root)
+        .expect("register project");
+    let worktree_mgr = Arc::new(GitWorktreeManager::new(&repos_root));
+    let wt_for_assert = GitWorktreeManager::new(&repos_root);
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let home_str = fake_home.to_string_lossy().to_string();
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(move |_| {
+                BTreeMap::from([("HOME".to_string(), home_str.clone())])
+            }),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&repo) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(projects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: worktree_mgr as Arc<dyn WorktreePort>,
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    // 1. Real SessionActor creates worktree on A with 0 unique commits, writes gitignored `.env`, then archives.
+    let sid = SessionId("s_actor_wt_1".to_string());
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_aw_1".to_string()),
+                local_project_id: Some(project.project_id.clone()),
+                base_branch: Some("main".to_string()),
+                use_worktree: true,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor turn 1".to_string(),
+            },
+        )
+        .await
+        .expect("create actor session with worktree");
+    let handle1 = runtime.session_handle(&ws, &sid).expect("handle 1");
+    let sink1 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("actor prompt 1");
+    sink1.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle1, false).await;
+
+    let expected_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &sid)
+        .expect("actor worktree path");
+    assert!(expected_wt.is_dir(), "actor worktree created");
+    std::fs::write(expected_wt.join(".env"), "ACTOR_ENV=fixture_only\n").unwrap();
+
+    // Archive via AppCommand::ArchiveSession -> calls `handle.archive().await`.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+            },
+        )
+        .await
+        .expect("archive actor session");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !handle1.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("archived actor closes");
+    assert!(
+        expected_wt.is_dir(),
+        "SessionActor archive must preserve worktree directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env preserved on actor archive"),
+        "ACTOR_ENV=fixture_only\n"
+    );
+    assert!(
+        !run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", sid.0)]
+        )
+        .is_empty(),
+        "SessionActor archive must preserve session branch"
+    );
+
+    // Parent advances main from A -> B; restore session and verify cwd + HEAD remain on A with .env intact.
+    std::fs::write(repo_root.join("README.md"), "main at B\n").unwrap();
+    run_git_cmd(&repo_root, &["add", "README.md"]);
+    run_git_cmd(&repo_root, &["commit", "-m", "commit B"]);
+    let commit_b = run_git_cmd(&repo_root, &["rev-parse", "HEAD"]);
+    assert_ne!(commit_a, commit_b);
+
+    set_loro_session_archived(&hub, &ws, &sid.0, false);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    let prompt_2 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_aw_2".to_string()),
+                local_project_id: Some(project.project_id.clone()),
+                base_branch: Some("main".to_string()),
+                use_worktree: true,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor restored turn 2".to_string(),
+            },
+        )
+        .await
+        .expect("resume restored actor session");
+    let handle2 = runtime.session_handle(&ws, &sid).expect("handle 2");
+    let sink2 = wait_for_acp_sink(&acp_state).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_2)
+        .await
+        .expect("actor prompt 2");
+    sink2.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&handle2, false).await;
+
+    assert_eq!(
+        run_git_cmd(&expected_wt, &["rev-parse", "HEAD"]),
+        commit_a,
+        "restored actor worktree must remain on commit A, not rebuild onto B"
+    );
+    assert_eq!(
+        std::fs::read_to_string(expected_wt.join(".env")).expect(".env preserved on actor restore"),
+        "ACTOR_ENV=fixture_only\n"
+    );
+
+    // 2. Prepare-vs-Archive race on SessionActor: hold `launch_session` after `ensure_working_directory`, then archive.
+    let sid_race = SessionId("s_actor_race".to_string());
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    *acp_state.launch_gate.lock().expect("gate lock") = Some(gate_rx);
+    let entered = acp_state.launch_entered.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid_race.clone(),
+                turn_id: TurnId("t_race_1".to_string()),
+                local_project_id: Some(project.project_id.clone()),
+                base_branch: Some("main".to_string()),
+                use_worktree: true,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor prepare race".to_string(),
+            },
+        )
+        .await
+        .expect("create race actor session");
+    tokio::time::timeout(Duration::from_secs(2), entered)
+        .await
+        .expect("actor entered launch_session after ensure_working_directory");
+    let race_wt = wt_for_assert
+        .resolve_session_worktree_path(&project.project_id.0, &sid_race)
+        .expect("race worktree path");
+    assert!(race_wt.is_dir());
+    std::fs::write(race_wt.join(".env"), "RACE_ENV=fixture_only\n").unwrap();
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: sid_race.clone(),
+            },
+        )
+        .await
+        .expect("archive actor during prepare");
+    gate_tx.send(()).expect("release launch gate");
+
+    assert!(race_wt.is_dir(), "prepare/archive race must keep worktree");
+    assert_eq!(
+        std::fs::read_to_string(race_wt.join(".env")).expect(".env preserved across prepare race"),
+        "RACE_ENV=fixture_only\n"
+    );
+    assert!(
+        !run_git_cmd(
+            &repo_root,
+            &["branch", "--list", &format!("session/{}", sid_race.0)]
+        )
+        .is_empty(),
+        "prepare/archive race must keep session branch"
+    );
+
+    runtime.shutdown().await;
+}

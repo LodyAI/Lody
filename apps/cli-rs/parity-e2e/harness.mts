@@ -22,6 +22,7 @@ export function appendSessionUserTurn(
   prompt: string,
   opts: {
     userId?: string;
+    agentType?: string;
     modelId?: string;
     modeId?: string;
     configOptionValues?: Record<string, unknown>;
@@ -58,7 +59,7 @@ export function appendSessionUserTurn(
   const inputCfg = turnMap.setContainer('inputConfig', new LoroMap());
   inputCfg.set('prompt', prompt);
   inputCfg.set('cliType', 'custom');
-  inputCfg.set('agentType', 'mock-parity-v2');
+  inputCfg.set('agentType', opts.agentType ?? 'mock-parity-v2');
   inputCfg.set('modelId', opts.modelId ?? 'v2-pro');
   inputCfg.set('modeId', opts.modeId ?? 'agent');
   if (opts.configOptionValues) {
@@ -195,8 +196,8 @@ export class DataPlaneTestClient {
       sock.on('connect', () => {
         sock.write(`${JSON.stringify({ type: 'authenticate', token: this.token })}\n`);
       });
-      sock.on('data', (chunk) => {
-        this.buf += chunk.toString('utf8');
+      sock.setEncoding('utf8').on('data', (chunk) => {
+        this.buf += chunk;
         let idx: number;
         while ((idx = this.buf.indexOf('\n')) !== -1) {
           const line = this.buf.slice(0, idx).replace(/\r$/, '');
@@ -411,11 +412,11 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
   });
   let out = '';
   let err = '';
-  child.stdout?.on('data', (d) => {
-    out += d.toString('utf8');
+  child.stdout?.setEncoding('utf8').on('data', (chunk) => {
+    out += chunk;
   });
-  child.stderr?.on('data', (d) => {
-    err += d.toString('utf8');
+  child.stderr?.setEncoding('utf8').on('data', (chunk) => {
+    err += chunk;
   });
 
   const exitedPromise = new Promise<{ exitCode: number | null; signal: string | null }>((resolve) => {
@@ -474,8 +475,8 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       };
       const req = http.request({ socketPath, agent: false, method, path: reqPath, headers: reqHeaders }, (res) => {
         let bodyText = '';
-        res.on('data', (c) => {
-          bodyText += c.toString('utf8');
+        res.setEncoding('utf8').on('data', (chunk) => {
+          bodyText += chunk;
         });
         res.on('end', () => {
           let json: any = null;
@@ -588,11 +589,10 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
           const frames: any[] = [];
           let buf = '';
           let raw = '';
-          res.on('data', (chunk) => {
-            const s = chunk.toString('utf8');
-            raw += s;
+          res.setEncoding('utf8').on('data', (chunk) => {
+            raw += chunk;
             if (opts.stream) {
-              buf += s;
+              buf += chunk;
               let idx: number;
               while ((idx = buf.indexOf('\n')) !== -1) {
                 const line = buf.slice(0, idx).trim();
@@ -771,6 +771,67 @@ export function createGitFixtureRepo(rootDir: string): string {
   git(['commit', '-m', 'initial parity commit']);
   git(['branch', 'feature/parity']);
   return repoDir;
+}
+
+export async function registerMockAcpV2(
+  daemon: DaemonHandle,
+  dp: DataPlaneTestClient,
+  agents: readonly { id: string; name: string; args: string[] }[] = [
+    { id: 'cfg-parity-v2', name: 'Mock Parity V2', args: [createMockAcpV2Script(daemon.tmpRoot)] },
+  ]
+) {
+  const { machineId, workspaceId } = daemon;
+  const room = { scope: 'flock-doc' as const, flockDocId: `${workspaceId}:mf:${machineId}` };
+  const peer = 'parity-agent-setup';
+  await dp.join(workspaceId, peer, room);
+  const configs = agents.map(({ id, name, args }) => ({
+    id,
+    machineId,
+    cliType: 'custom',
+    agentType: 'mock-parity-v2',
+    name,
+    description: 'Mock Parity V2 Agent',
+    env: {},
+    customAcp: { command: process.execPath, args },
+  }));
+
+  if (daemon.target === 'node') {
+    for (const config of configs) {
+      const saved = await daemon.machineRpc({
+        workspaceId,
+        machineId,
+        method: 'machine/agent-config',
+        params: {
+          action: 'save',
+          operationId: crypto.randomUUID(),
+          expectedRevision: null,
+          config,
+        },
+      });
+      if (saved.status !== 200 || !saved.json?.ok || !saved.json?.result?.outcome?.ok) {
+        throw new Error(`Failed to save mock Agent ${config.id}: ${JSON.stringify(saved.json)}`);
+      }
+    }
+  } else {
+    const flock = new Flock(peer);
+    for (const config of configs) flock.set(['agentConfig', config.id], config);
+    dp.sendUpdate(workspaceId, peer, room, { kind: 'flock-json', bundle: flock.exportJson() });
+  }
+
+  const reader = await daemon.connectDataPlane();
+  try {
+    await waitUntil(async () => {
+      const snapshot = await reader.join(workspaceId, 'parity-agent-reader', room);
+      const catalog = new Flock('parity-agent-reader');
+      if (snapshot.payload?.bundle) catalog.importJson(snapshot.payload.bundle);
+      return configs.every(
+        (config) => catalog.get(['agentConfig', config.id])?.agentType === config.agentType
+      );
+    }, 'mock Agents visible in the machine catalog');
+  } finally {
+    reader.close();
+  }
+  return room.flockDocId;
 }
 
 export function createMockAcpV2Script(dir: string): string {

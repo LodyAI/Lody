@@ -456,6 +456,23 @@ impl FleetWorkspaceTable {
         }
         out
     }
+
+    pub fn workspace_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Vec<(SessionId, SessionHandle)> {
+        let Some(mount) = self.get(workspace_id) else {
+            return Vec::new();
+        };
+        if let MountState::Active { sessions, .. } = &mount.state {
+            sessions
+                .iter()
+                .map(|(sid, handle)| (sid.clone(), handle.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Spawns the cooperative per-workspace background supervisor loop inside its `TaskScope`.
@@ -675,13 +692,6 @@ impl DaemonRuntime {
         session_id: &SessionId,
     ) -> bool {
         if self
-            .archived_sessions
-            .read()
-            .contains(&(workspace_id.clone(), session_id.clone()))
-        {
-            return true;
-        }
-        if self
             .deps
             .engine
             .read_session_meta(workspace_id, session_id)
@@ -691,17 +701,25 @@ impl DaemonRuntime {
         {
             return true;
         }
-        if self
-            .data_plane_slot
-            .read()
-            .as_ref()
-            .and_then(|dp| {
-                dp.read_session_meta_entry(workspace_id, &session_id.0)
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|info| info.is_archived)
-        {
+        let key = (workspace_id.clone(), session_id.clone());
+        let dp_info = self.data_plane_slot.read().as_ref().and_then(|dp| {
+            dp.read_session_meta_entry(workspace_id, &session_id.0)
+                .ok()
+                .flatten()
+        });
+        if let Some(info) = dp_info {
+            if info.is_archived {
+                return true;
+            }
+            if self.archived_sessions.read().get(&key) == Some(&false) {
+                return true;
+            }
+            return self
+                .loro_runner
+                .as_ref()
+                .is_some_and(|runner| runner.is_session_archived(workspace_id, &session_id.0));
+        }
+        if self.archived_sessions.read().contains_key(&key) {
             return true;
         }
         self.loro_runner
@@ -714,9 +732,6 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) {
-        self.archived_sessions
-            .write()
-            .insert((workspace_id.clone(), session_id.clone()));
         crate::ignore_unwired(
             self.deps
                 .inbox
@@ -753,17 +768,26 @@ impl DaemonRuntime {
         crate::ignore_unwired(self.deps.engine.upsert_session_meta(&meta))
             .log_warn_if_err("runtime.upsert_archived_session_meta");
 
+        let mut dp_confirmed = false;
         if let Some(dp) = self.data_plane_slot.read().clone() {
             let mut fields = BTreeMap::new();
             fields.insert("isArchived".to_string(), json!(true));
-            fields.insert("status".to_string(), json!({ "type": "archived" }));
+            fields.insert("status".to_string(), json!({ "type": "idle" }));
             crate::ignore_unwired(dp.update_loro_session_meta_fields(
                 workspace_id,
                 &session_id.0,
                 &fields,
             ))
             .log_warn_if_err("runtime.upsert_loro_archived_tombstone");
+            dp_confirmed = dp
+                .read_session_meta_entry(workspace_id, &session_id.0)
+                .ok()
+                .flatten()
+                .is_some_and(|info| info.is_archived);
         }
+        self.archived_sessions
+            .write()
+            .insert((workspace_id.clone(), session_id.clone()), dp_confirmed);
     }
 
     pub(crate) async fn resolve_session_dispatch_requester(

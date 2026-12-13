@@ -1227,3 +1227,1148 @@ mod e2ee_sorbet_ipc_conformance {
 fn runs_e2ee_remote_rpc_sorbet_ipc_conformance() {
     e2ee_sorbet_ipc_conformance::e2ee_remote_rpc_sorbet_ipc_conformance_end_to_end();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn ts_fenced_submitting_handoff_to_rust_actor_runs_only_new_send_chat_across_restarts() {
+    use lody_app::{
+        AppCommand, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+        ArtifactRegistryPort, DiffCaptureScope, DiffStorePort, EnginePort, HistoryPort,
+        HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
+        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
+        SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity,
+        SteerVerdict, StorageLeaseMode, TurnDiffSummary, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
+        WorktreeLease, WorktreePort,
+    };
+    use lody_runtime::{DaemonDependencies, DaemonRuntime};
+    use lody_sqlite::{SqliteDataLayout, SqliteStore};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::watch;
+
+    struct WatchSignal {
+        tx: watch::Sender<u64>,
+    }
+    impl Default for WatchSignal {
+        fn default() -> Self {
+            Self {
+                tx: watch::channel(0).0,
+            }
+        }
+    }
+    impl WatchSignal {
+        fn signal(&self) {
+            self.tx.send_modify(|n| *n += 1);
+        }
+        async fn wait_for_len<T>(signal: &Self, lock: &Mutex<Vec<T>>, target: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut rx = signal.tx.subscribe();
+                loop {
+                    if lock.lock().expect("lock").len() >= target {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        panic!("watch closed");
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for prompt");
+        }
+    }
+
+    #[derive(Default)]
+    struct RecAcp {
+        prompts: Mutex<Vec<String>>,
+        notify: WatchSignal,
+    }
+    struct RecSession {
+        state: Arc<RecAcp>,
+        sink: Arc<dyn AcpEventSink>,
+    }
+    impl AcpSessionPort for RecSession {
+        fn acp_session_id(&self) -> &str {
+            "acp_ts_fence_conf"
+        }
+        fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+            self.state
+                .prompts
+                .lock()
+                .expect("prompts")
+                .push(prompt.to_string());
+            self.state.notify.signal();
+            self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: format!("ack:{prompt}"),
+            });
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    struct RecLauncher(Arc<RecAcp>);
+    impl AcpLauncherPort for RecLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Ok(Box::new(RecSession {
+                state: Arc::clone(&self.0),
+                sink,
+            }))
+        }
+    }
+
+    #[derive(Default)]
+    struct ConfHistory(Mutex<Vec<HistoryTurnRecord>>);
+    impl HistoryPort for ConfHistory {
+        fn backend_name(&self) -> &'static str {
+            "conf"
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(self
+                .0
+                .lock()
+                .expect("hist")
+                .iter()
+                .any(|r| &r.turn_id == tid))
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Ok(self.0.lock().expect("hist").clone())
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            rec: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            let mut g = self.0.lock().expect("hist");
+            if let Some(pos) = g.iter().position(|r| r.turn_id == rec.turn_id) {
+                g[pos] = rec.clone();
+            } else {
+                g.push(rec.clone());
+            }
+            Ok(())
+        }
+    }
+    struct NoopProjects;
+    impl ProjectStorePort for NoopProjects {
+        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
+            Err(PortError::capability_unavailable("projects"))
+        }
+        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+    struct NoopDiffs;
+    impl DiffStorePort for NoopDiffs {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+    struct NoopArtifacts(ManagedArtifactSource);
+    impl ArtifactRegistryPort for NoopArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.0
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::capability_unavailable("artifacts"))
+        }
+    }
+    struct NoopWorktree;
+    impl WorktreePort for NoopWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                session_id: sid.clone(),
+                project_id: pid.clone(),
+                branch_name: "main".to_string(),
+                base_branch: base.map(ToOwned::to_owned),
+                worktree_path: root.to_path_buf(),
+            })
+        }
+        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("mach_ts_handoff_conf".to_string());
+    let ws = WorkspaceId("ws_ts_handoff_conf".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000781".to_string());
+    let uid = UserId("u_ts_handoff_conf".to_string());
+    let layout = SqliteDataLayout::with_machine_id(tmp.path(), &mid.0);
+
+    // Seed DB with TS `inbox.accept -> begin -> prepare -> fence` state (submitting + active_execution).
+    drop(SqliteStore::open(layout.clone()).expect("init db"));
+    {
+        let conn = rusqlite::Connection::open(layout.operations_db()).expect("open sql");
+        conn.execute(
+            "INSERT INTO inbox_modes (workspace_id, owner, protocol) VALUES (?1, 'ts-host-1', 2)",
+            rusqlite::params![&ws.0],
+        )
+        .expect("mode");
+        conn.execute(
+            "INSERT INTO inbox_sessions
+             (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+             VALUES (?1, ?2, ?3, 1, 0, 0, 'exec_ts_handoff', 't_old_ts_fenced', 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("session");
+        conn.execute(
+            "INSERT INTO inbox_inputs
+             (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+             VALUES (?1, ?2, ?3, 't_old_ts_fenced', 'human', 1, 0, 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("input");
+        conn.execute(
+            "INSERT INTO inbox_results
+             (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+              source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+             VALUES (1, ?1, ?2, ?3, 'op_ts_handoff_1', 'delegated_task', 't_child', 0,
+                     '{\"type\":\"result\",\"value\":{\"items\":[]}}', 1, 'ts-fenced-uuid', 0)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("result");
+        conn.execute(
+            "INSERT INTO inbox_batches
+             (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+              revision, owner, watermark, member_count, chain_depth, state, cause)
+             VALUES ('ts-fenced-uuid', ?1, ?2, ?3, 't_old_ts_fenced', 'human',
+                     '{\"prompt\":\"OLD-FENCED-BATCH-BODY\"}', 1, 'ts-host-1', 1, 1, 0, 'submitting', NULL)",
+            rusqlite::params![&ws.0, &sid.0, &uid.0],
+        )
+        .expect("batch");
+        conn.execute(
+            "INSERT INTO inbox_members (batch_id, sequence) VALUES ('ts-fenced-uuid', 1)",
+            [],
+        )
+        .expect("member");
+    }
+
+    let build_runtime = |acp: Arc<RecAcp>, history: Arc<ConfHistory>, inbox: Arc<SqliteStore>| {
+        let hub = LoroEngineHub::in_memory(mid.clone());
+        let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: Some("default".to_string()),
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .expect("upsert meta");
+        DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(StaticMachineIdentity(mid.clone())),
+                default_cwd: PathBuf::from("."),
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine,
+                history,
+                inbox,
+                projects: Arc::new(NoopProjects),
+                schedule_repo: Arc::new(UnavailableScheduleRepo),
+                schedule_ledger: Arc::new(UnavailableScheduleLedger),
+                automation_store: Arc::new(UnavailableAutomationStore),
+                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+                pr_poller_store: Arc::new(UnavailablePrPollerStore),
+                github_poller: Arc::new(UnavailableGithubPollerClient),
+                diff_store: Arc::new(NoopDiffs),
+                artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+                acp: Arc::new(RecLauncher(acp)),
+                pty: Arc::new(UnavailablePtyPort),
+                worktree: Arc::new(NoopWorktree),
+                backend: None,
+                clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+                ids: Arc::new(SequentialIdGenerator::default()),
+            },
+            Duration::from_millis(50),
+        )
+    };
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+
+    // Cold boot #1: send ONLY independent SendChat; ACP must see ONLY NEW-SYNTHETIC-CHAT.
+    let inbox_1 = Arc::new(SqliteStore::open(layout.clone()).expect("open 1"));
+    assert!(
+        inbox_1
+            .is_input_ended(&ws, &sid, &TurnId("t_old_ts_fenced".to_string()))
+            .expect("ended")
+    );
+    let acp_1 = Arc::new(RecAcp::default());
+    let history_1 = Arc::new(ConfHistory::default());
+    let rt_1 = build_runtime(
+        Arc::clone(&acp_1),
+        Arc::clone(&history_1),
+        Arc::clone(&inbox_1),
+    );
+    rt_1.execute_async(
+        &caller,
+        AppCommand::SendChat {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: TurnId("t_new_chat".to_string()),
+            custom_acp: None,
+            mcp_server_ids: Vec::new(),
+            prompt: "NEW-SYNTHETIC-CHAT".to_string(),
+        },
+    )
+    .await
+    .expect("send new chat");
+    WatchSignal::wait_for_len(&acp_1.notify, &acp_1.prompts, 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !inbox_1
+            .is_input_ended(&ws, &sid, &TurnId("t_new_chat".to_string()))
+            .expect("ended new")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("new chat settle");
+    assert_eq!(
+        acp_1.prompts.lock().expect("prompts").as_slice(),
+        &["NEW-SYNTHETIC-CHAT".to_string()]
+    );
+    rt_1.shutdown().await;
+
+    // Cold boot #2 on SAME DB: old TS batch stays ended/unknown; follow-up SendChat works cleanly.
+    let inbox_2 = Arc::new(SqliteStore::open(layout.clone()).expect("open 2"));
+    assert!(
+        inbox_2
+            .is_input_ended(&ws, &sid, &TurnId("t_old_ts_fenced".to_string()))
+            .expect("ended stays true")
+    );
+    let acp_2 = Arc::new(RecAcp::default());
+    let history_2 = Arc::new(ConfHistory::default());
+    let rt_2 = build_runtime(
+        Arc::clone(&acp_2),
+        Arc::clone(&history_2),
+        Arc::clone(&inbox_2),
+    );
+    rt_2.execute_async(
+        &caller,
+        AppCommand::SendChat {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            turn_id: TurnId("t_after_restart".to_string()),
+            custom_acp: None,
+            mcp_server_ids: Vec::new(),
+            prompt: "AFTER-RESTART-CHAT".to_string(),
+        },
+    )
+    .await
+    .expect("send followup chat");
+    WatchSignal::wait_for_len(&acp_2.notify, &acp_2.prompts, 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !inbox_2
+            .is_input_ended(&ws, &sid, &TurnId("t_after_restart".to_string()))
+            .expect("ended followup")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("followup settle");
+    assert_eq!(
+        acp_2.prompts.lock().expect("prompts").as_slice(),
+        &["AFTER-RESTART-CHAT".to_string()]
+    );
+    rt_2.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ts_submitted_automation_recovery_to_unknown_waits_for_real_outcome_without_false_settle() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, MachineId, SessionId, TurnId, UserId, VerifiedPrincipal,
+        WorkspaceId,
+    };
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{
+        AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+        ArtifactRegistryPort, AutomationMatchResult, AutomationReceiptPatch,
+        AutomationReceiptState, AutomationRegistrationInput, AutomationStorePort,
+        AutomationWaitCompletion, AutomationWorkspaceScope, DataPlaneRoom, DataPlaneSyncPort,
+        DiffCaptureScope, DiffStorePort, EnginePort, HistoryPort, HistoryTurnRecord,
+        InboxInputPresence, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
+        ManagedArtifactSource, PermissionDecision, PortError, PortResult, ProjectStorePort,
+        SequentialIdGenerator, SessionMetaSnapshot, SessionRunStatus, StaticMachineIdentity,
+        SteerVerdict, StorageLeaseMode, TurnDiffSummary, TurnTerminalOutcome,
+        UnavailableAutomationSandbox, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
+        WorktreeLease, WorktreePort,
+    };
+    use lody_runtime::{DaemonDependencies, DaemonRuntime};
+    use lody_sqlite::{SqliteAutomationStore, SqliteDataLayout, SqliteStore};
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::watch;
+
+    struct WatchSignal {
+        tx: watch::Sender<u64>,
+    }
+    impl Default for WatchSignal {
+        fn default() -> Self {
+            Self {
+                tx: watch::channel(0).0,
+            }
+        }
+    }
+    impl WatchSignal {
+        fn signal(&self) {
+            self.tx.send_modify(|n| *n += 1);
+        }
+        async fn wait_for_len(&self, prompts: &Mutex<Vec<String>>, expected: usize) {
+            let mut rx = self.tx.subscribe();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if prompts.lock().expect("prompts").len() >= expected {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for ACP prompt");
+        }
+    }
+    #[derive(Default)]
+    struct RecAcp {
+        prompts: Mutex<Vec<String>>,
+        notify: WatchSignal,
+    }
+    struct RecSession {
+        state: Arc<RecAcp>,
+        sink: Arc<dyn AcpEventSink>,
+    }
+    impl AcpSessionPort for RecSession {
+        fn acp_session_id(&self) -> &str {
+            "acp_ts_submitted_conf"
+        }
+        fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+            self.state
+                .prompts
+                .lock()
+                .expect("prompts")
+                .push(prompt.to_string());
+            self.state.notify.signal();
+            self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: format!("ack:{prompt}"),
+            });
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+    struct RecLauncher(Arc<RecAcp>);
+    impl AcpLauncherPort for RecLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Ok(Box::new(RecSession {
+                state: Arc::clone(&self.0),
+                sink,
+            }))
+        }
+    }
+    #[derive(Default)]
+    struct ConfHistory(Mutex<Vec<(SessionId, HistoryTurnRecord)>>);
+    impl HistoryPort for ConfHistory {
+        fn backend_name(&self) -> &'static str {
+            "conf"
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(self
+                .0
+                .lock()
+                .expect("hist")
+                .iter()
+                .any(|(s, r)| s == sid && &r.turn_id == tid))
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            Ok(self
+                .0
+                .lock()
+                .expect("hist")
+                .iter()
+                .filter(|(s, _)| s == sid)
+                .map(|(_, r)| r.clone())
+                .collect())
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            rec: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            let mut g = self.0.lock().expect("hist");
+            if let Some(pos) = g
+                .iter()
+                .position(|(s, r)| s == sid && r.turn_id == rec.turn_id)
+            {
+                g[pos] = (sid.clone(), rec.clone());
+            } else {
+                g.push((sid.clone(), rec.clone()));
+            }
+            Ok(())
+        }
+    }
+    struct NoopProjects;
+    impl ProjectStorePort for NoopProjects {
+        fn register_project(&self, _: &str, _: &Path) -> PortResult<LocalProjectRecord> {
+            Err(PortError::capability_unavailable("projects"))
+        }
+        fn get_project(&self, _: &LocalProjectId) -> PortResult<Option<LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+    struct NoopDiffs;
+    impl DiffStorePort for NoopDiffs {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &Path,
+            _: &DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<TurnDiffSummary> {
+            Ok(TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+    struct NoopArtifacts(ManagedArtifactSource);
+    impl ArtifactRegistryPort for NoopArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.0
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::capability_unavailable("artifacts"))
+        }
+    }
+    struct NoopWorktree;
+    impl WorktreePort for NoopWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            Ok(WorktreeLease {
+                session_id: sid.clone(),
+                project_id: pid.clone(),
+                branch_name: "main".to_string(),
+                base_branch: base.map(ToOwned::to_owned),
+                worktree_path: root.to_path_buf(),
+            })
+        }
+        fn release_worktree(&self, _: &WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("mach_ts_sub_conf".to_string());
+    let ws = WorkspaceId("ws_ts_sub_conf".to_string());
+    let uid = UserId("u_ts_sub_conf".to_string());
+    let sid_fail = SessionId("00000000-0000-4000-8000-000000000791".to_string());
+    let sid_settle = SessionId("00000000-0000-4000-8000-000000000792".to_string());
+    let sid_no_hist = SessionId("00000000-0000-4000-8000-000000000793".to_string());
+    let tid_fail = TurnId("t_ts_sub_fail".to_string());
+    let tid_settle = TurnId("t_ts_sub_settle".to_string());
+    let tid_no_hist = TurnId("t_ts_sub_no_hist".to_string());
+    let now_ms = 1_760_500_000_000i64;
+    let layout = SqliteDataLayout::with_machine_id(tmp.path(), &mid.0);
+
+    // Seed three TS `submitted` batches before opening SqliteStore for Rust recovery.
+    drop(SqliteStore::open(layout.clone()).expect("init ops db"));
+    {
+        let conn = rusqlite::Connection::open(layout.operations_db()).expect("open ops db");
+        conn.execute(
+            "INSERT INTO inbox_modes (workspace_id, owner, protocol) VALUES (?1, 'ts-host-1', 2)",
+            rusqlite::params![&ws.0],
+        )
+        .expect("mode");
+        for (seq, sid, tid, batch_id) in [
+            (1i64, &sid_fail, &tid_fail, "ts-sub-batch-fail"),
+            (2i64, &sid_settle, &tid_settle, "ts-sub-batch-settle"),
+            (3i64, &sid_no_hist, &tid_no_hist, "ts-sub-batch-no-hist"),
+        ] {
+            conn.execute(
+                "INSERT INTO inbox_sessions
+                 (workspace_id, session_id, user_id, revision, paused, blocked, active_execution, active_input, last_chain_depth)
+                 VALUES (?1, ?2, ?3, 1, 0, 0, ?4, ?5, 0)",
+                rusqlite::params![&ws.0, &sid.0, &uid.0, format!("exec_{seq}"), &tid.0],
+            )
+            .expect("session");
+            conn.execute(
+                "INSERT INTO inbox_inputs
+                 (workspace_id, session_id, user_id, input_id, kind, revision, canceled, finished)
+                 VALUES (?1, ?2, ?3, ?4, 'human', 1, 0, 0)",
+                rusqlite::params![&ws.0, &sid.0, &uid.0, &tid.0],
+            )
+            .expect("input");
+            conn.execute(
+                "INSERT INTO inbox_results
+                 (sequence, workspace_id, session_id, user_id, operation_id, operation_kind,
+                  source_turn_id, chain_depth, completion_json, automatic_eligible, claim, consumed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'delegated_task', 't_child', 0,
+                         '{\"type\":\"result\",\"value\":{}}', 1, ?6, 0)",
+                rusqlite::params![seq, &ws.0, &sid.0, &uid.0, format!("op_{seq}"), batch_id],
+            )
+            .expect("result");
+            conn.execute(
+                "INSERT INTO inbox_batches
+                 (batch_id, workspace_id, session_id, user_id, input_id, kind, config_json,
+                  revision, owner, watermark, member_count, chain_depth, state, cause)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'human', '{\"prompt\":\"TS-SUBMITTED\"}',
+                         1, 'ts-host-1', 1, 1, 0, 'submitted', NULL)",
+                rusqlite::params![batch_id, &ws.0, &sid.0, &uid.0, &tid.0],
+            )
+            .expect("batch");
+            conn.execute(
+                "INSERT INTO inbox_members (batch_id, sequence) VALUES (?1, ?2)",
+                rusqlite::params![batch_id, seq],
+            )
+            .expect("member");
+        }
+    }
+
+    // Open SqliteStore: `submitted` batches recover to `unknown` + `finished = 1`.
+    let inbox = Arc::new(SqliteStore::open(layout.clone()).expect("recover ops db"));
+    for (sid, tid) in [
+        (&sid_fail, &tid_fail),
+        (&sid_settle, &tid_settle),
+        (&sid_no_hist, &tid_no_hist),
+    ] {
+        assert_eq!(
+            inbox.input_presence(&ws, sid, tid).expect("presence"),
+            Some(InboxInputPresence::Finished)
+        );
+    }
+
+    let auto_store = Arc::new(SqliteAutomationStore::new(layout.clone()));
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    let mut receipt_ids = Vec::new();
+    for (sid, tid, key) in [
+        (&sid_fail, &tid_fail, "k_fail"),
+        (&sid_settle, &tid_settle, "k_settle"),
+        (&sid_no_hist, &tid_no_hist, "k_no_hist"),
+    ] {
+        let wait = auto_store
+            .register_wait(
+                &scope,
+                sid,
+                &uid,
+                &AutomationRegistrationInput {
+                    program: "wait_test".to_string(),
+                    key: Some(key.to_string()),
+                    reason: Some("ts submitted recovery test".to_string()),
+                    interval_ms: 1_000,
+                    expires_at: None,
+                },
+                now_ms - 10_000,
+            )
+            .expect("register wait");
+        let rcpt = auto_store
+            .finish_wait_matched(
+                &scope,
+                &AutomationWaitCompletion {
+                    wait_id: wait.id.clone(),
+                    reads: Vec::new(),
+                    evidence: Vec::new(),
+                    now_ms: now_ms - 8_000,
+                },
+                &AutomationMatchResult {
+                    resume_text: format!("resume {}", tid.0),
+                    payload: None,
+                },
+            )
+            .expect("match wait")
+            .expect("receipt created");
+        auto_store
+            .update_receipt(
+                &scope,
+                &rcpt.id,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Running,
+                    reason: None,
+                    turn_id: Some((*tid).clone()),
+                    attempts: 1,
+                    retry_at: Some(now_ms - 5_000),
+                    now_ms: now_ms - 5_000,
+                },
+            )
+            .expect("mark receipt running");
+        receipt_ids.push(rcpt.id);
+    }
+    let rcpt_fail_id = receipt_ids[0].clone();
+    let rcpt_settle_id = receipt_ids[1].clone();
+    let rcpt_no_hist_id = receipt_ids[2].clone();
+
+    let hub = Arc::new(LoroEngineHub::in_memory(mid.clone()));
+    let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let history = Arc::new(ConfHistory::default());
+    for (sid, tid, seed_hist) in [
+        (&sid_fail, &tid_fail, true),
+        (&sid_settle, &tid_settle, true),
+        (&sid_no_hist, &tid_no_hist, false),
+    ] {
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: (*sid).clone(),
+                root_session_id: (*sid).clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: Some("codex".to_string()),
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .expect("upsert meta");
+        if seed_hist {
+            hub.flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(
+                    &["m", &format!("session-{}", sid.0), "processingUserMsgId"],
+                    &json!(&tid.0),
+                )],
+            )
+            .expect("set processingUserMsgId");
+            history
+                .upsert_turn_record(
+                    &ws,
+                    sid,
+                    &HistoryTurnRecord {
+                        turn_id: (*tid).clone(),
+                        author_user_id: Some(uid.clone()),
+                        user_prompt: "TS-SUBMITTED".to_string(),
+                        assistant_blocks: Vec::new(),
+                        outcome: None,
+                    },
+                )
+                .expect("seed history");
+        }
+    }
+
+    let acp = Arc::new(RecAcp::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(NoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(NoopDiffs),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(RecLauncher(Arc::clone(&acp))),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(NoopWorktree),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(now_ms as u64)),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(50),
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+
+    // Tick 1: both active unsettled turns remain Running (never Settled).
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms),
+            },
+        )
+        .await
+        .expect("tick 1");
+
+    for id in [&rcpt_fail_id, &rcpt_settle_id] {
+        assert_eq!(
+            auto_store
+                .get_receipt(&scope, id)
+                .expect("get rcpt")
+                .expect("rcpt")
+                .state,
+            AutomationReceiptState::Running
+        );
+    }
+    let no_hist_1 = auto_store
+        .get_receipt(&scope, &rcpt_no_hist_id)
+        .expect("get no_hist")
+        .expect("no_hist");
+    assert_eq!(no_hist_1.state, AutomationReceiptState::Unknown);
+    assert_eq!(
+        no_hist_1.reason.as_deref(),
+        Some("input_delivery_unconfirmed")
+    );
+
+    // Send an independent `continue` (new turn) on sid_no_hist: old action stays unknown (never Settled or re-sent).
+    let tid_continue = TurnId("t_continue_no_hist".to_string());
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: sid_no_hist.clone(),
+                turn_id: tid_continue.clone(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "CONTINUE-INDEPENDENT-TURN".to_string(),
+            },
+        )
+        .await
+        .expect("send independent continue");
+    acp.notify.wait_for_len(&acp.prompts, 1).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !inbox
+            .is_input_ended(&ws, &sid_no_hist, &tid_continue)
+            .expect("ended continue")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("continue settle");
+
+    // Clear processingUserMsgId on sid_settle while history outcome is still None -> transitions to Unknown.
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &[
+                "m",
+                &format!("session-{}", sid_settle.0),
+                "processingUserMsgId",
+            ],
+            &Value::Null,
+        )],
+    )
+    .expect("clear processingUserMsgId");
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 6_000),
+            },
+        )
+        .await
+        .expect("tick 2");
+
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, &rcpt_fail_id)
+            .expect("get fail")
+            .expect("fail")
+            .state,
+        AutomationReceiptState::Running
+    );
+    let settle_unknown = auto_store
+        .get_receipt(&scope, &rcpt_settle_id)
+        .expect("get settle")
+        .expect("settle");
+    assert_eq!(settle_unknown.state, AutomationReceiptState::Unknown);
+    assert_eq!(
+        settle_unknown.reason.as_deref(),
+        Some("input_delivery_unconfirmed")
+    );
+
+    let batch_states: Vec<(String, String)> = {
+        let conn = rusqlite::Connection::open(layout.operations_db()).expect("open ops");
+        let mut stmt = conn
+            .prepare("SELECT input_id, state FROM inbox_batches ORDER BY input_id")
+            .expect("prep");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+    };
+    assert_eq!(
+        batch_states,
+        vec![
+            ("t_continue_no_hist".to_string(), "settled".to_string()),
+            ("t_ts_sub_fail".to_string(), "unknown".to_string()),
+            ("t_ts_sub_no_hist".to_string(), "unknown".to_string()),
+            ("t_ts_sub_settle".to_string(), "unknown".to_string()),
+        ]
+    );
+    let auto_conn = rusqlite::Connection::open(layout.automation_db_for_workspace(&mid.0, &ws.0))
+        .expect("open auto db");
+    let enabled_before: i64 = auto_conn
+        .query_row(
+            "SELECT COUNT(*) FROM rules WHERE json_extract(payload, '$.enabled') = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count enabled");
+    assert_eq!(
+        enabled_before, 3,
+        "rules must stay enabled before terminal outcomes"
+    );
+
+    // Write terminal outcomes into history and tick again.
+    history
+        .upsert_turn_record(
+            &ws,
+            &sid_fail,
+            &HistoryTurnRecord {
+                turn_id: tid_fail.clone(),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "TS-SUBMITTED".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: Some(TurnTerminalOutcome::Failed),
+            },
+        )
+        .expect("fail history");
+    history
+        .upsert_turn_record(
+            &ws,
+            &sid_settle,
+            &HistoryTurnRecord {
+                turn_id: tid_settle.clone(),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "TS-SUBMITTED".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .expect("settle history");
+
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 12_000),
+            },
+        )
+        .await
+        .expect("tick 3");
+
+    let failed = auto_store
+        .get_receipt(&scope, &rcpt_fail_id)
+        .expect("get failed")
+        .expect("failed");
+    assert_eq!(failed.state, AutomationReceiptState::Failed);
+    assert_eq!(failed.reason.as_deref(), Some("agent_turn_failed"));
+    assert_eq!(failed.retry_at, None);
+
+    let settled = auto_store
+        .get_receipt(&scope, &rcpt_settle_id)
+        .expect("get settled")
+        .expect("settled");
+    assert_eq!(settled.state, AutomationReceiptState::Settled);
+    assert_eq!(settled.retry_at, None);
+
+    let enabled_after: i64 = auto_conn
+        .query_row(
+            "SELECT COUNT(*) FROM rules WHERE json_extract(payload, '$.enabled') = 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count enabled after");
+    assert_eq!(
+        enabled_after, 1,
+        "only failed and settled terminal receipts disable their condition rules; no_hist remains unknown"
+    );
+    assert_eq!(
+        acp.prompts.lock().expect("prompts").as_slice(),
+        &["CONTINUE-INDEPENDENT-TURN".to_string()],
+        "only independent continue prompt should reach ACP; recovered unknown batches must never re-dispatch"
+    );
+
+    let AppResponse::AutomationResult { payload } = runtime
+        .query_async(
+            &caller,
+            AppQuery::AutomationActivities {
+                workspace_id: ws.clone(),
+                invoking_session_id: None,
+                target_session_id: None,
+                limit: 20,
+                before: None,
+            },
+        )
+        .await
+        .expect("query activities")
+    else {
+        panic!("expected AppResponse::AutomationResult");
+    };
+    let items = payload
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("activities items");
+    let state_by_id: BTreeMap<&str, &str> = items
+        .iter()
+        .filter_map(|item| Some((item.get("id")?.as_str()?, item.get("state")?.as_str()?)))
+        .collect();
+    assert_eq!(state_by_id.get(rcpt_fail_id.as_str()), Some(&"failed"));
+    assert_eq!(state_by_id.get(rcpt_settle_id.as_str()), Some(&"settled"));
+    assert_eq!(state_by_id.get(rcpt_no_hist_id.as_str()), Some(&"unknown"));
+
+    runtime.shutdown().await;
+}

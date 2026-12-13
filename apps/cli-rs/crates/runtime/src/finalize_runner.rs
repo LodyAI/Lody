@@ -466,14 +466,6 @@ mod tests {
         async fn persist_user_turn_outcome(&self, _: &str, _: &str, _: bool) {}
         async fn record_chat_failed_notice(&self, _: &str, _: &str, _: &str, _: &str, _: &str) {}
         async fn end_assistant_turn(&self, _: &str, _: &str, _: u64, _: Option<String>) {}
-        async fn set_meta_status(
-            &self,
-            _: Value,
-            _: Option<Value>,
-            _: Option<&str>,
-            _: Option<u64>,
-        ) {
-        }
         async fn set_idle_meta_and_presence(&self, _: u64, _: bool) {}
         async fn publish_last_message_at(&self, _: u64) {}
         async fn persist_runtime_config(&self, _: Option<Value>, _: Option<Value>) {}

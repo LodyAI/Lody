@@ -2,8 +2,6 @@ use crate::parse_agent_config_record;
 #[path = "session_config_resolution.rs"]
 mod session_config_resolution;
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use lody_app::HistoryTurnRecord;
 use lody_kernel::{
     Generation, INTERRUPTED_TURN_CONTINUATION_ID_PREFIX, INTERRUPTED_TURN_CONTINUATION_TEXT,
@@ -12,11 +10,10 @@ use lody_kernel::{
     TurnTerminalReason, plan_startup_processing_recovery,
 };
 use lody_ports::{
-    AcpNativeActivity, AcpPromptBlock, AcpSessionPort, AgentConfigRecord, ClockPort,
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision,
-    PortError, PortErrorKind, PortResult, ResolveLocalImageRequest, SessionAttachmentPort,
-    SessionId, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
+    AcpNativeActivity, AcpSessionPort, AgentConfigRecord, ClockPort, DataPlaneDelta,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, HistoryBlock, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionDocMutation, PermissionDecision, PortError, PortErrorKind,
+    PortResult, SessionId, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
@@ -24,8 +21,8 @@ use serde_json::{Value, json};
 use session_config_resolution::{
     legacy_meta_agent_configs, machine_flock_agent_configs, resolve_loro_session_config,
 };
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) const STREAM_FLUSH_BYTES: usize = 4096;
@@ -149,14 +146,6 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         error_text: Option<String>,
     );
 
-    async fn set_meta_status(
-        &self,
-        status: Value,
-        presence: Option<Value>,
-        acp_session_id: Option<&str>,
-        last_running_seen_ms: Option<u64>,
-    );
-
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool);
 
     async fn publish_last_message_at(&self, completed_ms: u64);
@@ -229,6 +218,10 @@ impl LoroHistorySink {
     }
 
     async fn mutate_doc_checked(&self, mutation: LoroSessionDocMutation) -> bool {
+        let expect_append = matches!(
+            mutation,
+            LoroSessionDocMutation::AppendInterruptedContinuation { .. }
+        );
         let task = if let Some(write) = self.writer.clone() {
             tokio::task::spawn_blocking(move || write(&mutation))
         } else {
@@ -242,7 +235,10 @@ impl LoroHistorySink {
         };
         let res = task.await;
         match res {
-            Ok(Ok(_)) => {
+            Ok(Ok(result)) => {
+                if expect_append && result.is_none() {
+                    return false;
+                }
                 if self.is_roost
                     && let Some(cb) = self.roost_mutated.read().clone()
                 {
@@ -269,6 +265,25 @@ impl LoroHistorySink {
                 false
             }
         }
+    }
+
+    pub(crate) async fn upsert_system_notice_checked(
+        &self,
+        notice_id: String,
+        entry: Value,
+        before_turn_id: Option<String>,
+    ) -> bool {
+        let ok = self
+            .mutate_doc_checked(LoroSessionDocMutation::UpsertSystemNotice {
+                notice_id,
+                entry,
+                before_turn_id,
+            })
+            .await;
+        if ok {
+            self.notify_doc_room();
+        }
+        ok
     }
 
     pub(crate) async fn mark_turn_processing_checked(
@@ -324,6 +339,35 @@ impl LoroHistorySink {
         {
             res.log_warn_if_err("loro_history_sink.update_meta");
         }
+    }
+
+    pub(crate) async fn set_meta_status_with_agent_identity(
+        &self,
+        status: Value,
+        presence: Option<Value>,
+        acp_session_id: Option<&str>,
+        last_running_seen_ms: Option<u64>,
+        switched_cfg: Option<&AgentConfigRecord>,
+    ) {
+        let mut meta = BTreeMap::new();
+        meta.insert("status".to_string(), status);
+        if let Some(acp_sid) = acp_session_id {
+            meta.insert("acpSessionId".to_string(), json!(acp_sid));
+        }
+        if let Some(seen) = last_running_seen_ms {
+            meta.insert("lastRunningSeen".to_string(), json!(seen));
+        }
+        if presence.is_some() {
+            meta.insert("awaitingUserSince".to_string(), Value::Null);
+        }
+        if let Some(cfg) = switched_cfg {
+            meta.insert("agentConfigId".to_string(), json!(cfg.id));
+            meta.insert("cliType".to_string(), json!(cfg.cli_type));
+            meta.insert("agentType".to_string(), json!(cfg.agent_type));
+        }
+        self.update_meta(meta).await;
+        self.push_presence(presence);
+        self.notify_meta_room();
     }
 }
 
@@ -536,8 +580,8 @@ impl SessionHistorySink for LoroHistorySink {
 
     async fn record_chat_failed_notice(
         &self,
-        _turn_id: &str,
-        assistant_id: &str,
+        turn_id: &str,
+        _assistant_id: &str,
         notice_id: &str,
         reason: &str,
         message: &str,
@@ -574,14 +618,19 @@ impl SessionHistorySink for LoroHistorySink {
             self.notify_doc_room();
             return;
         }
-        if !assistant_id.is_empty() {
-            self.mutate_doc(LoroSessionDocMutation::AppendAssistantText {
-                assistant_id: assistant_id.to_string(),
-                text: format!("[chat_failed:{reason}] {message}"),
-            })
-            .await;
-            self.notify_doc_room();
-        }
+        let user_turn_id = non_empty_trimmed(Some(turn_id)).map(ToOwned::to_owned);
+        self.mutate_doc(LoroSessionDocMutation::UpsertTurnSystemNotice {
+            notice_id: notice_id.to_string(),
+            user_turn_id,
+            timestamp: self.clock.now_iso_utc(),
+            name: "chat_failed".to_string(),
+            meta: json!({
+                "reason": reason,
+                "message": message,
+            }),
+        })
+        .await;
+        self.notify_doc_room();
     }
 
     async fn end_assistant_turn(
@@ -601,29 +650,6 @@ impl SessionHistorySink for LoroHistorySink {
         })
         .await;
         self.notify_doc_room();
-    }
-
-    async fn set_meta_status(
-        &self,
-        status: Value,
-        presence: Option<Value>,
-        acp_session_id: Option<&str>,
-        last_running_seen_ms: Option<u64>,
-    ) {
-        let mut meta = BTreeMap::new();
-        meta.insert("status".to_string(), status);
-        if let Some(acp_sid) = acp_session_id {
-            meta.insert("acpSessionId".to_string(), json!(acp_sid));
-        }
-        if let Some(seen) = last_running_seen_ms {
-            meta.insert("lastRunningSeen".to_string(), json!(seen));
-        }
-        if presence.is_some() {
-            meta.insert("awaitingUserSince".to_string(), Value::Null);
-        }
-        self.update_meta(meta).await;
-        self.push_presence(presence);
-        self.notify_meta_room();
     }
 
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool) {
@@ -673,18 +699,17 @@ impl SessionHistorySink for LoroHistorySink {
         user_id: Option<&str>,
         now_iso: &str,
     ) {
-        self.mutate_doc(LoroSessionDocMutation::AppendInterruptedContinuation {
-            interrupted_turn_id: interrupted_turn_id.to_string(),
-            continuation_turn_id: continuation_turn_id.to_string(),
-            user_id: user_id.map(ToOwned::to_owned),
-            text: INTERRUPTED_TURN_CONTINUATION_TEXT.to_string(),
-            timestamp: now_iso.to_string(),
-        })
-        .await;
-        if self.is_roost
-            && let Some(cb) = self.roost_mutated.read().clone()
+        if !self
+            .mutate_doc_checked(LoroSessionDocMutation::AppendInterruptedContinuation {
+                interrupted_turn_id: interrupted_turn_id.to_string(),
+                continuation_turn_id: continuation_turn_id.to_string(),
+                user_id: user_id.map(ToOwned::to_owned),
+                text: INTERRUPTED_TURN_CONTINUATION_TEXT.to_string(),
+                timestamp: now_iso.to_string(),
+            })
+            .await
         {
-            cb(&self.workspace_id, &self.session_id);
+            return;
         }
         let mut meta = BTreeMap::new();
         meta.insert("processingUserMsgId".to_string(), Value::Null);
@@ -776,6 +801,9 @@ impl PortHistorySink {
             .engine
             .read_session_meta(&self.workspace_id, &self.session_id)
         {
+            if meta.deleted || meta.status == lody_ports::SessionRunStatus::Archived {
+                return;
+            }
             meta.status = if running {
                 lody_ports::SessionRunStatus::Running
             } else {
@@ -1038,15 +1066,6 @@ impl SessionHistorySink for PortHistorySink {
         self.flush_sync();
     }
 
-    async fn set_meta_status(
-        &self,
-        _status: Value,
-        _presence: Option<Value>,
-        _acp_session_id: Option<&str>,
-        _last_running_seen_ms: Option<u64>,
-    ) {
-    }
-
     async fn set_idle_meta_and_presence(&self, _ended_ms: u64, _publish_last_message_at: bool) {
         if self.deps.engine.is_connected()
             && let Ok(Some(mut meta)) = self
@@ -1054,6 +1073,9 @@ impl SessionHistorySink for PortHistorySink {
                 .engine
                 .read_session_meta(&self.workspace_id, &self.session_id)
         {
+            if meta.deleted || meta.status == lody_ports::SessionRunStatus::Archived {
+                return;
+            }
             meta.status = lody_ports::SessionRunStatus::Idle;
             self.deps
                 .engine
@@ -1175,249 +1197,223 @@ pub(crate) fn terminal_outcome_from_kernel(reason: &TurnTerminalReason) -> TurnT
     }
 }
 
-pub(crate) async fn build_loro_prompt_blocks(
-    attachments: &Arc<dyn SessionAttachmentPort>,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    turn: &LoroPendingUserTurn,
-) -> Vec<AcpPromptBlock> {
-    if turn.input_blocks.is_empty() {
-        return vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }];
-    }
-    let attachments = Arc::clone(attachments);
-    let ws = workspace_id.clone();
-    let sid = SessionId(session_id.to_string());
-    let raw_blocks = turn.input_blocks.clone();
-    let fallback_text = turn.prompt.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        for block in raw_blocks {
-            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
-            match kind {
-                "text" => {
-                    if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        out.push(AcpPromptBlock::Text {
-                            text: text.to_string(),
-                        });
-                    }
-                }
-                "image" => {
-                    let mime_type = block
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .unwrap_or("image/png")
-                        .to_string();
-                    if let Some(inline_data) = block
-                        .get("data")
-                        .or_else(|| block.get("base64"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        out.push(AcpPromptBlock::Image {
-                            data: inline_data.to_string(),
-                            mime_type,
-                        });
-                        continue;
-                    }
-                    let image_id = block
-                        .get("imageId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let local_image_id = block
-                        .get("localImageId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let storage_session_id = block
-                        .get("storageSessionId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    let machine_id = block
-                        .get("machineId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned);
-                    if !image_id.is_empty() || local_image_id.is_some() {
-                        let req = ResolveLocalImageRequest {
-                            workspace_id: ws.clone(),
-                            session_id: sid.clone(),
-                            image_id,
-                            local_image_id,
-                            storage_session_id,
-                            machine_id,
-                        };
-                        if let Ok(path) = attachments.resolve_local_image(&req)
-                            && let Ok(bytes) = std::fs::read(&path)
-                            && !bytes.is_empty()
-                        {
-                            out.push(AcpPromptBlock::Image {
-                                data: STANDARD.encode(&bytes),
-                                mime_type,
-                            });
-                        }
-                    }
-                }
-                _ => {}
+impl LoroHistorySink {
+    /// A room notification can race the initial prompt write. Both that notification
+    /// and the post-publish check read the same turn and only fully formed replies.
+    pub(crate) async fn permission_replies(
+        &self,
+        owner: &PermissionOwner,
+    ) -> Vec<(String, PermissionDecision)> {
+        let dp = Arc::clone(&self.data_plane);
+        let ws = self.workspace_id.clone();
+        let sid = self.session_id.clone();
+        let is_roost = self.is_roost;
+        let assistant_id = owner.assistant_id.clone();
+        let read = tokio::task::spawn_blocking(move || {
+            if is_roost {
+                Ok(dp
+                    .roost_read_raw_entries(&ws, &sid)?
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry["id"] == assistant_id))
+            } else {
+                dp.read_loro_session_history_entry(&ws, &sid, &assistant_id)
             }
-        }
-        if out.is_empty() {
-            out.push(AcpPromptBlock::Text {
-                text: fallback_text,
-            });
-        }
-        out
-    })
-    .await
-    .unwrap_or_else(|_| {
-        vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }]
-    })
-}
-
-pub(crate) fn extract_roost_resolved_permissions(entries: &[Value]) -> Vec<(String, Value)> {
-    let mut out = Vec::new();
-    for entry in entries {
-        let Some(items) = entry.get("items").and_then(Value::as_array) else {
-            continue;
+        })
+        .await;
+        let Some(Some(entry)) = read
+            .warn_on_err("loro_history_sink.permission_read_join")
+            .and_then(|res| res.warn_on_err("loro_history_sink.permission_read"))
+        else {
+            return Vec::new();
         };
-        for item in items {
-            let Some(pr) = item.get("permissionRequest") else {
-                continue;
-            };
-            let Some(req_id) = pr.get("requestId").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(outcome) = pr.get("outcome")
-                && outcome.is_object()
-            {
-                out.push((req_id.to_string(), outcome.clone()));
-            }
+        if entry["role"] != "assistant"
+            || entry["id"] != owner.assistant_id
+            || entry["userTurnId"] != owner.user_turn_id
+        {
+            return Vec::new();
         }
+        entry["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                if item["type"] != "tool_call" {
+                    return None;
+                }
+                let tool_call_id = item["toolCallId"].as_str()?;
+                let request = &item["permissionRequest"];
+                let outcome = &request["outcome"];
+                let selected_option_id = match outcome["outcome"].as_str()? {
+                    "cancelled" => None,
+                    "selected" => Some(
+                        outcome["optionId"]
+                            .as_str()
+                            .filter(|id| !id.trim().is_empty())?
+                            .to_owned(),
+                    ),
+                    _ => return None,
+                };
+                Some((
+                    tool_call_id.to_owned(),
+                    PermissionDecision {
+                        request_id: request["requestId"].as_str()?.to_owned(),
+                        cancelled: selected_option_id.is_none(),
+                        selected_option_id,
+                        notes: None,
+                    },
+                ))
+            })
+            .collect()
     }
-    out
 }
 
 pub(crate) async fn reconcile_loro_session_startup_processing(
     sink: &LoroHistorySink,
     workspace_encrypted: bool,
-) {
+    meta: &LoroMetaSessionInfo,
+    turn_id: &str,
+) -> bool {
     let dp = Arc::clone(&sink.data_plane);
     let ws = sink.workspace_id.clone();
     let sid = sink.session_id.clone();
     let is_roost = sink.is_roost;
-    let entries = tokio::task::spawn_blocking(move || {
-        if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)
+    let Some((entries, control)) = tokio::task::spawn_blocking(move || {
+        let entries = if is_roost {
+            dp.roost_read_raw_entries(&ws, &sid)?
         } else {
-            dp.read_loro_session_history_entries(&ws, &sid)
-        }
+            dp.read_loro_session_history_entries(&ws, &sid)?
+        };
+        Ok::<_, PortError>((entries, dp.read_loro_session_control(&ws, &sid)?))
     })
     .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default();
+    .warn_on_err("loro_history_sink.recovery_read_join")
+    .and_then(|result| result.warn_on_err("loro_history_sink.recovery_read")) else {
+        return false;
+    };
 
-    if entries.is_empty() {
-        return;
+    // Only the last copy of the claimed input is authoritative. A stored
+    // processing row alone may be imported history or a superseded copy.
+    let Some(entry) = entries
+        .iter()
+        .rev()
+        .find(|e| e["id"].as_str() == Some(turn_id))
+    else {
+        return false;
+    };
+    if entry["role"] != "user" || entry["status"] != "processing" {
+        return false;
     }
-
-    let mut existing_ids = BTreeSet::new();
-    let mut has_queued_input = false;
-    let mut residual_processing: Vec<(usize, String, Option<String>)> = Vec::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        let Some(id) = entry.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        existing_ids.insert(id.to_string());
-        let role = entry.get("role").and_then(Value::as_str);
-        let status = entry.get("status").and_then(Value::as_str);
-        if status == Some("queued") {
-            has_queued_input = true;
-        }
-        if role == Some("user") && status == Some("processing") {
-            let user_id = entry
-                .get("userId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            residual_processing.push((idx, id.to_string(), user_id));
-        }
-    }
-    if residual_processing.is_empty() {
-        return;
-    }
-
+    let user_id = entry["userId"].as_str().or(meta.owner_user_id.as_deref());
     let now_ms = sink.clock.now_epoch_ms().as_u64();
     let now_iso = sink.clock.now_iso_utc();
-    let total_entries = entries.len();
-
-    for (entry_idx, turn_id, user_id) in residual_processing {
-        let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
-        let has_newer_turn = entries[entry_idx + 1..total_entries]
-            .iter()
-            .any(|e| e.get("role").and_then(Value::as_str) == Some("user"));
-        let action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
-            turn_id: turn_id.clone(),
-            workspace_encrypted,
-            is_archived: false,
-            has_newer_turn,
-            has_queued_input,
-            continuation_already_exists: existing_ids.contains(&expected_cont),
-        });
-        lody_telemetry::tracing::info!(
-            workspace_id = %sink.workspace_id.0,
-            session_id = %sink.session_id,
-            turn_id = %turn_id,
-            workspace_encrypted = workspace_encrypted,
-            "recovering residual processing turn from crash"
-        );
-        match action {
-            StartupProcessingRecoveryAction::PlaintextSettleStoppedAndClearProcessing {
-                turn_id: tid,
-                continuation_turn_id,
-            } => {
-                sink.persist_user_turn_outcome(&tid, "stopped", false).await;
-                sink.end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+    let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
+    let superseded = meta
+        .latest_user_msg_id
+        .as_deref()
+        .is_some_and(|id| id != turn_id);
+    let stopped = meta.last_canceled_turn.as_deref() == Some(turn_id)
+        || (control.cancel_request_id.is_some()
+            && control.cancel_turn_id.as_deref() == Some(turn_id));
+    let action = plan_startup_processing_recovery(&StartupProcessingRecoveryInput {
+        turn_id: turn_id.to_owned(),
+        workspace_encrypted,
+        is_archived: meta.is_archived,
+        has_newer_turn: superseded || stopped,
+        has_queued_input: control.has_queued_drafts
+            || control.queued_count > 0
+            || entries.iter().any(|e| e["status"] == "queued"),
+        continuation_already_exists: entries.iter().any(|entry| entry["id"] == expected_cont),
+    });
+    lody_telemetry::tracing::info!(
+        workspace_id = %sink.workspace_id.0,
+        session_id = %sink.session_id,
+        turn_id = %turn_id,
+        workspace_encrypted = workspace_encrypted,
+        "recovering residual processing turn from crash"
+    );
+    match action {
+        StartupProcessingRecoveryAction::PlaintextSettleStoppedAndClearProcessing {
+            turn_id: tid,
+            continuation_turn_id,
+        } => {
+            sink.persist_user_turn_outcome(&tid, "canceled", false)
+                .await;
+            sink.end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+                .await;
+            if let Some(cont_id) = continuation_turn_id {
+                sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
                     .await;
-                if let Some(cont_id) = continuation_turn_id {
-                    sink.append_interrupted_continuation(
-                        &tid,
-                        &cont_id,
-                        user_id.as_deref(),
-                        &now_iso,
-                    )
-                    .await;
-                    existing_ids.insert(cont_id);
-                }
-                sink.set_idle_meta_and_presence(now_ms, false).await;
             }
-            StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
-                turn_id: tid,
-                notice_id,
+            sink.set_idle_meta_and_presence(now_ms, false).await;
+        }
+        StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
+            turn_id: tid,
+            notice_id,
+            reason_code,
+            message,
+        } => {
+            sink.persist_user_turn_outcome(&tid, "failed", true).await;
+            sink.end_assistant_turn(
+                &tid,
+                &format!("assistant-{tid}"),
+                now_ms,
+                Some("Session interrupted by daemon restart.".to_string()),
+            )
+            .await;
+            sink.record_chat_failed_notice(
+                &tid,
+                &format!("assistant-{tid}"),
+                &notice_id,
                 reason_code,
-                message,
-            } => {
-                sink.persist_user_turn_outcome(&tid, "failed", true).await;
-                sink.end_assistant_turn(
-                    &tid,
-                    &format!("assistant-{tid}"),
-                    now_ms,
-                    Some("Session interrupted by daemon restart.".to_string()),
-                )
-                .await;
-                sink.record_chat_failed_notice(
-                    &tid,
-                    &format!("assistant-{tid}"),
-                    &notice_id,
-                    reason_code,
-                    &message,
-                )
-                .await;
-                sink.set_idle_meta_and_presence(now_ms, false).await;
-            }
+                &message,
+            )
+            .await;
+            sink.set_idle_meta_and_presence(now_ms, false).await;
         }
     }
+    true
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn resolve_explicit_turn_agent_config_id(
+    turn: &LoroPendingUserTurn,
+    meta: &LoroMetaSessionInfo,
+) -> Option<String> {
+    non_empty_trimmed(turn.agent_config_id.as_deref())
+        .or_else(|| non_empty_trimmed(meta.agent_config_id.as_deref()))
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) fn is_switching_agent_config(
+    meta: &LoroMetaSessionInfo,
+    turn: &LoroPendingUserTurn,
+    cfg: &AgentConfigRecord,
+) -> bool {
+    if cfg.cli_type != meta.cli_type || cfg.agent_type != meta.agent_type {
+        return true;
+    }
+    let turn_id = non_empty_trimmed(turn.agent_config_id.as_deref());
+    let meta_id = non_empty_trimmed(meta.agent_config_id.as_deref());
+    match (meta_id, turn_id) {
+        (Some(m), Some(t)) => m != t,
+        (None, Some(_)) => true,
+        (Some(m), None) => m != cfg.id,
+        (None, None) => false,
+    }
+}
+
+pub(crate) fn build_loro_adapter_fingerprint(cfg: &AgentConfigRecord, cwd: &Path) -> String {
+    json!([
+        &cfg.id,
+        &cfg.cli_type,
+        &cfg.agent_type,
+        cwd.to_string_lossy()
+    ])
+    .to_string()
 }
 
 pub(crate) async fn resolve_loro_turn_config(
@@ -1427,40 +1423,68 @@ pub(crate) async fn resolve_loro_turn_config(
     meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
 ) -> PortResult<AgentConfigRecord> {
-    let requested_cli_type = turn
-        .cli_type
-        .as_deref()
+    let requested_cli_type = non_empty_trimmed(turn.cli_type.as_deref())
         .unwrap_or(&meta.cli_type)
         .to_string();
-    let requested_agent_type = turn
-        .agent_type
-        .as_deref()
+    let requested_agent_type = non_empty_trimmed(turn.agent_type.as_deref())
         .unwrap_or(&meta.agent_type)
         .to_string();
-    let explicit_config_id = meta.agent_config_id.clone();
+    let explicit_config_id = resolve_explicit_turn_agent_config_id(turn, meta);
     let machine_id = machine_id.to_string();
     let dp = Arc::clone(data_plane);
     let ws = workspace_id.clone();
 
     tokio::task::spawn_blocking(move || {
+        if let Some(private_configs) = dp.read_private_machine_agent_configs(&ws, &machine_id)? {
+            let configs = private_configs
+                .into_iter()
+                .filter_map(|raw| {
+                    let config_id = raw.get("id").and_then(Value::as_str)?.trim().to_string();
+                    parse_agent_config_for_machine(&config_id, &machine_id, &raw)
+                })
+                .collect::<Vec<_>>();
+            return resolve_loro_session_config(
+                explicit_config_id.as_deref(),
+                &requested_cli_type,
+                &requested_agent_type,
+                &configs,
+            );
+        }
+
         let machine_room = DataPlaneRoom::FlockDoc {
             flock_doc_id: format!("{}:mf:{}", ws.0, machine_id),
         };
         let raw_configs = if let Some(config_id) = explicit_config_id.as_deref() {
-            let machine_config =
-                dp.flock_get_value(&ws, &machine_room, &["agentConfig", config_id])?;
-            if let Some(raw) = machine_config {
-                BTreeMap::from([(config_id.to_string(), raw)])
-            } else {
-                let legacy_bundle =
-                    export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
-                legacy_meta_agent_configs(&legacy_bundle)?
+            match dp.read_agent_config(&ws, &machine_id, config_id)? {
+                Some(raw) => BTreeMap::from([(config_id.to_string(), raw)]),
+                None => BTreeMap::new(),
             }
         } else {
             let machine_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &machine_room)?;
             let legacy_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
             let mut configs = legacy_meta_agent_configs(&legacy_bundle)?;
             configs.extend(machine_flock_agent_configs(&machine_bundle)?);
+            for raw in dp.read_unmigrated_private_machine_agent_configs(&ws, &machine_id)? {
+                if let Some(config_id) = raw
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    configs.entry(config_id.to_string()).or_insert(raw);
+                }
+            }
+            let candidate_ids: Vec<String> = configs.keys().cloned().collect();
+            for config_id in candidate_ids {
+                match dp.read_agent_config(&ws, &machine_id, &config_id)? {
+                    Some(raw) => {
+                        configs.insert(config_id, raw);
+                    }
+                    None => {
+                        configs.remove(&config_id);
+                    }
+                }
+            }
             configs
         };
 
@@ -1544,6 +1568,7 @@ fn parse_agent_config_for_machine(
     let agent_type = fields.get("agentType")?.as_str()?.trim();
     if stored_id != config_id
         || stored_machine_id != machine_id
+        || fields.get("needsReview").and_then(Value::as_bool) == Some(true)
         || name.is_empty()
         || cli_type.is_empty()
         || agent_type.is_empty()
@@ -1551,35 +1576,6 @@ fn parse_agent_config_for_machine(
         return None;
     }
     Some(parse_agent_config_record(config_id, raw))
-}
-
-pub(crate) async fn resolve_loro_session_cwd(
-    data_plane: &Arc<dyn DataPlaneSyncPort>,
-    machine_id: &str,
-    default_cwd: &Path,
-    workspace_id: &WorkspaceId,
-    meta: &LoroMetaSessionInfo,
-) -> PathBuf {
-    if let Some(pid) = &meta.local_project_id {
-        let dp = Arc::clone(data_plane);
-        let ws = workspace_id.clone();
-        let mid = machine_id.to_string();
-        let pid_owned = pid.clone();
-        if let Ok(Ok(Some(root))) =
-            tokio::task::spawn_blocking(move || dp.read_local_project_root(&ws, &mid, &pid_owned))
-                .await
-            && root.exists()
-        {
-            return root;
-        }
-    }
-    if let Some(path_str) = &meta.local_project_path {
-        let candidate = PathBuf::from(path_str);
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    default_cwd.to_path_buf()
 }
 
 pub(crate) async fn flush_text_thought_buffers(
@@ -1634,16 +1630,18 @@ pub(crate) async fn fail_loro_agent_config_resolution(
         error = %error.message(),
         "refusing to start a session with unresolved agent configuration"
     );
-    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
-    slot.lock().resolve_cancel_waiters();
+    // Persist the durable chat_failed notice before stamping failed/idle state so
+    // history readers observing the settled turn never miss the explanation.
     sink.record_chat_failed_notice(
         turn_id,
         assistant_id,
         &format!("agent-config-resolution-failed-{turn_id}"),
-        "agent_config_resolution_failed",
+        "turn_pre_prompt_failed",
         &message,
     )
     .await;
+    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
+    slot.lock().resolve_cancel_waiters();
 }
 
 pub(crate) async fn execute_native_completion_sink(
@@ -1667,11 +1665,27 @@ pub(crate) async fn execute_native_completion_sink(
     }
 }
 
+pub(crate) async fn publish_running_presence_for_slot(
+    sink: &LoroHistorySink,
+    clock: &Arc<dyn ClockPort>,
+    slot: &Arc<Mutex<crate::kernel_action_exec::SessionSlot>>,
+    reason: PresencePublishReason,
+    switched_cfg: Option<&AgentConfigRecord>,
+) {
+    let acp_sid = slot
+        .lock()
+        .warm
+        .as_ref()
+        .map(|w| w.port.acp_session_id().to_string());
+    publish_running_presence_sink(sink, clock, acp_sid.as_deref(), reason, switched_cfg).await;
+}
+
 pub(crate) async fn publish_running_presence_sink(
     sink: &LoroHistorySink,
     clock: &Arc<dyn ClockPort>,
     acp_sid: Option<&str>,
     reason: PresencePublishReason,
+    switched_cfg: Option<&AgentConfigRecord>,
 ) {
     let now_ms = clock.now_epoch_ms().as_u64();
     let status = match reason {
@@ -1681,8 +1695,14 @@ pub(crate) async fn publish_running_presence_sink(
         | PresencePublishReason::LateStreamActivity
         | PresencePublishReason::NativeWorkRunning => json!({ "type": "running" }),
     };
-    sink.set_meta_status(status.clone(), Some(status), acp_sid, Some(now_ms))
-        .await;
+    sink.set_meta_status_with_agent_identity(
+        status.clone(),
+        Some(status),
+        acp_sid,
+        Some(now_ms),
+        switched_cfg,
+    )
+    .await;
 }
 
 pub(crate) async fn apply_turn_config_options(
@@ -1753,8 +1773,17 @@ pub(crate) fn active_turn_id(state: &SessionState) -> Option<&str> {
     }
 }
 
+/// Steering changes the active invocation, but ACP continues writing to this history row.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PermissionOwner {
+    pub generation: Generation,
+    pub user_turn_id: String,
+    pub assistant_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingPermMeta {
+    pub owner: PermissionOwner,
     pub tool_call_id: String,
     pub options: Vec<Value>,
 }
@@ -1787,6 +1816,12 @@ pub(crate) async fn cancel_pending_permission_sink(
     port: Option<&Arc<dyn AcpSessionPort>>,
     now_ms: u64,
 ) {
+    let (turn_id, assistant_id) = perm_meta.as_ref().map_or((turn_id, assistant_id), |meta| {
+        (
+            meta.owner.user_turn_id.as_str(),
+            meta.owner.assistant_id.as_str(),
+        )
+    });
     sink.resolve_permission_outcome(
         turn_id,
         assistant_id,
@@ -1833,8 +1868,59 @@ mod tests {
     use lody_ports::{
         AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSpawnSpec, MachineId, VirtualClock,
     };
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_newer_activation_prevents_a_restart_from_overwriting_the_users_choice() {
+        let hub = LoroEngineHub::in_memory(MachineId("machine".to_owned()));
+        let ws = WorkspaceId("workspace".to_owned());
+        let sid = "recover-superseded";
+        let room = format!("session-{sid}");
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &room], &json!(true)),
+                (&["m", &room, "machineId"], &json!("machine")),
+                (&["m", &room, "historyBackend"], &json!("roost")),
+                (&["m", &room, "processingUserMsgId"], &json!("started")),
+                (&["m", &room, "latestUserMsgId"], &json!("newer")),
+            ],
+        )
+        .expect("new request is visible before its body");
+        hub.roost_append_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id":"started", "role":"user", "status":"processing", "items":[]
+            }),
+        )
+        .expect("save interrupted request");
+        let meta = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
+        let sink = LoroHistorySink {
+            writer: None,
+            data_plane: hub.clone(),
+            push_sink: Arc::new(RwLock::new(None)),
+            roost_mutated: Arc::new(RwLock::new(None)),
+            clock: Arc::new(VirtualClock::new(2_000)),
+            workspace_id: ws.clone(),
+            session_id: sid.to_string(),
+            is_roost: true,
+        };
+        assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started").await);
+        let updated = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
+        assert_eq!(updated.latest_user_msg_id.as_deref(), Some("newer"));
+        assert!(updated.processing_user_msg_id.is_none());
+        let entries = hub.roost_read_raw_entries(&ws, sid).unwrap();
+        assert_eq!(entries[0]["status"], "canceled");
+        assert!(
+            !entries
+                .iter()
+                .any(|row| row["id"] == "lody-continue-started")
+        );
+    }
 
     fn drive_tool_call_events_through_kernel_and_sink<'a>(
         state: &mut SessionState,
@@ -2241,3 +2327,7 @@ rl.on("line", (line) => {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "session_history_sink_d13_tests.rs"]
+mod d13_tests;

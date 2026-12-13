@@ -18,8 +18,9 @@ pub mod workspace_bundle;
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use attachments::{
     LocalImageSource, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
-    PreparedSessionImage, ResolveLocalImageRequest, SESSION_FILE_MAX_COUNT,
-    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
+    ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
+    SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
     SentLocalFileRecord, SessionAttachmentPort,
 };
 pub use backend::{
@@ -37,13 +38,15 @@ pub use data_plane::{
     LoroSessionDocMutation, LoroSessionWriter, MAX_SCHEDULE_PROMPT_BYTES,
     MachineFlockSessionCommand, MachineSignTurnRequest, MachineSignedTurnIntent, QueuedDraftItem,
     RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteSyncBridge, RemoteSyncContext,
-    RemoteSyncHandle, RoomChangedNotifier, ScheduleDestination, ScheduleEditPatch,
-    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome,
-    ScheduleRecord, ScheduleRepoPort, ScheduleRetryPolicy, SessionMetaSnapshot,
-    SessionPullRequestLink, SessionRunStatus, TurnTerminalOutcome, UnavailableScheduleRepo,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
-    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
-    validate_schedule_rule, validate_schedule_title,
+    RemoteSyncHandle, RoomChangedNotifier, RoostRawEntryRecord, RpcTurnState, ScheduleDestination,
+    ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
+    ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
+    ScheduleRetryPolicy, ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot,
+    SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus, TurnTerminalOutcome,
+    UnavailableScheduleRepo, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
+    WorkspaceRemoteSyncOutcome, read_turn_agent_config_id, read_turn_mcp_server_ids,
+    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
+    validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
@@ -83,9 +86,10 @@ pub use identity::{
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
     LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,
-    LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS, LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS,
-    MachineMonitorObserverState, MachineMonitorResourceUsage, MachineMonitorSampler,
-    MachineMonitorSnapshot, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS, LODY_MACHINE_MONITOR_WINDOWS_SAMPLE_MS, MachineDiskInfo,
+    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
+    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
+    get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
     platform_machine_monitor_sample_ms,
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
@@ -100,15 +104,20 @@ pub use storage::{
     AutomationReceiptState, AutomationRegistrationInput, AutomationRunExit, AutomationRunInput,
     AutomationRunOutcome, AutomationStorePort, AutomationWaitCompletion, AutomationWaitRecord,
     AutomationWaitState, AutomationWorkspaceScope, DelegatedResultRecord, DiffCaptureScope,
-    DiffFileEntry, DiffStorePort, InboxCategory, InboxStorePort, LocalProjectRecord,
-    PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort,
-    ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord,
-    ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage, TurnDiffCompression,
-    TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore, UnavailablePrPollerStore,
-    UnavailableScheduleLedger,
+    DiffFileEntry, DiffStorePort, InboxCategory, InboxInputPresence, InboxStorePort,
+    LocalProjectRecord, PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket,
+    PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort,
+    ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage,
+    TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger,
 };
 pub use workspace_bundle::{
-    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
-    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
-    WorkspaceBundlePort,
+    BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef, WorkspaceBundleEngineExport,
+    WorkspaceBundleExportRoom, WorkspaceBundleExportSummary, WorkspaceBundleGap,
+    WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult, WorkspaceBundleImportRoomInput, WorkspaceBundlePlan,
+    WorkspaceBundlePlanRoom, WorkspaceBundlePlannedRoom, WorkspaceBundlePort,
+    WorkspaceBundleRoomModel, bundle_codec_traits, bundle_room_matches_id, classify_bundle_room,
+    map_bundle_room_id,
 };

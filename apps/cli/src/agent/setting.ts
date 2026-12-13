@@ -151,11 +151,35 @@ type BuiltinLaunchSpec = {
   authArgs: { login: readonly string[] | null; status: readonly string[] | null } | null;
 };
 
+type RawBuiltinLaunchEntry = (typeof builtinAcpLaunchJson.builtins)[number];
+
+function parseBuiltinStaticEnv(
+  raw: Readonly<Record<string, string | undefined>>,
+  agentType: string
+): Readonly<Record<string, string>> {
+  const staticEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === undefined) continue;
+    if (typeof value !== 'string') {
+      throw new Error(`Invalid staticEnv entry '${key}' for builtin '${agentType}'`);
+    }
+    staticEnv[key] = value;
+  }
+  return staticEnv;
+}
+
+function toBuiltinLaunchSpec(entry: RawBuiltinLaunchEntry): BuiltinLaunchSpec {
+  return {
+    ...entry,
+    staticEnv: parseBuiltinStaticEnv(entry.staticEnv, entry.agentType),
+  };
+}
+
 const builtinLaunchByType: Record<string, BuiltinLaunchSpec> = Object.fromEntries(
-  (builtinAcpLaunchJson.builtins as readonly BuiltinLaunchSpec[]).map((entry) => [
-    entry.agentType,
-    entry,
-  ])
+  builtinAcpLaunchJson.builtins.map((entry): [string, BuiltinLaunchSpec] => {
+    const spec = toBuiltinLaunchSpec(entry);
+    return [spec.agentType, spec];
+  })
 );
 
 function getBuiltinLaunchSpec(agentType: string): BuiltinLaunchSpec {
@@ -214,8 +238,11 @@ export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
 const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const sorbetLaunchSpec = getBuiltinLaunchSpec('sorbet');
-const SORBET_ACP_PACKAGE_NAME = sorbetLaunchSpec.packageName ?? '@sorbetai/acp';
-const SORBET_ACP_VERSION = sorbetLaunchSpec.packageVersion ?? '0.1.0-alpha.43';
+if (!sorbetLaunchSpec.packageName || !sorbetLaunchSpec.packageVersion) {
+  throw new Error("Missing packageName or packageVersion in builtin ACP launch spec for 'sorbet'");
+}
+const SORBET_ACP_PACKAGE_NAME = sorbetLaunchSpec.packageName;
+const SORBET_ACP_VERSION = sorbetLaunchSpec.packageVersion;
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are

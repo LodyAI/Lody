@@ -16,7 +16,10 @@ pub use finalize::{
     CANCEL_TAIL, FinalizationContext, FinalizationStage, TurnOutcome, plan_finalization,
 };
 pub use output::{AcpOutputObservation, is_visible_acp_update};
-pub use phase::{KernelAction, KernelEvent, SessionLiveSnapshot, SessionPhase, SessionState, step};
+pub use phase::{
+    KernelAction, KernelEvent, SessionLiveSnapshot, SessionPhase, SessionState,
+    cancel_id_to_marker, canonical_cancel_marker, step, turn_id_matches_target,
+};
 pub use policy::{
     DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS,
     allows_stale_acp_pre_event_retry, can_accept_steer, effective_permission_timeout_ms,

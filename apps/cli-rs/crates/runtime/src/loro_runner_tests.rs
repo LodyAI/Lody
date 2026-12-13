@@ -482,7 +482,236 @@ async fn out_of_turn_commands_config_and_native_activity_persist_in_loro_runner(
         fields_after.contains_key("lastMessageAt"),
         "lastMessageAt must be published once native activity settles to Idle"
     );
+}
 
-    // Also confirm startup reconcile helper runs cleanly on empty store without panicking.
-    runner.reconcile_workspace_startup_processing(&ws).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
+    use crate::kernel_action_exec::SessionSlot;
+    use crate::loro_workdir::prepare_loro_session_workdir_for_start;
+    use crate::session_history_sink::LoroHistorySink;
+    use lody_ports::LoroMetaSessionInfo;
+    use lody_worktree::GitWorktreeManager;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn run_git(repo: &Path, args: &[&str]) -> bool {
+        Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .status()
+            .expect("spawn git")
+            .success()
+    }
+
+    struct GatedWorktree {
+        inner: GitWorktreeManager,
+        entered_tx: tokio::sync::watch::Sender<bool>,
+        gate_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        release_calls: Arc<AtomicUsize>,
+    }
+
+    impl WorktreePort for GatedWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            self.inner.supports_git_worktree()
+        }
+
+        fn acquire_worktree(
+            &self,
+            pid: &LocalProjectId,
+            root: &Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<WorktreeLease> {
+            self.entered_tx.send_replace(true);
+            if let Some(rx) = self.gate_rx.lock().take() {
+                assert!(rx.recv().is_ok());
+            }
+            self.inner.acquire_worktree(pid, root, sid, base_branch)
+        }
+
+        fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
+            self.release_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.release_worktree(lease)
+        }
+
+        fn resolve_session_worktree_path(
+            &self,
+            repo_key: &str,
+            session_id: &SessionId,
+        ) -> PortResult<PathBuf> {
+            self.inner
+                .resolve_session_worktree_path(repo_key, session_id)
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let repos_root = temp.path().join("repos");
+    let repo_root = temp.path().join("repo-race");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    assert!(run_git(&repo_root, &["init", "-b", "main"]));
+    assert!(run_git(
+        &repo_root,
+        &["config", "user.email", "test@lody.local"]
+    ));
+    assert!(run_git(&repo_root, &["config", "user.name", "Lody Test"]));
+    std::fs::write(repo_root.join(".gitignore"), ".env\n").unwrap();
+    assert!(run_git(&repo_root, &["add", ".gitignore"]));
+    assert!(run_git(&repo_root, &["commit", "-m", "init"]));
+
+    let mid = MachineId("m_race".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let sid = "s_race_arch";
+    let pid = LocalProjectId("local-proj-race".to_string());
+
+    // Pre-create an existing worktree with gitignored `.env` so `acquire_worktree` reuses it.
+    let wt_mgr = GitWorktreeManager::new(&repos_root);
+    let initial_lease = wt_mgr
+        .acquire_worktree(&pid, &repo_root, &SessionId(sid.to_string()), Some("main"))
+        .expect("pre-create worktree");
+    let wt_path = initial_lease.worktree_path.clone();
+    std::fs::write(wt_path.join(".env"), "RACE_SECRET=fixture_only\n").unwrap();
+    drop(initial_lease);
+
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    let release_calls = Arc::new(AtomicUsize::new(0));
+    let gated_wt = Arc::new(GatedWorktree {
+        inner: GitWorktreeManager::new(&repos_root),
+        entered_tx,
+        gate_rx: Mutex::new(Some(gate_rx)),
+        release_calls: Arc::clone(&release_calls),
+    });
+
+    let dp = Arc::new(MetaCaptureDataPlane::default());
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid)),
+        default_cwd: data_dir.clone(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(StubEngine),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: gated_wt as Arc<dyn WorktreePort>,
+        backend: None,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+
+    let sink = LoroHistorySink {
+        writer: None,
+        data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+        push_sink: Arc::new(RwLock::new(None)),
+        roost_mutated: Arc::new(RwLock::new(None)),
+        clock: Arc::clone(&deps.clock),
+        workspace_id: ws.clone(),
+        session_id: sid.to_string(),
+        is_roost: false,
+    };
+    let slot = Arc::new(Mutex::new(SessionSlot::new(sid, false, 60_000)));
+    let meta = LoroMetaSessionInfo {
+        session_id: sid.to_string(),
+        machine_id: "m_race".to_string(),
+        owner_user_id: Some("u_host".to_string()),
+        agent_config_id: None,
+        cli_type: "custom".to_string(),
+        agent_type: "ok".to_string(),
+        project_kind: Some("local".to_string()),
+        local_project_id: Some(pid.0.clone()),
+        local_project_path: Some(repo_root.to_string_lossy().to_string()),
+        use_worktree: true,
+        is_worktree: true,
+        project_branch: Some("main".to_string()),
+        base_branch: Some("main".to_string()),
+        branch_name: Some(format!("session/{sid}")),
+        parent_session_id: None,
+        repo_full_name: None,
+        acp_session_id: None,
+        history_backend: None,
+        message_queue_updated_at: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        processing_user_msg_id: None,
+        last_canceled_turn: None,
+        is_archived: false,
+        is_deleted: false,
+    };
+
+    let deps_clone = Arc::clone(&deps);
+    let dp_clone = Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>;
+    let data_dir_clone = data_dir.clone();
+    let ws_clone = ws.clone();
+    let slot_clone = Arc::clone(&slot);
+    let prepare_task = tokio::spawn(async move {
+        prepare_loro_session_workdir_for_start(
+            &deps_clone,
+            &dp_clone,
+            Some(&data_dir_clone),
+            &ws_clone,
+            &meta,
+            "t-race",
+            "assistant-t-race",
+            &sink,
+            &slot_clone,
+        )
+        .await
+    });
+
+    // Wait until `prepare_loro_session_workdir_for_start` is inside `acquire_worktree`,
+    // then archive the slot before releasing the gate.
+    tokio::time::timeout(Duration::from_secs(3), entered_rx.wait_for(|v| *v))
+        .await
+        .expect("entered acquire_worktree")
+        .expect("watch open");
+    {
+        let mut guard = slot.lock();
+        let next = lody_kernel::step(guard.state.clone(), KernelEvent::ArchiveRequested).0;
+        guard.state = next;
+    }
+    gate_tx.send(()).expect("release acquire_worktree gate");
+
+    let cwd_res = tokio::time::timeout(Duration::from_secs(3), prepare_task)
+        .await
+        .expect("prepare task finished")
+        .expect("prepare task join");
+    assert!(
+        cwd_res.is_none(),
+        "archived slot must abort turn start when prepare finishes after archive"
+    );
+    assert_eq!(
+        release_calls.load(Ordering::SeqCst),
+        0,
+        "prepare/archive race must drop lease without calling release_worktree"
+    );
+    assert!(wt_path.is_dir(), "existing worktree directory must remain");
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join(".env")).expect(".env preserved on race"),
+        "RACE_SECRET=fixture_only\n"
+    );
+    assert!(
+        run_git(
+            &repo_root,
+            &["rev-parse", "--verify", &format!("session/{sid}")]
+        ),
+        "session branch must remain on prepare/archive race"
+    );
+    assert!(slot.lock().worktree_lease.is_none());
 }

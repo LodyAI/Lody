@@ -164,6 +164,34 @@ impl SessionState {
         }
     }
 
+    /// Returns `true` if `requested_turn_id` targets the currently active turn (or live
+    /// out-of-turn retained work).
+    pub fn cancel_target_matches(&self, requested_turn_id: &str) -> bool {
+        match &self.phase {
+            SessionPhase::Preparing { invocation, .. } => {
+                turn_id_matches_target(&invocation.turn_id, requested_turn_id)
+            }
+            SessionPhase::Running(r) => {
+                turn_id_matches_target(&r.invocation.turn_id, requested_turn_id)
+            }
+            SessionPhase::Settling { invocation, .. } => {
+                turn_id_matches_target(&invocation.turn_id, requested_turn_id)
+            }
+            SessionPhase::Idle {
+                retained_turn: Some(r),
+                ..
+            } => {
+                self.has_live_out_of_turn_work(self.last_observed_clock_ms)
+                    && turn_id_matches_target(&r.invocation.turn_id, requested_turn_id)
+            }
+            SessionPhase::Idle {
+                retained_turn: None,
+                ..
+            }
+            | SessionPhase::Archived => false,
+        }
+    }
+
     pub fn has_pending_permission(&self, request_id: &str) -> bool {
         match &self.phase {
             SessionPhase::Running(r) => r.pending_permissions.contains_key(request_id),
@@ -358,6 +386,7 @@ pub enum KernelEvent {
         generation: Generation,
     },
     CancelRequested {
+        target_turn_id: Option<String>,
         pause_inbox: bool,
         marker: Option<String>,
     },
@@ -804,6 +833,57 @@ fn warm_generation_matches(phase: &SessionPhase, generation: Generation) -> bool
             ..
         } => true,
         _ => false,
+    }
+}
+
+/// Returns `true` when `requested_turn_id` targets `active_turn_id`.
+///
+/// Callers may identify a turn by its user turn ID (`<id>`) or its assistant
+/// history entry ID (`assistant-<id>` or `assistant:<id>`).
+pub fn turn_id_matches_target(active_turn_id: &str, requested_turn_id: &str) -> bool {
+    let active = active_turn_id.trim();
+    let requested = requested_turn_id.trim();
+    if active.is_empty() || requested.is_empty() {
+        return false;
+    }
+    if active == requested {
+        return true;
+    }
+    let matches_prefixed = |base: &str, candidate: &str| {
+        candidate
+            .strip_prefix("assistant-")
+            .or_else(|| candidate.strip_prefix("assistant:"))
+            == Some(base)
+    };
+    matches_prefixed(active, requested) || matches_prefixed(requested, active)
+}
+
+/// Normalizes a cancel marker (`lastCanceledTurn` or `cancelId`) into a canonical deduplication key.
+pub fn canonical_cancel_marker(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("cancel-request:") {
+        let id = rest.trim();
+        if id.is_empty() {
+            return None;
+        }
+        Some(format!("cancel-request:{id}"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Converts a `cancelId` into the `"cancel-request:<id>"` deduplication key.
+pub fn cancel_id_to_marker(cancel_id: &str) -> Option<String> {
+    let trimmed = cancel_id.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.starts_with("cancel-request:") {
+        canonical_cancel_marker(trimmed)
+    } else {
+        Some(format!("cancel-request:{trimmed}"))
     }
 }
 
@@ -1678,14 +1758,22 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             other => state.phase = other,
         },
         KernelEvent::CancelRequested {
+            target_turn_id,
             pause_inbox,
             marker,
         } => {
             if let Some(m) = marker {
-                let trimmed = m.trim();
-                if trimmed.is_empty() || !state.seen_cancel_markers.insert(trimmed.to_string()) {
+                let Some(normalized) = canonical_cancel_marker(&m) else {
+                    return actions;
+                };
+                if !state.seen_cancel_markers.insert(normalized) {
                     return actions;
                 }
+            }
+            if let Some(req_tid) = target_turn_id.as_deref()
+                && !state.cancel_target_matches(req_tid)
+            {
+                return actions;
             }
             state.inbox.paused |= pause_inbox;
             if matches!(

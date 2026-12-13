@@ -25,7 +25,7 @@ use rpc::{
     STEER_WAIT_TIMEOUT, SteerWaiter,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -223,6 +223,7 @@ pub(crate) struct ConnState {
     pub advertises_session_activity: bool,
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub mcp_http_bridges: HashMap<String, HttpMcpBridgeTarget>,
+    pub v2_child_session_ids: BTreeSet<String>,
 }
 
 impl ConnState {
@@ -239,6 +240,7 @@ impl ConnState {
             advertises_session_activity: false,
             steer_capability: None,
             mcp_http_bridges: HashMap::new(),
+            v2_child_session_ids: BTreeSet::new(),
         }
     }
 
@@ -541,23 +543,12 @@ impl ConnState {
                     ConnPhase::Closed { .. } => {}
                     _ => {
                         self.pending_permissions.insert(request_id.clone(), raw_id);
-                        // Both event forms publish a prompt. Never write a placeholder
-                        // that can race the user's reply to the same request.
-                        let prompt = if options.is_empty() {
-                            AcpInboundEvent::PermissionRequest {
-                                request_id,
-                                tool_call_id,
-                                title,
-                            }
-                        } else {
-                            AcpInboundEvent::PermissionOptions {
-                                request_id,
-                                tool_call_id,
-                                title,
-                                options,
-                            }
-                        };
-                        effects.push(ConnEffect::EmitEvent(prompt));
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                            request_id,
+                            tool_call_id,
+                            title,
+                            options,
+                        }));
                     }
                 }
                 Ok(effects)
@@ -930,6 +921,7 @@ pub struct StdioAcpSession {
     protocol_version: AcpProtocolVersion,
     advertises_session_activity: bool,
     steer_capability: Option<AcknowledgedSteerCapability>,
+    subagents_cancel: bool,
     pub(crate) rpc: Arc<RpcChannel>,
 }
 
@@ -996,6 +988,7 @@ impl StdioAcpSession {
                     protocol_version: negotiated.protocol_version,
                     advertises_session_activity: negotiated.advertises_session_activity,
                     steer_capability: negotiated.steer_capability,
+                    subagents_cancel: negotiated.subagents_cancel,
                     rpc,
                 })
             }
@@ -1356,6 +1349,32 @@ impl AcpSessionPort for StdioAcpSession {
                         "data": data,
                         "mimeType": mime_type,
                     }),
+                    AcpPromptBlock::ResourceLink {
+                        uri,
+                        name,
+                        mime_type,
+                        size,
+                        title,
+                        description,
+                    } => {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("type".to_string(), json!("resource_link"));
+                        obj.insert("uri".to_string(), json!(uri));
+                        obj.insert("name".to_string(), json!(name));
+                        if let Some(mime_type) = mime_type {
+                            obj.insert("mimeType".to_string(), json!(mime_type));
+                        }
+                        if let Some(size) = size {
+                            obj.insert("size".to_string(), json!(size));
+                        }
+                        if let Some(title) = title {
+                            obj.insert("title".to_string(), json!(title));
+                        }
+                        if let Some(description) = description {
+                            obj.insert("description".to_string(), json!(description));
+                        }
+                        Value::Object(obj)
+                    }
                 })
                 .collect()
         };
@@ -1446,6 +1465,53 @@ impl AcpSessionPort for StdioAcpSession {
             .map_err(|ill| PortError::new(PortErrorKind::Conflict, ill.to_string()))
     }
 
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        let trimmed = task_id.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "subagentTaskId must be a non-empty string",
+            ));
+        }
+        let (is_v2_child, closed_err) = {
+            let st = self.rpc.state.lock();
+            (
+                self.protocol_version == AcpProtocolVersion::V2
+                    && st.v2_child_session_ids.contains(trimmed),
+                st.closed_error_for_method("session/cancel"),
+            )
+        };
+        if let Some(err) = closed_err {
+            return Err(PortError::from(err));
+        }
+        if is_v2_child {
+            self.rpc
+                .write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": trimmed }
+                }))
+                .map_err(PortError::from)?;
+            return Ok(());
+        }
+        if self.subagents_cancel {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        crate::extensions::lody_extension_methods::SUBAGENTS_CANCEL,
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "taskId": trimmed,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            return Ok(());
+        }
+        Err(PortError::capability_unavailable("subagentCancel"))
+    }
+
     fn terminate(&self) -> PortResult<()> {
         self.rpc.shutdown();
         Ok(())
@@ -1455,6 +1521,49 @@ impl AcpSessionPort for StdioAcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() {
+        let mut st = ConnState::new("custom:test");
+        let options = vec![
+            json!({"optionId": "allow-once", "name": "Allow", "kind": "allow_once"}),
+            json!({"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}),
+        ];
+        let emitted = st
+            .apply(ConnEvent::PermissionRequested {
+                request_id: "41".into(),
+                raw_id: json!(41),
+                tool_call_id: "tc".into(),
+                title: "Approve".into(),
+                options: options.clone(),
+            })
+            .unwrap();
+        assert!(
+            matches!(emitted.as_slice(), [
+            ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                request_id, tool_call_id, options: published, ..
+            })
+        ] if request_id == "41" && tool_call_id == "tc" && published == &options),
+            "the first observable request must be the only prompt and contain both choices"
+        );
+        let rejection = json!({"outcome": "selected", "optionId": "reject-once"});
+        let reply = st
+            .apply(ConnEvent::ReplyPermission {
+                request_id: "41".into(),
+                outcome_json: rejection.clone(),
+            })
+            .unwrap();
+        assert!(matches!(reply.as_slice(), [ConnEffect::WriteJson(message)]
+            if message["id"] == 41 && message["result"]["outcome"] == rejection));
+        assert!(
+            st.apply(ConnEvent::ReplyPermission {
+                request_id: "41".into(),
+                outcome_json: json!({"outcome": "cancelled"}),
+            })
+            .unwrap()
+            .is_empty()
+        );
+    }
 
     #[test]
     fn conn_phase_enforces_i1_i2_and_i3_invariants() {
@@ -1507,8 +1616,8 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(without_options.as_slice(), [
-            ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest { request_id, .. })
-        ] if request_id == "7"));
+            ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest { request_id, options, .. })
+        ] if request_id == "7" && options.is_empty()));
         let replied = st
             .apply(ConnEvent::ReplyPermission {
                 request_id: "7".to_string(),
@@ -1533,7 +1642,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             permission.as_slice(),
-            [ConnEffect::EmitEvent(AcpInboundEvent::PermissionOptions {
+            [ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
                 request_id, tool_call_id, options: published, ..
             })] if request_id == "perm-1" && tool_call_id == "tc-1" && published == &options
         ));

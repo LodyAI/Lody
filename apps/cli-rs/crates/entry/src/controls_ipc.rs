@@ -8,10 +8,7 @@ use lody_app::{
     AppCommand, AppQuery, AppResponse, ErrorCode, PortError, PortErrorKind, ScheduleEditPatch,
     SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
-use lody_wire::{
-    ControlErrResponse, ControlOkResponse, ScheduleListResult, SchedulePauseResult,
-    ScheduleShowResult,
-};
+use lody_wire::{ControlErrResponse, ControlOkResponse, SchedulePauseResult, ScheduleShowResult};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -99,9 +96,7 @@ pub(crate) async fn handle_schedule_control(
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             match res {
-                Ok(Ok(AppResponse::SchedulesListed { schedules })) => {
-                    control_ok(ScheduleListResult { schedules })
-                }
+                Ok(Ok(AppResponse::SchedulesListed { result })) => control_ok(result),
                 Ok(Ok(_)) => control_err(StatusCode::OK, "unexpected schedule response"),
                 Ok(Err(err)) => error_map::ok_false_envelope(&err),
                 Err(err) => error_map::http_json_error(&PortError::new(
@@ -351,8 +346,9 @@ pub(crate) async fn handle_workspace_bundle(
                 return control_err(StatusCode::BAD_REQUEST, "out path is required");
             };
             let out_path = PathBuf::from(out_str);
+            let actor_user_id = st.local_user_id.clone();
             let res = tokio::task::spawn_blocking(move || {
-                bundle_port.export_bundle(&workspace_id, &out_path)
+                bundle_port.export_bundle_with_actor(&workspace_id, &out_path, &actor_user_id)
             })
             .await;
             match res {
@@ -378,8 +374,14 @@ pub(crate) async fn handle_workspace_bundle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let file_path = PathBuf::from(file_str);
+            let actor_user_id = st.local_user_id.clone();
             let res = tokio::task::spawn_blocking(move || {
-                bundle_port.import_bundle(&workspace_id, &file_path, dry_run)
+                bundle_port.import_bundle_with_actor(
+                    &workspace_id,
+                    &file_path,
+                    dry_run,
+                    &actor_user_id,
+                )
             })
             .await;
             match res {

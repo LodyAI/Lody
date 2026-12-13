@@ -119,6 +119,15 @@ pub trait ProjectStorePort: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxInputPresence {
+    Pending,
+    InFlight,
+    Finished,
+    Canceled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingInboxInputSummary {
@@ -157,6 +166,25 @@ pub trait InboxStorePort: Send + Sync {
         _turn_id: &TurnId,
     ) -> PortResult<bool> {
         Ok(false)
+    }
+    /// Returns authoritative inbox presence for `turn_id` (`Ok(None)` confirms no record exists).
+    fn input_presence(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+    ) -> PortResult<Option<InboxInputPresence>> {
+        if self.is_input_ended(workspace_id, session_id, turn_id)? {
+            return Ok(Some(InboxInputPresence::Finished));
+        }
+        if self
+            .list_pending_inbox_inputs(workspace_id, session_id)?
+            .iter()
+            .any(|item| &item.turn_id == turn_id)
+        {
+            return Ok(Some(InboxInputPresence::Pending));
+        }
+        Ok(None)
     }
     fn find_ended_active_claims(
         &self,
@@ -197,6 +225,22 @@ pub trait InboxStorePort: Send + Sync {
         _operation_id: &str,
     ) -> PortResult<Option<DelegatedResultRecord>> {
         Ok(None)
+    }
+    /// Positively checks whether `turn_id` is an idle TS-accepted automation row with no batch.
+    fn is_unbatched_automation_orphan_candidate(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+    /// Creates a runnable batch for an existing unbatched TS automation row only if still clean.
+    fn adopt_unbatched_automation_turn(
+        &self,
+        _input: &AdmittedTurnInput,
+    ) -> PortResult<AdmissionVerdict> {
+        Ok(AdmissionVerdict::DuplicateIgnored)
     }
     fn erase_workspace_inbox(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
@@ -563,10 +607,14 @@ pub struct AutomationWaitRecord {
     pub workspace_id: WorkspaceId,
     pub owner_user_id: UserId,
     pub owner_machine_id: MachineId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<AutomationManagedRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub interval_ms: i64,
@@ -588,12 +636,16 @@ pub struct AutomationWaitRecord {
     pub reads: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Vec<AutomationEvidenceEntry>>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutomationRegistrationInput {
     pub program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub reason: Option<String>,
     pub interval_ms: i64,
     pub expires_at: Option<i64>,
@@ -621,9 +673,11 @@ pub enum AutomationReceiptState {
     Blocked,
     Unknown,
     Cancelling,
+    /// Legacy Rust-only terminal state retained for reading pre-fix rows; new writes use TS-compatible `Settled`/`Failed`.
     Completed,
     Settled,
     Cancelled,
+    /// Legacy Rust-only terminal state retained for reading pre-fix rows; new writes use TS-compatible `Failed`.
     Dropped,
     Failed,
     Superseded,
@@ -697,6 +751,10 @@ impl AutomationReceiptState {
 pub struct AutomationReceiptRecord {
     pub id: String,
     pub delivery_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<AutomationEvidenceEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub causal: Option<Value>,
     pub state: AutomationReceiptState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -710,8 +768,14 @@ pub struct AutomationReceiptRecord {
     pub attempts: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity_wake_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<Value>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

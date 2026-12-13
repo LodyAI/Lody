@@ -6,6 +6,10 @@ use crate::identity::{
     LocalProjectId, MachineId, SessionId, TurnId, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use crate::machine_monitor::MachineMonitorSampler;
+use crate::workspace_bundle::{
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
@@ -299,6 +303,18 @@ pub trait EnginePort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+    /// Inspects session Loro/Meta state for positive confirmation before orphan recovery.
+    fn probe_session_doc_automation_turn(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _receipt_id: &str,
+        _turn_id: &TurnId,
+    ) -> PortResult<Option<SessionDocAutomationTurnProbe>> {
+        Err(PortError::capability_unavailable(
+            "probeSessionDocAutomationTurn",
+        ))
+    }
 }
 
 pub trait HistoryPort: Send + Sync {
@@ -456,7 +472,59 @@ pub struct ScheduleProposalOutcome {
     pub status: String,
 }
 
+/// Public schedule catalog metadata. Message bodies are only returned by show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSummary {
+    pub schedule_id: String,
+    pub title: String,
+    pub owner_id: UserId,
+    pub machine_id: MachineId,
+    pub enabled: bool,
+    pub activation_id: String,
+    pub active_from: i64,
+    pub trigger: Value,
+    pub destination: ScheduleDestination,
+    pub agent_config_id: String,
+    pub definition_fingerprint: String,
+    pub elevated_permissions: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_message: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+}
+
+/// A page of catalog rows with the total number of matches before pagination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleListResult<T = ScheduleSummary> {
+    pub schedules: Vec<T>,
+    pub matched: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+}
+
 pub trait ScheduleRepoPort: Send + Sync {
+    /// Returns public registry rows filtered by title without exposing message content.
+    fn list_schedule_page(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _query: Option<&str>,
+        _limit: usize,
+        _offset: usize,
+    ) -> PortResult<ScheduleListResult> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule catalog unavailable",
+        ))
+    }
+
     fn list_schedules(
         &self,
         workspace_id: &WorkspaceId,
@@ -469,6 +537,26 @@ pub trait ScheduleRepoPort: Send + Sync {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>>;
+    /// Only schedules whose complete execution contract the host understands.
+    /// Legacy projections may be visible to list/show without being runnable.
+    fn list_managed_schedules(
+        &self,
+        workspace_id: &WorkspaceId,
+        limit: usize,
+        offset: usize,
+    ) -> PortResult<Vec<ScheduleRecord>> {
+        self.list_schedules(workspace_id, None, limit, offset)
+    }
+
+    /// Returns a definition suitable for execution, editing and run recovery.
+    fn get_managed_schedule(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<Option<ScheduleRecord>> {
+        self.get_schedule(workspace_id, schedule_id)
+    }
+
     fn propose_schedule(
         &self,
         input: &ScheduleProposalInput,
@@ -611,15 +699,36 @@ pub struct LoroMetaSessionInfo {
     pub agent_config_id: Option<String>,
     pub cli_type: String,
     pub agent_type: String,
+    #[serde(default)]
+    pub project_kind: Option<String>,
     pub local_project_id: Option<String>,
     pub local_project_path: Option<String>,
+    #[serde(default)]
+    pub use_worktree: bool,
+    #[serde(default)]
+    pub is_worktree: bool,
+    #[serde(default)]
+    pub project_branch: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
     pub acp_session_id: Option<String>,
     pub history_backend: Option<String>,
     pub message_queue_updated_at: Option<u64>,
     pub latest_user_msg_id: Option<String>,
     pub last_handled_user_msg_id: Option<String>,
+    /// The execution claim left behind by an interrupted host process.
+    #[serde(default)]
+    pub processing_user_msg_id: Option<String>,
     pub last_canceled_turn: Option<String>,
     pub is_archived: bool,
+    #[serde(default)]
+    pub is_deleted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -632,12 +741,33 @@ pub struct LoroPendingUserTurn {
     pub input_blocks: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_server_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_config_id: Option<String>,
     pub cli_type: Option<String>,
     pub agent_type: Option<String>,
     pub mode_id: Option<String>,
     pub model_id: Option<String>,
     pub config_option_values: std::collections::BTreeMap<String, Value>,
     pub status: String,
+}
+
+/// An RPC can precede history replication. Once a row exists, its stored
+/// status and content own dispatch, even when the row is still uncommitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcTurnState {
+    AwaitingHistory,
+    InHistory,
+    Retired,
+}
+
+/// Reads the explicit agent configuration ID from a turn input configuration.
+pub fn read_turn_agent_config_id(config: Option<&Value>) -> Option<String> {
+    config
+        .and_then(|config| config.get("agentConfigId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 /// Reads the explicit MCP selection from a turn input configuration.
@@ -654,13 +784,43 @@ pub fn read_turn_mcp_server_ids(config: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDocAutomationTurnProbe {
+    pub doc_present: bool,
+    pub in_message_queue: bool,
+    pub mq_unreadable: bool,
+    pub in_doc_history: bool,
+    pub canceled_in_doc: bool,
+    pub ledger_present: bool,
+    pub processing_active: bool,
+    #[serde(default)]
+    pub processing_matches: bool,
+    pub handled_by_meta: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_turn_outcome: Option<TurnTerminalOutcome>,
+    pub pending_in_meta: bool,
+    pub queue_paused: bool,
+    pub deleted_or_archived: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoroSessionControlSnapshot {
     pub cancel_request_id: Option<String>,
     pub cancel_turn_id: Option<String>,
     pub cancel_pause_inbox: Option<bool>,
-    pub resolved_permissions: std::collections::BTreeMap<String, Value>,
+    /// Paused and edited drafts still represent a user's newer intent.
+    #[serde(default)]
+    pub has_queued_drafts: bool,
+    pub queued_count: usize,
+}
+
+/// Read-only snapshot of a session Loro document's history and unpromoted queue.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDocReadSnapshot {
+    pub history: Vec<Value>,
     pub queued_count: usize,
 }
 
@@ -717,6 +877,8 @@ pub enum LoroSessionDocMutation {
     PromoteFirstQueuedMessage {
         new_turn_id: String,
         timestamp: String,
+        #[serde(default)]
+        now_ms: Option<u64>,
     },
     AppendInterruptedContinuation {
         interrupted_turn_id: String,
@@ -724,6 +886,19 @@ pub enum LoroSessionDocMutation {
         user_id: Option<String>,
         text: String,
         timestamp: String,
+    },
+    UpsertSystemNotice {
+        notice_id: String,
+        entry: Value,
+        before_turn_id: Option<String>,
+    },
+    UpsertTurnSystemNotice {
+        notice_id: String,
+        #[serde(default)]
+        user_turn_id: Option<String>,
+        timestamp: String,
+        name: String,
+        meta: Value,
     },
 }
 
@@ -852,6 +1027,28 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Reads ready private launch configs when the machine's private store is
+    /// active (`Ok(None)` when unmigrated, encrypted, or remote).
+    fn read_private_machine_agent_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Option<Vec<Value>>> {
+        Ok(None)
+    }
+
+    /// Reads `agentConfig` entries staged in an unmigrated (`version == 1 && !migrated`)
+    /// private store on an ordinary workspace so implicit turn-config resolution
+    /// considers private-only candidates alongside shared Flock/Meta rows without
+    /// triggering migration.
+    fn read_unmigrated_private_machine_agent_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
     fn write_acp_capabilities(
         &self,
         _workspace_id: &WorkspaceId,
@@ -908,6 +1105,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Checks whether the fast path can still supply this exact input.
+    fn rpc_turn_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<RpcTurnState> {
+        let pending = self.read_pending_loro_session_turns(workspace_id, session_id)?;
+        Ok(if pending.iter().any(|turn| turn.turn_id == turn_id) {
+            RpcTurnState::InHistory
+        } else {
+            RpcTurnState::AwaitingHistory
+        })
+    }
+
     fn read_loro_session_control(
         &self,
         _workspace_id: &WorkspaceId,
@@ -943,6 +1155,16 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Discards legacy `archiveSession` / `deleteSession` machine commands
+    /// without mutating session state and returns the number of flock rows removed.
+    fn discard_legacy_machine_flock_session_commands(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<usize> {
+        Ok(0)
+    }
+
     fn encode_session_presence(
         &self,
         _machine_id: &str,
@@ -970,12 +1192,64 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Read only the requested turn. A permission request ID can be reused in other turns.
+    fn read_loro_session_history_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(self
+            .read_loro_session_history_entries(workspace_id, session_id)?
+            .into_iter()
+            .rev()
+            .find(|entry| entry["id"] == turn_id))
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        Ok(Vec::new())
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        Ok(None)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        Ok(None)
+    }
+
     fn roost_read_raw_entries(
         &self,
         _workspace_id: &WorkspaceId,
         _session_id: &str,
     ) -> PortResult<Vec<Value>> {
         Ok(Vec::new())
+    }
+
+    fn roost_read_raw_entry_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<RoostRawEntryRecord>> {
+        Ok(self
+            .roost_read_raw_entries(workspace_id, session_id)?
+            .into_iter()
+            .map(|entry| RoostRawEntryRecord {
+                roost_turn_id: String::new(),
+                entry,
+            })
+            .collect())
     }
 
     fn roost_append_raw_entry(
@@ -1004,6 +1278,71 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+
+    /// Returns the workspace security mode visible to the data plane.
+    fn workspace_bundle_security_mode(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        Ok(WorkspaceSecurityMode::Plaintext)
+    }
+
+    /// Exports raw CRDT room snapshots and metadata for a workspace bundle without mutating state.
+    fn export_workspace_bundle_rooms(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceBundleEngineExport> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "raw workspace bundle export is not supported by this data plane",
+        ))
+    }
+
+    /// Plans a workspace bundle import on detached copies without mutating the target workspace.
+    fn plan_workspace_bundle_import(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _request: &WorkspaceBundleImportPlanRequest,
+    ) -> PortResult<WorkspaceBundleImportPlanResult> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "raw workspace bundle import planning is not supported by this data plane",
+        ))
+    }
+
+    /// Applies one planned room merge into the target workspace.
+    fn apply_workspace_bundle_room(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _request: &WorkspaceBundleApplyRoomRequest<'_>,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "raw workspace bundle room import is not supported by this data plane",
+        ))
+    }
+
+    /// Records the visible workspace import receipt in the target workspace catalog.
+    fn write_workspace_bundle_receipt(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _source_workspace_id: &str,
+        _digest: &str,
+        _actor_user_id: &str,
+        _imported_at: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "workspace bundle receipt write is not supported by this data plane",
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoostRawEntryRecord {
+    pub roost_turn_id: String,
+    pub entry: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

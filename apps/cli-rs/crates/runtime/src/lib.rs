@@ -3,6 +3,7 @@
 
 mod acp_helpers;
 pub mod actor;
+mod agent_switch_handover;
 mod attachments;
 pub mod automation_runner;
 mod cloud_provider;
@@ -11,16 +12,23 @@ mod finalize_runner;
 pub mod github_poller;
 mod kernel_action_exec;
 pub mod lock;
+mod loro_cancel;
+mod loro_prompt_blocks;
 #[cfg(test)]
 mod loro_runner_tests;
+mod loro_session_lifecycle;
 mod loro_session_runner;
+mod loro_workdir;
 pub mod machine_monitor;
 mod mcp_mounts;
+mod mcp_session_read;
+mod mcp_session_read_helpers;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
 pub mod remote_sync_runner;
 mod roost_history;
+mod runtime_workdir;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
@@ -84,7 +92,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,11 +171,12 @@ pub struct DaemonRuntime {
     root_scope: Arc<parking_lot::Mutex<Option<TaskScope>>>,
     root_cancel: CancellationToken,
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
-    archived_sessions: Arc<RwLock<BTreeSet<(WorkspaceId, SessionId)>>>,
+    archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     settling_timeout: Duration,
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
+    launch_mode: String,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -252,7 +261,7 @@ impl DaemonRuntime {
             root_scope: Arc::new(parking_lot::Mutex::new(Some(root_scope))),
             root_cancel,
             workspaces,
-            archived_sessions: Arc::new(RwLock::new(BTreeSet::new())),
+            archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
@@ -260,8 +269,14 @@ impl DaemonRuntime {
                 lody_kernel::DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
             )
             .min(settling_timeout.max(Duration::from_millis(50))),
+            launch_mode: "unknown".to_string(),
             owned_tokio,
         }
+    }
+
+    pub fn with_launch_mode(mut self, launch_mode: impl Into<String>) -> Self {
+        self.launch_mode = launch_mode.into();
+        self
     }
 
     pub fn with_permission_timeout(mut self, timeout: Duration) -> Self {
@@ -274,7 +289,11 @@ impl DaemonRuntime {
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
-        self.project_catalog_data_dir = Some(data_dir);
+        self.workspace_bundle.set_data_dir(data_dir.clone());
+        self.project_catalog_data_dir = Some(data_dir.clone());
+        if let Some(runner) = self.loro_runner.take() {
+            self.loro_runner = Some(runner.with_data_dir(Some(data_dir)));
+        }
         self
     }
 
@@ -291,7 +310,9 @@ impl DaemonRuntime {
             self.settling_timeout,
             self.permission_timeout,
             self.cancel_drain_timeout,
-        );
+        )
+        .with_data_dir(self.project_catalog_data_dir.clone());
+        runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
@@ -668,7 +689,7 @@ impl DaemonRuntime {
     fn erase_local_workspace_stores(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.archived_sessions
             .write()
-            .retain(|(ws, _)| ws != workspace_id);
+            .retain(|(ws, _), _| ws != workspace_id);
         ignore_unwired(
             self.deps
                 .engine
@@ -767,7 +788,9 @@ impl DaemonRuntime {
         custom_acp: Option<CustomCommandSpec>,
         parent_delegation: Option<ParentDelegationTarget>,
     ) -> PortResult<SessionHandle> {
-        if let Some(existing) = self.session_handle(workspace_id, session_id) {
+        if let Some(existing) = self.session_handle(workspace_id, session_id)
+            && !existing.is_closed()
+        {
             return Ok(existing);
         }
         if self.is_session_archived(workspace_id, session_id) {
@@ -840,13 +863,17 @@ impl DaemonRuntime {
             }
             mount.remove_session(session_id);
         }
-        if self
-            .archived_sessions
-            .read()
-            .contains(&(workspace_id.clone(), session_id.clone()))
-        {
+        drop(guard);
+        if self.is_session_archived(workspace_id, session_id) {
             return Err(PortError::session_archived(&session_id.0));
         }
+        let mut guard = self.workspaces.write();
+        let mount = guard.get_mut(workspace_id).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "workspace is currently detaching",
+            )
+        })?;
 
         let spawner = mount.spawner().ok_or_else(|| {
             PortError::new(
@@ -912,9 +939,15 @@ impl DaemonRuntime {
             return Err(PortError::session_archived(&session_id.0));
         }
         if let Some(existing) = self.session_handle(&workspace_id, &session_id)
+            && !existing.is_closed()
             && matches!(existing.inspect_phase().await, Ok(SessionPhase::Archived))
         {
-            return Err(PortError::session_archived(&session_id.0));
+            drop(
+                self.workspaces
+                    .write()
+                    .remove_session(&workspace_id, &session_id),
+            );
+            existing.shutdown().await;
         }
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
@@ -1028,79 +1061,6 @@ impl DaemonRuntime {
         Ok(AppResponse::SessionAccepted {
             session_id,
             turn_id,
-        })
-    }
-
-    async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PathBuf {
-        let handle_opt = self
-            .workspaces
-            .read()
-            .find_session_by_id(session_id)
-            .map(|(_, h)| h);
-        if let Some(handle) = handle_opt
-            && let Ok(Some(dir)) = handle.inspect_workdir().await
-        {
-            return dir;
-        }
-        self.deps.default_cwd.clone()
-    }
-
-    pub(crate) async fn resolve_automation_session_workdir(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-    ) -> Option<PathBuf> {
-        if let Some(handle) = self.session_handle(workspace_id, session_id)
-            && let Ok(Some(dir)) = handle.inspect_workdir().await
-        {
-            return Some(dir);
-        }
-        if let Ok(Some(meta)) = self.deps.engine.read_session_meta(workspace_id, session_id)
-            && let Some(pid) = &meta.local_project_id
-            && let Ok(Some(proj)) = project_ops::get_session_project(&self.deps, workspace_id, pid)
-        {
-            return Some(proj.root_path);
-        }
-        Some(self.deps.default_cwd.clone())
-    }
-
-    pub(crate) async fn build_automation_session_snapshot(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-        now_ms: i64,
-    ) -> Value {
-        if let Some(handle) = self.session_handle(workspace_id, session_id)
-            && let Ok((phase, live_out_of_turn)) = handle.inspect_status(now_ms.max(0) as u64).await
-        {
-            let (exec_state, phase_str) = match phase {
-                SessionPhase::Idle { .. } if live_out_of_turn => ("busy", "running"),
-                SessionPhase::Idle { .. } => ("idle", "idle"),
-                SessionPhase::Preparing { .. } => ("busy", "initializing"),
-                SessionPhase::Archived => ("idle", "archived"),
-                SessionPhase::Running(ref r) => {
-                    if r.pending_permissions.is_empty() {
-                        ("busy", "running")
-                    } else {
-                        ("busy", "waiting_permission")
-                    }
-                }
-                SessionPhase::Settling { .. } => ("busy", "settling"),
-            };
-            return json!({
-                "sessionId": session_id.0,
-                "workspaceId": workspace_id.0,
-                "executionState": exec_state,
-                "phase": phase_str,
-                "now": now_ms,
-            });
-        }
-        json!({
-            "sessionId": session_id.0,
-            "workspaceId": workspace_id.0,
-            "executionState": "idle",
-            "phase": "idle",
-            "now": now_ms,
         })
     }
 
@@ -1269,27 +1229,65 @@ impl DaemonRuntime {
             AppCommand::CancelSession {
                 workspace_id,
                 session_id,
+                turn_id,
+                subagent_task_id,
+                cancel_id,
                 pause_inbox,
             } => {
                 drop(self.resolve_session_dispatch_requester(caller).await?);
-                if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
-                    handle.cancel(pause_inbox).await?;
-                } else {
-                    if let Some(runner) = &self.loro_runner {
-                        runner
-                            .cancel_session(&workspace_id, &session_id.0, pause_inbox)
-                            .await;
+                let outcome = if let Some(handle) = self.session_handle(&workspace_id, &session_id)
+                {
+                    let out = handle
+                        .cancel_targeted(
+                            turn_id.as_ref().map(|t| t.0.as_str()),
+                            subagent_task_id.as_deref(),
+                            cancel_id.as_deref(),
+                            pause_inbox,
+                        )
+                        .await?;
+                    if out.paused_inbox && self.deps.engine.is_connected() {
+                        self.deps
+                            .engine
+                            .set_message_queue_paused(&workspace_id, &session_id, true)
+                            .log_warn_if_err("runtime.pause_mq_on_cancel");
                     }
-                    self.deps
-                        .inbox
-                        .set_inbox_paused(&workspace_id, &session_id, pause_inbox)?;
-                }
-                if self.deps.engine.is_connected() {
-                    self.deps
-                        .engine
-                        .set_message_queue_paused(&workspace_id, &session_id, pause_inbox)
-                        .log_warn_if_err("runtime.pause_mq_on_cancel");
-                }
+                    out
+                } else if let Some(runner) = &self.loro_runner {
+                    runner
+                        .cancel_session_targeted(
+                            &workspace_id,
+                            &session_id.0,
+                            turn_id.as_ref().map(|t| t.0.as_str()),
+                            subagent_task_id.as_deref(),
+                            cancel_id.as_deref(),
+                            pause_inbox,
+                        )
+                        .await?
+                } else {
+                    if subagent_task_id.is_some() {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "The parent turn is no longer active.",
+                        ));
+                    }
+                    let paused_inbox = pause_inbox && turn_id.is_none();
+                    if paused_inbox {
+                        self.deps
+                            .inbox
+                            .set_inbox_paused(&workspace_id, &session_id, true)?;
+                        if self.deps.engine.is_connected() {
+                            self.deps
+                                .engine
+                                .set_message_queue_paused(&workspace_id, &session_id, true)
+                                .log_warn_if_err("runtime.pause_mq_on_cancel");
+                        }
+                    }
+                    loro_cancel::CancelOutcome {
+                        applied: false,
+                        paused_inbox,
+                    }
+                };
+                let _outcome = outcome;
                 Ok(AppResponse::SessionCancelled { session_id })
             }
             AppCommand::ReplyPermission {
@@ -1301,9 +1299,20 @@ impl DaemonRuntime {
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
                 } else if let Some(runner) = &self.loro_runner {
-                    runner
+                    if !runner
                         .reply_permission(&workspace_id, &session_id.0, &decision)
-                        .await;
+                        .await
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "permission request is no longer pending or could not be delivered",
+                        ));
+                    }
+                } else {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "session not active",
+                    ));
                 }
                 Ok(AppResponse::PermissionReplied {
                     session_id,
@@ -1733,7 +1742,7 @@ impl DaemonRuntime {
                 cols,
                 rows,
             } => {
-                let cwd = self.resolve_terminal_cwd(&session_id).await;
+                let cwd = self.resolve_terminal_cwd(&session_id).await?;
                 let (shell_program, shell_args) = self.deps.shell_command.clone();
                 let env = (self.deps.terminal_env_builder)(&session_id.0);
                 let out = self.deps.pty.open_terminal(TerminalOpenSpec {
@@ -1858,6 +1867,24 @@ impl DaemonRuntime {
                             phase: phase_str.to_string(),
                             active_turn_id,
                         });
+                    } else if let Some(runner) = &self.loro_runner {
+                        let live = runner.live_status(&workspace_id, &sid.0, false);
+                        let (exec_state, phase_str) = match live.state.as_str() {
+                            "initializing" => ("busy", "initializing"),
+                            "running" => ("busy", "running"),
+                            "waiting" => ("busy", "waiting_permission"),
+                            "settling" => ("busy", "settling"),
+                            _ if runner.is_session_archived(&workspace_id, &sid.0) => {
+                                ("idle", "archived")
+                            }
+                            _ => ("idle", "idle"),
+                        };
+                        statuses.push(SessionRuntimeStatus {
+                            session_id: sid,
+                            execution_state: exec_state.to_string(),
+                            phase: phase_str.to_string(),
+                            active_turn_id: None,
+                        });
                     } else {
                         statuses.push(SessionRuntimeStatus {
                             session_id: sid,
@@ -1869,6 +1896,24 @@ impl DaemonRuntime {
                 }
                 Ok(AppResponse::SessionStatuses { statuses })
             }
+            AppQuery::McpListSessions {
+                workspace_id,
+                params,
+            } => self.mcp_list_sessions(caller, workspace_id, params).await,
+            AppQuery::McpGetSessionStatuses {
+                workspace_id,
+                session_ids,
+            } => {
+                self.mcp_get_session_statuses(caller, workspace_id, session_ids)
+                    .await
+            }
+            AppQuery::McpGetSessionHistory {
+                workspace_id,
+                params,
+            } => {
+                self.mcp_get_session_history(caller, workspace_id, params)
+                    .await
+            }
             AppQuery::ListSchedules {
                 workspace_id,
                 invoking_session_id,
@@ -1879,13 +1924,13 @@ impl DaemonRuntime {
                 let _author = self
                     .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
                     .await?;
-                let schedules = self.deps.schedule_repo.list_schedules(
+                let result = self.deps.schedule_repo.list_schedule_page(
                     &workspace_id,
                     filter_query.as_deref(),
                     limit,
                     offset,
                 )?;
-                Ok(AppResponse::SchedulesListed { schedules })
+                Ok(AppResponse::SchedulesListed { result })
             }
             AppQuery::GetSchedule {
                 workspace_id,
@@ -2167,6 +2212,16 @@ impl DaemonRuntime {
             AppQuery::ResolveProjectWorkspace { requested } => {
                 let (workspace_id, name) = self.resolve_project_workspace(requested.as_ref())?;
                 Ok(AppResponse::ProjectWorkspaceResolved { workspace_id, name })
+            }
+            AppQuery::ListProjectCatalog { requested } => {
+                let attached = self.workspaces.read().list_views();
+                let workspaces = project_ops::list_project_catalog(
+                    &self.deps,
+                    self.project_catalog_data_dir.as_deref(),
+                    attached,
+                    requested.as_ref(),
+                )?;
+                Ok(AppResponse::ProjectCatalogListed { workspaces })
             }
             AppQuery::ListWorkspaceProjects { workspace_id } => {
                 let (workspace_id, _) = self.resolve_project_workspace(Some(&workspace_id))?;
@@ -2458,13 +2513,13 @@ impl DaemonRuntime {
                         "Schedule commands require a verified user identity",
                     )
                 })?;
-                let schedules = self.deps.schedule_repo.list_schedules(
+                let result = self.deps.schedule_repo.list_schedule_page(
                     &workspace_id,
                     filter_query.as_deref(),
                     limit,
                     offset,
                 )?;
-                Ok(AppResponse::SchedulesListed { schedules })
+                Ok(AppResponse::SchedulesListed { result })
             }
             AppQuery::GetSchedule {
                 workspace_id,
@@ -2495,9 +2550,12 @@ impl DaemonRuntime {
             AppQuery::AutomationSettings { .. }
             | AppQuery::AutomationList { .. }
             | AppQuery::AutomationShow { .. }
-            | AppQuery::AutomationActivities { .. } => Err(PortError::new(
+            | AppQuery::AutomationActivities { .. }
+            | AppQuery::McpListSessions { .. }
+            | AppQuery::McpGetSessionStatuses { .. }
+            | AppQuery::McpGetSessionHistory { .. } => Err(PortError::new(
                 PortErrorKind::Internal,
-                "automation queries require async runtime execution",
+                "async query requires async runtime execution",
             )),
             AppQuery::ListTerminals { session_id } => {
                 let terminals = self.deps.pty.list_session_terminals(&session_id);
@@ -2582,79 +2640,6 @@ impl DaemonRuntime {
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
         let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
         self.probe_config(request, on_progress, cfg, None)
-    }
-
-    fn probe_config(
-        &self,
-        request: &AcpCapabilityRefreshRequest,
-        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
-        cfg: AgentConfigRecord,
-        saved: Option<AgentConfigRecord>,
-    ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let outcome = self.deps.artifacts.probe_acp_capabilities(
-            &cfg,
-            request.read_model_options,
-            on_progress,
-        )?;
-        if let Some(saved) = saved
-            && self
-                .data_plane
-                .as_ref()
-                .ok_or_else(|| PortError::capability_unavailable("provider"))?
-                .read_provider_config(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                )?
-                .map(|v| parse_agent_config_record(&request.config_id, &v))
-                .as_ref()
-                != Some(&saved)
-        {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "Provider changed during verification",
-            ));
-        }
-        if let Some(dp) = &self.data_plane {
-            if outcome.success {
-                let entry = build_acp_capability_cache_entry(
-                    &outcome,
-                    self.deps.clock.now_epoch_ms().as_u64(),
-                );
-                dp.write_acp_capabilities(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                    &entry,
-                )
-                .log_warn_if_err("runtime.write_acp_capabilities");
-                if !outcome.observed_model_config_options.is_empty() {
-                    let per_model: BTreeMap<String, Value> = outcome
-                        .observed_model_config_options
-                        .iter()
-                        .map(|(m, opts)| (m.clone(), json!(opts)))
-                        .collect();
-                    dp.write_acp_model_config_options(
-                        &request.workspace_id,
-                        &self.deps.machine_id.0,
-                        &request.config_id,
-                        &outcome.source_version,
-                        &per_model,
-                    )
-                    .log_warn_if_err("runtime.write_acp_model_config_options");
-                }
-            } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
-                let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
-                dp.write_acp_auth_methods(
-                    &request.workspace_id,
-                    &self.deps.machine_id.0,
-                    &request.config_id,
-                    &methods,
-                )
-                .log_warn_if_err("runtime.write_acp_auth_methods");
-            }
-        }
-        Ok(outcome)
     }
 }
 
@@ -2848,6 +2833,24 @@ impl ApplicationService for DaemonRuntime {
         Some(Arc::clone(&self.machine_monitor))
     }
 
+    fn machine_status(
+        &self,
+        caller: &VerifiedPrincipal,
+        include_disk: bool,
+    ) -> PortResult<lody_ports::MachineStatusSnapshot> {
+        if caller.is_remote() {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "remote principals cannot query local machine status directly",
+            ));
+        }
+        self.machine_monitor.sample_machine_status(
+            self.project_catalog_data_dir.as_deref(),
+            include_disk,
+            &self.launch_mode,
+        )
+    }
+
     fn session_live_status(
         &self,
         _caller: &VerifiedPrincipal,
@@ -2874,7 +2877,7 @@ impl ApplicationService for DaemonRuntime {
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
         if let Some(runner) = &self.loro_runner {
-            return Ok(runner.offer_rpc_turn(workspace_id, &session_id.0, turn));
+            return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
         }
         Ok("not-owned".to_string())
     }

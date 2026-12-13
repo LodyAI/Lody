@@ -574,6 +574,7 @@ fn reference_model_50_seeds_x_200_steps_satisfies_all_invariants() {
                             None
                         };
                         KernelEvent::CancelRequested {
+                            target_turn_id: None,
                             pause_inbox: rng.gen_bool(),
                             marker,
                         }

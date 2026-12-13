@@ -869,32 +869,23 @@ async fn execute_session(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let doc_id = session_doc_id(&sid);
+            let mut ops = vec![set_doc_meta_field(
+                doc_id.clone(),
+                "isArchived",
+                wire_value_from_json(&Value::Bool(archived))?,
+            )];
+            if archived {
+                ops.push(set_doc_meta_field(
+                    doc_id,
+                    "status",
+                    wire_value_from_json(&json!({ "type": "idle" }))?,
+                ));
+            }
             let ack = ns
                 .meta()
-                .batch(
-                    vec![set_doc_meta_field(
-                        doc_id,
-                        "isArchived",
-                        wire_value_from_json(&Value::Bool(archived))?,
-                    )],
-                    None,
-                )
+                .batch(ops, None)
                 .await
                 .map_err(crate::error::map_client_err)?;
-            if let Some(mid) = optional_str(&payload, "machineId") {
-                let cmd_val = json!({
-                    "v": 1,
-                    "requestedAt": runtime.clock().now_epoch_ms().as_u64(),
-                });
-                let _ack = ns
-                    .flock(machine_flock_id(&workspace_id, &MachineId(mid.to_string())))
-                    .batch(
-                        vec![flock_put(&["cmd", "archiveSession", &sid.0], &cmd_val)?],
-                        None,
-                    )
-                    .await
-                    .map_err(crate::error::map_client_err)?;
-            }
             drop(runtime.event_bus().emit(ClientEventKind::Catalog(
                 CatalogEvent::SessionListUpdated {
                     workspace_id: workspace_id.clone(),

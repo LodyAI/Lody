@@ -8,8 +8,9 @@ use flock::{
 };
 use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    LocalMachineRegistration, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LocalMachineRegistration, PortError, PortErrorKind, PortResult, SessionDocReadSnapshot,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -421,7 +422,7 @@ fn merge_flock_bundle_value_versions(
     Ok(true)
 }
 
-fn build_flock_import_request(
+pub(crate) fn build_flock_import_request(
     namespace: &str,
     room: &RoomKey,
     parsed: ExportBundle,
@@ -934,10 +935,38 @@ impl DataPlaneSyncPort for LoroEngineHub {
         mid: &str,
         id: &str,
     ) -> PortResult<Option<Value>> {
-        if mid != self.machine_id().0 || self.workspace_e2ee_state(ws).is_some() {
+        if mid != self.machine_id().0 || !self.is_ordinary_workspace(ws) {
             return Ok(None);
         }
         Ok(self.owner_read(ws, id, true)?.flatten())
+    }
+
+    fn read_private_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Option<Vec<Value>>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            return self.owner_list_agent_configs(workspace_id);
+        }
+        Ok(None)
+    }
+
+    fn read_unmigrated_private_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            return self.owner_list_unmigrated_agent_configs(workspace_id);
+        }
+        Ok(Vec::new())
     }
 
     fn read_agent_config(
@@ -946,9 +975,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
         machine_id: &str,
         config_id: &str,
     ) -> PortResult<Option<Value>> {
+        let is_ordinary = self.is_ordinary_workspace(workspace_id);
+        if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
+            return Ok(None);
+        }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.workspace_e2ee_state(workspace_id).is_none()
+            && is_ordinary
             && let Some(config) = self.owner_read(workspace_id, config_id, false)?
         {
             return Ok(config);
@@ -958,27 +991,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
         if let Some(val) =
             self.flock_get_optional(workspace_id, &machine_flock, &["agentConfig", config_id])?
             && val.is_object()
+            && val.get("needsReview").and_then(Value::as_bool) != Some(true)
         {
             return Ok(Some(val));
         }
 
-        let cancelled = self
-            .flock_get_optional(
-                workspace_id,
-                &machine_flock,
-                &["providerSetupCancellation", config_id],
-            )?
-            .is_some();
-        if !cancelled
-            && let Some(setup) = self.flock_get_optional(
-                workspace_id,
-                &machine_flock,
-                &["providerSetup", config_id],
-            )?
-            && let Some(cfg) = setup.get("config")
-            && cfg.is_object()
-        {
-            return Ok(Some(cfg.clone()));
+        if !is_ordinary {
+            return Ok(None);
         }
 
         let agent_room_id = format!("agent-{config_id}");
@@ -1001,7 +1020,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
                     map.insert(key[2].clone(), val);
                 }
             }
-            if !map.is_empty() {
+            if !map.is_empty()
+                && map.get("machineId").and_then(Value::as_str) == Some(machine_id)
+                && map.get("needsReview").and_then(Value::as_bool) != Some(true)
+            {
                 map.entry("id".to_string())
                     .or_insert_with(|| json!(config_id));
                 return Ok(Some(Value::Object(map)));
@@ -1166,6 +1188,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_pending_loro_session_turns(self, workspace_id, session_id)
     }
 
+    fn rpc_turn_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<lody_ports::RpcTurnState> {
+        crate::session_loro::rpc_turn_state(self, workspace_id, session_id, turn_id)
+    }
+
     fn read_loro_session_control(
         &self,
         workspace_id: &WorkspaceId,
@@ -1231,6 +1262,18 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::drain_machine_flock_session_commands(self, workspace_id, machine_id)
     }
 
+    fn discard_legacy_machine_flock_session_commands(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<usize> {
+        crate::session_loro::discard_legacy_machine_flock_session_commands(
+            self,
+            workspace_id,
+            machine_id,
+        )
+    }
+
     fn encode_session_presence(
         &self,
         machine_id: &str,
@@ -1264,12 +1307,57 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_loro_session_history_entries(self, workspace_id, session_id)
     }
 
+    fn read_loro_session_history_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<Option<Value>> {
+        crate::session_loro::read_loro_session_history_entry(
+            self,
+            workspace_id,
+            session_id,
+            turn_id,
+        )
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        crate::session_read::list_workspace_session_meta_fields(self, workspace_id)
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        crate::session_read::read_session_meta_fields_map(self, workspace_id, session_id)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        crate::session_read::read_session_doc_snapshot_fields(self, workspace_id, session_id)
+    }
+
     fn roost_read_raw_entries(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
     ) -> PortResult<Vec<Value>> {
         crate::session_loro::roost_read_raw_entries(self, workspace_id, session_id)
+    }
+
+    fn roost_read_raw_entry_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<lody_ports::RoostRawEntryRecord>> {
+        crate::session_loro::roost_read_raw_entry_records(self, workspace_id, session_id)
     }
 
     fn roost_append_raw_entry(
@@ -1297,6 +1385,53 @@ impl DataPlaneSyncPort for LoroEngineHub {
         entries: &[Value],
     ) -> PortResult<()> {
         crate::session_loro::roost_replace_raw_entries(self, workspace_id, session_id, entries)
+    }
+
+    fn workspace_bundle_security_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        Ok(self.workspace_security_mode(workspace_id))
+    }
+
+    fn export_workspace_bundle_rooms(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceBundleEngineExport> {
+        self.export_workspace_bundle_rooms_impl(workspace_id)
+    }
+
+    fn plan_workspace_bundle_import(
+        &self,
+        workspace_id: &WorkspaceId,
+        request: &WorkspaceBundleImportPlanRequest,
+    ) -> PortResult<WorkspaceBundleImportPlanResult> {
+        self.plan_workspace_bundle_import_impl(workspace_id, request)
+    }
+
+    fn apply_workspace_bundle_room(
+        &self,
+        workspace_id: &WorkspaceId,
+        request: &WorkspaceBundleApplyRoomRequest<'_>,
+    ) -> PortResult<()> {
+        self.apply_workspace_bundle_room_impl(workspace_id, request)
+    }
+
+    fn write_workspace_bundle_receipt(
+        &self,
+        workspace_id: &WorkspaceId,
+        source_workspace_id: &str,
+        digest: &str,
+        actor_user_id: &str,
+        imported_at: &str,
+    ) -> PortResult<()> {
+        self.write_workspace_bundle_receipt_impl(
+            workspace_id,
+            source_workspace_id,
+            digest,
+            actor_user_id,
+            imported_at,
+        )
     }
 }
 

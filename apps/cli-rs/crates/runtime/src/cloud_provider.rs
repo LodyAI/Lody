@@ -61,6 +61,79 @@ fn required<'a>(p: &'a Value, k: &str) -> PortResult<&'a str> {
         .ok_or_else(invalid)
 }
 impl DaemonRuntime {
+    pub(super) fn probe_config(
+        &self,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        cfg: AgentConfigRecord,
+        saved: Option<AgentConfigRecord>,
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let outcome = self.deps.artifacts.probe_acp_capabilities(
+            &cfg,
+            request.read_model_options,
+            on_progress,
+        )?;
+        if let Some(saved) = saved
+            && self
+                .data_plane
+                .as_ref()
+                .ok_or_else(|| PortError::capability_unavailable("provider"))?
+                .read_provider_config(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                )?
+                .map(|v| parse_agent_config_record(&request.config_id, &v))
+                .as_ref()
+                != Some(&saved)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "Provider changed during verification",
+            ));
+        }
+        if let Some(dp) = &self.data_plane {
+            if outcome.success {
+                let entry = build_acp_capability_cache_entry(
+                    &outcome,
+                    self.deps.clock.now_epoch_ms().as_u64(),
+                );
+                dp.write_acp_capabilities(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                    &entry,
+                )
+                .log_warn_if_err("runtime.write_acp_capabilities");
+                if !outcome.observed_model_config_options.is_empty() {
+                    let per_model: BTreeMap<String, Value> = outcome
+                        .observed_model_config_options
+                        .iter()
+                        .map(|(m, opts)| (m.clone(), json!(opts)))
+                        .collect();
+                    dp.write_acp_model_config_options(
+                        &request.workspace_id,
+                        &self.deps.machine_id.0,
+                        &request.config_id,
+                        &outcome.source_version,
+                        &per_model,
+                    )
+                    .log_warn_if_err("runtime.write_acp_model_config_options");
+                }
+            } else if outcome.auth_required && !outcome.auth_methods.is_empty() {
+                let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
+                dp.write_acp_auth_methods(
+                    &request.workspace_id,
+                    &self.deps.machine_id.0,
+                    &request.config_id,
+                    &methods,
+                )
+                .log_warn_if_err("runtime.write_acp_auth_methods");
+            }
+        }
+        Ok(outcome)
+    }
+
     fn checked_provider(
         &self,
         ws: &WorkspaceId,

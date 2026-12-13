@@ -34,13 +34,13 @@ pub trait AgentSessionHandle: Send + Sync {
     /// Sends a plain-text user prompt to start or continue a turn.
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()>;
 
-    /// Sends structured prompt content blocks (text and images) to start or continue a turn.
+    /// Sends structured prompt content blocks (text, images, and resource links) to start or continue a turn.
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
         let combined = blocks
             .iter()
             .filter_map(|b| match b {
                 AcpPromptBlock::Text { text } => Some(text.as_str()),
-                AcpPromptBlock::Image { .. } => None,
+                AcpPromptBlock::Image { .. } | AcpPromptBlock::ResourceLink { .. } => None,
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -55,6 +55,13 @@ pub trait AgentSessionHandle: Send + Sync {
 
     /// Requests cancellation of the currently active turn.
     fn cancel_turn(&self) -> PortResult<()>;
+
+    /// Requests cancellation of a single subagent task or V2 child session.
+    fn cancel_subagent(&self, _task_id: &str) -> PortResult<()> {
+        Err(lody_ports::PortError::capability_unavailable(
+            "subagentCancel",
+        ))
+    }
 
     /// Terminates the underlying agent process and cleans up its process group.
     fn terminate(&self) -> PortResult<()>;
@@ -91,6 +98,10 @@ impl AgentSessionHandle for StdioAcpSession {
 
     fn cancel_turn(&self) -> PortResult<()> {
         <Self as AcpSessionPort>::cancel_turn(self)
+    }
+
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        <Self as AcpSessionPort>::cancel_subagent(self, task_id)
     }
 
     fn terminate(&self) -> PortResult<()> {

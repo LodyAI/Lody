@@ -1,20 +1,20 @@
 use crate::error_map;
 use crate::history_ipc::{execute_history_read_value, execute_history_write_value};
-use crate::host::dispatch_machine_rpc_value;
 #[cfg(test)]
 use crate::host::parse_dispatch_turn_payload;
+use crate::host::{dispatch_machine_rpc_value, execute_machine_status};
 use crate::ipc::{ServerState, check_token};
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use lody_app::{
-    ErrorCode, PortError, PortErrorKind, RemoteE2eeRpcEnvelope, SessionId, VerifiedPrincipal,
-    WorkspaceId,
+    ErrorCode, PortError, PortErrorKind, PortResult, RemoteE2eeRpcEnvelope, SessionId, UserId,
+    VerifiedPrincipal, WorkspaceId,
 };
-use lody_wire::LocalMachineRpcOkResponse;
 #[cfg(test)]
 use lody_wire::SessionDispatchTurnResponse;
+use lody_wire::{LocalMachineRpcErrResponse, LocalMachineRpcOkResponse};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -46,6 +46,74 @@ fn rpc_port_err(err: &PortError) -> axum::response::Response {
     error_map::http_json_error(err)
 }
 
+fn parse_optional_nonempty_str(obj: &Value, key: &str) -> PortResult<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("{key} must not be empty"),
+                ));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+        Some(_) => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("{key} must be a string"),
+        )),
+    }
+}
+
+fn rpc_err_200(error: impl Into<String>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        Json(LocalMachineRpcErrResponse {
+            ok: false,
+            error: error.into(),
+            code: None,
+            data: None,
+        }),
+    )
+        .into_response()
+}
+
+fn validate_local_project_control_params(
+    params: &Value,
+    owner_session_id: Option<&str>,
+) -> PortResult<()> {
+    if owner_session_id.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "ownerSessionId cannot invoke local-project/control",
+        ));
+    }
+    let Some(req_obj) = params.get("request").and_then(Value::as_object) else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "missing params.request",
+        ));
+    };
+    match req_obj.get("type").and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Ok(()),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "missing params.request.type",
+        )),
+    }
+}
+
+fn require_nonempty_param(params: &Value, key: &str) -> PortResult<()> {
+    match params.get(key).and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => Ok(()),
+        _ => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("missing params.{key}"),
+        )),
+    }
+}
+
 pub(crate) async fn handle_machine_rpc(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -54,59 +122,91 @@ pub(crate) async fn handle_machine_rpc(
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
     }
-    let req_machine = payload
-        .get("machineId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if !req_machine.is_empty() && req_machine != st.machine_id {
-        return rpc_port_err(&PortError::with_code(
-            ErrorCode::MachineIdMismatch,
-            "machine_id_mismatch",
-        ));
-    }
-    let method = payload
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if method.is_empty() {
+    if !payload.is_object() {
         return rpc_port_err(&PortError::new(
             PortErrorKind::InvalidInput,
-            "missing method",
+            "request body must be a JSON object",
         ));
     }
-    let ws_str = payload
-        .get("workspaceId")
+    match parse_optional_nonempty_str(&payload, "machineId") {
+        Ok(Some(req_machine)) if req_machine != st.machine_id => {
+            return rpc_port_err(&PortError::with_code(
+                ErrorCode::MachineIdMismatch,
+                "machine_id_mismatch",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) => return rpc_port_err(&err),
+    }
+    let method = match parse_optional_nonempty_str(&payload, "method") {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return rpc_port_err(&PortError::new(
+                PortErrorKind::InvalidInput,
+                "missing method",
+            ));
+        }
+        Err(err) => return rpc_port_err(&err),
+    };
+    let explicit_workspace_id = match parse_optional_nonempty_str(&payload, "workspaceId") {
+        Ok(ws) => ws,
+        Err(err) => return rpc_port_err(&err),
+    };
+    let owner_session_id = match parse_optional_nonempty_str(&payload, "ownerSessionId") {
+        Ok(sid) => sid,
+        Err(err) => return rpc_port_err(&err),
+    };
+    let params = match payload.get("params") {
+        None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return rpc_port_err(&PortError::new(
+                PortErrorKind::InvalidInput,
+                "params must be a JSON object",
+            ));
+        }
+    };
+    let workspace_id = WorkspaceId(explicit_workspace_id.unwrap_or_else(|| "local".to_string()));
+    let user_id = params
+        .get("userId")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("local");
-    let workspace_id = WorkspaceId(ws_str.to_string());
-    let params = payload
-        .get("params")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        .map(|s| UserId(s.to_string()))
+        .or_else(|| Some(UserId(st.local_user_id.clone())));
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: None,
+        account_id: user_id,
     };
 
-    match method {
+    match method.as_str() {
+        "machine/status" => {
+            match execute_machine_status(
+                Arc::clone(&st.service),
+                &st.machine_id,
+                caller,
+                &params,
+                Some((&st.data_dir, &st.version)),
+            )
+            .await
+            {
+                Ok(val) => rpc_ok(val),
+                Err(err) => rpc_port_err(&err),
+            }
+        }
         "session/live-status"
         | "session/dispatch-turn"
         | "session/cancel"
         | "session/steer"
         | "machine/ping"
-        | "machine/status"
         | "machine/acp-binary-status" => {
             match dispatch_machine_rpc_value(
                 Arc::clone(&st.service),
                 &st.machine_id,
                 caller,
                 workspace_id,
-                method,
-                None,
+                &method,
+                owner_session_id.as_deref(),
                 &params,
             )
             .await
@@ -115,6 +215,40 @@ pub(crate) async fn handle_machine_rpc(
                 Err(err) => rpc_port_err(&err),
             }
         }
+        // Unencrypted local `/machine-rpc` mirrors TS `dispatchLocalMachineRpc`:
+        // encrypted-ingress-only operations return `200 { ok: false, error: "e2ee_feature_unavailable" }`.
+        "local-project/control" => {
+            if let Err(err) =
+                validate_local_project_control_params(&params, owner_session_id.as_deref())
+            {
+                return rpc_port_err(&err);
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "session/withdraw-input" => {
+            for key in ["sessionId", "userTurnId", "requesterSessionId", "userId"] {
+                if let Err(err) = require_nonempty_param(&params, key) {
+                    return rpc_port_err(&err);
+                }
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "machine/acp-binary-install" => {
+            if let Err(err) = require_nonempty_param(&params, "agentType") {
+                return rpc_port_err(&err);
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "machine/provider-rate-limits-refresh" => {
+            if let Err(err) = require_nonempty_param(&params, "configId") {
+                return rpc_port_err(&err);
+            }
+            rpc_err_200("e2ee_feature_unavailable")
+        }
+        "machine/acp-interaction" => rpc_err_200("e2ee_feature_unavailable"),
+        "machine/resolve-fork-claim" | "machine/list-fork-conflicts" => rpc_err_200(format!(
+            "{method} requires an encrypted workspace RPC channel"
+        )),
         "session/history-read" => {
             let sid_str = params
                 .get("sessionId")
@@ -218,6 +352,7 @@ mod tests {
             "userId": "u-1",
             "inputConfig": {
                 "prompt": "hi",
+                "agentConfigId": "  cfg-claude-1  ",
                 "cliType": "builtin",
                 "agentType": "claude",
                 "modelId": "sonnet",
@@ -228,8 +363,21 @@ mod tests {
         assert_eq!(sid, "s-1");
         assert_eq!(turn.turn_id, "t-1");
         assert_eq!(turn.prompt, "hi");
+        assert_eq!(turn.agent_config_id.as_deref(), Some("cfg-claude-1"));
         assert_eq!(turn.model_id.as_deref(), Some("sonnet"));
         assert_eq!(turn.mcp_server_ids, ["docs", "search"]);
+
+        let blank_cfg_payload = json!({
+            "sessionId": "s-1",
+            "userTurnId": "t-2",
+            "inputConfig": {
+                "prompt": "hi",
+                "agentConfigId": "   "
+            }
+        });
+        let (_, blank_turn) =
+            parse_dispatch_turn_payload(&blank_cfg_payload).expect("parse blank agentConfigId");
+        assert_eq!(blank_turn.agent_config_id, None);
 
         let resp = SessionDispatchTurnResponse::with_disposition("s-1", "t-1", "accepted");
         let val = serde_json::to_value(&resp).expect("serialize response");

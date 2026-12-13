@@ -13,6 +13,11 @@ use lody_ports::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[path = "assumptions/agent_switch_handover.rs"]
+mod agent_switch_handover;
+#[path = "assumptions/ts_schedules.rs"]
+mod ts_schedules;
+
 #[test]
 fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_schedules() {
     let temp = tempfile::tempdir().unwrap();
@@ -1500,6 +1505,425 @@ fn open_dir_isolates_loro_from_existing_legacy_loro_repo() {
 }
 
 #[test]
+fn repo_client_reads_ts_pull_requests_with_links_and_lifecycle_and_writes_pull_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_pr_compat".to_string());
+    let ws = WorkspaceId("local".to_string());
+    let sid_ts = SessionId("sess_ts_prs".to_string());
+    let sid_legacy = SessionId("sess_legacy_prs".to_string());
+    let meta_room = loro_repo_engine::RoomKey::meta();
+
+    let pr1 = "https://github.com/LodyAI/Lody/pull/101";
+    let pr2 = "https://github.com/LodyAI/Lody/pull/102";
+    let pr1_key = "https://github.com/lodyai/lody/pull/101";
+    let pr2_key = "https://github.com/lodyai/lody/pull/102";
+
+    {
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let engine = RepoEngineClient::new(Arc::clone(&hub));
+        hub.ensure_room(&ws, &meta_room, Default::default())
+            .unwrap();
+
+        // Seed TS-shaped session meta using `pullRequests`, `prLink:*`, and `prLifecycle:*`.
+        let ts_room = format!("session-{}", sid_ts.0);
+        hub.flock_put(&ws, &meta_room, &["e", &ts_room], &json!(true))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, "machineId"],
+            &json!(mid.0),
+        )
+        .unwrap();
+        hub.flock_put(&ws, &meta_room, &["m", &ts_room, "userId"], &json!("u_ts"))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, "pullRequests"],
+            &json!([
+                { "url": pr1, "status": "open", "number": 101 },
+                { "url": pr2, "status": "open" }
+            ]),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, &format!("prLink:{pr2_key}")],
+            &json!({ "k": "u", "o": "u", "t": 200 }),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, &format!("prLifecycle:webhook:{pr1_key}")],
+            &json!({ "s": "open", "u": 100 }),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &ts_room, &format!("prLifecycle:machine:{pr1_key}")],
+            &json!({ "s": "merged", "u": 300 }),
+        )
+        .unwrap();
+
+        // Seed legacy Rust-only session meta with `linkedPullRequests`.
+        let legacy_room = format!("session-{}", sid_legacy.0);
+        hub.flock_put(&ws, &meta_room, &["e", &legacy_room], &json!(true))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &legacy_room, "machineId"],
+            &json!(mid.0),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &legacy_room, "userId"],
+            &json!("u_legacy"),
+        )
+        .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &legacy_room, "linkedPullRequests"],
+            &json!([{ "url": pr2, "status": "closed" }]),
+        )
+        .unwrap();
+
+        let ts_snap = engine
+            .read_session_meta(&ws, &sid_ts)
+            .unwrap()
+            .expect("ts meta exists");
+        assert_eq!(
+            ts_snap.linked_pull_requests,
+            vec![SessionPullRequestLink {
+                url: pr1.to_string(),
+                status: "merged".to_string(),
+            }],
+            "must read TS pullRequests, filter unlinked pr2, and apply newer prLifecycle status"
+        );
+
+        let legacy_snap = engine
+            .read_session_meta(&ws, &sid_legacy)
+            .unwrap()
+            .expect("legacy meta exists");
+        assert_eq!(
+            legacy_snap.linked_pull_requests,
+            vec![SessionPullRequestLink {
+                url: pr2.to_string(),
+                status: "closed".to_string(),
+            }]
+        );
+
+        // Updating session meta (e.g., set_message_queue_paused) must preserve & write `pullRequests`.
+        engine.set_message_queue_paused(&ws, &sid_ts, true).unwrap();
+    }
+
+    let hub2 = LoroEngineHub::open_dir(&data_dir, mid).unwrap();
+    let engine2 = RepoEngineClient::new(Arc::clone(&hub2));
+    let raw_prs = hub2
+        .flock_get_optional(
+            &ws,
+            &meta_room,
+            &["m", &format!("session-{}", sid_ts.0), "pullRequests"],
+        )
+        .unwrap()
+        .expect("pullRequests key must be persisted for TS compatibility");
+    assert_eq!(raw_prs, json!([{ "url": pr1, "status": "merged" }]));
+    let reopened = engine2
+        .read_session_meta(&ws, &sid_ts)
+        .unwrap()
+        .expect("reopened ts meta");
+    assert!(reopened.queue_paused);
+    assert_eq!(reopened.linked_pull_requests.len(), 1);
+    assert_eq!(reopened.linked_pull_requests[0].url, pr1);
+    assert_eq!(reopened.linked_pull_requests[0].status, "merged");
+}
+
+#[test]
+fn pending_loro_turns_and_promoted_queue_preserve_agent_config_id() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let hub = LoroEngineHub::open_dir(temp.path().join("data"), MachineId("m_cfg_id".to_string()))
+        .expect("open hub");
+    let ws = WorkspaceId("ws_cfg_id".to_string());
+
+    // 1. Loro session doc history + mq promotion.
+    let sid_loro = "s_cfg_loro";
+    let doc = loro::LoroDoc::new();
+    let history = doc.get_list("history");
+    for (tid, cfg_val) in [
+        ("t_explicit", Some("  cfg-b  ")),
+        ("t_blank", Some("   ")),
+        ("t_omitted", None),
+    ] {
+        let u = history.push_container(loro::LoroMap::new()).unwrap();
+        u.insert("id", tid).unwrap();
+        u.insert("role", "user").unwrap();
+        u.insert("status", "pending").unwrap();
+        let cfg = u
+            .insert_container("inputConfig", loro::LoroMap::new())
+            .unwrap();
+        cfg.insert("prompt", tid).unwrap();
+        if let Some(val) = cfg_val {
+            cfg.insert("agentConfigId", val).unwrap();
+        }
+    }
+    let mq = doc.get_movable_list("mq");
+    let mq_item = mq.push_container(loro::LoroMap::new()).unwrap();
+    mq_item.insert("userTurnId", "t_mq").unwrap();
+    mq_item.insert("task", "from queue").unwrap();
+    let mq_cfg = mq_item
+        .insert_container("acpSessionConfig", loro::LoroMap::new())
+        .unwrap();
+    mq_cfg.insert("prompt", "from queue").unwrap();
+    mq_cfg.insert("agentConfigId", "cfg-mq").unwrap();
+    doc.commit();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_loro}"),
+        },
+        DataPlaneDelta::DocUpdate {
+            data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).unwrap()),
+        },
+    )
+    .expect("seed loro doc");
+
+    let pending = hub
+        .read_pending_loro_session_turns(&ws, sid_loro)
+        .expect("read pending loro turns");
+    let by_id: std::collections::BTreeMap<_, _> = pending
+        .into_iter()
+        .map(|t| (t.turn_id.clone(), t.agent_config_id))
+        .collect();
+    assert_eq!(by_id["t_explicit"].as_deref(), Some("cfg-b"));
+    assert_eq!(by_id["t_blank"], None);
+    assert_eq!(by_id["t_omitted"], None);
+
+    let promoted_id = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid_loro,
+            false,
+            &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                new_turn_id: "fallback".to_string(),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                now_ms: Some(1_767_225_600_000),
+            },
+        )
+        .expect("promote loro mq");
+    assert_eq!(promoted_id.as_deref(), Some("t_mq"));
+    let pending_after = hub
+        .read_pending_loro_session_turns(&ws, sid_loro)
+        .expect("read pending after loro promote");
+    let mq_turn = pending_after
+        .iter()
+        .find(|t| t.turn_id == "t_mq")
+        .expect("promoted loro turn");
+    assert_eq!(mq_turn.agent_config_id.as_deref(), Some("cfg-mq"));
+
+    // 2. Roost session entries + mq promotion.
+    let sid_roost = "s_cfg_roost";
+    let meta_room_id = format!("session-{sid_roost}");
+    let mut meta_flock = flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").unwrap();
+    meta_flock
+        .put(vec![json!("e"), json!(&meta_room_id)], json!(true), None)
+        .unwrap();
+    meta_flock
+        .put(
+            vec![json!("m"), json!(&meta_room_id), json!("historyBackend")],
+            json!("roost"),
+            None,
+        )
+        .unwrap();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::Meta,
+        DataPlaneDelta::FlockJson {
+            bundle: serde_json::to_value(meta_flock.export_json(None, None, None)).unwrap(),
+        },
+    )
+    .expect("set roost meta");
+    hub.roost_upsert_raw_entry(
+        &ws,
+        sid_roost,
+        &json!({
+            "id": "r_explicit",
+            "role": "user",
+            "status": "pending",
+            "inputConfig": { "prompt": "hi", "agentConfigId": "  cfg-roost-b  " }
+        }),
+    )
+    .expect("seed roost turn");
+    let roost_pending = hub
+        .read_pending_loro_session_turns(&ws, sid_roost)
+        .expect("read roost pending turns");
+    assert_eq!(roost_pending.len(), 1);
+    assert_eq!(
+        roost_pending[0].agent_config_id.as_deref(),
+        Some("cfg-roost-b")
+    );
+}
+
+#[test]
+fn legacy_machine_flock_session_commands_are_discarded_without_archiving_or_deleting() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, SessionId, SessionRunStatus};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("lw_stale_cmd_test".to_string());
+    let mid = MachineId("m_stale_cmd".to_string());
+    let hub = Arc::new(LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap());
+    let repo = RepoEngineClient::new(Arc::clone(&hub));
+
+    let sid_active = "sess-active-1";
+    let sid_restored = "sess-restored-2";
+
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid_active,
+        &BTreeMap::from([
+            ("id".to_string(), json!(sid_active)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("isArchived".to_string(), json!(false)),
+            ("status".to_string(), json!({ "type": "idle" })),
+        ]),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &loro_repo_engine::RoomKey::meta(),
+        &["e", &format!("session-{sid_active}")],
+        &json!(true),
+    )
+    .unwrap();
+
+    // Restored session whose legacy status field still says "archived" while isArchived is false.
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid_restored,
+        &BTreeMap::from([
+            ("id".to_string(), json!(sid_restored)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("isArchived".to_string(), json!(false)),
+            ("status".to_string(), json!({ "type": "archived" })),
+        ]),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &loro_repo_engine::RoomKey::meta(),
+        &["e", &format!("session-{sid_restored}")],
+        &json!(true),
+    )
+    .unwrap();
+
+    // Seed stale machine flock commands and legacy machine meta queues.
+    let mf_room = loro_repo_engine::RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
+    let meta_room = loro_repo_engine::RoomKey::meta();
+    let machine_room_id = format!("machine-{}", mid.0);
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["cmd", "archiveSession", sid_active],
+        &json!({ "v": 1, "requestedAt": 100 }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &mf_room,
+        &["cmd", "deleteSession", sid_restored],
+        &json!({ "v": 1, "requestedAt": 100 }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &machine_room_id, "needToArchiveSessions"],
+        &json!({ (sid_active): true }),
+    )
+    .unwrap();
+    hub.flock_put(
+        &ws,
+        &meta_room,
+        &["m", &machine_room_id, "needToDeleteSessions"],
+        &json!({ (sid_restored): true }),
+    )
+    .unwrap();
+
+    let cmds = hub
+        .drain_machine_flock_session_commands(&ws, &mid.0)
+        .unwrap();
+    assert!(
+        cmds.is_empty(),
+        "legacy archiveSession/deleteSession commands must not emit execution commands"
+    );
+
+    // Neither active nor restored session is archived or deleted.
+    let active_info = hub
+        .read_session_meta_entry(&ws, sid_active)
+        .unwrap()
+        .expect("active session must still exist");
+    assert!(!active_info.is_archived);
+    let restored_info = hub
+        .read_session_meta_entry(&ws, sid_restored)
+        .unwrap()
+        .expect("restored session must still exist");
+    assert!(!restored_info.is_archived);
+
+    let restored_snapshot = repo
+        .read_session_meta(&ws, &SessionId(sid_restored.to_string()))
+        .unwrap()
+        .expect("restored snapshot present");
+    assert_eq!(restored_snapshot.status, SessionRunStatus::Idle);
+
+    // Legacy flock command rows and legacy machine meta queues were discarded.
+    let mf_room_dp = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    assert_eq!(
+        hub.flock_get_value(&ws, &mf_room_dp, &["cmd", "archiveSession", sid_active])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.flock_get_value(&ws, &mf_room_dp, &["cmd", "deleteSession", sid_restored])
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        hub.flock_get_optional(
+            &ws,
+            &meta_room,
+            &["m", &machine_room_id, "needToArchiveSessions"]
+        )
+        .unwrap(),
+        Some(json!({}))
+    );
+    assert_eq!(
+        hub.flock_get_optional(
+            &ws,
+            &meta_room,
+            &["m", &machine_room_id, "needToDeleteSessions"]
+        )
+        .unwrap(),
+        Some(json!({}))
+    );
+}
+
+#[test]
 fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
     use lody_ports::DataPlaneSyncPort;
     use loro_repo_engine::RoomKey;
@@ -1646,3 +2070,145 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
         json!([])
     );
 }
+
+#[test]
+fn upsert_system_notice_persists_inside_turn_slice_dedups_and_survives_reopen() {
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation};
+    use loro::{ExportMode, LoroDoc, LoroList, LoroMap};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("lw_sys_notice".to_string());
+    let mid = MachineId("m_sys_notice".to_string());
+    let sid = "s_sys_notice";
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+
+    let doc = LoroDoc::new();
+    let history = doc.get_list("history");
+    for (tid, prompt) in [("u1", "first failed"), ("u2", "later turn")] {
+        let m = history.push_container(LoroMap::new()).unwrap();
+        m.insert("id", tid).unwrap();
+        m.insert("role", "user").unwrap();
+        m.insert("status", "pending").unwrap();
+        m.insert("read", false).unwrap();
+        m.insert("timestamp", "2026-12-12T10:00:00.000Z").unwrap();
+        m.insert_container("fileDiff", LoroList::new()).unwrap();
+        let items = m.insert_container("items", LoroList::new()).unwrap();
+        let item = items.push_container(LoroMap::new()).unwrap();
+        item.insert("type", "text").unwrap();
+        item.insert("text", prompt).unwrap();
+    }
+    doc.commit();
+    hub.import_room_delta(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+        DataPlaneDelta::DocUpdate {
+            data_base64: base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                doc.export(ExportMode::Snapshot).unwrap(),
+            ),
+        },
+    )
+    .unwrap();
+
+    let first_write = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertTurnSystemNotice {
+                notice_id: "agent-config-resolution-failed-u1".to_string(),
+                user_turn_id: Some("u1".to_string()),
+                timestamp: "2026-12-12T10:00:01.000Z".to_string(),
+                name: "chat_failed".to_string(),
+                meta: json!({
+                    "reason": "turn_pre_prompt_failed",
+                    "message": "Agent configuration could not be resolved; this turn was not started.",
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        first_write.as_deref(),
+        Some("agent-config-resolution-failed-u1")
+    );
+
+    // Same notice_id or second notice_id for the same turn must not duplicate.
+    let dup_same_id = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertTurnSystemNotice {
+                notice_id: "agent-config-resolution-failed-u1".to_string(),
+                user_turn_id: Some("u1".to_string()),
+                timestamp: "2026-12-12T10:00:02.000Z".to_string(),
+                name: "chat_failed".to_string(),
+                meta: json!({ "reason": "turn_pre_prompt_failed", "message": "dup1" }),
+            },
+        )
+        .unwrap();
+    assert_eq!(dup_same_id, None);
+    let dup_same_turn = hub
+        .mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertTurnSystemNotice {
+                notice_id: "second-notice-u1".to_string(),
+                user_turn_id: Some("u1".to_string()),
+                timestamp: "2026-12-12T10:00:03.000Z".to_string(),
+                name: "chat_failed".to_string(),
+                meta: json!({ "reason": "turn_pre_prompt_failed", "message": "dup2" }),
+            },
+        )
+        .unwrap();
+    assert_eq!(dup_same_turn, None);
+
+    // Finishing an absent assistant must remain a no-op (never create fake assistant row).
+    hub.mutate_loro_session_doc(
+        &ws,
+        sid,
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "assistant-u1".to_string(),
+            ended_at: 1_765_000_000_000,
+            error_text: Some("no assistant".to_string()),
+        },
+    )
+    .unwrap();
+
+    drop(hub);
+    let reopened = LoroEngineHub::open_dir(temp.path(), mid).unwrap();
+    let entries = reopened
+        .read_loro_session_history_entries(&ws, sid)
+        .unwrap();
+    let ids: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["u1", "agent-config-resolution-failed-u1", "u2"],
+        "system notice must sit inside u1 slice before u2 and survive reopen"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.get("role").and_then(Value::as_str) == Some("assistant")),
+        "no fake assistant entry may be created"
+    );
+    assert_eq!(entries[1]["role"], "system");
+    assert_eq!(entries[1]["userTurnId"], "u1");
+    assert_eq!(entries[1]["fileDiff"], json!([]));
+    assert_eq!(entries[1]["items"][0]["type"], "system_notice");
+    assert_eq!(entries[1]["items"][0]["name"], "chat_failed");
+    assert_eq!(
+        entries[1]["items"][0]["meta"]["reason"],
+        "turn_pre_prompt_failed"
+    );
+}
+
+#[path = "assumptions/agent_store.rs"]
+mod agent_store;

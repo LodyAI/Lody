@@ -267,7 +267,7 @@ pub(crate) struct ServerState {
     pub(crate) local_user_id: String,
     pub(crate) data_dir: PathBuf,
     pub(crate) home_dir: String,
-    version: String,
+    pub(crate) version: String,
     pub(crate) token: String,
     pub(crate) shutdown: CancellationToken,
     pub(crate) task_tracker: TaskTracker,
@@ -513,6 +513,35 @@ async fn handle_probe_state(
     headers: HeaderMap,
 ) -> Result<Json<lody_wire::DaemonStateResponse>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
+    let service = Arc::clone(&st.service);
+    let mounts = tokio::task::spawn_blocking(move || {
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: Some(std::process::id()),
+            account_id: None,
+        };
+        service.query(&caller, AppQuery::ListAttachedWorkspaces)
+    })
+    .await;
+    let updated_at_ms = st.service.clock().now_epoch_ms().as_u64();
+    let (mounted_workspaces, issues) = match mounts {
+        Ok(Ok(AppResponse::AttachedWorkspacesListed { workspaces })) => (
+            Some(workspaces.into_iter().map(|ws| ws.workspace_id.0).collect()),
+            Vec::new(),
+        ),
+        _ => (
+            None,
+            vec![json!({
+                "id": "workspace_mount_count_unavailable",
+                "code": "workspace_mount_count_unavailable",
+                "severity": "warning",
+                "recoverable": true,
+                "message": "The daemon could not read its workspace mounts.",
+                "firstSeenAtMs": updated_at_ms,
+                "lastSeenAtMs": updated_at_ms,
+                "count": 1,
+            })],
+        ),
+    };
     Ok(Json(lody_wire::DaemonStateResponse {
         schema_version: 1,
         phase: "running".to_string(),
@@ -520,8 +549,9 @@ async fn handle_probe_state(
         machine_id: st.machine_id.clone(),
         user_id: st.local_user_id.clone(),
         pid: std::process::id(),
-        updated_at_ms: st.service.clock().now_epoch_ms().as_u64(),
-        issues: Vec::new(),
+        updated_at_ms,
+        mounted_workspaces,
+        issues,
         protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
     }))
 }
@@ -682,59 +712,29 @@ async fn handle_session_control(
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| WorkspaceId(s.to_string()))
                 .unwrap_or_else(|| WorkspaceId("*".to_string()));
-            let turn_id_str = payload
-                .get("userTurnId")
-                .and_then(Value::as_str)
-                .unwrap_or("turn-steer")
-                .to_string();
-            let prompt = payload
-                .get("prompt")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    payload
-                        .pointer("/inputConfig/prompt")
-                        .and_then(Value::as_str)
-                })
-                .unwrap_or("")
-                .to_string();
-            let cmd = AppCommand::SteerTurn {
-                workspace_id: steer_ws,
-                session_id,
-                turn_id: TurnId(turn_id_str.clone()),
-                prompt,
-            };
-            let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
-            match res {
-                Ok(Ok(lody_app::AppResponse::TurnSteered { verdict, .. })) => session_control_ok(
-                    &headers,
-                    &[steer_response_value(
-                        session_id_str,
-                        turn_id_str,
-                        Ok(verdict),
-                    )],
-                ),
-                Ok(Ok(_)) => session_control_err(&headers, "unexpected steer response"),
-                Ok(Err(e)) if e.kind == lody_ports::PortErrorKind::Conflict => session_control_ok(
-                    &headers,
-                    &[steer_response_value(
-                        session_id_str,
-                        turn_id_str,
-                        Err(("rejected", e.message)),
-                    )],
-                ),
-                Ok(Err(e)) => session_control_port_err(&headers, &e),
-                Err(e) => session_control_err(&headers, &e.to_string()),
+            match crate::host::execute_session_steer(service, caller, steer_ws, None, &payload)
+                .await
+            {
+                Ok(val) => session_control_ok(&headers, &[val]),
+                Err(e) => session_control_port_err(&headers, &e),
             }
         }
         "session/cancel" => {
-            let pause_inbox = payload
-                .get("pauseInbox")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            if session_id_str.trim().is_empty() {
+                return session_control_err(&headers, "missing sessionId");
+            }
+            let parsed = match crate::host::parse_cancel_session_params(&payload) {
+                Ok(p) => p,
+                Err(e) => return session_control_port_err(&headers, &e),
+            };
+            let is_subagent = parsed.subagent_task_id.is_some();
             let cmd = AppCommand::CancelSession {
                 workspace_id,
                 session_id,
-                pause_inbox,
+                turn_id: parsed.turn_id,
+                subagent_task_id: parsed.subagent_task_id,
+                cancel_id: parsed.cancel_id,
+                pause_inbox: parsed.pause_inbox,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
@@ -746,6 +746,26 @@ async fn handle_session_control(
                         "success": true
                     })],
                 ),
+                Ok(Err(e))
+                    if is_subagent
+                        && matches!(
+                            e.kind,
+                            lody_ports::PortErrorKind::Conflict
+                                | lody_ports::PortErrorKind::NotFound
+                                | lody_ports::PortErrorKind::Unavailable
+                                | lody_ports::PortErrorKind::CapabilityUnavailable
+                        ) =>
+                {
+                    session_control_ok(
+                        &headers,
+                        &[json!({
+                            "type": "session/cancel_response",
+                            "sessionId": session_id_str,
+                            "success": false,
+                            "error": e.message
+                        })],
+                    )
+                }
                 Ok(Err(e)) => session_control_port_err(&headers, &e),
                 Err(e) => session_control_err(&headers, &e.to_string()),
             }
@@ -938,7 +958,21 @@ async fn handle_session_control(
         "session/preview-revoke" => {
             crate::preview_ipc::handle_preview_revoke(&headers, session_id).await
         }
-        "machine/ping" | "machine/status" | "machine/acp-binary-status" => {
+        "machine/status" => {
+            match crate::host::execute_machine_status(
+                service,
+                &st.machine_id,
+                caller,
+                &payload,
+                Some((&st.data_dir, &st.version)),
+            )
+            .await
+            {
+                Ok(val) => session_control_ok(&headers, &[val]),
+                Err(err) => session_control_port_err(&headers, &err),
+            }
+        }
+        "machine/ping" | "machine/acp-binary-status" => {
             match crate::host::dispatch_machine_rpc_value(
                 Arc::clone(&st.service),
                 &st.machine_id,
@@ -2714,13 +2748,13 @@ struct SteerResponsePayload {
 pub(crate) fn steer_response_value(
     session_id: String,
     user_turn_id: String,
-    outcome: Result<lody_ports::SteerVerdict, (&'static str, String)>,
+    outcome: Result<lody_ports::SteerVerdict, (&'static str, Option<String>)>,
 ) -> Value {
     let (applied, disposition, error) = match outcome {
         Ok(lody_ports::SteerVerdict::Applied) => (true, "applied", None),
-        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "not_applied", None),
-        Ok(lody_ports::SteerVerdict::Unknown) => (false, "unknown", None),
-        Err((disp, msg)) => (false, disp, Some(msg)),
+        Ok(lody_ports::SteerVerdict::NotApplied) => (false, "no-active-turn", None),
+        Ok(lody_ports::SteerVerdict::Unknown) => (false, "delivery-unknown", None),
+        Err((disp, msg)) => (false, disp, msg),
     };
     serde_json::to_value(SteerResponsePayload {
         kind: "session/steer_response",

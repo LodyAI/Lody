@@ -214,15 +214,25 @@ impl ControlledDataPlane {
                 agent_config_id: None,
                 cli_type: "builtin".to_string(),
                 agent_type: "ok".to_string(),
+                project_kind: None,
                 local_project_id: None,
                 local_project_path: None,
+                use_worktree: false,
+                is_worktree: false,
+                project_branch: None,
+                base_branch: None,
+                branch_name: None,
+                parent_session_id: None,
+                repo_full_name: None,
                 acp_session_id: None,
                 history_backend: None,
                 message_queue_updated_at: None,
                 latest_user_msg_id: None,
                 last_handled_user_msg_id: None,
+                processing_user_msg_id: None,
                 last_canceled_turn: None,
                 is_archived: false,
+                is_deleted: false,
             },
         );
     }
@@ -341,6 +351,21 @@ impl DataPlaneSyncPort for ControlledDataPlane {
         Ok(None)
     }
 
+    fn read_agent_config(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(self
+            .agent_configs
+            .lock()
+            .expect("agent configs")
+            .get(&(ws.0.clone(), machine_id.to_string()))
+            .filter(|cfg| cfg.get("id").and_then(Value::as_str) == Some(config_id))
+            .cloned())
+    }
+
     fn list_machine_sessions_needing_dispatch(
         &self,
         ws: &WorkspaceId,
@@ -398,7 +423,8 @@ impl DataPlaneSyncPort for ControlledDataPlane {
                 .unwrap_or("")
                 .to_string();
             out.push(LoroPendingUserTurn {
-                mcp_server_ids: Vec::new(),
+                mcp_server_ids: lody_ports::read_turn_mcp_server_ids(e.get("inputConfig")),
+                agent_config_id: lody_ports::read_turn_agent_config_id(e.get("inputConfig")),
                 turn_id: turn_id.to_string(),
                 user_id: e.get("userId").and_then(Value::as_str).map(String::from),
                 prompt,
@@ -777,6 +803,9 @@ async fn l01_loro_cancel_during_prepare_new_agent_settles_to_idle_and_allows_nex
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: SessionId(sid.to_string()),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         ),
@@ -1003,6 +1032,9 @@ async fn l03_loro_detach_agent_never_reuses_timed_out_agent_and_discards_stale_e
                 AppCommand::CancelSession {
                     workspace_id: ws_c,
                     session_id: SessionId(sid.to_string()),
+                    turn_id: None,
+                    subagent_task_id: None,
+                    cancel_id: None,
                     pause_inbox: false,
                 },
             )
@@ -1127,6 +1159,9 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         )
@@ -1147,6 +1182,9 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
             AppCommand::CancelSession {
                 workspace_id: ws.clone(),
                 session_id: sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+                cancel_id: None,
                 pause_inbox: false,
             },
         )

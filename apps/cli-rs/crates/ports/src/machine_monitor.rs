@@ -3,6 +3,7 @@
 use crate::effects::encode_uri_component;
 use crate::error::PortResult;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 pub const LODY_MACHINE_MONITOR_STATE_TTL_MS: i64 = 30_000;
 pub const LODY_MACHINE_MONITOR_UNIX_SAMPLE_MS: u64 = 2_000;
@@ -82,8 +83,88 @@ pub struct MachineMonitorObserverState {
     pub force_sample_at_ms: Option<u64>,
 }
 
+/// Host compute and memory snapshot returned by `machine/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineResourceInfo {
+    #[serde(rename = "totalMemoryGB")]
+    pub total_memory_gb: f64,
+    #[serde(rename = "usedMemoryGB")]
+    pub used_memory_gb: f64,
+    #[serde(rename = "freeMemoryGB")]
+    pub free_memory_gb: f64,
+    pub total_cpus: u32,
+    pub cpu_usage_percent: f64,
+}
+
+/// Volume capacity snapshot for the Lody data directory returned when `includeDisk` is requested.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineDiskInfo {
+    #[serde(rename = "totalGB")]
+    pub total_gb: f64,
+    #[serde(rename = "freeGB")]
+    pub free_gb: f64,
+    pub used_percent: f64,
+}
+
+/// Honest remote restart/upgrade capability reported by this host process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineLifecycleCapability {
+    pub launch_mode: String,
+    pub can_remote_restart: bool,
+    pub can_remote_upgrade: bool,
+    pub reason: Option<String>,
+}
+
+impl MachineLifecycleCapability {
+    /// Constructs a non-remote-manageable capability descriptor for the given launch mode.
+    pub fn unsupported_for_mode(launch_mode: &str) -> Self {
+        let mode = match launch_mode {
+            "daemon" | "foreground" | "electron" => launch_mode,
+            _ => "unknown",
+        };
+        let reason = match mode {
+            "electron" => "electron",
+            "foreground" => "not_daemon",
+            _ => "unsupported_install",
+        };
+        Self {
+            launch_mode: mode.to_string(),
+            can_remote_restart: false,
+            can_remote_upgrade: false,
+            reason: Some(reason.to_string()),
+        }
+    }
+}
+
+/// Live machine status snapshot sampled for `machine/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineStatusSnapshot {
+    pub resources: Option<MachineResourceInfo>,
+    pub disk: Option<MachineDiskInfo>,
+    pub lifecycle: MachineLifecycleCapability,
+}
+
 pub trait MachineMonitorSampler: Send + Sync {
     fn sample(&self) -> PortResult<MachineMonitorSnapshot>;
+
+    /// Samples host resources, optional data-dir volume usage, and lifecycle capabilities.
+    fn sample_machine_status(
+        &self,
+        _data_dir: Option<&Path>,
+        _include_disk: bool,
+        launch_mode: &str,
+    ) -> PortResult<MachineStatusSnapshot> {
+        Ok(MachineStatusSnapshot {
+            resources: None,
+            disk: None,
+            lifecycle: MachineLifecycleCapability::unsupported_for_mode(launch_mode),
+        })
+    }
+
     /// Compact presence counters and the corresponding machine/status fields.
     fn resources(&self, _data_dir: &std::path::Path) -> Option<serde_json::Value> {
         None
