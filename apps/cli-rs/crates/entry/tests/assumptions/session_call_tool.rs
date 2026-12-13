@@ -778,3 +778,129 @@ async fn execute_session_call_tool_rejects_unauth_or_mismatched_account_before_t
         "rejected unauth call must not trigger tool side effects"
     );
 }
+
+#[tokio::test]
+async fn execute_session_call_tool_propagates_frozen_turn_id_without_trusting_payload() {
+    use lody_app::{
+        AppCommand, AppQuery, AppResponse, ApplicationService, MachineId, McpOrchestrationOutcome,
+        PortError, PortErrorKind, PortResult, SessionId, SessionToolInvocationContext, TurnId,
+        UserId, VerifiedPrincipal, WorkspaceId,
+    };
+    use lody_entry::{McpDispatcher, SessionCallToolRequest, execute_session_call_tool};
+    use parking_lot::Mutex;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct CaptureOrchestrationService {
+        captured_sources: Mutex<Vec<Option<String>>>,
+    }
+
+    impl ApplicationService for CaptureOrchestrationService {
+        fn query(&self, _caller: &VerifiedPrincipal, _query: AppQuery) -> PortResult<AppResponse> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused query"))
+        }
+
+        fn execute(
+            &self,
+            _caller: &VerifiedPrincipal,
+            command: AppCommand,
+        ) -> PortResult<AppResponse> {
+            match command {
+                AppCommand::McpSessionCreate { req } => {
+                    self.captured_sources.lock().push(req.source_turn_id);
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "state": "active" }),
+                        },
+                    ))
+                }
+                AppCommand::McpSessionChat { req } => {
+                    self.captured_sources.lock().push(req.source_turn_id);
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({ "state": "active" }),
+                        },
+                    ))
+                }
+                _ => Err(PortError::new(PortErrorKind::Unavailable, "unexpected cmd")),
+            }
+        }
+
+        fn resolve_session_tool_invocation_context(
+            &self,
+            _caller: &VerifiedPrincipal,
+            workspace_id: &WorkspaceId,
+            session_id: &SessionId,
+        ) -> PortResult<SessionToolInvocationContext> {
+            Ok(SessionToolInvocationContext {
+                workspace_id: workspace_id.clone(),
+                session_id: session_id.clone(),
+                machine_id: MachineId("m-call-tool".to_string()),
+                turn_id: Some(TurnId("turn-frozen-42".to_string())),
+                requester_user_id: UserId("u-owner".to_string()),
+                workdir: None,
+                fallback_workdir: PathBuf::from("."),
+            })
+        }
+    }
+
+    let svc = Arc::new(CaptureOrchestrationService {
+        captured_sources: Mutex::new(Vec::new()),
+    });
+    let dispatcher = McpDispatcher::new(Arc::clone(&svc) as Arc<dyn ApplicationService>, "0.1.0");
+    let ws = WorkspaceId("ws-call-tool".to_string());
+    let sid = SessionId("sess-call-tool".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("u-owner".to_string())),
+    };
+
+    let create_out = execute_session_call_tool(SessionCallToolRequest {
+        service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+        dispatcher: &dispatcher,
+        caller: &caller,
+        expected_machine_id: "m-call-tool",
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        expected_turn_id: Some("turn-frozen-42"),
+        tool_name: "lody_session_create",
+        arguments: &json!({
+            "operationId": "op-ct-1",
+            "prompt": "delegate",
+            "workContext": { "kind": "chat" },
+            "sourceTurnId": "turn-payload-spoof"
+        }),
+    })
+    .await
+    .expect("session/call-tool create succeeds");
+    assert!(!create_out.is_error);
+
+    let chat_out = execute_session_call_tool(SessionCallToolRequest {
+        service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+        dispatcher: &dispatcher,
+        caller: &caller,
+        expected_machine_id: "m-call-tool",
+        workspace_id: ws,
+        session_id: sid,
+        expected_turn_id: Some("turn-frozen-42"),
+        tool_name: "lody_session_chat",
+        arguments: &json!({
+            "operationId": "op-ct-2",
+            "sessionId": "target-sess",
+            "prompt": "chat",
+            "sourceTurnId": "turn-payload-spoof"
+        }),
+    })
+    .await
+    .expect("session/call-tool chat succeeds");
+    assert!(!chat_out.is_error);
+
+    let captured = svc.captured_sources.lock();
+    assert_eq!(
+        *captured,
+        vec![
+            Some("turn-frozen-42".to_string()),
+            Some("turn-frozen-42".to_string()),
+        ]
+    );
+}

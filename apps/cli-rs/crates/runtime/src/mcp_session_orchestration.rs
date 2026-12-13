@@ -61,6 +61,26 @@ pub(super) fn map_port_err(err: PortError) -> McpStructuredError {
     McpStructuredError::new(code, err.message().to_string(), false)
 }
 
+fn is_target_selector_lookup_error(err: &McpStructuredError) -> bool {
+    matches!(
+        err.code.as_str(),
+        "AGENT_CONFIG_NOT_FOUND"
+            | "AGENT_CONFIG_DISABLED"
+            | "AGENT_CONFIG_AMBIGUOUS"
+            | "PROJECT_NOT_FOUND"
+            | "MCP_SERVER_NOT_FOUND"
+            | "INVALID_INPUT"
+    )
+}
+
+fn reused_operation_error(operation_id: &str) -> AppResponse {
+    err_resp(
+        "OPERATION_ID_REUSED",
+        format!("operationId '{operation_id}' was already used with different parameters"),
+        false,
+    )
+}
+
 fn derive_session_title(prompt: &str) -> String {
     let single_line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = single_line.chars();
@@ -809,6 +829,10 @@ impl DaemonRuntime {
                 SessionPhase::Preparing { invocation, .. } => Some(invocation.turn_id.clone()),
                 SessionPhase::Running(r) => Some(r.invocation.turn_id.clone()),
                 SessionPhase::Settling { invocation, .. } => Some(invocation.turn_id.clone()),
+                SessionPhase::Idle {
+                    retained_turn: Some(retained),
+                    ..
+                } => Some(retained.invocation.turn_id.clone()),
                 _ => None,
             };
         }
@@ -983,6 +1007,8 @@ impl DaemonRuntime {
                     ));
                 }
             };
+        let trusted_source_turn_id =
+            non_empty_trimmed(req.source_turn_id.as_deref()).or(invoking_active_tid);
 
         if chain_depth >= CHAIN_DEPTH_MAX {
             return Ok(err_resp(
@@ -1106,14 +1132,31 @@ impl DaemonRuntime {
             ));
         };
 
-        if let Ok(Some(mut existing_op)) = self
+        let mut deferred_retry_mismatch = false;
+        let precheck_op = match self
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
-            && existing_op.requester_user_id == requester_uid.0
-            && (existing_op.state == OperationState::Finished
-                || existing_op.items.first().is_some_and(|it| it.input_durable))
         {
+            Ok(found) => found,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: Self::map_inbox_port_err(err),
+                    },
+                ));
+            }
+        };
+        if let Some(existing_op) = precheck_op {
+            if !mcp_operation_reconcile::existing_operation_matches_retry_identity(
+                &existing_op,
+                &req.workspace_id.0,
+                OperationKind::SessionCreate,
+                &requester_uid.0,
+                trusted_source_turn_id.as_deref(),
+            ) {
+                return Ok(reused_operation_error(&operation_id));
+            }
             let candidate_cmd = canonicalize_json(&json!({
                 "kind": "session_create",
                 "workspaceId": req.workspace_id.0,
@@ -1133,39 +1176,60 @@ impl DaemonRuntime {
                 "mcpServerIds": req.mcp_server_ids,
                 "deadlineSeconds": req.deadline_seconds,
             }));
-            if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd)
-                && sha256_hex(&candidate_json) == existing_op.fingerprint
-            {
-                let _op_guard = self
-                    .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
-                    .await;
-                if let Ok(Some(reloaded)) = self
-                    .deps
-                    .inbox
-                    .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
-                {
-                    existing_op = reloaded;
-                }
-                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                match self
-                    .resolve_matched_mcp_operation_retry(
-                        &data_plane,
-                        &req.workspace_id,
-                        existing_op,
-                        is_remote,
-                        &requester_uid,
-                        "mcp_orchestration.ack_retry",
-                        now_ms,
-                    )
-                    .await
-                {
-                    Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
-                    Ok(None) => {}
-                    Err(err) => {
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error: err },
-                        ));
+            if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd) {
+                let candidate_fp = sha256_hex(&candidate_json);
+                if candidate_fp == existing_op.fingerprint {
+                    if existing_op.state == OperationState::Finished
+                        || existing_op.items.first().is_some_and(|it| it.input_durable)
+                    {
+                        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                        match self
+                            .resolve_locked_mcp_operation_retry(
+                                crate::mcp_remote_dispatch::LockedMcpRetryCheck {
+                                    data_plane: &data_plane,
+                                    workspace_id: &req.workspace_id,
+                                    invoking_session_id: &req.invoking_session_id.0,
+                                    operation_id: &operation_id,
+                                    expected_kind: OperationKind::SessionCreate,
+                                    expected_fingerprint: &candidate_fp,
+                                    requester_uid: &requester_uid,
+                                    source_turn_id: trusted_source_turn_id.as_deref(),
+                                    is_remote,
+                                    ack_label: "mcp_orchestration.ack_retry",
+                                    now_ms,
+                                },
+                            )
+                            .await
+                        {
+                            Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
+                            Ok(None) => {}
+                            Err(err) => {
+                                return Ok(AppResponse::McpOrchestration(
+                                    McpOrchestrationOutcome::Error { error: err },
+                                ));
+                            }
+                        }
                     }
+                } else {
+                    let stored_cmd =
+                        serde_json::from_str::<Value>(&existing_op.canonical_command_json).ok();
+                    let stored_machine = stored_cmd.as_ref().and_then(|v| {
+                        non_empty_trimmed(v.get("machineId").and_then(Value::as_str))
+                    });
+                    let stored_agent_cfg = stored_cmd.as_ref().and_then(|v| {
+                        non_empty_trimmed(v.get("agentConfigId").and_then(Value::as_str))
+                    });
+                    let machine_changed = stored_machine
+                        .as_deref()
+                        .is_some_and(|stored| stored != target_machine_id);
+                    let selector_could_normalize = !machine_changed
+                        && (stored_agent_cfg.as_deref() != Some(agent_cfg_selector.as_str())
+                            || wc_kind == Some("local")
+                            || req.mcp_server_ids.as_ref().is_some_and(|v| !v.is_empty()));
+                    if !selector_could_normalize {
+                        return Ok(reused_operation_error(&operation_id));
+                    }
+                    deferred_retry_mismatch = true;
                 }
             }
         }
@@ -1185,6 +1249,9 @@ impl DaemonRuntime {
             {
                 Ok(p) => p,
                 Err(e) => {
+                    if deferred_retry_mismatch && is_target_selector_lookup_error(&e) {
+                        return Ok(reused_operation_error(&operation_id));
+                    }
                     return Ok(AppResponse::McpOrchestration(
                         McpOrchestrationOutcome::Error { error: e },
                     ));
@@ -1303,6 +1370,9 @@ impl DaemonRuntime {
                                     ("rootPath".to_string(), json!(rec.root_path)),
                                 ]),
                                 None => {
+                                    if deferred_retry_mismatch {
+                                        return Ok(reused_operation_error(&operation_id));
+                                    }
                                     return Ok(err_resp(
                                         "PROJECT_NOT_FOUND",
                                         format!("Local project '{pid}' not found on this machine"),
@@ -1343,6 +1413,9 @@ impl DaemonRuntime {
             ) {
                 Ok(cfg) => cfg,
                 Err(e) => {
+                    if deferred_retry_mismatch && is_target_selector_lookup_error(&e) {
+                        return Ok(reused_operation_error(&operation_id));
+                    }
                     return Ok(AppResponse::McpOrchestration(
                         McpOrchestrationOutcome::Error { error: e },
                     ));
@@ -1357,6 +1430,9 @@ impl DaemonRuntime {
                 ) {
                     Ok(v) => Some(v),
                     Err(e) => {
+                        if deferred_retry_mismatch && is_target_selector_lookup_error(&e) {
+                            return Ok(reused_operation_error(&operation_id));
+                        }
                         return Ok(AppResponse::McpOrchestration(
                             McpOrchestrationOutcome::Error { error: e },
                         ));
@@ -1426,13 +1502,15 @@ impl DaemonRuntime {
             kind: OperationKind::SessionCreate,
             fingerprint: fingerprint.clone(),
             canonical_command_json,
-            frozen_config_json: json!({
-                "targetMachineId": target_machine_id,
-                "agentConfigId": resolved_agent_config_id,
-                "cliType": cli_type,
-                "agentType": agent_type,
-            })
-            .to_string(),
+            frozen_config_json: mcp_operation_reconcile::build_frozen_config_json(
+                json!({
+                    "targetMachineId": target_machine_id,
+                    "agentConfigId": resolved_agent_config_id,
+                    "cliType": cli_type,
+                    "agentType": agent_type,
+                }),
+                trusted_source_turn_id.as_deref(),
+            ),
             initiator_chain_depth: chain_depth,
             created_at_ms: now_ms,
             deadline_at_ms: now_ms.saturating_add(deadline_ms),
@@ -1457,6 +1535,16 @@ impl DaemonRuntime {
         let existing_or_created = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
+                if !lody_ports::operation_retry_identity_matches(
+                    &op,
+                    &req.workspace_id.0,
+                    OperationKind::SessionCreate,
+                    &accept_req.fingerprint,
+                    &requester_uid.0,
+                    trusted_source_turn_id.as_deref(),
+                ) {
+                    return Ok(reused_operation_error(&operation_id));
+                }
                 let fallback_op = op.clone();
                 match self
                     .resolve_matched_mcp_operation_retry(
@@ -1585,7 +1673,7 @@ impl DaemonRuntime {
         let author = build_delegated_author(
             &req.invoking_session_id.0,
             invoking_meta,
-            invoking_active_tid.as_deref(),
+            trusted_source_turn_id.as_deref(),
         );
         let existing_target_meta = data_plane
             .read_session_meta_fields_map(&req.workspace_id, &target_sid)
@@ -1791,6 +1879,8 @@ impl DaemonRuntime {
                     ));
                 }
             };
+        let trusted_source_turn_id =
+            non_empty_trimmed(req.source_turn_id.as_deref()).or(invoking_active_tid);
 
         if chain_depth >= CHAIN_DEPTH_MAX {
             return Ok(err_resp(
@@ -1869,14 +1959,30 @@ impl DaemonRuntime {
             ));
         }
 
-        if let Ok(Some(mut existing_op)) = self
+        let precheck_op = match self
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
-            && existing_op.requester_user_id == requester_uid.0
-            && (existing_op.state == OperationState::Finished
-                || existing_op.items.first().is_some_and(|it| it.input_durable))
         {
+            Ok(found) => found,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: Self::map_inbox_port_err(err),
+                    },
+                ));
+            }
+        };
+        if let Some(existing_op) = precheck_op {
+            if !mcp_operation_reconcile::existing_operation_matches_retry_identity(
+                &existing_op,
+                &req.workspace_id.0,
+                OperationKind::SessionChat,
+                &requester_uid.0,
+                trusted_source_turn_id.as_deref(),
+            ) {
+                return Ok(reused_operation_error(&operation_id));
+            }
             let candidate_cmd = canonicalize_json(&json!({
                 "kind": "session_chat",
                 "workspaceId": req.workspace_id.0,
@@ -1890,38 +1996,40 @@ impl DaemonRuntime {
                 "mcpServerIds": req.mcp_server_ids,
                 "deadlineSeconds": req.deadline_seconds,
             }));
-            if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd)
-                && sha256_hex(&candidate_json) == existing_op.fingerprint
-            {
-                let _op_guard = self
-                    .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
-                    .await;
-                if let Ok(Some(reloaded)) = self
-                    .deps
-                    .inbox
-                    .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
-                {
-                    existing_op = reloaded;
+            if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd) {
+                let candidate_fp = sha256_hex(&candidate_json);
+                if candidate_fp != existing_op.fingerprint {
+                    return Ok(reused_operation_error(&operation_id));
                 }
-                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                match self
-                    .resolve_matched_mcp_operation_retry(
-                        &data_plane,
-                        &req.workspace_id,
-                        existing_op,
-                        is_remote,
-                        &requester_uid,
-                        "mcp_orchestration.ack_chat_retry",
-                        now_ms,
-                    )
-                    .await
+                if existing_op.state == OperationState::Finished
+                    || existing_op.items.first().is_some_and(|it| it.input_durable)
                 {
-                    Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
-                    Ok(None) => {}
-                    Err(err) => {
-                        return Ok(AppResponse::McpOrchestration(
-                            McpOrchestrationOutcome::Error { error: err },
-                        ));
+                    let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                    match self
+                        .resolve_locked_mcp_operation_retry(
+                            crate::mcp_remote_dispatch::LockedMcpRetryCheck {
+                                data_plane: &data_plane,
+                                workspace_id: &req.workspace_id,
+                                invoking_session_id: &req.invoking_session_id.0,
+                                operation_id: &operation_id,
+                                expected_kind: OperationKind::SessionChat,
+                                expected_fingerprint: &candidate_fp,
+                                requester_uid: &requester_uid,
+                                source_turn_id: trusted_source_turn_id.as_deref(),
+                                is_remote,
+                                ack_label: "mcp_orchestration.ack_chat_retry",
+                                now_ms,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
+                        Ok(None) => {}
+                        Err(err) => {
+                            return Ok(AppResponse::McpOrchestration(
+                                McpOrchestrationOutcome::Error { error: err },
+                            ));
+                        }
                     }
                 }
             }
@@ -2095,12 +2203,14 @@ impl DaemonRuntime {
             kind: OperationKind::SessionChat,
             fingerprint,
             canonical_command_json,
-            frozen_config_json: json!({
-                "targetMachineId": target_machine_id,
-                "agentConfigId": agent_config_id,
-                "deliveryMode": delivery_mode,
-            })
-            .to_string(),
+            frozen_config_json: mcp_operation_reconcile::build_frozen_config_json(
+                json!({
+                    "targetMachineId": target_machine_id,
+                    "agentConfigId": agent_config_id,
+                    "deliveryMode": delivery_mode,
+                }),
+                trusted_source_turn_id.as_deref(),
+            ),
             initiator_chain_depth: chain_depth,
             created_at_ms: now_ms,
             deadline_at_ms: now_ms.saturating_add(deadline_ms),
@@ -2125,6 +2235,16 @@ impl DaemonRuntime {
         let op_record = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
+                if !lody_ports::operation_retry_identity_matches(
+                    &op,
+                    &req.workspace_id.0,
+                    OperationKind::SessionChat,
+                    &accept_req.fingerprint,
+                    &requester_uid.0,
+                    trusted_source_turn_id.as_deref(),
+                ) {
+                    return Ok(reused_operation_error(&operation_id));
+                }
                 let fallback_op = op.clone();
                 match self
                     .resolve_matched_mcp_operation_retry(
@@ -2190,7 +2310,7 @@ impl DaemonRuntime {
         let author = build_delegated_author(
             &req.invoking_session_id.0,
             invoking_meta,
-            invoking_active_tid.as_deref(),
+            trusted_source_turn_id.as_deref(),
         );
         let now_iso = iso_from_ms(now_ms);
         let observed_active_tid = local_runner_opt

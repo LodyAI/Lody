@@ -1330,6 +1330,7 @@ fn make_create_req(
         wait: None,
         session_id: None,
         adapter_id: None,
+        source_turn_id: None,
     }
 }
 
@@ -1352,6 +1353,7 @@ fn make_chat_req(op_id: &str, session_id: &str, prompt: &str) -> McpChatRequest 
         items: None,
         defaults: None,
         wait: None,
+        source_turn_id: None,
     }
 }
 
