@@ -829,6 +829,16 @@ pub trait WorktreePort: Send + Sync {
         session_id: &SessionId,
         base_branch: Option<&str>,
     ) -> PortResult<WorktreeLease>;
+    fn acquire_or_restore_worktree(
+        &self,
+        project_id: &LocalProjectId,
+        project_root: &Path,
+        session_id: &SessionId,
+        base_branch: Option<&str>,
+        _restore_branch_name: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.acquire_worktree(project_id, project_root, session_id, base_branch)
+    }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()

@@ -1321,8 +1321,12 @@ impl SessionActor {
                         res.log_debug_if_err("actor.acp_set_session_archived");
                     }
                 }
-                let res = self.release_worktree_if_held();
-                reply.send(res).log_trace_opaque("actor.archive_reply_send");
+                // Preserve worktree, ignored files, and session branch across archive (deferred
+                // to grace-window GC like TS); drop only the in-memory lease holder.
+                drop(self.worktree_lease.take());
+                reply
+                    .send(Ok(()))
+                    .log_trace_opaque("actor.archive_reply_send");
                 true
             }
             ControlCommand::InspectPhase { reply } => {
@@ -2160,11 +2164,18 @@ impl SessionActor {
         if self.opts.use_worktree
             && let (Some(pid), Some(root)) = (&self.opts.local_project_id, &self.opts.project_root)
         {
-            let lease = self.deps.worktree.acquire_worktree(
+            let restore_branch_name = self.data_plane.as_ref().and_then(|dp| {
+                dp.read_session_meta_entry(&self.opts.workspace_id, &self.opts.session_id.0)
+                    .ok()
+                    .flatten()
+                    .and_then(|meta| meta.branch_name)
+            });
+            let lease = self.deps.worktree.acquire_or_restore_worktree(
                 pid,
                 root,
                 &self.opts.session_id,
                 self.opts.base_branch.as_deref(),
+                restore_branch_name.as_deref(),
             )?;
             let path = lease.worktree_path.clone();
             self.worktree_lease = Some(lease);
@@ -2182,13 +2193,6 @@ impl SessionActor {
             .as_ref()
             .map(|l| l.worktree_path.clone())
             .or_else(|| self.opts.project_root.clone())
-    }
-
-    fn release_worktree_if_held(&mut self) -> PortResult<()> {
-        if let Some(lease) = self.worktree_lease.take() {
-            self.deps.worktree.release_worktree(&lease)?;
-        }
-        Ok(())
     }
 
     fn cleanup_resources(&mut self) {

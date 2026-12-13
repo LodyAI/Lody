@@ -320,12 +320,14 @@ async fn resolve_loro_session_workdir_inner(
             .map(ToOwned::to_owned);
         let root_for_wt = project_root.clone();
         let sid_for_wt = sid.clone();
+        let restore_branch_name = meta.branch_name.clone();
         let lease = tokio::task::spawn_blocking(move || {
-            wt_port.acquire_worktree(
+            wt_port.acquire_or_restore_worktree(
                 &pid_for_wt,
                 &root_for_wt,
                 &sid_for_wt,
                 requested_base.as_deref(),
+                restore_branch_name.as_deref(),
             )
         })
         .await
