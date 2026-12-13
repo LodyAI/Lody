@@ -64,6 +64,12 @@ interface AcpPromptTraceEntry {
   method: 'session/prompt';
   rpcId: string | number | null;
   sessionId: string | null;
+  lodySessionId: string | null;
+  lodyMachineId: string | null;
+  hasLodyMcp: boolean;
+  cwd: string | null;
+  sessionOpenKind: 'session/new' | 'session/resume' | null;
+  isTitleAgent: boolean;
   pid: number;
   ppid: number;
   instanceId: string;
@@ -72,6 +78,13 @@ interface AcpPromptTraceEntry {
   blocks: Array<{ type: string; text?: string }>;
   text: string;
   receivedAtMs: number;
+}
+
+interface AcpLaunchEntry {
+  pid: number;
+  ppid: number;
+  lodySessionId: string | null;
+  isTitleAgent: boolean;
 }
 
 async function startCloud(): Promise<Cloud> {
@@ -247,7 +260,7 @@ async function prepareMachine(cloud: Cloud, node: DualNode) {
       "import fs from 'node:fs';",
       "import { pathToFileURL } from 'node:url';",
       `process.env.PARITY_ACP_PROMPT_LOG_PATH = ${JSON.stringify(node.promptLog)};`,
-      `fs.appendFileSync(${JSON.stringify(node.launchMarker)}, process.pid + '\\n');`,
+      `fs.appendFileSync(${JSON.stringify(node.launchMarker)}, JSON.stringify({ pid: process.pid, ppid: process.ppid, lodySessionId: process.env.LODY_SESSION_ID ?? null, isTitleAgent: process.env.LODY_TITLE_AGENT === '1' }) + '\\n');`,
       `await import(pathToFileURL(${JSON.stringify(mockPath)}).href);`,
       '',
     ].join('\n'),
@@ -306,9 +319,13 @@ class CallerRoom {
 const toBase64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 const metaBundle = (meta: any) => ({ kind: 'flock-json' as const, bundle: meta.exportJson() });
 
-function launchCount(node: DualNode): number {
-  if (!fs.existsSync(node.launchMarker)) return 0;
-  return fs.readFileSync(node.launchMarker, 'utf8').split('\n').filter(Boolean).length;
+function readLaunchLog(launchMarkerPath: string): AcpLaunchEntry[] {
+  if (!fs.existsSync(launchMarkerPath)) return [];
+  return fs
+    .readFileSync(launchMarkerPath, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as AcpLaunchEntry);
 }
 
 function readPromptLog(promptLogPath: string): AcpPromptTraceEntry[] {
@@ -318,6 +335,20 @@ function readPromptLog(promptLogPath: string): AcpPromptTraceEntry[] {
     .split('\n')
     .filter(Boolean)
     .map((line) => JSON.parse(line) as AcpPromptTraceEntry);
+}
+
+function isUserDispatchForSession(entry: AcpPromptTraceEntry, sid: string): boolean {
+  return entry.isTitleAgent === false && entry.hasLodyMcp === true && entry.lodySessionId === sid;
+}
+
+function isTitleGenerationPrompt(entry: AcpPromptTraceEntry): boolean {
+  return (
+    entry.isTitleAgent === true &&
+    entry.lodySessionId === null &&
+    entry.hasLodyMcp === false &&
+    entry.sessionOpenKind === 'session/new' &&
+    entry.text.startsWith('You generate titles for coding sessions.')
+  );
 }
 
 /** Extract only the current turn's request text, stripping any prepended replay context. */
@@ -694,17 +725,18 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
               h.userTurnId === seedTurnId &&
               Array.isArray(h.items) &&
               h.items.some((i: any) => i?.type === 'thought' && String(i.text).includes('HOLDING_TURN'))
-          ) && readPromptLog(caller.promptLog).length >= 1,
+          ) &&
+        readPromptLog(caller.promptLog).some((entry) => isUserDispatchForSession(entry, seedSid)),
       `${callerTarget} seed session entered active HOLDING_TURN`,
       TURN_TIMEOUT_MS
     );
 
-    const callerLaunchBaseline = launchCount(caller);
-    const callerPromptBaseline = readPromptLog(caller.promptLog).length;
-    assert.equal(callerLaunchBaseline, 1, `${callerTarget} seed session must launch caller mock ACP once`);
-    assert.equal(callerPromptBaseline, 1, `${callerTarget} seed session must receive 1 seed prompt`);
+    const callerSeedPrompts = readPromptLog(caller.promptLog).filter((entry) =>
+      isUserDispatchForSession(entry, seedSid)
+    );
+    assert.equal(callerSeedPrompts.length, 1, `${callerTarget} seed session must receive 1 user dispatch`);
     assert.ok(
-      extractCurrentRequestText(readPromptLog(caller.promptLog)[0]!).includes('HOLD_FOR_CANCEL'),
+      extractCurrentRequestText(callerSeedPrompts[0]!).includes('HOLD_FOR_CANCEL'),
       `${callerTarget} seed prompt log did not record seed turn`
     );
     assert.equal(
@@ -771,12 +803,21 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     );
 
     const promptsAfterTurn1 = readPromptLog(executor.promptLog);
-    assert.equal(
-      promptsAfterTurn1.length,
-      1,
-      `expected exactly 1 mock ACP session/prompt on turn 1, got ${promptsAfterTurn1.length}: ${JSON.stringify(promptsAfterTurn1)}`
+    const unexpectedTurn1 = promptsAfterTurn1.filter(
+      (entry) => !isUserDispatchForSession(entry, sid) && !isTitleGenerationPrompt(entry)
     );
-    const promptEntry1 = promptsAfterTurn1[0]!;
+    assert.equal(
+      unexpectedTurn1.length,
+      0,
+      `unexpected non-session/non-title session/prompt on executor turn 1: ${JSON.stringify(unexpectedTurn1)}`
+    );
+    const dispatchesTurn1 = promptsAfterTurn1.filter((entry) => isUserDispatchForSession(entry, sid));
+    assert.equal(
+      dispatchesTurn1.length,
+      1,
+      `expected exactly 1 session/prompt user dispatch for ${sid} on turn 1, got ${dispatchesTurn1.length}: ${JSON.stringify(promptsAfterTurn1)}`
+    );
+    const promptEntry1 = dispatchesTurn1[0]!;
     assert.equal(
       promptEntry1.ppid,
       executorDaemonPid1,
@@ -787,15 +828,25 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       currentReq1.includes(marker1),
       `turn 1 session/prompt missing request marker ${marker1}; currentReq=${JSON.stringify(currentReq1)}`
     );
+    assert.ok(
+      !currentReq1.includes(marker2),
+      `turn 1 session/prompt unexpectedly carried turn 2 marker ${marker2}`
+    );
+    const callerPromptsAfterTurn1 = readPromptLog(caller.promptLog);
     assert.equal(
-      readPromptLog(caller.promptLog).length,
-      callerPromptBaseline,
-      `caller ${callerTarget} mock ACP received unexpected session/prompt beyond seed baseline on turn 1`
+      callerPromptsAfterTurn1.filter((entry) => entry.lodySessionId === sid).length,
+      0,
+      `caller ${callerTarget} mock ACP received session/prompt for delegated session ${sid} on turn 1`
     );
     assert.equal(
-      launchCount(caller),
-      callerLaunchBaseline,
-      `caller ${callerTarget} launched an unexpected Agent beyond seed baseline on turn 1`
+      callerPromptsAfterTurn1.filter((entry) => isUserDispatchForSession(entry, seedSid)).length,
+      1,
+      `caller ${callerTarget} received extra non-seed user dispatch on turn 1`
+    );
+    assert.equal(
+      callerPromptsAfterTurn1.filter((entry) => extractCurrentRequestText(entry).includes(marker1)).length,
+      0,
+      `caller ${callerTarget} received delegated marker ${marker1} on turn 1`
     );
 
     const turn1CloudReqs = cloud.fake.requests.slice(beforeTurn1ReqIdx);
@@ -881,23 +932,32 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     );
 
     const allExecutorPrompts = readPromptLog(executor.promptLog);
-    assert.equal(
-      allExecutorPrompts.length,
-      2,
-      `expected 2 mock ACP session/prompt calls total (1 per turn), got ${allExecutorPrompts.length}: ${JSON.stringify(allExecutorPrompts)}`
+    const unexpectedAll = allExecutorPrompts.filter(
+      (entry) => !isUserDispatchForSession(entry, sid) && !isTitleGenerationPrompt(entry)
     );
     assert.equal(
-      allExecutorPrompts[0]!.instanceId,
+      unexpectedAll.length,
+      0,
+      `unexpected non-session/non-title session/prompt on executor: ${JSON.stringify(unexpectedAll)}`
+    );
+    const allDispatches = allExecutorPrompts.filter((entry) => isUserDispatchForSession(entry, sid));
+    assert.equal(
+      allDispatches.length,
+      2,
+      `expected 2 session/prompt user dispatches for ${sid} total (1 per turn), got ${allDispatches.length}: ${JSON.stringify(allExecutorPrompts)}`
+    );
+    assert.equal(
+      allDispatches[0]!.instanceId,
       promptEntry1.instanceId,
       'turn 1 session/prompt trace entry changed across restart'
     );
-    const promptsAfterRestart = allExecutorPrompts.filter((entry) => entry.ppid === executorDaemonPid2);
+    const dispatchesAfterRestart = allDispatches.filter((entry) => entry.ppid === executorDaemonPid2);
     assert.equal(
-      promptsAfterRestart.length,
+      dispatchesAfterRestart.length,
       1,
-      `restarted ${executorTarget} daemon (${executorDaemonPid2}) must receive exactly 1 session/prompt, got ${promptsAfterRestart.length}`
+      `restarted ${executorTarget} daemon (${executorDaemonPid2}) must receive exactly 1 user dispatch for ${sid}, got ${dispatchesAfterRestart.length}`
     );
-    const promptEntry2 = promptsAfterRestart[0]!;
+    const promptEntry2 = dispatchesAfterRestart[0]!;
     assert.notEqual(
       promptEntry2.instanceId,
       promptEntry1.instanceId,
@@ -928,15 +988,42 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
       'turn 2 did not sync meta stream updates via fake cloud (POST)'
     );
 
+    const callerPrompts = readPromptLog(caller.promptLog);
     assert.equal(
-      readPromptLog(caller.promptLog).length,
-      callerPromptBaseline,
-      `caller ${callerTarget} mock ACP received unexpected session/prompt beyond seed baseline`
+      callerPrompts.filter(
+        (entry) => !isUserDispatchForSession(entry, seedSid) && !isTitleGenerationPrompt(entry)
+      ).length,
+      0,
+      `caller ${callerTarget} received unexpected session/prompt: ${JSON.stringify(callerPrompts)}`
     );
     assert.equal(
-      launchCount(caller),
-      callerLaunchBaseline,
-      `caller ${callerTarget} launched an Agent beyond seed baseline for a session bound elsewhere`
+      callerPrompts.filter((entry) => entry.lodySessionId === sid).length,
+      0,
+      `caller ${callerTarget} mock ACP received session/prompt for delegated session ${sid}`
+    );
+    assert.equal(
+      callerPrompts.filter((entry) => isUserDispatchForSession(entry, seedSid)).length,
+      1,
+      `caller ${callerTarget} must have exactly 1 seed user dispatch`
+    );
+    assert.equal(
+      callerPrompts.filter((entry) => {
+        const cur = extractCurrentRequestText(entry);
+        return cur.includes(marker1) || cur.includes(marker2);
+      }).length,
+      0,
+      `caller ${callerTarget} received delegated turn markers`
+    );
+    const callerSessionLaunches = readLaunchLog(caller.launchMarker).filter((e) => !e.isTitleAgent);
+    assert.equal(
+      callerSessionLaunches.length,
+      1,
+      `caller ${callerTarget} launched non-title Agents other than its own seed session: ${JSON.stringify(callerSessionLaunches)}`
+    );
+    assert.equal(
+      callerSessionLaunches.filter((e) => e.lodySessionId === sid).length,
+      0,
+      `caller ${callerTarget} launched an Agent for delegated session ${sid}`
     );
   } catch (err) {
     for (const node of nodes) {
@@ -998,6 +1085,70 @@ test('dual.3 regression: extractCurrentRequestText ignores turn 1 marker inside 
     ],
   });
   assert.ok(leakedTurn1.includes(m1));
+
+  const sid = 'sess-delegated-1';
+  const makeEntry = (overrides: Partial<AcpPromptTraceEntry>): AcpPromptTraceEntry => ({
+    method: 'session/prompt',
+    rpcId: 1,
+    sessionId: 'acp-v2-sess-1',
+    lodySessionId: sid,
+    lodyMachineId: 'mid-exec',
+    hasLodyMcp: true,
+    cwd: '/tmp/repo',
+    sessionOpenKind: 'session/new',
+    isTitleAgent: false,
+    pid: 100,
+    ppid: 10,
+    instanceId: 'inst-1',
+    turnCounter: 1,
+    resumed: false,
+    blocks: [{ type: 'text', text: `Hello ${m1}` }],
+    text: `Hello ${m1}`,
+    receivedAtMs: 1,
+    ...overrides,
+  });
+
+  const turn1Entry = makeEntry({});
+  const titleEntry = makeEntry({
+    lodySessionId: null,
+    lodyMachineId: null,
+    hasLodyMcp: false,
+    cwd: '/tmp/lody-title-agent-abc',
+    isTitleAgent: true,
+    pid: 101,
+    instanceId: 'inst-title',
+    text: `You generate titles for coding sessions.\n<task_description>\nHello ${m1}\n</task_description>`,
+    blocks: [
+      {
+        type: 'text',
+        text: `You generate titles for coding sessions.\n<task_description>\nHello ${m1}\n</task_description>`,
+      },
+    ],
+  });
+  const turn2Entry = makeEntry({
+    sessionOpenKind: 'session/resume',
+    resumed: true,
+    pid: 200,
+    ppid: 20,
+    instanceId: 'inst-2',
+    blocks: [{ type: 'text', text: `Second ${m2}` }],
+    text: `Second ${m2}`,
+  });
+  const disguisedDup = makeEntry({
+    sessionOpenKind: 'session/new',
+    lodySessionId: sid,
+    isTitleAgent: true,
+    text: `You generate titles for coding sessions.\nHello ${m1}`,
+  });
+
+  const validLog = [turn1Entry, titleEntry, turn2Entry];
+  assert.equal(validLog.filter((e) => isUserDispatchForSession(e, sid)).length, 2);
+  assert.equal(
+    validLog.filter((e) => !isUserDispatchForSession(e, sid) && !isTitleGenerationPrompt(e)).length,
+    0
+  );
+  assert.equal(isTitleGenerationPrompt(disguisedDup), false);
+  assert.equal(isUserDispatchForSession(disguisedDup, sid), false);
 });
 
 function isPidAlive(pid: number): boolean {

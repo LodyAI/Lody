@@ -911,6 +911,42 @@ import readline from 'node:readline';
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
 const processInstanceId = crypto.randomUUID();
+const sessionOpenContexts = new Map();
+function extractLodyHeader(server, headerName) {
+  if (!Array.isArray(server?.headers)) return null;
+  const found = server.headers.find(
+    (h) => typeof h?.name === 'string' && h.name.toLowerCase() === headerName
+  );
+  return typeof found?.value === 'string' && found.value.trim() ? found.value.trim() : null;
+}
+function extractLodyEnv(server, envName) {
+  if (!Array.isArray(server?.env)) return null;
+  const found = server.env.find((e) => e?.name === envName);
+  return typeof found?.value === 'string' && found.value.trim() ? found.value.trim() : null;
+}
+function recordSessionOpenContext(acpSessionId, params, openKind) {
+  const servers = Array.isArray(params?.mcpServers) ? params.mcpServers : [];
+  const lodyServer = servers.find((s) => s?.name === 'lody');
+  const envSessionId =
+    typeof process.env.LODY_SESSION_ID === 'string' && process.env.LODY_SESSION_ID.trim()
+      ? process.env.LODY_SESSION_ID.trim()
+      : null;
+  const lodySessionId =
+    extractLodyHeader(lodyServer, 'x-lody-mcp-session-id') ??
+    extractLodyEnv(lodyServer, 'LODY_SESSION_ID') ??
+    envSessionId;
+  const lodyMachineId =
+    extractLodyHeader(lodyServer, 'x-lody-mcp-machine-id') ??
+    extractLodyEnv(lodyServer, 'LODY_MACHINE_ID') ??
+    null;
+  sessionOpenContexts.set(acpSessionId, {
+    openKind,
+    cwd: typeof params?.cwd === 'string' ? params.cwd : null,
+    hasLodyMcp: Boolean(lodyServer),
+    lodySessionId,
+    lodyMachineId,
+  });
+}
 function appendPromptTrace(entry) {
   const tracePath = process.env.PARITY_ACP_PROMPT_LOG_PATH;
   if (!tracePath) return;
@@ -1065,9 +1101,10 @@ rl.on('line', (line) => {
     return;
   }
   if (msg.method === 'session/new') {
-    if (process.env.PARITY_MCP_DUMP_PATH) {
+    if (process.env.PARITY_MCP_DUMP_PATH && process.env.LODY_TITLE_AGENT !== '1') {
       fs.writeFileSync(process.env.PARITY_MCP_DUMP_PATH, JSON.stringify(msg.params?.mcpServers ?? [], null, 2), 'utf8');
     }
+    recordSessionOpenContext('acp-v2-sess-1', msg.params, 'session/new');
     send({
       jsonrpc: '2.0',
       id: msg.id,
@@ -1077,6 +1114,7 @@ rl.on('line', (line) => {
   }
   if (msg.method === 'session/resume') {
     resumed = true;
+    recordSessionOpenContext(msg.params?.sessionId ?? 'acp-v2-sess-1', msg.params, 'session/resume');
     send({
       jsonrpc: '2.0',
       id: msg.id,
@@ -1134,10 +1172,22 @@ rl.on('line', (line) => {
     const imageCount = blocks.filter((b) => b.type === 'image').length;
     const msgId = 'u-msg-' + turnCounter;
     activeTurn = msgId;
+    const acpSid = msg.params?.sessionId ?? 'acp-v2-sess-1';
+    const openCtx = sessionOpenContexts.get(acpSid) ?? null;
+    const envSessionId =
+      typeof process.env.LODY_SESSION_ID === 'string' && process.env.LODY_SESSION_ID.trim()
+        ? process.env.LODY_SESSION_ID.trim()
+        : null;
     appendPromptTrace({
       method: msg.method,
       rpcId: msg.id ?? null,
       sessionId: msg.params?.sessionId ?? null,
+      lodySessionId: openCtx?.lodySessionId ?? envSessionId,
+      lodyMachineId: openCtx?.lodyMachineId ?? null,
+      hasLodyMcp: openCtx?.hasLodyMcp ?? false,
+      cwd: openCtx?.cwd ?? null,
+      sessionOpenKind: openCtx?.openKind ?? null,
+      isTitleAgent: process.env.LODY_TITLE_AGENT === '1',
       pid: process.pid,
       ppid: process.ppid,
       instanceId: processInstanceId,
