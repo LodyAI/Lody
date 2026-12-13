@@ -10,6 +10,7 @@ pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
 pub mod e2ee_gateway;
+pub mod e2ee_trust;
 mod finalize_runner;
 pub mod github_poller;
 mod invocation_context;
@@ -55,6 +56,10 @@ pub use e2ee_gateway::{
     AuthorizedRemoteE2eeRequest, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
     E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
     UnavailableE2eeWorkspaceTrust,
+};
+pub use e2ee_trust::{
+    LedgerE2eeWorkspaceTrust, MachineSharingReadPort, account_id_from_ledger_user_id,
+    ledger_user_id_from_account_id,
 };
 pub use github_poller::HttpGithubPollerClient;
 pub use pty::PortablePtyManager;
