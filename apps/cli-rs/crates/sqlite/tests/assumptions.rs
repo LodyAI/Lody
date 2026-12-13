@@ -2689,7 +2689,8 @@ fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempote
     let completion: serde_json::Value =
         serde_json::from_str(cancelled.completion_json.as_deref().expect("completion")).unwrap();
     assert_eq!(completion["type"], "cancelled");
-    assert_eq!(completion["partial"]["items"][0]["status"], "accepted");
+    assert_eq!(completion["partial"]["items"][0]["status"], "active");
+    assert_eq!(completion["partial"]["items"][0]["inputDurable"], true);
     assert_eq!(
         completion["partial"]["items"][0]["target"]["sessionId"],
         "child_1"
@@ -2701,6 +2702,8 @@ fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempote
         .expect("already finished operation");
     assert!(!did_cancel_second);
     assert_eq!(second.state, OperationState::Finished);
+    assert_eq!(second.completion_json, cancelled.completion_json);
+    assert_eq!(second.finished_at, cancelled.finished_at);
 
     let conn = Connection::open(layout.operations_db()).unwrap();
     let inbox_count: i64 = conn
