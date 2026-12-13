@@ -705,6 +705,29 @@ fn query_schedule_runs(
     .collect()
 }
 
+fn assert_no_schedule_runs(db_path: &Path, ws: &WorkspaceId, schedule_id: &str, stage: &str) {
+    let rows = query_schedule_runs(db_path, ws, schedule_id);
+    if !rows.is_empty() {
+        let sanitized: Vec<Value> = rows
+            .iter()
+            .map(|(run_key, state, payload)| {
+                json!({
+                    "runKey": run_key,
+                    "state": state,
+                    "plannedAt": payload.get("plannedAt").cloned().unwrap_or(Value::Null),
+                    "scheduledFor": payload.get("scheduledFor").cloned().unwrap_or(Value::Null),
+                    "errorCode": payload.get("errorCode").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
+        panic!(
+            "{stage}: expected no schedule_runs rows for '{schedule_id}', found {}: {}",
+            rows.len(),
+            serde_json::to_string(&sanitized).unwrap_or_default()
+        );
+    }
+}
+
 async fn tick_schedules(
     runtime: &DaemonRuntime,
     ws: &WorkspaceId,
@@ -2997,4 +3020,840 @@ async fn ts_subset_half_written_resume_recovers_across_resume_pause_and_delete()
         assert_eq!(c.acp.launches().len(), 0);
         c.rt.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_connected_plaintext_sync_gate_requires_sr_and_doc_current_connection_and_preserves_on_disconnect()
+ {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleControlPlane {
+        allowed: AtomicBool,
+        authenticated: AtomicBool,
+        user_id: String,
+    }
+
+    impl ControlPlanePort for ToggleControlPlane {
+        fn verify_machine_access(
+            &self,
+            check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            if self.allowed.load(Ordering::SeqCst)
+                && check.requester_user_id.0 == self.user_id
+                && check.machine_id.as_ref().map(|m| m.0.as_str()) == Some("m_host")
+            {
+                Ok(MachineAccessDecision::Allowed)
+            } else {
+                Ok(MachineAccessDecision::Denied {
+                    reason: "denied_by_test".to_string(),
+                })
+            }
+        }
+
+        fn register_machine(&self, _ws: &WorkspaceId, _mid: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn mint_streams_sync_token(&self, _ws: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::new(PortErrorKind::Unavailable, "test"))
+        }
+
+        fn verify_session_history_read(
+            &self,
+            _ws: &WorkspaceId,
+            _mid: &MachineId,
+            _sid: &SessionId,
+            _token: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+
+        fn has_authenticated_session(&self) -> Option<bool> {
+            Some(self.authenticated.load(Ordering::SeqCst))
+        }
+
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            if self.authenticated.load(Ordering::SeqCst) {
+                Ok(Some(UserId(self.user_id.clone())))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    struct ToggleBackend {
+        profile: BackendProfile,
+        cp: Arc<ToggleControlPlane>,
+    }
+
+    impl BackendPort for ToggleBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self.cp.as_ref()
+        }
+    }
+
+    fn setup_connected_env(ws_id: &str, uid: &str) -> FixtureEnv {
+        let env = FixtureEnv::new(ws_id, uid);
+        drop(fs::remove_file(env.data_dir.join("local-identity.json")));
+        fs::write(
+            env.data_dir.join("credentials.json"),
+            serde_json::to_string_pretty(&json!({
+                "token": "cli_tok_connected_1",
+                "user": { "id": uid },
+                "machine": { "machineId": env.mid.0 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            env.data_dir.join("workspace-catalog.json"),
+            serde_json::to_string_pretty(&json!({
+                "schemaVersion": 1,
+                "identity": { "userId": uid },
+                "machine": { "machineId": env.mid.0 },
+                "workspaces": [{
+                    "workspaceId": ws_id,
+                    "name": "Cloud Workspace",
+                    "slug": "cloud-ws",
+                    "role": "owner",
+                    "contentMode": "plaintext",
+                    "state": "active"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        env
+    }
+
+    let env = setup_connected_env("ws_cloud_ts_1", "user_cloud_1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-cloud-1", &env.mid.0, false);
+
+    let prompt = "Connected subset [MARK:ts-conn-1] [SCRIPTED:REPLY:conn-ok]";
+    let def = make_ts_interval_definition(
+        "sched-cloud-1",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-cloud-1",
+        "cfg-ts-cloud-1",
+    );
+    let fp = compute_ts_definition_fingerprint(&def, prompt);
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-cloud-1",
+        &def,
+        prompt,
+        false,
+        None,
+        None,
+    );
+
+    let cp = Arc::new(ToggleControlPlane {
+        allowed: AtomicBool::new(true),
+        authenticated: AtomicBool::new(true),
+        user_id: env.owner.clone(),
+    });
+    let backend: Arc<dyn BackendPort> = Arc::new(ToggleBackend {
+        profile: DummyBackend::new().profile().clone(),
+        cp: Arc::clone(&cp),
+    });
+
+    let active_from: i64 = 1_776_000_000_000;
+    let slot_ms: i64 = 1_776_000_060_000;
+    let now_ms = slot_ms + 10_000;
+    let clock = Arc::new(VirtualClock::new(now_ms as u64));
+    let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), Some(backend));
+
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", env.ws.0),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched-cloud-1".to_string(),
+    };
+
+    // 1. Neither :sr nor schedule-<id> is synced -> must NOT plan or dispatch.
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-cloud-1",
+        "unsynced initial gate",
+    );
+
+    // Seed a preserved SessionPrepared run (as if prepared before disconnect).
+    let run_key = lody_kernel::schedule_run_key("sched-cloud-1", "act-cloud-1", slot_ms);
+    let ids = lody_kernel::schedule_run_ids(
+        &run_key,
+        "sched-cloud-1",
+        &lody_kernel::KernelScheduleDestination::NewSession,
+    );
+    let preserved_payload = json!({
+        "runKey": run_key,
+        "workspaceId": env.ws.0,
+        "scheduleId": "sched-cloud-1",
+        "activationId": "act-cloud-1",
+        "machineId": env.mid.0,
+        "agentConfigId": "cfg-ts-cloud-1",
+        "scheduledFor": slot_ms,
+        "plannedAt": slot_ms,
+        "definitionFingerprint": fp,
+        "state": "session_prepared",
+        "manual": false,
+        "sessionId": ids.session_id,
+        "userTurnId": ids.user_turn_id,
+        "sourceEntryId": ids.source_entry_id,
+        "attempts": 1,
+        "updatedAt": slot_ms,
+        "definition": def,
+        "prompt": prompt,
+        "prepared": {
+            "sessionId": ids.session_id,
+            "meta": {
+                "id": ids.session_id,
+                "machineId": env.mid.0,
+                "userId": env.owner,
+                "agentConfigId": "cfg-ts-cloud-1"
+            },
+            "userTurn": {
+                "id": ids.user_turn_id,
+                "role": "user",
+                "status": "prepared",
+                "userId": env.owner,
+                "author": { "v": 1, "kind": "human", "userId": env.owner },
+                "items": [{ "type": "text", "text": prompt }],
+                "inputConfig": {
+                    "mcpServerIds": [],
+                    "prompt": prompt,
+                    "cliType": "custom",
+                    "agentType": "scripted-conformance",
+                    "agentConfigId": "cfg-ts-cloud-1"
+                }
+            }
+        }
+    });
+    ledger
+        .commit_planned_slot(
+            &ScheduleCursorRecord {
+                workspace_id: env.ws.clone(),
+                schedule_id: "sched-cloud-1".to_string(),
+                activation_id: "act-cloud-1".to_string(),
+                fingerprint: fp.clone(),
+                last_slot: Some(slot_ms),
+                next_slot: Some(active_from + 120_000),
+                updated_at: slot_ms,
+            },
+            Some(&ScheduleLedgerRunRecord {
+                run_key: run_key.clone(),
+                workspace_id: env.ws.clone(),
+                schedule_id: "sched-cloud-1".to_string(),
+                state: ScheduleRunState::SessionPrepared,
+                planned_at: slot_ms,
+                payload_json: serde_json::to_string(&preserved_payload).unwrap(),
+            }),
+        )
+        .unwrap();
+
+    // :sr Syncing, schedule-<id> Syncing -> preserved run stays SessionPrepared, not invalidated.
+    let sr_g1 = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    let doc_g1 = hub
+        .begin_remote_room_sync_generation(&env.ws, &doc_room)
+        .unwrap();
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 1_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_eq!(
+        ledger.get_run(&run_key).unwrap().unwrap().state,
+        ScheduleRunState::SessionPrepared
+    );
+
+    // 2. :sr Synced, schedule-<id> still Syncing -> still preserved and not dispatched.
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g1)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 2_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_eq!(
+        ledger.get_run(&run_key).unwrap().unwrap().state,
+        ScheduleRunState::SessionPrepared
+    );
+
+    // 3. Both Synced, but backend denies verify_machine_access -> RetryWait (not launched, not skipped).
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &doc_room, doc_g1)
+            .unwrap()
+    );
+    cp.allowed.store(false, Ordering::SeqCst);
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 3_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    let denied_run = ledger.get_run(&run_key).unwrap().unwrap();
+    assert_eq!(denied_run.state, ScheduleRunState::RetryWait);
+
+    // 4. Disconnect before retry timer expires -> reconnect later -> executes once without duplicate.
+    cp.allowed.store(true, Ordering::SeqCst);
+    let sr_g2 = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    let after_retry_ms = now_ms + 35_000;
+    clock.set_epoch_ms(after_retry_ms as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, after_retry_ms).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_eq!(
+        ledger.get_run(&run_key).unwrap().unwrap().state,
+        ScheduleRunState::RetryWait
+    );
+
+    // Reconnect completes on new generation -> dispatches once and finishes.
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g2)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, after_retry_ms + 1_000).await;
+    let finished = wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &run_key,
+        &clock,
+        after_retry_ms + 1_000,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    assert_eq!(finished.state, ScheduleRunState::Finished);
+    assert_eq!(acp.launches().len(), 1);
+
+    // Re-tick on same slot must not send a second time.
+    tick_schedules(&runtime, &env.ws, &env.owner, after_retry_ms + 5_000).await;
+    assert_eq!(acp.launches().len(), 1);
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_connected_plaintext_rejects_e2ee_wrong_author_wrong_machine_and_invalidates_after_reconnect_pause()
+ {
+    let env = FixtureEnv::new("ws_cloud_guard_1", "user_cloud_owner");
+    drop(fs::remove_file(env.data_dir.join("local-identity.json")));
+    fs::write(
+        env.data_dir.join("credentials.json"),
+        serde_json::to_string_pretty(&json!({
+            "token": "cli_tok_guard",
+            "user": { "id": env.owner },
+            "machine": { "machineId": env.mid.0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        env.data_dir.join("workspace-catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "identity": { "userId": env.owner },
+            "machine": { "machineId": env.mid.0 },
+            "workspaces": [{
+                "workspaceId": env.ws.0,
+                "name": "Cloud Guard WS",
+                "slug": "cloud-guard",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", env.ws.0),
+    };
+    let sr_g = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g)
+            .unwrap()
+    );
+
+    // Seed ineligible/wrong-target schedules and mark their docs synced.
+    let cases = [
+        (
+            "sched-wrong-author",
+            make_ts_interval_definition(
+                "sched-wrong-author",
+                "user_other",
+                &env.mid.0,
+                true,
+                "act-1",
+                "cfg-ts-local-1",
+            ),
+            false,
+        ),
+        (
+            "sched-wrong-machine",
+            make_ts_interval_definition(
+                "sched-wrong-machine",
+                &env.owner,
+                "m_other",
+                true,
+                "act-1",
+                "cfg-ts-local-1",
+            ),
+            false,
+        ),
+        (
+            "sched-elevated",
+            make_ts_interval_definition(
+                "sched-elevated",
+                &env.owner,
+                &env.mid.0,
+                true,
+                "act-1",
+                "cfg-ts-local-1",
+            ),
+            true,
+        ),
+    ];
+    for (id, def, elevated) in &cases {
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            id,
+            def,
+            "blocked prompt",
+            *elevated,
+            None,
+            None,
+        );
+        let doc_room = DataPlaneRoom::Doc {
+            doc_id: format!("schedule-{id}"),
+        };
+        let dg = hub
+            .begin_remote_room_sync_generation(&env.ws, &doc_room)
+            .unwrap();
+        assert!(
+            hub.mark_remote_room_connection_synced(&env.ws, &doc_room, dg)
+                .unwrap()
+        );
+    }
+
+    // Seed a valid schedule with an in-flight SessionPrepared run whose remote state is paused on reconnect.
+    let slot_ms: i64 = 1_776_000_060_000;
+    let now_ms: i64 = slot_ms + 10_000;
+    let def_v1 = make_ts_interval_definition(
+        "sched-pause-reconn",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-1",
+        "cfg-ts-local-1",
+    );
+    let fp_v1 = compute_ts_definition_fingerprint(&def_v1, "pause prompt");
+    let rk = lody_kernel::schedule_run_key("sched-pause-reconn", "act-1", slot_ms);
+    let ids = lody_kernel::schedule_run_ids(
+        &rk,
+        "sched-pause-reconn",
+        &lody_kernel::KernelScheduleDestination::NewSession,
+    );
+    let pause_doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched-pause-reconn".to_string(),
+    };
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-pause-reconn",
+        &def_v1,
+        "pause prompt",
+        false,
+        None,
+        None,
+    );
+    let pause_dg = hub
+        .begin_remote_room_sync_generation(&env.ws, &pause_doc_room)
+        .unwrap();
+
+    let clock = Arc::new(VirtualClock::new(now_ms as u64));
+    let (runtime, ledger, _repo, acp) =
+        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+    ledger
+        .commit_planned_slot(
+            &ScheduleCursorRecord {
+                workspace_id: env.ws.clone(),
+                schedule_id: "sched-pause-reconn".to_string(),
+                activation_id: "act-1".to_string(),
+                fingerprint: fp_v1.clone(),
+                last_slot: Some(slot_ms),
+                next_slot: None,
+                updated_at: slot_ms,
+            },
+            Some(&ScheduleLedgerRunRecord {
+                run_key: rk.clone(),
+                workspace_id: env.ws.clone(),
+                schedule_id: "sched-pause-reconn".to_string(),
+                state: ScheduleRunState::SessionPrepared,
+                planned_at: slot_ms,
+                payload_json: json!({
+                    "runKey": rk,
+                    "workspaceId": env.ws.0,
+                    "scheduleId": "sched-pause-reconn",
+                    "activationId": "act-1",
+                    "machineId": env.mid.0,
+                    "definitionFingerprint": fp_v1,
+                    "state": "session_prepared",
+                    "manual": false,
+                    "sessionId": ids.session_id,
+                    "userTurnId": ids.user_turn_id,
+                    "sourceEntryId": ids.source_entry_id,
+                    "definition": def_v1,
+                    "prompt": "pause prompt",
+                })
+                .to_string(),
+            }),
+        )
+        .unwrap();
+
+    // Before schedule doc finishes sync, none of the wrong targets plan and paused run stays preserved.
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
+    assert_eq!(acp.launches().len(), 0);
+    for blocked_id in [
+        "sched-wrong-author",
+        "sched-wrong-machine",
+        "sched-elevated",
+    ] {
+        assert_no_schedule_runs(
+            &env.schedules_db_path(),
+            &env.ws,
+            blocked_id,
+            "connected target/eligibility filter",
+        );
+    }
+    assert_eq!(
+        ledger.get_run(&rk).unwrap().unwrap().state,
+        ScheduleRunState::SessionPrepared
+    );
+
+    // Remote pauses the schedule and schedule-sched-pause-reconn finishes sync -> invalidates cleanly.
+    let mut def_paused = make_ts_interval_definition(
+        "sched-pause-reconn",
+        &env.owner,
+        &env.mid.0,
+        false,
+        "act-2",
+        "cfg-ts-local-1",
+    );
+    if let Some(obj) = def_paused.as_object_mut() {
+        obj.insert("updatedAt".to_string(), json!(slot_ms + 5_000));
+    }
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-pause-reconn",
+        &def_paused,
+        "pause prompt",
+        false,
+        None,
+        None,
+    );
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &pause_doc_room, pause_dg)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 1_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_eq!(
+        ledger.get_run(&rk).unwrap().unwrap().state,
+        ScheduleRunState::Skipped
+    );
+
+    // E2EE marker blocks execution even when rooms are synced.
+    fs::write(env.data_dir.join("workspace-catalog.json.e2ee"), "{}").unwrap();
+    let def_e2ee = make_ts_interval_definition(
+        "sched-e2ee-blocked",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-e2ee",
+        "cfg-ts-local-1",
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-e2ee-blocked",
+        &def_e2ee,
+        "e2ee prompt",
+        false,
+        None,
+        None,
+    );
+    let e2ee_doc = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched-e2ee-blocked".to_string(),
+    };
+    let e2ee_dg = hub
+        .begin_remote_room_sync_generation(&env.ws, &e2ee_doc)
+        .unwrap();
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &e2ee_doc, e2ee_dg)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 2_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-e2ee-blocked",
+        "e2ee catalog marker `{}` must block planning",
+    );
+
+    // Structured encrypted catalog for the same account/machine/workspace must also block planning.
+    fs::write(
+        env.data_dir.join("workspace-catalog.json.e2ee"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "identity": { "userId": env.owner },
+            "machine": { "machineId": env.mid.0 },
+            "workspaces": [{
+                "workspaceId": env.ws.0,
+                "contentMode": "e2ee",
+                "state": "active"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    tick_schedules(&runtime, &env.ws, &env.owner, now_ms + 3_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-e2ee-blocked",
+        "structured e2ee catalog entry must block planning",
+    );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_connected_plaintext_remote_pause_during_disconnect_never_fires_across_multi_batch_catchup()
+ {
+    let env = FixtureEnv::new("ws_cloud_pause_catchup", "user_cloud_owner");
+    drop(fs::remove_file(env.data_dir.join("local-identity.json")));
+    fs::write(
+        env.data_dir.join("credentials.json"),
+        serde_json::to_string_pretty(&json!({
+            "token": "cli_tok_pause_catchup",
+            "user": { "id": env.owner },
+            "machine": { "machineId": env.mid.0 }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        env.data_dir.join("workspace-catalog.json"),
+        serde_json::to_string_pretty(&json!({
+            "schemaVersion": 1,
+            "identity": { "userId": env.owner },
+            "machine": { "machineId": env.mid.0 },
+            "workspaces": [{
+                "workspaceId": env.ws.0,
+                "name": "Pause Catchup WS",
+                "slug": "pause-catchup",
+                "role": "owner",
+                "contentMode": "plaintext",
+                "state": "active"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let active_from: i64 = 1_776_000_000_000;
+    let slot_1: i64 = active_from + 60_000;
+    let due_ms: i64 = slot_1 + 10_000;
+    let prompt = "Should never run after remote pause [MARK:ts-catchup-pause]";
+    let def_enabled = make_ts_interval_definition(
+        "sched-pause-catchup",
+        &env.owner,
+        &env.mid.0,
+        true,
+        "act-1",
+        "cfg-ts-local-1",
+    );
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-pause-catchup",
+        &def_enabled,
+        prompt,
+        false,
+        None,
+        None,
+    );
+
+    let sr_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:sr", env.ws.0),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "schedule-sched-pause-catchup".to_string(),
+    };
+    let sr_g1 = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    let doc_g1 = hub
+        .begin_remote_room_sync_generation(&env.ws, &doc_room)
+        .unwrap();
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g1)
+            .unwrap()
+    );
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &doc_room, doc_g1)
+            .unwrap()
+    );
+
+    // Before `activeFrom` is due: synced, ticks cleanly with zero planned runs or launches.
+    let pre_active_ms = active_from - 1_000;
+    let clock = Arc::new(VirtualClock::new(pre_active_ms as u64));
+    let (runtime, _ledger, _repo, acp) =
+        env.open_runtime(&hub, Arc::clone(&clock), Some(DummyBackend::new()));
+    tick_schedules(&runtime, &env.ws, &env.owner, pre_active_ms).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "pre-activeFrom baseline tick",
+    );
+
+    // Disconnect starts a fresh sync generation on both rooms; slot_1 becomes due while offline.
+    let sr_g2 = hub
+        .begin_remote_room_sync_generation(&env.ws, &sr_room)
+        .unwrap();
+    let doc_g2 = hub
+        .begin_remote_room_sync_generation(&env.ws, &doc_room)
+        .unwrap();
+    clock.set_epoch_ms(due_ms as u64);
+
+    // Catch-up batch 1 (no `upToDate: true` yet): both rooms stay Syncing with stale enabled=true.
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "catch-up batch 1 (both Syncing)",
+    );
+
+    // Catch-up batch 2: :sr receives intermediate non-pause update while still Syncing (no `upToDate: true`).
+    let mut def_enabled_v2 = def_enabled.clone();
+    if let Some(obj) = def_enabled_v2.as_object_mut() {
+        obj.insert("updatedAt".to_string(), json!(active_from + 5_000));
+    }
+    seed_ts_schedule(
+        &hub,
+        &env.ws,
+        "sched-pause-catchup",
+        &def_enabled_v2,
+        prompt,
+        false,
+        None,
+        None,
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 5_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "catch-up batch 2 (intermediate update while Syncing)",
+    );
+
+    // Catch-up batch 3: :sr finishes sync (`upToDate: true`) with remote pause (`enabled: false`),
+    // while `schedule-sched-pause-catchup` still holds stale `enabled: true` and remains Syncing.
+    let mut def_paused = make_ts_interval_definition(
+        "sched-pause-catchup",
+        &env.owner,
+        &env.mid.0,
+        false,
+        "act-2",
+        "cfg-ts-local-1",
+    );
+    if let Some(obj) = def_paused.as_object_mut() {
+        obj.insert("updatedAt".to_string(), json!(due_ms - 1_000));
+    }
+    let fp_paused = compute_ts_definition_fingerprint(&def_paused, prompt);
+    import_flock_entries(
+        &hub,
+        &env.ws,
+        &sr_room,
+        vec![(
+            vec![json!("schedule"), json!("sched-pause-catchup")],
+            json!({
+                "scheduleId": "sched-pause-catchup",
+                "title": "TS Interval Check",
+                "ownerId": env.owner,
+                "machineId": env.mid.0,
+                "enabled": false,
+                "activationId": "act-2",
+                "activeFrom": active_from,
+                "trigger": def_paused["trigger"],
+                "destination": def_paused["destination"],
+                "agentConfigId": "cfg-ts-local-1",
+                "createdAt": active_from,
+                "updatedAt": due_ms - 1_000,
+                "elevatedPermissions": false,
+                "definitionFingerprint": fp_paused,
+            }),
+        )],
+    );
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &sr_room, sr_g2)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 10_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "catch-up batch 3 (:sr Synced paused, doc still Syncing)",
+    );
+
+    // Final batch: schedule doc catches up with `enabled: false` + `upToDate: true`.
+    let paused_snap = build_ts_schedule_doc_snapshot_b64(&def_paused, prompt);
+    hub.import_room_delta(
+        &env.ws,
+        &doc_room,
+        DataPlaneDelta::DocUpdate {
+            data_base64: paused_snap,
+        },
+    )
+    .unwrap();
+    assert!(
+        hub.mark_remote_room_connection_synced(&env.ws, &doc_room, doc_g2)
+            .unwrap()
+    );
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 20_000).await;
+    tick_schedules(&runtime, &env.ws, &env.owner, due_ms + 80_000).await;
+    assert_eq!(acp.launches().len(), 0);
+    assert_no_schedule_runs(
+        &env.schedules_db_path(),
+        &env.ws,
+        "sched-pause-catchup",
+        "final batch (both Synced paused)",
+    );
+
+    runtime.shutdown().await;
 }

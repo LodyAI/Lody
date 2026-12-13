@@ -1,6 +1,12 @@
 use crate::DaemonRuntime;
 use crate::acp_helpers::parse_agent_config_record;
 use crate::schedule_runner::{is_session_archived_or_deleted, mark_run_state};
+pub(crate) use crate::ts_schedule_sync_gate::verify_pure_local_ts_workspace_owner;
+use crate::ts_schedule_sync_gate::{
+    TsLiveGateVerdict, TsWorkspaceExecutionGate, evaluate_ts_run_live_gate,
+    evaluate_ts_workspace_gate, is_ts_schedule_doc_synced, is_ts_schedule_doc_synced_for_runtime,
+    ts_schedule_author_matches, verify_connected_schedule_member_access,
+};
 use chrono::SecondsFormat;
 use lody_app::{
     ApplicationService, PortError, PortErrorKind, PortResult, SessionId, TurnId, WorkspaceId,
@@ -13,12 +19,10 @@ use lody_kernel::{
 use lody_ports::{
     AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
     ScheduleCursorRecord, ScheduleLedgerRunRecord, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
-    ScheduleRunAuthority, ScheduleRunExpectation, ScheduleRunState, StorageLeaseMode,
-    TsExecutableSchedule, WorkspaceSecurityMode,
+    ScheduleRunAuthority, ScheduleRunExpectation, ScheduleRunState, TsExecutableSchedule,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 
 const TS_CONFIG_RETRY_DELAY_MS: i64 = 30_000;
@@ -81,166 +85,6 @@ fn build_agent_prompt(prompt: &str, agent_prompt: &str) -> String {
     }
 }
 
-fn has_e2ee_catalog_evidence(ws: &Value) -> bool {
-    ws.get("contentMode").and_then(Value::as_str) == Some("e2ee")
-        || ws
-            .get("genesisHash")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        || ["e2eeBinding", "e2ee", "encryption"]
-            .iter()
-            .any(|k| ws.get(*k).is_some_and(|v| !v.is_null()))
-}
-
-fn read_json_file(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-/// Proves that `workspace_id` is a purely local, plaintext workspace owned by
-/// the local `local:*` identity on this machine (never inferred from `backend.is_none()`).
-pub(crate) fn verify_pure_local_ts_workspace_owner(
-    runtime: &DaemonRuntime,
-    workspace_id: &WorkspaceId,
-) -> Option<String> {
-    if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
-        || runtime.deps.backend.is_some()
-        || runtime.loro_runner.is_none()
-    {
-        return None;
-    }
-    if !workspace_id.0.starts_with("lw_") {
-        return None;
-    }
-    let dp = runtime.data_plane_slot.read().clone()?;
-    if !matches!(
-        runtime.resolve_workspace_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Plaintext)
-    ) {
-        return None;
-    }
-    if !matches!(
-        dp.workspace_bundle_security_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Plaintext)
-    ) {
-        return None;
-    }
-
-    let data_dir = runtime.project_catalog_data_dir.as_deref()?;
-    for forbidden in [
-        "credentials.json",
-        "workspace-catalog.json.e2ee",
-        "workspace-catalog.json.e2ee-invalid",
-    ] {
-        if data_dir.join(forbidden).try_exists().unwrap_or(true) {
-            return None;
-        }
-    }
-
-    let identity_doc = read_json_file(&data_dir.join("local-identity.json"))?;
-    let local_uid = identity_doc
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())?
-        .to_string();
-
-    let catalog_doc = read_json_file(&data_dir.join("workspace-catalog.json"))?;
-    let catalog_uid = catalog_doc
-        .pointer("/identity/userId")
-        .and_then(Value::as_str)
-        .map(str::trim)?;
-    if catalog_uid != local_uid {
-        return None;
-    }
-    if let Some(catalog_mid) = catalog_doc
-        .pointer("/machine/machineId")
-        .and_then(Value::as_str)
-        && catalog_mid != runtime.deps.machine_id.0
-    {
-        return None;
-    }
-
-    let workspaces = catalog_doc.get("workspaces").and_then(Value::as_array)?;
-    let mut matched_local = false;
-    for ws in workspaces {
-        let Some(id) = ws.get("workspaceId").and_then(Value::as_str) else {
-            continue;
-        };
-        let state = ws.get("state").and_then(Value::as_str).unwrap_or("");
-        let slug = ws.get("slug").and_then(Value::as_str);
-        if state == "active" && (!id.starts_with("lw_") || slug != Some("local")) {
-            return None;
-        }
-        if id != workspace_id.0 {
-            continue;
-        }
-        if slug != Some("local")
-            || state != "active"
-            || ws.get("role").and_then(Value::as_str) != Some("owner")
-            || has_e2ee_catalog_evidence(ws)
-            || ws.get("accessSnapshot").is_some_and(|v| !v.is_null())
-            || ws
-                .get("memberAccessSnapshots")
-                .is_some_and(|v| !v.is_null())
-        {
-            return None;
-        }
-        match ws.get("contentMode") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(mode)) if mode == "plaintext" => {}
-            _ => return None,
-        }
-        matched_local = true;
-    }
-    if !matched_local {
-        return None;
-    }
-
-    if let Ok(Some(mode_val)) = dp.flock_get_value(
-        workspace_id,
-        &DataPlaneRoom::Meta,
-        &["workspace", "securityMode"],
-    ) {
-        let Ok(mode) = serde_json::from_value::<WorkspaceSecurityMode>(mode_val) else {
-            return None;
-        };
-        if mode != WorkspaceSecurityMode::Plaintext {
-            return None;
-        }
-    }
-
-    let machine_room_id = format!("machine-{}", runtime.deps.machine_id.0);
-    if matches!(
-        dp.flock_get_value(workspace_id, &DataPlaneRoom::Meta, &["e", &machine_room_id]),
-        Ok(Some(Value::Bool(false))) | Err(_)
-    ) {
-        return None;
-    }
-    let meta_owner = dp
-        .flock_get_value(
-            workspace_id,
-            &DataPlaneRoom::Meta,
-            &["m", &machine_room_id, "ownerUserId"],
-        )
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_str().map(str::to_owned));
-    if meta_owner.as_deref() != Some(local_uid.as_str()) {
-        return None;
-    }
-    if let Ok(Some(host_type)) = dp.flock_get_value(
-        workspace_id,
-        &DataPlaneRoom::Meta,
-        &["m", &machine_room_id, "hostType"],
-    ) && host_type.as_str() != Some("user")
-    {
-        return None;
-    }
-
-    Some(local_uid)
-}
-
 fn validate_local_agent_config(
     dp: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
@@ -288,7 +132,15 @@ pub(crate) fn plan_ts_executable_schedules(
     now_ms: i64,
     record_wake: &mut impl FnMut(Option<i64>),
 ) -> PortResult<()> {
-    let Some(local_uid) = verify_pure_local_ts_workspace_owner(runtime, workspace_id) else {
+    let gate = evaluate_ts_workspace_gate(runtime, workspace_id);
+    let is_connected = match &gate {
+        TsWorkspaceExecutionGate::PureLocal { .. } => false,
+        TsWorkspaceExecutionGate::ConnectedReady { .. } => true,
+        TsWorkspaceExecutionGate::ConnectedSyncPending | TsWorkspaceExecutionGate::Blocked => {
+            return Ok(());
+        }
+    };
+    let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return Ok(());
     };
     let ts_schedules =
@@ -306,7 +158,11 @@ pub(crate) fn plan_ts_executable_schedules(
         let sched = &ts_sched.record;
         if !sched.enabled
             || sched.machine_id != runtime.deps.machine_id
-            || sched.author_user_id.0 != local_uid
+            || !ts_schedule_author_matches(&gate, &sched.author_user_id)
+        {
+            continue;
+        }
+        if is_connected && !is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &sched.schedule_id)
         {
             continue;
         }
@@ -509,23 +365,6 @@ fn plan_single_ts_schedule(
         );
     }
     Ok(())
-}
-
-fn ts_run_matches_live_gate(
-    runtime: &DaemonRuntime,
-    workspace_id: &WorkspaceId,
-    ts_sched: &TsExecutableSchedule,
-    expected_act: &str,
-    expected_fp: &str,
-) -> Option<String> {
-    let local_uid = verify_pure_local_ts_workspace_owner(runtime, workspace_id)?;
-    let s = &ts_sched.record;
-    (s.enabled
-        && s.machine_id == runtime.deps.machine_id
-        && s.author_user_id.0 == local_uid
-        && s.activation_id == expected_act
-        && s.definition_fingerprint == expected_fp)
-        .then_some(local_uid)
 }
 
 struct PreparedSessionInputSpec<'a> {
@@ -871,9 +710,24 @@ fn handle_ts_live_gate_miss(
     {
         return Ok(());
     }
-    let owner_present = verify_pure_local_ts_workspace_owner(runtime, workspace_id);
-    let invalidated = match (ts_sched, owner_present) {
-        (Some(_), Some(_)) => true,
+    let gate = evaluate_ts_workspace_gate(runtime, workspace_id);
+    match &gate {
+        TsWorkspaceExecutionGate::ConnectedSyncPending => return Ok(()),
+        TsWorkspaceExecutionGate::ConnectedReady { .. }
+            if !is_ts_schedule_doc_synced_for_runtime(runtime, workspace_id, &run.schedule_id) =>
+        {
+            return Ok(());
+        }
+        TsWorkspaceExecutionGate::Blocked if runtime.deps.backend.is_some() => return Ok(()),
+        _ => {}
+    }
+    let owner_ready = matches!(
+        gate,
+        TsWorkspaceExecutionGate::PureLocal { .. }
+            | TsWorkspaceExecutionGate::ConnectedReady { .. }
+    );
+    let invalidated = match (ts_sched, owner_ready) {
+        (Some(_), true) => true,
         _ => matches!(
             runtime.deps.schedule_repo.inspect_schedule_run_authority(
                 workspace_id,
@@ -901,6 +755,35 @@ fn handle_ts_live_gate_miss(
         )?;
     }
     Ok(())
+}
+
+fn defer_ts_owner_or_agent_unavailable(
+    runtime: &DaemonRuntime,
+    run_key: &str,
+    allowed_from: &[ScheduleRunState],
+    payload: &mut Value,
+    restore_attempts: Option<u32>,
+    now_ms: i64,
+    record_wake: &mut impl FnMut(Option<i64>),
+) -> PortResult<()> {
+    let next_retry = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS);
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(attempts) = restore_attempts {
+            obj.insert("attempts".to_string(), json!(attempts));
+        }
+        obj.insert("retryAt".to_string(), json!(next_retry));
+        obj.insert("nextAttemptAt".to_string(), json!(next_retry));
+    }
+    record_wake(Some(next_retry));
+    mark_run_state(
+        runtime,
+        run_key,
+        allowed_from,
+        ScheduleRunState::RetryWait,
+        payload,
+        Some("OWNER_OR_AGENT_UNAVAILABLE"),
+        now_ms,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,26 +822,34 @@ pub(crate) async fn process_ts_active_run(
         .pointer("/definition/updatedAt")
         .and_then(Value::as_i64);
 
-    let Some(local_uid) = ts_run_matches_live_gate(
+    let (local_uid, is_connected) = match evaluate_ts_run_live_gate(
         runtime,
         workspace_id,
-        initial_sched,
+        &run.schedule_id,
+        Some(initial_sched),
         &expected_act,
         &expected_fp,
-    ) else {
-        handle_ts_live_gate_miss(
-            runtime,
-            workspace_id,
-            run,
-            Some(initial_sched),
-            &expected_act,
-            &expected_fp,
-            expected_def_updated_at,
-            pre_dispatch_states,
-            payload,
-            now_ms,
-        )?;
-        return Ok(());
+    ) {
+        TsLiveGateVerdict::Authorized {
+            session_owner_uid,
+            is_connected,
+        } => (session_owner_uid, is_connected),
+        TsLiveGateVerdict::PreserveLedger => return Ok(()),
+        TsLiveGateVerdict::Mismatch => {
+            handle_ts_live_gate_miss(
+                runtime,
+                workspace_id,
+                run,
+                Some(initial_sched),
+                &expected_act,
+                &expected_fp,
+                expected_def_updated_at,
+                pre_dispatch_states,
+                payload,
+                now_ms,
+            )?;
+            return Ok(());
+        }
     };
 
     if now_ms.saturating_sub(run.planned_at)
@@ -979,28 +870,71 @@ pub(crate) async fn process_ts_active_run(
     let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return Ok(());
     };
+    if is_connected
+        && !verify_connected_schedule_member_access(
+            runtime,
+            workspace_id,
+            &initial_sched.record.author_user_id,
+        )
+        .await
+    {
+        return defer_ts_owner_or_agent_unavailable(
+            runtime,
+            &run.run_key,
+            pre_dispatch_states,
+            payload,
+            None,
+            now_ms,
+            record_wake,
+        );
+    }
+    if is_connected {
+        let post_auth_raw = runtime
+            .deps
+            .schedule_repo
+            .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
+        match evaluate_ts_run_live_gate(
+            runtime,
+            workspace_id,
+            &run.schedule_id,
+            post_auth_raw.as_ref(),
+            &expected_act,
+            &expected_fp,
+        ) {
+            TsLiveGateVerdict::Authorized { .. } => {}
+            TsLiveGateVerdict::PreserveLedger => return Ok(()),
+            TsLiveGateVerdict::Mismatch => {
+                handle_ts_live_gate_miss(
+                    runtime,
+                    workspace_id,
+                    run,
+                    post_auth_raw.as_ref(),
+                    &expected_act,
+                    &expected_fp,
+                    expected_def_updated_at,
+                    pre_dispatch_states,
+                    payload,
+                    now_ms,
+                )?;
+                return Ok(());
+            }
+        }
+    }
     let Some((cfg, agent_prompt)) = validate_local_agent_config(
         dp.as_ref(),
         workspace_id,
         &runtime.deps.machine_id.0,
         &initial_sched.record.adapter_id,
     ) else {
-        let next_retry = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS);
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("retryAt".to_string(), json!(next_retry));
-            obj.insert("nextAttemptAt".to_string(), json!(next_retry));
-        }
-        record_wake(Some(next_retry));
-        mark_run_state(
+        return defer_ts_owner_or_agent_unavailable(
             runtime,
             &run.run_key,
             pre_dispatch_states,
-            ScheduleRunState::RetryWait,
             payload,
-            Some("OWNER_OR_AGENT_UNAVAILABLE"),
+            None,
             now_ms,
-        )?;
-        return Ok(());
+            record_wake,
+        );
     };
 
     let ids = schedule_run_ids(
@@ -1155,28 +1089,39 @@ pub(crate) async fn process_ts_active_run(
         }
     }
 
-    // Recheck 2 (after materialize): re-read registry + document + local origin gate.
+    // Recheck 2 (after materialize): re-read registry + document + origin/sync gate.
     let recheck_2_raw = runtime
         .deps
         .schedule_repo
         .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
-    let Some(recheck_2) = recheck_2_raw.as_ref().filter(|latest| {
-        ts_run_matches_live_gate(runtime, workspace_id, latest, &expected_act, &expected_fp)
-            .is_some()
-    }) else {
-        handle_ts_live_gate_miss(
-            runtime,
-            workspace_id,
-            run,
-            recheck_2_raw.as_ref(),
-            &expected_act,
-            &expected_fp,
-            expected_def_updated_at,
-            &[ScheduleRunState::SessionPrepared],
-            payload,
-            now_ms,
-        )?;
-        return Ok(());
+    let recheck_2 = match evaluate_ts_run_live_gate(
+        runtime,
+        workspace_id,
+        &run.schedule_id,
+        recheck_2_raw.as_ref(),
+        &expected_act,
+        &expected_fp,
+    ) {
+        TsLiveGateVerdict::Authorized { .. } => match recheck_2_raw.as_ref() {
+            Some(sched) => sched,
+            None => return Ok(()),
+        },
+        TsLiveGateVerdict::PreserveLedger => return Ok(()),
+        TsLiveGateVerdict::Mismatch => {
+            handle_ts_live_gate_miss(
+                runtime,
+                workspace_id,
+                run,
+                recheck_2_raw.as_ref(),
+                &expected_act,
+                &expected_fp,
+                expected_def_updated_at,
+                &[ScheduleRunState::SessionPrepared],
+                payload,
+                now_ms,
+            )?;
+            return Ok(());
+        }
     };
     if now_ms.saturating_sub(run.planned_at) >= recheck_2.record.retry_policy.dispatch_max_age_ms {
         mark_run_state(
@@ -1200,23 +1145,15 @@ pub(crate) async fn process_ts_active_run(
     )
     .is_none()
     {
-        let next_retry = now_ms.saturating_add(TS_CONFIG_RETRY_DELAY_MS);
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("attempts".to_string(), json!(prior_attempts));
-            obj.insert("retryAt".to_string(), json!(next_retry));
-            obj.insert("nextAttemptAt".to_string(), json!(next_retry));
-        }
-        record_wake(Some(next_retry));
-        mark_run_state(
+        return defer_ts_owner_or_agent_unavailable(
             runtime,
             &run.run_key,
             &[ScheduleRunState::SessionPrepared],
-            ScheduleRunState::RetryWait,
             payload,
-            Some("OWNER_OR_AGENT_UNAVAILABLE"),
+            Some(prior_attempts),
             now_ms,
-        )?;
-        return Ok(());
+            record_wake,
+        );
     }
     if is_session_archived_or_deleted(runtime, workspace_id, &target_session_id) {
         mark_run_state(
@@ -1230,28 +1167,54 @@ pub(crate) async fn process_ts_active_run(
         )?;
         return Ok(());
     }
+    if is_connected
+        && !verify_connected_schedule_member_access(
+            runtime,
+            workspace_id,
+            &recheck_2.record.author_user_id,
+        )
+        .await
+    {
+        return defer_ts_owner_or_agent_unavailable(
+            runtime,
+            &run.run_key,
+            &[ScheduleRunState::SessionPrepared],
+            payload,
+            Some(prior_attempts),
+            now_ms,
+            record_wake,
+        );
+    }
 
     let recheck_3 = runtime
         .deps
         .schedule_repo
         .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
-    if !recheck_3.as_ref().is_some_and(|latest| {
-        ts_run_matches_live_gate(runtime, workspace_id, latest, &expected_act, &expected_fp)
-            .is_some()
-    }) {
-        handle_ts_live_gate_miss(
-            runtime,
-            workspace_id,
-            run,
-            recheck_3.as_ref(),
-            &expected_act,
-            &expected_fp,
-            expected_def_updated_at,
-            &[ScheduleRunState::SessionPrepared],
-            payload,
-            now_ms,
-        )?;
-        return Ok(());
+    match evaluate_ts_run_live_gate(
+        runtime,
+        workspace_id,
+        &run.schedule_id,
+        recheck_3.as_ref(),
+        &expected_act,
+        &expected_fp,
+    ) {
+        TsLiveGateVerdict::Authorized { .. } => {}
+        TsLiveGateVerdict::PreserveLedger => return Ok(()),
+        TsLiveGateVerdict::Mismatch => {
+            handle_ts_live_gate_miss(
+                runtime,
+                workspace_id,
+                run,
+                recheck_3.as_ref(),
+                &expected_act,
+                &expected_fp,
+                expected_def_updated_at,
+                &[ScheduleRunState::SessionPrepared],
+                payload,
+                now_ms,
+            )?;
+            return Ok(());
+        }
     }
 
     let dp_disp = Arc::clone(&dp);
