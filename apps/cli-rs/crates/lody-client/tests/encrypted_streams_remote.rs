@@ -1181,7 +1181,7 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
         .authorize_encrypted_content(&ws_a, &genesis_a)
         .await
         .expect_err("restarted locked ws-a must reject credential access before unlock");
-    assert_eq!(locked_auth_a.kind, PortErrorKind::Unavailable);
+    assert_eq!(locked_auth_a.kind, PortErrorKind::Forbidden);
     assert_eq!(peer_backend.e2ee_control.calls.lock().len(), pre_stop_calls);
 
     drop(
