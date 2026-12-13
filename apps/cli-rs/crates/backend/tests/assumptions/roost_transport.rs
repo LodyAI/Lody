@@ -264,6 +264,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
             Ok(RoostImportFramesOutcome {
                 changed: applied,
                 remote_changes_applied: applied,
+                has_pending_dependencies: false,
                 latest_cursor: order.len() as u64,
             })
         }
@@ -896,6 +897,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
             Ok(RoostImportFramesOutcome {
                 changed,
                 remote_changes_applied: changed,
+                has_pending_dependencies: false,
                 latest_cursor: entry.len() as u64,
             })
         }
@@ -1312,6 +1314,7 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
             Ok(RoostImportFramesOutcome {
                 changed: !frames.is_empty(),
                 remote_changes_applied: !frames.is_empty(),
+                has_pending_dependencies: false,
                 latest_cursor: 1,
             })
         }
@@ -1728,6 +1731,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
             Ok(RoostImportFramesOutcome {
                 changed: !frames.is_empty(),
                 remote_changes_applied: !frames.is_empty(),
+                has_pending_dependencies: false,
                 latest_cursor: 1,
             })
         }
@@ -2152,5 +2156,477 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
     );
 
     handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_preserved_cursor() {
+    use lody_backend::cloud_config::CloudSessionConfig;
+    use lody_backend::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
+    use lody_backend::convex_client::ConvexAsyncClient;
+    use lody_backend::loro_streams::StreamsHttpClient;
+    use lody_backend::roost_transport::{
+        ROOST_MAX_CONCURRENT_JOINS, ROOST_MAX_HOLE_REPAIRS, ROOST_MAX_RESIDENT_ROOMS,
+        RoostTransportCoordinator,
+    };
+    use lody_ports::BackendNetworkPolicy;
+    use tokio_util::sync::CancellationToken;
+
+    struct HoleServerState {
+        catchup_offsets: Mutex<BTreeMap<String, Vec<String>>>,
+        catchup_calls: Mutex<BTreeMap<String, u32>>,
+        sse_sent_hole: AtomicBool,
+        sse_offsets_after_heal: Mutex<Vec<String>>,
+        sse_healed_tx: watch::Sender<bool>,
+        stuck_parent_available: AtomicBool,
+    }
+
+    struct HoleSyncPort {
+        indexes: Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>,
+        imported: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+    }
+
+    impl DataPlaneSyncPort for HoleSyncPort {
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn merge_imported_delta_versions(
+            &self,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+            _: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            Ok(DataPlaneSyncResult {
+                server_version: None,
+                payload: None,
+            })
+        }
+        fn roost_is_plaintext_sync_allowed(&self, ws: &WorkspaceId) -> PortResult<bool> {
+            Ok(ws.0 == "ws_hole")
+        }
+        fn roost_read_sync_index(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+        ) -> PortResult<Option<Vec<u8>>> {
+            Ok(self
+                .indexes
+                .lock()
+                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
+                .cloned())
+        }
+        fn roost_cas_sync_index(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            table: &str,
+            key: &[u8],
+            expected: Option<&[u8]>,
+            new_value: &[u8],
+        ) -> PortResult<bool> {
+            let mut map = self.indexes.lock();
+            let k = (sid.to_string(), table.to_string(), key.to_vec());
+            if map.get(&k).map(Vec::as_slice) == expected {
+                map.insert(k, new_value.to_vec());
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+        fn roost_import_remote_frames(
+            &self,
+            _: &WorkspaceId,
+            sid: &str,
+            frames: &[Vec<u8>],
+        ) -> PortResult<RoostImportFramesOutcome> {
+            let mut map = self.imported.lock();
+            let entry = map.entry(sid.to_string()).or_default();
+            let before = entry.len();
+            for f in frames {
+                if !entry.contains(f) {
+                    entry.push(f.clone());
+                }
+            }
+            let changed = entry.len() > before;
+            let has_pending_dependencies = match sid {
+                "s-hole-catchup" => {
+                    entry.iter().any(|f| f == b"hole-child")
+                        && !entry.iter().any(|f| f == b"hole-parent")
+                }
+                "s-hole-stuck" => {
+                    entry.iter().any(|f| f == b"hole-stuck-child")
+                        && !entry.iter().any(|f| f == b"hole-stuck-parent")
+                }
+                "s-hole-sse" => {
+                    entry.iter().any(|f| f == b"sse-child")
+                        && !entry.iter().any(|f| f == b"sse-parent")
+                }
+                _ => false,
+            };
+            Ok(RoostImportFramesOutcome {
+                changed,
+                remote_changes_applied: changed,
+                has_pending_dependencies,
+                latest_cursor: entry.len() as u64,
+            })
+        }
+    }
+
+    struct NoopSink;
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    async fn h_get(
+        State(st): State<Arc<HoleServerState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<RoostTestStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        let sid = stream_id
+            .strip_prefix("ws_hole:sh:")
+            .unwrap_or(&stream_id)
+            .to_string();
+        let off = q.offset.unwrap_or_else(|| "-1".to_string());
+        if q.live.as_deref() == Some("sse") {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            if sid == "s-hole-sse" {
+                if !st.sse_sent_hole.swap(true, Ordering::SeqCst) {
+                    let b64 = STANDARD.encode(encode_items(&[b"sse-child".to_vec()]));
+                    return Ok((
+                        h,
+                        format!(
+                            "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000003\"}}\n\n"
+                        )
+                        .into_bytes(),
+                    ));
+                }
+                st.sse_offsets_after_heal.lock().push(off.clone());
+                if off == "00000000000000000003" {
+                    let _ok = st.sse_healed_tx.send(true).is_ok();
+                }
+            }
+            return Ok((h, b":keepalive\n\n".to_vec()));
+        }
+
+        st.catchup_offsets
+            .lock()
+            .entry(sid.clone())
+            .or_default()
+            .push(off.clone());
+        let call = {
+            let mut map = st.catchup_calls.lock();
+            let c = map.entry(sid.clone()).or_insert(0);
+            *c += 1;
+            *c
+        };
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-up-to-date",
+            axum::http::HeaderValue::from_static("true"),
+        );
+
+        match sid.as_str() {
+            "s-hole-catchup" => {
+                h.insert(
+                    "stream-next-offset",
+                    axum::http::HeaderValue::from_static("00000000000000000002"),
+                );
+                if call == 1 {
+                    return Ok((h, encode_items(&[b"hole-child".to_vec()])));
+                }
+                Ok((
+                    h,
+                    encode_items(&[b"hole-parent".to_vec(), b"hole-child".to_vec()]),
+                ))
+            }
+            "s-hole-stuck" => {
+                if st.stuck_parent_available.load(Ordering::SeqCst) {
+                    h.insert(
+                        "stream-next-offset",
+                        axum::http::HeaderValue::from_static("00000000000000000002"),
+                    );
+                    Ok((
+                        h,
+                        encode_items(&[
+                            b"hole-stuck-parent".to_vec(),
+                            b"hole-stuck-child".to_vec(),
+                        ]),
+                    ))
+                } else {
+                    h.insert(
+                        "stream-next-offset",
+                        axum::http::HeaderValue::from_static("00000000000000000001"),
+                    );
+                    Ok((h, encode_items(&[b"hole-stuck-child".to_vec()])))
+                }
+            }
+            "s-hole-sse" => {
+                if st.sse_sent_hole.load(Ordering::SeqCst) {
+                    h.insert(
+                        "stream-next-offset",
+                        axum::http::HeaderValue::from_static("00000000000000000003"),
+                    );
+                    Ok((
+                        h,
+                        encode_items(&[
+                            b"init-sse".to_vec(),
+                            b"sse-parent".to_vec(),
+                            b"sse-child".to_vec(),
+                        ]),
+                    ))
+                } else {
+                    h.insert(
+                        "stream-next-offset",
+                        axum::http::HeaderValue::from_static("00000000000000000001"),
+                    );
+                    Ok((h, encode_items(&[b"init-sse".to_vec()])))
+                }
+            }
+            _ => {
+                h.insert(
+                    "stream-next-offset",
+                    axum::http::HeaderValue::from_static("00000000000000000001"),
+                );
+                Ok((h, Vec::new()))
+            }
+        }
+    }
+
+    let (sse_healed_tx, mut sse_healed_rx) = watch::channel(false);
+    let st = Arc::new(HoleServerState {
+        catchup_offsets: Mutex::new(BTreeMap::new()),
+        catchup_calls: Mutex::new(BTreeMap::new()),
+        sse_sent_hole: AtomicBool::new(false),
+        sse_offsets_after_heal: Mutex::new(Vec::new()),
+        sse_healed_tx,
+        stuck_parent_available: AtomicBool::new(false),
+    });
+    let app = Router::new()
+        .route("/gw/ds/lody/{stream_id}", get(h_get))
+        .with_state(Arc::clone(&st));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok", "user": { "id": "u_hole" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let cfg = CloudSessionConfig::resolve(&env, temp.path()).unwrap();
+    let convex = Arc::new(ConvexAsyncClient::new(cfg).unwrap());
+    let network = BackendNetworkPolicy::default();
+    let streams_http = StreamsHttpClient::new(&network).unwrap();
+    let sync_port = Arc::new(HoleSyncPort {
+        indexes: Mutex::new(BTreeMap::new()),
+        imported: Mutex::new(BTreeMap::new()),
+    });
+    let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let coord = Arc::new(
+        RoostTransportCoordinator::with_limits(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+            Arc::new(|_, _| {}),
+            Arc::new(NoopSink),
+            streams_http,
+            &network,
+            convex,
+            "m_hole".to_string(),
+            5_000,
+            ROOST_MAX_RESIDENT_ROOMS,
+            ROOST_MAX_CONCURRENT_JOINS,
+        )
+        .unwrap()
+        .with_hole_repair_limit(ROOST_MAX_HOLE_REPAIRS),
+    );
+    let root_cancel = CancellationToken::new();
+    let gw = format!("{origin}/gw");
+    let link = WorkspaceCloudLink::new(
+        "ws_hole",
+        TokenSnapshot {
+            token: SecretString::new("tok_hole"),
+            gateway_base_url: gw.clone(),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+        Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
+        &root_cancel,
+    );
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. Catchup hole repair: first pass gets hole-child -> resets to -1 -> re-pulls parent + child.
+    let c1 = Arc::clone(&coord);
+    let rt1 = rt.clone();
+    let l1 = Arc::clone(&link);
+    let gw1 = gw.clone();
+    tokio::task::spawn_blocking(move || {
+        c1.sync_session_for_read_blocking(&rt1, "ws_hole", "s-hole-catchup", l1, &gw1, 5_000, 5_000)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(coord.hole_repairs_triggered(), 1);
+    assert_eq!(
+        st.catchup_offsets.lock().get("s-hole-catchup").cloned(),
+        Some(vec!["-1".to_string(), "-1".to_string()])
+    );
+    assert_eq!(
+        sync_port.imported.lock().get("s-hole-catchup").cloned(),
+        Some(vec![b"hole-child".to_vec(), b"hole-parent".to_vec()])
+    );
+    let key_catchup = roost_inbound_offset_key("ws_hole:sh:s-hole-catchup");
+    assert_eq!(
+        sync_port
+            .roost_read_sync_index(
+                &WorkspaceId("ws_hole".to_string()),
+                "s-hole-catchup",
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &key_catchup,
+            )
+            .unwrap(),
+        Some(b"00000000000000000002".to_vec())
+    );
+
+    // 2. Bounded hole repair exhaustion: stuck hole fails explicitly (retryable) after max=2 resets
+    //    and preserves inbound cursor at -1 so a later retry heals cleanly once parent arrives.
+    let c2 = Arc::clone(&coord);
+    let rt2 = rt.clone();
+    let l2 = Arc::clone(&link);
+    let gw2 = gw.clone();
+    let stuck_res = tokio::task::spawn_blocking(move || {
+        c2.sync_session_for_read_blocking(&rt2, "ws_hole", "s-hole-stuck", l2, &gw2, 5_000, 5_000)
+    })
+    .await
+    .unwrap();
+    let stuck_err = stuck_res.expect_err("exhausted hole repair must fail explicitly");
+    assert!(
+        stuck_err.disposition.is_retryable(),
+        "exhausted hole error must remain retryable: {stuck_err:?}"
+    );
+    assert_eq!(
+        coord.hole_repairs_triggered(),
+        1 + u64::from(ROOST_MAX_HOLE_REPAIRS)
+    );
+    assert_eq!(
+        st.catchup_offsets.lock().get("s-hole-stuck").cloned(),
+        Some(vec!["-1".to_string(), "-1".to_string(), "-1".to_string()])
+    );
+    let key_stuck = roost_inbound_offset_key("ws_hole:sh:s-hole-stuck");
+    assert_eq!(
+        sync_port
+            .roost_read_sync_index(
+                &WorkspaceId("ws_hole".to_string()),
+                "s-hole-stuck",
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &key_stuck,
+            )
+            .unwrap(),
+        Some(b"-1".to_vec()),
+        "exhausted hole must preserve -1 cursor rather than advancing past incomplete turn"
+    );
+
+    // Once parent arrives, a subsequent retry heals from the preserved -1 cursor.
+    st.stuck_parent_available.store(true, Ordering::SeqCst);
+    let c2_heal = Arc::clone(&coord);
+    let rt2_heal = rt.clone();
+    let l2_heal = Arc::clone(&link);
+    let gw2_heal = gw.clone();
+    tokio::task::spawn_blocking(move || {
+        c2_heal.sync_session_for_read_blocking(
+            &rt2_heal,
+            "ws_hole",
+            "s-hole-stuck",
+            l2_heal,
+            &gw2_heal,
+            5_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sync_port
+            .roost_read_sync_index(
+                &WorkspaceId("ws_hole".to_string()),
+                "s-hole-stuck",
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &key_stuck,
+            )
+            .unwrap(),
+        Some(b"00000000000000000002".to_vec())
+    );
+
+    // 3. Live SSE gap detection: SSE delivers sse-child without sse-parent -> triggers -1 reset & catchup.
+    let c3 = Arc::clone(&coord);
+    let rt3 = rt.clone();
+    let l3 = Arc::clone(&link);
+    let gw3 = gw.clone();
+    tokio::task::spawn_blocking(move || {
+        c3.sync_session_for_read_blocking(&rt3, "ws_hole", "s-hole-sse", l3, &gw3, 5_000, 5_000)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    sse_healed_rx.wait_for(|v| *v).await.unwrap();
+    assert!(
+        coord.hole_repairs_triggered() >= 2 + u64::from(ROOST_MAX_HOLE_REPAIRS),
+        "live SSE hole must increment hole_repairs_triggered"
+    );
+    assert_eq!(
+        sync_port.imported.lock().get("s-hole-sse").cloned(),
+        Some(vec![
+            b"init-sse".to_vec(),
+            b"sse-child".to_vec(),
+            b"sse-parent".to_vec(),
+        ])
+    );
+    let key_sse = roost_inbound_offset_key("ws_hole:sh:s-hole-sse");
+    assert_eq!(
+        sync_port
+            .roost_read_sync_index(
+                &WorkspaceId("ws_hole".to_string()),
+                "s-hole-sse",
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &key_sse,
+            )
+            .unwrap(),
+        Some(b"00000000000000000003".to_vec())
+    );
+
+    root_cancel.cancel();
+    link.shutdown();
     server.abort();
 }

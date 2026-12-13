@@ -148,6 +148,107 @@ fn roost_rst1_batch_matches_ts_content_v1_vector_and_rejects_corruption() {
 }
 
 #[test]
+fn roost_import_detects_incomplete_turn_hole_and_clears_after_replay() {
+    use loro_repo_engine::{ClientRequest, RpcResult};
+    use loro_repo_types::{RoostBatchWrite, RoostBatchWriteOp, RoostPathSegment};
+    use std::collections::BTreeMap;
+
+    let dir_peer = tempfile::tempdir().unwrap();
+    let dir_recv = tempfile::tempdir().unwrap();
+    let ws = WorkspaceId("ws-hole-check".to_string());
+    let sid = "sess-hole-01";
+    let peer = LoroEngineHub::open_dir(dir_peer.path(), MachineId("m-peer".to_string())).unwrap();
+    let recv = LoroEngineHub::open_dir(dir_recv.path(), MachineId("m-recv".to_string())).unwrap();
+    let canon = RoomKey::new(RoomKind::RoostStream, format!("{}:sh:{sid}", ws.0));
+    peer.ensure_room(&ws, &canon, BTreeMap::new()).unwrap();
+
+    let created = peer
+        .execute(ClientRequest::RoostWriteBatch {
+            namespace: ws.0.clone(),
+            room: canon.clone(),
+            writer_seed_b64: peer.roost_writer_seed_b64().to_string(),
+            writes: vec![RoostBatchWrite::Create {
+                parents: Vec::new(),
+                content_json: json!({
+                    "id": "turn-multi-seq",
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "part1" }]
+                })
+                .to_string(),
+            }],
+            index_puts: Vec::new(),
+            expected_event_cursor: None,
+            expected_indexes: Vec::new(),
+            receipt_checks: Vec::new(),
+            commit_metadata: None,
+            derived_indexes: None,
+            exclusive: false,
+            writer: None,
+        })
+        .unwrap();
+    let turn_id_hex = match created {
+        RpcResult::RoostBatch { updates, .. } => updates[0].turn_id_hex.clone(),
+        other => panic!("unexpected RoostBatch result: {other:?}"),
+    };
+    drop(
+        peer.execute(ClientRequest::RoostWriteBatch {
+            namespace: ws.0.clone(),
+            room: canon,
+            writer_seed_b64: peer.roost_writer_seed_b64().to_string(),
+            writes: vec![RoostBatchWrite::Edit {
+                turn_id_hex,
+                expected_next_seq: 1,
+                ops: vec![RoostBatchWriteOp::Set {
+                    path: vec![RoostPathSegment::Key("status".to_string())],
+                    value_json: json!("handled").to_string(),
+                }],
+            }],
+            index_puts: Vec::new(),
+            expected_event_cursor: None,
+            expected_indexes: Vec::new(),
+            receipt_checks: Vec::new(),
+            commit_metadata: None,
+            derived_indexes: None,
+            exclusive: false,
+            writer: None,
+        })
+        .unwrap(),
+    );
+
+    let all_frames = peer
+        .roost_export_local_frames(&ws, sid, 0, 256 * 1024)
+        .unwrap()
+        .frames;
+    assert_eq!(all_frames.len(), 2);
+
+    // Import only seq=1 edit before seq=0 create -> incomplete turn detected even on empty probe.
+    let partial = recv
+        .roost_import_remote_frames(&ws, sid, &[all_frames[1].clone()])
+        .unwrap();
+    assert!(
+        partial.has_pending_dependencies,
+        "importing seq=1 without seq=0 must surface has_pending_dependencies"
+    );
+    let empty_probe = recv.roost_import_remote_frames(&ws, sid, &[]).unwrap();
+    assert!(
+        empty_probe.has_pending_dependencies,
+        "empty re-probe must continue reporting incomplete turns across restart"
+    );
+
+    // Replay complete frames from offset -1 -> hole clears cleanly.
+    let repaired = recv
+        .roost_import_remote_frames(&ws, sid, &all_frames)
+        .unwrap();
+    assert!(repaired.remote_changes_applied);
+    assert!(
+        !repaired.has_pending_dependencies,
+        "hole repair replay must clear pending dependencies"
+    );
+    let entries = recv.roost_read_raw_entries(&ws, sid).unwrap();
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
 fn roost_transport_two_isolated_hubs_sync_bidirectionally_without_echo_or_duplicates() {
     let dir_rust = tempfile::tempdir().unwrap();
     let dir_ts_peer = tempfile::tempdir().unwrap();

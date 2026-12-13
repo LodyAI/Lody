@@ -277,6 +277,70 @@ fn roost_events_head_cursor(
     parse_u64_field(data.get("cursor"), "cursor")
 }
 
+fn room_has_incomplete_turns(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> PortResult<bool> {
+    const NIL_TURN_ID_HEX: &str = "00000000000000000000000000000000";
+    if let Some(nil_data) = roost_query_optional(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Header {
+            turn_id: NIL_TURN_ID_HEX.to_string(),
+        },
+    )? && nil_data.get("status").and_then(Value::as_str) == Some("incomplete")
+    {
+        return Ok(true);
+    }
+    let mut after = NIL_TURN_ID_HEX.to_string();
+    loop {
+        let Some(data) = roost_query_optional(
+            hub,
+            workspace_id,
+            room,
+            RoostQuery::Headers {
+                before: None,
+                after: Some(after.clone()),
+                limit: EVENTS_PAGE_LIMIT,
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(headers) = data.get("headers").and_then(Value::as_array) else {
+            return Ok(false);
+        };
+        if headers.is_empty() {
+            return Ok(false);
+        }
+        let mut last_turn_id = None;
+        for item in headers {
+            if item.get("status").and_then(Value::as_str) == Some("incomplete") {
+                return Ok(true);
+            }
+            if let Some(tid) = item.get("turn_id").and_then(Value::as_str).or_else(|| {
+                item.get("header")
+                    .and_then(|h| h.get("turn_id"))
+                    .and_then(Value::as_str)
+            }) {
+                last_turn_id = Some(tid.to_string());
+            }
+        }
+        if headers.len() < EVENTS_PAGE_LIMIT {
+            return Ok(false);
+        }
+        let Some(next_after) = last_turn_id else {
+            return Ok(false);
+        };
+        if next_after == after {
+            return Ok(false);
+        }
+        after = next_after;
+    }
+}
+
 /// Fail-closed check: plaintext cloud Roost stream sync requires a plaintext workspace.
 pub fn roost_is_plaintext_sync_allowed(
     hub: &LoroEngineHub,
@@ -491,9 +555,11 @@ pub fn roost_import_remote_frames(
     let room = crate::session_loro::resolve_roost_active_room(hub, workspace_id, session_id)?;
     if frames.is_empty() {
         let latest_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
+        let has_pending_dependencies = room_has_incomplete_turns(hub, workspace_id, &room)?;
         return Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
+            has_pending_dependencies,
             latest_cursor,
         });
     }
@@ -545,10 +611,12 @@ pub fn roost_import_remote_frames(
     flush_chunk(&mut chunk)?;
 
     let after_cursor = roost_events_head_cursor(hub, workspace_id, &room)?;
+    let has_pending_dependencies = room_has_incomplete_turns(hub, workspace_id, &room)?;
     if after_cursor <= before_cursor {
         return Ok(RoostImportFramesOutcome {
             changed: false,
             remote_changes_applied: false,
+            has_pending_dependencies,
             latest_cursor: after_cursor,
         });
     }
@@ -597,6 +665,7 @@ pub fn roost_import_remote_frames(
     Ok(RoostImportFramesOutcome {
         changed: true,
         remote_changes_applied,
+        has_pending_dependencies,
         latest_cursor: after_cursor,
     })
 }
