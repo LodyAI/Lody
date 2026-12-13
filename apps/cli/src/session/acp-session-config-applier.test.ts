@@ -593,4 +593,38 @@ describe('applyAcpSessionRunConfig', () => {
     });
     expect(calls).toEqual(['model:claude-opus', 'opt:thought_level=high']);
   });
+
+  it('re-applies all matching options when inbound config notifications are still pending', async () => {
+    const calls: string[] = [];
+    let pending = true;
+    const client = {
+      isCreated: () => true,
+      hasPendingConfigUpdates: () => pending,
+      getAvailableCommands: () => undefined,
+      getConfigOptions: () => [
+        { id: 'fast_mode', type: 'boolean', currentValue: true },
+        { id: 'thought_level', type: 'select', currentValue: 'xhigh', options: [] },
+      ],
+      setSessionConfigOption: vi.fn(async (_sid: string, configId: string, value: unknown) => {
+        pending = false;
+        calls.push(`${configId}=${String(value)}`);
+      }),
+    } as unknown as AgentClient;
+
+    await applyAcpSessionRunConfig({
+      session: {
+        sessionId: 'session-pending' as SessionId,
+        acpSessionId: 'acp-pending' as ACPSessionId,
+        agentClient: client,
+      },
+      config: {
+        cliType: 'builtin',
+        agentType: 'antigravity',
+        configOptionValues: { fast_mode: true, thought_level: 'xhigh' },
+      },
+      logger: createLogger(),
+    });
+
+    expect(calls).toEqual(['fast_mode=true', 'thought_level=xhigh']);
+  });
 });

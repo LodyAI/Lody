@@ -43,7 +43,8 @@ export type V2ConnectTarget = v2.Stream | v2.AgentApp;
 
 /** Client-side callbacks implemented by the V2 host adapter. */
 export interface V2ClientHostCallbacks {
-  sessionUpdate(params: v2.UpdateSessionNotification): Promise<void>;
+  recordInboundUpdate?(kind: string, sessionId?: string): number;
+  sessionUpdate(params: v2.UpdateSessionNotification, receivedSeq?: number): Promise<void>;
   requestPermission(
     params: v2.RequestPermissionRequest,
     signal: AbortSignal
@@ -155,9 +156,13 @@ export const connectV2WireDriver = (
 
   let app = v2
     .client({ name: 'lody-cli' })
-    .onNotification(v2.methods.client.session.update, ({ params }) =>
-      enqueueUpdate(() => callbacks.sessionUpdate(params))
-    )
+    .onNotification(v2.methods.client.session.update, ({ params }) => {
+      const receivedSeq = callbacks.recordInboundUpdate?.(
+        params.update.sessionUpdate,
+        params.sessionId
+      );
+      return enqueueUpdate(() => callbacks.sessionUpdate(params, receivedSeq));
+    })
     .onRequest(v2.methods.client.session.requestPermission, async ({ params, signal }) => {
       if (signal.aborted) return { outcome: { outcome: 'cancelled' } };
       return await callbacks.requestPermission(params, signal);

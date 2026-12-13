@@ -237,16 +237,19 @@ export async function applyAcpSessionRunConfig(args: {
   const liveModelOption = (agentConfigOptions as readonly LiveConfigOption[]).find(
     (option) => option.id === modelConfigId
   );
+  const hadPendingConfigUpdates = agentClient.hasPendingConfigUpdates?.() === true;
+  const hasPendingConfigUpdates = (): boolean =>
+    hadPendingConfigUpdates || agentClient.hasPendingConfigUpdates?.() === true;
   let modeChanged = false;
   let modelChanged = false;
 
   // Modes can change the model, and models can reset model-dependent options.
   // Resolve both representations before applying effort, regardless of key order.
   // Skip redundant JSON-RPC round-trips when `session/new` already reports the
-  // exact live value.
+  // exact live value and no inbound config notification is pending.
   if (targetModeId) {
     assertNotAborted();
-    if (liveModeOption?.currentValue === targetModeId) {
+    if (!hasPendingConfigUpdates() && liveModeOption?.currentValue === targetModeId) {
       confirmedLegacyModeId = targetModeId;
     } else {
       try {
@@ -273,7 +276,7 @@ export async function applyAcpSessionRunConfig(args: {
           (option) => option.id === modelConfigId
         )?.currentValue
       : liveModelOption?.currentValue;
-    if (!modeChanged && currentModelAfterMode === targetModelId) {
+    if (!modeChanged && !hasPendingConfigUpdates() && currentModelAfterMode === targetModelId) {
       confirmedLegacyModelId = targetModelId;
     } else {
       try {
@@ -291,7 +294,6 @@ export async function applyAcpSessionRunConfig(args: {
     }
   }
 
-  const liveConfigOptions = (agentClient.getConfigOptions?.() ?? []) as readonly LiveConfigOption[];
   for (const [configId, rawValue] of configOptionEntries) {
     assertNotAborted();
     if (configId === modeConfigId || configId === modelConfigId) {
@@ -300,6 +302,8 @@ export async function applyAcpSessionRunConfig(args: {
     if (shouldSkipFableFastModeDisable({ modelId: targetModelId, configId, value: rawValue })) {
       continue;
     }
+    const liveConfigOptions = (agentClient.getConfigOptions?.() ??
+      []) as readonly LiveConfigOption[];
     const resolvedFast = resolveLiveFastModeValue(configId, rawValue, liveConfigOptions);
     if (resolvedFast.skip) {
       logger.debug(
@@ -309,7 +313,12 @@ export async function applyAcpSessionRunConfig(args: {
     }
     const value = resolvedFast.value;
     const liveOption = liveConfigOptions.find((option) => option.id === configId);
-    if (!modeChanged && !modelChanged && liveOption?.currentValue === value) {
+    if (
+      !modeChanged &&
+      !modelChanged &&
+      !hasPendingConfigUpdates() &&
+      liveOption?.currentValue === value
+    ) {
       continue;
     }
     try {

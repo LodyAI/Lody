@@ -23,6 +23,8 @@ context/acp-agent-edit-evidence.md; adapter repos: [apps/cli/AGENTS.md](../../AG
 - Project config from setup, `set_config_option` responses, and `config_option_update`.
   Present `configOptions` (including `[]`) replaces the snapshot; only omission falls back
   to the requested value, updating both replacement startup state and `currentValue`.
+  Stamp inbound `session/update` notifications before queueing; config RPC commits advance
+  the watermark to fence delayed updates, and pending updates suppress skips.
 - Convert Core `_meta.lody.goal` epoch seconds to durable milliseconds here, and normalize
   `limited` to the durable `blocked` status.
 - Keep both built-in `lody` MCP transports. INVARIANT: MCP tools must not run inside the
