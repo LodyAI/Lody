@@ -37,6 +37,7 @@ struct SessionWatcherState {
     cancel: CancellationToken,
     owner_pending: AtomicBool,
     local_observers: AtomicUsize,
+    sse_after_boot: AtomicBool,
     transient_until_mono_ms: Mutex<Option<u64>>,
     transient_wake: Arc<tokio::sync::Notify>,
     boot_signal: Arc<(Mutex<Option<PortResult<()>>>, Condvar)>,
@@ -46,6 +47,7 @@ enum SessionWatcherDemand {
     OwnerPending(bool),
     RetainObserver,
     ReleaseObserver,
+    TransientRead { retain_ms: u64 },
     TransientLease { retain_ms: u64 },
 }
 
@@ -729,6 +731,9 @@ impl CloudCoordinator {
             Ok(()) => {
                 if let DataPlaneRoom::Doc { doc_id } = room
                     && let Some(sid) = doc_id.strip_prefix("session-")
+                    && self
+                        .session_belongs_to_local_machine(workspace_id, sid)
+                        .await
                     && let Ok(snap) = link.auth.current()
                 {
                     self.request_session_watcher(
@@ -1183,6 +1188,28 @@ impl CloudCoordinator {
         });
     }
 
+    async fn session_belongs_to_local_machine(&self, workspace_id: &str, session_id: &str) -> bool {
+        let sync_port = Arc::clone(&self.ctx.sync_port);
+        let ws = WorkspaceId(workspace_id.to_string());
+        let sid = session_id.to_string();
+        let mid = self.ctx.machine_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(Some(fields)) = sync_port.read_session_meta_fields_map(&ws, &sid) {
+                return fields
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(mid.as_str());
+            }
+            sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &mid)
+                .map(|list| list.into_iter().any(|info| info.session_id == sid))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     fn signal_watcher_boot(state: &SessionWatcherState, res: PortResult<()>) {
         let mut slot = state.boot_signal.0.lock();
         if slot.is_none() {
@@ -1263,16 +1290,28 @@ impl CloudCoordinator {
                 match demand {
                     SessionWatcherDemand::OwnerPending(pending) => {
                         existing.owner_pending.store(pending, Ordering::SeqCst);
+                        if pending {
+                            existing.sse_after_boot.store(true, Ordering::SeqCst);
+                        }
                     }
                     SessionWatcherDemand::RetainObserver => {
                         existing.local_observers.fetch_add(1, Ordering::SeqCst);
+                        existing.sse_after_boot.store(true, Ordering::SeqCst);
                     }
                     SessionWatcherDemand::ReleaseObserver => {
                         if existing.local_observers.load(Ordering::SeqCst) > 0 {
                             existing.local_observers.fetch_sub(1, Ordering::SeqCst);
                         }
                     }
+                    SessionWatcherDemand::TransientRead { retain_ms } => {
+                        let deadline = now_mono.saturating_add(retain_ms.max(1));
+                        let mut guard = existing.transient_until_mono_ms.lock();
+                        let next = guard.map_or(deadline, |prev| prev.max(deadline));
+                        *guard = Some(next);
+                        existing.transient_wake.notify_one();
+                    }
                     SessionWatcherDemand::TransientLease { retain_ms } => {
+                        existing.sse_after_boot.store(true, Ordering::SeqCst);
                         let deadline = now_mono.saturating_add(retain_ms.max(1));
                         let mut guard = existing.transient_until_mono_ms.lock();
                         let next = guard.map_or(deadline, |prev| prev.max(deadline));
@@ -1291,11 +1330,13 @@ impl CloudCoordinator {
                     return None;
                 }
                 let transient_until = match demand {
-                    SessionWatcherDemand::TransientLease { retain_ms } => {
+                    SessionWatcherDemand::TransientRead { retain_ms }
+                    | SessionWatcherDemand::TransientLease { retain_ms } => {
                         Some(now_mono.saturating_add(retain_ms.max(1)))
                     }
                     _ => None,
                 };
+                let sse_after_boot = !matches!(demand, SessionWatcherDemand::TransientRead { .. });
                 let created = Arc::new(SessionWatcherState {
                     cancel: link.cancel.child_token(),
                     owner_pending: AtomicBool::new(matches!(
@@ -1306,6 +1347,7 @@ impl CloudCoordinator {
                         demand,
                         SessionWatcherDemand::RetainObserver
                     ))),
+                    sse_after_boot: AtomicBool::new(sse_after_boot),
                     transient_until_mono_ms: Mutex::new(transient_until),
                     transient_wake: Arc::new(tokio::sync::Notify::new()),
                     boot_signal: Arc::new((Mutex::new(None), Condvar::new())),
@@ -1470,6 +1512,14 @@ impl CloudCoordinator {
                 .ctx
                 .local_push_sink
                 .notify_room_updated(&ws_owned, room.clone());
+            (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
+            let keep_sse = watcher.owner_pending.load(Ordering::SeqCst)
+                || watcher.local_observers.load(Ordering::SeqCst) > 0
+                || watcher.sse_after_boot.load(Ordering::SeqCst);
+            if !keep_sse {
+                coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                return;
+            }
             coord.spawn_crdt_sse_loop(
                 Arc::clone(&link_task),
                 watcher.cancel.clone(),
@@ -1477,7 +1527,6 @@ impl CloudCoordinator {
                 entry,
                 next_offset,
             );
-            (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned), &room);
         });
     }
 
@@ -2340,7 +2389,7 @@ impl DataPlanePushSink for CloudSyncHandle {
             Arc::clone(&link),
             &snap.gateway_base_url,
             sid.to_string(),
-            SessionWatcherDemand::TransientLease { retain_ms },
+            SessionWatcherDemand::TransientRead { retain_ms },
         ) else {
             return Ok(());
         };
