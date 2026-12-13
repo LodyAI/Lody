@@ -413,3 +413,22 @@ pub struct LocalProjectListBranchesRpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineAgentConfigRpcResult {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub action: String,
+    pub outcome: Value,
+}
+
+impl MachineAgentConfigRpcResult {
+    pub fn operation(outcome: Value) -> Self {
+        Self {
+            kind: "machine/agent-config".to_string(),
+            action: "operation".to_string(),
+            outcome,
+        }
+    }
+}

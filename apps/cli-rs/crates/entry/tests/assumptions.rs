@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[path = "assumptions/machine_agent_config.rs"]
+mod machine_agent_config;
+
 fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
     static BUILT: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
@@ -1455,7 +1459,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         assert_eq!(v["error"], "Sorbet credentials unsupported");
     }
 
-    let (ac_prep_code, ac_prep_body) = send_unix_http(
+    let (ac_missing_ex_code, ac_missing_ex_body) = send_unix_http(
         control_sock,
         "POST",
         "/machine-rpc",
@@ -1468,12 +1472,72 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         })),
     )
     .unwrap();
+    assert_eq!(ac_missing_ex_code, 400, "{ac_missing_ex_body}");
+    let ac_missing_ex_json: Value = serde_json::from_str(&ac_missing_ex_body).unwrap();
+    assert_eq!(ac_missing_ex_json["ok"], false);
+    assert_eq!(ac_missing_ex_json["code"], "invalid_input");
+    assert_eq!(
+        ac_missing_ex_json["error"],
+        "params.exchangeId must be a UUID string"
+    );
+
+    let (ac_prep_code, ac_prep_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "action": "prepare",
+                "exchangeId": "00000000-0000-4000-8000-000000000099"
+            }
+        })),
+    )
+    .unwrap();
     assert_eq!(ac_prep_code, 200, "{ac_prep_body}");
     assert_eq!(
         serde_json::from_str::<Value>(&ac_prep_body).unwrap()["error"],
         "e2ee_feature_unavailable"
     );
-    let (ac_bad_code, _) = send_unix_http(
+
+    let (ac_exec_code, ac_exec_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": "local",
+            "params": {
+                "action": "execute",
+                "exchangeId": "00000000-0000-4000-8000-000000000099",
+                "operationEnvelope": {
+                    "type": "rpc-secret-envelope-v2",
+                    "algorithm": "XWING-HPKE-CHACHA20POLY1305",
+                    "keyId": "k1",
+                    "sealed": "A".repeat(1579)
+                },
+                "responseKey": {
+                    "type": "rpc-secret-public-key-v2",
+                    "algorithm": "XWING-HPKE-CHACHA20POLY1305",
+                    "keyId": "k1",
+                    "publicKey": "A".repeat(1622)
+                }
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(ac_exec_code, 200, "{ac_exec_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ac_exec_body).unwrap()["error"],
+        "e2ee_feature_unavailable"
+    );
+
+    let (ac_bad_code, ac_bad_body) = send_unix_http(
         control_sock,
         "POST",
         "/machine-rpc",
@@ -1486,7 +1550,14 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         })),
     )
     .unwrap();
-    assert_eq!(ac_bad_code, 400);
+    assert_eq!(ac_bad_code, 400, "{ac_bad_body}");
+    let ac_bad_json: Value = serde_json::from_str(&ac_bad_body).unwrap();
+    assert_eq!(ac_bad_json["ok"], false);
+    assert_eq!(ac_bad_json["code"], "invalid_input");
+    assert_eq!(
+        ac_bad_json["error"],
+        "unsupported machine/agent-config action 'export'"
+    );
 
     let (git_owner_code, _) = send_unix_http(
         control_sock,

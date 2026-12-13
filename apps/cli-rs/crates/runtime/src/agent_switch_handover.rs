@@ -358,6 +358,14 @@ fn extract_agent_switch_raw_parts(
                         }
                     }
 
+                    let is_stale_inflight_tool = matches!(
+                        item.get("status").and_then(Value::as_str),
+                        Some("pending" | "in_progress" | "running" | "waiting_permission")
+                    );
+                    if is_stale_inflight_tool {
+                        raw_tool_content_omitted = true;
+                        continue;
+                    }
                     let mut structured_parts = Vec::new();
                     let tool_label = item
                         .get("toolName")
@@ -666,6 +674,44 @@ pub(crate) fn build_agent_switch_replay(
     max_source_messages: usize,
     tool_evidence_max_chars: usize,
 ) -> AgentSwitchReplayResult {
+    build_bounded_replay(
+        entries,
+        session_id,
+        exclude_turn_id,
+        true,
+        max_chars,
+        max_source_messages,
+        tool_evidence_max_chars,
+    )
+}
+
+fn is_undispatched_user_entry(entry: &Value, saw_exclude: bool) -> bool {
+    if entry.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let status = entry.get("status").and_then(Value::as_str);
+    if status == Some("queued") {
+        return true;
+    }
+    if !saw_exclude {
+        return false;
+    }
+    matches!(
+        status,
+        Some("pending" | "seen" | "prepared" | "pending_apply")
+    ) || (status.is_none() && entry.get("read").and_then(Value::as_bool) == Some(false))
+}
+
+/// Build bounded replay prompt from raw history entries with configurable exclusion boundary.
+pub(crate) fn build_bounded_replay(
+    entries: &[Value],
+    session_id: Option<&str>,
+    exclude_turn_id: Option<&str>,
+    stop_at_exclude: bool,
+    max_chars: usize,
+    max_source_messages: usize,
+    tool_evidence_max_chars: usize,
+) -> AgentSwitchReplayResult {
     let caps = AgentSwitchCaps::resolve(max_chars, max_source_messages, tool_evidence_max_chars);
     let mut paths = BoundedPathCollector::default();
     let mut anchored_first_user: Option<CapturedEntry> = None;
@@ -674,10 +720,23 @@ pub(crate) fn build_agent_switch_replay(
     let mut retained_chars = 0usize;
     let mut total_eligible_messages = 0usize;
     let mut raw_tool_content_omitted = false;
+    let has_exact_exclude_entry = exclude_turn_id
+        .is_some_and(|exclude_id| entries.iter().any(|e| entry_id(e) == Some(exclude_id)));
+    let mut saw_exclude = false;
 
     for entry in entries {
         if is_replay_entry_excluded(entry, exclude_turn_id) {
-            break;
+            let is_exact_user_turn = entry_id(entry) == exclude_turn_id;
+            if stop_at_exclude && (is_exact_user_turn || !has_exact_exclude_entry) {
+                break;
+            }
+            if is_exact_user_turn || !has_exact_exclude_entry {
+                saw_exclude = true;
+            }
+            continue;
+        }
+        if is_undispatched_user_entry(entry, saw_exclude) {
+            continue;
         }
         let Some((raw_prose, raw_tool, raw_omitted)) =
             extract_agent_switch_raw_parts(entry, &mut paths)
@@ -901,7 +960,7 @@ pub(crate) fn build_agent_switch_replay(
     }
 }
 
-fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 

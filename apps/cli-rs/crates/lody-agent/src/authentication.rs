@@ -1123,6 +1123,7 @@ fn run_protocol_auth(
         &rpc,
         &NegotiateOptions {
             include_auth_elicitation: true,
+            terminal_enabled: false,
             session_hint: None,
             timeout: launch.handshake_timeout,
         },

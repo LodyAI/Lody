@@ -945,8 +945,12 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
         );
     }
 
-    // Control: when session meta already binds cfg-valid (non-switch), a rejected turn
-    // before a valid turn on cfg-valid must NOT trigger replay or handover context.
+    // Bound session parity with TS 3878436 (hasPriorCreateHistory / buildCreateHistoryReplay):
+    // when session meta already binds cfg-valid without an acpSessionId yet, a prior rejected
+    // turn (u_bound_reject) leaves lastHandledUserMsgId set while acpSessionId stays empty. The
+    // next turn on the prebound cfg-valid (non-switch) replays prior visible user context once,
+    // emits no agent_switched / resume_from_external_chat_history notice, leaks no diagnostics,
+    // and follow-up turns on the established ACP session do not repeat the replay.
     let sid_bound_str = "55555555-5555-4555-8555-555555555555";
     seed_loro_session_meta(
         &reopened_hub,
@@ -973,6 +977,17 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
         wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_reject").await,
         "failed"
     );
+    let bound_meta_after_reject = reopened_hub
+        .read_session_meta_entry(&ws, sid_bound_str)
+        .expect("read bound meta after reject")
+        .expect("bound meta present");
+    assert_eq!(
+        bound_meta_after_reject.last_handled_user_msg_id.as_deref(),
+        Some("u_bound_reject")
+    );
+    assert!(bound_meta_after_reject.acp_session_id.is_none());
+    assert_eq!(reopened_acp.prompts.lock().unwrap().len(), 1);
+
     append_and_publish_loro_user_turn(
         &reopened_hub,
         &reopened_runtime,
@@ -989,9 +1004,346 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
         wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_valid").await,
         "handled"
     );
+    {
+        let all_prompts = reopened_acp.prompts.lock().unwrap().clone();
+        assert_eq!(all_prompts.len(), 2);
+        let bound_prompt = &all_prompts[1];
+        assert!(
+            bound_prompt
+                .ends_with("=== Current Request ===\nrun on prebound config without switch"),
+            "expected create-history replay ending with current request, got: {bound_prompt}"
+        );
+        assert_eq!(
+            bound_prompt
+                .matches("run on prebound config without switch")
+                .count(),
+            1
+        );
+        let (bound_history, bound_current) = bound_prompt
+            .split_once("=== Current Request ===")
+            .expect("bound create replay separator");
+        assert!(
+            bound_history.contains("=== Previous Conversation Context ==="),
+            "{bound_history}"
+        );
+        assert!(
+            bound_history.contains("=== End of Previous Context ==="),
+            "{bound_history}"
+        );
+        assert_eq!(
+            bound_history
+                .matches("[User]\nrejected prompt on bound session")
+                .count(),
+            1,
+            "prior rejected user turn must replay once as visible [User] history: {bound_history}"
+        );
+        assert!(
+            !bound_history.contains("[Assistant]"),
+            "pre-prompt rejected turn without assistant output must not emit [Assistant]: {bound_history}"
+        );
+        assert_eq!(
+            bound_current.trim(),
+            "run on prebound config without switch"
+        );
+        for marker in [
+            "chat_failed",
+            "turn_pre_prompt_failed",
+            "Agent configuration could not be resolved",
+            "Private Agent store unavailable",
+            "cfg-",
+        ] {
+            assert!(
+                !bound_prompt.contains(marker),
+                "bound create replay leaked diagnostic '{marker}': {bound_prompt}"
+            );
+        }
+        for secret in forbidden {
+            assert!(
+                !bound_prompt.contains(secret),
+                "bound create replay leaked private secret '{secret}': {bound_prompt}"
+            );
+        }
+    }
+
+    let bound_entries = reopened_hub
+        .read_loro_session_history_entries(&ws, sid_bound_str)
+        .expect("read bound session history");
+    assert!(
+        !bound_entries.iter().any(|e| {
+            matches!(
+                e.pointer("/items/0/name").and_then(Value::as_str),
+                Some("agent_switched" | "resume_from_external_chat_history")
+            )
+        }),
+        "non-switch prebound create replay must not emit agent_switched or resume_from_external_chat_history: {bound_entries:?}"
+    );
+    assert_eq!(
+        bound_entries
+            .iter()
+            .filter(|e| e.pointer("/items/0/name").and_then(Value::as_str) == Some("chat_failed"))
+            .count(),
+        1
+    );
+
+    // Follow-up turn on the established bound session reuses the ACP session without repeating history.
+    append_and_publish_loro_user_turn(
+        &reopened_hub,
+        &reopened_runtime,
+        &ws,
+        sid_bound_str,
+        uid,
+        "u_bound_followup",
+        "follow up on prebound session",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_followup").await,
+        "handled"
+    );
     let all_prompts = reopened_acp.prompts.lock().unwrap().clone();
-    assert_eq!(all_prompts.len(), 2);
-    assert_eq!(all_prompts[1], "run on prebound config without switch");
+    assert_eq!(all_prompts.len(), 3);
+    assert_eq!(all_prompts[2], "follow up on prebound session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_history_replay_preserves_first_turn_queue_and_non_duplicate_boundaries() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let project_dir = temp.path().join("project");
+    let repos_root = temp.path().join("repos");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+
+    let ws = WorkspaceId("ws_create_replay_bounds".to_string());
+    let mid = MachineId("m_create_replay_bounds".to_string());
+    let uid = "u_bounds";
+
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("open hub");
+    let project = FlockProjectStore::local(Arc::clone(&hub))
+        .register_project("bounds-proj", &project_dir)
+        .expect("register project");
+
+    let saved = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": Value::Null,
+                "operationId": "32222222-2222-4222-8222-222222222201",
+                "config": {
+                    "id": "cfg-bound",
+                    "machineId": mid.0,
+                    "name": "Bound Config",
+                    "cliType": "custom",
+                    "agentType": "custom-chat",
+                    "customAcp": { "command": "/opt/private/acp", "args": [] },
+                    "env": {},
+                },
+            }),
+        )
+        .expect("save cfg-bound");
+    assert_eq!(saved["ok"], true);
+
+    let acp_state = Arc::new(CapturingAcpState::default());
+    let runtime = build_notice_runtime(
+        &hub,
+        &data_dir,
+        &project_dir,
+        &repos_root,
+        &mid.0,
+        Arc::clone(&acp_state),
+    );
+    // Long timeout verifies fast paths never block normal fresh sessions or queued first turns.
+    runtime.set_history_sync_timeout(Duration::from_secs(60));
+
+    // 1. Truly first turn on a brand new session completes immediately without replay or notices.
+    let sid_fresh = "66666666-6666-4666-8666-666666666601";
+    seed_loro_session_meta(
+        &hub,
+        &ws,
+        sid_fresh,
+        &mid.0,
+        uid,
+        (&project.project_id.0, &project_dir),
+        ("custom", "custom-chat", Some("cfg-bound")),
+    );
+    append_and_publish_loro_user_turn(
+        &hub,
+        &runtime,
+        &ws,
+        sid_fresh,
+        uid,
+        "u_fresh_1",
+        "truly first turn",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid_fresh, "u_fresh_1").await,
+        "handled"
+    );
+    assert_eq!(
+        acp_state.prompts.lock().unwrap().as_slice(),
+        ["truly first turn"]
+    );
+
+    // 2. Multi-request [u_m1, u_m2] + un-dispatched queued item q3 before first turn runs:
+    //    must start u_m1 immediately without 60s sync wait and never replay u_m2/q3 into u_m1.
+    let sid_multi = "66666666-6666-4666-8666-666666666602";
+    seed_loro_session_meta(
+        &hub,
+        &ws,
+        sid_multi,
+        &mid.0,
+        uid,
+        (&project.project_id.0, &project_dir),
+        ("custom", "custom-chat", Some("cfg-bound")),
+    );
+    {
+        let doc_id = format!("session-{sid_multi}");
+        let room = DataPlaneRoom::Doc {
+            doc_id: doc_id.clone(),
+        };
+        let doc = LoroDoc::new();
+        let before_vv = doc.oplog_vv();
+        let history = doc.get_list("history");
+        for (tid, text) in [("u_m1", "multi request one"), ("u_m2", "multi request two")] {
+            let map = history.push_container(LoroMap::new()).unwrap();
+            map.insert("id", tid).unwrap();
+            map.insert("role", "user").unwrap();
+            map.insert("userId", uid).unwrap();
+            map.insert("status", "pending").unwrap();
+            map.insert("finished", true).unwrap();
+            map.insert("read", false).unwrap();
+            map.insert("timestamp", "2026-12-12T10:00:00.000Z").unwrap();
+            map.insert_container("fileDiff", LoroList::new()).unwrap();
+            let items = map.insert_container("items", LoroList::new()).unwrap();
+            let item = items.push_container(LoroMap::new()).unwrap();
+            item.insert("type", "text").unwrap();
+            item.insert("text", text).unwrap();
+            map.insert(
+                "inputConfig",
+                serde_json_to_loro(&json!({
+                    "prompt": text,
+                    "cliType": "custom",
+                    "agentType": "custom-chat",
+                })),
+            )
+            .unwrap();
+        }
+        let mq = doc.get_movable_list("mq");
+        let q_item = mq.push_container(LoroMap::new()).unwrap();
+        q_item.insert("task", "queued draft three").unwrap();
+        q_item.insert("userTurnId", "q3").unwrap();
+        q_item.insert("userId", uid).unwrap();
+        doc.commit();
+        let delta = doc.export(ExportMode::updates(&before_vv)).unwrap();
+        hub.import_room_delta(
+            &ws,
+            &room,
+            DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    delta,
+                ),
+            },
+        )
+        .unwrap();
+        hub.update_loro_session_meta_fields(
+            &ws,
+            sid_multi,
+            &BTreeMap::from([
+                ("latestUserMsgId".to_string(), json!("u_m2")),
+                (
+                    "messageQueueUpdatedAt".to_string(),
+                    json!(1_760_000_000_001_u64),
+                ),
+            ]),
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Doc { doc_id });
+    }
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid_multi, "u_m1").await,
+        "handled"
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid_multi, "u_m2").await,
+        "handled"
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid_multi, "q3").await,
+        "handled"
+    );
+    let multi_prompts: Vec<String> = acp_state.prompts.lock().unwrap()[1..].to_vec();
+    assert_eq!(
+        multi_prompts,
+        vec![
+            "multi request one".to_string(),
+            "multi request two".to_string(),
+            "queued draft three".to_string(),
+        ]
+    );
+    let multi_entries = hub
+        .read_loro_session_history_entries(&ws, sid_multi)
+        .expect("read multi entries");
+    assert!(
+        !multi_entries.iter().any(|e| {
+            matches!(
+                e.pointer("/items/0/name").and_then(Value::as_str),
+                Some("agent_switched" | "resume_from_external_chat_history")
+            )
+        }),
+        "fresh multi-request/queued flow must emit no handover/resume notice: {multi_entries:?}"
+    );
+
+    // 3. Prebound ID-less create with non-replayable prior handled signal proceeds best-effort.
+    runtime.set_history_sync_timeout(Duration::from_millis(20));
+    let sid_best_effort = "66666666-6666-4666-8666-666666666603";
+    seed_loro_session_meta(
+        &hub,
+        &ws,
+        sid_best_effort,
+        &mid.0,
+        uid,
+        (&project.project_id.0, &project_dir),
+        ("custom", "custom-chat", Some("cfg-bound")),
+    );
+    hub.update_loro_session_meta_fields(
+        &ws,
+        sid_best_effort,
+        &BTreeMap::from([(
+            "lastHandledUserMsgId".to_string(),
+            json!("u_unreplayable_prior"),
+        )]),
+    )
+    .unwrap();
+    append_and_publish_loro_user_turn(
+        &hub,
+        &runtime,
+        &ws,
+        sid_best_effort,
+        uid,
+        "u_best_effort",
+        "best effort start without history",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&hub, &ws, sid_best_effort, "u_best_effort").await,
+        "handled"
+    );
+    assert_eq!(
+        acp_state.prompts.lock().unwrap().last().map(String::as_str),
+        Some("best effort start without history")
+    );
+
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
