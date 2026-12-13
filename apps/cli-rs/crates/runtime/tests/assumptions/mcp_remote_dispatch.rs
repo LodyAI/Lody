@@ -251,7 +251,7 @@ impl WallTimeoutGuard {
                     cancel_rx.recv_timeout(timeout),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    drop(timeout_tx.send(true));
+                    timeout_tx.send_replace(true);
                 }
             })
             .expect("spawn wall timeout guard");
@@ -305,16 +305,33 @@ async fn wait_watch_until<T: Send + Sync>(
     }
 }
 
-#[derive(Default)]
 struct InMemoryOperationInbox {
     inner: MemoryInbox,
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
     acked: Mutex<BTreeSet<(String, String)>>,
     receipts: Mutex<BTreeSet<(String, String)>>,
-    notify: tokio::sync::Notify,
+    ops_epoch_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for InMemoryOperationInbox {
+    fn default() -> Self {
+        let (ops_epoch_tx, _) = tokio::sync::watch::channel(0u64);
+        Self {
+            inner: MemoryInbox::default(),
+            ops: Mutex::default(),
+            acked: Mutex::default(),
+            receipts: Mutex::default(),
+            ops_epoch_tx,
+        }
+    }
 }
 
 impl InMemoryOperationInbox {
+    fn bump_ops_epoch(&self) {
+        self.ops_epoch_tx
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
     fn is_acked(&self, requester_sid: &str, op_id: &str) -> bool {
         self.acked
             .lock()
@@ -340,8 +357,9 @@ impl InMemoryOperationInbox {
     {
         let guard = WallTimeoutGuard::new(Duration::from_secs(5));
         let mut timeout_rx = guard.timeout_rx.clone();
+        let mut ops_epoch_rx = self.ops_epoch_tx.subscribe();
         loop {
-            let notified = self.notify.notified();
+            drop(ops_epoch_rx.borrow_and_update());
             if let Some(op) = self
                 .ops
                 .lock()
@@ -356,7 +374,9 @@ impl InMemoryOperationInbox {
                 panic!("timed out waiting for operation transition");
             }
             tokio::select! {
-                () = notified => {}
+                changed = ops_epoch_rx.changed() => {
+                    changed.expect("operation inbox watch open");
+                }
                 expired = timeout_rx.wait_for(|v| *v) => {
                     drop(expired);
                     if let Some(op) = self
@@ -456,7 +476,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         };
         ops.insert(key, rec.clone());
         drop(ops);
-        self.notify.notify_waiters();
+        self.bump_ops_epoch();
         Ok(AcceptOperationOutcome::Created(rec))
     }
 
@@ -499,7 +519,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         }
         let out = Some(op.clone());
         drop(ops);
-        self.notify.notify_waiters();
+        self.bump_ops_epoch();
         Ok(out)
     }
 
@@ -559,7 +579,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         }
         let out = Some(op.clone());
         drop(ops);
-        self.notify.notify_waiters();
+        self.bump_ops_epoch();
         Ok(out)
     }
 
@@ -601,7 +621,7 @@ impl InboxStorePort for InMemoryOperationInbox {
         }
         drop(ops);
         if expired > 0 {
-            self.notify.notify_waiters();
+            self.bump_ops_epoch();
         }
         Ok(expired)
     }

@@ -2449,20 +2449,18 @@ mod tests {
         coord.bump_deadline_epoch();
         drop(r1.borrow_and_update());
         drop(d1.borrow_and_update());
-        let mut idle_r1 = false;
-        tokio::select! {
+        let idle_r1 = tokio::select! {
             biased;
             _ = r1.changed() => panic!("seen reconnect epoch must not busy-wait"),
-            _ = tokio::task::yield_now() => { idle_r1 = true; }
-        }
+            () = tokio::task::yield_now() => true,
+        };
         assert!(idle_r1);
 
-        let mut idle_d1 = false;
-        tokio::select! {
+        let idle_d1 = tokio::select! {
             biased;
             _ = d1.changed() => panic!("seen deadline epoch must not busy-wait"),
-            _ = tokio::task::yield_now() => { idle_d1 = true; }
-        }
+            () = tokio::task::yield_now() => true,
+        };
         assert!(idle_d1);
 
         // Unobserved subscriber r2 still wakes immediately on the earlier bump.
