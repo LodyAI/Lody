@@ -820,11 +820,23 @@ async fn mock_e2ee_convex_rpc(
                 .unwrap_or("")
                 .to_string();
             let entry = args.get("entry").cloned().unwrap_or(Value::Null);
-            let entry_id = entry
-                .get("entryId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
+            let Ok(entry_dto) =
+                serde_json::from_value::<loro_e2ee::RecoveryVaultCiphertextDto>(entry.clone())
+            else {
+                return mock_convex_e2ee_err(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_INPUT",
+                    "bad vault entry dto",
+                );
+            };
+            if entry_dto.to_core().is_err() {
+                return mock_convex_e2ee_err(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_INPUT",
+                    "invalid vault ciphertext",
+                );
+            }
+            let entry_id = entry_dto.entry_id;
             guard
                 .vaults
                 .entry(vault_id)
@@ -888,7 +900,23 @@ async fn mock_e2ee_convex_rpc(
             let next_dto: loro_e2ee::RecoveryVaultCiphertextDto =
                 serde_json::from_value(next.clone()).expect("vault dto");
             let next_digest = next_dto.digest_hex().expect("digest");
+            let ref_ids: Vec<String> = args
+                .get("referencedEntryIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
             let vault = guard.vaults.entry(vault_id).or_default();
+            if ref_ids.iter().any(|id| !vault.entries.contains_key(id)) {
+                return mock_convex_e2ee_err(
+                    StatusCode::NOT_FOUND,
+                    "NOT_FOUND",
+                    "referenced vault entry missing",
+                );
+            }
             let matches = match (&vault.index, expected.is_null()) {
                 (None, true) => true,
                 (Some((rev, dig, _)), false) => {
@@ -913,9 +941,23 @@ async fn mock_e2ee_convex_rpc(
             }
             let vault_id = args.get("vaultId").and_then(Value::as_str).unwrap_or("");
             let entry_id = args.get("entryId").and_then(Value::as_str).unwrap_or("");
-            if let Some(vault) = guard.vaults.get_mut(vault_id) {
-                vault.entries.remove(entry_id);
+            let expected_idx = args.get("expectedIndex").cloned().unwrap_or(Value::Null);
+            let Some(vault) = guard.vaults.get_mut(vault_id) else {
+                return mock_convex_e2ee_err(StatusCode::NOT_FOUND, "NOT_FOUND", "missing vault");
+            };
+            let Some((cur_rev, cur_dig, _)) = &vault.index else {
+                return mock_convex_e2ee_err(StatusCode::CONFLICT, "CONFLICT", "missing index");
+            };
+            if expected_idx.get("revision").and_then(Value::as_u64) != Some(*cur_rev)
+                || expected_idx.get("digest").and_then(Value::as_str) != Some(cur_dig.as_str())
+            {
+                return mock_convex_e2ee_err(
+                    StatusCode::CONFLICT,
+                    "CONFLICT",
+                    "stale expectedIndex",
+                );
             }
+            vault.entries.remove(entry_id);
             mock_convex_ok(json!({ "ok": true }))
         }
         other => mock_convex_e2ee_err(
@@ -1212,44 +1254,72 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
     }
     assert!(fetched_envelopes.iter().any(|e| e.epoch == 1));
 
-    // Recovery Vault v1 CAS contract.
-    let entry_dto = RecoveryVaultCiphertextDto {
-        entry_id: "entry-1".to_string(),
-        revision: 1,
-        ciphertext: "deadbeef".to_string(),
-    };
+    // Recovery Vault v1 CAS contract using authentic sealed vault entries and indices.
+    let kdf = loro_e2ee::loro_e2ee_core::kdf::Argon2idParams::new(64, 1, 1).expect("fast kdf");
+    let (mut vault, pw_ct_1, idx_upd_1) =
+        loro_e2ee::loro_e2ee_core::protocol::vault::RecoveryVault::create_with_password(
+            "https://api.test.lody",
+            "correct-horse-battery-staple",
+            &kdf,
+            &mut loro_e2ee::OsCryptoRng,
+        )
+        .expect("create vault");
+    let vault_id = vault.vault_id().to_string();
+    let entry_dto = RecoveryVaultCiphertextDto::from_core(&pw_ct_1);
     backend_a
-        .vault_put_entry("vault-1", entry_dto.clone())
+        .vault_put_entry(&vault_id, entry_dto.clone())
         .await
         .expect("vault_put_entry");
     assert_eq!(
         backend_a
-            .vault_read_entry("vault-1", "entry-1")
+            .vault_read_entry(&vault_id, &entry_dto.entry_id)
             .await
             .expect("read_entry"),
-        Some(entry_dto)
+        Some(entry_dto.clone())
     );
-    let idx1 = RecoveryVaultCiphertextDto {
-        entry_id: "index".to_string(),
-        revision: 1,
-        ciphertext: "cafebabe".to_string(),
-    };
+    let idx1 = RecoveryVaultCiphertextDto::from_core(&idx_upd_1.ciphertext);
     let idx1_digest = idx1.digest_hex().expect("idx1 digest");
     assert_eq!(
         backend_a
-            .vault_cas_index("vault-1", None, idx1, vec!["entry-1".to_string()])
+            .vault_cas_index(
+                &vault_id,
+                None,
+                idx1.clone(),
+                idx_upd_1.referenced_entry_ids
+            )
             .await
             .expect("cas1"),
         RecoveryVaultCasOutcome::Committed
     );
-    let idx2 = RecoveryVaultCiphertextDto {
-        entry_id: "index".to_string(),
-        revision: 2,
-        ciphertext: "faceb00c".to_string(),
-    };
     assert_eq!(
         backend_a
-            .vault_cas_index("vault-1", None, idx2.clone(), vec!["entry-1".to_string()])
+            .vault_read_index(&vault_id)
+            .await
+            .expect("read_index"),
+        Some(idx1.clone())
+    );
+
+    let (pw_ct_2, idx_upd_2) = vault
+        .set_password(
+            "another-strong-password-2",
+            &kdf,
+            &mut loro_e2ee::OsCryptoRng,
+        )
+        .expect("rotate vault password slot");
+    let entry2_dto = RecoveryVaultCiphertextDto::from_core(&pw_ct_2);
+    backend_a
+        .vault_put_entry(&vault_id, entry2_dto)
+        .await
+        .expect("put rotated slot");
+    let idx2 = RecoveryVaultCiphertextDto::from_core(&idx_upd_2.ciphertext);
+    assert_eq!(
+        backend_a
+            .vault_cas_index(
+                &vault_id,
+                None,
+                idx2.clone(),
+                idx_upd_2.referenced_entry_ids.clone()
+            )
             .await
             .expect("cas stale"),
         RecoveryVaultCasOutcome::Conflict
@@ -1257,36 +1327,80 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
     assert_eq!(
         backend_a
             .vault_cas_index(
-                "vault-1",
+                &vault_id,
                 Some(RecoveryVaultIndexVersionDto {
-                    revision: 1,
-                    digest: idx1_digest
+                    revision: idx1.revision,
+                    digest: idx1_digest,
                 }),
                 idx2.clone(),
-                Vec::new()
+                idx_upd_2.referenced_entry_ids,
             )
             .await
             .expect("cas2"),
         RecoveryVaultCasOutcome::Committed
     );
+    let idx2_digest = idx2.digest_hex().expect("idx2 digest");
+    assert!(matches!(
+        backend_a
+            .vault_delete_entry(
+                &vault_id,
+                &entry_dto.entry_id,
+                RecoveryVaultIndexVersionDto {
+                    revision: idx1.revision,
+                    digest: idx1.digest_hex().expect("idx1 stale digest"),
+                },
+            )
+            .await,
+        Err(BackendError::Conflict)
+    ));
     backend_a
         .vault_delete_entry(
-            "vault-1",
-            "entry-1",
+            &vault_id,
+            &entry_dto.entry_id,
             RecoveryVaultIndexVersionDto {
-                revision: 2,
-                digest: idx2.digest_hex().expect("idx2 digest"),
+                revision: idx2.revision,
+                digest: idx2_digest,
             },
         )
         .await
         .expect("delete_entry");
     assert_eq!(
         backend_a
-            .vault_read_entry("vault-1", "entry-1")
+            .vault_read_entry(&vault_id, &entry_dto.entry_id)
             .await
             .expect("deleted"),
         None
     );
+
+    // Client-side fail-closed rejection of invalid vault DTOs without relaxing validation bounds.
+    assert!(matches!(
+        backend_a
+            .vault_put_entry(
+                &vault_id,
+                RecoveryVaultCiphertextDto {
+                    entry_id: "entry-1".to_string(),
+                    revision: 1,
+                    ciphertext: "deadbeef".to_string(),
+                },
+            )
+            .await,
+        Err(BackendError::Protocol(_))
+    ));
+    assert!(matches!(
+        backend_a
+            .vault_cas_index(
+                &vault_id,
+                None,
+                RecoveryVaultCiphertextDto {
+                    entry_id: "index".to_string(),
+                    revision: 0,
+                    ciphertext: "cafebabe".to_string(),
+                },
+                Vec::new(),
+            )
+            .await,
+        Err(BackendError::Protocol(_))
+    ));
 
     // Non-deleting mailbox ack succeeds; remaining unsupported upstream gaps fail closed.
     backend_a

@@ -1327,6 +1327,8 @@ impl E2eeBackend for ConvexE2eeBackend {
         entry: RecoveryVaultCiphertextDto,
     ) -> Result<(), BackendError> {
         let token = self.require_auth_token()?;
+        validate_vault_hex_32(vault_id, "vault_id")?;
+        let _ = entry.to_core()?;
         let reply: OkReplyDto = self
             .call_typed(
                 "mutation",
@@ -1349,6 +1351,8 @@ impl E2eeBackend for ConvexE2eeBackend {
         entry_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
         let token = self.require_auth_token()?;
+        validate_vault_hex_32(vault_id, "vault_id")?;
+        validate_vault_hex_32(entry_id, "entry_id")?;
         self.call_typed(
             "query",
             "e2eeRecoveryVault:readEntry",
@@ -1363,6 +1367,7 @@ impl E2eeBackend for ConvexE2eeBackend {
         vault_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
         let token = self.require_auth_token()?;
+        validate_vault_hex_32(vault_id, "vault_id")?;
         self.call_typed(
             "query",
             "e2eeRecoveryVault:readIndex",
@@ -1380,6 +1385,14 @@ impl E2eeBackend for ConvexE2eeBackend {
         referenced_entry_ids: Vec<String>,
     ) -> Result<RecoveryVaultCasOutcome, BackendError> {
         let token = self.require_auth_token()?;
+        validate_vault_hex_32(vault_id, "vault_id")?;
+        let _ = next.digest_hex()?;
+        if let Some(ref exp) = expected {
+            validate_vault_hex_32(&exp.digest, "expected.digest")?;
+        }
+        for ref_id in &referenced_entry_ids {
+            validate_vault_hex_32(ref_id, "referenced_entry_id")?;
+        }
         let reply: RecoveryVaultIndexCasReply = self
             .call_typed(
                 "mutation",
@@ -1403,6 +1416,9 @@ impl E2eeBackend for ConvexE2eeBackend {
         expected_index: RecoveryVaultIndexVersionDto,
     ) -> Result<(), BackendError> {
         let token = self.require_auth_token()?;
+        validate_vault_hex_32(vault_id, "vault_id")?;
+        validate_vault_hex_32(entry_id, "entry_id")?;
+        validate_vault_hex_32(&expected_index.digest, "expected_index.digest")?;
         let reply: OkReplyDto = self
             .call_typed(
                 "mutation",
@@ -1422,6 +1438,14 @@ impl E2eeBackend for ConvexE2eeBackend {
         }
         Ok(())
     }
+}
+
+fn validate_vault_hex_32(value: &str, label: &str) -> Result<(), BackendError> {
+    loro_e2ee::loro_e2ee_core::protocol::vault::decode_hex_exact::<32>(value)
+        .map(|_| ())
+        .map_err(|_| {
+            BackendError::Protocol(format!("invalid {label}: expected 64 lowercase hex chars"))
+        })
 }
 
 /// Request DTO matching `packages/cloud-api/src/e2ee-workspaces.ts#E2eeWorkspaceCreateRequest`.
