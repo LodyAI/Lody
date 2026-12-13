@@ -1796,8 +1796,13 @@ mod connected_interop {
                 && discovered_list[0]["trusted"] == false
                 && discovered_list[0]["admitted"] == false
                 && discovered_list[0]["readable"] == false,
-            "unexpected discovery row: {}",
-            discovered_list[0]
+            "unexpected discovery row (workspace_match={}, genesis_match={}, member_match={}, trusted={:?}, admitted={:?}, readable={:?})",
+            discovered_list[0]["workspaceId"] == cloud.workspace_id,
+            discovered_list[0]["genesisHash"] == expected.genesis_hash,
+            discovered_list[0]["membershipId"] == expected.member_id,
+            discovered_list[0]["trusted"].as_bool(),
+            discovered_list[0]["admitted"].as_bool(),
+            discovered_list[0]["readable"].as_bool()
         );
 
         ensure!(
@@ -1931,11 +1936,25 @@ mod connected_interop {
         ensure!(
             completed["genesisHash"] == expected.genesis_hash
                 && completed["memberId"] == expected.member_id
-                && completed["state"]["phase"] == "unlocked",
-            "unexpected pair_complete state (genesis_match={}, member_match={}, phase={:?})",
+                && completed["epoch"] == 0
+                && completed["state"]["phase"] == "unlocked"
+                && completed["state"]["installedEpochs"] == json!([0])
+                && completed["state"]["canSealWrites"] == true
+                && completed["state"]["sealEpoch"] == 0
+                && completed["state"]["awaitingKeys"] == false
+                && completed["state"]["revoked"] == false
+                && completed["state"]["pendingWipe"] == false,
+            "unexpected pair_complete state (genesis_match={}, member_match={}, epoch={:?}, phase={:?}, installed_epochs={}, can_seal={:?}, seal_epoch={:?}, awaiting_keys={:?}, revoked={:?}, pending_wipe={:?})",
             completed["genesisHash"] == expected.genesis_hash,
             completed["memberId"] == expected.member_id,
-            completed["state"]["phase"].as_str()
+            completed["epoch"].as_u64(),
+            completed["state"]["phase"].as_str(),
+            completed["state"]["installedEpochs"],
+            completed["state"]["canSealWrites"].as_bool(),
+            completed["state"]["sealEpoch"].as_u64(),
+            completed["state"]["awaitingKeys"].as_bool(),
+            completed["state"]["revoked"].as_bool(),
+            completed["state"]["pendingWipe"].as_bool()
         );
         ensure!(
             rust_runtime.e2ee_engine().workspace_security_mode(&ws)
@@ -1945,13 +1964,63 @@ mod connected_interop {
             "workspace security mode must be Encrypted after pairing"
         );
 
+        let pre_sync_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status after pair_complete: {e}"))?;
+        ensure!(
+            pre_sync_status["phase"] == "unlocked"
+                && pre_sync_status["installedEpochs"] == json!([0])
+                && pre_sync_status["canSealWrites"] == true
+                && pre_sync_status["sealEpoch"] == 0
+                && pre_sync_status["awaitingKeys"] == false
+                && pre_sync_status["revoked"] == false
+                && pre_sync_status["pendingWipe"] == false,
+            "epoch 0 must be installed and usable immediately after pair_complete (phase={:?}, installed_epochs={}, can_seal={:?}, seal_epoch={:?}, awaiting_keys={:?}, revoked={:?}, pending_wipe={:?})",
+            pre_sync_status["phase"].as_str(),
+            pre_sync_status["installedEpochs"],
+            pre_sync_status["canSealWrites"].as_bool(),
+            pre_sync_status["sealEpoch"].as_u64(),
+            pre_sync_status["awaitingKeys"].as_bool(),
+            pre_sync_status["revoked"].as_bool(),
+            pre_sync_status["pendingWipe"].as_bool()
+        );
+
+        // `sync_envelopes["installedEpochs"]` reports epochs newly installed during that sync.
+        // Because `pair_complete` already installed epoch 0, re-syncing reports `[]` newly
+        // installed while snapshot `state["installedEpochs"]` and `status` still hold `[0]`.
         let synced_envelopes = exec_e2ee(rust_runtime, &ws, "sync_envelopes", json!({}))
             .await
             .map_err(|e| format!("sync_envelopes after pair_complete: {e}"))?;
         ensure!(
-            synced_envelopes["installedEpochs"] == json!([0]),
-            "expected installedEpochs [0], got {}",
-            synced_envelopes["installedEpochs"]
+            synced_envelopes["installedEpochs"] == json!([])
+                && synced_envelopes["failedIds"] == json!([])
+                && synced_envelopes["state"]["installedEpochs"] == json!([0])
+                && synced_envelopes["state"]["canSealWrites"] == true
+                && synced_envelopes["state"]["sealEpoch"] == 0
+                && synced_envelopes["state"]["revoked"] == false,
+            "unexpected sync_envelopes reply after pair_complete (newly_installed={}, failed_count={}, state_installed={}, can_seal={:?}, seal_epoch={:?}, revoked={:?})",
+            synced_envelopes["installedEpochs"],
+            synced_envelopes["failedIds"].as_array().map_or(0, Vec::len),
+            synced_envelopes["state"]["installedEpochs"],
+            synced_envelopes["state"]["canSealWrites"].as_bool(),
+            synced_envelopes["state"]["sealEpoch"].as_u64(),
+            synced_envelopes["state"]["revoked"].as_bool()
+        );
+        let post_sync_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status after sync_envelopes: {e}"))?;
+        ensure!(
+            post_sync_status["phase"] == "unlocked"
+                && post_sync_status["installedEpochs"] == json!([0])
+                && post_sync_status["canSealWrites"] == true
+                && post_sync_status["sealEpoch"] == 0
+                && post_sync_status["revoked"] == false
+                && post_sync_status["pendingWipe"] == false,
+            "epoch 0 must remain installed and usable after sync_envelopes (phase={:?}, installed_epochs={}, can_seal={:?}, seal_epoch={:?})",
+            post_sync_status["phase"].as_str(),
+            post_sync_status["installedEpochs"],
+            post_sync_status["canSealWrites"].as_bool(),
+            post_sync_status["sealEpoch"].as_u64()
         );
 
         // 2. Ledger: both TS and Rust independently verify the same active devices & genesis.
@@ -1959,13 +2028,34 @@ mod connected_interop {
             .await
             .map_err(|e| format!("rust sync_ledger: {e}"))?;
         ensure!(
+            rust_ledger["genesisHash"] == expected.genesis_hash
+                && rust_ledger["epoch"] == 0
+                && rust_ledger["memberCount"] == 1
+                && rust_ledger["deviceCount"] == 2
+                && rust_ledger["rotationRequired"] == false
+                && rust_ledger["state"]["installedEpochs"] == json!([0])
+                && rust_ledger["state"]["revoked"] == false
+                && rust_ledger["state"]["pendingWipe"] == false,
+            "unexpected rust sync_ledger reply (genesis_match={}, epoch={:?}, members={:?}, devices={:?}, rotation_required={:?}, revoked={:?})",
             rust_ledger["genesisHash"] == expected.genesis_hash,
-            "rust_ledger genesisHash mismatch: {}",
-            rust_ledger["genesisHash"]
+            rust_ledger["epoch"].as_u64(),
+            rust_ledger["memberCount"].as_u64(),
+            rust_ledger["deviceCount"].as_u64(),
+            rust_ledger["rotationRequired"].as_bool(),
+            rust_ledger["state"]["revoked"].as_bool()
         );
         let rust_devices_reply = exec_e2ee(rust_runtime, &ws, "list_devices", json!({}))
             .await
             .map_err(|e| format!("rust list_devices: {e}"))?;
+        ensure!(
+            rust_devices_reply["state"]["revoked"] == false
+                && rust_devices_reply["state"]["pendingWipe"] == false
+                && rust_devices_reply["state"]["installedEpochs"] == json!([0]),
+            "unexpected list_devices state (revoked={:?}, pending_wipe={:?}, installed_epochs={})",
+            rust_devices_reply["state"]["revoked"].as_bool(),
+            rust_devices_reply["state"]["pendingWipe"].as_bool(),
+            rust_devices_reply["state"]["installedEpochs"]
+        );
         let rust_devices = rust_devices_reply["devices"]
             .as_array()
             .ok_or("rust devices array missing")?;
@@ -1974,18 +2064,18 @@ mod connected_interop {
             "expected 2 active devices in Rust ledger, got {}",
             rust_devices.len()
         );
+        let has_ts_device = rust_devices.iter().any(|d| {
+            d["deviceId"] == expected.ts_device_id && d["membershipId"] == expected.member_id
+        });
+        let has_rust_device = rust_devices
+            .iter()
+            .any(|d| d["deviceId"] == rust_device_id && d["membershipId"] == expected.member_id);
         ensure!(
-            rust_devices
-                .iter()
-                .any(|d| d["deviceId"] == expected.ts_device_id
-                    && d["membershipId"].as_str().is_some()),
-            "TS device missing from Rust list_devices: {rust_devices_reply}"
-        );
-        ensure!(
-            rust_devices
-                .iter()
-                .any(|d| d["deviceId"] == rust_device_id && d["membershipId"].as_str().is_some()),
-            "Rust device missing from Rust list_devices: {rust_devices_reply}"
+            has_ts_device && has_rust_device,
+            "Rust list_devices missing expected active devices (device_count={}, has_ts_device={}, has_rust_device={})",
+            rust_devices.len(),
+            has_ts_device,
+            has_rust_device
         );
 
         let ts_ledger = ts_peer
@@ -1997,9 +2087,12 @@ mod connected_interop {
                 }),
             )
             .await?;
+        let ts_active_count = ts_ledger["activeDeviceIds"].as_array().map_or(0, Vec::len);
         ensure!(
-            ts_ledger["recordCount"].as_u64().unwrap_or(0) >= 2,
-            "TS verified ledger must include genesis + admission records: {ts_ledger}"
+            ts_ledger["recordCount"].as_u64().unwrap_or(0) >= 2 && ts_active_count == 2,
+            "TS verified ledger must include genesis + admission records (record_count={:?}, active_device_count={})",
+            ts_ledger["recordCount"].as_u64(),
+            ts_active_count
         );
 
         // 3. Encrypted content: TS publishes an encrypted Meta + LoroDoc session via loopback

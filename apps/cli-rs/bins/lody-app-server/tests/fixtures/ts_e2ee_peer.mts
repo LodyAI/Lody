@@ -1460,10 +1460,10 @@ async function handleVerifyLedger(params: { workspaceId: string; expectedRustDev
     deviceIdHex(d.deviceId)
   );
   if (!activeDeviceIds.includes(state.tsDeviceId)) {
-    throw new Error(`TS device ${state.tsDeviceId} missing from TS verified ledger`);
+    throw new Error('TS device missing from TS verified ledger');
   }
   if (!activeDeviceIds.includes(params.expectedRustDeviceId)) {
-    throw new Error(`Rust device ${params.expectedRustDeviceId} missing from TS verified ledger`);
+    throw new Error('expected Rust device missing from TS verified ledger');
   }
   return {
     recordCount: records.length,
