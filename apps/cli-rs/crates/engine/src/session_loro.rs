@@ -846,10 +846,7 @@ pub(crate) fn extract_roost_export_entry(expected_id: &str, item: &Value) -> Res
         return Err(format!(
             "Roost turn {expected_id} uses lodyHistory envelope which cannot be projected by Rust export"
         ));
-    } else if content.is_object()
-        && ((content.get("id").is_some() && content.get("role").is_some())
-            || content.get("lodyTurnId").is_some())
-    {
+    } else if content.is_object() && content.get("id").is_some() && content.get("role").is_some() {
         content.clone()
     } else {
         return Err(format!(
@@ -857,20 +854,27 @@ pub(crate) fn extract_roost_export_entry(expected_id: &str, item: &Value) -> Res
         ));
     };
 
-    let has_business_id = entry
+    let has_id = entry
         .get("id")
-        .or_else(|| entry.get("lodyTurnId"))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    if !has_business_id {
+    if !has_id {
         return Err(format!(
             "Roost turn {expected_id} entry is missing a non-empty id"
         ));
     }
-    if let Some(role_val) = entry.get("role")
-        && !matches!(role_val.as_str(), Some("user" | "assistant" | "system"))
-    {
-        return Err(format!("Roost turn {expected_id} entry has invalid role"));
+    if !matches!(
+        entry.get("role").and_then(Value::as_str),
+        Some("user" | "assistant" | "system")
+    ) {
+        return Err(format!(
+            "Roost turn {expected_id} entry is missing a valid role"
+        ));
+    }
+    if !entry.get("timestamp").is_some_and(Value::is_string) {
+        return Err(format!(
+            "Roost turn {expected_id} entry is missing a string timestamp"
+        ));
     }
     Ok(entry)
 }

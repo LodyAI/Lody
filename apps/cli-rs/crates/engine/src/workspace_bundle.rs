@@ -781,6 +781,7 @@ impl LoroEngineHub {
                     codec,
                     encoding,
                 } => {
+                    let mut session_room_idx: Option<usize> = None;
                     if let Some(raw_bytes) = self.export_raw_bytes_if_exists(
                         workspace_id,
                         &RoomKey::doc(doc_id.clone()),
@@ -809,6 +810,7 @@ impl LoroEngineHub {
                                 bytes: raw_bytes,
                                 session_attachments,
                             });
+                            session_room_idx = Some(rooms.len() - 1);
                         }
                     }
                     if codec == "session/v1"
@@ -817,6 +819,53 @@ impl LoroEngineHub {
                     {
                         match roost_export_visible_entries(self, workspace_id, session_id) {
                             RoostExportRead::Entries(entries) => {
+                                let mut roost_attachments = Vec::new();
+                                collect_attachment_items_from_array(
+                                    &entries,
+                                    session_id,
+                                    &mut roost_attachments,
+                                );
+                                if !roost_attachments.is_empty() {
+                                    if let Some(idx) = session_room_idx {
+                                        rooms[idx].session_attachments.extend(roost_attachments);
+                                    } else {
+                                        let mut images = 0usize;
+                                        for att in roost_attachments {
+                                            match att {
+                                                WorkspaceBundleAttachmentRef::Image => images += 1,
+                                                WorkspaceBundleAttachmentRef::File {
+                                                    transport,
+                                                    file_id,
+                                                    storage_session_id,
+                                                    ..
+                                                } => {
+                                                    let blob_ref = format!(
+                                                        "session-file:{storage_session_id}/{file_id}"
+                                                    );
+                                                    let reason = if transport != "local" {
+                                                        "Relay-hosted files are not copied into bundles yet"
+                                                    } else {
+                                                        "Local file attachments in Roost turns are not copied without a session/v1 room"
+                                                    };
+                                                    gaps.push(WorkspaceBundleGap {
+                                                        id: blob_ref,
+                                                        kind: "attachment".to_string(),
+                                                        reason: reason.to_string(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        if images > 0 {
+                                            gaps.push(WorkspaceBundleGap {
+                                                id: doc_id.clone(),
+                                                kind: "images".to_string(),
+                                                reason: format!(
+                                                    "{images} image reference(s) are not copied into bundles yet"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
                                 let bytes = serde_json::to_vec(&entries).map_err(|e| {
                                     PortError::new(PortErrorKind::Internal, e.to_string())
                                 })?;
@@ -1989,5 +2038,209 @@ mod tests {
         assert_eq!(turns[5]["id"], "turn-0005");
         assert_eq!(turns[5]["items"][0]["text"], "edited msg 5");
         assert_eq!(turns[total - 1]["id"], format!("turn-{:04}", total - 1));
+    }
+
+    #[test]
+    fn export_roost_rejects_kernel_upsert_and_missing_schema_fields_and_tracks_attachments() {
+        use crate::RoostHistoryStore;
+        use crate::session_loro::roost_append_raw_entry;
+        use lody_ports::{
+            DataPlaneDelta, DataPlaneSyncPort, HistoryPort, HistoryTurnRecord, SessionId, TurnId,
+            UserId,
+        };
+
+        let dir = tempfile::TempDir::new().expect("tmp");
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-roost-k".to_string()))
+            .expect("open hub");
+        let ws = WorkspaceId("ws_k".to_string());
+        let dp: &dyn DataPlaneSyncPort = hub.as_ref();
+
+        dp.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "session-kernel"], &json!(true)),
+                (&["m", "session-kernel", "historyBackend"], &json!("roost")),
+                (&["e", "session-no-ts"], &json!(true)),
+                (&["m", "session-no-ts", "historyBackend"], &json!("roost")),
+                (&["e", "session-att-only"], &json!(true)),
+                (
+                    &["m", "session-att-only", "historyBackend"],
+                    &json!("roost"),
+                ),
+                (&["e", "session-att-doc"], &json!(true)),
+                (&["m", "session-att-doc", "historyBackend"], &json!("roost")),
+            ],
+        )
+        .expect("seed meta");
+
+        // 1. Valid user turn overwritten by RoostHistoryStore::upsert_turn_record on same turn_id.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "kernel",
+            &json!({
+                "id": "u1",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [{ "type": "text", "text": "hi" }],
+            }),
+        )
+        .expect("append valid u1");
+        let history_store = RoostHistoryStore::new(Arc::clone(&hub));
+        history_store
+            .upsert_turn_record(
+                &ws,
+                &SessionId("kernel".to_string()),
+                &HistoryTurnRecord {
+                    turn_id: TurnId("u1".to_string()),
+                    author_user_id: Some(UserId("u-actor".to_string())),
+                    user_prompt: "hi".to_string(),
+                    assistant_blocks: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .expect("kernel upsert_turn_record");
+
+        // 2. Multi-turn session where one row lacks timestamp -> whole session becomes a gap.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "no-ts",
+            &json!({
+                "id": "u-ok",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [{ "type": "text", "text": "ok" }],
+            }),
+        )
+        .expect("append valid row");
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "no-ts",
+            &json!({
+                "id": "a-missing-ts",
+                "role": "assistant",
+                "items": [{ "type": "text", "text": "missing timestamp" }],
+            }),
+        )
+        .expect("append missing-ts row");
+
+        // 3. Roost-only session (no session/v1 LoroDoc) with local, r2, and image references.
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "att-only",
+            &json!({
+                "id": "u-att-1",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [
+                    { "type": "file", "transport": "local", "fileId": "f-local" },
+                    { "type": "file", "transport": "r2", "fileId": "f-r2" },
+                    { "type": "image" }
+                ],
+            }),
+        )
+        .expect("append att-only turn");
+
+        // 4. Roost session WITH session/v1 LoroDoc and attachments in Roost turns.
+        let doc = LoroDoc::new();
+        doc.get_map("session")
+            .insert("id", "att-doc")
+            .expect("set session id");
+        doc.commit();
+        dp.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-att-doc".to_string(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(
+                    doc.export(loro::ExportMode::Snapshot)
+                        .expect("export snapshot"),
+                ),
+            },
+        )
+        .expect("seed session-att-doc");
+        roost_append_raw_entry(
+            &hub,
+            &ws,
+            "att-doc",
+            &json!({
+                "id": "u-att-2",
+                "role": "user",
+                "timestamp": "2026-11-19T00:00:00.000Z",
+                "items": [
+                    { "type": "file", "transport": "local", "fileId": "f-doc-local" },
+                    { "type": "file", "transport": "r2", "fileId": "f-doc-r2" },
+                    { "type": "image_group" }
+                ],
+            }),
+        )
+        .expect("append att-doc turn");
+
+        let exported = hub
+            .export_workspace_bundle_rooms_impl(&ws)
+            .expect("export rooms");
+
+        for bad in ["session-kernel", "session-no-ts"] {
+            assert!(
+                exported
+                    .gaps
+                    .iter()
+                    .any(|g| g.id == bad && g.kind == "roost"),
+                "expected roost gap for {bad}: {:?}",
+                exported.gaps
+            );
+            assert!(
+                !exported
+                    .rooms
+                    .iter()
+                    .any(|r| r.id == format!("roost:{bad}")),
+                "must not emit roost:{bad}"
+            );
+        }
+
+        // Roost-only attachments must surface as gaps rather than silently disappearing.
+        assert!(
+            exported
+                .rooms
+                .iter()
+                .any(|r| r.id == "roost:session-att-only")
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-file:att-only/f-local" && g.kind == "attachment")
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-file:att-only/f-r2" && g.kind == "attachment")
+        );
+        assert!(
+            exported
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-att-only" && g.kind == "images")
+        );
+
+        // Session with session/v1 doc merges Roost attachment refs into session/v1 for runtime blob handling.
+        let doc_room = exported
+            .rooms
+            .iter()
+            .find(|r| r.id == "session-att-doc")
+            .expect("session-att-doc room");
+        assert_eq!(doc_room.session_attachments.len(), 3);
+        assert!(
+            exported
+                .rooms
+                .iter()
+                .any(|r| r.id == "roost:session-att-doc")
+        );
     }
 }
