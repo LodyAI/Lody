@@ -19,7 +19,7 @@ use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, ErrorDisposition, LocalMachineRegistration,
     PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
-    RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
+    RemoteSyncContext, RemoteSyncHandle, RoomObserverGeneration, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
 use parking_lot::{Condvar, Mutex};
@@ -35,6 +35,7 @@ const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const TRANSIENT_SESSION_RETAIN_MS: u64 = 120_000;
 
 struct SessionWatcherState {
+    link_id: u64,
     cancel: CancellationToken,
     owner_pending: AtomicBool,
     local_observers: AtomicUsize,
@@ -1296,6 +1297,7 @@ impl CloudCoordinator {
             let mut watchers = self.session_watchers.lock();
             if let Some(existing) = watchers.get(&key)
                 && !existing.cancel.is_cancelled()
+                && existing.link_id == link.link_id
             {
                 match demand {
                     SessionWatcherDemand::OwnerPending(pending) => {
@@ -1348,6 +1350,7 @@ impl CloudCoordinator {
                 };
                 let sse_after_boot = !matches!(demand, SessionWatcherDemand::TransientRead { .. });
                 let created = Arc::new(SessionWatcherState {
+                    link_id: link.link_id,
                     cancel: link.cancel.child_token(),
                     owner_pending: AtomicBool::new(matches!(
                         demand,
@@ -2339,6 +2342,9 @@ impl DataPlanePushSink for CloudSyncHandle {
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return;
+        }
         let Ok(snap) = link.auth.current() else {
             return;
         };
@@ -2360,6 +2366,9 @@ impl DataPlanePushSink for CloudSyncHandle {
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return;
+        }
         let gw = link
             .auth
             .current()
@@ -2371,6 +2380,41 @@ impl DataPlanePushSink for CloudSyncHandle {
             sid.to_string(),
             SessionWatcherDemand::ReleaseObserver,
         );
+    }
+
+    fn room_observer_generation(
+        &self,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) -> RoomObserverGeneration {
+        let DataPlaneRoom::Doc { doc_id } = room else {
+            return RoomObserverGeneration::Inactive;
+        };
+        let Some(sid) = doc_id.strip_prefix("session-") else {
+            return RoomObserverGeneration::Inactive;
+        };
+        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
+            return RoomObserverGeneration::Inactive;
+        };
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return RoomObserverGeneration::Inactive;
+        }
+        let key = (workspace_id.to_string(), sid.to_string());
+        let active = self
+            .coordinator
+            .session_watchers
+            .lock()
+            .get(&key)
+            .is_some_and(|w| {
+                !w.cancel.is_cancelled()
+                    && w.link_id == link.link_id
+                    && w.local_observers.load(Ordering::SeqCst) > 0
+            });
+        if active {
+            RoomObserverGeneration::Active(link.link_id)
+        } else {
+            RoomObserverGeneration::Inactive
+        }
     }
 
     fn sync_room_for_read_blocking(

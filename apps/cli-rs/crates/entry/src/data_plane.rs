@@ -2,7 +2,8 @@ use crate::machine_monitor_plane::{MachineMonitorBroadcastFn, MachineMonitorPlan
 use lody_app::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
-    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
+    PortResult, RemoteCatalogBootstrap, RoomObserverGeneration, SequentialIdGenerator,
+    VirtualClock, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
 use parking_lot::Mutex;
@@ -663,6 +664,14 @@ impl DataPlanePushSink for CompositePushSink {
 
     fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
         self.remote.release_room_observer(workspace_id, room);
+    }
+
+    fn room_observer_generation(
+        &self,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) -> RoomObserverGeneration {
+        self.remote.room_observer_generation(workspace_id, room)
     }
 
     fn sync_room_for_read_blocking(
