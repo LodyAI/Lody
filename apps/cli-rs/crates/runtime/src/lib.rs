@@ -35,6 +35,7 @@ mod session_history_sink;
 pub mod sorbet_bridge;
 pub mod system_effects;
 pub mod task_scope;
+mod ts_schedule_runner;
 pub mod workspace;
 mod workspace_bundle;
 

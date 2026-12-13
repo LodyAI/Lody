@@ -500,6 +500,14 @@ pub struct ScheduleSummary {
     pub project_key: Option<String>,
 }
 
+/// A TS-authored schedule verified to belong to the safe Rust-executable subset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TsExecutableSchedule {
+    pub record: ScheduleRecord,
+    pub raw_definition: Value,
+}
+
 /// A page of catalog rows with the total number of matches before pagination.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -555,6 +563,25 @@ pub trait ScheduleRepoPort: Send + Sync {
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>> {
         self.get_schedule(workspace_id, schedule_id)
+    }
+
+    /// Returns TS-authored schedules that satisfy the safe local execution subset.
+    fn list_ts_executable_schedules(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _limit: usize,
+        _offset: usize,
+    ) -> PortResult<Vec<TsExecutableSchedule>> {
+        Ok(Vec::new())
+    }
+
+    /// Returns one TS-authored schedule if it satisfies the safe local execution subset.
+    fn get_ts_executable_schedule(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
+        Ok(None)
     }
 
     fn propose_schedule(
@@ -952,6 +979,9 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         name: String,
         meta: Value,
+    },
+    EnsurePreparedHistoryEntries {
+        entries: Vec<Value>,
     },
 }
 
