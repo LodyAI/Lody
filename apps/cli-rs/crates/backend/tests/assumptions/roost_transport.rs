@@ -174,6 +174,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         live_sse_item: Vec<u8>,
         reconnect_extra_item: Vec<u8>,
         send_live_sse_item: AtomicBool,
+        allow_reconnect_sse_tx: watch::Sender<bool>,
     }
 
     struct RoostStubSyncPort {
@@ -480,6 +481,19 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         if stream_id == "ws_interop:sh:sess-roost-1" {
             let off = q.offset.unwrap_or_else(|| "-1".to_string());
             if q.live.as_deref() == Some("sse") {
+                let mut allow_reconnect_rx = st.allow_reconnect_sse_tx.subscribe();
+                if off == "00000000000000000004" && !*allow_reconnect_rx.borrow() {
+                    let _ok = allow_reconnect_rx
+                        .wait_for(|allowed| *allowed)
+                        .await
+                        .is_ok();
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("text/event-stream"),
+                    );
+                    return Ok((h, b":keepalive\n\n".to_vec()));
+                }
                 st.sh_sse_offsets.lock().push(off.clone());
                 let n = st.sh_sse_count_tx.borrow().saturating_add(1);
                 let _ok = st.sh_sse_count_tx.send(n).is_ok();
@@ -598,6 +612,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     let (reconnect_imported_tx, mut reconnect_imported_rx) = watch::channel(false);
     let (inbound_offset_tx, mut inbound_offset_rx) = watch::channel(None::<Vec<u8>>);
     let (outbound_cursor_tx, mut outbound_cursor_rx) = watch::channel(None::<Vec<u8>>);
+    let (allow_reconnect_sse_tx, _) = watch::channel(false);
 
     let initial_ts_items = vec![b"ts-turn-0".to_vec(), b"ts-turn-1".to_vec()];
     let after_410_ts_items = vec![
@@ -624,6 +639,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         live_sse_item: b"ts-turn-live".to_vec(),
         reconnect_extra_item: b"ts-turn-reconnect".to_vec(),
         send_live_sse_item: AtomicBool::new(true),
+        allow_reconnect_sse_tx,
     });
 
     let app = Router::new()
@@ -846,7 +862,6 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     // Disconnect & reconnect with persisted cursors -> resumes SSE at 00000000000000000004 without duplicate push.
     handle.shutdown();
     state.sh_sse_offsets.lock().clear();
-    let sse_before_reconnect = *sh_sse_count_rx.borrow();
     let post_count_before_reconnect = *sh_post_count_rx.borrow();
 
     let meta_before_reconnect = *meta_sse_count_rx.borrow();
@@ -873,6 +888,12 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         state.sh_sse_offsets.lock().is_empty(),
         "reconnect must not bulk-subscribe idle :sh: streams before demand"
     );
+    assert!(
+        !*reconnect_imported_rx.borrow(),
+        "reconnect frame must not be imported before handle2 subscribes"
+    );
+    let sse_before_reconnect = *sh_sse_count_rx.borrow();
+    let _ok = state.allow_reconnect_sse_tx.send(true).is_ok();
     handle2.retain_room_observer(
         "ws_interop",
         DataPlaneRoom::RoostStream {
