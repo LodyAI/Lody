@@ -520,7 +520,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
 
     let (u_sealed_hash, a_sealed_hash) = {
         let p_a = &proj.visible[1];
-        let (_, _, _) = edit_existing_turn(
+        let (_, sealed) = edit_existing_turn(
             &hub_a,
             &ws,
             &room,
@@ -531,6 +531,7 @@ fn rust_multi_writer_state_permission_and_supersession_roundtrip() {
             true,
         )
         .expect("seal a-a-1");
+        assert!(sealed);
         let proj2 = read_room_projection(&hub_a, &ws, &room).expect("proj2");
         (
             proj2.visible[0].sealed_hash.clone().expect("u hash"),
