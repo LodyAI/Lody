@@ -226,35 +226,92 @@ fn is_machine_registered_in_meta(
     )
 }
 
-fn remote_session_is_busy(meta: &NormalizedSessionMeta, entries: &[Value], now_ms: i64) -> bool {
-    if meta.processing_user_msg_id.is_some() {
+fn assistant_entry_is_terminal(entry: &Value) -> bool {
+    entry.get("finished").and_then(Value::as_bool) == Some(true)
+        || entry.get("endedAt").is_some_and(Value::is_number)
+        || matches!(
+            entry.get("status").and_then(Value::as_str),
+            Some("completed" | "finished" | "failed" | "canceled" | "cancelled")
+        )
+}
+
+fn assistant_entry_reply_to(entry: &Value) -> Option<&str> {
+    entry
+        .get("replyTo")
+        .or_else(|| entry.get("userTurnId"))
+        .and_then(Value::as_str)
+}
+
+fn latest_assistant_is_unfinished(entries: &[Value]) -> bool {
+    entries
+        .iter()
+        .rev()
+        .find(|entry| entry.get("role").and_then(Value::as_str) == Some("assistant"))
+        .is_some_and(|entry| !assistant_entry_is_terminal(entry))
+}
+
+fn user_turn_has_terminal_assistant_in_entries(entries: &[Value], user_turn_id: &str) -> bool {
+    let mut saw_terminal = false;
+    for entry in entries.iter().rev() {
+        if entry.get("role").and_then(Value::as_str) == Some("assistant")
+            && assistant_entry_reply_to(entry) == Some(user_turn_id)
+        {
+            if !assistant_entry_is_terminal(entry) {
+                return false;
+            }
+            saw_terminal = true;
+        }
+    }
+    saw_terminal
+}
+
+fn user_turn_is_terminal_in_entries(entries: &[Value], user_turn_id: &str) -> bool {
+    if user_turn_has_terminal_assistant_in_entries(entries, user_turn_id) {
         return true;
     }
     for entry in entries.iter().rev() {
-        match entry.get("role").and_then(Value::as_str) {
-            Some("user") => {
-                if matches!(
-                    entry.get("status").and_then(Value::as_str),
-                    Some("processing")
-                ) {
-                    return true;
-                }
+        if entry.get("role").and_then(Value::as_str) == Some("user")
+            && entry.get("id").and_then(Value::as_str) == Some(user_turn_id)
+        {
+            let status = entry.get("status").and_then(Value::as_str);
+            if matches!(
+                status,
+                Some("handled" | "failed" | "canceled" | "cancelled")
+            ) {
+                return true;
             }
-            Some("assistant") => {
-                let unfinished = entry.get("finished").and_then(Value::as_bool) == Some(false)
-                    || matches!(
-                        entry.get("status").and_then(Value::as_str),
-                        Some("streaming" | "running" | "initializing")
-                    );
-                if unfinished {
-                    return true;
-                }
+            if matches!(status, Some("pending" | "pending_apply" | "processing")) {
+                return false;
             }
-            _ => {}
         }
     }
-    if meta.latest_user_msg_id.is_some()
+    false
+}
+
+fn remote_session_is_busy(meta: &NormalizedSessionMeta, entries: &[Value], now_ms: i64) -> bool {
+    if latest_assistant_is_unfinished(entries) {
+        return true;
+    }
+    if entries.iter().any(|entry| {
+        entry.get("role").and_then(Value::as_str) == Some("user")
+            && entry.get("status").and_then(Value::as_str) == Some("processing")
+            && entry
+                .get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !user_turn_has_terminal_assistant_in_entries(entries, id))
+    }) {
+        return true;
+    }
+    if let Some(pid) = meta.processing_user_msg_id.as_deref()
+        && !meta.missing_history_user_turns.contains(pid)
+        && !user_turn_is_terminal_in_entries(entries, pid)
+    {
+        return true;
+    }
+    if let Some(latest) = meta.latest_user_msg_id.as_deref()
         && meta.latest_user_msg_id != meta.last_handled_user_msg_id
+        && !meta.missing_history_user_turns.contains(latest)
+        && !user_turn_is_terminal_in_entries(entries, latest)
         && now_ms.saturating_sub(meta.last_activity_ms) < REMOTE_PRE_START_BUSY_WINDOW_MS
     {
         return true;
@@ -1089,7 +1146,19 @@ impl DaemonRuntime {
             .await
             .unwrap_or_default();
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        let target_busy = remote_session_is_busy(target_meta, &entries, now_ms);
+        let refreshed_meta = data_plane
+            .read_session_meta_fields_map(workspace_id, target_sid)
+            .ok()
+            .flatten()
+            .map(|fields| {
+                let mut m = normalize_meta_from_fields(target_sid, &fields, now_ms);
+                m.history_backend = m
+                    .history_backend
+                    .or_else(|| target_meta.history_backend.clone());
+                m
+            });
+        let effective_meta = refreshed_meta.as_ref().unwrap_or(target_meta);
+        let target_busy = remote_session_is_busy(effective_meta, &entries, now_ms);
 
         Ok(RemoteChatTarget {
             target_machine_id: target_machine_id.to_string(),
@@ -2567,6 +2636,82 @@ mod tests {
         drop(guard2);
         assert!(coord.deadline_reaper_state.lock().active_token.is_none());
         coord.held_session_watches.lock().remove(&watch_key);
+    }
+
+    #[test]
+    fn remote_session_is_busy_respects_settled_doc_and_active_signals() {
+        let now_ms = 1_770_000_010_000i64;
+        let base_meta = || {
+            let mut fields = serde_json::Map::new();
+            fields.insert("id".to_string(), json!("sess-r1"));
+            fields.insert("machineId".to_string(), json!("machine-remote"));
+            fields.insert("latestUserMsgId".to_string(), json!("u1"));
+            fields.insert("lastActivityAt".to_string(), json!(now_ms - 5_000));
+            normalize_meta_from_fields("sess-r1", &fields, now_ms)
+        };
+
+        // 1. Pre-start user turn ("pending", no assistant reply yet) within window -> busy (queued).
+        let pending_entries = vec![json!({ "role": "user", "id": "u1", "status": "pending" })];
+        assert!(remote_session_is_busy(
+            &base_meta(),
+            &pending_entries,
+            now_ms
+        ));
+
+        // 2. Settled in Doc (user "handled" + finished assistant), even without Meta
+        //    `lastHandledUserMsgId`, within pre-start window -> idle (dispatched).
+        let settled_entries = vec![
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({
+                "role": "assistant",
+                "id": "a1",
+                "replyTo": "u1",
+                "finished": true,
+                "endedAt": now_ms - 1_000,
+            }),
+        ];
+        assert!(!remote_session_is_busy(
+            &base_meta(),
+            &settled_entries,
+            now_ms
+        ));
+
+        // 3. Stale `processingUserMsgId` on lagging Meta does not mask finished Doc.
+        let mut stale_proc_meta = base_meta();
+        stale_proc_meta.processing_user_msg_id = Some("u1".to_string());
+        assert!(!remote_session_is_busy(
+            &stale_proc_meta,
+            &settled_entries,
+            now_ms
+        ));
+
+        // 4. Active "processing" user turn without finished assistant -> busy (queued).
+        let processing_entries =
+            vec![json!({ "role": "user", "id": "u1", "status": "processing" })];
+        assert!(remote_session_is_busy(
+            &base_meta(),
+            &processing_entries,
+            now_ms
+        ));
+
+        // 5. Latest assistant turn still running/unfinished -> busy (queued).
+        let running_asst = vec![
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({ "role": "assistant", "id": "a1", "replyTo": "u1", "finished": false }),
+        ];
+        assert!(remote_session_is_busy(&base_meta(), &running_asst, now_ms));
+
+        // 6. Earlier unfinished assistant followed by newer terminal assistant -> idle (dispatched).
+        let newer_terminal_asst = vec![
+            json!({ "role": "assistant", "id": "a0", "finished": false }),
+            json!({ "role": "user", "id": "u1", "status": "handled" }),
+            json!({ "role": "assistant", "id": "a1", "replyTo": "u1", "endedAt": now_ms }),
+        ];
+        assert!(!remote_session_is_busy(
+            &base_meta(),
+            &newer_terminal_asst,
+            now_ms
+        ));
     }
 }
 
