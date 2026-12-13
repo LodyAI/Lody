@@ -891,6 +891,34 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
     )
     .await
     .expect("pair_approve");
+    // Unbound peer (mode == Unknown) before pin/completion must fail closed with Forbidden;
+    // once pinned Encrypted before pairing completion/keys, it fails closed with Unavailable
+    // without configuring an encrypted remote or minting tokens.
+    assert_eq!(
+        peer.e2ee_engine().workspace_security_mode(&ws_a),
+        WorkspaceSecurityMode::Unknown
+    );
+    let unbound_sync = peer
+        .execute(ClientCommand::Workspace {
+            action: "sync".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({}),
+        })
+        .await
+        .expect_err("unbound pre-completion peer must fail closed");
+    assert_eq!(unbound_sync.kind, PortErrorKind::Forbidden);
+    assert!(peer_backend.e2ee_control.calls.lock().is_empty());
+    assert!(peer_wire.lock().configured_remotes.is_empty());
+
+    drop(
+        peer.execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_a.clone()),
+            payload: json!({ "mode": "encrypted", "genesis_hash": genesis_a }),
+        })
+        .await
+        .expect("pin peer ws-a encrypted before pairing completion"),
+    );
     let blocked_sync = peer
         .execute(ClientCommand::Workspace {
             action: "sync".to_string(),
@@ -898,7 +926,7 @@ async fn encrypted_workspace_key_timing_and_multi_workspace_isolation() {
             payload: json!({}),
         })
         .await
-        .expect_err("pre-completion peer must fail closed");
+        .expect_err("pinned pre-completion peer without keys must fail closed");
     assert_eq!(blocked_sync.kind, PortErrorKind::Unavailable);
     assert!(peer_backend.e2ee_control.calls.lock().is_empty());
     assert!(peer_wire.lock().configured_remotes.is_empty());
@@ -1296,9 +1324,19 @@ async fn encrypted_remote_rejects_bad_config_revocation_and_never_falls_back_to_
 
     // 4. PlaintextStubE2eeEngine + standalone LodyAuthTokenProvider never fall back to StreamsTokenPort.
     let stub_e2ee = Arc::new(PlaintextStubE2eeEngine::new());
-    stub_e2ee
-        .verify_and_pin_mode(&ws, &WorkspaceSecurityMode::Encrypted { genesis_hash })
-        .expect("pin encrypted on stub");
+    let pin_err = stub_e2ee
+        .verify_and_pin_mode(
+            &ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis_hash.clone(),
+            },
+        )
+        .expect_err("pin encrypted on stub must fail closed");
+    assert_eq!(pin_err.kind, PortErrorKind::CapabilityUnavailable);
+    assert_eq!(
+        stub_e2ee.pinned_mode(&ws),
+        Some(WorkspaceSecurityMode::Encrypted { genesis_hash })
+    );
     let (stub_repo, stub_wire) = spawn_test_wire_server();
     let stub_runtime = Arc::new(LodyClientRuntime::new(
         stub_repo,
@@ -1871,45 +1909,45 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
         .expect("write_device_note once pinned encrypted"),
     );
 
-    let log = peer_wire.lock();
-    let ws_rooms: Vec<_> = log
-        .created_rooms
-        .iter()
-        .filter(|(ns, _, _, _)| ns == &ws.0)
-        .collect();
-    assert!(
-        !ws_rooms.is_empty(),
-        "expected encrypted rooms created after pinning"
-    );
-    assert!(
-        ws_rooms
+    {
+        let log = peer_wire.lock();
+        let ws_rooms: Vec<_> = log
+            .created_rooms
             .iter()
-            .all(|(_, _, _, policy)| *policy == EncryptionPolicy::Encrypted),
-        "all rooms in encrypted workspace must use EncryptionPolicy::Encrypted, got: {ws_rooms:?}"
-    );
-    assert!(ws_rooms.iter().any(|(_, kind, id, policy)| {
-        *kind == RoomKind::Flock
-            && id == "ws-pair-room:dn"
-            && *policy == EncryptionPolicy::Encrypted
-    }));
-    assert!(ws_rooms.iter().any(|(_, kind, id, policy)| {
-        *kind == RoomKind::LoroDoc
-            && id == "today-user-alice-2026-12-13"
-            && *policy == EncryptionPolicy::Encrypted
-    }));
-    assert!(
-        log.configured_remotes
-            .iter()
-            .any(|(ns, cfg)| ns == &ws.0 && cfg.encrypted)
-    );
-    assert!(log.import_writers.iter().any(|(ns, id, w)| {
-        ns == &ws.0 && id == "today-user-alice-2026-12-13" && w.as_deref() == Some("default")
-    }));
-    assert!(log.flock_writers.iter().any(|(ns, id, w)| {
-        ns == &ws.0 && id == "ws-pair-room:dn" && w.as_deref() == Some("default")
-    }));
-
-    drop(log);
+            .filter(|(ns, _, _, _)| ns == &ws.0)
+            .collect();
+        assert!(
+            !ws_rooms.is_empty(),
+            "expected encrypted rooms created after pinning"
+        );
+        assert!(
+            ws_rooms
+                .iter()
+                .all(|(_, _, _, policy)| *policy == EncryptionPolicy::Encrypted),
+            "all rooms in encrypted workspace must use EncryptionPolicy::Encrypted, got: {ws_rooms:?}"
+        );
+        assert!(ws_rooms.iter().any(|(_, kind, id, policy)| {
+            *kind == RoomKind::Flock
+                && id == "ws-pair-room:dn"
+                && *policy == EncryptionPolicy::Encrypted
+        }));
+        assert!(ws_rooms.iter().any(|(_, kind, id, policy)| {
+            *kind == RoomKind::LoroDoc
+                && id == "today-user-alice-2026-12-13"
+                && *policy == EncryptionPolicy::Encrypted
+        }));
+        assert!(
+            log.configured_remotes
+                .iter()
+                .any(|(ns, cfg)| ns == &ws.0 && cfg.encrypted)
+        );
+        assert!(log.import_writers.iter().any(|(ns, id, w)| {
+            ns == &ws.0 && id == "today-user-alice-2026-12-13" && w.as_deref() == Some("default")
+        }));
+        assert!(log.flock_writers.iter().any(|(ns, id, w)| {
+            ns == &ws.0 && id == "ws-pair-room:dn" && w.as_deref() == Some("default")
+        }));
+    }
     drop(
         exec_e2ee(&peer, &ws, "lock", json!({}))
             .await
@@ -1922,7 +1960,6 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
         .await
         .expect_err("locked encrypted write must remain rejected");
     assert_eq!(locked_err.kind, PortErrorKind::Unavailable);
-
     admin.stop().await.expect("stop admin");
     peer.stop().await.expect("stop peer");
 }
