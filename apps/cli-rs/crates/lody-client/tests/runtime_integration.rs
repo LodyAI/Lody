@@ -19,9 +19,8 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
-    FlockStateEntry, RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostUpdateRef,
-    RpcResult, ServerMessage, TxId, UpdateOrigin, WireValue, WritePrecondition, decode_json_body,
-    encode_length_prefixed,
+    FlockStateEntry, RepoError, RoomKey, RoomKind, RoostUpdateRef, RpcResult, ServerMessage, TxId,
+    UpdateOrigin, WireValue, WritePrecondition, decode_json_body, encode_length_prefixed,
 };
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
@@ -333,13 +332,11 @@ impl InMemoryServerHandle {
                 | ClientRequest::FlockReadMany { namespace: ns, .. }
                 | ClientRequest::FlockGet { namespace: ns, .. }
                 | ClientRequest::FlockBatch { namespace: ns, .. }
-                | ClientRequest::FlockBatchConditional { namespace: ns, .. }
                 | ClientRequest::RoostRead { namespace: ns, .. }
                 | ClientRequest::RoostWriteBatch { namespace: ns, .. }
                 | ClientRequest::ConfigureRemote { namespace: ns, .. }
                 | ClientRequest::RemoveRemote { namespace: ns, .. }
                 | ClientRequest::DropNamespace { namespace: ns, .. }
-                | ClientRequest::GetRemoteStatus { namespace: ns, .. }
                 | ClientRequest::SyncNamespace { namespace: ns, .. }
                 | ClientRequest::SyncRooms { namespace: ns, .. }
                     if ns == namespace =>
@@ -373,15 +370,6 @@ impl InMemoryServerHandle {
             matches!(
                 &env.request,
                 ClientRequest::ConfigureRemote { namespace: ns, .. } if ns == namespace
-            )
-        })
-    }
-
-    fn has_get_remote_status_for(&self, namespace: &str) -> bool {
-        self.state.lock().requests.iter().any(|env| {
-            matches!(
-                &env.request,
-                ClientRequest::GetRemoteStatus { namespace: ns, .. } if ns == namespace
             )
         })
     }
@@ -534,24 +522,6 @@ fn apply_flock_batch_ops(
     })
 }
 
-fn build_remote_status(namespace: String, remote_id: String, paused: bool) -> RemoteStatus {
-    RemoteStatus {
-        namespace,
-        remote_id,
-        health: if paused {
-            RemoteHealthState::Paused
-        } else {
-            RemoteHealthState::Idle
-        },
-        paused,
-        pending_outbox: 0,
-        unsealed_outbox: 0,
-        sealed_outbox: 0,
-        blocked_rooms: Vec::new(),
-        last_error: None,
-    }
-}
-
 fn handle_server_envelope(
     state: &Arc<Mutex<ServerState>>,
     outbound_tx: &mpsc::UnboundedSender<ServerMessage>,
@@ -630,37 +600,6 @@ fn handle_server_envelope(
                 },
             })
         }
-        ClientRequest::GetRemoteStatus {
-            namespace,
-            remote_id,
-        } => {
-            let statuses = match remote_id {
-                Some(target) => {
-                    let Some(&paused) = guard.remotes.get(&(namespace.clone(), target.clone()))
-                    else {
-                        return Some(ServerMessage::Err {
-                            req_id,
-                            error: RepoError::InvalidQuery(format!(
-                                "remote '{target}' is not configured"
-                            )),
-                        });
-                    };
-                    vec![build_remote_status(namespace, target, paused)]
-                }
-                None => guard
-                    .remotes
-                    .iter()
-                    .filter(|((ns, _), _)| ns == &namespace)
-                    .map(|((ns, rid), &paused)| {
-                        build_remote_status(ns.clone(), rid.clone(), paused)
-                    })
-                    .collect(),
-            };
-            Some(ServerMessage::Ok {
-                req_id,
-                data: RpcResult::RemoteStatusSnapshot { statuses },
-            })
-        }
         ClientRequest::SyncNamespace {
             namespace,
             remote_id,
@@ -734,36 +673,6 @@ fn handle_server_envelope(
                 return Some(ServerMessage::Err {
                     req_id,
                     error: RepoError::Storage("injected meta publish failure".into()),
-                });
-            }
-            apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
-        }
-        ClientRequest::FlockBatchConditional {
-            namespace,
-            room,
-            ops,
-            read_set,
-            ..
-        } => {
-            let cur_rtx = guard.room_tx(&namespace, &room.id);
-            let prefix = format!("mock-readset:{namespace}:{}:", room.id);
-            let Some(expected_rtx) = read_set
-                .strip_prefix(&prefix)
-                .and_then(|s| s.parse::<u64>().ok())
-                .map(TxId)
-            else {
-                return Some(ServerMessage::Err {
-                    req_id,
-                    error: RepoError::InvalidPatch("invalid mock read_set".into()),
-                });
-            };
-            if cur_rtx != expected_rtx {
-                return Some(ServerMessage::Err {
-                    req_id,
-                    error: RepoError::PreconditionFailed {
-                        expected: expected_rtx,
-                        actual: cur_rtx,
-                    },
                 });
             }
             apply_flock_batch_ops(&mut guard, outbound_tx, req_id, namespace, room, ops)
@@ -1578,7 +1487,7 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
     assert_eq!(replay_data["deleted"], json!(false));
     assert_eq!(replay_data["meta"]["title"], json!("Renamed Session"));
     assert_eq!(replay_data["meta"]["topic"], json!("filled-missing"));
-    assert_eq!(replay_data["doc"]["mq"][0]["turnId"], json!("turn-1"));
+    assert_eq!(replay_data["doc"]["mq"][0]["userTurnId"], json!("turn-1"));
 
     // Deleted session must reject create replay with Conflict and stay deleted.
     let sid_del = SessionId("sess-deleted".to_string());
@@ -1675,8 +1584,8 @@ async fn auth_token_provider_domains_projection_and_doc_bridge_end_to_end() {
         .as_array()
         .expect("mq array after first send");
     assert_eq!(pre_mq.len(), 1);
-    assert_eq!(pre_mq[0]["turnId"], json!("turn-pre-a"));
-    assert_eq!(pre_mq[0]["prompt"], json!("must enqueue first turn"));
+    assert_eq!(pre_mq[0]["userTurnId"], json!("turn-pre-a"));
+    assert_eq!(pre_mq[0]["task"], json!("must enqueue first turn"));
 
     let _roost = runtime
         .execute(ClientCommand::History {
@@ -2240,7 +2149,7 @@ async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_s
     );
     let mq = data["doc"]["mq"].as_array().expect("local mq array");
     assert_eq!(mq.len(), 1);
-    assert_eq!(mq[0]["turnId"], json!("turn-local-1"));
+    assert_eq!(mq[0]["userTurnId"], json!("turn-local-1"));
 
     let mut saw_queued = false;
     while let Ok(ev) = events.try_recv() {
@@ -2270,7 +2179,6 @@ async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_s
                 && *pull_only)
     );
     assert!(!server.has_configure_remote_for(&ws_local.0));
-    assert!(!server.has_get_remote_status_for(&ws_local.0));
     assert!(server.state.lock().remotes.is_empty());
 
     runtime.stop().await.expect("stop");
@@ -2519,7 +2427,7 @@ async fn deleted_session_rejects_send_and_interrupted_meta_retry_publishes_recei
         .as_array()
         .expect("mq array after enqueue before failed meta publish");
     assert_eq!(mid_mq.len(), 1);
-    assert_eq!(mid_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(mid_mq[0]["userTurnId"], json!("turn-retry-a"));
     assert_eq!(
         mid_retry_data["meta"]["latestUserMsgId"],
         json!("turn-retry-a")
@@ -2583,7 +2491,7 @@ async fn deleted_session_rejects_send_and_interrupted_meta_retry_publishes_recei
         .as_array()
         .expect("mq array after retry");
     assert_eq!(after_retry_mq.len(), 1);
-    assert_eq!(after_retry_mq[0]["turnId"], json!("turn-retry-a"));
+    assert_eq!(after_retry_mq[0]["userTurnId"], json!("turn-retry-a"));
     assert_eq!(
         after_retry_data["meta"]["latestUserMsgId"],
         json!("turn-retry-a")

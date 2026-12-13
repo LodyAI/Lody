@@ -44,124 +44,86 @@ fn non_empty_trimmed_str(val: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Queue promotion id for a canonical TS/engine `mq` row (`userTurnId`, else `operationId = queue:<id>`).
 fn mq_item_turn_id(item: &Value) -> Option<&str> {
-    non_empty_trimmed_str(item.get("turnId"))
-        .or_else(|| non_empty_trimmed_str(item.get("userTurnId")))
-        .or_else(|| {
-            non_empty_trimmed_str(item.get("operationId"))
-                .and_then(|op| op.strip_prefix("queue:"))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-}
-
-fn mq_item_matches_turn_id(item: &Value, turn_id: &TurnId) -> bool {
-    let tid = turn_id.0.trim();
-    non_empty_trimmed_str(item.get("turnId")) == Some(tid)
-        || non_empty_trimmed_str(item.get("userTurnId")) == Some(tid)
-        || non_empty_trimmed_str(item.get("operationId"))
+    non_empty_trimmed_str(item.get("userTurnId")).or_else(|| {
+        non_empty_trimmed_str(item.get("operationId"))
             .and_then(|op| op.strip_prefix("queue:"))
             .map(str::trim)
-            == Some(tid)
+            .filter(|s| !s.is_empty())
+    })
 }
 
-fn mq_item_ids_consistent_with_turn(item: &Value, expected_turn_id: &str) -> bool {
-    let tid = expected_turn_id.trim();
-    if non_empty_trimmed_str(item.get("turnId")).is_some_and(|v| v != tid) {
-        return false;
-    }
-    if non_empty_trimmed_str(item.get("userTurnId")).is_some_and(|v| v != tid) {
-        return false;
-    }
-    if non_empty_trimmed_str(item.get("operationId"))
-        .and_then(|op| op.strip_prefix("queue:"))
-        .map(str::trim)
-        .is_some_and(|v| v != tid)
-    {
-        return false;
-    }
-    true
-}
-
-fn mq_item_prompt(item: &Value) -> Option<&str> {
-    match (
-        non_empty_trimmed_str(item.get("prompt")),
-        non_empty_trimmed_str(item.get("task")),
-    ) {
-        (Some(p), Some(t)) if p != t => None,
-        (Some(p), _) => Some(p),
-        (None, Some(t)) => Some(t),
-        (None, None) => None,
-    }
-}
-
-fn normalized_mq_author(item: &Value) -> Option<&str> {
-    non_empty_trimmed_str(item.get("authorUserId"))
-        .or_else(|| non_empty_trimmed_str(item.get("userId")))
-        .or_else(|| non_empty_trimmed_str(item.get("author")))
-        .or_else(|| {
-            non_empty_trimmed_str(item.get("author").and_then(|author| author.get("userId")))
-        })
-}
-
-fn mq_item_input_blocks(item: &Value) -> (Option<&Value>, bool) {
-    if let Some(blocks) = item.get("inputBlocks").filter(|v| !v.is_null()) {
-        return (Some(blocks), false);
-    }
-    if let Some(blocks) = item
-        .get("acpSessionConfig")
+fn mq_item_input_blocks(item: &Value) -> Option<&Value> {
+    item.get("acpSessionConfig")
         .and_then(|cfg| cfg.get("inputBlocks"))
         .filter(|v| !v.is_null())
-    {
-        return (Some(blocks), true);
-    }
-    (None, false)
 }
 
-fn is_canonical_prompt_text_block(blocks: &Value, prompt: &str) -> bool {
-    let Some(arr) = blocks.as_array() else {
+/// TS composers mirror a plain-text prompt as one `{ type: "text", text }` block; that block
+/// carries no information beyond `task`, so a retry without blocks still matches it.
+fn is_prompt_text_block(blocks: &Value, task: &str) -> bool {
+    let Some([only]) = blocks.as_array().map(Vec::as_slice) else {
         return false;
     };
-    if arr.len() != 1 {
-        return false;
-    }
-    let Some(obj) = arr[0].as_object() else {
-        return false;
-    };
-    obj.get("type").and_then(Value::as_str) == Some("text")
-        && non_empty_trimmed_str(obj.get("text")) == Some(prompt)
-        && obj.keys().all(|k| k == "type" || k == "text")
+    only.as_object().is_some_and(|obj| {
+        obj.get("type").and_then(Value::as_str) == Some("text")
+            && non_empty_trimmed_str(obj.get("text")) == Some(task)
+            && obj.keys().all(|k| k == "type" || k == "text")
+    })
 }
 
+/// Whether a send retry (`incoming`, built by [`canonical_mq_item`]) repeats the queued row
+/// `existing`, which may have been written by TS with a richer `acpSessionConfig`.
 fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
-    let Some(incoming_turn_id) = mq_item_turn_id(incoming) else {
-        return false;
-    };
-    if !mq_item_ids_consistent_with_turn(existing, incoming_turn_id) {
-        return false;
-    }
-    let Some(existing_prompt) = mq_item_prompt(existing) else {
-        return false;
-    };
-    let Some(incoming_prompt) = mq_item_prompt(incoming) else {
-        return false;
-    };
-    if existing_prompt != incoming_prompt {
+    let field =
+        |item: &'_ Value, key: &str| non_empty_trimmed_str(item.get(key)).map(str::to_owned);
+    if mq_item_turn_id(existing) != mq_item_turn_id(incoming)
+        || field(existing, "task").is_none()
+        || field(existing, "task") != field(incoming, "task")
+        || field(existing, "userId") != field(incoming, "userId")
+    {
         return false;
     }
-    let blocks_matches = match (
+    match (
         mq_item_input_blocks(existing),
         mq_item_input_blocks(incoming),
     ) {
-        ((Some(ex_blocks), _), (Some(in_blocks), _)) => ex_blocks == in_blocks,
-        ((None, _), (None, _)) => true,
-        ((Some(ex_blocks), true), (None, _)) => {
-            is_canonical_prompt_text_block(ex_blocks, existing_prompt)
+        (Some(ex), Some(inc)) => ex == inc,
+        (None, None) => true,
+        (Some(ex), None) => {
+            field(existing, "task").is_some_and(|task| is_prompt_text_block(ex, &task))
         }
-        _ => false,
-    };
-    let author_matches = normalized_mq_author(existing) == normalized_mq_author(incoming);
-    blocks_matches && author_matches
+        (None, Some(_)) => false,
+    }
+}
+
+/// Builds the `mq` row in the shared TS/engine shape (`messageQueueItemSchema`).
+fn canonical_mq_item(turn_id: &TurnId, payload: &Value, timestamp_ms: u64) -> PortResult<Value> {
+    let task =
+        require_str(payload, "task").or_else(|err| optional_str(payload, "prompt").ok_or(err))?;
+    let mut item = json!({
+        "userTurnId": turn_id.0,
+        "operationId": format!("queue:{}", turn_id.0),
+        "task": task,
+        "timestamp": lody_ports::format_iso_millis(i64::try_from(timestamp_ms).unwrap_or(i64::MAX)),
+    });
+    if let Some(uid) = non_empty_trimmed_str(payload.get("userId"))
+        .or_else(|| non_empty_trimmed_str(payload.get("authorUserId")))
+    {
+        item["userId"] = json!(uid);
+    }
+    if let Some(author) = payload.get("author").filter(|v| v.is_object()) {
+        item["author"] = author.clone();
+    }
+    if let Some(blocks) = payload
+        .get("inputBlocks")
+        .filter(|v| !v.is_null())
+        .or_else(|| mq_item_input_blocks(payload))
+    {
+        item["acpSessionConfig"] = json!({ "inputBlocks": blocks });
+    }
+    Ok(item)
 }
 
 fn meta_doc_field_json(meta_snap: &RepoMetaSnapshot, doc_id: &str, field: &str) -> Option<Value> {
@@ -522,7 +484,7 @@ async fn enqueue_session_mq_item(
             items
                 .iter()
                 .enumerate()
-                .find(|(_, entry)| mq_item_matches_turn_id(entry, turn_id))
+                .find(|(_, entry)| mq_item_turn_id(entry) == Some(turn_id.0.trim()))
                 .map(|(idx, entry)| (idx, entry, items.len()))
         });
         if let Some((idx, existing, len)) = existing_in_mq {
@@ -809,24 +771,9 @@ pub(super) async fn send_session_message(
                 "turn_id or payload.turnId is required",
             )
         })?;
-    let prompt =
-        require_str(payload, "prompt").or_else(|err| optional_str(payload, "task").ok_or(err))?;
-    let author_user_id = normalized_mq_author(payload);
-    let input_blocks = mq_item_input_blocks(payload).0.cloned();
+    let item = canonical_mq_item(&tid, payload, runtime.clock().now_epoch_ms().as_u64())?;
     let doc_id = session_doc_id(sid);
     let doc = session_doc(ns, sid);
-    let mut item = json!({
-        "turnId": tid.0,
-        "prompt": prompt,
-        "status": "queued",
-        "createdAtMs": runtime.clock().now_epoch_ms().as_u64(),
-    });
-    if let Some(uid) = author_user_id {
-        item["authorUserId"] = Value::String(uid.to_string());
-    }
-    if let Some(blocks) = input_blocks {
-        item["inputBlocks"] = blocks;
-    }
     let ctx = SessionQueueContext {
         runtime,
         workspace_id,
