@@ -2549,6 +2549,7 @@ name = "lody-conformance"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
  "flock-rs",
  "hex",
  "lody-agent",
@@ -2557,10 +2558,12 @@ dependencies = [
  "lody-engine",
  "lody-entry",
  "lody-env",
+ "lody-kernel",
  "lody-ports",
  "lody-runtime",
  "lody-scripted-acp",
  "lody-sqlite",
+ "loro",
  "loro-e2ee-core",
  "rusqlite",
  "serde",
@@ -2597,6 +2600,7 @@ name = "lody-engine"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "flock-rs",
  "hex",
  "lody-ports",

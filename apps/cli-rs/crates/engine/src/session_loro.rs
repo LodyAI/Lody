@@ -9,7 +9,9 @@ use lody_ports::{
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
 use loro_json_patch::{JsonPath, JsonValue, PathSeg};
-use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
+use loro_repo_engine::{
+    ClientRequest, DocRootContainerKind, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult,
+};
 use loro_repo_types::{ListFieldSpec, RoostQuery, WirePath};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -130,7 +132,7 @@ fn write_history_entry_map_from_json(map: &LoroMap, entry: &Value) -> PortResult
     let Some(obj) = entry.as_object() else {
         return Err(PortError::new(
             PortErrorKind::Internal,
-            "system notice entry must be a JSON object",
+            "history entry must be a JSON object",
         ));
     };
     for (key, value) in obj {
@@ -1282,10 +1284,12 @@ pub(crate) fn roost_replace_raw_entries(
 }
 
 mod admission;
+mod prepared_history;
 mod queue;
 mod system_notice;
 mod write;
 pub(crate) use admission::{read_pending_loro_session_turns, rpc_turn_state};
+use prepared_history::prepared_entry_conflicts;
 use system_notice::{
     build_system_notice_json, loro_system_notice_duplicate_or_insert_pos,
     roost_system_notice_exists, write_loro_system_notice_map,
@@ -1880,6 +1884,10 @@ fn mutate_roost_session_entries(
             roost_upsert_raw_entry(hub, workspace_id, session_id, &entry)?;
             Ok(Some(notice_id.clone()))
         }
+        LoroSessionDocMutation::EnsurePreparedHistoryEntries { .. } => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "EnsurePreparedHistoryEntries requires a Loro session history backend",
+        )),
     }
 }
 
@@ -1916,6 +1924,20 @@ pub(crate) fn mutate_loro_session_doc(
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
     let key = RoomKey::doc(format!("session-{session_id}"));
+    if matches!(
+        mutation,
+        LoroSessionDocMutation::EnsurePreparedHistoryEntries { .. }
+    ) {
+        hub.ensure_room(
+            workspace_id,
+            &key,
+            BTreeMap::from([
+                ("history".to_string(), DocRootContainerKind::List),
+                ("mq".to_string(), DocRootContainerKind::MovableList),
+                ("meta".to_string(), DocRootContainerKind::Map),
+            ]),
+        )?;
+    }
     // Never put a partially written document back on error. A different writer
     // (including sync) may have changed the history between successive chunks.
     let cached = replica.and_then(|slot| slot.lock().take());
@@ -2308,6 +2330,33 @@ pub(crate) fn mutate_loro_session_doc(
                     meta,
                 )?;
                 returned_id = Some(notice_id.clone());
+            }
+        }
+        LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries } => {
+            for entry in entries {
+                let id = entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "prepared entry missing id")
+                    })?;
+                if let Some(existing) = find_history_entry_map(&history, id) {
+                    let stored = loro_to_json(&existing.get_deep_value());
+                    if prepared_entry_conflicts(&stored, entry) {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "Prepared Session Turn identity conflict",
+                        ));
+                    }
+                } else {
+                    let map = history
+                        .push_container(LoroMap::new())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                    write_history_entry_map_from_json(&map, entry)?;
+                    returned_id = Some(id.to_string());
+                }
             }
         }
     }
