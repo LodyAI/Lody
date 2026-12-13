@@ -86,13 +86,30 @@ impl LoroSessionRunner {
                 } => {
                     let res = match &port {
                         Some(p) => {
+                            if is_roost {
+                                self.record_roost_steer_attempt_started(
+                                    workspace_id,
+                                    session_id,
+                                    &steer_turn_id,
+                                )
+                                .await;
+                            }
                             let p_clone = Arc::clone(p);
                             let prompt = prompt_text.clone();
-                            tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
+                            let out = tokio::task::spawn_blocking(move || p_clone.steer(&prompt))
                                 .await
                                 .map_err(|e| {
                                     PortError::new(PortErrorKind::Internal, e.to_string())
-                                })?
+                                })?;
+                            if is_roost && matches!(out, Ok(SteerVerdict::NotApplied)) {
+                                self.clear_dispatched_roost_steer_attempt(
+                                    workspace_id,
+                                    session_id,
+                                    &steer_turn_id,
+                                )
+                                .await;
+                            }
+                            out
                         }
                         None => Ok(SteerVerdict::NotApplied),
                     };
@@ -404,7 +421,11 @@ impl LoroSessionRunner {
             .is_some_and(|statuses| statuses.values().any(|s| s.as_str() == Some("pending")))
     }
 
-    fn steer_lock_for(&self, workspace_id: &WorkspaceId, session_id: &str) -> Arc<AsyncMutex<()>> {
+    pub(crate) fn steer_lock_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<AsyncMutex<()>> {
         let mut guard = self.steer_locks.lock();
         Arc::clone(
             guard
@@ -796,7 +817,116 @@ impl LoroSessionRunner {
         ))
     }
 
-    async fn record_roost_steer_applied(
+    pub(crate) async fn record_roost_steer_attempt_started(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+    ) {
+        if let Ok((fields, _)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        {
+            self.upsert_steer_meta_status(
+                workspace_id,
+                session_id,
+                &fields,
+                user_turn_id,
+                None,
+                "promote",
+                "dispatched",
+                "unknown",
+                "delivery_unknown",
+            )
+            .await
+            .log_warn_if_err("roost_steer.mark_attempt_started");
+        }
+    }
+
+    async fn clear_dispatched_roost_steer_attempt(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+    ) {
+        let Ok((fields, _)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        else {
+            return;
+        };
+        let op_id = format!("steer:{user_turn_id}");
+        let is_dispatched_unknown = fields
+            .get("steerOperationLedger")
+            .and_then(|l| l.get(&op_id))
+            .is_some_and(|op| {
+                op["phase"].as_str() == Some("dispatched")
+                    && op["delivery"].as_str() == Some("unknown")
+            });
+        if !is_dispatched_unknown {
+            return;
+        }
+        let mut statuses = fields
+            .get("steerTurnStatuses")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if statuses.get(user_turn_id).and_then(Value::as_str) == Some("delivery_unknown") {
+            statuses.remove(user_turn_id);
+        }
+        let mut ledger = fields
+            .get("steerOperationLedger")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        ledger.remove(&op_id);
+        let mut meta_updates = BTreeMap::new();
+        meta_updates.insert("steerTurnStatuses".to_string(), Value::Object(statuses));
+        meta_updates.insert("steerOperationLedger".to_string(), Value::Object(ledger));
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        if let Err(err) = tokio::task::spawn_blocking(move || {
+            dp.update_loro_session_meta_fields(&ws, &sid, &meta_updates)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+        .and_then(|r| r)
+        {
+            Err::<(), _>(err).log_warn_if_err("roost_steer.clear_dispatched_attempt");
+        } else {
+            self.notify_room(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+    }
+
+    pub(crate) async fn record_roost_steer_not_applied(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected_turn_id: Option<&str>,
+        user_turn_id: &str,
+    ) {
+        if let Ok((fields, _)) = self
+            .read_roost_steer_meta_and_entries(workspace_id, session_id)
+            .await
+        {
+            self.upsert_steer_meta_status(
+                workspace_id,
+                session_id,
+                &fields,
+                user_turn_id,
+                expected_turn_id,
+                "promote",
+                "settled",
+                "not_applied",
+                "pending",
+            )
+            .await
+            .log_warn_if_err("roost_steer.mark_not_applied_meta");
+        }
+    }
+
+    pub(crate) async fn record_roost_steer_applied(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -846,7 +976,7 @@ impl LoroSessionRunner {
         }
     }
 
-    async fn record_roost_steer_delivery_unknown(
+    pub(crate) async fn record_roost_steer_delivery_unknown(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
