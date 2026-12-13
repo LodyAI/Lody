@@ -50,11 +50,15 @@ pub(crate) fn session_doc_id(session_id: &SessionId) -> String {
 /// Canonical session `DocSchema` aligned with TS `sessionDocSchema` so `mq` is created
 /// and resolved as a `MovableList` root and string fields stay atomic values.
 pub(crate) fn session_doc_schema() -> DocSchema {
+    session_doc_schema_for_mq(DocRootContainerKind::MovableList)
+}
+
+fn session_doc_schema_for_mq(mq_kind: DocRootContainerKind) -> DocSchema {
     DocSchema {
         roots: BTreeMap::from([
             ("session".to_string(), DocRootContainerKind::Map),
             ("history".to_string(), DocRootContainerKind::List),
-            ("mq".to_string(), DocRootContainerKind::MovableList),
+            ("mq".to_string(), mq_kind),
             ("meta".to_string(), DocRootContainerKind::Map),
             ("control".to_string(), DocRootContainerKind::Map),
             ("humanInputReceipts".to_string(), DocRootContainerKind::Map),
@@ -76,21 +80,37 @@ pub(crate) fn session_doc_schema() -> DocSchema {
     }
 }
 
-/// Opens a session [`DocHandle`] with the canonical `MovableList`-backed `mq` schema.
-pub(crate) fn session_doc(ns: &Namespace, session_id: &SessionId) -> DocHandle {
-    let schema = session_doc_schema();
+fn session_doc_with_mq_kind(
+    ns: &Namespace,
+    session_id: &SessionId,
+    mq_kind: DocRootContainerKind,
+) -> DocHandle {
+    let schema = session_doc_schema_for_mq(mq_kind);
     let roots = schema.roots.clone();
     ns.doc(session_doc_id(session_id), Some(schema))
         .with_root_containers(roots)
 }
 
+/// Opens a session [`DocHandle`] with the canonical `MovableList`-backed `mq` schema.
+pub(crate) fn session_doc(ns: &Namespace, session_id: &SessionId) -> DocHandle {
+    session_doc_with_mq_kind(ns, session_id, DocRootContainerKind::MovableList)
+}
+
+/// Opens a session [`DocHandle`] preserving a legacy plain-`List` `mq` root without migration
+/// while still enforcing all sibling root schemas and atomic string fields.
+pub(crate) fn legacy_list_mq_session_doc(ns: &Namespace, session_id: &SessionId) -> DocHandle {
+    session_doc_with_mq_kind(ns, session_id, DocRootContainerKind::List)
+}
+
+/// Returns `true` only when `err` specifically reports a legacy plain-`List` `mq` root
+/// conflicting with `MovableList`, so mixed-root or non-`List` mismatches never fall back.
 pub(crate) fn is_incompatible_root_client_error(err: &ClientError) -> bool {
-    matches!(
-        err,
-        ClientError::Rpc(RepoError::InvalidPatch(msg))
-            if msg.contains("already exists with incompatible type")
-                || msg.contains("kind mismatch:")
-    )
+    let ClientError::Rpc(RepoError::InvalidPatch(msg)) = err else {
+        return false;
+    };
+    msg == r#"root container "mq" already exists with incompatible type List"#
+        || msg == r#"root container "mq" kind mismatch: stored List, requested MovableList"#
+        || msg == r#"root container "mq" kind mismatch: declared List, requested MovableList"#
 }
 
 pub(crate) fn is_path_not_found_client_error(err: &ClientError) -> bool {
@@ -190,4 +210,63 @@ pub(crate) fn flock_entry_key_strings(entry: &FlockEntry) -> Vec<String> {
         .filter_map(|k| serde_json::to_value(k).ok())
         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_incompatible_root_client_error, session_doc_schema, session_doc_schema_for_mq};
+    use loro_repo_client::ClientError;
+    use loro_repo_client::loro_repo_types::{DocNodeKind, DocRootContainerKind, RepoError};
+
+    #[test]
+    fn session_doc_schema_keeps_movable_list_and_legacy_variant_preserves_siblings() {
+        let canonical = session_doc_schema();
+        assert_eq!(
+            canonical.roots.get("mq"),
+            Some(&DocRootContainerKind::MovableList)
+        );
+        assert_eq!(canonical.default_string, Some(DocNodeKind::Value));
+
+        let legacy = session_doc_schema_for_mq(DocRootContainerKind::List);
+        assert_eq!(legacy.roots.get("mq"), Some(&DocRootContainerKind::List));
+        assert_eq!(legacy.default_string, canonical.default_string);
+        assert_eq!(legacy.cid_patterns, canonical.cid_patterns);
+        for (name, kind) in &canonical.roots {
+            if name != "mq" {
+                assert_eq!(legacy.roots.get(name), Some(kind));
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_root_matcher_accepts_only_legacy_list_mq_errors() {
+        for msg in [
+            r#"root container "mq" already exists with incompatible type List"#,
+            r#"root container "mq" kind mismatch: stored List, requested MovableList"#,
+            r#"root container "mq" kind mismatch: declared List, requested MovableList"#,
+        ] {
+            let err = ClientError::Rpc(RepoError::InvalidPatch(msg.to_string()));
+            assert!(
+                is_incompatible_root_client_error(&err),
+                "expected match: {msg}"
+            );
+        }
+
+        for non_legacy_msg in [
+            r#"root container "mq" already exists with incompatible type Map"#,
+            r#"root container "mq" already exists with incompatible type Text"#,
+            r#"root container "session" already exists with incompatible type List"#,
+            r#"root container "control" kind mismatch: stored List, requested Map"#,
+            r#"root container "meta" already exists with incompatible type List"#,
+            r#"root container "history" already exists with incompatible type MovableList"#,
+            "path not found",
+        ] {
+            let err = ClientError::Rpc(RepoError::InvalidPatch(non_legacy_msg.to_string()));
+            assert!(
+                !is_incompatible_root_client_error(&err),
+                "unexpected match for non-legacy-mq error: {non_legacy_msg}"
+            );
+        }
+        assert!(!is_incompatible_root_client_error(&ClientError::Closed));
+    }
 }

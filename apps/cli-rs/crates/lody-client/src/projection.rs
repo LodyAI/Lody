@@ -1,13 +1,19 @@
 use crate::event_bus::ClientEventBus;
 use crate::port::{CatalogEvent, ClientEventKind, SessionEvent};
 use crate::rooms::{
-    flock_entry_key_strings, json_from_wire_value, parse_session_id_from_doc_id, session_doc,
-    session_roost_id, workspace_flock_id,
+    flock_entry_key_strings, is_incompatible_root_client_error, json_from_wire_value,
+    legacy_list_mq_session_doc, parse_session_id_from_doc_id, session_doc, session_roost_id,
+    workspace_flock_id,
 };
 use lody_ports::{SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::repo_meta::RepoMetaSnapshot;
-use loro_repo_client::loro_repo_types::{FlockEntry, FlockStateEntry, RoostQuery, TxId};
-use loro_repo_client::{FlockStateDelta, FlockStateSnapshot, Namespace, Observed};
+use loro_repo_client::loro_repo_types::{
+    FlockEntry, FlockStateEntry, RoostQuery, TxId, WirePatch, WirePath,
+};
+use loro_repo_client::{
+    ClientError, DocSnapshot, FlockStateDelta, FlockStateSnapshot, Namespace, Observed, ReadMode,
+    RoomAck,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -521,6 +527,48 @@ pub(crate) fn spawn_session_observers(
     });
 
     (doc_task, roost_task)
+}
+
+/// Reads a session LoroDoc path with `MovableList` `mq` first, retrying once with the
+/// plain-`List` `mq` schema only when the error specifically matches a legacy plain-`List` `mq`.
+#[doc(hidden)]
+pub async fn read_session_doc_at(
+    ns: &Namespace,
+    session_id: &SessionId,
+    path: WirePath,
+    mode: ReadMode,
+) -> Result<DocSnapshot, ClientError> {
+    match session_doc(ns, session_id).read(path.0.clone(), mode).await {
+        Ok(snap) => Ok(snap),
+        Err(err) if is_incompatible_root_client_error(&err) => {
+            legacy_list_mq_session_doc(ns, session_id)
+                .read(path.0, mode)
+                .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Applies a session LoroDoc patch with `MovableList` `mq` first, retrying once with the
+/// plain-`List` `mq` schema only when the error specifically matches a legacy plain-`List` `mq`.
+#[doc(hidden)]
+pub async fn apply_session_doc_patch(
+    ns: &Namespace,
+    session_id: &SessionId,
+    patch: WirePatch,
+) -> Result<RoomAck, ClientError> {
+    match session_doc(ns, session_id)
+        .apply_patch(patch.0.clone(), None)
+        .await
+    {
+        Ok(ack) => Ok(ack),
+        Err(err) if is_incompatible_root_client_error(&err) => {
+            legacy_list_mq_session_doc(ns, session_id)
+                .apply_patch(patch.0, None)
+                .await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn collect_search_terms(sessions: &[&ProjectedSession], query: &str) -> Vec<String> {
