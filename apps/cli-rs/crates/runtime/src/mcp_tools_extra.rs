@@ -20,8 +20,8 @@ use lody_app::{
     McpStructuredError, normalize_agent_role_mention_slug,
 };
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortError, PortErrorKind, PortResult,
-    SessionId, UserId, VerifiedPrincipal, WorkspaceId,
+    DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation, PortResult, SessionId, UserId,
+    VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
@@ -42,7 +42,7 @@ fn canonicalize_mcp_name(raw: &str) -> String {
 
 fn parse_github_pr_url_strict(raw: &str) -> Option<(String, String)> {
     let parsed = Url::parse(raw.trim()).ok()?;
-    if parsed.scheme() != "https" || parsed.host_str()?.to_ascii_lowercase() != "github.com" {
+    if parsed.scheme() != "https" || !parsed.host_str()?.eq_ignore_ascii_case("github.com") {
         return None;
     }
     let path = parsed.path().trim_start_matches('/');

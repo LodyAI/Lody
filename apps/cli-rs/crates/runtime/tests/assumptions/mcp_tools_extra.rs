@@ -437,8 +437,7 @@ fn mcp_create_options_and_configure_server_contracts() {
     let wf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:wf:workspace", ws.0),
     };
-    let stored = hub
-        .flock_scan_prefix(&ws, &wf_room, &["mcpServer"])
+    let stored = DataPlaneSyncPort::flock_scan_prefix(&*hub, &ws, &wf_room, &["mcpServer"])
         .expect("scan mcpServer");
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].1["enabledByDefault"], false);
@@ -862,6 +861,16 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
             .expect("archive"),
     );
     assert_eq!(archived["archivedChildSessionIds"], json!(["sess-tab"]));
-    assert!(runtime.is_session_archived(&ws, &SessionId("sess-target".to_string())));
-    assert!(runtime.is_session_archived(&ws, &SessionId("sess-tab".to_string())));
+    assert!(
+        DataPlaneSyncPort::read_session_meta_entry(&*hub, &ws, "sess-target")
+            .expect("read target meta")
+            .expect("target meta exists")
+            .is_archived
+    );
+    assert!(
+        DataPlaneSyncPort::read_session_meta_entry(&*hub, &ws, "sess-tab")
+            .expect("read tab meta")
+            .expect("tab meta exists")
+            .is_archived
+    );
 }

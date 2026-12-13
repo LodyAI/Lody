@@ -2642,7 +2642,7 @@ fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempote
     assert!(missing.is_none());
 
     let outcome = store
-        .accept_operation(&AcceptOperationRequest {
+        .accept_or_match_operation(&AcceptOperationRequest {
             workspace_id: ws.clone(),
             owner_machine_id: "mach_cancel_op".to_string(),
             requester_session_id: req_sid.clone(),
@@ -2714,7 +2714,7 @@ fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempote
 
     // Standalone operation cancels cleanly without creating an inbox_results receipt.
     store
-        .accept_operation(&AcceptOperationRequest {
+        .accept_or_match_operation(&AcceptOperationRequest {
             workspace_id: ws,
             owner_machine_id: "mach_cancel_op".to_string(),
             requester_session_id: req_sid.clone(),
