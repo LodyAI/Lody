@@ -202,15 +202,11 @@ describe('ProviderRow model option refresh', () => {
   });
 
   async function refreshModels() {
-    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label^="Manage"]');
-    await act(async () => {
-      trigger?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-      trigger?.click();
-    });
-    const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) =>
-      node.textContent?.includes('Refresh models and modes')
+    const button = container.querySelector<HTMLButtonElement>(
+      '[data-testid="agent-provider-refresh"]'
     );
-    await act(async () => item?.click());
+    expect(button).not.toBeNull();
+    await act(async () => button?.click());
   }
 
   it.each([

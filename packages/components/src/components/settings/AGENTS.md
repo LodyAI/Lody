@@ -73,8 +73,8 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   `--lody-font-ligatures` for conversation, code, and tool output.
 - Quota UI requires Core `rateLimits`; refresh also requires `query: true`.
   Keep cached values while the shared Provider RPC refreshes.
-- Provider rows show identity, managed runtime version and progress, read-only remaining quota, and a persistent
-  Provider `…` menu. No quota-details interstitial belongs in the overview;
+- Provider rows show identity, managed runtime version and progress, read-only remaining quota, a persistent
+  refresh button for models and modes, and a persistent Provider `…` menu that does not repeat it. No quota-details interstitial belongs in the overview;
   remaining windows stay visible directly in the row.
   Only show runtime updates for published configurations marked `usesManagedRuntime` by the machine.
 - The usage share card is a fixed-format report, not a second `ChatShareCard`:

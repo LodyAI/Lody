@@ -5302,6 +5302,7 @@ function WorkspaceChatLanding({
             agentType: selectedConfig?.agentType,
           }}
           onAgentConfigChange={setSelectedAgent}
+          offerAgentRefresh
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={setSelectedModelName}
@@ -5571,6 +5572,7 @@ function WorkspaceChatLanding({
           allowedMachineIds={scopedMachineId ? [scopedMachineId] : []}
           agentLockMode="unlocked"
           onAgentConfigChange={setSelectedAgent}
+          offerAgentRefresh
           modelOptions={modelOptions}
           selectedModelId={selectedModelId}
           onModelChange={setSelectedModelName}

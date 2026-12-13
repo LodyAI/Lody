@@ -30,6 +30,8 @@ import {
 } from '@lody/shared';
 
 import { getRunnableAgentConfigsAtom } from '@/atoms';
+import { RefreshGlyph } from '@/components/shared/refresh-glyph';
+import { useAgentConfigRefresh } from '@/hooks/use-agent-config-refresh';
 import { getModeIcon as getPermissionModeIcon } from '@/components/chat/chat-landing-selectors';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { StackedZapIcon } from '@/components/icons/stacked-zap-icon';
@@ -63,6 +65,7 @@ import {
   formatCloudMachineShapeCompactLabel,
   type CloudMachineDisplayInfo,
 } from '@/lib/cloud-machines';
+import { formatModelOptionsProgressText } from '@/components/settings/model-options-progress';
 import { orderAcpConfigOptionSelectors } from '@/lib/acp-selector-order';
 import { shouldOfferOptionSearch } from '@/lib/fuzzy-option-filter';
 import { permissionModeControlLabel, resolvePermissionModeFace } from '@/lib/permission-mode-face';
@@ -278,6 +281,10 @@ const styles = stylex.create({
   },
   machineItemCheck: {
     flexShrink: 0,
+  },
+  refreshProgress: {
+    color: colors.secondaryLabel,
+    fontVariantNumeric: 'tabular-nums',
   },
   machineItemMetrics: {
     paddingInlineStart: '24px',
@@ -667,6 +674,12 @@ export type DesktopRunConfigMenuProps = {
   /** Keep the whole run-config menu inert and explain why on hover/focus. */
   disabledReason?: string;
   agentLockMode?: AgentLockMode;
+  /**
+   * Ends the Agent list with "Refresh <Provider>", which reads the selected
+   * Provider's models and modes again on its machine. For new conversations,
+   * where a stale catalog would otherwise only be fixable from Settings.
+   */
+  offerAgentRefresh?: boolean;
   fallbackAgent?: {
     cliType?: AgentConfigCliType | null;
     agentType?: string | null;
@@ -727,6 +740,7 @@ export function DesktopRunConfigMenu({
   emptyAgentLabel,
   disabledReason,
   agentLockMode = 'unlocked',
+  offerAgentRefresh = false,
   fallbackAgent,
   onAgentConfigChange,
   modelOptions,
@@ -799,6 +813,7 @@ export function DesktopRunConfigMenu({
         : null,
     [agentSelection, selectableAgentConfigs]
   );
+  const agentRefresh = useAgentConfigRefresh(offerAgentRefresh ? selectedAgentConfig : null);
   const { agentLocked: isAgentLocked, presetLocked } = resolveRunConfigAgentLock({
     agentLockMode,
     hasChangeHandler: onAgentConfigChange != null,
@@ -1199,6 +1214,46 @@ export function DesktopRunConfigMenu({
                       }
                     />
                   ))}
+                  {agentRefresh.available && selectedAgentConfig ? (
+                    <>
+                      <Menu.Separator />
+                      <Menu.Item
+                        data-testid="run-config-agent-refresh"
+                        closeOnClick={false}
+                        disabled={agentRefresh.refreshing}
+                        aria-busy={agentRefresh.refreshing || undefined}
+                        title={
+                          agentRefresh.modelProgress
+                            ? formatModelOptionsProgressText(t, agentRefresh.modelProgress)
+                            : undefined
+                        }
+                        icon={
+                          <RefreshGlyph
+                            spinning={agentRefresh.refreshing}
+                            xstyle={surface.glyph14}
+                          />
+                        }
+                        endContent={
+                          agentRefresh.modelProgress ? (
+                            <span {...stylex.props(styles.refreshProgress)}>
+                              {agentRefresh.modelProgress.index}/{agentRefresh.modelProgress.total}
+                            </span>
+                          ) : null
+                        }
+                        onClick={() => void agentRefresh.refresh()}
+                      >
+                        <span {...stylex.props(surface.truncate)}>
+                          {agentRefresh.refreshing
+                            ? t('chat.runConfig.refreshingAgent', 'Refreshing {{name}}…', {
+                                name: selectedAgentConfig.name,
+                              })
+                            : t('chat.runConfig.refreshAgent', 'Refresh {{name}}', {
+                                name: selectedAgentConfig.name,
+                              })}
+                        </span>
+                      </Menu.Item>
+                    </>
+                  ) : null}
                 </Menu.Content>
               </Menu.Submenu>
             )
