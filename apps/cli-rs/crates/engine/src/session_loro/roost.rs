@@ -12,6 +12,7 @@ use loro_repo_types::{
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -882,14 +883,25 @@ fn collect_state_patches(
 fn build_roost_message_state_content(
     primary_entry: &Value,
     primary_turn_id: &str,
+    expected_business_id: Option<&str>,
     next_entry: &Value,
 ) -> Value {
     if !primary_entry.is_object() || !next_entry.is_object() {
         return next_entry.clone();
     }
+    let target: Cow<'_, Value> = match expected_business_id {
+        Some(biz_id) if next_entry.get("id").and_then(Value::as_str) != Some(biz_id) => {
+            let mut cloned = next_entry.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.insert("id".to_string(), json!(biz_id));
+            }
+            Cow::Owned(cloned)
+        }
+        _ => Cow::Borrowed(next_entry),
+    };
     let mut path = Vec::new();
     let mut patches = Vec::new();
-    collect_state_patches(primary_entry, next_entry, &mut path, &mut patches);
+    collect_state_patches(primary_entry, target.as_ref(), &mut path, &mut patches);
     json!({
         "format": "lody-message-state",
         "version": 1,
@@ -1187,7 +1199,6 @@ fn apply_latest_valid_state<'a>(
     expected_role: Option<&str>,
     states_newest_first: impl Iterator<Item = &'a Value>,
 ) -> Value {
-    let primary_had_id = entry_business_id(primary_entry).is_some();
     for state_content in states_newest_first {
         let Ok(candidate) =
             apply_roost_message_state(primary_entry, primary_turn_id, state_content)
@@ -1197,18 +1208,10 @@ fn apply_latest_valid_state<'a>(
         if !candidate.is_object() {
             continue;
         }
-        if let Some(expected_biz) = expected_business_id {
-            match entry_business_id(&candidate) {
-                Some(actual) if actual == expected_biz => {}
-                Some(_) => continue,
-                None => {
-                    let is_delta = state_content.get("format").and_then(Value::as_str)
-                        == Some("lody-message-state");
-                    if primary_had_id || !is_delta {
-                        continue;
-                    }
-                }
-            }
+        if let Some(expected_biz) = expected_business_id
+            && candidate.get("id").and_then(Value::as_str) != Some(expected_biz)
+        {
+            continue;
         }
         if let Some(expected_role) = expected_role
             && candidate.get("role").and_then(Value::as_str) != Some(expected_role)
@@ -1220,9 +1223,9 @@ fn apply_latest_valid_state<'a>(
     primary_entry.clone()
 }
 
-/// Applies valid state segments, projects the envelope business ID as `id`
-/// for Lody-envelope primaries (matching TS `normalizeRoostSessionEntry`),
-/// and overlays verified permission outcomes.
+/// Applies valid state segments, overlays verified permission outcomes onto
+/// entries with an explicit raw `id`, and finally normalizes the envelope
+/// `businessId` as `id` (matching TS `projectVisibleEntries` + `normalizeRoostSessionEntry`).
 fn project_roost_candidate<'a>(
     primary: &PrimaryTurnCandidate,
     states_newest_first: impl Iterator<Item = &'a Value>,
@@ -1240,14 +1243,14 @@ fn project_roost_candidate<'a>(
         primary_role,
         states_newest_first,
     );
+    if let Some(perms) = permission_responses {
+        overlay_permission_responses(&mut projected_entry, perms);
+    }
     if primary.uses_lody_envelope
         && let Some(biz_id) = primary.business_id.as_deref()
         && let Some(obj) = projected_entry.as_object_mut()
     {
         obj.insert("id".to_string(), json!(biz_id));
-    }
-    if let Some(perms) = permission_responses {
-        overlay_permission_responses(&mut projected_entry, perms);
     }
     projected_entry
 }
@@ -2876,8 +2879,12 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
     }
 
     // Sealed or foreign-owned primary: write or update a writer-scoped `state` segment.
-    let state_content =
-        build_roost_message_state_content(&found.primary_entry, &found.roost_turn_id, entry);
+    let state_content = build_roost_message_state_content(
+        &found.primary_entry,
+        &found.roost_turn_id,
+        found.uses_lody_envelope.then_some(tid),
+        entry,
+    );
     if let Some(st) = &found.latest_state
         && !st.sealed
         && st.owner_hex == local_owner_hex

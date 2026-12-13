@@ -1299,11 +1299,64 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
     )
     .expect("create sealed permission response");
 
+    // Incremental `lody-message-state` omitting `id` must NOT take effect (no false `finished` or permission overlay).
+    let no_id_delta = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": a_turn_id,
+        "patches": [
+            {
+                "kind": "set",
+                "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
+                "contentJson": json!("no-id delta").to_string(),
+            },
+            {
+                "kind": "set",
+                "path": [{ "key": "finished" }],
+                "contentJson": "true",
+            }
+        ],
+    });
+    let (_, _, s0_sealed) = create_lody_turn(
+        writer_a,
+        "a-env-1",
+        &format!("state:{a_turn_id}:{owner_a_hex}:s0-no-id"),
+        Vec::new(),
+        &no_id_delta,
+        true,
+    )
+    .expect("create no-id delta state");
+    assert!(s0_sealed);
+
+    sync_roost_room_via_export_import(&hub_a, &hub_b, &ws, &room);
+    let b_before_valid_id =
+        roost_read_raw_entries(&hub_b, &ws, sid).expect("peer b before valid id state");
+    assert_eq!(b_before_valid_id.len(), 2);
+    assert_eq!(b_before_valid_id[1]["id"], "a-env-1");
+    assert_eq!(b_before_valid_id[1]["finished"], false);
+    assert_eq!(b_before_valid_id[1]["items"][0]["text"], "partial ");
+    assert!(
+        b_before_valid_id[1]["items"][1]["permissionRequest"]
+            .get("outcome")
+            .is_none(),
+        "raw primary without id must skip permission overlay before final normalize (matching TS a-native-1)"
+    );
+    assert_eq!(
+        roost_find_queued_turn_status(&hub_b, &ws, sid, "u-env-1")
+            .expect("queued status must stay pending when no-id state is rejected"),
+        (true, Some("pending".to_string()), false)
+    );
+
     let valid_delta = json!({
         "format": "lody-message-state",
         "version": 1,
         "primaryTurnId": a_turn_id,
         "patches": [
+            {
+                "kind": "set",
+                "path": [{ "key": "id" }],
+                "contentJson": "\"a-env-1\"",
+            },
             {
                 "kind": "set",
                 "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
@@ -1327,28 +1380,30 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
     .expect("create partial delta state");
     assert!(s1_sealed);
 
-    let tampered_delta = json!({
-        "format": "lody-message-state",
-        "version": 1,
-        "primaryTurnId": a_turn_id,
-        "patches": [
-            {
-                "kind": "set",
-                "path": [{ "key": "id" }],
-                "contentJson": "\"wrong-id\"",
-            }
-        ],
-    });
-    let (_, _, s2_sealed) = create_lody_turn(
-        writer_a,
-        "a-env-1",
-        &format!("state:{a_turn_id}:{owner_a_hex}:s2-bad"),
-        Vec::new(),
-        &tampered_delta,
-        true,
-    )
-    .expect("create tampered state");
-    assert!(s2_sealed);
+    for (suffix, bad_id) in [("s2-bad", "wrong-id"), ("s3-pad", " a-env-1 ")] {
+        let tampered_delta = json!({
+            "format": "lody-message-state",
+            "version": 1,
+            "primaryTurnId": a_turn_id,
+            "patches": [
+                {
+                    "kind": "set",
+                    "path": [{ "key": "id" }],
+                    "contentJson": json!(bad_id).to_string(),
+                }
+            ],
+        });
+        let (_, _, bad_sealed) = create_lody_turn(
+            writer_a,
+            "a-env-1",
+            &format!("state:{a_turn_id}:{owner_a_hex}:{suffix}"),
+            Vec::new(),
+            &tampered_delta,
+            true,
+        )
+        .expect("create tampered state");
+        assert!(bad_sealed);
+    }
 
     sync_roost_room_via_export_import(&hub_a, &hub_b, &ws, &room);
 
@@ -1400,6 +1455,7 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
         .as_ref()
         .expect("latest state after writeback");
     assert_eq!(latest_state.content["format"], "lody-message-state");
+    assert_eq!(latest_state.content["primaryTurnId"], a_turn_id);
     let patches = latest_state.content["patches"]
         .as_array()
         .expect("patches array");
@@ -1408,4 +1464,49 @@ fn envelope_primary_without_content_id_projects_business_id_across_state_permiss
             && p["path"] == json!([{ "key": "id" }])
             && p["contentJson"] == "\"a-env-1\""
     }));
+    let applied_by_ts_rules = apply_roost_message_state(&a_raw, &a_turn_id, &latest_state.content)
+        .expect("written state applies cleanly");
+    assert_eq!(applied_by_ts_rules["id"], "a-env-1");
+
+    // Writing back onto a sealed no-id primary without prior state still establishes `id` explicitly.
+    let wb_primary_raw = json!({
+        "role": "assistant",
+        "userTurnId": "u-env-1",
+        "timestamp": "2026-12-13T00:00:02Z",
+        "finished": false,
+        "items": [{ "type": "text", "text": "fresh primary without id" }],
+    });
+    let (wb_turn_id, _, wb_sealed) = create_lody_turn(
+        writer_a,
+        "a-env-wb",
+        "primary",
+        Vec::new(),
+        &wb_primary_raw,
+        true,
+    )
+    .expect("create sealed no-id primary for writeback");
+    assert!(wb_sealed);
+    sync_roost_room_via_export_import(&hub_a, &hub_b, &ws, &room);
+    let legacy_shape_update = json!({
+        "lodyTurnId": "a-env-wb",
+        "role": "assistant",
+        "userTurnId": "u-env-1",
+        "timestamp": "2026-12-13T00:00:02Z",
+        "finished": true,
+        "items": [{ "type": "text", "text": "written-back-without-prior-state" }],
+    });
+    roost_upsert_raw_entry_with_seal(&hub_b, &ws, sid, &legacy_shape_update, true)
+        .expect("writeback onto sealed no-id primary");
+    sync_roost_room_via_export_import(&hub_b, &hub_a, &ws, &room);
+    let proj_wb = read_room_projection(&hub_a, &ws, &room).expect("projection with wb primary");
+    assert_eq!(proj_wb.visible.len(), 3);
+    assert_eq!(proj_wb.visible[2].entry["id"], "a-env-wb");
+    assert_eq!(proj_wb.visible[2].entry["finished"], true);
+    let wb_state = proj_wb.visible[2]
+        .latest_state
+        .as_ref()
+        .expect("wb state written");
+    let wb_applied = apply_roost_message_state(&wb_primary_raw, &wb_turn_id, &wb_state.content)
+        .expect("wb state applies onto primary without id");
+    assert_eq!(wb_applied["id"], "a-env-wb");
 }
