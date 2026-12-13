@@ -8,8 +8,7 @@ use lody_ports::{
     AutomationRegistrationInput, AutomationRunExit, AutomationRunInput, AutomationSandboxPort,
     AutomationStorePort, AutomationWaitCompletion, AutomationWaitRecord, AutomationWaitState,
     AutomationWorkspaceScope, InboxCategory, MachineSignTurnRequest, MachineSignedTurnIntent,
-    ScheduleCursorRecord, ScheduleDestination, ScheduleLedgerPort, ScheduleLedgerRunRecord,
-    ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRetryPolicy, ScheduleRunState,
+    ScheduleCursorRecord, ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState,
     SessionPullRequestLink,
 };
 use serde_json::Value;
@@ -59,6 +58,22 @@ impl ScheduleRepoPort for StaticScheduleRepo {
 pub(super) struct MemoryScheduleLedger {
     cursors: Mutex<HashMap<(WorkspaceId, String, String), ScheduleCursorRecord>>,
     runs: Mutex<HashMap<String, ScheduleLedgerRunRecord>>,
+    /// When armed, the next `unfinished_runs` call signals `entered` and parks until `release`.
+    pass_gate: Mutex<
+        Option<(
+            tokio::sync::watch::Sender<u64>,
+            tokio::sync::watch::Sender<u64>,
+        )>,
+    >,
+}
+impl MemoryScheduleLedger {
+    pub(super) fn block_next_pass(
+        &self,
+        entered: tokio::sync::watch::Sender<u64>,
+        release: tokio::sync::watch::Sender<u64>,
+    ) {
+        *self.pass_gate.lock().unwrap() = Some((entered, release));
+    }
 }
 impl ScheduleLedgerPort for MemoryScheduleLedger {
     fn read_planning_cursor(
@@ -99,6 +114,21 @@ impl ScheduleLedgerPort for MemoryScheduleLedger {
         Ok(self.runs.lock().unwrap().get(key).cloned())
     }
     fn unfinished_runs(&self, ws: &WorkspaceId) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+        let gate = self.pass_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let mut rel = release.subscribe();
+            let target = *rel.borrow() + 1;
+            entered.send_modify(|n| *n += 1);
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    while *rel.borrow() < target {
+                        if rel.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            });
+        }
         Ok(self
             .runs
             .lock()
@@ -710,8 +740,7 @@ impl AutomationStorePort for MemoryAutomationStore {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuation_under_stop_barrier()
- {
+async fn automation_runner_blocks_continuation_under_stop_barrier() {
     struct DeterministicSandbox;
     impl AutomationSandboxPort for DeterministicSandbox {
         fn validate_program(&self, source: &str, _: &AutomationProgramContext) -> PortResult<()> {
@@ -773,28 +802,7 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
 
     let due_at_iso = "2099-04-08T09:00:00Z";
     let due_at_ms = lody_kernel::parse_rfc3339_millis(due_at_iso).unwrap();
-    let sched_repo = Arc::new(StaticScheduleRepo(vec![ScheduleRecord {
-        schedule_id: "sched_due_1".to_string(),
-        workspace_id: ws.clone(),
-        session_id: Some(sid_sched.clone()),
-        author_user_id: uid.clone(),
-        machine_id: mid.clone(),
-        title: "Morning Check".to_string(),
-        rule: json!({ "kind": "once", "at": due_at_iso }),
-        prompt_text: "Run scheduled check".to_string(),
-        enabled: true,
-        activation_id: "act_v1".to_string(),
-        active_from: due_at_ms - 60_000,
-        misfire_policy: ScheduleMisfirePolicy::RunOnce,
-        overlap_policy: ScheduleOverlapPolicy::Skip,
-        destination: ScheduleDestination::ExistingSession {
-            session_id: sid_sched.clone(),
-        },
-        retry_policy: ScheduleRetryPolicy::default(),
-        adapter_id: "codex".to_string(),
-        definition_fingerprint: "fp_1".to_string(),
-        content_revision: 1,
-    }]));
+    let sched_repo = Arc::new(StaticScheduleRepo(Vec::new()));
     let sched_ledger = Arc::new(MemoryScheduleLedger::default());
     let auto_store = Arc::new(MemoryAutomationStore::default());
     let inbox = Arc::new(MemoryInbox::default());
@@ -876,41 +884,6 @@ async fn schedule_and_automation_runners_dispatch_due_slots_and_block_continuati
         )
         .await
         .unwrap();
-
-    let sched_handle = runtime
-        .session_handle(&ws, &sid_sched)
-        .expect("scheduled turn spawned session actor");
-    wait_for_running_or_idle(&sched_handle, true).await;
-    let in_flight = sched_ledger.unfinished_runs(&ws).unwrap();
-    assert_eq!(in_flight.len(), 1);
-    assert_eq!(in_flight[0].state, ScheduleRunState::Dispatched);
-
-    sched_handle
-        .send_event(KernelEvent::AgentOutputChunk {
-            generation: Generation(1),
-            text: "ok".to_string(),
-            observed_at_ms: 1,
-        })
-        .await
-        .unwrap();
-    sched_handle
-        .send_event(KernelEvent::AgentPromptFinished {
-            generation: Generation(1),
-        })
-        .await
-        .unwrap();
-    wait_for_running_or_idle(&sched_handle, false).await;
-    runtime
-        .execute_async(
-            &host_caller,
-            AppCommand::TickWorkspaceSchedulers {
-                workspace_id: ws.clone(),
-                now_ms: Some(due_at_ms + 2_000),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(sched_ledger.unfinished_runs(&ws).unwrap().len(), 0);
 
     let show_resp = runtime
         .query_async(
@@ -1072,74 +1045,10 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         }
     }
 
-    struct BlockingScheduleRepo {
-        schedules: Vec<ScheduleRecord>,
-        block_first_pass: AtomicBool,
-        entered: tokio::sync::watch::Sender<u64>,
-        release: tokio::sync::watch::Sender<u64>,
-    }
-
-    impl ScheduleRepoPort for BlockingScheduleRepo {
-        fn list_schedules(
-            &self,
-            _: &WorkspaceId,
-            _: Option<&str>,
-            _: usize,
-            _: usize,
-        ) -> PortResult<Vec<ScheduleRecord>> {
-            if self.block_first_pass.swap(false, Ordering::SeqCst) {
-                let mut rel = self.release.subscribe();
-                let target = *rel.borrow() + 1;
-                self.entered.send_modify(|n| *n += 1);
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        while *rel.borrow() < target {
-                            if rel.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    });
-                });
-            }
-            Ok(self.schedules.clone())
-        }
-        fn get_schedule(&self, _: &WorkspaceId, id: &str) -> PortResult<Option<ScheduleRecord>> {
-            Ok(self.schedules.iter().find(|s| s.schedule_id == id).cloned())
-        }
-        fn propose_schedule(
-            &self,
-            _: &ScheduleProposalInput,
-        ) -> PortResult<ScheduleProposalOutcome> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-        fn propose_schedule_edit(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-            _: &UserId,
-            _: &str,
-            _: &str,
-            _: &ScheduleEditPatch,
-        ) -> PortResult<ScheduleProposalOutcome> {
-            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
-        }
-        fn pause_schedule(
-            &self,
-            _: &WorkspaceId,
-            _: Option<&SessionId>,
-            _: &UserId,
-            _: &str,
-            _: &str,
-        ) -> PortResult<bool> {
-            Ok(false)
-        }
-    }
-
     let temp = tempfile::tempdir().unwrap();
     let mid = MachineId("m_e2ee_1".to_string());
     let ws_enc = WorkspaceId("ws_encrypted".to_string());
     let sid_enc = SessionId("00000000-0000-4000-8000-000000000701".to_string());
-    let sid_sched = SessionId("00000000-0000-4000-8000-000000000702".to_string());
     let uid = UserId("u_enc_owner".to_string());
 
     let logs_dir = temp.path().join("run-logs");
@@ -1161,64 +1070,36 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         ))),
         sessions: Mutex::new(HashMap::new()),
     });
-    for target in [&sid_enc, &sid_sched] {
-        engine
-            .upsert_session_meta(&SessionMetaSnapshot {
-                workspace_id: ws_enc.clone(),
-                session_id: target.clone(),
-                root_session_id: target.clone(),
-                owner_user_id: uid.clone(),
-                owner_machine_id: mid.clone(),
-                deleted: false,
-                local_project_id: None,
-                base_branch: None,
-                title: None,
-                status: SessionRunStatus::Idle,
-                queue_paused: false,
-                queued_count: 0,
-                agent_config_id: Some("cfg_claude".to_string()),
-                agent_config_fingerprint: Some("fp_cfg_1".to_string()),
-                latest_user_msg_id: None,
-                last_handled_user_msg_id: None,
-                linked_pull_requests: vec![SessionPullRequestLink {
-                    url: pr_url.clone(),
-                    status: "open".to_string(),
-                }],
-            })
-            .unwrap();
-    }
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws_enc.clone(),
+            session_id: sid_enc.clone(),
+            root_session_id: sid_enc.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("cfg_claude".to_string()),
+            agent_config_fingerprint: Some("fp_cfg_1".to_string()),
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![SessionPullRequestLink {
+                url: pr_url.clone(),
+                status: "open".to_string(),
+            }],
+        })
+        .unwrap();
 
     let base_slot_iso = "2099-05-01T00:00:00Z";
     let base_slot_ms = lody_kernel::parse_rfc3339_millis(base_slot_iso).unwrap();
     let (entered, _) = tokio::sync::watch::channel(0u64);
     let (release, _) = tokio::sync::watch::channel(0u64);
-    let sched_repo = Arc::new(BlockingScheduleRepo {
-        schedules: vec![ScheduleRecord {
-            schedule_id: "sched_enc_interval".to_string(),
-            workspace_id: ws_enc.clone(),
-            session_id: Some(sid_sched.clone()),
-            author_user_id: uid.clone(),
-            machine_id: mid.clone(),
-            title: "Encrypted Interval".to_string(),
-            rule: json!({ "kind": "interval", "everyMs": 60_000, "anchorAt": base_slot_iso }),
-            prompt_text: "Signed scheduled prompt".to_string(),
-            enabled: true,
-            activation_id: "act_enc_1".to_string(),
-            active_from: base_slot_ms - 60_000,
-            misfire_policy: ScheduleMisfirePolicy::RunOnce,
-            overlap_policy: ScheduleOverlapPolicy::Skip,
-            destination: ScheduleDestination::ExistingSession {
-                session_id: sid_sched.clone(),
-            },
-            retry_policy: ScheduleRetryPolicy::default(),
-            adapter_id: "codex".to_string(),
-            definition_fingerprint: "fp_sched_enc_1".to_string(),
-            content_revision: 1,
-        }],
-        block_first_pass: AtomicBool::new(false),
-        entered: entered.clone(),
-        release: release.clone(),
-    });
+    let sched_repo = Arc::new(StaticScheduleRepo(Vec::new()));
 
     let workdir_root = temp.path().join("project_workdir");
     std::fs::create_dir_all(&workdir_root).unwrap();
@@ -1311,10 +1192,6 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         "missing capacity & workflow checkpoints must report unknown and keep wait pending"
     );
     assert!(inbox.admitted_log.lock().unwrap().is_empty());
-    let unfinished_auth = sched_ledger.unfinished_runs(&ws_enc).unwrap();
-    assert_eq!(unfinished_auth.len(), 1);
-    assert_eq!(unfinished_auth[0].state, ScheduleRunState::RetryWait);
-    assert!(unfinished_auth[0].payload_json.contains("AUTH_UNAVAILABLE"));
 
     let t_obs = base_slot_ms + 16_000;
     auto_store
@@ -1394,16 +1271,9 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
     let rcpt_unsigned = auto_store.get_receipt(&scope, &rcpt_id).unwrap().unwrap();
     assert_eq!(rcpt_unsigned.state, AutomationReceiptState::Waiting);
     assert_eq!(rcpt_unsigned.reason.as_deref(), Some("signing_unavailable"));
-    let sched_unsigned = sched_ledger.unfinished_runs(&ws_enc).unwrap();
-    assert_eq!(sched_unsigned[0].state, ScheduleRunState::RetryWait);
-    assert!(
-        sched_unsigned[0]
-            .payload_json
-            .contains("E2EE_MACHINE_SIGNING_UNAVAILABLE")
-    );
     assert!(
         inbox.admitted_log.lock().unwrap().is_empty(),
-        "missing machine signing key must block both Automation and Schedule admissions"
+        "missing machine signing key must block Automation admissions"
     );
 
     engine.online.store(false, Ordering::SeqCst);
@@ -1422,9 +1292,8 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
     let rcpt_offline = auto_store.get_receipt(&scope, &rcpt_id).unwrap().unwrap();
     assert_eq!(rcpt_offline.state, AutomationReceiptState::Waiting);
     assert_eq!(rcpt_offline.reason.as_deref(), Some("session_unavailable"));
-    assert_eq!(
-        inbox.admitted_log.lock().unwrap().len(),
-        1,
+    assert!(
+        inbox.admitted_log.lock().unwrap().is_empty(),
         "offline engine must block Automation session gate even when machine signing key is present"
     );
 
@@ -1441,7 +1310,7 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         .await
         .unwrap();
     let admitted = inbox.admitted_log.lock().unwrap().clone();
-    assert_eq!(admitted.len(), 2);
+    assert_eq!(admitted.len(), 1);
     for item in &admitted {
         assert!(item.signed_intent_verified);
         assert!(
@@ -1451,61 +1320,7 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
         );
     }
 
-    let sched_dispatched = sched_ledger.unfinished_runs(&ws_enc).unwrap();
-    assert_eq!(sched_dispatched.len(), 1);
-    assert_eq!(sched_dispatched[0].state, ScheduleRunState::Dispatched);
-
     let next_slot_ms = base_slot_ms + 60_000;
-    runtime
-        .execute_async(
-            &host_caller,
-            AppCommand::TickWorkspaceSchedulers {
-                workspace_id: ws_enc.clone(),
-                now_ms: Some(next_slot_ms + 500),
-            },
-        )
-        .await
-        .unwrap();
-    let second_slot_key =
-        lody_kernel::schedule_run_key("sched_enc_interval", "act_enc_1", next_slot_ms);
-    let second_slot_rec = sched_ledger
-        .get_run(&second_slot_key)
-        .unwrap()
-        .expect("overlapping slot recorded");
-    assert_eq!(
-        second_slot_rec.state,
-        ScheduleRunState::Skipped,
-        "while turn 1 is still running, run 1 must stay Dispatched and cause overlap skip"
-    );
-
-    let sched_handle = runtime.session_handle(&ws_enc, &sid_sched).unwrap();
-    wait_for_running_or_idle(&sched_handle, true).await;
-    sched_handle
-        .send_event(KernelEvent::AgentOutputChunk {
-            generation: Generation(1),
-            text: "ok".to_string(),
-            observed_at_ms: 1,
-        })
-        .await
-        .unwrap();
-    sched_handle
-        .send_event(KernelEvent::AgentPromptFinished {
-            generation: Generation(1),
-        })
-        .await
-        .unwrap();
-    wait_for_running_or_idle(&sched_handle, false).await;
-    runtime
-        .execute_async(
-            &host_caller,
-            AppCommand::TickWorkspaceSchedulers {
-                workspace_id: ws_enc.clone(),
-                now_ms: Some(next_slot_ms + 2_000),
-            },
-        )
-        .await
-        .unwrap();
-    assert!(sched_ledger.unfinished_runs(&ws_enc).unwrap().is_empty());
 
     let leak_pid_file = workdir_root.join("bg_holder.pid");
     let drain_run = auto_store
@@ -1639,7 +1454,7 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
     let ws_detach = WorkspaceId("ws_mid_pass_detach".to_string());
     let mut entered_rx = entered.subscribe();
     let entered_target = *entered_rx.borrow() + 1;
-    sched_repo.block_first_pass.store(true, Ordering::SeqCst);
+    sched_ledger.block_next_pass(entered.clone(), release.clone());
     runtime
         .attach_workspace(&ws_detach, Some(WorkspaceSecurityMode::Plaintext))
         .unwrap();
@@ -2439,106 +2254,6 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
     };
     assert!(after_unavail.is_none());
 
-    let native = ScheduleRecord {
-        schedule_id: "rt_rust_1".to_string(),
-        workspace_id: ws.clone(),
-        session_id: None,
-        author_user_id: owner.clone(),
-        machine_id: mid.clone(),
-        title: "Runtime Native Schedule".to_string(),
-        rule: json!({ "kind": "cron", "expression": "15 4 * * *", "timeZone": "UTC" }),
-        prompt_text: "Run native schedule".to_string(),
-        enabled: true,
-        activation_id: "rt_act_1".to_string(),
-        active_from: 1_700_000_000_000,
-        misfire_policy: ScheduleMisfirePolicy::Skip,
-        overlap_policy: ScheduleOverlapPolicy::Skip,
-        destination: ScheduleDestination::NewSession,
-        retry_policy: ScheduleRetryPolicy {
-            max_attempts: 2,
-            dispatch_max_age_ms: 300_000,
-        },
-        adapter_id: "cfg_codex".to_string(),
-        definition_fingerprint: "fp-rt-rust-1".to_string(),
-        content_revision: 1,
-    };
-    schedule_repo.upsert_schedule(&native).unwrap();
-    assert!(matches!(
-        svc.execute(
-            &human,
-            AppCommand::PauseSchedule {
-                workspace_id: ws.clone(),
-                invoking_session_id: None,
-                schedule_id: "rt_rust_1".to_string(),
-                request_id: "rt_p1".to_string(),
-            },
-        )
-        .unwrap(),
-        AppResponse::SchedulePaused { changed: true, .. }
-    ));
-    assert_eq!(
-        svc.execute(
-            &human,
-            AppCommand::ResumeSchedule {
-                workspace_id: ws.clone(),
-                invoking_session_id: None,
-                schedule_id: "rt_rust_1".to_string(),
-                request_id: "rt_res1".to_string(),
-            },
-        )
-        .unwrap(),
-        AppResponse::ScheduleMutated {
-            schedule_id: "rt_rust_1".to_string()
-        }
-    );
-    let AppResponse::ScheduleRead {
-        schedule: Some(rec_after_resume),
-    } = svc
-        .query(
-            &human,
-            AppQuery::GetSchedule {
-                workspace_id: ws.clone(),
-                invoking_session_id: None,
-                schedule_id: "rt_rust_1".to_string(),
-            },
-        )
-        .unwrap()
-    else {
-        panic!("expected resumed Rust-native schedule");
-    };
-    assert!(rec_after_resume.enabled);
-    assert!(
-        schedule_repo
-            .get_managed_schedule(&ws, "rt_rust_1")
-            .unwrap()
-            .is_some_and(|r| r.enabled)
-    );
-
-    svc.execute(
-        &human,
-        AppCommand::DeleteSchedule {
-            workspace_id: ws.clone(),
-            invoking_session_id: None,
-            schedule_id: "rt_rust_1".to_string(),
-        },
-    )
-    .unwrap();
-    let AppResponse::ScheduleRead {
-        schedule: after_del,
-    } = svc
-        .query(
-            &human,
-            AppQuery::GetSchedule {
-                workspace_id: ws,
-                invoking_session_id: None,
-                schedule_id: "rt_rust_1".to_string(),
-            },
-        )
-        .unwrap()
-    else {
-        panic!("expected empty schedule read after delete");
-    };
-    assert!(after_del.is_none());
     assert!(!data_dir.join("schedules.sqlite").exists());
 
     runtime.shutdown().await;

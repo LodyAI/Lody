@@ -224,8 +224,7 @@ fn compute_test_ts_definition_fingerprint(
 }
 
 #[test]
-fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_rewrite_or_execution()
-{
+fn ts_published_disabled_schedules_persist_and_read_without_rewrite_or_execution() {
     use flock::{Flock, FormatConfig};
     use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
     use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RpcResult};
@@ -549,30 +548,6 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
             .unwrap();
         }
 
-        // Coexist with an existing Rust-written ScheduleRecord in the same workspace.
-        let repo = EngineScheduleRepo::new(Arc::clone(&hub));
-        repo.upsert_schedule(&ScheduleRecord {
-            schedule_id: "sched_rust_existing".to_string(),
-            workspace_id: ws.clone(),
-            session_id: None,
-            author_user_id: UserId("u_rust_owner".to_string()),
-            machine_id: mid.clone(),
-            title: "Rust Existing Disabled".to_string(),
-            rule: json!({ "kind": "manual" }),
-            prompt_text: "Rust prompt".to_string(),
-            enabled: false,
-            activation_id: "act_rust_1".to_string(),
-            active_from: 1_000,
-            misfire_policy: ScheduleMisfirePolicy::Skip,
-            overlap_policy: ScheduleOverlapPolicy::Skip,
-            destination: ScheduleDestination::OwnSession { epoch: 0 },
-            retry_policy: ScheduleRetryPolicy::default(),
-            adapter_id: "codex".to_string(),
-            definition_fingerprint: "fp_rust_1".to_string(),
-            content_revision: 1,
-        })
-        .unwrap();
-
         // Independent raw engine reader confirms both Flock index and LoroDoc definition exist.
         assert!(
             hub.flock_get_optional(&ws, &sr_room_key, &["schedule", "sched_ts_cron"])
@@ -604,9 +579,6 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         DataPlaneRoom::Doc {
             doc_id: "schedule-sched_ts_legacy".to_string(),
         },
-        DataPlaneRoom::Doc {
-            doc_id: "schedule-sched_rust_existing".to_string(),
-        },
     ];
     let before_versions: Vec<Option<String>> = tracked_rooms
         .iter()
@@ -618,26 +590,12 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
         })
         .collect();
 
-    let managed = repo.list_managed_schedules(&ws, 30, 0).unwrap();
-    assert_eq!(managed.len(), 1);
-    assert_eq!(managed[0].schedule_id, "sched_rust_existing");
-    assert!(
-        repo.get_managed_schedule(&ws, "sched_ts_cron")
-            .unwrap()
-            .is_none(),
-        "the runner cannot recover a dispatch from a read-only projection"
-    );
     let listed = repo.list_schedules(&ws, None, 30, 0).unwrap();
     let listed_ids: Vec<&str> = listed.iter().map(|s| s.schedule_id.as_str()).collect();
     assert_eq!(
         listed_ids,
-        vec![
-            "sched_rust_existing",
-            "sched_ts_cron",
-            "sched_ts_legacy",
-            "sched_ts_msg",
-        ],
-        "must include both TS and Rust schedules once each, excluding tombstoned/orphan/missing-doc"
+        vec!["sched_ts_cron", "sched_ts_legacy", "sched_ts_msg"],
+        "must include each TS schedule once, excluding tombstoned/orphan/missing-doc"
     );
     assert!(
         listed.iter().all(|s| !s.enabled),
@@ -654,7 +612,6 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
     assert_eq!(
         all_page_ids,
         vec![
-            "sched_rust_existing",
             "sched_ts_bad_msg",
             "sched_ts_cron",
             "sched_ts_legacy",
@@ -673,13 +630,6 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
     assert_eq!(
         serde_json::to_value(last).unwrap(),
         json!({"matched": 3, "schedules": [msg_row]})
-    );
-    let local = repo.list_schedule_page(&ws, Some("Rust"), 10, 0).unwrap();
-    assert_eq!(local.matched, 1);
-    assert!(
-        !serde_json::to_string(&local)
-            .unwrap()
-            .contains("Rust prompt")
     );
     assert_eq!(
         repo.list_schedule_page(&ws, Some("Line two"), 30, 0)
@@ -757,7 +707,7 @@ fn ts_published_disabled_schedules_persist_and_read_with_rust_records_without_re
 
     let paged = repo.list_schedules(&ws, None, 2, 1).unwrap();
     let paged_ids: Vec<&str> = paged.iter().map(|s| s.schedule_id.as_str()).collect();
-    assert_eq!(paged_ids, vec!["sched_ts_cron", "sched_ts_legacy"]);
+    assert_eq!(paged_ids, vec!["sched_ts_legacy", "sched_ts_msg"]);
 
     // Pausing an already-paused TS schedule must be a zero-write no-op.
     assert!(
@@ -1001,11 +951,6 @@ fn ts_pause_rejects_stale_or_syncing_doc_and_publishes_atomic_pause_across_resta
         assert!(show_b.enabled);
         assert_eq!(show_b.activation_id, "act_B");
         assert_eq!(show_b.definition_fingerprint, fp_b);
-        assert!(
-            repo.get_managed_schedule(&ws, "sched_pause_1")
-                .unwrap()
-                .is_none()
-        );
 
         // Ownership guard.
         let forbidden = repo
@@ -1152,10 +1097,9 @@ fn ts_pause_rejects_stale_or_syncing_doc_and_publishes_atomic_pause_across_resta
 }
 
 #[test]
-fn ts_partial_sync_separates_summary_list_show_definition_and_managed_execution() {
+fn ts_partial_sync_separates_summary_list_show_and_definition() {
     use flock::{Flock, FormatConfig};
     use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortErrorKind};
-    use loro_repo_engine::RoomKey;
 
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");
@@ -1309,7 +1253,6 @@ fn ts_partial_sync_separates_summary_list_show_definition_and_managed_execution(
         "show must return None until C Doc arrives"
     );
     assert!(repo.list_schedules(&ws, None, 20, 0).unwrap().is_empty());
-    assert!(repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty());
     assert_eq!(
         repo.pause_schedule(&ws, None, &owner, "sched_split_ab", "req_split")
             .unwrap_err()
@@ -1348,70 +1291,13 @@ fn ts_partial_sync_separates_summary_list_show_definition_and_managed_execution(
     assert_eq!(show_c.title, "TEST-C");
     assert_eq!(show_c.definition_fingerprint, fp_c);
     assert!(
-        repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty(),
-        "TS schedules remain non-executable by Rust runner"
-    );
-
-    // Rust-managed coexistence + importFence execution guard + pause.
-    let rust_rec = ScheduleRecord {
-        schedule_id: "sched_rust_fenced".to_string(),
-        workspace_id: ws.clone(),
-        session_id: None,
-        author_user_id: owner.clone(),
-        machine_id: mid.clone(),
-        title: "Rust Fenced Schedule".to_string(),
-        rule: json!({ "kind": "manual" }),
-        prompt_text: "Rust fenced prompt".to_string(),
-        enabled: true,
-        activation_id: "act_rust_fenced".to_string(),
-        active_from: 1_000,
-        misfire_policy: ScheduleMisfirePolicy::Skip,
-        overlap_policy: ScheduleOverlapPolicy::Skip,
-        destination: ScheduleDestination::NewSession,
-        retry_policy: ScheduleRetryPolicy::default(),
-        adapter_id: "codex".to_string(),
-        definition_fingerprint: "fp_rust_fenced".to_string(),
-        content_revision: 1,
-    };
-    repo.upsert_schedule(&rust_rec).unwrap();
-    reopened
-        .flock_put(
-            &ws,
-            &RoomKey::meta(),
-            &["m", "schedule-sched_rust_fenced", "importFence"],
-            &json!({ "workspaceId": ws.0, "activationId": "act_rust_fenced" }),
-        )
-        .unwrap();
-    let fenced_managed = repo
-        .get_managed_schedule(&ws, "sched_rust_fenced")
-        .unwrap()
-        .unwrap();
-    assert!(!fenced_managed.enabled, "importFence must gate execution");
-    assert!(
-        repo.pause_schedule(&ws, None, &owner, "sched_rust_fenced", "req_rust_pause")
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .pause_schedule(&ws, None, &owner, "sched_rust_fenced", "req_rust_pause_2")
-            .unwrap()
-    );
-    assert!(
-        !repo
-            .get_schedule(&ws, "sched_rust_fenced")
-            .unwrap()
-            .unwrap()
-            .enabled
-    );
-    assert!(
         !data_dir.join("schedules.sqlite").exists(),
         "test must not create or trigger schedule execution ledger"
     );
 }
 
 #[test]
-fn ts_catalog_reads_empty_12000_chinese_and_non_bmp_prompts_while_keeping_managed_empty_and_native_writes_strict()
- {
+fn ts_catalog_reads_empty_12000_chinese_and_non_bmp_prompts_and_native_writes_stay_strict() {
     use flock::{Flock, FormatConfig};
     use lody_ports::{
         DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, PortErrorKind, ScheduleProposalInput,
@@ -1525,17 +1411,12 @@ fn ts_catalog_reads_empty_12000_chinese_and_non_bmp_prompts_while_keeping_manage
         assert!(catalog.enabled);
         assert_eq!(catalog.prompt_text, *prompt);
         assert_eq!(catalog.definition_fingerprint, *fp);
-        assert!(
-            repo.get_managed_schedule(&ws, id).unwrap().is_none(),
-            "TS schedule {id} must stay outside Managed execution"
-        );
     }
 
     let listed = repo.list_schedules(&ws, None, 20, 0).unwrap();
     assert_eq!(listed.len(), cases.len());
     let page = repo.list_schedule_page(&ws, None, 20, 0).unwrap();
     assert_eq!(page.schedules.len(), cases.len());
-    assert!(repo.list_managed_schedules(&ws, 20, 0).unwrap().is_empty());
 
     // Native Rust write paths still reject empty and >32 KiB UTF-8 prompts.
     for (idx, bad_prompt) in ["", "   ", zh_12k.as_str(), non_bmp_9k.as_str()]
@@ -1555,46 +1436,6 @@ fn ts_catalog_reads_empty_12000_chinese_and_non_bmp_prompts_while_keeping_manage
             .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::InvalidInput);
     }
-
-    // Native write + pause/revoke behavior remains intact alongside readable TS records.
-    repo.upsert_schedule(&ScheduleRecord {
-        schedule_id: "sched_rust_keep_pause".to_string(),
-        workspace_id: ws.clone(),
-        session_id: None,
-        author_user_id: owner.clone(),
-        machine_id: mid,
-        title: "Native schedule".to_string(),
-        rule: json!({ "kind": "manual" }),
-        prompt_text: "Valid native prompt".to_string(),
-        enabled: true,
-        activation_id: "act_native_1".to_string(),
-        active_from: 1_700_000_000_000,
-        misfire_policy: ScheduleMisfirePolicy::Skip,
-        overlap_policy: ScheduleOverlapPolicy::Skip,
-        destination: ScheduleDestination::OwnSession { epoch: 0 },
-        retry_policy: ScheduleRetryPolicy::default(),
-        adapter_id: "codex".to_string(),
-        definition_fingerprint: "fp_native_1".to_string(),
-        content_revision: 1,
-    })
-    .unwrap();
-    assert!(
-        repo.pause_schedule(
-            &ws,
-            None,
-            &owner,
-            "sched_rust_keep_pause",
-            "req_native_pause"
-        )
-        .unwrap()
-    );
-    assert!(
-        !repo
-            .get_managed_schedule(&ws, "sched_rust_keep_pause")
-            .unwrap()
-            .unwrap()
-            .enabled
-    );
 }
 
 #[test]

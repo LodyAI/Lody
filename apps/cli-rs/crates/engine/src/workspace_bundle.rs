@@ -1741,40 +1741,49 @@ mod tests {
     }
 
     #[test]
-    fn export_reports_unregistered_rust_schedule_and_machine_rooms_as_gaps_without_mutating_meta() {
-        use crate::{EngineScheduleRepo, FlockProjectStore};
-        use lody_ports::{
-            ProjectStorePort, ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
-            ScheduleRecord, ScheduleRetryPolicy, UserId,
-        };
+    fn export_reports_unregistered_schedule_and_machine_rooms_as_gaps_without_mutating_meta() {
+        use crate::FlockProjectStore;
+        use lody_ports::ProjectStorePort;
 
         let dir = tempfile::TempDir::new().expect("tmp");
         let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-sched".to_string()))
             .expect("open hub");
         let ws = WorkspaceId("local".to_string());
-        let sched_repo = EngineScheduleRepo::new(Arc::clone(&hub));
-        sched_repo
-            .upsert_schedule(&ScheduleRecord {
-                schedule_id: "daily_check".to_string(),
-                workspace_id: ws.clone(),
-                session_id: None,
-                author_user_id: UserId("owner-1".to_string()),
-                machine_id: MachineId("m-sched".to_string()),
-                title: "Daily Check".to_string(),
-                rule: json!({ "kind": "interval", "seconds": 3600 }),
-                prompt_text: "check status".to_string(),
-                enabled: true,
-                activation_id: "act-1".to_string(),
-                active_from: 1_732_000_000_000,
-                misfire_policy: ScheduleMisfirePolicy::RunOnce,
-                overlap_policy: ScheduleOverlapPolicy::Skip,
-                destination: ScheduleDestination::NewSession,
-                retry_policy: ScheduleRetryPolicy::default(),
-                adapter_id: "codex".to_string(),
-                definition_fingerprint: "fp-1".to_string(),
-                content_revision: 1,
+        hub.flock_put(
+            &ws,
+            &crate::schedules::schedule_registry_room(&ws),
+            &["schedule", "daily_check"],
+            &json!({ "scheduleId": "daily_check", "title": "Daily Check" }),
+        )
+        .expect("seed schedule row");
+        let doc_roots = std::collections::BTreeMap::from([(
+            "definition".to_string(),
+            loro_repo_engine::DocRootContainerKind::Map,
+        )]);
+        let doc_room = crate::schedules::schedule_doc_room("daily_check");
+        hub.ensure_room(&ws, &doc_room, doc_roots.clone())
+            .expect("seed schedule doc room");
+        let wire =
+            crate::hub::value_to_wire(&json!({ "scheduleId": "daily_check" })).expect("wire");
+        drop(
+            hub.execute(ClientRequest::DocApplyPatch {
+                namespace: ws.0.clone(),
+                room: doc_room,
+                patch: loro_repo_types::WirePatch(loro_json_patch::JsonPatch::from(vec![
+                    loro_json_patch::JsonOp::Set {
+                        path: loro_json_patch::JsonPath::from(vec![loro_json_patch::PathSeg::Key(
+                            "definition".to_string(),
+                        )]),
+                        value: wire.0,
+                    },
+                ])),
+                writer: None,
+                precondition: None,
+                root_containers: doc_roots,
+                doc_schema: None,
             })
-            .expect("upsert schedule");
+            .expect("seed schedule doc"),
+        );
 
         let proj_store = FlockProjectStore::new(Arc::clone(&hub), ws.clone());
         let proj_dir = dir.path().join("repo-proj");

@@ -9,9 +9,9 @@ use crate::schedules::{
 use crate::session_read::read_session_meta_fields_map;
 use chrono::{DateTime, SecondsFormat, Utc};
 use lody_ports::{
-    ErrorCode, PortError, PortErrorKind, PortResult, ScheduleDestination, ScheduleRecord,
-    SessionId, UserId, WorkspaceId, validate_schedule_identifier, validate_schedule_prompt,
-    validate_schedule_rule, validate_schedule_title,
+    ErrorCode, PortError, PortErrorKind, PortResult, ScheduleDestination, SessionId, UserId,
+    WorkspaceId, validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
+    validate_schedule_title,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey, RpcResult};
@@ -1607,12 +1607,6 @@ impl EngineScheduleRepo {
                 format!("schedule '{schedule_id}' not found"),
             ));
         };
-        if serde_json::from_value::<ScheduleRecord>(flock_val.clone()).is_ok() {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "editing legacy Rust-only schedule format is not supported",
-            ));
-        }
         let Some(row) = parse_ts_registry_row(&schedule_id, &flock_val) else {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
@@ -1883,72 +1877,6 @@ impl EngineScheduleRepo {
                 format!("schedule '{schedule_id}' not found"),
             ));
         };
-
-        if let Ok(mut rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone()) {
-            if rec.schedule_id != schedule_id || &rec.workspace_id != workspace_id {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("schedule '{schedule_id}' not found"),
-                ));
-            }
-            if &rec.author_user_id != author {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "only the Schedule owner can resume it",
-                ));
-            }
-            self.verify_local_machine_target(workspace_id, author, &rec.machine_id.0, 2)?;
-            if !self.rust_doc_matches_record(workspace_id, &schedule_id, &rec)? {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "schedule summary and definition are out of sync; wait for sync and retry",
-                ));
-            }
-            if rec.enabled {
-                return Ok(false);
-            }
-            let now_ms = self.now_pause_timestamp_ms(rec.active_from);
-            rec.enabled = true;
-            rec.activation_id = request_id;
-            rec.active_from = now_ms;
-            rec.content_revision = rec.content_revision.saturating_add(1);
-            let next_val = serde_json::to_value(&rec)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            let doc_room = schedule_doc_room(&schedule_id);
-            let roots = BTreeMap::from([("definition".to_string(), DocRootContainerKind::Map)]);
-            let doc_precondition = match self.doc_read_with_tx(workspace_id, &doc_room)? {
-                Some((doc_tx_id, _)) => Some(WritePrecondition::Cas {
-                    expected_room_tx_id: doc_tx_id,
-                }),
-                None => {
-                    self.hub
-                        .ensure_room(workspace_id, &doc_room, roots.clone())?;
-                    None
-                }
-            };
-            let wire = value_to_wire(&next_val)?;
-            let patch = JsonPatch::from(vec![JsonOp::Set {
-                path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
-                value: wire.0,
-            }]);
-            drop(self.hub.execute(ClientRequest::DocApplyPatch {
-                namespace: workspace_id.0.clone(),
-                room: doc_room,
-                patch: WirePatch(patch),
-                writer: None,
-                precondition: doc_precondition,
-                root_containers: roots,
-                doc_schema: None,
-            })?);
-            self.put_schedule_row_cas(
-                workspace_id,
-                &schedule_id,
-                &flock_val,
-                &next_val,
-                flock_tx_id,
-            )?;
-            return Ok(true);
-        }
 
         let Some(row) = parse_ts_registry_row(&schedule_id, &flock_val) else {
             return Err(PortError::new(
@@ -2221,28 +2149,7 @@ impl EngineScheduleRepo {
             ));
         };
 
-        let min_floor = if let Ok(rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone())
-        {
-            if rec.schedule_id != schedule_id || &rec.workspace_id != workspace_id {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("schedule '{schedule_id}' not found"),
-                ));
-            }
-            if &rec.author_user_id != author {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Only the Schedule owner can delete it",
-                ));
-            }
-            if !self.rust_doc_matches_record(workspace_id, &schedule_id, &rec)? {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "schedule summary and definition are out of sync; wait for sync and retry",
-                ));
-            }
-            rec.active_from
-        } else {
+        let min_floor = {
             let Some(row) = parse_ts_registry_row(&schedule_id, &flock_val) else {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,

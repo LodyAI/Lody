@@ -23,55 +23,12 @@ pub(crate) fn has_active_local_supervisor_work(
         Err(err) => ignore_unwired(Err(err))?,
     }
 
+    // Any unfinished schedule run keeps the supervisor alive; ownership is
+    // re-checked by the TS runner when it dispatches.
     match runtime.deps.schedule_ledger.unfinished_runs(workspace_id) {
-        Ok(runs) if !runs.is_empty() => {
-            for run in runs {
-                match runtime
-                    .deps
-                    .schedule_repo
-                    .get_managed_schedule(workspace_id, &run.schedule_id)
-                {
-                    Ok(Some(sched)) => {
-                        if sched.machine_id == runtime.deps.machine_id
-                            && sched.author_user_id == *owner_user_id
-                        {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(None) | Err(_) => return Ok(true),
-                }
-            }
-        }
+        Ok(runs) if !runs.is_empty() => return Ok(true),
         Ok(_) => {}
         Err(err) => ignore_unwired(Err(err))?,
-    }
-
-    let mut offset = 0usize;
-    loop {
-        match runtime
-            .deps
-            .schedule_repo
-            .list_managed_schedules(workspace_id, 200, offset)
-        {
-            Ok(batch) => {
-                let count = batch.len();
-                if batch.iter().any(|s| {
-                    s.enabled
-                        && s.machine_id == runtime.deps.machine_id
-                        && s.author_user_id == *owner_user_id
-                }) {
-                    return Ok(true);
-                }
-                if count < 200 {
-                    break;
-                }
-                offset += count;
-            }
-            Err(err) => {
-                ignore_unwired(Err(err))?;
-                break;
-            }
-        }
     }
 
     Ok(false)

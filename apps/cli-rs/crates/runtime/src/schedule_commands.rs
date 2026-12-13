@@ -149,47 +149,38 @@ impl DaemonRuntime {
             .await?;
         let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
         let valid_req = validate_schedule_identifier("requestId", &request_id)?;
-        let is_rust_native = self
-            .deps
-            .schedule_repo
-            .get_managed_schedule(&workspace_id, &valid_sched)?
-            .is_some();
-        if !is_rust_native {
-            if matches!(
-                self.resolve_workspace_mode(&workspace_id),
-                Ok(WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown)
-            ) {
-                return Err(PortError::capability_unavailable(
-                    "e2eeScheduleAuthorization",
-                ));
-            }
-            let owner_ok = crate::ts_schedule_runner::verify_pure_local_ts_workspace_owner(
-                self,
-                &workspace_id,
-            );
-            if owner_ok.as_deref() != Some(author.0.as_str()) {
-                if let Some(existing) = self
-                    .deps
-                    .schedule_repo
-                    .get_schedule(&workspace_id, &valid_sched)?
-                    && existing.author_user_id != author
-                {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "only the Schedule owner can resume it",
-                    ));
-                }
-                if owner_ok.is_some() {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Schedules can run only on a machine owned by the creator",
-                    ));
-                }
+        if matches!(
+            self.resolve_workspace_mode(&workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown)
+        ) {
+            return Err(PortError::capability_unavailable(
+                "e2eeScheduleAuthorization",
+            ));
+        }
+        let owner_ok =
+            crate::ts_schedule_runner::verify_pure_local_ts_workspace_owner(self, &workspace_id);
+        if owner_ok.as_deref() != Some(author.0.as_str()) {
+            if let Some(existing) = self
+                .deps
+                .schedule_repo
+                .get_schedule(&workspace_id, &valid_sched)?
+                && existing.author_user_id != author
+            {
                 return Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "resuming TS schedules is unavailable outside pure-local plaintext workspaces",
+                    PortErrorKind::Forbidden,
+                    "only the Schedule owner can resume it",
                 ));
             }
+            if owner_ok.is_some() {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Schedules can run only on a machine owned by the creator",
+                ));
+            }
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "resuming TS schedules is unavailable outside pure-local plaintext workspaces",
+            ));
         }
         let _changed = self.deps.schedule_repo.resume_schedule(
             &workspace_id,
