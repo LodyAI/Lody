@@ -4750,8 +4750,24 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
         .cloned()
         .collect();
     assert_eq!(
-        prompts,
-        vec!["send_prompt:confirm after failed repair"],
+        prompts.len(),
+        1,
+        "late t_fin with finished:true assistant must never re-run: {prompts:?}"
+    );
+    let body = prompts[0]
+        .strip_prefix("send_prompt:")
+        .expect("send_prompt prefix");
+    let (prev_ctx, current_req) = body
+        .split_once("\n\n=== End of Previous Context ===\n\n=== Current Request ===\n")
+        .expect("cold-start context delimiter");
+    assert!(
+        prev_ctx.starts_with("=== Previous Conversation Context ===\n")
+            && !prev_ctx.contains("=== Current Request ===")
+            && !prev_ctx.contains("confirm after failed repair"),
+        "expected cold-start context without current request leakage: {prompts:?}"
+    );
+    assert_eq!(
+        current_req, "confirm after failed repair",
         "late t_fin with finished:true assistant must never re-run: {prompts:?}"
     );
 
@@ -4917,8 +4933,24 @@ async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with
         .cloned()
         .collect();
     assert_eq!(
-        prompts,
-        vec!["send_prompt:confirm normal turn after fenced skip"],
+        prompts.len(),
+        1,
+        "excluded pending turns must not dispatch or repair: {prompts:?}"
+    );
+    let body = prompts[0]
+        .strip_prefix("send_prompt:")
+        .expect("send_prompt prefix");
+    let (prev_ctx, current_req) = body
+        .split_once("\n\n=== End of Previous Context ===\n\n=== Current Request ===\n")
+        .expect("cold-start context delimiter");
+    assert!(
+        prev_ctx.starts_with("=== Previous Conversation Context ===\n")
+            && !prev_ctx.contains("=== Current Request ===")
+            && !prev_ctx.contains("confirm normal turn after fenced skip"),
+        "expected cold-start context without current request leakage: {prompts:?}"
+    );
+    assert_eq!(
+        current_req, "confirm normal turn after fenced skip",
         "excluded pending turns must not dispatch or repair: {prompts:?}"
     );
 
@@ -5076,8 +5108,24 @@ async fn loro_late_repair_same_owner_canceled_row_never_overwritten() {
         .cloned()
         .collect();
     assert_eq!(
-        prompts,
-        vec!["send_prompt:confirm same-owner valid turn executes"],
+        prompts.len(),
+        1,
+        "only follow-up valid turn should execute: {prompts:?}"
+    );
+    let body = prompts[0]
+        .strip_prefix("send_prompt:")
+        .expect("send_prompt prefix");
+    let (prev_ctx, current_req) = body
+        .split_once("\n\n=== End of Previous Context ===\n\n=== Current Request ===\n")
+        .expect("cold-start context delimiter");
+    assert!(
+        prev_ctx.starts_with("=== Previous Conversation Context ===\n")
+            && !prev_ctx.contains("=== Current Request ===")
+            && !prev_ctx.contains("confirm same-owner valid turn executes"),
+        "expected cold-start context without current request leakage: {prompts:?}"
+    );
+    assert_eq!(
+        current_req, "confirm same-owner valid turn executes",
         "only follow-up valid turn should execute: {prompts:?}"
     );
 
