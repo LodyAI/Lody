@@ -605,7 +605,10 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
         let imported_session_ids: BTreeSet<String> = planned
             .ordered_rooms
             .iter()
-            .filter(|room| room.plan.action == "merge" && room.codec == "session/v1")
+            .filter(|room| {
+                room.plan.action == "merge"
+                    && (room.codec == "session/v1" || room.codec == "roost-turns/v1")
+            })
             .filter_map(|room| room.target_id.strip_prefix("session-").map(str::to_string))
             .collect();
         let data_dir = self.data_dir.read().clone();
@@ -738,7 +741,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    fn setup_service(
+    pub(super) fn setup_service(
         dir: &Path,
         machine_id: &str,
     ) -> (Arc<LoroEngineHub>, LocalWorkspaceBundleService) {
@@ -1486,8 +1489,8 @@ mod tests {
                 .is_some()
         );
 
-        // 2. Unsupported roost-turns/v1 real write must conservatively refuse without mutating target.
-        let roost_path = out_dir.path().join("roost.lodybundle");
+        // 2. Malformed roost-turns/v1 must fail preflight in both dryRun and real import without mutating target.
+        let bad_roost_path = out_dir.path().join("bad-roost.lodybundle");
         let mut meta_flock = Flock::create(FormatConfig::v1(), "p-roost").expect("flock");
         meta_flock
             .put(
@@ -1510,7 +1513,63 @@ mod tests {
                 Some(1001),
             )
             .expect("put title");
+        meta_flock
+            .put(
+                vec![
+                    Value::String("m".into()),
+                    Value::String("session-r99".into()),
+                    Value::String("historyBackend".into()),
+                ],
+                json!("roost"),
+                Some(1002),
+            )
+            .expect("put backend");
         let meta_bytes = meta_flock.export_file_bytes().expect("export");
+        {
+            let mut w = BundleWriter::create(&bad_roost_path).expect("writer");
+            w.add_room(
+                "meta",
+                WorkspaceBundleRoomModel::Meta,
+                "meta/v1",
+                "flock-file/v1",
+                &meta_bytes,
+            )
+            .expect("add meta");
+            w.add_room(
+                "roost:session-r99",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                br#"[{"id":"u1","role":"user"}]"#,
+            )
+            .expect("add bad roost");
+            w.finish(BundleSource {
+                workspace_id: "ws_leg".to_string(),
+                exporter_user_id: "u".to_string(),
+                exporter_machine_id: "m".to_string(),
+                lody_version: "0.1.0".to_string(),
+                started_at: "2026-11-19T00:00:00.000Z".to_string(),
+                finished_at: "2026-11-19T00:00:01.000Z".to_string(),
+            })
+            .expect("finish");
+        }
+        let dry_bad = svc
+            .import_bundle(&ws, &bad_roost_path, true)
+            .expect_err("malformed roost dryRun must fail preflight");
+        assert_eq!(dry_bad.kind, lody_ports::PortErrorKind::InvalidInput);
+        let real_bad = svc
+            .import_bundle(&ws, &bad_roost_path, false)
+            .expect_err("malformed roost real import must fail preflight");
+        assert_eq!(real_bad.kind, lody_ports::PortErrorKind::InvalidInput);
+        assert!(
+            dp.read_session_meta_entry(&ws, "r99")
+                .expect("read r99")
+                .is_none(),
+            "preflight refusal must leave target untouched"
+        );
+
+        // 3. Valid roost-turns/v1 bundle: when target already has session-r99, skip as roost-exists.
+        let roost_path = out_dir.path().join("roost.lodybundle");
         {
             let mut w = BundleWriter::create(&roost_path).expect("writer");
             w.add_room(
@@ -1540,24 +1599,6 @@ mod tests {
             .expect("finish");
         }
 
-        // Both dryRun and real import must consistently refuse unsupported Roost rewrites
-        // before mutating target state.
-        let dry_roost = svc
-            .import_bundle(&ws, &roost_path, true)
-            .expect_err("roost dryRun must match real import refusal");
-        assert_eq!(dry_roost.kind, lody_ports::PortErrorKind::Unavailable);
-        let err_roost = svc
-            .import_bundle(&ws, &roost_path, false)
-            .expect_err("roost real import must conservatively refuse");
-        assert_eq!(err_roost.kind, lody_ports::PortErrorKind::Unavailable);
-        assert!(
-            dp.read_session_meta_entry(&ws, "r99")
-                .expect("read r99")
-                .is_none(),
-            "conservative refusal must leave target untouched"
-        );
-
-        // When target already has session-r99, both dryRun and real import succeed and skip it as roost-exists.
         let mut existing_r99 = Flock::create(FormatConfig::v1(), "dst-roost").expect("flock");
         existing_r99
             .put(
@@ -1593,6 +1634,37 @@ mod tests {
             .import_bundle(&ws, &roost_path, false)
             .expect("real import succeeds when roost already exists");
         assert_eq!(real_existing.result.expect("counts").skipped, 1);
+
+        // 4. Into a fresh workspace, valid roost-turns/v1 rewrites into Loro history.
+        let ws_fresh = WorkspaceId("ws_leg_fresh".to_string());
+        let dry_fresh = svc
+            .import_bundle(&ws_fresh, &roost_path, true)
+            .expect("fresh dryRun succeeds");
+        assert_eq!(
+            dry_fresh
+                .plan
+                .rooms
+                .iter()
+                .find(|r| r.id == "roost:session-r99")
+                .expect("roost")
+                .state
+                .as_deref(),
+            Some("new")
+        );
+        let real_fresh = svc
+            .import_bundle(&ws_fresh, &roost_path, false)
+            .expect("fresh real import succeeds");
+        assert_eq!(real_fresh.result.expect("counts").imported, 2);
+        let r99_meta = dp
+            .read_session_meta_entry(&ws_fresh, "r99")
+            .expect("meta")
+            .expect("present");
+        assert_eq!(r99_meta.history_backend.as_deref(), Some("loro"));
+        let r99_history = dp
+            .read_loro_session_history_entries(&ws_fresh, "r99")
+            .expect("history");
+        assert_eq!(r99_history.len(), 1);
+        assert_eq!(r99_history[0]["id"], "u1");
     }
 
     #[test]
@@ -1898,18 +1970,45 @@ mod tests {
         assert!(turns[0].get("rawEntry").is_none());
         assert!(turns[0].get("sealed_hash").is_none());
 
-        // Reverse write into Rust must stay conservatively refused without mutating target.
-        let import_err = dst_svc
+        // Reverse import into Rust rewrites Roost turns into Loro history, switches backend to loro, and fences ws_roost_b.
+        let imported = dst_svc
             .import_bundle_with_actor(&ws_b, &bundle_path, false, "admin-1")
-            .expect_err("rust reverse import of roost-turns/v1 must remain unsupported");
-        assert_eq!(import_err.kind, lody_ports::PortErrorKind::Unavailable);
+            .expect("rust reverse import of roost-turns/v1 must succeed");
+        assert!(imported.result.expect("counts").imported >= 2);
         let dst_dp: &dyn DataPlaneSyncPort = dst_hub.as_ref();
-        assert!(
-            dst_dp
-                .read_session_meta_entry(&ws_b, sid)
-                .expect("read dst meta")
-                .is_none()
-        );
+        let dst_meta = dst_dp
+            .read_session_meta_entry(&ws_b, sid)
+            .expect("read dst meta")
+            .expect("dst meta present");
+        assert_eq!(dst_meta.history_backend.as_deref(), Some("loro"));
+        let dst_turns = dst_dp
+            .read_loro_session_history_entries(&ws_b, sid)
+            .expect("read dst loro history");
+        assert_eq!(dst_turns.len(), 2);
+        assert_eq!(dst_turns[0]["id"], "u-roost-1");
+        assert_eq!(dst_turns[1]["id"], "a-roost-1");
+        assert_eq!(dst_turns[1]["items"][0]["text"], "reply from rust roost");
+        let fence = dst_dp
+            .flock_get_value(
+                &ws_b,
+                &DataPlaneRoom::Meta,
+                &["m", "session-roost-export-1", "importFence"],
+            )
+            .expect("fence")
+            .expect("fence present");
+        assert_eq!(fence["workspaceId"], "ws_roost_b");
+        assert_eq!(fence["importedBy"], "admin-1");
+        let reimport = dst_svc
+            .import_bundle_with_actor(&ws_b, &bundle_path, true, "admin-1")
+            .expect("reimport dryRun");
+        let reimport_roost = reimport
+            .plan
+            .rooms
+            .iter()
+            .find(|r| r.id == "roost:session-roost-export-1")
+            .expect("roost plan");
+        assert_eq!(reimport_roost.action, "skip");
+        assert_eq!(reimport_roost.reason.as_deref(), Some("roost-exists"));
     }
 
     #[test]
@@ -2139,3 +2238,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod roost_import_tests;
