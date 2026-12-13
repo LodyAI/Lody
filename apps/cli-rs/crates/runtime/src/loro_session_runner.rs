@@ -23,11 +23,12 @@ use crate::loro_cancel::{
     resolve_meta_cancel_async, wait_cancel_waiters,
 };
 use crate::loro_session_lifecycle::{
-    ArchiveTombstoneMap, SessionSlotMap, WorkspaceMetaLifecycleState, clear_archive_tombstone,
-    dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked, dp_read_session_meta_entry,
-    evict_archived_idle_slot, evict_slot_if_same, evict_unstarted_idle_slot,
-    execute_background_or_config_loro_action, execute_running_loro_action,
-    promote_first_queued_loro, wait_for_slot_drain_finish, workspace_slot_session_ids,
+    ArchiveTombstoneMap, SessionSlotMap, SupervisorWakeCallback, WorkspaceMetaLifecycleState,
+    clear_archive_tombstone, collect_active_session_ids, dp_discard_legacy_flock_commands,
+    dp_list_machine_sessions_checked, dp_read_session_meta_entry, evict_archived_idle_slot,
+    evict_slot_if_same, evict_unstarted_idle_slot, execute_background_or_config_loro_action,
+    execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
+    wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
@@ -76,6 +77,7 @@ pub(crate) struct LoroSessionRunner {
     attachments: Arc<dyn SessionAttachmentPort>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
+    supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_dir: Option<PathBuf>,
@@ -111,6 +113,7 @@ impl LoroSessionRunner {
             attachments,
             push_sink: Arc::new(RwLock::new(None)),
             roost_mutated: Arc::new(RwLock::new(None)),
+            supervisor_wake: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             data_dir: None,
@@ -172,6 +175,10 @@ impl LoroSessionRunner {
         *self.roost_mutated.write() = Some(cb);
     }
 
+    pub(crate) fn set_supervisor_wake_callback(&self, cb: SupervisorWakeCallback) {
+        *self.supervisor_wake.write() = Some(cb);
+    }
+
     #[cfg(test)]
     pub(crate) fn has_session(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
         let key = (workspace_id.0.clone(), session_id.to_string());
@@ -185,16 +192,7 @@ impl LoroSessionRunner {
     }
 
     pub(crate) fn active_session_ids(&self) -> Vec<String> {
-        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let map = self.slots.lock();
-        let mut active = Vec::new();
-        for ((_, sid), slot) in &*map {
-            let guard = slot.lock();
-            if guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms) {
-                active.push(sid.clone());
-            }
-        }
-        active
+        collect_active_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
     }
 
     fn current_permission_timeout_ms(&self) -> u64 {
@@ -2757,6 +2755,7 @@ impl LoroSessionRunner {
             )
             .await,
         );
+        notify_supervisor_wake(&self.supervisor_wake, workspace_id);
     }
 
     async fn finish_simple_failure(

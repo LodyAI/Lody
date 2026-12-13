@@ -15,6 +15,7 @@ mod mcp_session_read;
 mod preview_ipc;
 mod project_ipc;
 pub mod runner;
+mod startup_workspaces;
 pub mod terminal;
 
 use clap::{Parser, Subcommand};

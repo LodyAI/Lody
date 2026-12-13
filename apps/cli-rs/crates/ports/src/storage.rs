@@ -989,6 +989,13 @@ pub trait AutomationStorePort: Send + Sync {
         Ok(Vec::new())
     }
     fn erase_workspace_store(&self, scope: &AutomationWorkspaceScope) -> PortResult<()>;
+    fn has_pending_supervisor_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _owner_user_id: Option<&UserId>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Default)]

@@ -26,6 +26,31 @@ pub(crate) type SessionSlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlo
 /// `isArchived = true` so an authoritative Loro Meta restore (`isArchived = false`)
 /// can clear it without weakening disconnected-engine tombstones.
 pub(crate) type ArchiveTombstoneMap = Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), bool>>>;
+pub(crate) type SupervisorWakeCallback = Arc<dyn Fn(&WorkspaceId) + Send + Sync>;
+
+pub(crate) fn notify_supervisor_wake(
+    slot: &Arc<RwLock<Option<SupervisorWakeCallback>>>,
+    workspace_id: &WorkspaceId,
+) {
+    if let Some(cb) = slot.read().as_ref().cloned() {
+        cb(workspace_id);
+    }
+}
+
+pub(crate) fn collect_active_session_ids(
+    slots: &Mutex<SessionSlotMap>,
+    now_ms: u64,
+) -> Vec<String> {
+    let map = slots.lock();
+    let mut active = Vec::new();
+    for ((_, sid), slot) in &*map {
+        let guard = slot.lock();
+        if guard.state.is_busy() || guard.state.has_live_out_of_turn_work(now_ms) {
+            active.push(sid.clone());
+        }
+    }
+    active
+}
 
 /// Serializes Meta-room reconciliation per workspace and tracks once-per-workspace
 /// cleanup of legacy `archiveSession` / `deleteSession` machine flock commands.

@@ -32,6 +32,7 @@ mod runtime_workdir;
 pub mod schedule_runner;
 mod session_history_sink;
 pub mod sorbet_bridge;
+mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
 pub mod workspace;
@@ -313,6 +314,16 @@ impl DaemonRuntime {
         )
         .with_data_dir(self.project_catalog_data_dir.clone());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
+        let workspaces_for_wake = Arc::clone(&self.workspaces);
+        runner.set_supervisor_wake_callback(Arc::new(move |ws| {
+            if let Some(wake) = workspaces_for_wake
+                .read()
+                .get(ws)
+                .and_then(|m| m.supervisor_wake().cloned())
+            {
+                wake.notify_one();
+            }
+        }));
         let roost_cb = Arc::clone(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
             roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
@@ -2827,6 +2838,18 @@ impl ApplicationService for DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
         }
+    }
+
+    fn bootstrap_trusted_local_workspace_supervisor(
+        &self,
+        workspace_id: &WorkspaceId,
+        owner_user_id: &UserId,
+    ) -> PortResult<bool> {
+        startup_supervisors::bootstrap_trusted_local_workspace_supervisor(
+            self,
+            workspace_id,
+            owner_user_id,
+        )
     }
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {

@@ -985,6 +985,13 @@ pub trait ApplicationService: Send + Sync {
     }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn notify_data_plane_room_changed(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) {}
+    fn bootstrap_trusted_local_workspace_supervisor(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _owner_user_id: &UserId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
         None
     }
