@@ -2855,18 +2855,8 @@ impl DaemonRuntime {
             ));
         };
 
-        if op.state == OperationState::Active
-            && let Some(dp) = &self.data_plane
-        {
-            if let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false) {
-                op = reconciled;
-            }
-            if op.state == OperationState::Active {
-                self.ensure_remote_operation_session_synced(&op).await;
-                if let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false) {
-                    op = reconciled;
-                }
-            }
+        if op.state == OperationState::Active {
+            op = self.recover_or_sync_operation_on_get(op).await;
         }
 
         if op.state == OperationState::Finished {

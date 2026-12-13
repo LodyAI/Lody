@@ -15,9 +15,29 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 const REMOTE_PRE_START_BUSY_WINDOW_MS: i64 = 60_000;
+const MAX_IN_PROCESS_REMOTE_PUSH_RETRIES: u32 = 6;
+
+#[derive(Default)]
+pub(crate) struct RemoteRetryCoordinator {
+    inflight: parking_lot::Mutex<BTreeSet<(String, String)>>,
+    reconnect_notify: tokio::sync::Notify,
+}
+
+struct InflightRetryGuard {
+    state: Arc<RemoteRetryCoordinator>,
+    key: (String, String),
+}
+
+impl Drop for InflightRetryGuard {
+    fn drop(&mut self) {
+        self.state.inflight.lock().remove(&self.key);
+    }
+}
 
 /// Validated remote target metadata for `lody_session_create`.
 pub(crate) struct RemoteCreateTarget {
@@ -1143,6 +1163,7 @@ impl DaemonRuntime {
                 .await
                 .is_err()
         {
+            self.schedule_bounded_remote_op_retry(invoking_session_id, operation_id);
             return Ok(None);
         }
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
@@ -1236,8 +1257,119 @@ impl DaemonRuntime {
         }
     }
 
+    pub(crate) fn schedule_bounded_remote_op_retry(
+        &self,
+        requester_session_id: &str,
+        operation_id: &str,
+    ) {
+        let key = (requester_session_id.to_string(), operation_id.to_string());
+        {
+            let mut inflight = self.remote_retry_state.inflight.lock();
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            self.remote_retry_state.inflight.lock().remove(&key);
+            return;
+        };
+        let this = self.clone();
+        drop(rt.spawn(async move {
+            let _guard = InflightRetryGuard {
+                state: Arc::clone(&this.remote_retry_state),
+                key: key.clone(),
+            };
+            for attempt in 0..MAX_IN_PROCESS_REMOTE_PUSH_RETRIES {
+                let backoff_ms = 250u64.saturating_mul(1u64 << attempt.min(5));
+                tokio::select! {
+                    _ = this.root_cancel.cancelled() => return,
+                    _ = this.remote_retry_state.reconnect_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                let recovered = {
+                    let _op_guard = this.acquire_mcp_op_lock(&key.0, &key.1).await;
+                    let Ok(Some(cur)) = this.deps.inbox.get_operation_for_requester(&key.0, &key.1)
+                    else {
+                        return;
+                    };
+                    if cur.state != OperationState::Active
+                        || cur.items.first().is_some_and(|it| it.input_durable)
+                    {
+                        return;
+                    }
+                    match this.recover_remote_active_operation(&cur, true).await {
+                        Ok(updated) => {
+                            updated.state != OperationState::Active
+                                || updated.items.first().is_some_and(|it| it.input_durable)
+                        }
+                        Err(err) => !err.retryable,
+                    }
+                };
+                if recovered {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Used by `lody_operation` polls so unpushed Active remote operations recover immediately on
+    /// transient recovery without requiring caller operationId resend or daemon restart, while
+    /// already-durable active operations ensure remote observation sync and settlement check.
+    pub(crate) async fn recover_or_sync_operation_on_get(
+        &self,
+        op: StoredOperationRecord,
+    ) -> StoredOperationRecord {
+        if op.state != OperationState::Active {
+            return op;
+        }
+        let needs_push_recovery = !op.items.first().is_some_and(|it| it.input_durable)
+            && self
+                .data_plane
+                .as_ref()
+                .and_then(|dp| build_remote_op_target_context(dp, &self.deps.machine_id.0, &op))
+                .is_some();
+        if needs_push_recovery {
+            let _op_guard = self
+                .acquire_mcp_op_lock(&op.requester_session_id, &op.operation_id)
+                .await;
+            let current = self
+                .deps
+                .inbox
+                .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
+                .ok()
+                .flatten()
+                .unwrap_or(op);
+            if current.state != OperationState::Active {
+                return current;
+            }
+            if !current.items.first().is_some_and(|it| it.input_durable) {
+                let _ = self.recover_remote_active_operation(&current, true).await;
+                return self
+                    .deps
+                    .inbox
+                    .get_operation_for_requester(
+                        &current.requester_session_id,
+                        &current.operation_id,
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(current);
+            }
+            return current;
+        }
+
+        self.ensure_remote_operation_session_synced(&op).await;
+        if let Some(dp) = &self.data_plane
+            && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false)
+        {
+            return reconciled;
+        }
+        op
+    }
+
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
         *self.remote_sync_handle.write() = Some(handle);
+        self.remote_retry_state.reconnect_notify.notify_waiters();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -1260,10 +1392,41 @@ impl DaemonRuntime {
         if let Some(runner) = &self.loro_runner {
             runner.notify_room_changed(workspace_id, room);
         }
-        if let DataPlaneRoom::Doc { doc_id } = room
-            && let Some(session_id) = doc_id.strip_prefix("session-")
-        {
-            self.reconcile_active_operations_for_session(workspace_id, session_id);
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                if let Some(session_id) = doc_id.strip_prefix("session-") {
+                    self.reconcile_active_operations_for_session(workspace_id, session_id);
+                }
+            }
+            DataPlaneRoom::Meta => {
+                self.remote_retry_state.reconnect_notify.notify_waiters();
+                if let Ok(active) = self.deps.inbox.list_active_operations()
+                    && let Ok(rt) = tokio::runtime::Handle::try_current()
+                {
+                    let inflight = self.remote_retry_state.inflight.lock().clone();
+                    let pending: Vec<_> = active
+                        .into_iter()
+                        .filter(|op| {
+                            op.workspace_id == workspace_id.0
+                                && op.state == OperationState::Active
+                                && !op.items.first().is_some_and(|it| it.input_durable)
+                                && !inflight.contains(&(
+                                    op.requester_session_id.clone(),
+                                    op.operation_id.clone(),
+                                ))
+                        })
+                        .collect();
+                    if !pending.is_empty() {
+                        let this = self.clone();
+                        drop(rt.spawn(async move {
+                            for op in &pending {
+                                this.recover_remote_active_operation_on_startup(op).await;
+                            }
+                        }));
+                    }
+                }
+            }
+            DataPlaneRoom::FlockDoc { .. } => {}
         }
     }
 }
