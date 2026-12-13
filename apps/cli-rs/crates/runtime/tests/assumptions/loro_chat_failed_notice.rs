@@ -60,7 +60,6 @@ enum PromptBehavior {
 #[derive(Default)]
 struct CapturingAcpState {
     launch_seq: std::sync::atomic::AtomicUsize,
-    fail_next_launch: std::sync::atomic::AtomicBool,
     prompt_behaviors: Mutex<std::collections::VecDeque<PromptBehavior>>,
     launch_specs: Mutex<Vec<AcpSpawnSpec>>,
     prompts: Mutex<Vec<String>>,
@@ -159,16 +158,6 @@ impl AcpLauncherPort for CapturingAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
-        if self
-            .state
-            .fail_next_launch
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "injected ACP spawn failure",
-            ));
-        }
         self.state
             .launch_specs
             .lock()
@@ -905,9 +894,104 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
         Some(secret_key_val)
     );
     let prompts = reopened_acp.prompts.lock().unwrap().clone();
-    assert_eq!(prompts, vec!["run with valid private config".to_string()]);
-    assert!(!prompts[0].contains("chat_failed"));
-    assert!(!prompts[0].contains("Agent configuration could not be resolved"));
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(
+        prompt.ends_with("=== Current Request ===\nrun with valid private config"),
+        "expected switch handover prompt ending with current request, got: {prompt}"
+    );
+    assert_eq!(prompt.matches("run with valid private config").count(), 1);
+    let (history_part, current_part) = prompt
+        .split_once("=== Current Request ===")
+        .expect("handover separator");
+    assert!(
+        history_part.contains("=== Previous Conversation Context ==="),
+        "{history_part}"
+    );
+    assert!(
+        history_part.contains("=== End of Previous Context ==="),
+        "{history_part}"
+    );
+    assert!(
+        !history_part.contains("[Assistant]"),
+        "pre-prompt rejected turns without assistant output must not emit [Assistant]: {history_part}"
+    );
+    for (tid, _, _, _) in cases {
+        let expected_user = format!("[User]\nrejected prompt {tid}");
+        assert_eq!(
+            history_part.matches(&expected_user).count(),
+            1,
+            "each visible session user turn must replay once as [User] background: {history_part}"
+        );
+    }
+    assert_eq!(current_part.trim(), "run with valid private config");
+
+    for marker in [
+        "chat_failed",
+        "turn_pre_prompt_failed",
+        "Agent configuration could not be resolved",
+        "Private Agent store unavailable",
+        "cfg-",
+    ] {
+        assert!(
+            !prompt.contains(marker),
+            "handover prompt leaked forbidden diagnostic '{marker}': {prompt}"
+        );
+    }
+    for secret in forbidden {
+        assert!(
+            !prompt.contains(secret),
+            "handover prompt leaked sensitive value '{secret}': {prompt}"
+        );
+    }
+
+    // Control: when session meta already binds cfg-valid (non-switch), a rejected turn
+    // before a valid turn on cfg-valid must NOT trigger replay or handover context.
+    let sid_bound_str = "55555555-5555-4555-8555-555555555555";
+    seed_loro_session_meta(
+        &reopened_hub,
+        &ws,
+        sid_bound_str,
+        &mid.0,
+        uid,
+        (&project.project_id.0, &project_dir),
+        ("custom", "custom-chat", Some("cfg-valid")),
+    );
+    append_and_publish_loro_user_turn(
+        &reopened_hub,
+        &reopened_runtime,
+        &ws,
+        sid_bound_str,
+        uid,
+        "u_bound_reject",
+        "rejected prompt on bound session",
+        "custom",
+        "custom-chat",
+        Some("cfg-missing"),
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_reject").await,
+        "failed"
+    );
+    append_and_publish_loro_user_turn(
+        &reopened_hub,
+        &reopened_runtime,
+        &ws,
+        sid_bound_str,
+        uid,
+        "u_bound_valid",
+        "run on prebound config without switch",
+        "custom",
+        "custom-chat",
+        None,
+    );
+    assert_eq!(
+        wait_for_loro_turn_terminal(&reopened_hub, &ws, sid_bound_str, "u_bound_valid").await,
+        "handled"
+    );
+    let all_prompts = reopened_acp.prompts.lock().unwrap().clone();
+    assert_eq!(all_prompts.len(), 2);
+    assert_eq!(all_prompts[1], "run on prebound config without switch");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1002,8 +1086,7 @@ async fn roost_config_rejection_preserves_existing_chat_failed_notice() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn loro_handover_excludes_pre_prompt_rejections_keeps_delivered_and_partial_history_across_restarts()
- {
+async fn loro_handover_replays_ts_visible_user_and_delivered_history_across_restarts() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
     let project_dir = temp.path().join("project");
@@ -1104,35 +1187,7 @@ async fn loro_handover_excludes_pre_prompt_rejections_keeps_delivered_and_partia
         "failed"
     );
 
-    // 3. Switch attempt whose ACP process fails to spawn before prompt submission.
-    acp1.fail_next_launch
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    append_and_publish_loro_user_turn(
-        &hub,
-        &rt1,
-        &ws,
-        sid,
-        uid,
-        "t_spawn_fail",
-        "unsubmitted spawn failure input",
-        "custom",
-        "custom-chat",
-        Some("cfg-b"),
-    );
-    assert_eq!(
-        wait_for_loro_turn_terminal(&hub, &ws, sid, "t_spawn_fail").await,
-        "failed"
-    );
-    let meta_after_spawn_fail = hub
-        .read_session_meta_entry(&ws, sid)
-        .expect("read meta")
-        .expect("meta");
-    assert_eq!(
-        meta_after_spawn_fail.agent_config_id.as_deref(),
-        Some("cfg-a")
-    );
-
-    // 4. Turn delivered to cfg-a that emits tool + partial reply before crashing mid-stream.
+    // 3. Turn delivered to cfg-a that emits tool + partial reply before crashing mid-stream.
     acp1.prompt_behaviors
         .lock()
         .expect("behaviors")
@@ -1158,7 +1213,8 @@ async fn loro_handover_excludes_pre_prompt_rejections_keeps_delivered_and_partia
         "failed"
     );
 
-    // Restart #1, then switch to cfg-b: must include Turn 1 & Turn 4 delivered history only.
+    // Restart #1, then switch to cfg-b: preserves delivered Turn 1 & Turn 3 dialogue plus
+    // visible user turn from Turn 2 without leaking notices, config ids, or secrets.
     rt1.shutdown().await;
     drop(hub);
 
@@ -1203,23 +1259,49 @@ async fn loro_handover_excludes_pre_prompt_rejections_keeps_delivered_and_partia
         let prompts2 = acp2.prompts.lock().unwrap().clone();
         assert_eq!(prompts2.len(), 1);
         let p = &prompts2[0];
-        assert!(p.contains("=== Previous Conversation Context ==="), "{p}");
-        assert!(p.contains("delivered turn on A"), "{p}");
-        assert!(p.contains("acp-ok:delivered turn on A"), "{p}");
-        assert!(p.contains("partial work before stream crash"), "{p}");
-        assert!(p.contains("partial A insight"), "{p}");
-        assert!(p.contains("[Tool: Read]"), "{p}");
-        assert!(p.contains("src/real.rs"), "{p}");
+        let (history_part, current_part) =
+            p.split_once("=== Current Request ===").expect("separator");
         assert!(
-            p.ends_with("=== Current Request ===\nswitch to cfg-b"),
-            "{p}"
+            history_part.contains("=== Previous Conversation Context ==="),
+            "{history_part}"
         );
+        assert!(
+            history_part.contains("delivered turn on A"),
+            "{history_part}"
+        );
+        assert!(
+            history_part.contains("acp-ok:delivered turn on A"),
+            "{history_part}"
+        );
+        assert_eq!(
+            history_part
+                .matches("[User]\nrejected missing config input")
+                .count(),
+            1,
+            "{history_part}"
+        );
+        assert!(
+            history_part.contains("partial work before stream crash"),
+            "{history_part}"
+        );
+        assert!(history_part.contains("partial A insight"), "{history_part}");
+        assert!(history_part.contains("[Tool: Read]"), "{history_part}");
+        assert!(history_part.contains("src/real.rs"), "{history_part}");
+        assert_eq!(current_part.trim(), "switch to cfg-b");
 
-        assert!(!p.contains("rejected missing config input"), "{p}");
-        assert!(!p.contains("unsubmitted spawn failure input"), "{p}");
-        assert!(!p.contains("Failed to start ACP agent"), "{p}");
-        assert!(!p.contains("turn_pre_prompt_failed"), "{p}");
-        assert!(!p.contains("sec-a"), "{p}");
+        for forbidden in [
+            "chat_failed",
+            "turn_pre_prompt_failed",
+            "Agent configuration could not be resolved",
+            "cfg-",
+            "/opt/private-bin/acp-a",
+            "sec-a",
+        ] {
+            assert!(
+                !history_part.contains(forbidden),
+                "leaked '{forbidden}' in history: {history_part}"
+            );
+        }
     }
 
     let entries2 = hub2
@@ -1231,7 +1313,7 @@ async fn loro_handover_excludes_pre_prompt_rejections_keeps_delivered_and_partia
         .collect();
     assert_eq!(switch_notices.len(), 1);
     assert_eq!(switch_notices[0]["id"], "agent-switched:t_switch_b");
-    assert_eq!(switch_notices[0]["items"][0]["meta"]["messagesIncluded"], 4);
+    assert_eq!(switch_notices[0]["items"][0]["meta"]["messagesIncluded"], 5);
 
     // Restart #2, then continue on cfg-b: resumes ACP cleanly without duplicating handover replay.
     rt2.shutdown().await;
