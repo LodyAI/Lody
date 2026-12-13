@@ -6,8 +6,8 @@ mod connected_interop {
     use lody_backend::{ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver};
     use lody_client::{
         BlindE2eeBackendFactory, ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply,
-        ClientStartConfig, KekCustodyPort, LodyClientPort, LodyClientRuntime,
-        LoroE2eeRuntimeEngine,
+        ClientStartConfig, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, KekCustodyPort,
+        LodyClientPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
     };
     use lody_core::{
         BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId, ServerProfile,
@@ -16,8 +16,8 @@ mod connected_interop {
     use lody_engine::LoroEngineHub;
     use lody_env::E2eeInteropTestEnv;
     use lody_ports::{
-        CapabilitySet, ClockPort, DataPlaneSyncPort, MachineId, PlatformCapability, PortResult,
-        SessionId, TurnId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+        CapabilitySet, ClockPort, DataPlaneSyncPort, MachineId, PlatformCapability, PortErrorKind,
+        PortResult, SessionId, TurnId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
     };
     use loro_e2ee::loro_e2ee_core::ProtocolProfile;
     use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
@@ -2319,6 +2319,179 @@ mod connected_interop {
         ensure!(
             unique_creds.len() >= 2,
             "TS and Rust devices must mint encrypted content tokens with distinct device credentials"
+        );
+
+        // 5. Personal device revocation (TS revokes Rust): verify TS rotation and Rust fail-closed refusal.
+        Box::pin(verify_ts_revokes_rust_device(
+            ts_peer,
+            rust_runtime,
+            cloud,
+            expected,
+            &rust_device_id,
+            rust_session_id,
+        ))
+        .await?;
+
+        Ok(())
+    }
+
+    async fn verify_ts_revokes_rust_device(
+        ts_peer: &mut TsPeerClient,
+        rust_runtime: &Arc<LodyClientRuntime>,
+        cloud: &InteropCloudContext<'_>,
+        expected: &InteropExpectedIdentity<'_>,
+        rust_device_id: &str,
+        rust_session_id: &str,
+    ) -> Result<(), String> {
+        let ws = WorkspaceId(cloud.workspace_id.to_string());
+        let pre_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status before TS revocation: {e}"))?;
+        ensure!(
+            pre_status["phase"] == "unlocked"
+                && pre_status["revoked"] == false
+                && pre_status["pendingWipe"] == false
+                && pre_status["canSealWrites"] == true
+                && pre_status["sealEpoch"] == 0
+                && pre_status["installedEpochs"] == json!([0]),
+            "unexpected pre-revocation Rust status: {pre_status}"
+        );
+        let (pre_ledger_len, pre_token_calls) = {
+            let g = cloud.cloud_state.lock().await;
+            let len = g
+                .workspaces
+                .get(cloud.workspace_id)
+                .map_or(0, |w| w.records.len());
+            (len, g.content_token_calls.len())
+        };
+        ensure!(
+            pre_ledger_len >= 2,
+            "expected at least 2 ledger records before revocation, got {pre_ledger_len}"
+        );
+
+        let revoke_reply = ts_peer
+            .call(
+                "revoke_device",
+                json!({
+                    "workspaceId": cloud.workspace_id,
+                    "targetDeviceId": rust_device_id,
+                }),
+            )
+            .await?;
+        let before_records = revoke_reply["beforeRecordCount"].as_u64().unwrap_or(0);
+        let after_records = revoke_reply["afterRecordCount"].as_u64().unwrap_or(0);
+        ensure!(
+            revoke_reply["beforeEpoch"] == 0
+                && revoke_reply["afterEpoch"] == 1
+                && after_records > before_records
+                && revoke_reply["afterDeviceIds"] == json!([expected.ts_device_id]),
+            "TS revoke_device must advance epoch 0->1 and leave only TS device active: {revoke_reply}"
+        );
+        let post_revoke_ledger_len = {
+            let g = cloud.cloud_state.lock().await;
+            g.workspaces
+                .get(cloud.workspace_id)
+                .map_or(0, |w| w.records.len())
+        };
+        ensure!(
+            post_revoke_ledger_len > pre_ledger_len,
+            "loopback ledger must advance after TS revocation (before={pre_ledger_len}, after={post_revoke_ledger_len})"
+        );
+
+        // Simulated cloud only validates client-side revocation here (it does not invalidate
+        // server-side credentials), so refusals below verify Rust client ledger replay & wipe.
+        let sync_ledger_err = match exec_e2ee(rust_runtime, &ws, "sync_ledger", json!({})).await {
+            Ok(unexpected) => {
+                return Err(format!(
+                    "revoked Rust sync_ledger must fail closed, got Ok({unexpected})"
+                ));
+            }
+            Err(err) => err,
+        };
+        let expected_pending_wipe = format!("{E2EE_REASON_PENDING_WIPE}device_revoked");
+        let expected_revoked = format!("{E2EE_REASON_REVOKED}device_revoked");
+        ensure!(
+            sync_ledger_err.kind == PortErrorKind::Forbidden
+                && sync_ledger_err.message == expected_pending_wipe,
+            "revoked Rust sync_ledger must fail with Forbidden('{expected_pending_wipe}'), got {:?}: {}",
+            sync_ledger_err.kind,
+            sync_ledger_err.message
+        );
+
+        let post_status = exec_e2ee(rust_runtime, &ws, "status", json!({}))
+            .await
+            .map_err(|e| format!("status after TS revocation: {e}"))?;
+        let revoked_or_pending_wipe = (post_status["phase"] == "revoked"
+            && post_status["pendingWipe"] == false)
+            || (post_status["phase"] == "pending_wipe" && post_status["pendingWipe"] == true);
+        ensure!(
+            revoked_or_pending_wipe
+                && post_status["revoked"] == true
+                && post_status["wipeReason"] == "device_revoked"
+                && post_status["canSealWrites"] == false
+                && post_status["sealingHeld"] == true
+                && post_status["receivingHeld"] == true
+                && post_status["sealEpoch"].is_null()
+                && post_status["installedEpochs"] == json!([]),
+            "unexpected Rust status after revocation sync_ledger: {post_status}"
+        );
+
+        // Reuse previously succeeding Session.send_message & Workspace.sync paths and assert
+        // exact revocation refusal codes rather than generic network/transport errors.
+        let revoked_send_err = match rust_runtime
+            .execute(ClientCommand::Session {
+                action: "send_message".to_string(),
+                workspace_id: ws.clone(),
+                session_id: Some(SessionId(rust_session_id.to_string())),
+                turn_id: Some(TurnId("u_rs_revoked_after_1".to_string())),
+                payload: json!({ "prompt": "encrypted-msg-after-revocation-must-fail" }),
+            })
+            .await
+        {
+            Ok(unexpected) => {
+                return Err(format!(
+                    "revoked Rust Session.send_message must fail closed, got {unexpected:?}"
+                ));
+            }
+            Err(err) => err,
+        };
+        ensure!(
+            revoked_send_err.kind == PortErrorKind::Forbidden
+                && (revoked_send_err.message == expected_revoked
+                    || revoked_send_err.message == expected_pending_wipe),
+            "revoked Rust Session.send_message must fail with Forbidden revocation reason, got {:?}: {}",
+            revoked_send_err.kind,
+            revoked_send_err.message
+        );
+
+        let revoked_sync_err = match rust_runtime
+            .execute(ClientCommand::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(ws),
+                payload: json!({}),
+            })
+            .await
+        {
+            Ok(unexpected) => {
+                return Err(format!(
+                    "revoked Rust Workspace.sync must fail closed, got {unexpected:?}"
+                ));
+            }
+            Err(err) => err,
+        };
+        ensure!(
+            revoked_sync_err.kind == PortErrorKind::Forbidden
+                && (revoked_sync_err.message == expected_revoked
+                    || revoked_sync_err.message == expected_pending_wipe),
+            "revoked Rust Workspace.sync must fail with Forbidden revocation reason, got {:?}: {}",
+            revoked_sync_err.kind,
+            revoked_sync_err.message
+        );
+
+        let post_token_calls = cloud.cloud_state.lock().await.content_token_calls.len();
+        ensure!(
+            post_token_calls == pre_token_calls,
+            "revoked Rust device must not request new content tokens after revocation (before={pre_token_calls}, after={post_token_calls})"
         );
 
         Ok(())

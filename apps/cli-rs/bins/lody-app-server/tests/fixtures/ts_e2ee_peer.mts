@@ -218,6 +218,7 @@ const {
   verifyLedger,
   hashRecordBytes,
   deviceIdHex,
+  transportKeyHex,
 } = e2eeCoreProto;
 const {
   CLIENT_IDENTITY_PURPOSES,
@@ -468,6 +469,7 @@ interface State {
     close: (...args: unknown[]) => Promise<void>;
     refresh: (...args: unknown[]) => Promise<unknown>;
     ledgerView: (id: string) => Promise<{ status: unknown; recordsHex: string[] }>;
+    revokeDeviceAndRotate: (id: string, transportKeyHex: string) => Promise<void>;
     contentStreamsToken: (id: string, rejected?: string) => Promise<{
       token: string;
       bucketId: string;
@@ -1443,10 +1445,10 @@ async function handleApprovePairing(params: { pairingCode: string; workspaceId: 
   }
 }
 
-async function handleVerifyLedger(params: { workspaceId: string; expectedRustDeviceId: string }) {
+async function verifyWorkspaceLedger(workspaceId: string) {
   if (!state.runtime) throw new Error('peer not initialized');
-  await state.runtime.refresh(params.workspaceId);
-  const lv = await state.runtime.ledgerView(params.workspaceId);
+  await state.runtime.refresh(workspaceId);
+  const lv = await state.runtime.ledgerView(workspaceId);
   const genesis = Result.getOrThrow(Bytes.genesisHash(unhex(state.genesisHash)));
   const records = lv.recordsHex.map(unhex);
   const view = Result.getOrThrow(
@@ -1456,7 +1458,19 @@ async function handleVerifyLedger(params: { workspaceId: string; expectedRustDev
       checkpoint: { head: hashRecordBytes(records.at(-1)!), length: records.length },
     })
   );
-  const activeDeviceIds = [...view.inspectState().devices.values()].map((d: { deviceId: unknown }) =>
+  return {
+    records,
+    view,
+    inspected: view.inspectState() as {
+      epoch: { number: number };
+      devices: { values(): Iterable<{ deviceId: unknown }> };
+    },
+  };
+}
+
+async function handleVerifyLedger(params: { workspaceId: string; expectedRustDeviceId: string }) {
+  const { records, inspected } = await verifyWorkspaceLedger(params.workspaceId);
+  const activeDeviceIds = [...inspected.devices.values()].map((d: { deviceId: unknown }) =>
     deviceIdHex(d.deviceId)
   );
   if (!activeDeviceIds.includes(state.tsDeviceId)) {
@@ -1468,6 +1482,58 @@ async function handleVerifyLedger(params: { workspaceId: string; expectedRustDev
   return {
     recordCount: records.length,
     activeDeviceIds,
+  };
+}
+
+async function handleRevokeDevice(params: { workspaceId: string; targetDeviceId: string }) {
+  if (!state.runtime) throw new Error('peer not initialized');
+  const before = await verifyWorkspaceLedger(params.workspaceId);
+  const beforeEpoch = before.inspected.epoch.number;
+  if (beforeEpoch !== 0) {
+    throw new Error(`expected epoch 0 before TS device revocation, got ${beforeEpoch}`);
+  }
+  const beforeDevices = [...before.inspected.devices.values()];
+  const beforeDeviceIds = beforeDevices.map((d) => deviceIdHex(d.deviceId));
+  const target = beforeDevices.find((d) => deviceIdHex(d.deviceId) === params.targetDeviceId);
+  if (!target) {
+    throw new Error(
+      `target Rust device ${params.targetDeviceId} missing from active ledger before revocation`
+    );
+  }
+  const targetTransportKey = transportKeyHex(target);
+  await state.runtime.revokeDeviceAndRotate(params.workspaceId, targetTransportKey);
+  await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
+
+  const after = await verifyWorkspaceLedger(params.workspaceId);
+  const afterEpoch = after.inspected.epoch.number;
+  const afterDeviceIds = [...after.inspected.devices.values()].map((d) => deviceIdHex(d.deviceId));
+  if (afterEpoch !== beforeEpoch + 1 || afterEpoch !== 1) {
+    throw new Error(
+      `expected TS ledger epoch to advance from 0 to 1 after revocation, got ${beforeEpoch} -> ${afterEpoch}`
+    );
+  }
+  if (afterDeviceIds.length !== 1 || afterDeviceIds[0] !== state.tsDeviceId) {
+    throw new Error(
+      `expected TS verified active devices to contain only TS device ${state.tsDeviceId}, got ${JSON.stringify(afterDeviceIds)}`
+    );
+  }
+  if (afterDeviceIds.includes(params.targetDeviceId)) {
+    throw new Error(
+      `revoked Rust device ${params.targetDeviceId} remained active in TS verified ledger`
+    );
+  }
+  if (after.records.length <= before.records.length) {
+    throw new Error(
+      `expected revocation to append to ledger (before=${before.records.length}, after=${after.records.length})`
+    );
+  }
+  return {
+    beforeEpoch,
+    afterEpoch,
+    beforeRecordCount: before.records.length,
+    afterRecordCount: after.records.length,
+    beforeDeviceIds,
+    afterDeviceIds,
   };
 }
 
@@ -1659,6 +1725,8 @@ try {
         result = await handleApprovePairing(req.params as Parameters<typeof handleApprovePairing>[0]);
       else if (req.op === 'verify_ledger')
         result = await handleVerifyLedger(req.params as Parameters<typeof handleVerifyLedger>[0]);
+      else if (req.op === 'revoke_device')
+        result = await handleRevokeDevice(req.params as Parameters<typeof handleRevokeDevice>[0]);
       else if (req.op === 'publish_doc')
         result = await handlePublishDoc(req.params as Parameters<typeof handlePublishDoc>[0]);
       else if (req.op === 'verify_rust_writeback')
