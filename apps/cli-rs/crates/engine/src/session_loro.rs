@@ -11,7 +11,7 @@ use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrC
 use loro_repo_engine::{ClientRequest, RepoError, RoomKey, RoomKind, RoostWriteOp, RpcResult};
 use loro_repo_types::RoostQuery;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
@@ -713,6 +713,379 @@ pub(crate) fn roost_read_raw_entry_records(
             entry: s.entry,
         })
         .collect())
+}
+
+pub(crate) enum RoostExportRead {
+    Entries(Vec<Value>),
+    Gap { reason: String },
+}
+
+enum RoostExportQueryError {
+    RoomNotFound,
+    InvalidInput(String),
+    Reason(String),
+}
+
+impl RoostExportQueryError {
+    fn into_reason(self, not_found_reason: &str) -> String {
+        match self {
+            Self::RoomNotFound => not_found_reason.to_string(),
+            Self::InvalidInput(msg) | Self::Reason(msg) => msg,
+        }
+    }
+}
+
+fn roost_export_query(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    query: RoostQuery,
+) -> Result<Value, RoostExportQueryError> {
+    match hub.engine().execute(ClientRequest::RoostRead {
+        namespace: workspace_id.0.clone(),
+        room: room.clone(),
+        query,
+    }) {
+        Ok(RpcResult::DocSnapshot { value, .. }) => {
+            let val = wire_to_value(&value)
+                .map_err(|e| RoostExportQueryError::Reason(e.message().to_string()))?;
+            Ok(val.get("data").cloned().unwrap_or(val))
+        }
+        Ok(_) => Err(RoostExportQueryError::Reason(
+            "unexpected rpc result while reading Roost stream".to_string(),
+        )),
+        Err(RepoError::RoomNotFound(_)) => Err(RoostExportQueryError::RoomNotFound),
+        Err(err) => {
+            let mapped = map_v2_err(err);
+            if mapped.kind == PortErrorKind::InvalidInput {
+                Err(RoostExportQueryError::InvalidInput(
+                    mapped.message().to_string(),
+                ))
+            } else {
+                Err(RoostExportQueryError::Reason(mapped.message().to_string()))
+            }
+        }
+    }
+}
+
+fn read_roost_export_cursor(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> Result<String, RoostExportQueryError> {
+    let data = roost_export_query(hub, workspace_id, room, RoostQuery::Changes)?;
+    let Some(cursor) = data.get("cursor").and_then(Value::as_str) else {
+        return Err(RoostExportQueryError::Reason(
+            "Malformed Roost changes response missing cursor".to_string(),
+        ));
+    };
+    if cursor.is_empty() {
+        return Err(RoostExportQueryError::Reason(
+            "Malformed Roost changes response with empty cursor".to_string(),
+        ));
+    }
+    Ok(cursor.to_string())
+}
+
+fn verify_empty_roost_stream_has_no_pending_or_rejected_events(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+) -> Result<(), String> {
+    let mut after = "0".to_string();
+    loop {
+        let data = roost_export_query(
+            hub,
+            workspace_id,
+            room,
+            RoostQuery::Events {
+                after: after.clone(),
+                limit: ROOST_READ_PAGE_LIMIT,
+            },
+        )
+        .map_err(|e| e.into_reason("Roost conversation stream became unavailable"))?;
+        let Some(events) = data.get("events").and_then(Value::as_array) else {
+            return Err("Malformed Roost events response".to_string());
+        };
+        for ev in events {
+            let kind = ev.pointer("/change/kind").and_then(Value::as_str);
+            if !matches!(kind, Some("index_changed")) {
+                return Err(
+                    "Roost stream has events or rejected writes without complete turn headers"
+                        .to_string(),
+                );
+            }
+        }
+        if data.get("has_more").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        let Some(next) = data
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != after.as_str())
+        else {
+            return Err("Roost events pagination stalled without advancing cursor".to_string());
+        };
+        after = next.to_string();
+    }
+}
+
+pub(crate) fn extract_roost_export_entry(expected_id: &str, item: &Value) -> Result<Value, String> {
+    let status = item.get("status").and_then(Value::as_str);
+    if status != Some("found") {
+        return Err(format!(
+            "Roost turn {expected_id} is {} and cannot be exported completely",
+            status.unwrap_or("malformed")
+        ));
+    }
+    let Some(turn) = item.get("turn").filter(|t| t.is_object()) else {
+        return Err(format!("Roost turn {expected_id} is missing turn payload"));
+    };
+    if turn.get("turn_id").and_then(Value::as_str) != Some(expected_id) {
+        return Err(format!("Roost turn response id mismatch for {expected_id}"));
+    }
+    let parsed_content;
+    let content = if let Some(raw_json_val) = turn.get("content_json") {
+        let Some(raw_json) = raw_json_val.as_str() else {
+            return Err(format!(
+                "Roost turn {expected_id} has non-string content_json"
+            ));
+        };
+        parsed_content = serde_json::from_str::<Value>(raw_json)
+            .map_err(|e| format!("Roost turn {expected_id} has corrupted content_json: {e}"))?;
+        &parsed_content
+    } else if let Some(direct) = turn.get("content") {
+        direct
+    } else {
+        return Err(format!("Roost turn {expected_id} is missing content"));
+    };
+
+    let entry = if let Some(raw_entry) = content.get("rawEntry") {
+        if !raw_entry.is_object() {
+            return Err(format!("Roost turn {expected_id} has non-object rawEntry"));
+        }
+        raw_entry.clone()
+    } else if content.get("lodyHistory").is_some() {
+        return Err(format!(
+            "Roost turn {expected_id} uses lodyHistory envelope which cannot be projected by Rust export"
+        ));
+    } else if content.is_object()
+        && ((content.get("id").is_some() && content.get("role").is_some())
+            || content.get("lodyTurnId").is_some())
+    {
+        content.clone()
+    } else {
+        return Err(format!(
+            "Roost turn {expected_id} has unrecognized content payload"
+        ));
+    };
+
+    let has_business_id = entry
+        .get("id")
+        .or_else(|| entry.get("lodyTurnId"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_business_id {
+        return Err(format!(
+            "Roost turn {expected_id} entry is missing a non-empty id"
+        ));
+    }
+    if let Some(role_val) = entry.get("role")
+        && !matches!(role_val.as_str(), Some("user" | "assistant" | "system"))
+    {
+        return Err(format!("Roost turn {expected_id} entry has invalid role"));
+    }
+    Ok(entry)
+}
+
+fn read_roost_export_turn_batch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_ids: &[String],
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    if turn_ids.is_empty() {
+        return Ok(());
+    }
+    let snapshot = match roost_export_query(
+        hub,
+        workspace_id,
+        room,
+        RoostQuery::Turns {
+            turn_ids: turn_ids.to_vec(),
+        },
+    ) {
+        Ok(v) => v,
+        Err(RoostExportQueryError::InvalidInput(_)) if turn_ids.len() > 1 => {
+            let mid = turn_ids.len() / 2;
+            read_roost_export_turn_batch(hub, workspace_id, room, &turn_ids[..mid], out)?;
+            read_roost_export_turn_batch(hub, workspace_id, room, &turn_ids[mid..], out)?;
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(err.into_reason("Roost conversation stream became unavailable"));
+        }
+    };
+    let Some(items) = snapshot.get("turns").and_then(Value::as_array) else {
+        return Err("Malformed Roost turns response".to_string());
+    };
+    if items.len() != turn_ids.len() {
+        return Err(format!(
+            "Roost turns response length mismatch: expected {}, got {}",
+            turn_ids.len(),
+            items.len()
+        ));
+    }
+    for (expected_id, item) in turn_ids.iter().zip(items.iter()) {
+        out.push(extract_roost_export_entry(expected_id, item)?);
+    }
+    Ok(())
+}
+
+pub(crate) fn roost_export_visible_entries(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> RoostExportRead {
+    const MAX_ATTEMPTS: usize = 3;
+    let room = RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"));
+
+    for attempt in 0..MAX_ATTEMPTS {
+        let cursor_before = match read_roost_export_cursor(hub, workspace_id, &room) {
+            Ok(cursor) => cursor,
+            Err(err) => {
+                return RoostExportRead::Gap {
+                    reason: err.into_reason("Roost conversation stream does not exist"),
+                };
+            }
+        };
+
+        let mut before: Option<String> = None;
+        let mut turn_ids: Vec<String> = Vec::new();
+        let mut seen_turn_ids: HashSet<String> = HashSet::new();
+
+        loop {
+            let snapshot = match roost_export_query(
+                hub,
+                workspace_id,
+                &room,
+                RoostQuery::Headers {
+                    before: before.clone(),
+                    after: None,
+                    limit: ROOST_READ_PAGE_LIMIT,
+                },
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let not_found_msg = if before.is_none() {
+                        "Roost conversation stream does not exist"
+                    } else {
+                        "Roost conversation stream became unavailable while paging headers"
+                    };
+                    return RoostExportRead::Gap {
+                        reason: err.into_reason(not_found_msg),
+                    };
+                }
+            };
+            let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
+                return RoostExportRead::Gap {
+                    reason: "Malformed Roost headers response".to_string(),
+                };
+            };
+            if headers.is_empty() {
+                if before.is_none()
+                    && cursor_before != "0"
+                    && let Err(reason) = verify_empty_roost_stream_has_no_pending_or_rejected_events(
+                        hub,
+                        workspace_id,
+                        &room,
+                    )
+                {
+                    return RoostExportRead::Gap { reason };
+                }
+                break;
+            }
+            let mut last_id: Option<String> = None;
+            for item in headers {
+                let status = item.get("status").and_then(Value::as_str);
+                if status != Some("found") {
+                    return RoostExportRead::Gap {
+                        reason: format!(
+                            "Roost turn header is unavailable or incomplete (status: {})",
+                            status.unwrap_or("malformed")
+                        ),
+                    };
+                }
+                let Some(turn_id) = item
+                    .get("header")
+                    .and_then(|h| h.get("turn_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return RoostExportRead::Gap {
+                        reason: "Malformed Roost turn header missing turn_id".to_string(),
+                    };
+                };
+                if !seen_turn_ids.insert(turn_id.to_string()) {
+                    return RoostExportRead::Gap {
+                        reason: format!(
+                            "Duplicate Roost turn header encountered while paging ({turn_id})"
+                        ),
+                    };
+                }
+                last_id = Some(turn_id.to_string());
+                turn_ids.push(turn_id.to_string());
+            }
+            if headers.len() < ROOST_READ_PAGE_LIMIT {
+                break;
+            }
+            match last_id {
+                Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
+                    before = Some(next_before);
+                }
+                _ => {
+                    return RoostExportRead::Gap {
+                        reason: "Roost header pagination stalled without advancing cursor"
+                            .to_string(),
+                    };
+                }
+            }
+        }
+
+        let mut entries = Vec::with_capacity(turn_ids.len());
+        if !turn_ids.is_empty() {
+            turn_ids.reverse();
+            for chunk in turn_ids.chunks(ROOST_READ_PAGE_LIMIT) {
+                if let Err(reason) =
+                    read_roost_export_turn_batch(hub, workspace_id, &room, chunk, &mut entries)
+                {
+                    return RoostExportRead::Gap { reason };
+                }
+            }
+        }
+
+        match read_roost_export_cursor(hub, workspace_id, &room) {
+            Ok(cursor_after) if cursor_after == cursor_before => {
+                return RoostExportRead::Entries(entries);
+            }
+            Ok(_) if attempt + 1 < MAX_ATTEMPTS => continue,
+            Ok(_) => {
+                return RoostExportRead::Gap {
+                    reason: "Roost conversation changed concurrently while exporting".to_string(),
+                };
+            }
+            Err(err) => {
+                return RoostExportRead::Gap {
+                    reason: err.into_reason("Roost conversation stream became unavailable"),
+                };
+            }
+        }
+    }
+
+    RoostExportRead::Gap {
+        reason: "Roost conversation changed concurrently while exporting".to_string(),
+    }
 }
 
 fn roost_append_raw_entry_with_seal(
