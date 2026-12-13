@@ -11,7 +11,8 @@ use crate::convex_client::{
 };
 use crate::loro_streams::{
     SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url,
-    meta_stream_url, presence_stream_url, session_doc_stream_url,
+    meta_stream_url, presence_stream_url, schedule_doc_stream_url, schedule_registry_stream_url,
+    session_doc_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
@@ -82,6 +83,8 @@ fn room_backoff_label(room: &DataPlaneRoom) -> String {
     }
 }
 
+type RoomSyncGenerationMap = Mutex<BTreeMap<(String, DataPlaneRoom), (u64, u64)>>;
+
 struct CloudCoordinator {
     ctx: RemoteSyncContext,
     convex: Arc<ConvexAsyncClient>,
@@ -95,6 +98,7 @@ struct CloudCoordinator {
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_schedules: Mutex<BTreeSet<(String, String)>>,
+    room_sync_generations: RoomSyncGenerationMap,
     session_watchers: Mutex<BTreeMap<(String, String), Arc<SessionWatcherState>>>,
     pending_offline_rooms: Mutex<BTreeMap<String, Vec<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
@@ -112,6 +116,77 @@ impl WorkspaceTokenRefresher for CloudCoordinator {
 }
 
 impl CloudCoordinator {
+    pub(super) fn start_remote_room_sync_generation(
+        &self,
+        link: &WorkspaceCloudLink,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+    ) -> Option<u64> {
+        let mut guard = self.room_sync_generations.lock();
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return None;
+        }
+        match self
+            .ctx
+            .sync_port
+            .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.to_string()), room)
+        {
+            Ok(gen_token) => {
+                guard.insert(
+                    (workspace_id.to_string(), room.clone()),
+                    (link.link_id, gen_token),
+                );
+                Some(gen_token)
+            }
+            Err(err) => {
+                Err::<(), _>(err).log_debug_if_err("cloud_bridge.begin_room_sync_gen");
+                Some(0)
+            }
+        }
+    }
+
+    pub(super) fn advance_remote_room_sync_generation(
+        &self,
+        link: &WorkspaceCloudLink,
+        stream_cancel: &CancellationToken,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+        expected_gen: u64,
+    ) -> Option<u64> {
+        let mut guard = self.room_sync_generations.lock();
+        if stream_cancel.is_cancelled() || link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return None;
+        }
+        let key = (workspace_id.to_string(), room.clone());
+        if guard.get(&key).copied() != Some((link.link_id, expected_gen)) {
+            return None;
+        }
+        match self
+            .ctx
+            .sync_port
+            .remote_room_connection_sync_status(&WorkspaceId(workspace_id.to_string()), room)
+        {
+            Ok(
+                lody_ports::RemoteRoomConnectionSyncStatus::Syncing { generation }
+                | lody_ports::RemoteRoomConnectionSyncStatus::Synced { generation },
+            ) if generation != expected_gen => {
+                return None;
+            }
+            _ => {}
+        }
+        match self
+            .ctx
+            .sync_port
+            .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.to_string()), room)
+        {
+            Ok(next_gen) => {
+                guard.insert(key, (link.link_id, next_gen));
+                Some(next_gen)
+            }
+            Err(_) => Some(expected_gen),
+        }
+    }
+
     fn is_transient_session_bootstrap_error(err: &PortError) -> bool {
         err.disposition.is_retryable()
             || matches!(
@@ -177,10 +252,14 @@ impl CloudCoordinator {
             link.shutdown();
         }
         self.roost.remove_workspace(workspace_id);
-        self.ctx
-            .sync_port
-            .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
-            .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
+        {
+            let mut gens = self.room_sync_generations.lock();
+            gens.retain(|(ws, _), _| ws != workspace_id);
+            self.ctx
+                .sync_port
+                .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
+                .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
+        }
         self.sync_machines.lock().remove(workspace_id);
         self.rooms.lock().retain(|(ws, _), _| ws != workspace_id);
         self.synced_schedules
@@ -1006,6 +1085,7 @@ impl CloudCoordinator {
                 let room_cb = room.clone();
                 let entry_cb = Arc::clone(&entry);
                 let link_cb = Arc::clone(&link);
+                let stream_cancel_cb = stream_cancel.clone();
                 let import_failed_cb = Arc::clone(&import_failed);
                 let caught_up_cb = Arc::clone(&caught_up);
 
@@ -1026,6 +1106,7 @@ impl CloudCoordinator {
                             let room_cb = room_cb.clone();
                             let entry_cb = Arc::clone(&entry_cb);
                             let link_cb = Arc::clone(&link_cb);
+                            let stream_cancel_cb = stream_cancel_cb.clone();
                             let import_failed_cb = Arc::clone(&import_failed_cb);
                             let caught_up_cb = Arc::clone(&caught_up_cb);
                             async move {
@@ -1038,6 +1119,9 @@ impl CloudCoordinator {
                                         }
                                         if val.get("upToDate").and_then(Value::as_bool)
                                             == Some(true)
+                                            && !stream_cancel_cb.is_cancelled()
+                                            && !link_cb.cancel.is_cancelled()
+                                            && !link_cb.auth.is_revoked()
                                             && let Some(gen_token) = current_sync_gen
                                             && !caught_up_cb.swap(true, Ordering::SeqCst)
                                             && matches!(
@@ -1079,17 +1163,23 @@ impl CloudCoordinator {
                     )
                     .await;
                 offset = next_offset_holder.lock().clone();
-                if sync_gen.is_some()
-                    && let Ok(next_gen) = coord
-                        .ctx
-                        .sync_port
-                        .begin_remote_room_sync_generation(&WorkspaceId(ws.clone()), &room)
+                if stream_cancel.is_cancelled()
+                    || link.cancel.is_cancelled()
+                    || link.auth.is_revoked()
                 {
-                    sync_gen = Some(next_gen);
-                }
-
-                if stream_cancel.is_cancelled() || link.cancel.is_cancelled() {
                     return;
+                }
+                if let Some(expected_gen) = sync_gen {
+                    let Some(next_gen) = coord.advance_remote_room_sync_generation(
+                        &link,
+                        &stream_cancel,
+                        &ws,
+                        &room,
+                        expected_gen,
+                    ) else {
+                        return;
+                    };
+                    sync_gen = Some(next_gen);
                 }
 
                 if matches!(res, Ok(SseOutcome::StreamGone)) {
@@ -2730,6 +2820,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
             session_watchers: Mutex::new(BTreeMap::new()),
             pending_offline_rooms: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
