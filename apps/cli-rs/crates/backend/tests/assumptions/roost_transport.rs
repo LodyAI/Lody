@@ -174,6 +174,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         live_sse_item: Vec<u8>,
         reconnect_extra_item: Vec<u8>,
         send_live_sse_item: AtomicBool,
+        phase2_started: AtomicBool,
         allow_reconnect_sse_tx: watch::Sender<bool>,
     }
 
@@ -413,8 +414,13 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     }
 
     async fn h_mint(State(st): State<Arc<RoostServerState>>) -> Response {
+        let token = if st.phase2_started.load(Ordering::SeqCst) {
+            "tok_roost_2"
+        } else {
+            "tok_roost_1"
+        };
         Json(json!({
-            "token": "tok_roost",
+            "token": token,
             "gatewayBaseUrl": format!("{}/gw", st.origin),
             "expiresIn": 3600
         }))
@@ -439,6 +445,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
 
     async fn h_stream_get(
         State(st): State<Arc<RoostServerState>>,
+        headers: HeaderMap,
         axum::extract::Path(stream_id): axum::extract::Path<String>,
         Query(q): Query<RoostTestStreamQuery>,
     ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
@@ -481,8 +488,12 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         if stream_id == "ws_interop:sh:sess-roost-1" {
             let off = q.offset.unwrap_or_else(|| "-1".to_string());
             if q.live.as_deref() == Some("sse") {
+                let is_handle1_req = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Bearer tok_roost_1");
                 let mut allow_reconnect_rx = st.allow_reconnect_sse_tx.subscribe();
-                if off == "00000000000000000004" && !*allow_reconnect_rx.borrow() {
+                if is_handle1_req && off == "00000000000000000004" {
                     let _ok = allow_reconnect_rx
                         .wait_for(|allowed| *allowed)
                         .await
@@ -517,6 +528,10 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
                     ));
                 }
                 if off == "00000000000000000004" {
+                    let _ok = allow_reconnect_rx
+                        .wait_for(|allowed| *allowed)
+                        .await
+                        .is_ok();
                     let b64 = STANDARD.encode(encode_items(&[st.reconnect_extra_item.clone()]));
                     return Ok((
                         h,
@@ -639,6 +654,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         live_sse_item: b"ts-turn-live".to_vec(),
         reconnect_extra_item: b"ts-turn-reconnect".to_vec(),
         send_live_sse_item: AtomicBool::new(true),
+        phase2_started: AtomicBool::new(false),
         allow_reconnect_sse_tx,
     });
 
@@ -863,6 +879,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     handle.shutdown();
     state.sh_sse_offsets.lock().clear();
     let post_count_before_reconnect = *sh_post_count_rx.borrow();
+    state.phase2_started.store(true, Ordering::SeqCst);
 
     let meta_before_reconnect = *meta_sse_count_rx.borrow();
     let handle2 = bridge
@@ -893,7 +910,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         "reconnect frame must not be imported before handle2 subscribes"
     );
     let sse_before_reconnect = *sh_sse_count_rx.borrow();
-    let _ok = state.allow_reconnect_sse_tx.send(true).is_ok();
+    state.allow_reconnect_sse_tx.send_replace(true);
     handle2.retain_room_observer(
         "ws_interop",
         DataPlaneRoom::RoostStream {
