@@ -110,7 +110,7 @@ pub use operations::{
     OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS,
     OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
-    format_iso_millis,
+    extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
 };
 pub use session_history::{
     SessionHistoryReadResult, SessionHistoryRpcPort, SessionHistorySubscriptionSink,

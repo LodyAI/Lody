@@ -1,6 +1,6 @@
 use super::*;
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService as _, McpCreateRequest,
+    AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
     McpOperationGetRequest, McpOrchestrationOutcome,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
@@ -2007,6 +2007,7 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
         wait: None,
         session_id: None,
         adapter_id: None,
+        source_turn_id: None,
     };
 
     // 1. Standalone remote create whose initial push fails: caller prewrote `latestUserMsgId` and
@@ -2242,4 +2243,620 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
         json!(true)
     );
     runtime2.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
+    struct MultiTurnAcpLauncher {
+        prompt_tx: tokio::sync::watch::Sender<u64>,
+        sinks: Arc<Mutex<Vec<(String, Arc<dyn AcpEventSink>)>>>,
+    }
+
+    struct MultiTurnAcpSession {
+        session_id: String,
+        prompt_tx: tokio::sync::watch::Sender<u64>,
+        sink: Arc<dyn AcpEventSink>,
+    }
+
+    impl AcpSessionPort for MultiTurnAcpSession {
+        fn acp_session_id(&self) -> &str {
+            "acp-multi-turn"
+        }
+        fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+            if self.session_id == "seed-shared" || self.session_id == "seed-owned" {
+                self.prompt_tx.send_modify(|n| *n += 1);
+            }
+            Ok(())
+        }
+        fn steer(&self, _prompt_text: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "cancelled".to_string(),
+            });
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    impl AcpLauncherPort for MultiTurnAcpLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            4
+        }
+        fn launch_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.sinks
+                .lock()
+                .expect("sinks")
+                .push((spec.session_id.0.clone(), Arc::clone(&sink)));
+            Ok(Box::new(MultiTurnAcpSession {
+                session_id: spec.session_id.0.clone(),
+                prompt_tx: self.prompt_tx.clone(),
+                sink,
+            }))
+        }
+    }
+
+    let mid = MachineId("machine-caller".to_string());
+    let ws = WorkspaceId("ws-reuse-identity".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let inbox = Arc::new(ReconcileTestInbox::default());
+    let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
+    let (prompt_tx, mut prompt_rx) = tokio::sync::watch::channel(0u64);
+    let sinks: Arc<Mutex<Vec<(String, Arc<dyn AcpEventSink>)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: PathBuf::from("/tmp/lody-reuse-test"),
+            shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(MultiTurnAcpLauncher {
+                prompt_tx,
+                sinks: Arc::clone(&sinks),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: Some(Arc::new(ReconcileRemoteBackend::new())),
+            clock,
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(20),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    hub.register_local_machine(
+        &ws,
+        &LocalMachineRegistration {
+            machine_id: mid.0.clone(),
+            machine_name: "Caller".to_string(),
+            owner_user_id: "user-1".to_string(),
+            cli_version: "0.0.0-test".to_string(),
+            os: "macos".to_string(),
+        },
+    )
+    .expect("register local");
+    let local_mf = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    hub.flock_put_batch(
+        &ws,
+        &local_mf,
+        &[(
+            &["agentConfig", "cfg-local"],
+            &json!({
+                "id": "cfg-local",
+                "name": "Local Agent",
+                "machineId": mid.0,
+                "cliType": "custom",
+                "agentType": "custom",
+                "enabled": true,
+            }),
+        )],
+    )
+    .expect("seed local cfg");
+
+    // Seed shared (no explicit owner) invoking session + shared target + owned session + owned target.
+    for (sid, owner) in [
+        ("seed-shared", None),
+        ("target-shared", None),
+        ("seed-owned", Some("user-1")),
+        ("target-owned", Some("user-1")),
+    ] {
+        let mut meta = BTreeMap::new();
+        meta.insert("id".to_string(), json!(sid));
+        meta.insert("machineId".to_string(), json!(mid.0));
+        if let Some(uid) = owner {
+            meta.insert("userId".to_string(), json!(uid));
+        }
+        meta.insert("cliType".to_string(), json!("custom"));
+        meta.insert("agentType".to_string(), json!("custom"));
+        meta.insert("agentConfigId".to_string(), json!("cfg-local"));
+        meta.insert("title".to_string(), json!(sid));
+        meta.insert("historyBackend".to_string(), json!("loro"));
+        hub.create_loro_session_meta(&ws, sid, &meta)
+            .expect("seed session meta");
+    }
+
+    let activate = |sid: &str, tid: &str, uid: Option<&str>| {
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: uid.map(|u| UserId(u.to_string())),
+        };
+        let ws = ws.clone();
+        let sid = SessionId(sid.to_string());
+        let tid = TurnId(tid.to_string());
+        let rt = &runtime;
+        async move {
+            rt.execute_async(
+                &caller,
+                AppCommand::CreateSession {
+                    workspace_id: ws,
+                    session_id: sid,
+                    turn_id: tid,
+                    local_project_id: None,
+                    base_branch: None,
+                    use_worktree: false,
+                    adapter_id: "multi-turn".to_string(),
+                    custom_acp: None,
+                    mcp_server_ids: Vec::new(),
+                    prompt: "Start parent".to_string(),
+                },
+            )
+            .await
+            .expect("activate session");
+        }
+    };
+
+    activate("seed-shared", "shared-turn-1", None).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 1))
+        .await
+        .expect("shared-turn-1 started");
+    let shared_handle = runtime
+        .session_handle(&ws, &SessionId("seed-shared".to_string()))
+        .expect("seed-shared handle");
+    wait_for_running_or_idle(&shared_handle, true).await;
+
+    activate("seed-owned", "owned-turn-1", Some("user-1")).await;
+    tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 2))
+        .await
+        .expect("owned-turn-1 started");
+    let owned_handle = runtime
+        .session_handle(&ws, &SessionId("seed-owned".to_string()))
+        .expect("seed-owned handle");
+    wait_for_running_or_idle(&owned_handle, true).await;
+
+    let make_create = |sid: &str, op_id: &str, source_turn_id: Option<&str>| McpCreateRequest {
+        workspace_id: ws.clone(),
+        invoking_session_id: SessionId(sid.to_string()),
+        operation_id: Some(op_id.to_string()),
+        prompt: Some("Subtask".to_string()),
+        resume: None,
+        standalone: Some(false),
+        parent_conversation_id: None,
+        use_current_session_as_parent: Some(false),
+        work_context: Some(json!({ "kind": "chat" })),
+        agent_config_id: Some("cfg-local".to_string()),
+        agent_role_id: None,
+        agent_role_machine_id: None,
+        title: None,
+        machine_id: Some(mid.0.clone()),
+        delivery_mode: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: None,
+        mcp_server_ids: None,
+        deadline_seconds: None,
+        attachments: None,
+        items: None,
+        defaults: None,
+        wait: None,
+        session_id: None,
+        adapter_id: None,
+        source_turn_id: source_turn_id.map(ToOwned::to_owned),
+    };
+    let make_chat =
+        |sid: &str, target: &str, op_id: &str, source_turn_id: Option<&str>| McpChatRequest {
+            workspace_id: ws.clone(),
+            invoking_session_id: SessionId(sid.to_string()),
+            session_id: target.to_string(),
+            operation_id: Some(op_id.to_string()),
+            prompt: "Follow up".to_string(),
+            delivery_mode: None,
+            steer_active_turn: None,
+            quotes: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: None,
+            mcp_server_ids: None,
+            deadline_seconds: None,
+            attachments: None,
+            items: None,
+            defaults: None,
+            wait: None,
+            source_turn_id: source_turn_id.map(ToOwned::to_owned),
+        };
+    let agent_for = |sid: &str, uid: &str| VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: SessionId(sid.to_string()),
+        machine_id: mid.clone(),
+        account_id: Some(UserId(uid.to_string())),
+    };
+    let expect_json = |resp: AppResponse| -> Value {
+        match resp {
+            AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => payload,
+            other => panic!("expected Json payload, got {other:?}"),
+        }
+    };
+    let expect_err_code = |resp: AppResponse| -> String {
+        match resp {
+            AppResponse::McpOrchestration(McpOrchestrationOutcome::Error { error }) => error.code,
+            other => panic!("expected Error payload, got {other:?}"),
+        }
+    };
+
+    let shared_u1 = agent_for("seed-shared", "user-1");
+    let shared_u2 = agent_for("seed-shared", "user-2");
+    let owned_u1 = agent_for("seed-owned", "user-1");
+    let owned_u2 = agent_for("seed-owned", "user-2");
+
+    // 1. Live turn `shared-turn-1` creates `op-turn-create` and retries idempotently.
+    let c1 = expect_json(
+        runtime
+            .execute_async(
+                &shared_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-shared", "op-turn-create", None),
+                },
+            )
+            .await
+            .expect("create in turn 1"),
+    );
+    let stored_c1 = inbox.get_op("seed-shared", "op-turn-create");
+    assert_eq!(
+        lody_ports::extract_frozen_source_turn_id(&stored_c1.frozen_config_json).as_deref(),
+        Some("shared-turn-1")
+    );
+    let c1_retry = expect_json(
+        runtime
+            .execute_async(
+                &shared_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-shared", "op-turn-create", None),
+                },
+            )
+            .await
+            .expect("retry create in same turn"),
+    );
+    assert_eq!(
+        c1_retry["items"][0]["target"]["sessionId"],
+        c1["items"][0]["target"]["sessionId"]
+    );
+
+    // 2. Chat in `shared-turn-1` also persists `sourceTurnId` and retries idempotently.
+    let ch1 = expect_json(
+        runtime
+            .execute_async(
+                &shared_u1,
+                AppCommand::McpSessionChat {
+                    req: make_chat("seed-shared", "target-shared", "op-turn-chat", None),
+                },
+            )
+            .await
+            .expect("chat in turn 1"),
+    );
+    let stored_ch1 = inbox.get_op("seed-shared", "op-turn-chat");
+    assert_eq!(
+        lody_ports::extract_frozen_source_turn_id(&stored_ch1.frozen_config_json).as_deref(),
+        Some("shared-turn-1")
+    );
+    let ch1_retry = expect_json(
+        runtime
+            .execute_async(
+                &shared_u1,
+                AppCommand::McpSessionChat {
+                    req: make_chat("seed-shared", "target-shared", "op-turn-chat", None),
+                },
+            )
+            .await
+            .expect("retry chat in same turn"),
+    );
+    assert_eq!(
+        ch1_retry["items"][0]["target"]["userTurnId"],
+        ch1["items"][0]["target"]["userTurnId"]
+    );
+
+    // 3. Advance `seed-shared` to a new live turn `shared-turn-2`: reusing same operationId + params MUST fail.
+    let sink_shared = {
+        let guard = sinks.lock().expect("sinks");
+        guard
+            .iter()
+            .find(|(sid, _)| sid == "seed-shared")
+            .map(|(_, sink)| Arc::clone(sink))
+            .expect("seed-shared sink")
+    };
+    sink_shared.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&shared_handle, false).await;
+    runtime
+        .execute_async(
+            &VerifiedPrincipal::LocalHost {
+                caller_pid: None,
+                account_id: None,
+            },
+            AppCommand::SendChat {
+                workspace_id: ws.clone(),
+                session_id: SessionId("seed-shared".to_string()),
+                turn_id: TurnId("shared-turn-2".to_string()),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "Second turn".to_string(),
+            },
+        )
+        .await
+        .expect("start shared-turn-2");
+    tokio::time::timeout(Duration::from_secs(2), prompt_rx.wait_for(|&n| n >= 3))
+        .await
+        .expect("shared-turn-2 started");
+    wait_for_running_or_idle(&shared_handle, true).await;
+
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u1,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-shared", "op-turn-create", None),
+                    },
+                )
+                .await
+                .expect("create turn-2 reuse check"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u1,
+                    AppCommand::McpSessionChat {
+                        req: make_chat("seed-shared", "target-shared", "op-turn-chat", None),
+                    },
+                )
+                .await
+                .expect("chat turn-2 reuse check"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    // Frozen trusted sourceTurnId overrides live turn when present (same turn succeeds, other turn rejects).
+    let trusted_retry = expect_json(
+        runtime
+            .execute_async(
+                &shared_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-shared", "op-turn-create", Some("shared-turn-1")),
+                },
+            )
+            .await
+            .expect("frozen sourceTurnId retry"),
+    );
+    assert_eq!(
+        trusted_retry["items"][0]["target"]["sessionId"],
+        c1["items"][0]["target"]["sessionId"]
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u1,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-shared", "op-turn-create", Some("shared-turn-3")),
+                    },
+                )
+                .await
+                .expect("mismatched frozen sourceTurnId rejected"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    // 4. Cross-account mismatch on authorized session returns OPERATION_ID_REUSED (not SESSION_PERMISSION_DENIED).
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u2,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-shared", "op-turn-create", Some("shared-turn-1")),
+                    },
+                )
+                .await
+                .expect("cross-account create reuse check"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u2,
+                    AppCommand::McpSessionChat {
+                        req: make_chat(
+                            "seed-shared",
+                            "target-shared",
+                            "op-turn-chat",
+                            Some("shared-turn-1"),
+                        ),
+                    },
+                )
+                .await
+                .expect("cross-account chat reuse check"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    // 5. Real authorization errors still take precedence over OPERATION_ID_REUSED.
+    drop(expect_json(
+        runtime
+            .execute_async(
+                &owned_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-owned", "op-owned-create", None),
+                },
+            )
+            .await
+            .expect("owned create"),
+    ));
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &owned_u2,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-owned", "op-owned-create", Some("owned-turn-1")),
+                    },
+                )
+                .await
+                .expect("unauthorized invoking session rejected first"),
+        ),
+        "SESSION_PERMISSION_DENIED"
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u2,
+                    AppCommand::McpSessionChat {
+                        req: make_chat(
+                            "seed-shared",
+                            "target-owned",
+                            "op-turn-chat",
+                            Some("shared-turn-1"),
+                        ),
+                    },
+                )
+                .await
+                .expect("unauthorized target session rejected first"),
+        ),
+        "SESSION_PERMISSION_DENIED"
+    );
+
+    // 6. Unscoped compatibility & no unstable latestUserMsgId fallback:
+    //    An active session via pre-start pointer (`latestUserMsgId` set, no active turn id) keeps
+    //    `sourceTurnId` absent (`None`), retries idempotently when unscoped, and rejects scoped reuse.
+    let mut unscoped_meta = BTreeMap::new();
+    unscoped_meta.insert("id".to_string(), json!("seed-unscoped"));
+    unscoped_meta.insert("machineId".to_string(), json!(mid.0));
+    unscoped_meta.insert("cliType".to_string(), json!("custom"));
+    unscoped_meta.insert("agentType".to_string(), json!("custom"));
+    unscoped_meta.insert("agentConfigId".to_string(), json!("cfg-local"));
+    unscoped_meta.insert("title".to_string(), json!("Unscoped"));
+    unscoped_meta.insert("historyBackend".to_string(), json!("loro"));
+    unscoped_meta.insert("latestUserMsgId".to_string(), json!("history-turn-99"));
+    unscoped_meta.insert("lastMessageAt".to_string(), json!(1_770_000_000_000i64));
+    unscoped_meta.insert("lastActivityAt".to_string(), json!(1_770_000_000_000i64));
+    hub.create_loro_session_meta(&ws, "seed-unscoped", &unscoped_meta)
+        .expect("seed unscoped session");
+    let unscoped_u1 = agent_for("seed-unscoped", "user-1");
+
+    let u1_created = expect_json(
+        runtime
+            .execute_async(
+                &unscoped_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-unscoped", "op-unscoped-create", None),
+                },
+            )
+            .await
+            .expect("unscoped create succeeds"),
+    );
+    let stored_unscoped = inbox.get_op("seed-unscoped", "op-unscoped-create");
+    assert_eq!(
+        lody_ports::extract_frozen_source_turn_id(&stored_unscoped.frozen_config_json),
+        None,
+        "must not fall back to unstable latestUserMsgId"
+    );
+    let u1_retry = expect_json(
+        runtime
+            .execute_async(
+                &unscoped_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-unscoped", "op-unscoped-create", None),
+                },
+            )
+            .await
+            .expect("unscoped retry remains idempotent"),
+    );
+    assert_eq!(
+        u1_retry["items"][0]["target"]["sessionId"],
+        u1_created["items"][0]["target"]["sessionId"]
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &unscoped_u1,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-unscoped", "op-unscoped-create", Some("turn-1")),
+                    },
+                )
+                .await
+                .expect("scoped caller cannot claim unscoped op"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+    // Scoped op cannot be claimed by an unscoped active caller (`None` vs `Some`).
+    drop(expect_json(
+        runtime
+            .execute_async(
+                &unscoped_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-unscoped", "op-scoped-on-unscoped", Some("turn-1")),
+                },
+            )
+            .await
+            .expect("scoped create"),
+    ));
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &unscoped_u1,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-unscoped", "op-scoped-on-unscoped", None),
+                    },
+                )
+                .await
+                .expect("unscoped caller cannot claim scoped op"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    runtime.shutdown().await;
 }

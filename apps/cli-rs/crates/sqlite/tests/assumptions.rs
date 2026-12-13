@@ -2756,3 +2756,107 @@ fn cancel_operation_for_requester_cancels_active_records_receipt_and_is_idempote
         .unwrap();
     assert_eq!(standalone_inbox_count, 0);
 }
+
+#[test]
+fn accept_or_match_operation_enforces_user_workspace_and_source_turn_id() {
+    use lody_ports::{
+        AcceptOperationOutcome, AcceptOperationRequest, OperationItemRecord, OperationItemStatus,
+        OperationKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_op_identity");
+    let store = SqliteStore::open(layout).unwrap();
+    let req_sid = SessionId("00000000-0000-4000-8000-000000000301".to_string());
+
+    let make_req = |ws: &str, uid: &str, op_id: &str, fp: &str, source_turn: Option<&str>| {
+        let mut frozen = serde_json::Map::new();
+        if let Some(st) = source_turn {
+            frozen.insert("sourceTurnId".to_string(), serde_json::json!(st));
+        }
+        AcceptOperationRequest {
+            workspace_id: WorkspaceId(ws.to_string()),
+            owner_machine_id: "mach_op_identity".to_string(),
+            requester_session_id: req_sid.clone(),
+            requester_user_id: UserId(uid.to_string()),
+            operation_id: op_id.to_string(),
+            kind: OperationKind::SessionCreate,
+            fingerprint: fp.to_string(),
+            canonical_command_json: "{}".to_string(),
+            frozen_config_json: serde_json::Value::Object(frozen).to_string(),
+            initiator_chain_depth: 0,
+            created_at_ms: 1_000,
+            deadline_at_ms: 61_000,
+            initial_items: vec![OperationItemRecord {
+                index: 0,
+                key: "session".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some("child_1".to_string()),
+                user_turn_id: Some("turn_child".to_string()),
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: false,
+                input_durable: false,
+            }],
+        }
+    };
+
+    let created = store
+        .accept_or_match_operation(&make_req("ws-a", "u-1", "op_scoped", "fp-1", Some("t-1")))
+        .unwrap();
+    assert!(matches!(created, AcceptOperationOutcome::Created(_)));
+
+    // Same workspace, user, kind, fingerprint, and sourceTurnId matches idempotently.
+    let same = store
+        .accept_or_match_operation(&make_req("ws-a", "u-1", "op_scoped", "fp-1", Some("t-1")))
+        .unwrap();
+    assert!(matches!(same, AcceptOperationOutcome::MatchedExisting(_)));
+
+    // Different requester_user_id conflicts.
+    let diff_user = store
+        .accept_or_match_operation(&make_req("ws-a", "u-2", "op_scoped", "fp-1", Some("t-1")))
+        .unwrap();
+    assert!(matches!(diff_user, AcceptOperationOutcome::ReusedConflict));
+
+    // Different sourceTurnId conflicts.
+    let diff_turn = store
+        .accept_or_match_operation(&make_req("ws-a", "u-1", "op_scoped", "fp-1", Some("t-2")))
+        .unwrap();
+    assert!(matches!(diff_turn, AcceptOperationOutcome::ReusedConflict));
+
+    // Absent sourceTurnId against scoped operation conflicts.
+    let missing_turn = store
+        .accept_or_match_operation(&make_req("ws-a", "u-1", "op_scoped", "fp-1", None))
+        .unwrap();
+    assert!(matches!(
+        missing_turn,
+        AcceptOperationOutcome::ReusedConflict
+    ));
+
+    // Different workspace conflicts.
+    let diff_ws = store
+        .accept_or_match_operation(&make_req("ws-b", "u-1", "op_scoped", "fp-1", Some("t-1")))
+        .unwrap();
+    assert!(matches!(diff_ws, AcceptOperationOutcome::ReusedConflict));
+
+    // Unscoped operation preserves compatibility with unscoped retries, but rejects scoped retries.
+    assert!(matches!(
+        store
+            .accept_or_match_operation(&make_req("ws-a", "u-1", "op_unscoped", "fp-2", None))
+            .unwrap(),
+        AcceptOperationOutcome::Created(_)
+    ));
+    assert!(matches!(
+        store
+            .accept_or_match_operation(&make_req("ws-a", "u-1", "op_unscoped", "fp-2", None))
+            .unwrap(),
+        AcceptOperationOutcome::MatchedExisting(_)
+    ));
+    assert!(matches!(
+        store
+            .accept_or_match_operation(&make_req("ws-a", "u-1", "op_unscoped", "fp-2", Some("t-1")))
+            .unwrap(),
+        AcceptOperationOutcome::ReusedConflict
+    ));
+}

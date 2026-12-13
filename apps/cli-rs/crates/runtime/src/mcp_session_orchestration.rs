@@ -829,6 +829,10 @@ impl DaemonRuntime {
                 SessionPhase::Preparing { invocation, .. } => Some(invocation.turn_id.clone()),
                 SessionPhase::Running(r) => Some(r.invocation.turn_id.clone()),
                 SessionPhase::Settling { invocation, .. } => Some(invocation.turn_id.clone()),
+                SessionPhase::Idle {
+                    retained_turn: Some(retained),
+                    ..
+                } => Some(retained.invocation.turn_id.clone()),
                 _ => None,
             };
         }
@@ -1003,6 +1007,8 @@ impl DaemonRuntime {
                     ));
                 }
             };
+        let trusted_source_turn_id =
+            non_empty_trimmed(req.source_turn_id.as_deref()).or(invoking_active_tid);
 
         if chain_depth >= CHAIN_DEPTH_MAX {
             return Ok(err_resp(
@@ -1132,16 +1138,13 @@ impl DaemonRuntime {
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
         {
-            if existing_op.requester_user_id != requester_uid.0 {
-                return Ok(err_resp(
-                    "SESSION_PERMISSION_DENIED",
-                    "Operation belongs to a different account",
-                    false,
-                ));
-            }
-            if existing_op.kind != OperationKind::SessionCreate
-                || existing_op.workspace_id != req.workspace_id.0
-            {
+            if !mcp_operation_reconcile::existing_operation_matches_retry_identity(
+                &existing_op,
+                &req.workspace_id.0,
+                OperationKind::SessionCreate,
+                &requester_uid.0,
+                trusted_source_turn_id.as_deref(),
+            ) {
                 return Ok(reused_operation_error(&operation_id));
             }
             let candidate_cmd = canonicalize_json(&json!({
@@ -1164,7 +1167,8 @@ impl DaemonRuntime {
                 "deadlineSeconds": req.deadline_seconds,
             }));
             if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd) {
-                if sha256_hex(&candidate_json) == existing_op.fingerprint {
+                let candidate_fp = sha256_hex(&candidate_json);
+                if candidate_fp == existing_op.fingerprint {
                     if existing_op.state == OperationState::Finished
                         || existing_op.items.first().is_some_and(|it| it.input_durable)
                     {
@@ -1177,6 +1181,16 @@ impl DaemonRuntime {
                             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
                         {
                             existing_op = reloaded;
+                        }
+                        if !lody_ports::operation_retry_identity_matches(
+                            &existing_op,
+                            &req.workspace_id.0,
+                            OperationKind::SessionCreate,
+                            &candidate_fp,
+                            &requester_uid.0,
+                            trusted_source_turn_id.as_deref(),
+                        ) {
+                            return Ok(reused_operation_error(&operation_id));
                         }
                         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                         match self
@@ -1492,13 +1506,15 @@ impl DaemonRuntime {
             kind: OperationKind::SessionCreate,
             fingerprint: fingerprint.clone(),
             canonical_command_json,
-            frozen_config_json: json!({
-                "targetMachineId": target_machine_id,
-                "agentConfigId": resolved_agent_config_id,
-                "cliType": cli_type,
-                "agentType": agent_type,
-            })
-            .to_string(),
+            frozen_config_json: mcp_operation_reconcile::build_frozen_config_json(
+                json!({
+                    "targetMachineId": target_machine_id,
+                    "agentConfigId": resolved_agent_config_id,
+                    "cliType": cli_type,
+                    "agentType": agent_type,
+                }),
+                trusted_source_turn_id.as_deref(),
+            ),
             initiator_chain_depth: chain_depth,
             created_at_ms: now_ms,
             deadline_at_ms: now_ms.saturating_add(deadline_ms),
@@ -1523,6 +1539,16 @@ impl DaemonRuntime {
         let existing_or_created = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
+                if !lody_ports::operation_retry_identity_matches(
+                    &op,
+                    &req.workspace_id.0,
+                    OperationKind::SessionCreate,
+                    &accept_req.fingerprint,
+                    &requester_uid.0,
+                    trusted_source_turn_id.as_deref(),
+                ) {
+                    return Ok(reused_operation_error(&operation_id));
+                }
                 let fallback_op = op.clone();
                 match self
                     .resolve_matched_mcp_operation_retry(
@@ -1651,7 +1677,7 @@ impl DaemonRuntime {
         let author = build_delegated_author(
             &req.invoking_session_id.0,
             invoking_meta,
-            invoking_active_tid.as_deref(),
+            trusted_source_turn_id.as_deref(),
         );
         let existing_target_meta = data_plane
             .read_session_meta_fields_map(&req.workspace_id, &target_sid)
@@ -1857,6 +1883,8 @@ impl DaemonRuntime {
                     ));
                 }
             };
+        let trusted_source_turn_id =
+            non_empty_trimmed(req.source_turn_id.as_deref()).or(invoking_active_tid);
 
         if chain_depth >= CHAIN_DEPTH_MAX {
             return Ok(err_resp(
@@ -1940,16 +1968,13 @@ impl DaemonRuntime {
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
         {
-            if existing_op.requester_user_id != requester_uid.0 {
-                return Ok(err_resp(
-                    "SESSION_PERMISSION_DENIED",
-                    "Operation belongs to a different account",
-                    false,
-                ));
-            }
-            if existing_op.kind != OperationKind::SessionChat
-                || existing_op.workspace_id != req.workspace_id.0
-            {
+            if !mcp_operation_reconcile::existing_operation_matches_retry_identity(
+                &existing_op,
+                &req.workspace_id.0,
+                OperationKind::SessionChat,
+                &requester_uid.0,
+                trusted_source_turn_id.as_deref(),
+            ) {
                 return Ok(reused_operation_error(&operation_id));
             }
             let candidate_cmd = canonicalize_json(&json!({
@@ -1966,7 +1991,8 @@ impl DaemonRuntime {
                 "deadlineSeconds": req.deadline_seconds,
             }));
             if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd) {
-                if sha256_hex(&candidate_json) != existing_op.fingerprint {
+                let candidate_fp = sha256_hex(&candidate_json);
+                if candidate_fp != existing_op.fingerprint {
                     return Ok(reused_operation_error(&operation_id));
                 }
                 if existing_op.state == OperationState::Finished
@@ -1981,6 +2007,16 @@ impl DaemonRuntime {
                         .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
                     {
                         existing_op = reloaded;
+                    }
+                    if !lody_ports::operation_retry_identity_matches(
+                        &existing_op,
+                        &req.workspace_id.0,
+                        OperationKind::SessionChat,
+                        &candidate_fp,
+                        &requester_uid.0,
+                        trusted_source_turn_id.as_deref(),
+                    ) {
+                        return Ok(reused_operation_error(&operation_id));
                     }
                     let now_ms = self.deps.clock.now_epoch_ms().as_i64();
                     match self
@@ -2175,12 +2211,14 @@ impl DaemonRuntime {
             kind: OperationKind::SessionChat,
             fingerprint,
             canonical_command_json,
-            frozen_config_json: json!({
-                "targetMachineId": target_machine_id,
-                "agentConfigId": agent_config_id,
-                "deliveryMode": delivery_mode,
-            })
-            .to_string(),
+            frozen_config_json: mcp_operation_reconcile::build_frozen_config_json(
+                json!({
+                    "targetMachineId": target_machine_id,
+                    "agentConfigId": agent_config_id,
+                    "deliveryMode": delivery_mode,
+                }),
+                trusted_source_turn_id.as_deref(),
+            ),
             initiator_chain_depth: chain_depth,
             created_at_ms: now_ms,
             deadline_at_ms: now_ms.saturating_add(deadline_ms),
@@ -2205,6 +2243,16 @@ impl DaemonRuntime {
         let op_record = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
+                if !lody_ports::operation_retry_identity_matches(
+                    &op,
+                    &req.workspace_id.0,
+                    OperationKind::SessionChat,
+                    &accept_req.fingerprint,
+                    &requester_uid.0,
+                    trusted_source_turn_id.as_deref(),
+                ) {
+                    return Ok(reused_operation_error(&operation_id));
+                }
                 let fallback_op = op.clone();
                 match self
                     .resolve_matched_mcp_operation_retry(
@@ -2270,7 +2318,7 @@ impl DaemonRuntime {
         let author = build_delegated_author(
             &req.invoking_session_id.0,
             invoking_meta,
-            invoking_active_tid.as_deref(),
+            trusted_source_turn_id.as_deref(),
         );
         let now_iso = iso_from_ms(now_ms);
         let observed_active_tid = local_runner_opt

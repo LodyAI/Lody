@@ -167,6 +167,7 @@ pub struct McpRequestContext {
     pub workspace_id: WorkspaceId,
     pub machine_id: String,
     pub workdir: String,
+    pub source_turn_id: Option<TurnId>,
 }
 
 pub fn timing_safe_token_equal(provided: &str, expected: &str) -> bool {
@@ -330,6 +331,7 @@ pub fn parse_mcp_context_headers(headers: &HeaderMap) -> Option<McpRequestContex
         workspace_id: WorkspaceId(workspace_raw.to_string()),
         machine_id: machine_raw.to_string(),
         workdir,
+        source_turn_id: None,
     })
 }
 
@@ -1715,6 +1717,7 @@ async fn handle_mcp_endpoint(
             workspace_id: scope.workspace_id,
             machine_id: scope.machine_id,
             workdir: scope.workdir,
+            source_turn_id: scope.turn_id,
         };
         (ctx, scope.principal)
     } else if let Some(legacy) = st.legacy_token.as_deref()
@@ -2060,6 +2063,7 @@ mod tests {
             workspace_id: WorkspaceId("ws-a".to_string()),
             machine_id: "m-local".to_string(),
             workdir: "/tmp/ws-a".to_string(),
+            source_turn_id: None,
         });
         let legacy_hdr_refs: Vec<(&str, &str)> = legacy_headers
             .iter()
@@ -2127,6 +2131,176 @@ mod tests {
             "mcp_http should accept >3 MiB JSON without 413: {resp_body}"
         );
         assert_eq!(svc.recorded_calls.lock().len(), 1);
+
+        shutdown.cancel();
+        task.await.expect("mcp task join");
+    }
+
+    #[tokio::test]
+    async fn scoped_token_propagates_source_turn_id_and_ignores_payload_and_headers() {
+        struct CaptureCreateChatService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+            commands: Mutex<Vec<AppCommand>>,
+        }
+
+        impl ApplicationService for CaptureCreateChatService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                self.commands.lock().push(cmd);
+                Ok(AppResponse::McpOrchestration(
+                    lody_app::McpOrchestrationOutcome::Json {
+                        payload: json!({ "state": "active" }),
+                    },
+                ))
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::OperationsListed {
+                    operations: Vec::new(),
+                })
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let svc = Arc::new(CaptureCreateChatService {
+            ids: Arc::new(SequentialIdGenerator::new(10)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            commands: Mutex::new(Vec::new()),
+        });
+        let shutdown = CancellationToken::new();
+        let (endpoint, registry, task) = start_mcp_http_server_with_registry(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "m-local",
+            "0.1.0",
+            true,
+            shutdown.clone(),
+        )
+        .await
+        .expect("start mcp http");
+
+        let scoped_token = registry.mint_scoped_token(
+            svc.ids().as_ref(),
+            McpHttpTokenScope {
+                workspace_id: WorkspaceId("ws-turn".to_string()),
+                session_id: SessionId("sess-turn".to_string()),
+                turn_id: Some(TurnId("turn-scoped-1".to_string())),
+                principal: VerifiedPrincipal::AgentSession {
+                    workspace_id: WorkspaceId("ws-turn".to_string()),
+                    session_id: SessionId("sess-turn".to_string()),
+                    machine_id: MachineId("m-local".to_string()),
+                    account_id: Some(lody_app::UserId("u-1".to_string())),
+                },
+                machine_id: "m-local".to_string(),
+                workdir: "/tmp/ws-turn".to_string(),
+            },
+        );
+
+        let create_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "lody_session_create",
+                "arguments": {
+                    "operationId": "op-http-create",
+                    "prompt": "do work",
+                    "workContext": { "kind": "chat" },
+                    "sourceTurnId": "turn-payload-spoof"
+                }
+            }
+        })
+        .to_string();
+        let chat_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "lody_session_chat",
+                "arguments": {
+                    "operationId": "op-http-chat",
+                    "sessionId": "sess-target",
+                    "prompt": "follow up",
+                    "sourceTurnId": "turn-payload-spoof"
+                }
+            }
+        })
+        .to_string();
+
+        let (s1, _) = post_mcp_http(&endpoint.url, &scoped_token, &[], &create_body).await;
+        assert_eq!(s1, 200);
+        let (s2, _) = post_mcp_http(&endpoint.url, &scoped_token, &[], &chat_body).await;
+        assert_eq!(s2, 200);
+
+        let legacy_headers = encode_mcp_context_headers(&McpRequestContext {
+            session_id: SessionId("sess-unscoped".to_string()),
+            workspace_id: WorkspaceId("ws-turn".to_string()),
+            machine_id: "m-local".to_string(),
+            workdir: "/tmp/ws-turn".to_string(),
+            source_turn_id: Some(TurnId("must-not-serialize-into-headers".to_string())),
+        });
+        assert!(
+            !legacy_headers.iter().any(|(k, _)| k.contains("turn")),
+            "context headers must never encode source_turn_id"
+        );
+        let legacy_hdr_refs: Vec<(&str, &str)> = legacy_headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (s3, _) = post_mcp_http(
+            &endpoint.url,
+            &endpoint.token,
+            &legacy_hdr_refs,
+            &create_body,
+        )
+        .await;
+        assert_eq!(s3, 200);
+
+        let cmds = svc.commands.lock();
+        assert_eq!(cmds.len(), 3);
+        match &cmds[0] {
+            AppCommand::McpSessionCreate { req } => {
+                assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
+            }
+            other => panic!("expected McpSessionCreate, got {other:?}"),
+        }
+        match &cmds[1] {
+            AppCommand::McpSessionChat { req } => {
+                assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
+            }
+            other => panic!("expected McpSessionChat, got {other:?}"),
+        }
+        match &cmds[2] {
+            AppCommand::McpSessionCreate { req } => {
+                assert_eq!(req.source_turn_id, None);
+            }
+            other => panic!("expected legacy McpSessionCreate, got {other:?}"),
+        }
+
+        // Deserializing wire JSON cannot inject `sourceTurnId` into request structs.
+        let deserialized_create: lody_app::McpCreateRequest = serde_json::from_value(json!({
+            "workspaceId": "ws-turn",
+            "invokingSessionId": "sess-turn",
+            "operationId": "op-1",
+            "prompt": "hi",
+            "sourceTurnId": "turn-spoof"
+        }))
+        .expect("deserialize McpCreateRequest");
+        assert_eq!(deserialized_create.source_turn_id, None);
 
         shutdown.cancel();
         task.await.expect("mcp task join");

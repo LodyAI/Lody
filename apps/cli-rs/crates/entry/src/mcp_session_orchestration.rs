@@ -207,6 +207,12 @@ pub(crate) async fn handle_lody_session_create(
         Err(e) => return e,
     };
 
+    let source_turn_id = ctx
+        .source_turn_id
+        .as_ref()
+        .map(|t| t.0.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let req = McpCreateRequest {
         workspace_id: ctx.workspace_id.clone(),
         invoking_session_id: ctx.session_id.clone(),
@@ -234,6 +240,7 @@ pub(crate) async fn handle_lody_session_create(
         wait,
         session_id,
         adapter_id,
+        source_turn_id,
     };
     let cmd = AppCommand::McpSessionCreate { req };
     let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
@@ -297,6 +304,12 @@ pub(crate) async fn handle_lody_session_chat(
         Err(e) => return e,
     };
 
+    let source_turn_id = ctx
+        .source_turn_id
+        .as_ref()
+        .map(|t| t.0.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     let req = McpChatRequest {
         workspace_id: ctx.workspace_id.clone(),
         invoking_session_id: ctx.session_id.clone(),
@@ -315,6 +328,7 @@ pub(crate) async fn handle_lody_session_chat(
         items: args.get("items").cloned(),
         defaults: args.get("defaults").cloned(),
         wait,
+        source_turn_id,
     };
     let cmd = AppCommand::McpSessionChat { req };
     let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;

@@ -98,6 +98,7 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
         workspace_id: WorkspaceId("ws_1".to_string()),
         machine_id: "m_1".to_string(),
         workdir: "/tmp".to_string(),
+        source_turn_id: None,
     };
 
     let help_resp = dispatcher
@@ -303,6 +304,7 @@ async fn mcp_dispatcher_routes_session_read_tools_and_enforces_input_contracts()
         workspace_id: WorkspaceId("ws_1".to_string()),
         machine_id: "m_1".to_string(),
         workdir: "/tmp".to_string(),
+        source_turn_id: None,
     };
 
     // tools/list advertises TS schemas
@@ -744,6 +746,7 @@ async fn mcp_dispatcher_routes_lody_catalog_and_enforces_contracts() {
         workspace_id: WorkspaceId("ws_1".to_string()),
         machine_id: "m_1".to_string(),
         workdir: "/tmp".to_string(),
+        source_turn_id: None,
     };
 
     // 1. Verify lody_catalog schema advertised in tools/list.
@@ -1057,6 +1060,7 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
         workspace_id: WorkspaceId("ws_1".to_string()),
         machine_id: "m_1".to_string(),
         workdir: "/tmp".to_string(),
+        source_turn_id: None,
     };
 
     // 1. Inventory & readOnlyHint contract.

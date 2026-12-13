@@ -327,6 +327,7 @@ async fn roost_mcp_steer_applied_unknown_crash_retry_and_idle_followup() {
                 session_id: SessionId(c_sid),
                 machine_id: mid_s,
                 workdir: cwd_s,
+                source_turn_id: None,
             };
             let resp = d
                 .dispatch_jsonrpc(
@@ -462,6 +463,7 @@ async fn roost_mcp_steer_applied_unknown_crash_retry_and_idle_followup() {
                     session_id: SessionId("sess_caller_r".to_string()),
                     machine_id: mid_s,
                     workdir: cwd_s,
+                    source_turn_id: None,
                 },
                 json!({
                     "jsonrpc": "2.0",
@@ -998,6 +1000,7 @@ async fn roost_mcp_steer_applied_unknown_crash_retry_and_idle_followup() {
                 session_id: SessionId("sess_caller_r".to_string()),
                 machine_id: mid.0.clone(),
                 workdir: default_cwd.display().to_string(),
+                source_turn_id: None,
             },
             json!({
                 "jsonrpc": "2.0",
@@ -1032,6 +1035,7 @@ async fn roost_mcp_steer_applied_unknown_crash_retry_and_idle_followup() {
                         session_id: SessionId("sess_caller_r".to_string()),
                         machine_id: mid.0.clone(),
                         workdir: default_cwd.display().to_string(),
+                        source_turn_id: None,
                     },
                     json!({
                         "jsonrpc": "2.0",
