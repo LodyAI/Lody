@@ -1710,6 +1710,69 @@ fn resolve_automation_invocation_prompt(receipt: &AutomationReceiptRecord) -> St
     resume_text.to_string()
 }
 
+/// Reconciles `InboxInputPresence::Finished` without conflating startup crash recovery
+/// (`inbox_inputs.finished = 1` written alongside `batch = 'unknown'`) with completion.
+fn reconcile_inbox_finished_turn(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    target_sid: &SessionId,
+    receipt: &AutomationReceiptRecord,
+    existing_tid: &TurnId,
+    history_turn_present: bool,
+    retry_at: Option<i64>,
+) -> (AutomationReceiptState, Option<String>, Option<i64>) {
+    if runtime.deps.history.backend_name() == "noop" {
+        return (AutomationReceiptState::Settled, None, None);
+    }
+
+    let meta = runtime
+        .deps
+        .engine
+        .read_session_meta(workspace_id, target_sid)
+        .ok()
+        .flatten();
+    let probe = runtime
+        .deps
+        .engine
+        .probe_session_doc_automation_turn(workspace_id, target_sid, &receipt.id, existing_tid)
+        .ok()
+        .flatten();
+
+    if meta
+        .as_ref()
+        .is_some_and(|m| m.last_handled_user_msg_id.as_ref() == Some(existing_tid))
+        || probe.as_ref().is_some_and(|p| p.handled_by_meta)
+    {
+        return (AutomationReceiptState::Settled, None, None);
+    }
+
+    if probe.as_ref().is_some_and(|p| p.canceled_in_doc) {
+        return (
+            AutomationReceiptState::Cancelled,
+            Some("session_input_cancelled".to_string()),
+            None,
+        );
+    }
+
+    let actively_processing = meta
+        .as_ref()
+        .is_some_and(|m| m.latest_user_msg_id.as_ref() == Some(existing_tid))
+        || probe.as_ref().is_some_and(|p| p.processing_matches);
+    if history_turn_present && actively_processing {
+        return (
+            AutomationReceiptState::Running,
+            receipt.reason.clone(),
+            retry_at,
+        );
+    }
+
+    (
+        AutomationReceiptState::Unknown,
+        Some("input_delivery_unconfirmed".to_string()),
+        retry_at,
+    )
+}
+
 /// Reconciles an existing `turn_id` or in-flight receipt against inbox, history, and session meta.
 fn reconcile_receipt_before_dispatch(
     runtime: &DaemonRuntime,
@@ -1785,10 +1848,19 @@ fn reconcile_receipt_before_dispatch(
             };
         }
         Ok(Some(InboxInputPresence::Finished)) => {
+            let (state, reason, next_retry) = reconcile_inbox_finished_turn(
+                runtime,
+                workspace_id,
+                target_sid,
+                receipt,
+                existing_tid,
+                history_turn.is_some(),
+                retry_at,
+            );
             return ReconcileReceiptOutcome::Resolve {
-                state: AutomationReceiptState::Settled,
-                reason: None,
-                retry_at: None,
+                state,
+                reason,
+                retry_at: next_retry,
             };
         }
         Ok(Some(InboxInputPresence::Pending)) => {
@@ -1978,11 +2050,43 @@ async fn dispatch_actionable_receipts(
                                 Ok(Some(InboxInputPresence::Canceled)) => {
                                     (fallback_terminal, receipt.reason.clone(), None)
                                 }
-                                Ok(Some(InboxInputPresence::Finished)) => (
-                                    AutomationReceiptState::Settled,
-                                    receipt.reason.clone(),
-                                    None,
-                                ),
+                                Ok(Some(InboxInputPresence::Finished)) => {
+                                    let retry_at =
+                                        Some(now_ms.saturating_add(DISPATCH_RECONCILE_DELAY_MS));
+                                    let (state, reason, next_retry) = reconcile_inbox_finished_turn(
+                                        runtime,
+                                        &scope.workspace_id,
+                                        &target_sid,
+                                        &receipt,
+                                        tid,
+                                        history_turn.is_some(),
+                                        retry_at,
+                                    );
+                                    match state {
+                                        AutomationReceiptState::Settled => (
+                                            AutomationReceiptState::Settled,
+                                            receipt.reason.clone(),
+                                            None,
+                                        ),
+                                        AutomationReceiptState::Cancelled => {
+                                            (fallback_terminal, receipt.reason.clone(), None)
+                                        }
+                                        AutomationReceiptState::Running => (
+                                            AutomationReceiptState::Cancelling,
+                                            receipt.reason.clone(),
+                                            Some(now_ms.saturating_add(15_000)),
+                                        ),
+                                        _ => (
+                                            AutomationReceiptState::Unknown,
+                                            if slot_superseded {
+                                                receipt.reason.clone()
+                                            } else {
+                                                reason
+                                            },
+                                            next_retry,
+                                        ),
+                                    }
+                                }
                                 Ok(Some(
                                     InboxInputPresence::Pending | InboxInputPresence::InFlight,
                                 )) => (

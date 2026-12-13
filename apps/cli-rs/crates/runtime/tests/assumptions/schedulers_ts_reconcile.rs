@@ -1834,3 +1834,382 @@ async fn automation_runner_preserves_event_payload_when_prepared_is_absent() {
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_inbox_finished_turn_never_settles_without_outcome_or_meta_proof() {
+    struct NoopSandbox;
+    impl AutomationSandboxPort for NoopSandbox {
+        fn validate_program(&self, _: &str, _: &AutomationProgramContext) -> PortResult<()> {
+            Ok(())
+        }
+        fn evaluate_program(
+            &self,
+            _: &str,
+            _: &AutomationProgramContext,
+            _: Arc<dyn AutomationHostOps>,
+        ) -> PortResult<AutomationProgramEvaluation> {
+            Ok(AutomationProgramEvaluation {
+                matched: None,
+                reads: Vec::new(),
+                evidence: Vec::new(),
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_fin_reconcile_1".to_string());
+    let ws = WorkspaceId("ws_fin_reconcile_1".to_string());
+    let uid = UserId("u_fin_reconcile_1".to_string());
+    let sid_active = SessionId("00000000-0000-4000-8000-000000000961".to_string());
+    let sid_clear = SessionId("00000000-0000-4000-8000-000000000962".to_string());
+    let sid_superseded = SessionId("00000000-0000-4000-8000-000000000963".to_string());
+    let sid_normal = SessionId("00000000-0000-4000-8000-000000000964".to_string());
+    let now_ms = 1_760_400_000_000i64;
+
+    let hub = Arc::new(LoroEngineHub::in_memory(mid.clone()));
+    let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(MemoryAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+    let acp_state = Arc::new(ControllableAcpState::default());
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    for (sid, tid_str, wait_id, rcpt_id, state, reason, hist_outcome, proc_meta) in [
+        (
+            &sid_active,
+            "turn_fin_active",
+            "w_fin_active",
+            "rcpt_fin_active",
+            AutomationReceiptState::Queued,
+            None,
+            None,
+            true,
+        ),
+        (
+            &sid_clear,
+            "turn_fin_clear",
+            "w_fin_clear",
+            "rcpt_fin_clear",
+            AutomationReceiptState::Unknown,
+            Some("input_delivery_unconfirmed"),
+            None,
+            true,
+        ),
+        (
+            &sid_superseded,
+            "turn_fin_superseded",
+            "w_fin_superseded",
+            "rcpt_fin_superseded",
+            AutomationReceiptState::Queued,
+            Some("guard:slot_superseded"),
+            None,
+            false,
+        ),
+        (
+            &sid_normal,
+            "turn_fin_normal",
+            "w_fin_normal",
+            "rcpt_fin_normal",
+            AutomationReceiptState::Running,
+            None,
+            Some(TurnTerminalOutcome::Finished),
+            false,
+        ),
+    ] {
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: (*sid).clone(),
+                root_session_id: (*sid).clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: Some("codex".to_string()),
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .unwrap();
+        if proc_meta {
+            hub.flock_put_batch(
+                &ws,
+                &DataPlaneRoom::Meta,
+                &[(
+                    &["m", &format!("session-{}", sid.0), "processingUserMsgId"],
+                    &json!(tid_str),
+                )],
+            )
+            .unwrap();
+        }
+        let tid = TurnId(tid_str.to_string());
+        inbox
+            .admit_turn(&AdmittedTurnInput {
+                workspace_id: ws.clone(),
+                session_id: (*sid).clone(),
+                turn_id: tid.clone(),
+                category: lody_ports::InboxCategory::Human,
+                verified_requester: uid.clone(),
+                prompt_text: format!("prompt for {tid_str}"),
+                adapter_id: "codex".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                signed_intent_verified: true,
+                signature_hex: None,
+            })
+            .unwrap();
+        let _ = inbox.claim_next_runnable(&ws, sid).unwrap();
+        inbox
+            .update_submission_stage(&ws, sid, &tid, SubmissionStage::Settled)
+            .unwrap();
+        history
+            .upsert_turn_record(
+                &ws,
+                sid,
+                &HistoryTurnRecord {
+                    turn_id: tid,
+                    author_user_id: Some(uid.clone()),
+                    user_prompt: format!("prompt for {tid_str}"),
+                    assistant_blocks: Vec::new(),
+                    outcome: hist_outcome,
+                },
+            )
+            .unwrap();
+        auto_store.seed_matched_wait(&scope, wait_id, rcpt_id, sid, &uid, now_ms - 5_000);
+        auto_store.seed_synthetic_receipt(
+            &scope,
+            wait_id,
+            rcpt_id,
+            &uid,
+            Some((*sid).clone()),
+            sid,
+            "agent.invoke",
+            state,
+            reason,
+            &format!("resume {tid_str}"),
+            tid_str,
+            now_ms - 5_000,
+        );
+    }
+
+    let workdir_root = temp.path().join("workdir");
+    std::fs::create_dir_all(&workdir_root).unwrap();
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: workdir_root,
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(StaticScheduleRepo(Vec::new())),
+            schedule_ledger: Arc::new(MemoryScheduleLedger::default()),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(NoopSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(ControllableAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(now_ms as u64)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    );
+    let host_caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(uid.clone()),
+    };
+
+    // Tick 1: processing turns stay Running, superseded unsettled stays Unknown, normal settles.
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_fin_active")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Running
+    );
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_fin_clear")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Running
+    );
+    let sup = auto_store
+        .get_receipt(&scope, "rcpt_fin_superseded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sup.state, AutomationReceiptState::Unknown);
+    assert_eq!(sup.reason.as_deref(), Some("guard:slot_superseded"));
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_fin_normal")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Settled
+    );
+    assert_ne!(
+        auto_store.rules_enabled.lock().unwrap().get("w_fin_active"),
+        Some(&false)
+    );
+    assert_ne!(
+        auto_store
+            .rules_enabled
+            .lock()
+            .unwrap()
+            .get("w_fin_superseded"),
+        Some(&false)
+    );
+    assert_eq!(
+        auto_store.rules_enabled.lock().unwrap().get("w_fin_normal"),
+        Some(&false)
+    );
+
+    // Clear processingUserMsgId on sid_clear -> transitions to Unknown(input_delivery_unconfirmed), NOT Settled.
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &[
+                "m",
+                &format!("session-{}", sid_clear.0),
+                "processingUserMsgId",
+            ],
+            &serde_json::Value::Null,
+        )],
+    )
+    .unwrap();
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 6_000),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        auto_store
+            .get_receipt(&scope, "rcpt_fin_active")
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Running
+    );
+    let cleared = auto_store
+        .get_receipt(&scope, "rcpt_fin_clear")
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.state, AutomationReceiptState::Unknown);
+    assert_eq!(
+        cleared.reason.as_deref(),
+        Some("input_delivery_unconfirmed")
+    );
+    assert_ne!(
+        auto_store.rules_enabled.lock().unwrap().get("w_fin_clear"),
+        Some(&false)
+    );
+
+    // Write terminal outcomes: Failed for sid_active -> Failed; Finished for sid_clear -> Settled.
+    history
+        .upsert_turn_record(
+            &ws,
+            &sid_active,
+            &HistoryTurnRecord {
+                turn_id: TurnId("turn_fin_active".to_string()),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "prompt for turn_fin_active".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: Some(TurnTerminalOutcome::Failed),
+            },
+        )
+        .unwrap();
+    history
+        .upsert_turn_record(
+            &ws,
+            &sid_clear,
+            &HistoryTurnRecord {
+                turn_id: TurnId("turn_fin_clear".to_string()),
+                author_user_id: Some(uid.clone()),
+                user_prompt: "prompt for turn_fin_clear".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .unwrap();
+
+    runtime
+        .execute_async(
+            &host_caller,
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(now_ms + 12_000),
+            },
+        )
+        .await
+        .unwrap();
+
+    let failed = auto_store
+        .get_receipt(&scope, "rcpt_fin_active")
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.state, AutomationReceiptState::Failed);
+    assert_eq!(failed.reason.as_deref(), Some("agent_turn_failed"));
+    assert_eq!(failed.retry_at, None);
+
+    let settled = auto_store
+        .get_receipt(&scope, "rcpt_fin_clear")
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.state, AutomationReceiptState::Settled);
+    assert_eq!(settled.retry_at, None);
+    assert_eq!(
+        auto_store.rules_enabled.lock().unwrap().get("w_fin_clear"),
+        Some(&false)
+    );
+    assert!(
+        acp_state.prompts.lock().unwrap().is_empty(),
+        "reconciliation of finished/unknown inbox entries must never re-dispatch to ACP"
+    );
+
+    runtime.shutdown().await;
+}
