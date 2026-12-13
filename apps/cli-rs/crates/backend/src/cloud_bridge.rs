@@ -1613,12 +1613,12 @@ impl CloudCoordinator {
             pending_ids.insert(sid.clone());
             if is_roost {
                 roost_pending_ids.insert(sid.clone());
-                drop(self.roost.request_session_sync(
+                self.roost.request_session_sync(
                     Arc::clone(&link),
                     &snap.gateway_base_url,
                     sid.clone(),
                     crate::roost_transport::RoostSessionDemand::OwnerPending(true),
-                ));
+                );
             }
             self.request_session_watcher(
                 Arc::clone(&link),
@@ -1650,12 +1650,12 @@ impl CloudCoordinator {
         }
         for sid in self.roost.owner_pending_session_ids(workspace_id) {
             if !roost_pending_ids.contains(&sid) {
-                drop(self.roost.request_session_sync(
+                self.roost.request_session_sync(
                     Arc::clone(&link),
                     &snap.gateway_base_url,
                     sid,
                     crate::roost_transport::RoostSessionDemand::OwnerPending(false),
-                ));
+                );
             }
         }
     }
@@ -2392,12 +2392,12 @@ impl DataPlanePushSink for CloudSyncHandle {
                 );
             }
             DataPlaneRoom::RoostStream { session_id } => {
-                drop(self.coordinator.roost.request_session_sync(
+                self.coordinator.roost.request_session_sync(
                     link,
                     &snap.gateway_base_url,
                     session_id,
                     crate::roost_transport::RoostSessionDemand::RetainObserver,
-                ));
+                );
             }
             _ => {}
         }
@@ -2425,12 +2425,12 @@ impl DataPlanePushSink for CloudSyncHandle {
                 );
             }
             DataPlaneRoom::RoostStream { session_id } => {
-                drop(self.coordinator.roost.request_session_sync(
+                self.coordinator.roost.request_session_sync(
                     link,
                     &gw,
                     session_id,
                     crate::roost_transport::RoostSessionDemand::ReleaseObserver,
-                ));
+                );
             }
             _ => {}
         }

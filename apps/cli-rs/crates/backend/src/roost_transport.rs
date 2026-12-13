@@ -1295,14 +1295,14 @@ impl RoostTransportCoordinator {
         gateway_base_url: &str,
         session_id: String,
     ) {
-        drop(self.request_session_sync(
+        self.request_session_sync(
             link,
             gateway_base_url,
             session_id,
             RoostSessionDemand::TransientRead {
                 retain_ms: self.idle_unsubscribe_ms,
             },
-        ));
+        );
     }
 
     pub fn request_session_sync(
@@ -1568,7 +1568,11 @@ impl RoostTransportCoordinator {
             return Vec::new();
         }
         let target_len = self.max_resident_rooms.saturating_sub(pool.deferred.len());
-        drop(pool.evict_evictable_until(target_len, evicted));
+        if !pool.evict_evictable_until(target_len, evicted)
+            && pool.watchers.len() >= self.max_resident_rooms
+        {
+            return Vec::new();
+        }
         self.promote_deferred_locked(pool, now_mono)
     }
 

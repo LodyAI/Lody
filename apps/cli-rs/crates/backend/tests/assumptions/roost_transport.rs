@@ -15,9 +15,9 @@ use lody_backend::roost_transport::{
 use lody_backend::{CloudEnvConfig, CloudSyncBridge};
 use lody_ports::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    DataPlaneSyncResult, LoroMetaSessionInfo, PortError, PortErrorKind, PortResult,
-    RemoteSyncBridge, RemoteSyncContext, RoostExportFramesBatch, RoostImportFramesOutcome,
-    SequentialIdGenerator, VirtualClock, WorkspaceId,
+    DataPlaneSyncResult, LoroMetaSessionInfo, PortError, PortResult, RemoteSyncBridge,
+    RemoteSyncContext, RoostExportFramesBatch, RoostImportFramesOutcome, SequentialIdGenerator,
+    VirtualClock, WorkspaceId,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -1492,12 +1493,12 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
     );
 
     // Release 1 active slot (`s-00`): waiting `s-64` promotes immediately into slot #64.
-    drop(coord.request_session_sync(
+    coord.request_session_sync(
         Arc::clone(&link),
         &gw,
         "s-00".to_string(),
         RoostSessionDemand::OwnerPending(false),
-    ));
+    );
     wait_watch_at_least(&mut sse_distinct_rx, 65, 30).await;
     wait_watch_at_least(&mut imported_sessions_rx, 65, 30).await;
     assert_eq!(coord.active_sse_count(), 64);
@@ -1509,12 +1510,12 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
     );
 
     // Release `s-01`: canceled `s-65` stays skipped, next FIFO `s-66` promotes.
-    drop(coord.request_session_sync(
+    coord.request_session_sync(
         Arc::clone(&link),
         &gw,
         "s-01".to_string(),
         RoostSessionDemand::OwnerPending(false),
-    ));
+    );
     wait_watch_at_least(&mut sse_distinct_rx, 66, 30).await;
     wait_watch_at_least(&mut imported_sessions_rx, 66, 30).await;
     assert_eq!(coord.active_sse_count(), 64);
@@ -1524,12 +1525,12 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
 
     // Release all remaining sessions and verify deferred queue drains and idle watchers reap to 0.
     for idx in 2..70 {
-        drop(coord.request_session_sync(
+        coord.request_session_sync(
             Arc::clone(&link),
             &gw,
             format!("s-{idx:02}"),
             RoostSessionDemand::OwnerPending(false),
-        ));
+        );
     }
     wait_watch_at_least(&mut sse_distinct_rx, 69, 30).await;
     assert_eq!(coord.deferred_sync_count(), 0);
