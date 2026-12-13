@@ -238,8 +238,11 @@ export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
 const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const sorbetLaunchSpec = getBuiltinLaunchSpec('sorbet');
-const SORBET_ACP_PACKAGE_NAME = sorbetLaunchSpec.packageName ?? '@sorbetai/acp';
-const SORBET_ACP_VERSION = sorbetLaunchSpec.packageVersion ?? '0.1.0-alpha.43';
+if (!sorbetLaunchSpec.packageName || !sorbetLaunchSpec.packageVersion) {
+  throw new Error("Missing packageName or packageVersion in builtin ACP launch spec for 'sorbet'");
+}
+const SORBET_ACP_PACKAGE_NAME = sorbetLaunchSpec.packageName;
+const SORBET_ACP_VERSION = sorbetLaunchSpec.packageVersion;
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
