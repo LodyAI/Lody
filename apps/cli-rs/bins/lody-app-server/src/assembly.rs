@@ -2557,7 +2557,7 @@ mod tests {
             kek,
         });
         let e2ee_store: Arc<dyn E2eeStore> =
-            Arc::new(SqliteE2eeStore::open(&dir.join("e2ee.sqlite3")).expect("sqlite"));
+            Arc::new(SqliteE2eeStore::open(dir.join("e2ee.sqlite3")).expect("sqlite"));
         let (rt, engine) =
             build_connected_client_runtime_with_engine(ConnectedClientRuntimeConfig {
                 repo_client: hub.engine().connect_in_process(ClientOptions::default()),
