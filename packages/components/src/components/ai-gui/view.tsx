@@ -67,8 +67,10 @@ import {
 } from './message-selection';
 import {
   ZoomableImageViewer,
+  useImageExportContextMenu,
   type ImagePreviewPortalAnchorRef,
 } from '@/components/shared/zoomable-image-viewer';
+import { resolveImageFileNameFromSrc } from '@/lib/image-preview-export';
 import { useIsMessageSendingVisible } from './message-send-status-context';
 import {
   CONVERSATION_OVERSCAN,
@@ -1342,8 +1344,9 @@ const viewStyles = stylex.create({
   },
   imageErrorBoxThumbnail: { padding: themeSpace[2] },
   imageErrorBoxFull: { minHeight: themeSpace[24] },
-  imageButtonThumbnail: { display: 'block' },
-  imageButtonFull: { display: 'inline-flex', maxWidth: '100%' },
+  imageButtonThumbnail: { display: 'block', cursor: 'zoom-in' },
+  imageButtonFull: { display: 'inline-flex', maxWidth: '100%', cursor: 'zoom-in' },
+  imageButtonInSelection: { cursor: 'default' },
   imageThumbnail: { objectFit: 'cover' },
   imageFull: {
     display: 'block',
@@ -1557,7 +1560,17 @@ const viewStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     color: themeColors.mutedForeground,
   },
+  toolImageTrigger: {
+    display: 'block',
+    width: '100%',
+    padding: 0,
+    borderWidth: 0,
+    backgroundColor: 'transparent',
+    borderRadius: themeRadius.lg,
+    cursor: 'zoom-in',
+  },
   toolImage: {
+    display: 'block',
     maxHeight: 'calc(var(--spacing) * 80)',
     width: '100%',
     borderRadius: themeRadius.lg,
@@ -9504,6 +9517,7 @@ export const WorkspaceUserImageBlock = ({
 }) => {
   const { t } = useTranslation();
   const sessionImagePreview = useContext(SessionImagePreviewContext);
+  const readonlyPresentation = useContext(SessionReadonlyContext);
   const inMessageSelection = useContext(MessageSelectionContext) !== null;
   const previewPortalAnchorRef = useRef<HTMLDivElement>(null);
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
@@ -9631,6 +9645,34 @@ export const WorkspaceUserImageBlock = ({
     retryNonce,
   ]);
 
+  const resolveOriginalImageSrc = useCallback(async () => {
+    if (!workspaceId || (!authToken && entry.transport !== 'local' && !entry.localImageId)) {
+      throw new Error(imageLoadUnavailableLabel);
+    }
+    return await getSessionImageBlobUrl({
+      workspaceId,
+      ...entry,
+      mimeType: entry.mimeType,
+      sizeBytes: entry.sizeBytes,
+      transport: entry.transport,
+      machineId: entry.machineId,
+      encryption: entry.encryption,
+      attachmentToken:
+        attachmentRuntime?.workspaceId === workspaceId
+          ? attachmentRuntime.attachmentToken
+          : undefined,
+      token: authToken ?? '',
+      variant: 'original',
+    });
+  }, [attachmentRuntime, authToken, entry, imageLoadUnavailableLabel, workspaceId]);
+
+  const handleImageContextMenu = useImageExportContextMenu({
+    resolveSrc: resolveOriginalImageSrc,
+    fileName: entry.fileName,
+    allowExport: !readonlyPresentation,
+    disabled: inMessageSelection,
+  });
+
   return (
     <div
       ref={previewPortalAnchorRef}
@@ -9686,7 +9728,8 @@ export const WorkspaceUserImageBlock = ({
               data-message-selection-pass={inMessageSelection ? '' : undefined}
               {...stylex.props(
                 isThumbnail ? viewStyles.imageButtonThumbnail : viewStyles.imageButtonFull,
-                isThumbnail && thumbnailFrameStyle
+                isThumbnail && thumbnailFrameStyle,
+                inMessageSelection && viewStyles.imageButtonInSelection
               )}
               onClick={() => {
                 if (inMessageSelection) return;
@@ -9700,6 +9743,7 @@ export const WorkspaceUserImageBlock = ({
                 }
                 setLocalActiveImageKey(entry.key);
               }}
+              onContextMenu={handleImageContextMenu}
             >
               <img
                 src={displayedThumbnailUrl}
@@ -11455,6 +11499,66 @@ function buildSafeBase64DataUrl(
   return `data:${mimeType};base64,${data.replace(/\s+/g, '')}`;
 }
 
+const ToolContentImage = ({
+  src,
+  alt,
+  allowExport,
+}: {
+  src: string;
+  alt: string;
+  allowExport: boolean;
+}) => {
+  const { t } = useTranslation();
+  const inMessageSelection = useContext(MessageSelectionContext) !== null;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+
+  useEffect(() => {
+    setViewerOpen(false);
+  }, [src]);
+
+  const fileName = useMemo(() => resolveImageFileNameFromSrc(src), [src]);
+  const images = useMemo(() => [{ key: src, src, fileName }], [src, fileName]);
+  const handleClose = useCallback(() => setViewerOpen(false), []);
+  const handleContextMenu = useImageExportContextMenu({
+    src,
+    fileName,
+    allowExport,
+    disabled: inMessageSelection,
+  });
+
+  return (
+    <div ref={containerRef}>
+      <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>Image</div>
+      <button
+        type="button"
+        data-message-selection-pass={inMessageSelection ? '' : undefined}
+        aria-label={t('sessions.imagePreview.zoom', 'Open image in full screen')}
+        {...stylex.props(
+          viewStyles.toolImageTrigger,
+          inMessageSelection && viewStyles.imageButtonInSelection
+        )}
+        onClick={(event) => {
+          if (inMessageSelection) return;
+          event.stopPropagation();
+          setViewerOpen(true);
+        }}
+        onContextMenu={handleContextMenu}
+      >
+        <img src={src} alt={alt} {...stylex.props(viewStyles.toolImage)} />
+      </button>
+      <ZoomableImageViewer
+        open={viewerOpen}
+        onClose={handleClose}
+        images={images}
+        index={0}
+        portalAnchorRef={containerRef}
+        allowExport={allowExport}
+      />
+    </div>
+  );
+};
+
 const StandardToolContentBlock = ({
   content,
   onFilePathClick,
@@ -11474,16 +11578,11 @@ const StandardToolContentBlock = ({
           : buildSafeBase64DataUrl(content.mimeType, content.data);
       if (!src) return null;
       return (
-        <div>
-          <div {...stylex.props(activityTypography.footnote, viewStyles.toolContentLabel)}>
-            Image
-          </div>
-          <img
-            src={src}
-            alt={content.annotations?.audience ? 'Shared image' : 'Generated image'}
-            {...stylex.props(viewStyles.toolImage)}
-          />
-        </div>
+        <ToolContentImage
+          src={src}
+          alt={content.annotations?.audience ? 'Shared image' : 'Generated image'}
+          allowExport={!readonly}
+        />
       );
     }
     case 'audio': {

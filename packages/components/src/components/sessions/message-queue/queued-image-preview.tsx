@@ -1,6 +1,6 @@
 import { cn } from '@/lib/utils';
 import { runtimeAtom } from '@/atoms/runtime';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';
 import { Image as ImageIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -9,7 +9,10 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import { authTokenAtom } from '@/atoms/runtime';
 import { getSessionImageBlobUrl } from '@/lib/session-image-cache';
-import { ZoomableImageViewer } from '@/components/shared/zoomable-image-viewer';
+import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '@/components/shared/zoomable-image-viewer';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../../../style/theme-colors.stylex';
 
@@ -128,6 +131,31 @@ export function QueuedImagePreview({
     [image.fileName, image.imageId, originalUrl]
   );
 
+  const resolveOriginalSrc = useCallback(async () => {
+    if (originalUrl) return originalUrl;
+    if (!workspaceId || (!authToken && image.transport !== 'local' && !image.localImageId)) {
+      throw new Error(t('sessions.imageLoadUnavailable', 'Unable to load image'));
+    }
+    return await getSessionImageBlobUrl({
+      ...image,
+      workspaceId,
+      sessionId: image.storageSessionId ?? sessionId,
+      encryption: image.encryption,
+      attachmentToken: runtime?.workspaceId === workspaceId ? runtime.attachmentToken : undefined,
+      imageId: image.imageId,
+      transport: image.transport,
+      machineId: image.machineId,
+      token: authToken ?? '',
+      variant: 'original',
+    });
+  }, [authToken, image, originalUrl, runtime, sessionId, t, workspaceId]);
+
+  const handleContextMenu = useImageExportContextMenu({
+    resolveSrc: resolveOriginalSrc,
+    fileName: image.fileName,
+    disabled: loadFailed || !thumbnailUrl,
+  });
+
   useEffect(() => {
     let active = true;
     setThumbnailUrl(null);
@@ -206,6 +234,7 @@ export function QueuedImagePreview({
                 setPreviewOpen(true);
               }}
               onPointerDown={(event) => event.stopPropagation()}
+              onContextMenu={handleContextMenu}
               className={cn(stylex.props(styles.trigger).className, className)}
               style={{ width: size, height: size, cursor: loadFailed ? 'pointer' : undefined }}
               aria-label={

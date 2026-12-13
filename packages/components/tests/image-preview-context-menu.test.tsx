@@ -4,12 +4,27 @@ import { act, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { ZoomableImageViewer } from '../src/components/shared/zoomable-image-viewer';
+import { Provider, createStore } from 'jotai';
+import type { SessionId, WorkspaceId } from '@lody/shared';
 import {
+  ZoomableImageViewer,
+  useImageExportContextMenu,
+} from '../src/components/shared/zoomable-image-viewer';
+import {
+  runImagePreviewContextMenu,
   runTouchImagePreviewAction,
   type ImagePreviewExportBridge,
 } from '../src/lib/image-preview-export';
 import { initI18n } from '../src/i18n';
+import { SubagentRunHistory, WorkspaceUserImageBlock } from '../src/components/ai-gui/view';
+import { SessionFileImagePreview } from '../src/components/sessions/session-file-image-preview';
+import type { SubagentTask } from '../src/components/ai-gui/subagent-task-state';
+import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
+import { MessageSelectionContext } from '../src/components/ai-gui/message-selection';
+import { createSessionImageGalleryEntry } from '../src/lib/session-image-gallery';
+import { currentWorkspaceIdAtom } from '../src/atoms';
+import { authTokenAtom } from '../src/atoms/runtime';
+import { clearSessionImageCache } from '../src/lib/session-image-cache';
 
 const PNG_BYTES = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
 const PHOTO_SELECTOR_FOR_TEST = 'img.lody-photo-slider-image';
@@ -389,6 +404,329 @@ describe('image preview context menu', () => {
     });
 
     expect(document.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+  });
+
+  it('exports data: URLs directly without calling fetch (Electron connect-src CSP)', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    const dataUrl = `data:image/png;base64,${Buffer.from(PNG_BYTES).toString('base64')}`;
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('Electron connect-src CSP forbids fetch(data:)');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const copyBridge = createBridge('copy');
+    installImageIpc(copyBridge);
+    const copyOutcome = await runImagePreviewContextMenu({
+      src: dataUrl,
+      items: [{ action: 'copy', label: 'Copy Image' }],
+    });
+    expect(copyOutcome).toEqual({ kind: 'copied' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(new Uint8Array(copyBridge.copyToClipboard.mock.calls[0]![0].pngBytes)).toEqual(
+      PNG_BYTES
+    );
+
+    const saveBridge = createBridge('save');
+    installImageIpc(saveBridge);
+    const saveOutcome = await runImagePreviewContextMenu({
+      src: dataUrl,
+      items: [{ action: 'save', label: 'Save Image As…' }],
+    });
+    expect(saveOutcome).toEqual({ kind: 'saved' });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(saveBridge.saveAs.mock.calls[0]![0].fileName).toBe('image.png');
+    expect(new Uint8Array(saveBridge.saveAs.mock.calls[0]![0].bytes)).toEqual(PNG_BYTES);
+  });
+
+  it('right-clicks an inline attachment thumbnail in Electron and resolves original bytes only after action selection', async () => {
+    clearSessionImageCache();
+    vi.stubGlobal('Blob', NodeBlob);
+    const origBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 9, 8, 7, 6]);
+    const thumbBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+    const blobStore = new Map<string, Blob>();
+    let seq = 0;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = (blob: Blob | MediaSource) => {
+      const url = `blob:lody/inline-${++seq}`;
+      blobStore.set(url, blob as Blob);
+      return url;
+    };
+    URL.revokeObjectURL = (url: string) => {
+      blobStore.delete(url);
+    };
+
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.startsWith('blob:')) {
+          const blob = blobStore.get(url)!;
+          return { ok: true, status: 200, blob: async () => blob };
+        }
+        const isThumb = url.includes('/thumbnail');
+        const bytes = isThumb ? thumbBytes : origBytes;
+        return {
+          ok: true,
+          status: 200,
+          blob: async () => new NodeBlob([bytes], { type: 'image/png' }),
+        };
+      })
+    );
+
+    try {
+      const store = createStore();
+      store.set(currentWorkspaceIdAtom, 'ws-inline' as WorkspaceId);
+      store.set(authTokenAtom, 'tok-inline');
+      const entry = createSessionImageGalleryEntry({
+        sessionId: 'sess-inline' as SessionId,
+        messageId: 'msg-1',
+        itemIndex: 0,
+        imageIndex: 0,
+        image: {
+          type: 'image',
+          imageId: 'img-1',
+          mimeType: 'image/png',
+          sizeBytes: origBytes.byteLength,
+          fileName: 'capture.png',
+        },
+      });
+
+      const dismissBridge = createBridge(null);
+      installImageIpc(dismissBridge);
+
+      root = createRoot(container!);
+      await act(async () => {
+        root!.render(
+          <Provider store={store}>
+            <WorkspaceUserImageBlock entry={entry} variant="thumbnail" />
+          </Provider>
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const button = container!.querySelector<HTMLButtonElement>('button')!;
+      expect(button).not.toBeNull();
+      expect(requestedUrls.some((url) => url.includes('/thumbnail'))).toBe(true);
+      expect(requestedUrls.some((url) => !url.includes('/thumbnail') && !url.startsWith('blob:'))).toBe(
+        false
+      );
+
+      // Dismissing the menu must not fetch original bytes.
+      const dismissEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      await act(async () => {
+        button.dispatchEvent(dismissEvent);
+        await dismissBridge.finished;
+      });
+      expect(dismissEvent.defaultPrevented).toBe(true);
+      expect(requestedUrls.some((url) => !url.includes('/thumbnail') && !url.startsWith('blob:'))).toBe(
+        false
+      );
+
+      // Picking Save resolves original bytes, not thumbnail bytes.
+      const saveBridge = createBridge('save');
+      installImageIpc(saveBridge);
+      const saveEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      await act(async () => {
+        button.dispatchEvent(saveEvent);
+        await saveBridge.finished;
+      });
+      expect(saveEvent.defaultPrevented).toBe(true);
+      expect(saveBridge.saveAs.mock.calls[0]![0].fileName).toBe('capture.png');
+      expect(new Uint8Array(saveBridge.saveAs.mock.calls[0]![0].bytes)).toEqual(origBytes);
+    } finally {
+      clearSessionImageCache();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
+
+  it('suppresses inline right-click export in readonly history and passes through on web', async () => {
+    const bridge = createBridge('save');
+    installImageIpc(bridge);
+
+    function InlineImageHarness({ allowExport }: { allowExport: boolean }) {
+      const onContextMenu = useImageExportContextMenu({
+        src: IMAGE_SRC,
+        fileName: 'inline.png',
+        allowExport,
+      });
+      return <img src={IMAGE_SRC} alt="inline" onContextMenu={onContextMenu} />;
+    }
+
+    root = createRoot(container!);
+    act(() => root!.render(<InlineImageHarness allowExport={false} />));
+    const readonlyImg = container!.querySelector<HTMLImageElement>('img')!;
+    const readonlyEvent = await rightClick(readonlyImg);
+    expect(readonlyEvent.defaultPrevented).toBe(true);
+    expect(bridge.showMenu).not.toHaveBeenCalled();
+
+    delete window.__LODY_ELECTRON__;
+    delete window.ipc;
+    act(() => root!.render(<InlineImageHarness allowExport />));
+    const webImg = container!.querySelector<HTMLImageElement>('img')!;
+    const webEvent = await rightClick(webImg);
+    expect(webEvent.defaultPrevented).toBe(false);
+  });
+
+  it('zooms and exports tool-call image blocks and respects message selection and readonly modes', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    const dataBase64 = Buffer.from(PNG_BYTES).toString('base64');
+    const fetchSpy = vi.fn(async () => {
+      throw new Error('must not fetch data: URL');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    const saveBridge = createBridge('save');
+    installImageIpc(saveBridge);
+
+    const store = createStore();
+    const task: SubagentTask = {
+      type: 'subagent_task',
+      taskId: 'task-img',
+      description: 'Render chart',
+      status: 'completed',
+      run: {
+        snapshot: {
+          version: 1,
+          runId: 'run-img',
+          state: 'completed',
+        },
+        items: [
+          {
+            type: 'tool_call',
+            toolCallId: 'tc-img',
+            title: 'Render chart',
+            kind: 'other',
+            status: 'completed',
+            content: [
+              {
+                type: 'content',
+                content: {
+                  type: 'image',
+                  mimeType: 'image/png',
+                  data: dataBase64,
+                },
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    root = createRoot(container!);
+    const renderHistory = (
+      selection: Parameters<typeof MessageSelectionContext.Provider>[0]['value'] = null,
+      readonly: Parameters<typeof SessionReadonlyContext.Provider>[0]['value'] = null
+    ) => {
+      act(() =>
+        root!.render(
+          <Provider store={store}>
+            <SessionReadonlyContext.Provider value={readonly}>
+              <MessageSelectionContext.Provider value={selection}>
+                <SubagentRunHistory task={task} fontSize={14} />
+              </MessageSelectionContext.Provider>
+            </SessionReadonlyContext.Provider>
+          </Provider>
+        )
+      );
+    };
+
+    renderHistory();
+
+    // SubagentRunHistory renders the activity group header (expanded by default) followed by the tool card toggle.
+    const buttons = [...container!.querySelectorAll<HTMLButtonElement>('button')];
+    const toolDisclosure = buttons.find((button) => button.textContent?.includes('Render chart'))!;
+    expect(toolDisclosure).toBeDefined();
+    await act(async () => toolDisclosure.click());
+    const imageTrigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    )!;
+    expect(imageTrigger).not.toBeNull();
+
+    // Right-clicking exports the data: PNG directly without calling fetch().
+    const ctxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => {
+      imageTrigger.dispatchEvent(ctxEvent);
+      await saveBridge.finished;
+    });
+    expect(ctxEvent.defaultPrevented).toBe(true);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(new Uint8Array(saveBridge.saveAs.mock.calls[0]![0].bytes)).toEqual(PNG_BYTES);
+
+    // Left-clicking opens ZoomableImageViewer.
+    await act(async () => imageTrigger.click());
+    expect(document.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+
+    // Close viewer and verify MessageSelectionContext blocks zooming & export.
+    const close = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close image preview"]'
+    )!;
+    await act(async () => close.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    const selectionCtx = {
+      overlayRef: { current: null },
+      ids: new Set<string>(),
+      availableIds: new Set(['assistant-tool-img']),
+      toggle: vi.fn(),
+      begin: vi.fn(),
+      extend: vi.fn(),
+    };
+    const blockedBridge = createBridge('save');
+    installImageIpc(blockedBridge);
+    renderHistory(selectionCtx, null);
+    const selectTrigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    )!;
+    expect(selectTrigger.hasAttribute('data-message-selection-pass')).toBe(true);
+    await act(async () => selectTrigger.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    const selectCtxEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => {
+      selectTrigger.dispatchEvent(selectCtxEvent);
+    });
+    expect(selectCtxEvent.defaultPrevented).toBe(false);
+    expect(blockedBridge.showMenu).not.toHaveBeenCalled();
+
+    // Readonly context suppresses tool-call image export.
+    const readonlyBridge = createBridge('save');
+    installImageIpc(readonlyBridge);
+    renderHistory(null, { renderImage: () => null, renderFiles: () => null });
+    const readonlyTrigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    )!;
+    const roEvent = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => {
+      readonlyTrigger.dispatchEvent(roEvent);
+    });
+    expect(roEvent.defaultPrevented).toBe(true);
+    expect(readonlyBridge.showMenu).not.toHaveBeenCalled();
+  });
+
+  it('right-clicks a SessionFileImagePreview directly in Electron to save bytes', async () => {
+    stubImageFetch('image/png');
+    const saveBridge = createBridge('save');
+    installImageIpc(saveBridge);
+    root = createRoot(container!);
+    act(() =>
+      root!.render(<SessionFileImagePreview path="assets/mock.png" url={IMAGE_SRC} />)
+    );
+    const trigger = container!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open image in full screen"]'
+    )!;
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    await act(async () => {
+      trigger.dispatchEvent(event);
+      await saveBridge.finished;
+    });
+    expect(event.defaultPrevented).toBe(true);
+    expect(saveBridge.saveAs.mock.calls[0]![0].fileName).toBe('mock.png');
+    expect(new Uint8Array(saveBridge.saveAs.mock.calls[0]![0].bytes)).toEqual(PNG_BYTES);
   });
 });
 
