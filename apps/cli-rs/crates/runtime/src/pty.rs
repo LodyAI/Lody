@@ -15,21 +15,6 @@ use std::thread;
 const SCROLLBACK_MAX_BYTES: usize = 512 * 1024;
 const TITLE_PARSE_TAIL_BYTES: usize = 4096;
 
-const BLOCKED_TERMINAL_ENV_KEYS: [&str; 12] = [
-    "ELECTRON_RUN_AS_NODE",
-    "LODY_CLI_TOKEN",
-    "LODY_AGENT_SESSION_ID",
-    "LODY_ELECTRON_BOOTSTRAP",
-    "LODY_ELECTRON_SESSION_TOKEN",
-    "LODY_GIT_CRED_BROKER_STATE_FILE",
-    "LODY_GIT_CRED_BROKER_TOKEN",
-    "LODY_GIT_CRED_BROKER_URL",
-    "LODY_GIT_CRED_CONTEXT_TOKEN",
-    "LODY_MANAGED_GH_TOKEN_SHA256",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-];
-
 struct TerminalEntry {
     session_id: SessionId,
     cwd: String,
@@ -249,7 +234,7 @@ impl PtyPort for PortablePtyManager {
         let mut cmd = CommandBuilder::new(&spec.shell_program);
         cmd.args(&spec.shell_args);
         cmd.cwd(&spec.cwd);
-        for blocked in BLOCKED_TERMINAL_ENV_KEYS {
+        for blocked in lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST {
             cmd.env_remove(blocked);
         }
         for (k, v) in &spec.env {

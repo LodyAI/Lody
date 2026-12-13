@@ -58,7 +58,8 @@ pub mod keys {
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 pub const DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS: usize = 2;
 
-const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
+/// Mirrors `lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST` (checked by a lody-entry test).
+pub const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
     keys::ELECTRON_RUN_AS_NODE,
     keys::LODY_APP_SERVER_HOST_SECRET,
     keys::LODY_APP_SERVER_RUNNER_TOKEN,

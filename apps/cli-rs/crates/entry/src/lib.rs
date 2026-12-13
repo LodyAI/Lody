@@ -945,3 +945,17 @@ pub fn execute_offline_oneshot(
         }
     }
 }
+
+#[cfg(test)]
+mod child_env_blocklist_tests {
+    /// lody-env cannot depend on ports, so the agent-launch list and the terminal list are two
+    /// constants; a key missing from either leaks a host credential into a child process.
+    #[test]
+    fn env_and_ports_child_credential_blocklists_match() {
+        let mut from_env = lody_env::CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST.to_vec();
+        let mut from_ports = lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST.to_vec();
+        from_env.sort_unstable();
+        from_ports.sort_unstable();
+        assert_eq!(from_env, from_ports);
+    }
+}
