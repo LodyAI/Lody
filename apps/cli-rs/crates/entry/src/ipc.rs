@@ -2370,10 +2370,20 @@ async fn serve_local_daemon_inner(
         sync_port_for_push_sink.set_push_sink(push_sink);
         let svc_for_dp = Arc::clone(&service);
         let remote_for_dp = started_remote.clone();
+        let remote_for_obs = started_remote.clone();
         broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {
             svc_for_dp.notify_data_plane_room_changed(ws, room);
             if let Some(ref rh) = remote_for_dp {
                 rh.notify_room_updated(&ws.0, room.clone());
+            }
+        }));
+        broadcaster.set_room_observer_callback(Arc::new(move |ws, room, observed| {
+            if let Some(ref rh) = remote_for_obs {
+                if observed {
+                    rh.retain_room_observer(ws, room.clone());
+                } else {
+                    rh.release_room_observer(ws, room.clone());
+                }
             }
         }));
         let supervisor_started = crate::startup_workspaces::bootstrap_cold_start_supervisors(
