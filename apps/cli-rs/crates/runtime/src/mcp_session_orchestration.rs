@@ -2670,11 +2670,32 @@ impl DaemonRuntime {
             ));
         };
 
-        if op.state == OperationState::Active
-            && let Some(dp) = &self.data_plane
-            && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false)
-        {
-            op = reconciled;
+        if op.state == OperationState::Active {
+            if op.workspace_id == req.workspace_id.0 {
+                let mut synced_targets = BTreeSet::new();
+                for item in &op.items {
+                    if let Some(target_sid) = item
+                        .target_session_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && synced_targets.insert(target_sid.to_string())
+                    {
+                        self.sync_remote_session_for_read(
+                            &req.workspace_id,
+                            target_sid,
+                            None,
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
+            if let Some(dp) = &self.data_plane
+                && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false)
+            {
+                op = reconciled;
+            }
         }
 
         if op.state == OperationState::Finished {

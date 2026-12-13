@@ -256,6 +256,8 @@ impl DaemonRuntime {
 
         if let Some(dp) = &self.data_plane {
             if history_backend == Some("roost") {
+                self.sync_remote_roost_history_for_read(workspace_id, session_id)
+                    .await;
                 let raw = dp.roost_read_raw_entries(workspace_id, session_id)?;
                 entries = normalize_raw_history_entries(raw, &now_iso);
                 if let Ok(Some(doc)) = dp.read_session_doc_snapshot_fields(workspace_id, session_id)
@@ -1010,6 +1012,14 @@ impl DaemonRuntime {
             ));
         }
 
+        self.sync_remote_session_for_read(
+            &workspace_id,
+            &target_sid,
+            Some(target_meta.machine_id.as_str()),
+            target_meta.history_backend.as_deref(),
+        )
+        .await;
+
         let pre_active_turn_id = if turn_id.is_some() {
             let (live, active_tid, _, _) = self
                 .resolve_session_live_and_snapshot(&workspace_id, target_meta, true)
@@ -1425,6 +1435,7 @@ impl DaemonRuntime {
         };
 
         let mut items = Vec::with_capacity(session_ids.len());
+        let mut synced_remote_sids = BTreeSet::new();
         for raw_sid in session_ids {
             let resolved_sid = match self.resolve_session_selector(
                 Some(&raw_sid),
@@ -1458,6 +1469,16 @@ impl DaemonRuntime {
                 });
                 continue;
             };
+
+            if synced_remote_sids.insert(resolved_sid.clone()) {
+                self.sync_remote_session_for_read(
+                    &workspace_id,
+                    &resolved_sid,
+                    Some(meta.machine_id.as_str()),
+                    meta.history_backend.as_deref(),
+                )
+                .await;
+            }
 
             let (live, active_turn_id, queued_count, last_turn_failure) = self
                 .resolve_session_live_and_snapshot(&workspace_id, meta, true)
@@ -1735,6 +1756,14 @@ impl DaemonRuntime {
                 error: err,
             }));
         }
+
+        self.sync_remote_session_for_read(
+            &workspace_id,
+            &target_sid,
+            Some(target_meta.machine_id.as_str()),
+            target_meta.history_backend.as_deref(),
+        )
+        .await;
 
         let (raw_entries, _) = self
             .read_session_raw_history_entries(

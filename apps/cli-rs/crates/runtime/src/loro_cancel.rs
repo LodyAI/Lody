@@ -108,7 +108,7 @@ pub(crate) fn resolve_doc_cancel_action(
     let Some(m) = meta else {
         return DocCancelResolution::Ignore;
     };
-    if m.machine_id != machine_id || m.is_archived {
+    if m.machine_id != machine_id || m.is_archived || m.is_deleted {
         return DocCancelResolution::Ignore;
     }
     let marker = format!("cancel-request:{req_id}");
@@ -167,16 +167,6 @@ pub(crate) fn slot_busy_turn_id(slot: &SessionSlot) -> Option<&str> {
         SessionPhase::Running(r) => Some(&r.invocation.turn_id),
         SessionPhase::Settling { invocation, .. } => Some(&invocation.turn_id),
         SessionPhase::Idle { .. } | SessionPhase::Archived => None,
-    }
-}
-
-pub(crate) fn slot_idle_retained_matches(slot: &SessionSlot, req_tid: &str) -> bool {
-    match &slot.state.phase {
-        SessionPhase::Idle {
-            retained_turn: Some(r),
-            ..
-        } => turn_id_matches_target(&r.invocation.turn_id, req_tid),
-        _ => false,
     }
 }
 
@@ -265,26 +255,6 @@ pub(crate) async fn resolve_doc_cancel_async(
     resolve_doc_cancel_action(ctrl, meta.as_ref(), &machine_id)
 }
 
-pub(crate) fn handle_empty_targets_cancel(
-    seen: &SeenCancelMarkerMap,
-    deps: &DaemonDependencies,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    target_turn_id: Option<&str>,
-    pause_inbox: bool,
-    marker: Option<&str>,
-) -> CancelOutcome {
-    drop(record_cancel_marker_seen(seen, session_id, marker));
-    let paused_inbox = pause_inbox && target_turn_id.is_none();
-    if paused_inbox {
-        persist_pause_inbox_and_mq(deps, workspace_id, session_id);
-    }
-    CancelOutcome {
-        applied: false,
-        paused_inbox,
-    }
-}
-
 pub(crate) async fn wait_cancel_waiters(waiters: Vec<oneshot::Receiver<()>>, max_wait: Duration) {
     for rx in waiters {
         drop(tokio::time::timeout(max_wait, rx).await);
@@ -310,26 +280,55 @@ pub(crate) struct PostCancelArgs {
 pub(crate) enum SlotCancelPrecheck {
     Skip,
     IdleMatchedPause,
-    Proceed { was_cancelling: bool },
+    InFlightPreSubmit {
+        waiter: Option<oneshot::Receiver<()>>,
+    },
+    Proceed {
+        was_cancelling: bool,
+    },
 }
 
 pub(crate) fn precheck_slot_cancel(
     guard: &mut SessionSlot,
     seen: &SeenCancelMarkerMap,
     ctx: &SlotCancelCtx<'_>,
+    wait_for_release: bool,
+    any_applied: &mut bool,
     paused_workspaces: &mut Vec<WorkspaceId>,
 ) -> SlotCancelPrecheck {
-    if guard.state.is_archived() {
+    if guard.state.is_archived() || guard.ownership_lost {
         return SlotCancelPrecheck::Skip;
     }
     guard.state.last_observed_clock_ms = ctx.now_ms;
     let has_live = guard.state.is_busy() || guard.state.has_live_out_of_turn_work(ctx.now_ms);
     if !has_live {
+        if let Some(inflight_tid) = guard.in_flight_turn_id.clone() {
+            drop(record_cancel_marker_seen(seen, ctx.session_id, ctx.marker));
+            let matches = ctx
+                .target_turn_id
+                .is_none_or(|req| turn_id_matches_target(&inflight_tid, req));
+            if !matches {
+                return SlotCancelPrecheck::Skip;
+            }
+            guard.pre_submit_canceled_turn_id = Some(inflight_tid);
+            guard.interrupt_cancel = !ctx.pause_inbox;
+            guard.turn_cancel.cancel();
+            *any_applied = true;
+            if ctx.pause_inbox {
+                guard.state.inbox.paused = true;
+                paused_workspaces.push(ctx.ws.clone());
+            }
+            let waiter = if wait_for_release {
+                let (tx, rx) = oneshot::channel();
+                guard.cancel_waiters.push(tx);
+                Some(rx)
+            } else {
+                None
+            };
+            return SlotCancelPrecheck::InFlightPreSubmit { waiter };
+        }
         drop(record_cancel_marker_seen(seen, ctx.session_id, ctx.marker));
-        let idle_matches = ctx
-            .target_turn_id
-            .is_none_or(|req| slot_idle_retained_matches(guard, req));
-        if idle_matches && ctx.pause_inbox {
+        if ctx.target_turn_id.is_none() && ctx.pause_inbox {
             guard.state.inbox.paused = true;
             paused_workspaces.push(ctx.ws.clone());
         }

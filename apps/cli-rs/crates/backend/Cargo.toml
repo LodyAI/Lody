@@ -24,6 +24,7 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 zeroize.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

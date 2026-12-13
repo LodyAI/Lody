@@ -1,5 +1,6 @@
 mod agent_rpc;
 mod provider;
+mod schedule_sync;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::{
     SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
@@ -9,29 +10,47 @@ use crate::convex_client::{
     ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking_for_data_dir,
 };
 use crate::loro_streams::{
-    StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url, meta_stream_url,
-    presence_stream_url, schedule_doc_stream_url, schedule_registry_stream_url,
-    session_doc_stream_url,
+    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url,
+    meta_stream_url, presence_stream_url, session_doc_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, ErrorDisposition, LocalMachineRegistration,
-    PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
-    RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
+    LocalMachineRegistration, LoroMetaSessionInfo, PortError, PortErrorKind, PortResult,
+    RemoteCatalogBootstrap, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const TRANSIENT_SESSION_RETAIN_MS: u64 = 120_000;
+
+struct SessionWatcherState {
+    cancel: CancellationToken,
+    owner_pending: AtomicBool,
+    local_observers: AtomicUsize,
+    sse_after_boot: AtomicBool,
+    transient_until_mono_ms: Mutex<Option<u64>>,
+    transient_wake: Arc<tokio::sync::Notify>,
+    boot_signal: Arc<(Mutex<Option<PortResult<()>>>, Condvar)>,
+}
+
+enum SessionWatcherDemand {
+    OwnerPending(bool),
+    RetainObserver,
+    ReleaseObserver,
+    TransientRead { retain_ms: u64 },
+    TransientLease { retain_ms: u64 },
+}
 
 struct RoomSyncEntry {
     stream_url: String,
@@ -59,6 +78,7 @@ fn room_backoff_label(room: &DataPlaneRoom) -> String {
         DataPlaneRoom::Meta => "meta".to_string(),
         DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
         DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
+        DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
     }
 }
 
@@ -66,6 +86,7 @@ struct CloudCoordinator {
     ctx: RemoteSyncContext,
     convex: Arc<ConvexAsyncClient>,
     streams: StreamsHttpClient,
+    roost: Arc<crate::roost_transport::RoostTransportCoordinator>,
     monitor: Arc<CloudMachineMonitor>,
     presence_instance_id: String,
     root_cancel: CancellationToken,
@@ -73,8 +94,9 @@ struct CloudCoordinator {
     workspace_links: Mutex<BTreeMap<String, Arc<WorkspaceCloudLink>>>,
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
-    synced_sessions: Mutex<BTreeSet<(String, String)>>,
     synced_schedules: Mutex<BTreeSet<(String, String)>>,
+    session_watchers: Mutex<BTreeMap<(String, String), Arc<SessionWatcherState>>>,
+    pending_offline_rooms: Mutex<BTreeMap<String, Vec<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
@@ -109,43 +131,77 @@ impl CloudCoordinator {
         self.bootstrap_inflight.lock().remove(&workspace_id);
     }
 
+    fn session_needs_owner_sync(
+        sync_port: &dyn DataPlaneSyncPort,
+        ws: &WorkspaceId,
+        info: &LoroMetaSessionInfo,
+    ) -> bool {
+        if info.is_archived || info.is_deleted {
+            return false;
+        }
+        if info.latest_user_msg_id.is_some()
+            && info.latest_user_msg_id != info.last_handled_user_msg_id
+        {
+            return true;
+        }
+        sync_port
+            .has_ready_loro_mq_entry(ws, &info.session_id)
+            .unwrap_or(false)
+            || sync_port
+                .read_loro_session_control(ws, &info.session_id)
+                .is_ok_and(|ctrl| ctrl.queued_count > 0 || ctrl.has_queued_drafts)
+    }
+
     async fn session_still_needs_sync(&self, workspace_id: &str, session_id: &str) -> Option<bool> {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let machine_id = self.ctx.machine_id.clone();
+        let target_sid = session_id.to_string();
         tokio::task::spawn_blocking(move || {
-            sync_port.list_machine_sessions_needing_dispatch(&ws, &machine_id)
+            sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &machine_id)
+                .map(|sessions| {
+                    sessions.into_iter().any(|info| {
+                        info.session_id == target_sid
+                            && Self::session_needs_owner_sync(&*sync_port, &ws, &info)
+                    })
+                })
         })
         .await
         .ok()?
         .ok()
-        .map(|sessions| {
-            sessions.into_iter().any(|info| {
-                info.session_id == session_id
-                    && !info.is_archived
-                    && ((info.latest_user_msg_id.is_some()
-                        && info.latest_user_msg_id != info.last_handled_user_msg_id)
-                        || info.message_queue_updated_at.is_some())
-            })
-        })
     }
 
     fn remove_workspace(&self, workspace_id: &str) {
         if let Some(link) = self.workspace_links.lock().remove(workspace_id) {
             link.shutdown();
         }
+        self.roost.remove_workspace(workspace_id);
         self.ctx
             .sync_port
             .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
             .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
         self.sync_machines.lock().remove(workspace_id);
         self.rooms.lock().retain(|(ws, _), _| ws != workspace_id);
-        self.synced_sessions
-            .lock()
-            .retain(|(ws, _)| ws != workspace_id);
         self.synced_schedules
             .lock()
             .retain(|(ws, _)| ws != workspace_id);
+        let removed_watchers: Vec<Arc<SessionWatcherState>> = {
+            let mut watchers = self.session_watchers.lock();
+            let keys: Vec<(String, String)> = watchers
+                .keys()
+                .filter(|(ws, _)| ws == workspace_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| watchers.remove(&k))
+                .collect()
+        };
+        for watcher in removed_watchers {
+            watcher.cancel.cancel();
+            watcher.transient_wake.notify_one();
+        }
+        self.pending_offline_rooms.lock().remove(workspace_id);
         self.active_session_presence
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
@@ -250,21 +306,36 @@ impl CloudCoordinator {
         map.get(&(workspace_id.to_string(), room.clone())).cloned()
     }
 
-    fn decode_deltas(is_flock: bool, items: &[Vec<u8>]) -> Vec<DataPlaneDelta> {
-        items
-            .iter()
-            .filter(|raw| !raw.is_empty())
-            .filter_map(|raw| {
-                if is_flock {
-                    serde_json::from_slice::<Value>(raw)
-                        .ok()
-                        .map(|bundle| DataPlaneDelta::FlockJson { bundle })
-                } else {
-                    Some(DataPlaneDelta::DocUpdate {
-                        data_base64: STANDARD.encode(raw),
-                    })
-                }
+    fn decode_raw_delta(is_flock: bool, raw: &[u8]) -> Option<DataPlaneDelta> {
+        if raw.is_empty() {
+            return None;
+        }
+        if is_flock {
+            if raw.starts_with(b"FLK2") || raw.starts_with(b"FLOK") || raw.starts_with(b"FLKD") {
+                Some(DataPlaneDelta::FlockBinary {
+                    data_base64: STANDARD.encode(raw),
+                })
+            } else {
+                serde_json::from_slice::<Value>(raw)
+                    .ok()
+                    .map(|bundle| DataPlaneDelta::FlockJson { bundle })
+            }
+        } else {
+            Some(DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(raw),
             })
+        }
+    }
+
+    fn decode_deltas(
+        is_flock: bool,
+        snapshot: Option<&[u8]>,
+        items: &[Vec<u8>],
+    ) -> Vec<DataPlaneDelta> {
+        snapshot
+            .into_iter()
+            .chain(items.iter().map(Vec::as_slice))
+            .filter_map(|raw| Self::decode_raw_delta(is_flock, raw))
             .collect()
     }
 
@@ -377,6 +448,7 @@ impl CloudCoordinator {
                         .ok()
                         .or_else(|| Some(vb.to_string()))
                 }
+                DataPlaneRoom::RoostStream { .. } => None,
             },
         }
     }
@@ -434,7 +506,8 @@ impl CloudCoordinator {
             };
             let raw_opt = match delta {
                 DataPlaneDelta::FlockJson { bundle } => serde_json::to_vec(&bundle).ok(),
-                DataPlaneDelta::DocUpdate { data_base64 } => STANDARD.decode(&data_base64).ok(),
+                DataPlaneDelta::DocUpdate { data_base64 }
+                | DataPlaneDelta::FlockBinary { data_base64 } => STANDARD.decode(&data_base64).ok(),
             };
             let Some(raw) = raw_opt else {
                 return Ok(());
@@ -605,12 +678,33 @@ impl CloudCoordinator {
         });
     }
 
+    fn queue_offline_room(&self, workspace_id: &str, room: &DataPlaneRoom) {
+        if workspace_id == "local" || workspace_id.starts_with("lw_") {
+            return;
+        }
+        let mut pending = self.pending_offline_rooms.lock();
+        let rooms = pending.entry(workspace_id.to_string()).or_default();
+        if !rooms.contains(room) {
+            rooms.push(room.clone());
+        }
+    }
+
+    fn take_offline_rooms(&self, workspace_id: &str) -> Vec<DataPlaneRoom> {
+        self.pending_offline_rooms
+            .lock()
+            .remove(workspace_id)
+            .unwrap_or_default()
+    }
+
     fn mark_room_dirty(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
     ) -> Option<(Arc<WorkspaceCloudLink>, Arc<RoomSyncEntry>)> {
-        let link = self.workspace_link_for(workspace_id)?;
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            self.queue_offline_room(workspace_id, room);
+            return None;
+        };
         if link.cancel.is_cancelled() || link.auth.is_revoked() {
             return None;
         }
@@ -646,6 +740,13 @@ impl CloudCoordinator {
     }
 
     async fn push_room_delta(self: &Arc<Self>, workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            let link = self.workspace_link_for(workspace_id);
+            self.roost
+                .push_session_now(workspace_id, &session_id, link)
+                .await;
+            return;
+        }
         if let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) {
             // RPC callers still await their own flush before replying.
             self.flush_room_push(workspace_id, &room, &entry, &link, false)
@@ -677,8 +778,28 @@ impl CloudCoordinator {
             self.push_room_delta_locked(workspace_id, room, entry, link)
                 .await
         };
-        if let Err(err) = res {
-            self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, &err);
+        match res {
+            Ok(()) => {
+                if let DataPlaneRoom::Doc { doc_id } = room
+                    && let Some(sid) = doc_id.strip_prefix("session-")
+                    && self
+                        .session_belongs_to_local_machine(workspace_id, sid)
+                        .await
+                    && let Ok(snap) = link.auth.current()
+                {
+                    self.request_session_watcher(
+                        Arc::clone(link),
+                        &snap.gateway_base_url,
+                        sid.to_string(),
+                        SessionWatcherDemand::TransientLease {
+                            retain_ms: TRANSIENT_SESSION_RETAIN_MS,
+                        },
+                    );
+                }
+            }
+            Err(err) => {
+                self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, &err);
+            }
         }
     }
 
@@ -718,7 +839,7 @@ impl CloudCoordinator {
                 None,
             )
         })?;
-        let deltas = Self::decode_deltas(entry.is_flock, &boot.items);
+        let deltas = Self::decode_deltas(entry.is_flock, boot.snapshot.as_deref(), &boot.items);
         if !deltas.is_empty() {
             self.import_deltas_into_local(workspace_id, room, &deltas)
                 .await?;
@@ -753,7 +874,7 @@ impl CloudCoordinator {
             {
                 pending_push_err = Some(err);
             }
-            let deltas = Self::decode_deltas(entry.is_flock, items);
+            let deltas = Self::decode_deltas(entry.is_flock, None, items);
             if !deltas.is_empty() {
                 self.import_deltas_into_local(workspace_id, room, &deltas)
                     .await?;
@@ -782,6 +903,7 @@ impl CloudCoordinator {
 
         if matches!(room, DataPlaneRoom::Meta) {
             self.ensure_machine_sessions_synced(workspace_id).await;
+            self.roost.flush_offline_workspace(Arc::clone(link));
         }
         if matches!(
             room,
@@ -798,16 +920,25 @@ impl CloudCoordinator {
     fn spawn_crdt_sse_loop(
         self: &Arc<Self>,
         link: Arc<WorkspaceCloudLink>,
+        stream_cancel: CancellationToken,
         room: DataPlaneRoom,
         entry: Arc<RoomSyncEntry>,
         initial_offset: String,
     ) {
-        self.spawn_crdt_sse_loop_with_sync_gate(link, room, entry, initial_offset, None);
+        self.spawn_crdt_sse_loop_with_sync_gate(
+            link,
+            stream_cancel,
+            room,
+            entry,
+            initial_offset,
+            None,
+        );
     }
 
     fn spawn_crdt_sse_loop_with_sync_gate(
         self: &Arc<Self>,
         link: Arc<WorkspaceCloudLink>,
+        stream_cancel: CancellationToken,
         room: DataPlaneRoom,
         entry: Arc<RoomSyncEntry>,
         initial_offset: String,
@@ -825,7 +956,10 @@ impl CloudCoordinator {
                 &[&coord.ctx.machine_id, &ws, &room_label],
             ));
             loop {
-                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                if stream_cancel.is_cancelled()
+                    || link.cancel.is_cancelled()
+                    || link.auth.is_revoked()
+                {
                     return;
                 }
                 let snap = match link.auth.current_or_proactive_refresh(coord.as_ref()).await {
@@ -847,6 +981,7 @@ impl CloudCoordinator {
                         let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                         tokio::select! {
+                            _ = stream_cancel.cancelled() => return,
                             _ = link.cancel.cancelled() => return,
                             _ = tokio::time::sleep(delay) => {}
                         }
@@ -876,10 +1011,10 @@ impl CloudCoordinator {
 
                 let res = coord
                     .streams
-                    .open_sse_once(
+                    .open_crdt_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
-                        &link.cancel,
+                        &stream_cancel,
                         move || {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
@@ -953,8 +1088,63 @@ impl CloudCoordinator {
                     sync_gen = Some(next_gen);
                 }
 
-                if link.cancel.is_cancelled() {
+                if stream_cancel.is_cancelled() || link.cancel.is_cancelled() {
                     return;
+                }
+
+                if matches!(res, Ok(SseOutcome::StreamGone)) {
+                    match coord
+                        .bootstrap_room_from_remote(&ws, &room, &entry, &link)
+                        .await
+                    {
+                        Ok(new_offset) => {
+                            offset = new_offset;
+                            backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                0x4352_4454_5353_4531,
+                                &[&coord.ctx.machine_id, &ws, &room_label],
+                            ));
+                            coord
+                                .ctx
+                                .local_push_sink
+                                .notify_room_updated(&ws, room.clone());
+                            if matches!(room, DataPlaneRoom::Meta) {
+                                coord.ensure_machine_sessions_synced(&ws).await;
+                            } else if matches!(
+                                room,
+                                DataPlaneRoom::FlockDoc { ref flock_doc_id }
+                                    if flock_doc_id == &format!("{ws}:sr")
+                            ) {
+                                coord.ensure_workspace_schedules_synced(&ws).await;
+                            }
+                            (coord.ctx.room_changed_notifier)(&WorkspaceId(ws.clone()), &room);
+                            continue;
+                        }
+                        Err(err) if err.kind == PortErrorKind::Forbidden => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws,
+                                error_code = err.code.as_str(),
+                                error = %err,
+                                "cloud crdt re-bootstrap forbidden after 410; stopping stream"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            let retry_after = match err.disposition {
+                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                                _ => None,
+                            };
+                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                            if !delay.is_zero() {
+                                tokio::select! {
+                                    _ = stream_cancel.cancelled() => return,
+                                    _ = link.cancel.cancelled() => return,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
                 }
 
                 let est = if import_failed.load(Ordering::SeqCst) {
@@ -964,7 +1154,7 @@ impl CloudCoordinator {
                 };
                 let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
                 let reconnect_delay = match res {
-                    Ok(()) => backoff.on_connection_closed(est, now_mono, None),
+                    Ok(_) => backoff.on_connection_closed(est, now_mono, None),
                     Err(err) if err.kind == PortErrorKind::Forbidden => {
                         lody_telemetry::tracing::warn!(
                             workspace_id = %ws,
@@ -1009,6 +1199,7 @@ impl CloudCoordinator {
                 };
                 if !reconnect_delay.is_zero() {
                     tokio::select! {
+                        _ = stream_cancel.cancelled() => return,
                         _ = link.cancel.cancelled() => return,
                         _ = tokio::time::sleep(reconnect_delay) => {}
                     }
@@ -1066,6 +1257,7 @@ impl CloudCoordinator {
                         );
                         coord.spawn_crdt_sse_loop(
                             Arc::clone(&link_task),
+                            link_task.cancel.clone(),
                             room.clone(),
                             entry,
                             offset,
@@ -1115,247 +1307,366 @@ impl CloudCoordinator {
         });
     }
 
-    fn spawn_schedule_registry_sync(
-        self: &Arc<Self>,
-        link: Arc<WorkspaceCloudLink>,
-        gateway_base_url: String,
-    ) {
-        let workspace_id = link.workspace_id.clone();
-        let flock_doc_id = format!("{workspace_id}:sr");
-        let room = DataPlaneRoom::FlockDoc {
-            flock_doc_id: flock_doc_id.clone(),
-        };
-        let stream_url = schedule_registry_stream_url(&gateway_base_url, &workspace_id);
-        let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, false);
-        let initial_gen = match self
-            .ctx
-            .sync_port
-            .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.clone()), &room)
+    async fn session_belongs_to_local_machine(&self, workspace_id: &str, session_id: &str) -> bool {
+        let sync_port = Arc::clone(&self.ctx.sync_port);
+        let ws = WorkspaceId(workspace_id.to_string());
+        let sid = session_id.to_string();
+        let mid = self.ctx.machine_id.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(Some(fields)) = sync_port.read_session_meta_fields_map(&ws, &sid) {
+                return fields
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some(mid.as_str());
+            }
+            sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &mid)
+                .map(|list| list.into_iter().any(|info| info.session_id == sid))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    fn signal_watcher_boot(state: &SessionWatcherState, res: PortResult<()>) {
+        let mut slot = state.boot_signal.0.lock();
+        if slot.is_none() {
+            *slot = Some(res);
+            state.boot_signal.1.notify_all();
+        }
+    }
+
+    fn watcher_needs_stay_alive(&self, state: &SessionWatcherState) -> bool {
+        if state.owner_pending.load(Ordering::SeqCst)
+            || state.local_observers.load(Ordering::SeqCst) > 0
         {
-            Ok(gen_token) => gen_token,
-            Err(err) => {
-                Err::<(), _>(err).log_debug_if_err("cloud_bridge.begin_sr_sync_gen");
-                0
+            return true;
+        }
+        let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
+        let mut until_guard = state.transient_until_mono_ms.lock();
+        match *until_guard {
+            Some(deadline) if deadline > now_mono => true,
+            Some(_) => {
+                *until_guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn maybe_release_session_watcher(
+        &self,
+        ws: &str,
+        sid: &str,
+        expected: &Arc<SessionWatcherState>,
+    ) {
+        if self.watcher_needs_stay_alive(expected) {
+            return;
+        }
+        let key = (ws.to_string(), sid.to_string());
+        let removed = {
+            let mut watchers = self.session_watchers.lock();
+            if watchers
+                .get(&key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+                && !self.watcher_needs_stay_alive(expected)
+            {
+                watchers.remove(&key)
+            } else {
+                None
             }
         };
-        self.ctx
-            .sync_port
-            .mark_remote_room_sync_pending(&WorkspaceId(workspace_id.clone()), &room)
-            .log_debug_if_err("cloud_bridge.mark_sr_sync_pending");
+        if let Some(watcher) = removed {
+            watcher.cancel.cancel();
+            watcher.transient_wake.notify_one();
+            Self::signal_watcher_boot(
+                &watcher,
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "session watcher released",
+                )),
+            );
+        }
+    }
+
+    fn request_session_watcher(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        session_id: String,
+        demand: SessionWatcherDemand,
+    ) -> Option<Arc<SessionWatcherState>> {
+        let ws_owned = link.workspace_id.clone();
+        let key = (ws_owned.clone(), session_id.clone());
+        let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
+        let mut spawn_state: Option<Arc<SessionWatcherState>> = None;
+        let state = {
+            let mut watchers = self.session_watchers.lock();
+            if let Some(existing) = watchers.get(&key)
+                && !existing.cancel.is_cancelled()
+            {
+                match demand {
+                    SessionWatcherDemand::OwnerPending(pending) => {
+                        existing.owner_pending.store(pending, Ordering::SeqCst);
+                        if pending {
+                            existing.sse_after_boot.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    SessionWatcherDemand::RetainObserver => {
+                        existing.local_observers.fetch_add(1, Ordering::SeqCst);
+                        existing.sse_after_boot.store(true, Ordering::SeqCst);
+                    }
+                    SessionWatcherDemand::ReleaseObserver => {
+                        if existing.local_observers.load(Ordering::SeqCst) > 0 {
+                            existing.local_observers.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    SessionWatcherDemand::TransientRead { retain_ms } => {
+                        let deadline = now_mono.saturating_add(retain_ms.max(1));
+                        let mut guard = existing.transient_until_mono_ms.lock();
+                        let next = guard.map_or(deadline, |prev| prev.max(deadline));
+                        *guard = Some(next);
+                        existing.transient_wake.notify_one();
+                    }
+                    SessionWatcherDemand::TransientLease { retain_ms } => {
+                        existing.sse_after_boot.store(true, Ordering::SeqCst);
+                        let deadline = now_mono.saturating_add(retain_ms.max(1));
+                        let mut guard = existing.transient_until_mono_ms.lock();
+                        let next = guard.map_or(deadline, |prev| prev.max(deadline));
+                        *guard = Some(next);
+                        existing.transient_wake.notify_one();
+                    }
+                }
+                Arc::clone(existing)
+            } else {
+                if matches!(
+                    demand,
+                    SessionWatcherDemand::OwnerPending(false)
+                        | SessionWatcherDemand::ReleaseObserver
+                ) {
+                    watchers.remove(&key);
+                    return None;
+                }
+                let transient_until = match demand {
+                    SessionWatcherDemand::TransientRead { retain_ms }
+                    | SessionWatcherDemand::TransientLease { retain_ms } => {
+                        Some(now_mono.saturating_add(retain_ms.max(1)))
+                    }
+                    _ => None,
+                };
+                let sse_after_boot = !matches!(demand, SessionWatcherDemand::TransientRead { .. });
+                let created = Arc::new(SessionWatcherState {
+                    cancel: link.cancel.child_token(),
+                    owner_pending: AtomicBool::new(matches!(
+                        demand,
+                        SessionWatcherDemand::OwnerPending(true)
+                    )),
+                    local_observers: AtomicUsize::new(usize::from(matches!(
+                        demand,
+                        SessionWatcherDemand::RetainObserver
+                    ))),
+                    sse_after_boot: AtomicBool::new(sse_after_boot),
+                    transient_until_mono_ms: Mutex::new(transient_until),
+                    transient_wake: Arc::new(tokio::sync::Notify::new()),
+                    boot_signal: Arc::new((Mutex::new(None), Condvar::new())),
+                });
+                watchers.insert(key.clone(), Arc::clone(&created));
+                spawn_state = Some(Arc::clone(&created));
+                created
+            }
+        };
+
+        if let Some(watcher) = spawn_state {
+            self.spawn_session_watcher_task(
+                Arc::clone(&link),
+                gateway_base_url,
+                session_id,
+                watcher,
+            );
+        } else if matches!(
+            demand,
+            SessionWatcherDemand::OwnerPending(false) | SessionWatcherDemand::ReleaseObserver
+        ) {
+            self.maybe_release_session_watcher(&ws_owned, &session_id, &state);
+        }
+        Some(state)
+    }
+
+    fn spawn_session_watcher_task(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        session_id: String,
+        watcher: Arc<SessionWatcherState>,
+    ) {
+        let ws_owned = link.workspace_id.clone();
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        let url = session_doc_stream_url(gateway_base_url, &ws_owned, &session_id);
+        let entry = self.register_room_entry(&ws_owned, room.clone(), url, false, false);
+
+        // Spawn bounded transient lease reaper so temporary observers clean up deterministically.
+        let reaper_coord = Arc::clone(self);
+        let reaper_ws = ws_owned.clone();
+        let reaper_sid = session_id.clone();
+        let reaper_state = Arc::clone(&watcher);
+        let reaper_spawn = Arc::clone(&link);
+        reaper_spawn.spawn(async move {
+            loop {
+                if reaper_state.cancel.is_cancelled() {
+                    return;
+                }
+                let deadline_opt = *reaper_state.transient_until_mono_ms.lock();
+                if let Some(deadline) = deadline_opt {
+                    let now = reaper_coord.ctx.clock.now_monotonic_ms().as_u64();
+                    if now >= deadline {
+                        reaper_coord.maybe_release_session_watcher(
+                            &reaper_ws,
+                            &reaper_sid,
+                            &reaper_state,
+                        );
+                        if reaper_state.cancel.is_cancelled() {
+                            return;
+                        }
+                    } else {
+                        tokio::select! {
+                            _ = reaper_state.cancel.cancelled() => return,
+                            _ = reaper_state.transient_wake.notified() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(deadline - now)) => {}
+                        }
+                        continue;
+                    }
+                }
+                tokio::select! {
+                    _ = reaper_state.cancel.cancelled() => return,
+                    _ = reaper_state.transient_wake.notified() => {}
+                }
+            }
+        });
+
         let coord = Arc::clone(self);
         let link_spawn = Arc::clone(&link);
         let link_task = Arc::clone(&link);
         link_spawn.spawn(async move {
             let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                0x5352_5245_4749_5354,
-                &[&coord.ctx.machine_id, &workspace_id],
+                0x5345_5353_424F_4F54,
+                &[&coord.ctx.machine_id, &ws_owned, &session_id],
             ));
-            loop {
-                if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
-                    return;
-                }
+            let mut idle_retries = 0usize;
+            let next_offset = loop {
                 match coord
-                    .bootstrap_room_from_remote(&workspace_id, &room, &entry, &link_task)
+                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
                     .await
                 {
                     Ok(offset) => {
-                        if let Err(err) = coord.ctx.sync_port.mark_remote_room_bootstrapped(
-                            &WorkspaceId(workspace_id.clone()),
-                            &room,
-                        ) {
-                            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_sr_bootstrapped");
-                        }
-                        coord.ensure_workspace_schedules_synced(&workspace_id).await;
-                        coord
-                            .ctx
-                            .local_push_sink
-                            .notify_room_updated(&workspace_id, room.clone());
-                        (coord.ctx.room_changed_notifier)(
-                            &WorkspaceId(workspace_id.clone()),
-                            &room,
-                        );
-                        coord.spawn_crdt_sse_loop_with_sync_gate(
-                            Arc::clone(&link_task),
-                            room.clone(),
-                            entry,
-                            offset,
-                            Some(initial_gen),
-                        );
-                        return;
+                        Self::signal_watcher_boot(&watcher, Ok(()));
+                        break offset;
                     }
                     Err(err)
-                        if err.disposition.is_auth_revoked()
-                            || err.kind == PortErrorKind::Forbidden =>
+                        if !watcher.owner_pending.load(Ordering::SeqCst)
+                            && err.kind == PortErrorKind::NotFound =>
                     {
-                        Err::<(), _>(err).log_warn_if_err("cloud_bridge.schedule_registry_auth");
+                        Self::signal_watcher_boot(&watcher, Ok(()));
+                        coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
                         return;
                     }
-                    Err(err)
-                        if err.kind == PortErrorKind::NotFound
-                            || Self::is_transient_session_bootstrap_error(&err) =>
-                    {
-                        let retry_after = if err.kind == PortErrorKind::NotFound {
-                            Some(30_000)
-                        } else {
-                            match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
+                    Err(err) if CloudCoordinator::is_transient_session_bootstrap_error(&err) => {
+                        if watcher.owner_pending.load(Ordering::SeqCst) {
+                            if coord.session_still_needs_sync(&ws_owned, &session_id).await
+                                == Some(false)
+                            {
+                                watcher.owner_pending.store(false, Ordering::SeqCst);
+                                if !coord.watcher_needs_stay_alive(&watcher) {
+                                    Self::signal_watcher_boot(&watcher, Ok(()));
+                                    coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                                    return;
+                                }
                             }
+                        } else {
+                            idle_retries += 1;
+                            if idle_retries >= 3 {
+                                Self::signal_watcher_boot(&watcher, Err(err));
+                                coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                                return;
+                            }
+                        }
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => err.retry_after_ms(),
                         };
                         let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, retry_after);
                         lody_telemetry::tracing::debug!(
-                            workspace_id = %workspace_id,
+                            workspace_id = %ws_owned,
+                            session_id = %session_id,
                             delay_ms = delay.as_millis() as u64,
                             error_code = err.code.as_str(),
                             error = %err,
-                            "schedule registry bootstrap failed; retrying independently"
+                            "session document bootstrap failed transiently; retrying"
                         );
                         tokio::select! {
-                            _ = link_task.cancel.cancelled() => return,
+                            _ = watcher.cancel.cancelled() => {
+                                coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                                return;
+                            }
+                            _ = link_task.cancel.cancelled() => {
+                                coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                                return;
+                            }
                             _ = tokio::time::sleep(delay) => {}
                         }
                     }
                     Err(err) => {
+                        Self::signal_watcher_boot(&watcher, Err(err.clone()));
+                        coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
                         Err::<(), _>(err)
-                            .log_warn_if_err("cloud_bridge.schedule_registry_bootstrap");
+                            .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
                         return;
                     }
                 }
+            };
+            coord
+                .ctx
+                .local_push_sink
+                .notify_room_updated(&ws_owned, room.clone());
+            (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
+            let keep_sse = watcher.owner_pending.load(Ordering::SeqCst)
+                || watcher.local_observers.load(Ordering::SeqCst) > 0
+                || watcher.sse_after_boot.load(Ordering::SeqCst);
+            if !keep_sse {
+                coord.release_watcher_on_exit(&ws_owned, &session_id, &watcher);
+                return;
             }
+            coord.spawn_crdt_sse_loop(
+                Arc::clone(&link_task),
+                watcher.cancel.clone(),
+                room.clone(),
+                entry,
+                next_offset,
+            );
         });
     }
 
-    async fn ensure_workspace_schedules_synced(self: &Arc<Self>, workspace_id: &str) {
-        let Some(link) = self.workspace_link_for(workspace_id) else {
-            return;
-        };
-        let Ok(snap) = link.auth.current() else {
-            return;
-        };
-        let sync_port = Arc::clone(&self.ctx.sync_port);
-        let ws = WorkspaceId(workspace_id.to_string());
-        let sr_room = DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{workspace_id}:sr"),
-        };
-        let mid = self.ctx.machine_id.clone();
-        let scan_res = tokio::task::spawn_blocking(move || -> PortResult<Vec<String>> {
-            let tombstones = sync_port
-                .flock_scan_prefix(&ws, &sr_room, &["tombstone"])?
-                .into_iter()
-                .filter_map(|(key, _)| (key.len() == 2).then(|| key[1].clone()))
-                .collect::<BTreeSet<String>>();
-            let rows = sync_port.flock_scan_prefix(&ws, &sr_room, &["schedule"])?;
-            let mut ids = BTreeSet::new();
-            for (key, val) in rows {
-                if key.len() != 2 || key[0] != "schedule" || key[1].is_empty() {
-                    continue;
-                }
-                if tombstones.contains(&key[1]) {
-                    continue;
-                }
-                let row_mid = val
-                    .get("machineId")
-                    .or_else(|| val.get("machine_id"))
-                    .and_then(Value::as_str);
-                if row_mid == Some(mid.as_str()) {
-                    ids.insert(key[1].clone());
-                }
-            }
-            Ok(ids.into_iter().collect())
-        })
-        .await;
-        let schedule_ids = match scan_res {
-            Ok(Ok(ids)) => ids,
-            _ => return,
-        };
-
-        for schedule_id in schedule_ids {
-            let key = (workspace_id.to_string(), schedule_id.clone());
-            if !self.synced_schedules.lock().insert(key.clone()) {
-                continue;
-            }
-            let room = DataPlaneRoom::Doc {
-                doc_id: format!("schedule-{schedule_id}"),
-            };
-            let url = schedule_doc_stream_url(&snap.gateway_base_url, workspace_id, &schedule_id);
-            let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
-            let initial_gen = match self
-                .ctx
-                .sync_port
-                .begin_remote_room_sync_generation(&WorkspaceId(workspace_id.to_string()), &room)
-            {
-                Ok(gen_token) => gen_token,
-                Err(err) => {
-                    Err::<(), _>(err).log_debug_if_err("cloud_bridge.begin_schedule_sync_gen");
-                    0
-                }
-            };
-            let coord = Arc::clone(self);
-            let ws_owned = workspace_id.to_string();
-            let sched_owned = schedule_id.clone();
-            let link_spawn = Arc::clone(&link);
-            let link_task = Arc::clone(&link);
-            link_spawn.spawn(async move {
-                let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                    0x5343_4844_424F_4F54,
-                    &[&coord.ctx.machine_id, &ws_owned, &sched_owned],
-                ));
-                let next_offset = loop {
-                    if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
-                        coord.synced_schedules.lock().remove(&key);
-                        return;
-                    }
-                    match coord
-                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
-                        .await
-                    {
-                        Ok(offset) => break offset,
-                        Err(err) if Self::is_transient_session_bootstrap_error(&err) => {
-                            let retry_after = match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
-                            };
-                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
-                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                            lody_telemetry::tracing::debug!(
-                                workspace_id = %ws_owned,
-                                schedule_id = %sched_owned,
-                                delay_ms = delay.as_millis() as u64,
-                                error_code = err.code.as_str(),
-                                error = %err,
-                                "schedule document bootstrap failed transiently; retrying"
-                            );
-                            tokio::select! {
-                                _ = link_task.cancel.cancelled() => {
-                                    coord.synced_schedules.lock().remove(&key);
-                                    return;
-                                }
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                        }
-                        Err(err) => {
-                            coord.synced_schedules.lock().remove(&key);
-                            Err::<(), _>(err)
-                                .log_warn_if_err("cloud_bridge.schedule_doc_bootstrap");
-                            return;
-                        }
-                    }
-                };
-                coord
-                    .ctx
-                    .local_push_sink
-                    .notify_room_updated(&ws_owned, room.clone());
-                (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
-                coord.spawn_crdt_sse_loop_with_sync_gate(
-                    Arc::clone(&link_task),
-                    room,
-                    entry,
-                    next_offset,
-                    Some(initial_gen),
-                );
-            });
+    fn release_watcher_on_exit(&self, ws: &str, sid: &str, watcher: &Arc<SessionWatcherState>) {
+        let mut watchers = self.session_watchers.lock();
+        let key = (ws.to_string(), sid.to_string());
+        if watchers
+            .get(&key)
+            .is_some_and(|cur| Arc::ptr_eq(cur, watcher))
+        {
+            watchers.remove(&key);
         }
+        watcher.cancel.cancel();
+        watcher.transient_wake.notify_one();
+        Self::signal_watcher_boot(
+            watcher,
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "session watcher exited",
+            )),
+        );
     }
 
     async fn ensure_machine_sessions_synced(self: &Arc<Self>, workspace_id: &str) {
@@ -1368,96 +1679,71 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let mid = self.ctx.machine_id.clone();
-        let sessions = tokio::task::spawn_blocking(move || {
-            sync_port.list_machine_sessions_needing_dispatch(&ws, &mid)
+        let pending_sessions: Vec<(String, bool)> = tokio::task::spawn_blocking(move || {
+            sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &mid)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
+                .map(|info| {
+                    let is_roost = info.history_backend.as_deref() == Some("roost");
+                    (info.session_id, is_roost)
+                })
+                .collect()
         })
         .await
-        .ok()
-        .and_then(|r| r.ok())
         .unwrap_or_default();
 
-        for info in sessions {
-            if info.is_archived {
-                continue;
+        let mut pending_ids = BTreeSet::new();
+        let mut roost_pending_ids = BTreeSet::new();
+        for (sid, is_roost) in pending_sessions {
+            pending_ids.insert(sid.clone());
+            if is_roost {
+                roost_pending_ids.insert(sid.clone());
+                self.roost.request_session_sync(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid.clone(),
+                    crate::roost_transport::RoostSessionDemand::OwnerPending(true),
+                );
             }
-            let needs_sync = (info.latest_user_msg_id.is_some()
-                && info.latest_user_msg_id != info.last_handled_user_msg_id)
-                || info.message_queue_updated_at.is_some();
-            if !needs_sync {
-                continue;
+            self.request_session_watcher(
+                Arc::clone(&link),
+                &snap.gateway_base_url,
+                sid,
+                SessionWatcherDemand::OwnerPending(true),
+            );
+        }
+
+        let cleared: Vec<String> = {
+            let watchers = self.session_watchers.lock();
+            watchers
+                .iter()
+                .filter(|((w, sid), state)| {
+                    w == workspace_id
+                        && state.owner_pending.load(Ordering::SeqCst)
+                        && !pending_ids.contains(sid)
+                })
+                .map(|((_, sid), _)| sid.clone())
+                .collect()
+        };
+        for sid in cleared {
+            self.request_session_watcher(
+                Arc::clone(&link),
+                &snap.gateway_base_url,
+                sid,
+                SessionWatcherDemand::OwnerPending(false),
+            );
+        }
+        for sid in self.roost.owner_pending_session_ids(workspace_id) {
+            if !roost_pending_ids.contains(&sid) {
+                self.roost.request_session_sync(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid,
+                    crate::roost_transport::RoostSessionDemand::OwnerPending(false),
+                );
             }
-            let key = (workspace_id.to_string(), info.session_id.clone());
-            let inserted = self.synced_sessions.lock().insert(key.clone());
-            if !inserted {
-                continue;
-            }
-            let room = DataPlaneRoom::Doc {
-                doc_id: format!("session-{}", info.session_id),
-            };
-            let url =
-                session_doc_stream_url(&snap.gateway_base_url, workspace_id, &info.session_id);
-            let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
-            let coord = Arc::clone(self);
-            let ws_owned = workspace_id.to_string();
-            let link_spawn = Arc::clone(&link);
-            let link_task = Arc::clone(&link);
-            link_spawn.spawn(async move {
-                let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                    0x5345_5353_424F_4F54,
-                    &[&coord.ctx.machine_id, &ws_owned, &info.session_id],
-                ));
-                let next_offset = loop {
-                    match coord
-                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
-                        .await
-                    {
-                        Ok(offset) => break offset,
-                        Err(err) if CloudCoordinator::is_transient_session_bootstrap_error(&err) => {
-                            if coord
-                                .session_still_needs_sync(&ws_owned, &info.session_id)
-                                .await
-                                == Some(false)
-                            {
-                                coord.synced_sessions.lock().remove(&key);
-                                return;
-                            }
-                            let retry_after = match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
-                            };
-                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
-                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                            lody_telemetry::tracing::debug!(
-                                workspace_id = %ws_owned,
-                                session_id = %info.session_id,
-                                delay_ms = delay.as_millis() as u64,
-                                error_code = err.code.as_str(),
-                                error = %err,
-                                "session document bootstrap failed transiently; retrying while messages remain pending"
-                            );
-                            tokio::select! {
-                                _ = link_task.cancel.cancelled() => {
-                                    coord.synced_sessions.lock().remove(&key);
-                                    return;
-                                }
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                        }
-                        Err(err) => {
-                            coord.synced_sessions.lock().remove(&key);
-                            Err::<(), _>(err)
-                                .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
-                            return;
-                        }
-                    }
-                };
-                coord
-                    .ctx
-                    .local_push_sink
-                    .notify_room_updated(&ws_owned, room.clone());
-                coord.spawn_crdt_sse_loop(Arc::clone(&link_task), room.clone(), entry, next_offset);
-                (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned), &room);
-            });
         }
     }
 
@@ -1893,13 +2179,30 @@ impl CloudCoordinator {
             .local_push_sink
             .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
 
+        mf_entry.dirty.store(true, Ordering::SeqCst);
+        let mf_push_res = {
+            let _guard = mf_entry.lock.lock().await;
+            self.push_room_delta_locked(workspace_id, &mf_room, &mf_entry, &link)
+                .await
+        };
+        if let Err(err) = mf_push_res {
+            self.maybe_schedule_room_push_retry(workspace_id, &mf_room, &mf_entry, &link, &err);
+        }
+
         self.spawn_crdt_sse_loop(
             Arc::clone(&link),
+            link.cancel.clone(),
             DataPlaneRoom::Meta,
             meta_entry,
             meta_offset,
         );
-        self.spawn_crdt_sse_loop(Arc::clone(&link), mf_room, mf_entry, mf_offset);
+        self.spawn_crdt_sse_loop(
+            Arc::clone(&link),
+            link.cancel.clone(),
+            mf_room,
+            mf_entry,
+            mf_offset,
+        );
         self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url.clone());
         self.spawn_schedule_registry_sync(Arc::clone(&link), gateway_base_url);
         let refresher: Arc<dyn WorkspaceTokenRefresher> =
@@ -1910,6 +2213,16 @@ impl CloudCoordinator {
         self.spawn_presence_tasks(Arc::clone(&link));
         self.spawn_agent_rpc(Arc::clone(&link));
         self.ensure_machine_sessions_synced(workspace_id).await;
+        self.roost.flush_offline_workspace(Arc::clone(&link));
+        let queued_offline = self.take_offline_rooms(workspace_id);
+        for offline_room in queued_offline {
+            let coord = Arc::clone(self);
+            let ws_owned = workspace_id.to_string();
+            let spawn_link = Arc::clone(&link);
+            spawn_link.spawn(async move {
+                coord.push_room_delta(&ws_owned, offline_room).await;
+            });
+        }
         Ok(true)
     }
 
@@ -2083,6 +2396,13 @@ struct CloudSyncHandle {
 
 impl DataPlanePushSink for CloudSyncHandle {
     fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            let link = self.coordinator.workspace_link_for(workspace_id);
+            self.coordinator
+                .roost
+                .notify_session_dirty(workspace_id, &session_id, link);
+            return;
+        }
         let Some((link, entry)) = self.coordinator.mark_room_dirty(workspace_id, &room) else {
             return;
         };
@@ -2138,6 +2458,173 @@ impl DataPlanePushSink for CloudSyncHandle {
                 .await
                 .log_warn_if_err("cloud_bridge.push_session_presence");
         });
+    }
+
+    fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
+        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
+            return;
+        };
+        let Ok(snap) = link.auth.current() else {
+            return;
+        };
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                let Some(sid) = doc_id.strip_prefix("session-") else {
+                    return;
+                };
+                self.coordinator.request_session_watcher(
+                    link,
+                    &snap.gateway_base_url,
+                    sid.to_string(),
+                    SessionWatcherDemand::RetainObserver,
+                );
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                self.coordinator.roost.request_session_sync(
+                    link,
+                    &snap.gateway_base_url,
+                    session_id,
+                    crate::roost_transport::RoostSessionDemand::RetainObserver,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
+        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
+            return;
+        };
+        let gw = link
+            .auth
+            .current()
+            .map(|s| s.gateway_base_url)
+            .unwrap_or_default();
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                let Some(sid) = doc_id.strip_prefix("session-") else {
+                    return;
+                };
+                self.coordinator.request_session_watcher(
+                    link,
+                    &gw,
+                    sid.to_string(),
+                    SessionWatcherDemand::ReleaseObserver,
+                );
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                self.coordinator.roost.request_session_sync(
+                    link,
+                    &gw,
+                    session_id,
+                    crate::roost_transport::RoostSessionDemand::ReleaseObserver,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn sync_room_for_read_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        timeout_ms: u64,
+        retain_ms: u64,
+    ) -> PortResult<()> {
+        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
+            return Ok(());
+        };
+        let Ok(snap) = link.auth.current() else {
+            return Ok(());
+        };
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            return self.coordinator.roost.sync_session_for_read_blocking(
+                &self.rt,
+                crate::roost_transport::RoostReadSyncTarget {
+                    workspace_id,
+                    session_id: &session_id,
+                    link,
+                    gateway_base_url: &snap.gateway_base_url,
+                },
+                timeout_ms,
+                retain_ms,
+            );
+        }
+        let DataPlaneRoom::Doc { doc_id } = &room else {
+            return Ok(());
+        };
+        let Some(sid) = doc_id.strip_prefix("session-") else {
+            return Ok(());
+        };
+        let already_booted = {
+            let key = (workspace_id.to_string(), sid.to_string());
+            self.coordinator
+                .session_watchers
+                .lock()
+                .get(&key)
+                .is_some_and(|w| !w.cancel.is_cancelled() && w.boot_signal.0.lock().is_some())
+        };
+        let Some(watcher) = self.coordinator.request_session_watcher(
+            Arc::clone(&link),
+            &snap.gateway_base_url,
+            sid.to_string(),
+            SessionWatcherDemand::TransientRead { retain_ms },
+        ) else {
+            return Ok(());
+        };
+        if timeout_ms == 0 {
+            return Ok(());
+        }
+        if already_booted {
+            // Explicit re-pull guarantees fresh remote state even if SSE lagged.
+            let pull_done = Arc::new((Mutex::new(None::<PortResult<()>>), Condvar::new()));
+            let done_cb = Arc::clone(&pull_done);
+            let coord = Arc::clone(&self.coordinator);
+            let ws_owned = workspace_id.to_string();
+            let room_owned = room.clone();
+            let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
+            let entry =
+                self.coordinator
+                    .register_room_entry(workspace_id, room.clone(), url, false, false);
+            self.rt.spawn(async move {
+                let res = coord
+                    .bootstrap_room_from_remote(&ws_owned, &room_owned, &entry, &link)
+                    .await
+                    .map(|_| ());
+                let mut g = done_cb.0.lock();
+                *g = Some(res);
+                done_cb.1.notify_all();
+            });
+            let mut guard = pull_done.0.lock();
+            if guard.is_none()
+                && pull_done
+                    .1
+                    .wait_for(&mut guard, Duration::from_millis(timeout_ms))
+                    .timed_out()
+            {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = workspace_id,
+                    session_id = sid,
+                    "on-demand session re-pull timed out waiting for bootstrap"
+                );
+            }
+            return Ok(());
+        }
+        let mut guard = watcher.boot_signal.0.lock();
+        if guard.is_none()
+            && watcher
+                .boot_signal
+                .1
+                .wait_for(&mut guard, Duration::from_millis(timeout_ms))
+                .timed_out()
+        {
+            lody_telemetry::tracing::debug!(
+                workspace_id = workspace_id,
+                session_id = sid,
+                "on-demand initial session sync timed out waiting for bootstrap"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -2220,10 +2707,21 @@ impl RemoteSyncBridge for CloudSyncBridge {
             .iter()
             .map(|workspace| workspace.workspace_id.clone())
             .collect();
+        let roost = Arc::new(crate::roost_transport::RoostTransportCoordinator::new(
+            Arc::clone(&ctx.sync_port),
+            Arc::clone(&ctx.clock),
+            ctx.room_changed_notifier.clone(),
+            Arc::clone(&ctx.local_push_sink),
+            streams.clone(),
+            &cfg.network,
+            Arc::clone(&convex),
+            ctx.machine_id.clone(),
+        )?);
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
             convex,
             streams,
+            roost,
             monitor,
             presence_instance_id,
             root_cancel: root_cancel.clone(),
@@ -2231,8 +2729,9 @@ impl RemoteSyncBridge for CloudSyncBridge {
             workspace_links: Mutex::new(BTreeMap::new()),
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
-            synced_sessions: Mutex::new(BTreeSet::new()),
             synced_schedules: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),

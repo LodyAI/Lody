@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 #[path = "assumptions/agent_switch_handover.rs"]
 mod agent_switch_handover;
+#[path = "assumptions/roost_transport.rs"]
+mod roost_transport;
 #[path = "assumptions/ts_schedule_mutations.rs"]
 mod ts_schedule_mutations;
 #[path = "assumptions/ts_schedules.rs"]
@@ -2214,3 +2216,256 @@ fn upsert_system_notice_persists_inside_turn_slice_dedups_and_survives_reopen() 
 
 #[path = "assumptions/agent_store.rs"]
 mod agent_store;
+
+#[test]
+fn flock_binary_flk2_and_flkd_import_and_merge_versions_roundtrip() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use flock::{ChangeReport, ExportBundle, Flock, FormatConfig};
+    use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-flock-bin".to_string());
+    let mid = MachineId("m-local".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid).unwrap();
+    let meta_room = DataPlaneRoom::Meta;
+
+    let mut peer = Flock::create(FormatConfig::v1(), "peer-ts".to_string()).unwrap();
+    let mut bundle_entries = std::collections::BTreeMap::new();
+    bundle_entries.insert(
+        "[\"e\",\"session-s1\"]".to_string(),
+        flock::ExportRecord {
+            d: Some(json!(true)),
+            c: "1000,0,peer-ts".to_string(),
+            m: None,
+        },
+    );
+    bundle_entries.insert(
+        "[\"s\",\"s1\",\"id\"]".to_string(),
+        flock::ExportRecord {
+            d: Some(json!("s1")),
+            c: "1000,1,peer-ts".to_string(),
+            m: None,
+        },
+    );
+    peer.import_json(ExportBundle {
+        version: 0,
+        entries: bundle_entries,
+    })
+    .unwrap();
+    let flk2_bytes = peer.export_file_v2_bytes().unwrap();
+    assert!(flk2_bytes.starts_with(b"FLK2"));
+
+    let snap_delta = DataPlaneDelta::FlockBinary {
+        data_base64: STANDARD.encode(&flk2_bytes),
+    };
+    let imported_vv = hub
+        .import_room_delta(&ws, &meta_room, snap_delta.clone())
+        .unwrap()
+        .expect("flk2 import returns version");
+    let merged_snap = hub
+        .merge_imported_delta_versions(&meta_room, None, &[snap_delta])
+        .unwrap()
+        .expect("merged flk2 vv");
+    assert_eq!(
+        hub.export_room_delta(&ws, &meta_room, Some(&merged_snap))
+            .unwrap()
+            .payload,
+        None,
+        "merging imported FLK2 snapshot version must prevent echo re-export"
+    );
+    assert!(!imported_vv.is_empty());
+
+    let mut next_entries = std::collections::BTreeMap::new();
+    next_entries.insert(
+        "[\"s\",\"s1\",\"title\"]".to_string(),
+        flock::ExportRecord {
+            d: Some(json!("TS Updated Title")),
+            c: "2000,0,peer-ts".to_string(),
+            m: None,
+        },
+    );
+    let flkd_bytes = ChangeReport::from_export_bundle(ExportBundle {
+        version: 0,
+        entries: next_entries,
+    })
+    .unwrap()
+    .to_compact_delta()
+    .unwrap();
+    assert!(flkd_bytes.starts_with(b"FLKD"));
+
+    let flkd_delta = DataPlaneDelta::FlockBinary {
+        data_base64: STANDARD.encode(&flkd_bytes),
+    };
+    drop(
+        hub.import_room_delta(&ws, &meta_room, flkd_delta.clone())
+            .unwrap()
+            .expect("flkd import returns version"),
+    );
+    let merged_after_flkd = hub
+        .merge_imported_delta_versions(&meta_room, Some(&merged_snap), &[flkd_delta])
+        .unwrap()
+        .expect("merged flkd vv");
+    assert_eq!(
+        hub.export_room_delta(&ws, &meta_room, Some(&merged_after_flkd))
+            .unwrap()
+            .payload,
+        None,
+        "merging FLKD version must prevent echo re-export"
+    );
+
+    let title = hub
+        .flock_get_value(&ws, &meta_room, &["s", "s1", "title"])
+        .unwrap();
+    assert_eq!(title, Some(json!("TS Updated Title")));
+}
+
+#[test]
+fn local_repo_and_project_mutations_notify_push_sink_and_set_meta_id() {
+    use lody_ports::{
+        DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, EnginePort, ProjectStorePort,
+        QueuedDraftItem, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId, UserId,
+    };
+    use parking_lot::Mutex;
+
+    struct RecordingPushSink {
+        events: Mutex<Vec<(String, DataPlaneRoom)>>,
+    }
+    impl DataPlanePushSink for RecordingPushSink {
+        fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+            self.events.lock().push((workspace_id.to_string(), room));
+        }
+        fn push_session_presence(
+            &self,
+            _workspace_id: &str,
+            _session_id: &str,
+            _status: Option<serde_json::Value>,
+        ) {
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-push-1".to_string());
+    let mid = MachineId("m-push-1".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+    let sink = std::sync::Arc::new(RecordingPushSink {
+        events: Mutex::new(Vec::new()),
+    });
+    DataPlaneSyncPort::set_push_sink(hub.as_ref(), sink.clone());
+
+    let proj_dir = tmp.path().join("repo-a");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let projects = lody_engine::FlockProjectStore::new(hub.clone(), ws.clone());
+    let rec = projects
+        .register_project_at("repo-a", &proj_dir, 42)
+        .unwrap();
+    projects.delete_project(&rec.project_id).unwrap();
+
+    let repo = lody_engine::RepoEngineClient::new(hub.clone());
+    let sid = SessionId("s-rust-notify".to_string());
+    repo.upsert_session_meta(&SessionMetaSnapshot {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        root_session_id: sid.clone(),
+        owner_user_id: UserId("u-1".to_string()),
+        owner_machine_id: mid.clone(),
+        deleted: false,
+        local_project_id: Some(rec.project_id),
+        base_branch: None,
+        title: Some("Rust Title".to_string()),
+        status: SessionRunStatus::Idle,
+        queue_paused: false,
+        queued_count: 0,
+        agent_config_id: None,
+        agent_config_fingerprint: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        linked_pull_requests: Vec::new(),
+    })
+    .unwrap();
+    let id_val = hub
+        .flock_get_value(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &["m", "session-s-rust-notify", "id"],
+        )
+        .unwrap();
+    assert_eq!(id_val, Some(json!("s-rust-notify")));
+
+    repo.enqueue_draft(
+        &ws,
+        &sid,
+        &QueuedDraftItem {
+            turn_id: TurnId("t-1".to_string()),
+            author_user_id: UserId("u-1".to_string()),
+            prompt_text: "queued".to_string(),
+            signature_hex: None,
+        },
+    )
+    .unwrap();
+    repo.set_message_queue_paused(&ws, &sid, true).unwrap();
+
+    let recorded = sink.events.lock().clone();
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: "ws-push-1:mf:m-push-1".to_string(),
+    };
+    let doc_room = DataPlaneRoom::Doc {
+        doc_id: "session-s-rust-notify".to_string(),
+    };
+    assert!(recorded.contains(&(ws.0.clone(), mf_room)));
+    assert!(recorded.contains(&(ws.0.clone(), DataPlaneRoom::Meta)));
+    assert!(recorded.contains(&(ws.0.clone(), doc_room)));
+}
+
+#[test]
+fn configure_workspace_remote_sets_canonical_lody_bucket_and_routes() {
+    use lody_ports::{EnginePort, WorkspaceRemoteSyncConfig};
+    use loro_repo_types::RoomKind;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-route-check".to_string());
+    let mid = MachineId("m-route".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid).unwrap();
+    let repo = lody_engine::RepoEngineClient::new(hub);
+
+    repo.configure_workspace_remote(
+        &ws,
+        &WorkspaceRemoteSyncConfig {
+            remote_id: "native-cloud".to_string(),
+            sync_url: "https://example.invalid/gw".to_string(),
+            auth_token: "tok-1".to_string(),
+            encrypted: false,
+            aad_domain: None,
+        },
+    )
+    .unwrap();
+
+    let routes = lody_engine::lody_routes::lody_workspace_routes(&ws.0);
+    assert!(
+        routes
+            .iter()
+            .any(|r| { r.kind == RoomKind::Meta && r.stream_id == "ws-route-check:meta" })
+    );
+    assert!(routes.iter().any(|r| {
+        r.kind == RoomKind::LoroDoc
+            && r.strip_prefix.as_deref() == Some("session-")
+            && r.stream_id == "ws-route-check:s:{rest}"
+    }));
+    assert!(routes.iter().any(|r| {
+        r.kind == RoomKind::LoroDoc
+            && r.strip_prefix.as_deref() == Some("shortcut-working:")
+            && r.skip
+    }));
+    assert!(routes.iter().any(|r| {
+        r.kind == RoomKind::Flock
+            && r.match_exact.as_deref() == Some("workspace")
+            && r.stream_id == "ws-route-check:wf:workspace"
+    }));
+    assert!(routes.iter().any(|r| {
+        r.kind == RoomKind::Flock && r.strip_prefix.as_deref() == Some("shortcut-local:") && r.skip
+    }));
+    assert!(
+        !routes.iter().any(|r| r.kind == RoomKind::RoostStream),
+        "default routes exclude RoostStream until A2 integrates lody_workspace_roost_route"
+    );
+}
