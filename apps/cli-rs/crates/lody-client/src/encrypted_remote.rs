@@ -68,6 +68,7 @@ pub(crate) struct EncryptedRemoteCoordinator {
     read_only_offline: AtomicBool,
     cached_roost_support: Mutex<Option<bool>>,
     auth_registered_namespaces: Mutex<BTreeSet<WorkspaceId>>,
+    offline_detached_workspaces: Mutex<BTreeSet<WorkspaceId>>,
     workspaces: Mutex<BTreeMap<WorkspaceId, WorkspaceRemoteEntry>>,
     per_ws_locks: Mutex<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
 }
@@ -87,6 +88,7 @@ impl EncryptedRemoteCoordinator {
             read_only_offline: AtomicBool::new(false),
             cached_roost_support: Mutex::new(None),
             auth_registered_namespaces: Mutex::new(BTreeSet::new()),
+            offline_detached_workspaces: Mutex::new(BTreeSet::new()),
             workspaces: Mutex::new(BTreeMap::new()),
             per_ws_locks: Mutex::new(BTreeMap::new()),
         }
@@ -99,22 +101,97 @@ impl EncryptedRemoteCoordinator {
     pub(crate) fn set_read_only_offline(&self, read_only_offline: bool) {
         self.read_only_offline
             .store(read_only_offline, Ordering::Release);
+        if !read_only_offline {
+            self.offline_detached_workspaces.lock().clear();
+        }
     }
 
     pub(crate) fn is_read_only_offline(&self) -> bool {
         self.read_only_offline.load(Ordering::Acquire)
     }
 
+    pub(crate) fn configured_workspace_ids(&self) -> Vec<WorkspaceId> {
+        self.workspaces.lock().keys().cloned().collect()
+    }
+
     pub(crate) fn clear_workspace(&self, workspace_id: &WorkspaceId) {
         self.workspaces.lock().remove(workspace_id);
         self.auth_registered_namespaces.lock().remove(workspace_id);
+        self.offline_detached_workspaces.lock().remove(workspace_id);
     }
 
     pub(crate) fn clear_all(&self) {
         self.workspaces.lock().clear();
         self.auth_registered_namespaces.lock().clear();
+        self.offline_detached_workspaces.lock().clear();
         self.per_ws_locks.lock().clear();
         *self.cached_roost_support.lock() = None;
+    }
+
+    /// Removes the configured `origin` remote from `repo_client` for `workspace_ids` so
+    /// stopped or offline sessions never retain cached stream tokens or background outbox/sync
+    /// HTTP traffic. Local oplogs and documents remain intact for subsequent online re-seeding.
+    pub(crate) async fn detach_remotes(
+        &self,
+        repo_client: &RepoClient,
+        workspace_ids: &[WorkspaceId],
+        ignore_closed: bool,
+    ) -> PortResult<()> {
+        let unique: BTreeSet<WorkspaceId> = workspace_ids.iter().cloned().collect();
+        for workspace_id in unique {
+            let ws_lock = self.workspace_lock(&workspace_id);
+            let _guard = ws_lock.lock().await;
+            match repo_client
+                .namespace(&workspace_id.0, NamespaceConfig::default())
+                .remove_remote(DEFAULT_REMOTE_ID)
+                .await
+            {
+                Ok(()) => {}
+                Err(ClientError::Closed) if ignore_closed => {}
+                Err(err) => return Err(map_client_err(err)),
+            }
+            self.workspaces.lock().remove(&workspace_id);
+            self.auth_registered_namespaces.lock().remove(&workspace_id);
+            if self.is_read_only_offline() {
+                self.offline_detached_workspaces.lock().insert(workspace_id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_offline_remote_detached(
+        &self,
+        repo_client: &RepoClient,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        if self
+            .offline_detached_workspaces
+            .lock()
+            .contains(workspace_id)
+        {
+            return Ok(());
+        }
+        let ws_lock = self.workspace_lock(workspace_id);
+        let _guard = ws_lock.lock().await;
+        if !self.is_read_only_offline()
+            || self
+                .offline_detached_workspaces
+                .lock()
+                .contains(workspace_id)
+        {
+            return Ok(());
+        }
+        repo_client
+            .namespace(&workspace_id.0, NamespaceConfig::default())
+            .remove_remote(DEFAULT_REMOTE_ID)
+            .await
+            .map_err(map_client_err)?;
+        self.workspaces.lock().remove(workspace_id);
+        self.auth_registered_namespaces.lock().remove(workspace_id);
+        self.offline_detached_workspaces
+            .lock()
+            .insert(workspace_id.clone());
+        Ok(())
     }
 
     async fn finish_remote_op(
@@ -199,6 +276,8 @@ impl EncryptedRemoteCoordinator {
                     .ensure_encrypted_session_consistent(false, false)
                     .await?;
             }
+            self.ensure_offline_remote_detached(repo_client, workspace_id)
+                .await?;
             return Ok(ns);
         }
 

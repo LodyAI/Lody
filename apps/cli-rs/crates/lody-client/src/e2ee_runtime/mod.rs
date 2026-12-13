@@ -327,6 +327,13 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         self.last_unlocked_epoch.write().clear();
     }
 
+    fn known_workspace_ids(&self) -> Vec<WorkspaceId> {
+        let mut ids: std::collections::BTreeSet<WorkspaceId> =
+            self.pins.read().keys().cloned().collect();
+        ids.extend(self.unlocked_workspaces.read().iter().cloned());
+        ids.into_iter().collect()
+    }
+
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(Some(projection::sample_state_v2(self, workspace_id).await?))
     }
