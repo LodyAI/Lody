@@ -4498,3 +4498,169 @@ async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_w
 
     runtime_rust.shutdown().await;
 }
+
+#[tokio::test]
+async fn loro_late_repair_skips_import_fence_and_missing_history_turns_even_with_ended_assistant() {
+    let dir_rust = tempfile::tempdir().expect("dir_rust");
+    let ws = WorkspaceId::from("ws-late-fence-missing");
+    let rust_mid = MachineId::from("m-rust-late-fence-missing");
+    let sid = "s-late-fence-missing";
+
+    let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
+        .expect("open rust hub");
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, sid, false);
+    hub_rust
+        .update_loro_session_meta_fields(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                (
+                    "importFence".to_string(),
+                    json!({
+                        "workspaceId": ws.0,
+                        "turnIds": ["t_fenced"],
+                    }),
+                ),
+                (
+                    "missingHistoryUserMsgIds".to_string(),
+                    json!({ "t_missing_map": true }),
+                ),
+                (
+                    "lastMissingHistoryUserMsgId".to_string(),
+                    json!("t_missing_last"),
+                ),
+            ]),
+        )
+        .expect("seed importFence and missingHistory markers");
+
+    for (idx, (tid, asst_id, ended_at)) in [
+        ("t_fenced", "asst_fenced", 1100_u64),
+        ("t_missing_map", "asst_missing_map", 1200_u64),
+        ("t_missing_last", "asst_missing_last", 1300_u64),
+        ("t_ordinary", "asst_ordinary", 1400_u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        append_doc_pending_user_turn(hub_rust.as_ref(), &ws, sid, tid, tid);
+        hub_rust
+            .mutate_loro_session_doc(
+                &ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                    assistant_id: asst_id.to_string(),
+                    user_turn_id: tid.to_string(),
+                    timestamp: format!("2026-01-01T00:00:0{idx}.000Z"),
+                    started_at: ended_at - 100,
+                    model_info: None,
+                },
+            )
+            .expect("ensure linked assistant");
+        hub_rust
+            .mutate_loro_session_doc(
+                &ws,
+                sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+                    assistant_id: asst_id.to_string(),
+                    ended_at,
+                    error_text: None,
+                },
+            )
+            .expect("finish linked assistant with endedAt");
+    }
+
+    let dp_wrap = Arc::new(BlockingReadHistoryDataPlane::new(Arc::clone(&hub_rust)));
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox: Arc<dyn InboxStorePort> = Arc::new(MemoryInbox::default());
+    let (runtime_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime_with_hub_and_dp(
+        dir_rust.path(),
+        &rust_mid,
+        Arc::clone(&hub_rust),
+        Arc::clone(&dp_wrap) as Arc<dyn DataPlaneSyncPort>,
+        Arc::clone(&acp_state),
+        history,
+        inbox,
+    );
+    let caller = VerifiedPrincipal::user("u_host");
+    runtime_rust.start();
+
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut rx = push_sink_rust.doc_notify.subscribe();
+        loop {
+            if let Ok(Some(entry)) =
+                hub_rust.read_loro_session_history_entry(&ws, sid, "t_ordinary")
+                && entry.get("status").and_then(Value::as_str) == Some("handled")
+            {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                panic!("doc notify closed waiting for t_ordinary repair");
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for ordinary turn repair");
+
+    let sink_after = Arc::new(RecordingAcpEventSink::default());
+    let probe_ctx = ProbeTurnCtx {
+        runtime: &runtime_rust,
+        hub: &hub_rust,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink_rust,
+    };
+    run_probe_turn_inner(
+        &probe_ctx,
+        sid,
+        "t_after_fence_skip",
+        "confirm normal turn after fenced skip",
+        Some(&sink_after),
+    )
+    .await;
+
+    for untouched in ["t_fenced", "t_missing_map", "t_missing_last"] {
+        let entry = hub_rust
+            .read_loro_session_history_entry(&ws, sid, untouched)
+            .expect("read excluded turn")
+            .expect("excluded turn present");
+        assert_eq!(
+            entry.get("status").and_then(Value::as_str),
+            Some("pending"),
+            "{untouched} must remain pending instead of handled: {entry:?}"
+        );
+    }
+
+    let mutations = dp_wrap.mutations_for_session(sid);
+    for untouched in ["t_fenced", "t_missing_map", "t_missing_last"] {
+        assert!(
+            !mutations.iter().any(|m| m.contains(untouched)),
+            "{untouched} must receive zero SetUserTurnStatus repair mutations: {mutations:?}"
+        );
+    }
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["send_prompt:confirm normal turn after fenced skip"],
+        "excluded pending turns must not dispatch or repair: {prompts:?}"
+    );
+
+    runtime_rust.shutdown().await;
+}

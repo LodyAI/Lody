@@ -91,6 +91,76 @@ struct LateRepairTarget {
     expected: LateRepairExpectation,
 }
 
+#[derive(Default)]
+struct LateRepairMetaFence {
+    imported_turn_ids: BTreeSet<String>,
+    missing_turn_ids: BTreeSet<String>,
+    last_missing_turn_id: Option<String>,
+    replay_prefix: Option<String>,
+}
+
+impl LateRepairMetaFence {
+    fn from_meta_fields(
+        fields: &serde_json::Map<String, serde_json::Value>,
+        workspace_id: &str,
+    ) -> Self {
+        let fence = fields.get("importFence");
+        let fence_matches = !workspace_id.is_empty()
+            && fence
+                .and_then(|value| value.get("workspaceId"))
+                .and_then(serde_json::Value::as_str)
+                == Some(workspace_id);
+        let imported_turn_ids = fence
+            .filter(|_| fence_matches)
+            .and_then(|value| value.get("turnIds"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        let missing_turn_ids = fields
+            .get("missingHistoryUserMsgIds")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, flag)| flag.as_bool() == Some(true))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let last_missing_turn_id = fields
+            .get("lastMissingHistoryUserMsgId")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned);
+        let external = fields.get("externalHistory");
+        let provider = external.and_then(|value| value.get("provider"));
+        let replay_prefix = external
+            .and_then(|value| value.get("sourceAcpSessionId"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| {
+                let cli = provider?.get("cliType")?.as_str()?;
+                let agent = provider?.get("agentType")?.as_str()?;
+                Some(format!("{cli}:{agent}:{id}:turn:"))
+            });
+        Self {
+            imported_turn_ids,
+            missing_turn_ids,
+            last_missing_turn_id,
+            replay_prefix,
+        }
+    }
+
+    fn excludes(&self, turn_id: &str) -> bool {
+        self.imported_turn_ids.contains(turn_id)
+            || self.missing_turn_ids.contains(turn_id)
+            || self.last_missing_turn_id.as_deref() == Some(turn_id)
+            || self
+                .replay_prefix
+                .as_ref()
+                .is_some_and(|prefix| turn_id.starts_with(prefix))
+    }
+}
+
 fn verify_fresh_late_repair_target(
     dp: &dyn DataPlaneSyncPort,
     ws: &WorkspaceId,
@@ -112,6 +182,19 @@ fn verify_fresh_late_repair_target(
         || meta.is_archived
         || meta.is_deleted
         || meta.processing_user_msg_id.as_deref() == Some(tid)
+    {
+        return None;
+    }
+    let meta_fields = match dp.read_session_meta_fields_map(ws, sid) {
+        Ok(fields) => fields,
+        Err(err) => {
+            Err::<(), _>(err).log_warn_if_err("loro_runner.repair_late_recheck_meta_fields");
+            return None;
+        }
+    };
+    if meta_fields
+        .as_ref()
+        .is_some_and(|fields| LateRepairMetaFence::from_meta_fields(fields, &ws.0).excludes(tid))
     {
         return None;
     }
@@ -550,16 +633,18 @@ impl LoroSessionRunner {
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
-        let entries = match tokio::task::spawn_blocking(move || {
-            if is_roost {
-                dp.roost_read_raw_entries(&ws, &sid)
+        let (entries, meta_fields) = match tokio::task::spawn_blocking(move || {
+            let meta_fields = dp.read_session_meta_fields_map(&ws, &sid)?;
+            let entries = if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid)?
             } else {
-                dp.read_loro_session_history_entries(&ws, &sid)
-            }
+                dp.read_loro_session_history_entries(&ws, &sid)?
+            };
+            Ok::<_, PortError>((entries, meta_fields))
         })
         .await
         {
-            Ok(Ok(entries)) => entries,
+            Ok(Ok(data)) => data,
             Ok(Err(err)) => {
                 Err::<(), _>(err).log_warn_if_err("loro_runner.read_history_for_late_repair");
                 return;
@@ -576,6 +661,10 @@ impl LoroSessionRunner {
         if self.slot_stopped_for_repair(slot) {
             return;
         }
+        let meta_fence = meta_fields
+            .as_ref()
+            .map(|fields| LateRepairMetaFence::from_meta_fields(fields, &workspace_id.0))
+            .unwrap_or_default();
 
         let mut last_positions: BTreeMap<&str, usize> = BTreeMap::new();
         let mut completed_assistants: BTreeSet<&str> = BTreeSet::new();
@@ -616,6 +705,9 @@ impl LoroSessionRunner {
                 continue;
             }
             if meta.processing_user_msg_id.as_deref() == Some(turn_id) {
+                continue;
+            }
+            if meta_fence.excludes(turn_id) {
                 continue;
             }
             let row_status = entry.get("status").and_then(serde_json::Value::as_str);
