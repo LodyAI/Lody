@@ -10,7 +10,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NodeLodyHistory, fromApplicationJson, type LodyNodeHost } from '@loro-dev/roost/lody-history';
+import {
+  NodeLodyHistory,
+  fromApplicationJson,
+  type LodyNodeHost,
+} from '@loro-dev/roost/lody-history';
 import {
   getLoroSessionHistoryStreamId,
   type PermissionOutcome,
@@ -26,7 +30,10 @@ import {
   createRoostNodeSessionBackendFactory,
 } from '../src/session/roost-node-session';
 import type { Logger } from '../src/utils/logger';
-import { connectNativeRepo, nativeSupportsRoost } from '../../../packages/shared/src/node/native-repo';
+import {
+  connectNativeRepo,
+  nativeSupportsRoost,
+} from '../../../packages/shared/src/node/native-repo';
 import {
   RepoRoostNativeClient,
   roostRoomKey,
@@ -231,8 +238,16 @@ async function generateFixture(outputPath: string): Promise<void> {
   });
   expect(await nativeSupportsRoost(conn.client)).toBe(true);
 
-  const desktopAdapter = new RepoRoostNativeClient(conn.client, nativeWorkspaceId, deterministicSeed(0x41));
-  const daemonAdapter = new RepoRoostNativeClient(conn.client, nativeWorkspaceId, deterministicSeed(0x42));
+  const desktopAdapter = new RepoRoostNativeClient(
+    conn.client,
+    nativeWorkspaceId,
+    deterministicSeed(0x41)
+  );
+  const daemonAdapter = new RepoRoostNativeClient(
+    conn.client,
+    nativeWorkspaceId,
+    deterministicSeed(0x42)
+  );
   cleanups.push(async () => {
     await desktopAdapter.closeAsync();
     await daemonAdapter.closeAsync();
@@ -241,7 +256,10 @@ async function generateFixture(outputPath: string): Promise<void> {
   const handle = createNativeRoostSessionHandle(desktopAdapter, nativeWorkspaceId, nativeSessionId);
   cleanups.push(async () => handle.close());
   const daemonStream = daemonAdapter.stream(nativeStreamId);
-  const daemonHistory = new NodeLodyHistory(daemonStream as unknown as LodyNodeHost, daemonAdapter.owner);
+  const daemonHistory = new NodeLodyHistory(
+    daemonStream as unknown as LodyNodeHost,
+    daemonAdapter.owner
+  );
 
   const u1 = {
     id: 'u-native-1',
@@ -249,7 +267,10 @@ async function generateFixture(outputPath: string): Promise<void> {
     userId: 'user-desktop',
     timestamp: '2026-12-13T00:01:00.000Z',
     status: 'pending',
-    inputConfig: { prompt: 'initial middle message', content: [{ type: 'text', text: 'initial middle message' }] },
+    inputConfig: {
+      prompt: 'initial middle message',
+      content: [{ type: 'text', text: 'initial middle message' }],
+    },
     items: [{ type: 'text', text: 'initial middle message' }],
     fileDiff: [],
   } as SessionTurn;
@@ -291,7 +312,9 @@ async function generateFixture(outputPath: string): Promise<void> {
   await daemonHistory.finish(createdAssistant.turnId, 2n);
 
   const permOutcome: PermissionOutcome = { outcome: 'selected', optionId: 'allow_once' };
-  expect(await handle.respondPermission('perm-native-1', permOutcome, { turnId: 'a-native-1' })).toBe(true);
+  expect(
+    await handle.respondPermission('perm-native-1', permOutcome, { turnId: 'a-native-1' })
+  ).toBe(true);
 
   const u2 = {
     id: 'u-native-2',
@@ -308,7 +331,10 @@ async function generateFixture(outputPath: string): Promise<void> {
   // Middle edit on sealed turn u-native-1 via `lody-message-state`.
   await handle.replaceTurn('u-native-1', {
     ...u1,
-    inputConfig: { prompt: 'middle edited in TS', content: [{ type: 'text', text: 'middle edited in TS' }] },
+    inputConfig: {
+      prompt: 'middle edited in TS',
+      content: [{ type: 'text', text: 'middle edited in TS' }],
+    },
     items: [{ type: 'text', text: 'middle edited in TS' }],
   });
 
@@ -397,7 +423,10 @@ async function assertForeignStateVisibleInFreshNodeBackend(
   for (const batch of rawBatches) {
     await freshStream.importBatch(batch);
   }
-  const freshFactory = createRoostNodeSessionBackendFactory({ dbPath: freshDbPath, seed: freshSeed });
+  const freshFactory = createRoostNodeSessionBackendFactory({
+    dbPath: freshDbPath,
+    seed: freshSeed,
+  });
   const { manager: freshManager } = await openRealManager(workspaceId, freshFactory);
   const freshDoc = await freshManager.getOrCreateSessionDoc(sessionId, { skipAutoRead: true });
   const freshBackend = await freshFactory(freshDoc, { historyBackend: 'roost' });
@@ -559,10 +588,7 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
   expect(nodeActual).toEqual(fixture.expectedVisible);
   assertRustWrittenEntriesDecoded(nodeActual, fixture.firstUserId);
 
-  const nodeHistory = new NodeLodyHistory(
-    nodeStream as unknown as LodyNodeHost,
-    nodeOwner.owner
-  );
+  const nodeHistory = new NodeLodyHistory(nodeStream as unknown as LodyNodeHost, nodeOwner.owner);
   await nodeHistory.catchUpIndex();
   const [nodeRsUserVisible] = await nodeHistory.readVisibleByBusinessId('u-rs-written-1');
   const [nodeRsAsstVisible] = await nodeHistory.readVisibleByBusinessId('a-rs-written-1');
@@ -631,7 +657,11 @@ async function verifyRustFixture(inputPath: string): Promise<void> {
     await rm(nativeDir, { recursive: true, force: true }).catch(() => undefined);
   });
   expect(await nativeSupportsRoost(conn.client)).toBe(true);
-  const adapter = new RepoRoostNativeClient(conn.client, fixture.workspaceId, deterministicSeed(0x52));
+  const adapter = new RepoRoostNativeClient(
+    conn.client,
+    fixture.workspaceId,
+    deterministicSeed(0x52)
+  );
   cleanups.push(() => adapter.closeAsync());
   await adapter.ensureRoom(fixture.streamId);
   await conn.client.importRoomState(fixture.workspaceId, roostRoomKey(fixture.streamId), {

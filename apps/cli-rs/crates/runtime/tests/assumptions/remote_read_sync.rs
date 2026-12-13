@@ -1007,21 +1007,13 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
         .unwrap();
     assert_eq!(exported.frames.len(), 1);
 
-    let backend = Arc::new(RemoteReadTestBackend {
-        cp: RemoteReadTestControlPlane {
-            allowed_history_reads: BTreeSet::from([(
-                ws_cloud.0.clone(),
-                "sess-roost-remote-1".to_string(),
-            )]),
-        },
-    });
+    let backend = build_test_backend(BTreeSet::from([(
+        "sess-roost-remote-1".to_string(),
+        "u_alice".to_string(),
+    )]));
     let inbox = Arc::new(RemoteOpInbox::default());
-    let (runtime, hub, _clock) = build_remote_sync_runtime(
-        "m_caller",
-        1_760_000_000_000,
-        inbox,
-        Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
-    );
+    let (runtime, hub, _clock) =
+        build_remote_sync_runtime("m_caller", 1_760_000_000_000, inbox, Some(backend));
     let sink = Arc::new(RoostOnDemandSink {
         hub: Arc::clone(&hub),
         synced_roost_sessions: Mutex::new(Vec::new()),
