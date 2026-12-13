@@ -1255,7 +1255,7 @@ async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_cont
     assert!(fetched_envelopes.iter().any(|e| e.epoch == 1));
 
     // Recovery Vault v1 CAS contract using authentic sealed vault entries and indices.
-    let kdf = loro_e2ee::loro_e2ee_core::kdf::Argon2idParams::new(64, 1, 1).expect("fast kdf");
+    let kdf = loro_e2ee::loro_e2ee_core::kdf::Argon2idParams::owasp_default();
     let (mut vault, pw_ct_1, idx_upd_1) =
         loro_e2ee::loro_e2ee_core::protocol::vault::RecoveryVault::create_with_password(
             "https://api.test.lody",
