@@ -1,10 +1,10 @@
 #![allow(clippy::let_underscore_must_use)]
 
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher, StdioAcpSession};
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveOutcome,
-    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, CustomCommandSpec,
+    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, CustomCommandSpec,
     ManagedArtifactSource, McpServerMount, McpServerTransport, PortErrorKind, SteerVerdict,
     WorkspaceId,
 };
@@ -2028,4 +2028,823 @@ rl.on('line', (line) => {{
     assert_eq!(v1_calls.len(), 1);
     assert_eq!(v1_calls[0]["method"], "_lody/subagents/cancel");
     assert_eq!(v1_calls[0]["taskId"], "task-42");
+}
+
+#[cfg(unix)]
+#[test]
+fn d31_acp_v1_terminal_direct_and_v2_downgrade_paths_enforce_scope_env_and_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let session_workdir = temp.path().join("session-workdir");
+    fs::create_dir_all(&session_workdir).unwrap();
+
+    let tool_path = session_workdir.join("emit-exit7.sh");
+    fs::write(
+        &tool_path,
+        "#!/bin/sh\nprintf 'cwd=%s\\n' \"$(pwd)\"\nprintf 'args=%s|%s\\n' \"$1\" \"$2\"\nprintf 'env=%s|%s|%s|%s\\n' \"$SESSION_VAR\" \"$OVERRIDE_VAR\" \"${LODY_SESSION_ID:-unset}\" \"${GH_TOKEN:-unset}\"\nprintf 'err-tail\\n' >&2\nexit 7\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let script_path = temp.path().join("mock_v1_terminal_agent.mjs");
+    let report_path = temp.path().join("report.json");
+    let script = r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const mode = process.env.MOCK_MODE || 'v1';
+const reportPath = process.env.MOCK_REPORT_PATH;
+const toolCmd = process.env.MOCK_TOOL_CMD;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+
+let nextId = 1000;
+const pending = new Map();
+function callClient(method, params) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+const observedInits = [];
+let activeSid = 'acp-term-sess-1';
+
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method && pending.has(msg.id)) {
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) p.reject(msg.error);
+    else p.resolve(msg.result);
+    return;
+  }
+  if (msg.method === 'initialize') {
+    observedInits.push({
+      protocolVersion: msg.params?.protocolVersion,
+      clientCapabilities: msg.params?.clientCapabilities ?? null,
+      v2Capabilities: msg.params?.capabilities ?? null,
+    });
+    if (mode === 'v2_reject_to_v1' && msg.params?.protocolVersion === 2) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32022, message: 'v1 only' } });
+      return;
+    }
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'mock-v1-term', version: '1.0.0' },
+        agentCapabilities: {},
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: activeSid } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    try {
+      const mismatchErr = await callClient('terminal/create', {
+        sessionId: 'wrong-session',
+        command: toolCmd,
+      }).then(() => null, (e) => e);
+
+      const created = await callClient('terminal/create', {
+        sessionId: activeSid,
+        command: toolCmd,
+        args: ['alpha beta', '$literal'],
+        env: [
+          { name: 'OVERRIDE_VAR', value: 'from-term' },
+          { name: 'LODY_SESSION_ID', value: 'hijacked-sid' },
+          { name: 'GH_TOKEN', value: 'hijacked-token' },
+        ],
+      });
+      const waited = await callClient('terminal/wait_for_exit', {
+        sessionId: activeSid,
+        terminalId: created.terminalId,
+      });
+      const output = await callClient('terminal/output', {
+        sessionId: activeSid,
+        terminalId: created.terminalId,
+      });
+      const released = await callClient('terminal/release', {
+        sessionId: activeSid,
+        terminalId: created.terminalId,
+      });
+      const postReleaseErr = await callClient('terminal/output', {
+        sessionId: activeSid,
+        terminalId: created.terminalId,
+      }).then(() => null, (e) => e);
+
+      fs.writeFileSync(reportPath, JSON.stringify({
+        observedInits,
+        mismatchErr,
+        created,
+        waited,
+        output,
+        released,
+        postReleaseErr,
+      }));
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    } catch (err) {
+      fs.writeFileSync(reportPath, JSON.stringify({ observedInits, fatal: err }));
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: String(err?.message || err) } });
+    }
+  }
+});
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    struct ChannelSink(mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for ChannelSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    for mode in ["v1_single_rtt", "v2_reject_to_v1"] {
+        let _ = fs::remove_file(&report_path);
+        let (tx, rx) = mpsc::channel();
+        let launcher = StdioAcpLauncher::new(2);
+        let sess = launcher
+            .launch_session(
+                &AcpSpawnSpec {
+                    adapter_id: format!("custom:d31-{mode}"),
+                    command: PathBuf::from("node"),
+                    args: vec![script_path.to_string_lossy().into_owned()],
+                    cwd: session_workdir.clone(),
+                    env: BTreeMap::from([
+                        ("MOCK_MODE".to_string(), mode.to_string()),
+                        (
+                            "MOCK_REPORT_PATH".to_string(),
+                            report_path.to_string_lossy().into_owned(),
+                        ),
+                        ("MOCK_TOOL_CMD".to_string(), "./emit-exit7.sh".to_string()),
+                        ("SESSION_VAR".to_string(), "from-session".to_string()),
+                        ("LODY_SESSION_ID".to_string(), "real-sid".to_string()),
+                        ("GH_TOKEN".to_string(), "leaked-gh-secret".to_string()),
+                    ]),
+                    mcp_mounts: Vec::new(),
+                    resume_session_id: None,
+                },
+                Arc::new(ChannelSink(tx)),
+            )
+            .expect("launch d31 session");
+
+        sess.send_prompt("run terminal").expect("send prompt");
+        let mut finished = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(3)) {
+            if matches!(
+                ev,
+                AcpInboundEvent::PromptFinished { .. }
+                    | AcpInboundEvent::PromptFailed { .. }
+                    | AcpInboundEvent::ProcessExited { .. }
+            ) {
+                if matches!(ev, AcpInboundEvent::PromptFinished { .. }) {
+                    finished = true;
+                }
+                break;
+            }
+        }
+        assert!(finished, "{mode}: prompt did not finish");
+        sess.terminate().expect("terminate");
+
+        let report: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+        assert!(report.get("fatal").is_none(), "{mode} fatal: {report}");
+
+        let inits = report["observedInits"].as_array().unwrap();
+        let last_init = inits.last().unwrap();
+        assert_eq!(last_init["clientCapabilities"]["terminal"], true, "{mode}");
+        if mode == "v2_reject_to_v1" {
+            assert_eq!(inits.len(), 2);
+            assert_eq!(inits[0]["protocolVersion"], 2);
+            assert_eq!(inits[1]["protocolVersion"], 1);
+        }
+
+        assert_eq!(report["mismatchErr"]["code"], -32602);
+        assert_eq!(report["waited"]["exitCode"], 7);
+        let out_str = report["output"]["output"].as_str().unwrap();
+        let canon_workdir = session_workdir.canonicalize().unwrap();
+        assert!(
+            out_str.contains(&format!("cwd={}", canon_workdir.display())),
+            "expected session workdir in output: {out_str:?}"
+        );
+        assert!(
+            out_str.contains("args=alpha beta|$literal"),
+            "expected preserved argv: {out_str:?}"
+        );
+        assert!(
+            out_str.contains("env=from-session|from-term|real-sid|unset"),
+            "expected sanitized env: {out_str:?}"
+        );
+        assert!(out_str.contains("err-tail"));
+        assert_eq!(report["output"]["truncated"], false);
+        assert_eq!(report["output"]["exitStatus"]["exitCode"], 7);
+        assert_eq!(report["released"], serde_json::json!({}));
+        assert_eq!(report["postReleaseErr"]["code"], -32602);
+        assert!(
+            report["postReleaseErr"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("already released")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn d31_terminal_disabled_paths_grok_probe_auth_archive_and_v2_native_reject_with_32601() {
+    let temp = tempfile::tempdir().unwrap();
+    let probe_script = temp.path().join("mock_terminal_gate.mjs");
+    let marker_file = temp.path().join("should_not_exist.txt");
+    let log_file = temp.path().join("gate.jsonl");
+
+    let script = r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const mode = process.env.GATE_MODE;
+const logPath = process.env.GATE_LOG;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+let nextId = 500;
+const pending = new Map();
+function callClient(method, params) {
+  const id = nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method && pending.has(msg.id)) {
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) p.reject(msg.error);
+    else p.resolve(msg.result);
+    return;
+  }
+  if (msg.method === 'initialize') {
+    fs.appendFileSync(logPath, JSON.stringify({
+      event: 'init',
+      protocolVersion: msg.params?.protocolVersion,
+      clientTerminal: msg.params?.clientCapabilities?.terminal ?? null,
+      v2CapabilitiesTerminal: msg.params?.capabilities?.terminal ?? null,
+      v2AuthTerminal: msg.params?.capabilities?.auth?.terminal ?? null,
+    }) + '\n');
+    if (mode === 'v2_native') {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: 2,
+          info: { name: 'mock-v2-native', version: '2.0.0' },
+          capabilities: { session: { options: {}, archive: true } },
+        },
+      });
+    } else {
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: 'mock-v1-gate', version: '1.0.0' },
+          agentCapabilities: {
+            _meta: { 'ai.lody/sessionArchive': { version: 1, mode: 'native' } }
+          },
+          authMethods: [{ id: 'agent-auth', name: 'Agent Auth', type: 'agent' }],
+        },
+      });
+    }
+    return;
+  }
+  if (msg.method === 'authenticate') {
+    const err = await callClient('terminal/create', {
+      sessionId: 'auth-none',
+      command: 'touch',
+      args: [process.env.GATE_MARKER],
+    }).then(() => null, (e) => e);
+    fs.appendFileSync(logPath, JSON.stringify({ event: 'auth_term', err }) + '\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/archive') {
+    const err = await callClient('terminal/create', {
+      sessionId: 'arch-1',
+      command: 'touch',
+      args: [process.env.GATE_MARKER],
+    }).then(() => null, (e) => e);
+    fs.appendFileSync(logPath, JSON.stringify({ event: 'archive_term', err }) + '\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    if (mode === 'probe') {
+      const err = await callClient('terminal/create', {
+        sessionId: 'probe-1',
+        command: 'touch',
+        args: [process.env.GATE_MARKER],
+      }).then(() => null, (e) => e);
+      fs.appendFileSync(logPath, JSON.stringify({ event: 'probe_term', err }) + '\n');
+    }
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'gate-sess-1' } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const err = await callClient('terminal/create', {
+      sessionId: 'gate-sess-1',
+      command: 'touch',
+      args: [process.env.GATE_MARKER],
+    }).then(() => null, (e) => e);
+    fs.appendFileSync(logPath, JSON.stringify({ event: 'prompt_term', err }) + '\n');
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+"#;
+    fs::write(&probe_script, script).unwrap();
+
+    struct ChannelSink(mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for ChannelSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    // 1. builtin:grok (V1 session)
+    fs::write(&log_file, "").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let grok_sess = StdioAcpSession::spawn(
+        &AcpSpawnSpec {
+            adapter_id: "builtin:grok".to_string(),
+            command: PathBuf::from("node"),
+            args: vec![probe_script.to_string_lossy().into_owned()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::from([
+                ("GATE_MODE".to_string(), "grok".to_string()),
+                (
+                    "GATE_LOG".to_string(),
+                    log_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "GATE_MARKER".to_string(),
+                    marker_file.to_string_lossy().into_owned(),
+                ),
+            ]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        },
+        Arc::new(ChannelSink(tx)),
+        Duration::from_secs(10),
+    )
+    .expect("spawn grok mock");
+    grok_sess.send_prompt("try terminal").unwrap();
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AcpInboundEvent::PromptFinished { .. }) {
+            break;
+        }
+    }
+    grok_sess.terminate().unwrap();
+    let grok_log = fs::read_to_string(&log_file).unwrap();
+    let grok_rows: Vec<serde_json::Value> = grok_log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(grok_rows[0]["clientTerminal"], false);
+    assert!(grok_rows[0]["v2CapabilitiesTerminal"].is_null());
+    assert!(grok_rows[0]["v2AuthTerminal"].is_null());
+    assert_eq!(grok_rows[1]["err"]["code"], -32601);
+
+    // 2. Explicit terminal disabled override
+    fs::write(&log_file, "").unwrap();
+    let (tx2, rx2) = mpsc::channel();
+    let disabled_sess = StdioAcpSession::spawn_with_options(
+        &AcpSpawnSpec {
+            adapter_id: "custom:disabled-term".to_string(),
+            command: PathBuf::from("node"),
+            args: vec![probe_script.to_string_lossy().into_owned()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::from([
+                ("GATE_MODE".to_string(), "disabled".to_string()),
+                (
+                    "GATE_LOG".to_string(),
+                    log_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "GATE_MARKER".to_string(),
+                    marker_file.to_string_lossy().into_owned(),
+                ),
+            ]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        },
+        Arc::new(ChannelSink(tx2)),
+        Duration::from_secs(10),
+        None,
+        Some(false),
+    )
+    .expect("spawn disabled-terminal mock");
+    disabled_sess.send_prompt("try terminal").unwrap();
+    while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AcpInboundEvent::PromptFinished { .. }) {
+            break;
+        }
+    }
+    disabled_sess.terminate().unwrap();
+    let disabled_rows: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(disabled_rows[0]["clientTerminal"], false);
+    assert_eq!(disabled_rows[1]["err"]["code"], -32601);
+
+    // 3. V2 native: never declares capabilities.terminal and rejects terminal/create with -32601
+    fs::write(&log_file, "").unwrap();
+    let (tx3, rx3) = mpsc::channel();
+    let v2_sess = StdioAcpSession::spawn(
+        &AcpSpawnSpec {
+            adapter_id: "custom:v2-native".to_string(),
+            command: PathBuf::from("node"),
+            args: vec![probe_script.to_string_lossy().into_owned()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::from([
+                ("GATE_MODE".to_string(), "v2_native".to_string()),
+                (
+                    "GATE_LOG".to_string(),
+                    log_file.to_string_lossy().into_owned(),
+                ),
+                (
+                    "GATE_MARKER".to_string(),
+                    marker_file.to_string_lossy().into_owned(),
+                ),
+            ]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        },
+        Arc::new(ChannelSink(tx3)),
+        Duration::from_secs(10),
+    )
+    .expect("spawn v2 native mock");
+    v2_sess.send_prompt("try terminal").unwrap();
+    while let Ok(ev) = rx3.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AcpInboundEvent::PromptFinished { .. }) {
+            break;
+        }
+    }
+    v2_sess.terminate().unwrap();
+    let v2_rows: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(v2_rows[0]["v2CapabilitiesTerminal"].is_null());
+    assert_eq!(v2_rows[1]["err"]["code"], -32601);
+
+    // 4. Capability probe, authenticate, and standalone archive RPC
+    let installer = ManagedArtifactInstaller::with_install_root(
+        ManagedArtifactSource::OfflineBundle {
+            bundle_dir: temp.path().to_path_buf(),
+        },
+        temp.path().join("bin"),
+    );
+
+    fs::write(&log_file, "").unwrap();
+    let probe_cfg = AgentConfigRecord {
+        id: "cfg-gate-probe".to_string(),
+        cli_type: "custom".to_string(),
+        agent_type: "gate-probe".to_string(),
+        name: "Gate Probe".to_string(),
+        env: BTreeMap::from([
+            ("GATE_MODE".to_string(), "probe".to_string()),
+            (
+                "GATE_LOG".to_string(),
+                log_file.to_string_lossy().into_owned(),
+            ),
+            (
+                "GATE_MARKER".to_string(),
+                marker_file.to_string_lossy().into_owned(),
+            ),
+        ]),
+        custom_acp: Some(CustomCommandSpec {
+            command: PathBuf::from("node"),
+            args: vec![probe_script.to_string_lossy().into_owned()],
+        }),
+        runtime_overrides: None,
+    };
+    let probe_out = installer
+        .probe_acp_capabilities(&probe_cfg, false, &|_| {})
+        .expect("probe");
+    assert!(probe_out.success);
+    let probe_rows: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(probe_rows[0]["clientTerminal"], false);
+    assert!(probe_rows[0]["v2AuthTerminal"].is_null());
+    assert_eq!(probe_rows[1]["err"]["code"], -32601);
+
+    fs::write(&log_file, "").unwrap();
+    let mut auth_cfg = probe_cfg.clone();
+    auth_cfg
+        .env
+        .insert("GATE_MODE".to_string(), "auth".to_string());
+    let auth_out = installer
+        .authenticate_acp(
+            Some(&auth_cfg),
+            &AcpAuthenticateRequest {
+                workspace_id: WorkspaceId("ws-gate".to_string()),
+                request_id: "auth-gate-1".to_string(),
+                action: AcpAuthenticateAction::Start {
+                    config_id: "cfg-gate-probe".to_string(),
+                    method_id: Some("agent-auth".to_string()),
+                },
+            },
+            &|_| {},
+        )
+        .expect("auth");
+    assert!(auth_out.success);
+    let auth_rows: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(auth_rows[0]["clientTerminal"], false);
+    assert!(auth_rows[0]["v2AuthTerminal"].is_null());
+    assert_eq!(auth_rows[1]["err"]["code"], -32601);
+
+    fs::write(&log_file, "").unwrap();
+    let launcher = StdioAcpLauncher::new(2);
+    let arch_out = launcher
+        .set_session_archived(
+            &AcpSpawnSpec {
+                adapter_id: "custom:gate-archive".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![probe_script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::from([
+                    ("GATE_MODE".to_string(), "v2_native".to_string()),
+                    (
+                        "GATE_LOG".to_string(),
+                        log_file.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "GATE_MARKER".to_string(),
+                        marker_file.to_string_lossy().into_owned(),
+                    ),
+                ]),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            },
+            "arch-1",
+            true,
+        )
+        .expect("archive");
+    assert_eq!(arch_out, AcpSessionArchiveOutcome::Native);
+    let arch_rows: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(arch_rows[0]["clientTerminal"], false);
+    assert!(arch_rows[0]["v2AuthTerminal"].is_null());
+    assert_eq!(arch_rows[1]["err"]["code"], -32601);
+
+    assert!(
+        !marker_file.exists(),
+        "disabled terminal paths must never execute terminal commands"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn d31_non_blocking_reader_cancel_wait_utf8_limit_and_shutdown_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let script_path = temp.path().join("mock_v1_concurrent.mjs");
+    let report_path = temp.path().join("concurrent.json");
+    let orphan_pid_path = temp.path().join("orphan_sleep.pid");
+
+    let script = r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+
+const reportPath = process.env.CONC_REPORT;
+const orphanPidPath = process.env.ORPHAN_PID_PATH;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+
+let nextId = 2000;
+const pending = new Map();
+function callClient(method, params, explicitId) {
+  const id = explicitId ?? nextId++;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    send({ jsonrpc: '2.0', id, method, params });
+  });
+}
+
+rl.on('line', async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method && pending.has(msg.id)) {
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    if (msg.error) p.reject(msg.error);
+    else p.resolve(msg.result);
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'conc-sess-1' } });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const promptText = msg.params?.prompt?.[0]?.text || '';
+    if (promptText === 'phase1') {
+      // 1. Slow command: prove reader is non-blocking and $/cancel_request wakes wait_for_exit.
+      const slow = await callClient('terminal/create', {
+        sessionId: 'conc-sess-1',
+        command: '/bin/sh',
+        args: ['-c', 'printf "tick\\n"; sleep 20'],
+      });
+      const waitPromise = callClient('terminal/wait_for_exit', {
+        sessionId: 'conc-sess-1',
+        terminalId: slow.terminalId,
+      }, 'wait-slow-1').then(() => null, (e) => e);
+
+      // While wait_for_exit is pending, terminal/output and kill must not deadlock on reader!
+      const liveOut = await callClient('terminal/output', {
+        sessionId: 'conc-sess-1',
+        terminalId: slow.terminalId,
+      });
+      send({
+        jsonrpc: '2.0',
+        method: '$/cancel_request',
+        params: { requestId: 'wait-slow-1' },
+      });
+      const cancelErr = await waitPromise;
+      await callClient('terminal/kill', {
+        sessionId: 'conc-sess-1',
+        terminalId: slow.terminalId,
+      });
+      const afterKillWait = await callClient('terminal/wait_for_exit', {
+        sessionId: 'conc-sess-1',
+        terminalId: slow.terminalId,
+      });
+      await callClient('terminal/release', {
+        sessionId: 'conc-sess-1',
+        terminalId: slow.terminalId,
+      });
+
+      // 2. UTF-8 byte-limit truncation
+      const utf8 = await callClient('terminal/create', {
+        sessionId: 'conc-sess-1',
+        command: '/bin/sh',
+        args: ['-c', 'printf "hello😀world"'],
+        outputByteLimit: 8,
+      });
+      await callClient('terminal/wait_for_exit', {
+        sessionId: 'conc-sess-1',
+        terminalId: utf8.terminalId,
+      });
+      const utf8Out = await callClient('terminal/output', {
+        sessionId: 'conc-sess-1',
+        terminalId: utf8.terminalId,
+      });
+      await callClient('terminal/release', {
+        sessionId: 'conc-sess-1',
+        terminalId: utf8.terminalId,
+      });
+
+      fs.writeFileSync(reportPath, JSON.stringify({
+        liveOut,
+        cancelErr,
+        afterKillWait,
+        utf8Out,
+      }));
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    } else if (promptText === 'phase2_orphan') {
+      // Spawn an active sleep terminal and wait until its PID file is written before notifying Rust.
+      await callClient('terminal/create', {
+        sessionId: 'conc-sess-1',
+        command: '/bin/sh',
+        args: ['-c', `echo $$ > "${orphanPidPath}"; exec sleep 25`],
+      });
+      while (!fs.existsSync(orphanPidPath) || !fs.readFileSync(orphanPidPath, 'utf8').trim()) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      send({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'conc-sess-1',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'orphan-started' } },
+        },
+      });
+    }
+  }
+});
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    struct ChannelSink(mpsc::Sender<AcpInboundEvent>);
+    impl AcpEventSink for ChannelSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let sess = StdioAcpSession::spawn(
+        &AcpSpawnSpec {
+            adapter_id: "custom:d31-conc".to_string(),
+            command: PathBuf::from("node"),
+            args: vec![script_path.to_string_lossy().into_owned()],
+            cwd: temp.path().to_path_buf(),
+            env: BTreeMap::from([
+                (
+                    "CONC_REPORT".to_string(),
+                    report_path.to_string_lossy().into_owned(),
+                ),
+                (
+                    "ORPHAN_PID_PATH".to_string(),
+                    orphan_pid_path.to_string_lossy().into_owned(),
+                ),
+            ]),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        },
+        Arc::new(ChannelSink(tx)),
+        Duration::from_secs(10),
+    )
+    .expect("spawn concurrent terminal mock");
+
+    sess.send_prompt("phase1").unwrap();
+    let mut phase1_done = false;
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+        if matches!(ev, AcpInboundEvent::PromptFinished { .. }) {
+            phase1_done = true;
+            break;
+        }
+    }
+    assert!(phase1_done, "phase1 did not finish");
+
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["cancelErr"]["code"], -32800);
+    assert!(report["liveOut"]["exitStatus"].is_null());
+    assert_eq!(report["afterKillWait"]["signal"], "SIGTERM");
+    assert_eq!(report["utf8Out"]["truncated"], true);
+    assert_eq!(report["utf8Out"]["output"], "world");
+
+    // Phase 2: start an active terminal command and terminate the session; child must be killed!
+    sess.send_prompt("phase2_orphan").unwrap();
+    let mut saw_started = false;
+    while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+        if matches!(ev, AcpInboundEvent::MessageChunk { ref text } if text == "orphan-started") {
+            saw_started = true;
+            break;
+        }
+    }
+    assert!(saw_started);
+    let orphan_pid: u32 = fs::read_to_string(&orphan_pid_path)
+        .expect("orphan pid file")
+        .trim()
+        .parse()
+        .expect("parse orphan pid");
+
+    sess.terminate().expect("terminate session");
+
+    let mut dead = false;
+    for _ in 0..80 {
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &orphan_pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            dead = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        dead,
+        "session terminate must kill active terminal child pid {orphan_pid}"
+    );
 }

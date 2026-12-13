@@ -634,6 +634,24 @@ impl LoroEngineHub {
     }
 
     pub(crate) fn control_agents(&self, ws: &WorkspaceId, op: Value) -> PortResult<Value> {
+        self.control_agents_with_capabilities(
+            ws,
+            op,
+            &[
+                "machineAgentConfig",
+                "machineDiskStatus",
+                "rpcSecretV2",
+                "providerSetup",
+            ],
+        )
+    }
+
+    pub(crate) fn control_agents_with_capabilities(
+        &self,
+        ws: &WorkspaceId,
+        op: Value,
+        published_capabilities: &[&str],
+    ) -> PortResult<Value> {
         if !self.is_ordinary_workspace(ws) {
             return Err(unavailable());
         }
@@ -814,23 +832,20 @@ impl LoroEngineHub {
                 self.flock_put(ws, &room, &[family, &id], &v)?;
             }
         }
-        let meta = RoomKey::meta();
-        let machine = format!("machine-{mid}");
-        let key = ["m", &machine, "protocolCapabilities"];
-        if let Some(mut caps) = self.flock_get_optional(ws, &meta, &key)?
-            && caps.is_object()
-        {
-            let orig = caps.clone();
-            for key in [
-                "machineAgentConfig",
-                "machineDiskStatus",
-                "rpcSecretV2",
-                "providerSetup",
-            ] {
-                caps[key] = json!(1)
-            }
-            if orig != caps {
-                self.flock_put(ws, &meta, &key, &caps)?;
+        if !published_capabilities.is_empty() {
+            let meta = RoomKey::meta();
+            let machine = format!("machine-{mid}");
+            let key = ["m", &machine, "protocolCapabilities"];
+            if let Some(mut caps) = self.flock_get_optional(ws, &meta, &key)?
+                && caps.is_object()
+            {
+                let orig = caps.clone();
+                for cap_key in published_capabilities {
+                    caps[*cap_key] = json!(1)
+                }
+                if orig != caps {
+                    self.flock_put(ws, &meta, &key, &caps)?;
+                }
             }
         }
         Ok(result)

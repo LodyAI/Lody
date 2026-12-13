@@ -2,6 +2,7 @@
 #![deny(clippy::await_holding_lock)]
 
 mod acp_helpers;
+mod acp_resume_handover;
 pub mod actor;
 mod agent_switch_handover;
 mod attachments;
@@ -17,12 +18,14 @@ pub mod lock;
 mod loro_cancel;
 mod loro_local_project_delete;
 mod loro_prompt_blocks;
+mod loro_prompt_references;
 mod loro_runner_setup;
 #[cfg(test)]
 mod loro_runner_tests;
 mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
+mod machine_agent_config;
 pub mod machine_monitor;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
@@ -299,6 +302,12 @@ impl DaemonRuntime {
             runner.set_permission_timeout(timeout);
         }
         self
+    }
+
+    pub fn set_history_sync_timeout(&self, timeout: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_history_sync_timeout(timeout);
+        }
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
@@ -2959,5 +2968,14 @@ impl ApplicationService for DaemonRuntime {
         session_id: &SessionId,
     ) -> PortResult<lody_app::SessionToolInvocationContext> {
         self.resolve_session_tool_invocation_context_sync(caller, workspace_id, session_id)
+    }
+
+    fn control_machine_agent_config(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
     }
 }

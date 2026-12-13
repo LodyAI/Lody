@@ -21,11 +21,11 @@ pub use machine_rpc::{
     LocalMachineRpcEnvelope, LocalMachineRpcErrResponse, LocalMachineRpcOkResponse,
     LocalMachineRpcRequest, LocalProjectBranchListPayloadWire, LocalProjectGitStatePayloadWire,
     LocalProjectGitStateRpcResponse, LocalProjectListBranchesRpcResponse,
-    MachineAcpBinaryStatusParams, MachinePingParams, MachineStatusParams,
-    SessionActiveInvocationContextResponse, SessionDispatchTurnResponse, SessionLiveActivityWire,
-    SessionLiveStateWire, SessionLiveStatusErrResponse, SessionLiveStatusOkResponse,
-    SessionLiveStatusParams, SessionLiveStatusResponse, SessionToolContentItemWire,
-    SessionToolResultResponse,
+    MachineAcpBinaryStatusParams, MachineAgentConfigRpcResult, MachinePingParams,
+    MachineStatusParams, SessionActiveInvocationContextResponse, SessionDispatchTurnResponse,
+    SessionLiveActivityWire, SessionLiveStateWire, SessionLiveStatusErrResponse,
+    SessionLiveStatusOkResponse, SessionLiveStatusParams, SessionLiveStatusResponse,
+    SessionToolContentItemWire, SessionToolResultResponse,
 };
 pub use monitor::{
     AcpSessionMonitorSnapshot, MachineMonitorObserverState, MachineMonitorResourceUsage,

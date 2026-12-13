@@ -69,7 +69,26 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     Some(reply)
 }
 
+pub(super) fn published_agent_capabilities_for_setup(
+    has_setup_worker: bool,
+) -> &'static [&'static str] {
+    if has_setup_worker {
+        &[
+            "machineAgentConfig",
+            "machineDiskStatus",
+            "rpcSecretV2",
+            "providerSetup",
+        ]
+    } else {
+        &["machineAgentConfig", "machineDiskStatus", "rpcSecretV2"]
+    }
+}
+
 impl CloudCoordinator {
+    pub(super) fn published_agent_capabilities(&self) -> &'static [&'static str] {
+        published_agent_capabilities_for_setup(self.ctx.provider_check.is_some())
+    }
+
     pub(super) async fn setup_control(
         self: &Arc<Self>,
         link: &WorkspaceCloudLink,
@@ -77,13 +96,15 @@ impl CloudCoordinator {
     ) -> Option<Value> {
         let sync = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(link.workspace_id.clone());
+        let caps = self.published_agent_capabilities();
         let cancel = link.cancel.clone();
         op["_now"] = json!(self.ctx.clock.now_epoch_ms().as_u64());
         tokio::task::spawn_blocking(move || {
             if cancel.is_cancelled() {
                 return None;
             }
-            sync.control_machine_agents(&ws, op).ok()
+            sync.control_machine_agents_with_capabilities(&ws, op, caps)
+                .ok()
         })
         .await
         .ok()?
@@ -235,12 +256,14 @@ impl CloudCoordinator {
                 let write = operation["action"] != "list" && operation["action"] != "approvals";
                 let sync = Arc::clone(&self.ctx.sync_port);
                 let workspace = WorkspaceId(ws.clone());
+                let caps = self.published_agent_capabilities();
                 let cancel = link.cancel.clone();
                 let outcome = tokio::task::spawn_blocking(move || {
                     if cancel.is_cancelled() {
                         return None;
                     }
-                    sync.control_machine_agents(&workspace, operation).ok()
+                    sync.control_machine_agents_with_capabilities(&workspace, operation, caps)
+                        .ok()
                 })
                 .await
                 .ok()??;
@@ -305,8 +328,13 @@ impl CloudCoordinator {
             }
             let sync = Arc::clone(&self.ctx.sync_port);
             let workspace = WorkspaceId(ws.clone());
+            let caps = self.published_agent_capabilities();
             tokio::task::spawn_blocking(move || {
-                sync.control_machine_agents(&workspace, json!({"action":"list"}))
+                sync.control_machine_agents_with_capabilities(
+                    &workspace,
+                    json!({"action":"list"}),
+                    caps,
+                )
             })
             .await
             .ok()?
@@ -455,5 +483,25 @@ impl CloudCoordinator {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::published_agent_capabilities_for_setup;
+
+    #[test]
+    fn provider_setup_capability_tracks_setup_worker_presence() {
+        let connected_with_setup = published_agent_capabilities_for_setup(true);
+        assert!(connected_with_setup.contains(&"machineAgentConfig"));
+        assert!(connected_with_setup.contains(&"machineDiskStatus"));
+        assert!(connected_with_setup.contains(&"rpcSecretV2"));
+        assert!(connected_with_setup.contains(&"providerSetup"));
+
+        let without_setup = published_agent_capabilities_for_setup(false);
+        assert!(without_setup.contains(&"machineAgentConfig"));
+        assert!(without_setup.contains(&"machineDiskStatus"));
+        assert!(without_setup.contains(&"rpcSecretV2"));
+        assert!(!without_setup.contains(&"providerSetup"));
     }
 }

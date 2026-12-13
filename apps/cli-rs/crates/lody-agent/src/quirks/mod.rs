@@ -120,13 +120,28 @@ impl ProviderQuirks {
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn v1_initialize_params(
         &self,
         include_auth_elicitation: bool,
         session_hint: Option<&str>,
     ) -> Value {
-        // Probe and login RPCs support elicitation, but have no interactive terminal.
-        let terminal = !include_auth_elicitation && self.default_terminal_enabled();
+        self.v1_initialize_params_with_terminal(
+            include_auth_elicitation,
+            !include_auth_elicitation,
+            session_hint,
+        )
+    }
+
+    pub(crate) fn v1_initialize_params_with_terminal(
+        &self,
+        include_auth_elicitation: bool,
+        terminal_enabled: bool,
+        session_hint: Option<&str>,
+    ) -> Value {
+        // Probe, login, and standalone RPCs have no interactive terminal.
+        let terminal =
+            !include_auth_elicitation && terminal_enabled && self.default_terminal_enabled();
         let mut client_caps = serde_json::Map::new();
         client_caps.insert("terminal".to_string(), json!(terminal));
         client_caps.insert("plan".to_string(), json!({}));
@@ -184,13 +199,28 @@ impl ProviderQuirks {
         Value::Object(root)
     }
 
+    #[cfg(test)]
     pub(crate) fn v2_initialize_params(
         &self,
         include_auth_elicitation: bool,
         session_hint: Option<&str>,
     ) -> Value {
-        // Probe and login RPCs support elicitation, but have no interactive terminal.
-        let terminal = !include_auth_elicitation && self.default_terminal_enabled();
+        self.v2_initialize_params_with_terminal(
+            include_auth_elicitation,
+            !include_auth_elicitation,
+            session_hint,
+        )
+    }
+
+    pub(crate) fn v2_initialize_params_with_terminal(
+        &self,
+        include_auth_elicitation: bool,
+        terminal_enabled: bool,
+        session_hint: Option<&str>,
+    ) -> Value {
+        // Probe, login, and standalone RPCs have no interactive terminal.
+        let terminal =
+            !include_auth_elicitation && terminal_enabled && self.default_terminal_enabled();
         let mut caps = serde_json::Map::new();
         let mut auth = serde_json::Map::new();
         if terminal {
@@ -228,7 +258,11 @@ impl ProviderQuirks {
         }
         caps.insert("_meta".to_string(), Value::Object(v2_meta));
 
-        let v1_compat = self.v1_initialize_params(include_auth_elicitation, session_hint);
+        let v1_compat = self.v1_initialize_params_with_terminal(
+            include_auth_elicitation,
+            terminal_enabled,
+            session_hint,
+        );
         let mut root = serde_json::Map::new();
         root.insert("protocolVersion".to_string(), json!(2));
         root.insert(

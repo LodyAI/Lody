@@ -169,6 +169,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
 
 pub(crate) type RoostMutatedCallback = Arc<dyn Fn(&WorkspaceId, &str) + Send + Sync>;
 
+#[derive(Clone)]
 pub(crate) struct LoroHistorySink {
     pub data_plane: Arc<dyn DataPlaneSyncPort>,
     pub push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,

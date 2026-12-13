@@ -455,6 +455,22 @@ impl AcpLauncherPort for StdioAcpLauncher {
         Ok(Box::new(session))
     }
 
+    fn launch_session_strict_resume(
+        &self,
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        let timeout = self.effective_handshake_timeout(spec);
+        let session = StdioAcpSession::spawn_strict_resume_with_cache(
+            spec,
+            sink,
+            timeout,
+            Some(&self.version_cache),
+        )
+        .map_err(PortError::from)?;
+        Ok(Box::new(session))
+    }
+
     fn set_session_archived(
         &self,
         spec: &AcpSpawnSpec,
@@ -1267,6 +1283,39 @@ rl.on("line", (line) => {{
         assert_eq!(
             AcpSessionPort::acp_session_id(&session2),
             "unexpected-new-sess"
+        );
+
+        // Strict resume mode MUST NOT call session/new on -32001 so runtime can sync/replay first.
+        fs::write(&log_path, "").unwrap();
+        let (tx3, _rx3) = std::sync::mpsc::channel();
+        let launcher = StdioAcpLauncher::default();
+        let err3 = match launcher.launch_session_strict_resume(
+            &AcpSpawnSpec {
+                adapter_id: "custom:a04".to_string(),
+                command: PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: BTreeMap::from([("LOAD_ERR_MODE".to_string(), "not_found".to_string())]),
+                mcp_mounts: Vec::new(),
+                resume_session_id: Some("missing-sid".to_string()),
+            },
+            Arc::new(ChannelEventSink(tx3)),
+        ) {
+            Ok(_) => panic!("strict resume must not call session/new on -32001"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err3.acp_failure(),
+                Some(AcpFailure::SessionNotFound { session_id, .. }) if session_id == "missing-sid"
+            ),
+            "expected SessionNotFound, got {:?}",
+            err3.acp_failure()
+        );
+        let calls3 = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            !calls3.lines().any(|l| l == "session/new"),
+            "strict resume must never call session/new on -32001: calls={calls3:?}"
         );
     }
 
