@@ -324,7 +324,7 @@ async fn wait_for_replayable_history(
             &filtered_entries,
             Some(session_id),
             Some(trigger_turn_id),
-            false,
+            true,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -375,7 +375,7 @@ async fn wait_for_replayable_history(
                     &filtered_final,
                     Some(session_id),
                     Some(trigger_turn_id),
-                    false,
+                    true,
                     DEFAULT_AGENT_SWITCH_MAX_CHARS,
                     DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
                     DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -944,5 +944,102 @@ mod tests {
                 .contains("future multi request")
         );
         assert!(!replay_u1_after_fail.prompt_text.contains("cfg-missing"));
+    }
+
+    #[test]
+    fn resume_replay_stops_at_current_turn_and_never_includes_trailing_entries() {
+        let rows = vec![
+            json!({
+                "id": "t1",
+                "role": "user",
+                "status": "handled",
+                "items": [{ "type": "text", "text": "prior question t1" }]
+            }),
+            json!({
+                "id": "assistant-t1",
+                "role": "assistant",
+                "finished": true,
+                "items": [{ "type": "text", "text": "prior answer t1" }]
+            }),
+            json!({
+                "id": "t2",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "current prompt t2" }]
+            }),
+            json!({
+                "id": "t3",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "trailing input t3 must not leak" }]
+            }),
+        ];
+
+        let replay = crate::agent_switch_handover::build_bounded_replay(
+            &rows,
+            Some("s-stop"),
+            Some("t2"),
+            true,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(replay.messages_included, 2);
+        assert!(replay.prompt_text.contains("prior question t1"));
+        assert!(replay.prompt_text.contains("prior answer t1"));
+        assert!(!replay.prompt_text.contains("current prompt t2"));
+        assert!(!replay.prompt_text.contains("trailing input t3"));
+
+        let empty_before_t2 = vec![
+            json!({
+                "id": "t2",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "current prompt t2" }]
+            }),
+            json!({
+                "id": "t3",
+                "role": "user",
+                "status": "handled",
+                "items": [{ "type": "text", "text": "trailing entry with text" }]
+            }),
+        ];
+        let empty_replay = crate::agent_switch_handover::build_bounded_replay(
+            &empty_before_t2,
+            Some("s-empty-before"),
+            Some("t2"),
+            true,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(empty_replay.messages_included, 0);
+        assert!(empty_replay.prompt_text.is_empty());
+
+        let with_leading_assistant_stub = vec![
+            json!({
+                "id": "assistant-t2",
+                "role": "assistant",
+                "items": []
+            }),
+            rows[0].clone(),
+            rows[1].clone(),
+            rows[2].clone(),
+            rows[3].clone(),
+        ];
+        let stub_replay = crate::agent_switch_handover::build_bounded_replay(
+            &with_leading_assistant_stub,
+            Some("s-stub"),
+            Some("t2"),
+            true,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(stub_replay.messages_included, 2);
+        assert!(stub_replay.prompt_text.contains("prior question t1"));
+        assert!(stub_replay.prompt_text.contains("prior answer t1"));
+        assert!(!stub_replay.prompt_text.contains("current prompt t2"));
+        assert!(!stub_replay.prompt_text.contains("trailing input t3"));
     }
 }

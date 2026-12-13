@@ -720,14 +720,19 @@ pub(crate) fn build_bounded_replay(
     let mut retained_chars = 0usize;
     let mut total_eligible_messages = 0usize;
     let mut raw_tool_content_omitted = false;
+    let has_exact_exclude_entry = exclude_turn_id
+        .is_some_and(|exclude_id| entries.iter().any(|e| entry_id(e) == Some(exclude_id)));
     let mut saw_exclude = false;
 
     for entry in entries {
         if is_replay_entry_excluded(entry, exclude_turn_id) {
-            if stop_at_exclude {
+            let is_exact_user_turn = entry_id(entry) == exclude_turn_id;
+            if stop_at_exclude && (is_exact_user_turn || !has_exact_exclude_entry) {
                 break;
             }
-            saw_exclude = true;
+            if is_exact_user_turn || !has_exact_exclude_entry {
+                saw_exclude = true;
+            }
             continue;
         }
         if is_undispatched_user_entry(entry, saw_exclude) {
