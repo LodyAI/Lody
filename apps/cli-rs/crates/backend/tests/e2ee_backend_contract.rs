@@ -866,7 +866,7 @@ async fn mock_e2ee_convex_rpc(
                 guard
                     .vaults
                     .get(vault_id)
-                    .and_then(|v| v.index.as_ref().map(|(_, idx)| idx.clone()))
+                    .and_then(|v| v.index.as_ref().map(|(_, _, idx)| idx.clone()))
                     .unwrap_or(Value::Null),
             )
         }
@@ -929,7 +929,8 @@ async fn mock_e2ee_convex_rpc(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn convex_e2ee_backend_pairing_ledger_staging_mailbox_and_fail_closed_contracts() {
-    use lody_backend::{ConvexE2eeBackend, E2eeWorkspaceCreateRequestDto};
+    use lody_backend::ConvexE2eeBackend;
+    use lody_backend::e2ee_backend::E2eeWorkspaceCreateRequestDto;
     use lody_core::{BackendCapabilities, ServerId, ServerProfile, WellKnownDiscoveryDoc};
     use lody_ports::CapabilitySet;
     use loro_e2ee::{

@@ -1143,7 +1143,14 @@ impl E2eeBackend for ConvexE2eeBackend {
         }
 
         let envelopes = match self.get_cached_staged_group(&stage_token.0) {
-            Some(cached) => cached.envelopes,
+            Some(cached) => {
+                if cached.key != key {
+                    return Err(BackendError::Protocol(
+                        "cached staged group key mismatch".into(),
+                    ));
+                }
+                cached.envelopes
+            }
             None => {
                 let server_group = self
                     .read_staged_group_from_server(&key)
