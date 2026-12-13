@@ -212,6 +212,7 @@ struct TestWireServer {
     created_rooms: Vec<(String, RoomKind, String, EncryptionPolicy)>,
     import_writers: Vec<(String, String, Option<String>)>,
     flock_writers: Vec<(String, String, Option<String>)>,
+    flock_scan_pause: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     configured_remotes: Vec<(String, RemoteConfig)>,
     registered_auth_providers: Vec<Vec<String>>,
     sync_requests: Vec<(String, Option<String>)>,
@@ -242,6 +243,7 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
         created_rooms: Vec::new(),
         import_writers: Vec::new(),
         flock_writers: Vec::new(),
+        flock_scan_pause: None,
         configured_remotes: Vec::new(),
         registered_auth_providers: Vec::new(),
         sync_requests: Vec::new(),
@@ -299,6 +301,7 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                 continue;
             };
             let req_id = env.req_id;
+            let mut pause_before_send = None;
             let (maybe_data, post_msgs) = {
                 let mut g = state_bg.lock();
                 g.tx += 1;
@@ -441,6 +444,13 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                             snapshot: WireValue::default(),
                         })
                     }
+                    ClientRequest::FlockScan { .. } => {
+                        pause_before_send = g.flock_scan_pause.take();
+                        Some(RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
+                        })
+                    }
                     ClientRequest::FlockSubscribeChanges { .. } => Some(RpcResult::Subscribed {
                         sub_id: g.tx,
                         tx_id: tx,
@@ -454,6 +464,17 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                 };
                 (resp, trailing)
             };
+            if let Some((entered, release)) = pause_before_send {
+                let tx_bg = outbound_tx.clone();
+                tokio::spawn(async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    if let Some(data) = maybe_data {
+                        let _sent = tx_bg.send(ServerMessage::Ok { req_id, data });
+                    }
+                });
+                continue;
+            }
             if let Some(data) = maybe_data
                 && outbound_tx
                     .send(ServerMessage::Ok { req_id, data })
@@ -1962,4 +1983,209 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
     assert_eq!(locked_err.kind, PortErrorKind::Unavailable);
     admin.stop().await.expect("stop admin");
     peer.stop().await.expect("stop peer");
+}
+
+#[tokio::test]
+async fn write_device_note_rejects_account_switch_or_lock_during_scan_and_preserves_offline_write()
+{
+    use tokio::sync::Notify;
+
+    struct MutableTokenHostBridge {
+        token: Mutex<Option<String>>,
+        kek: Arc<MemoryKekCustody>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for MutableTokenHostBridge {
+        async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+            Ok(self.token.lock().clone())
+        }
+
+        fn kek_custody(&self) -> Option<&dyn KekCustodyPort> {
+            Some(self.kek.as_ref())
+        }
+    }
+
+    let make_mutable_client = |token_val: &str,
+                               cloud: Arc<SimControlCloud>,
+                               clock: Arc<VirtualClock>| {
+        let (repo_client, wire) = spawn_test_wire_server();
+        let backend = Arc::new(ScriptedControlBackend {
+            profile: test_profile(),
+            auth: MockAuthAccess,
+            streams: CountingStreamsTokens {
+                calls: AtomicUsize::new(0),
+            },
+            e2ee_control: ScriptedE2eeControl {
+                relays: IrohRelaySet {
+                    urls: vec!["https://relay.lody.ai".to_string()],
+                },
+                clock: Arc::clone(&clock),
+                default_gateway: Mutex::new("https://gw-dn-interleave.example/e2ee".to_string()),
+                calls: Mutex::new(Vec::new()),
+                scripted: Mutex::new(VecDeque::new()),
+            },
+        });
+        let host_bridge = Arc::new(MutableTokenHostBridge {
+            token: Mutex::new(Some(token_val.to_string())),
+            kek: Arc::new(MemoryKekCustody::default()),
+        });
+        let engine = Arc::new(
+            LoroE2eeRuntimeEngine::new(
+                Arc::clone(&repo_client),
+                Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+                Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+                Arc::new(MemE2eeStore::new()),
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+            )
+            .with_blind_backend(cloud),
+        );
+        let rt = Arc::new(LodyClientRuntime::new(
+            repo_client,
+            backend as Arc<dyn LodyControlBackend>,
+            Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+            Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>,
+            clock,
+        ));
+        (rt, wire, host_bridge)
+    };
+
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+
+    // 1. Account switch while write_device_note is awaiting load_device_notes must reject without FlockBatch.
+    let cloud1 = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
+    let (rt1, wire1, host1) = make_mutable_client("host-bearer-a", cloud1, Arc::clone(&clock));
+    let dir1 = tempfile::tempdir().expect("dir1");
+    rt1.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir1.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start rt1");
+    let ws1 = WorkspaceId("ws-dn-switch".to_string());
+    let g1 = exec_e2ee(
+        &rt1,
+        &ws1,
+        "create_group",
+        json!({ "userId": "user-alice" }),
+    )
+    .await
+    .expect("create_group 1");
+    let dev1 = g1["deviceId"].as_str().expect("deviceId 1").to_string();
+
+    let entered1 = Arc::new(Notify::new());
+    let release1 = Arc::new(Notify::new());
+    wire1.lock().flock_scan_pause = Some((Arc::clone(&entered1), Arc::clone(&release1)));
+    let rt1_bg = Arc::clone(&rt1);
+    let ws1_bg = ws1.clone();
+    let dev1_bg = dev1.clone();
+    let write_task1 = tokio::spawn(async move {
+        exec_e2ee(
+            &rt1_bg,
+            &ws1_bg,
+            "write_device_note",
+            json!({ "deviceId": dev1_bg, "by": "device", "label": "Mac A" }),
+        )
+        .await
+    });
+    entered1.notified().await;
+    *host1.token.lock() = Some("host-bearer-b".to_string());
+    release1.notify_one();
+    let switch_err = write_task1
+        .await
+        .expect("join write_task1")
+        .expect_err("account switch during scan must reject FlockBatch");
+    assert_eq!(switch_err.kind, PortErrorKind::Unauthorized);
+    assert!(
+        wire1.lock().flock_writers.is_empty(),
+        "stale writer must never emit FlockBatch after mid-read account switch"
+    );
+    rt1.stop().await.expect("stop rt1");
+
+    // 2. Workspace lock while awaiting load_device_notes must reject without FlockBatch;
+    //    same-account read_only_offline unlock + write_device_note succeeds with writer Some("default").
+    let cloud2 = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
+    let (rt2, wire2, _) = make_mutable_client("host-bearer-same", cloud2, Arc::clone(&clock));
+    let dir2 = tempfile::tempdir().expect("dir2");
+    rt2.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir2.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+    })
+    .await
+    .expect("start rt2");
+    let ws2 = WorkspaceId("ws-dn-lock".to_string());
+    let g2 = exec_e2ee(
+        &rt2,
+        &ws2,
+        "create_group",
+        json!({ "userId": "user-alice" }),
+    )
+    .await
+    .expect("create_group 2");
+    let dev2 = g2["deviceId"].as_str().expect("deviceId 2").to_string();
+
+    let entered2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    wire2.lock().flock_scan_pause = Some((Arc::clone(&entered2), Arc::clone(&release2)));
+    let rt2_bg = Arc::clone(&rt2);
+    let ws2_bg = ws2.clone();
+    let dev2_bg = dev2.clone();
+    let write_task2 = tokio::spawn(async move {
+        exec_e2ee(
+            &rt2_bg,
+            &ws2_bg,
+            "write_device_note",
+            json!({ "deviceId": dev2_bg, "by": "device", "label": "Mac B" }),
+        )
+        .await
+    });
+    entered2.notified().await;
+    drop(
+        exec_e2ee(&rt2, &ws2, "lock", json!({}))
+            .await
+            .expect("lock workspace during scan"),
+    );
+    release2.notify_one();
+    let lock_err = write_task2
+        .await
+        .expect("join write_task2")
+        .expect_err("workspace lock during scan must reject FlockBatch");
+    assert_eq!(lock_err.kind, PortErrorKind::Unavailable);
+    assert!(
+        wire2.lock().flock_writers.is_empty(),
+        "stale writer must never emit FlockBatch after mid-read workspace lock"
+    );
+
+    // Same-account offline restart + unlock preserves local device note writes with writer "default".
+    rt2.stop().await.expect("stop rt2 online");
+    rt2.start(ClientStartConfig {
+        server_profile: test_profile(),
+        base_data_dir: dir2.path().to_path_buf(),
+        initial_workspace_id: None,
+        read_only_offline: true,
+    })
+    .await
+    .expect("start rt2 offline");
+    drop(
+        exec_e2ee(&rt2, &ws2, "unlock", json!({}))
+            .await
+            .expect("offline unlock same account"),
+    );
+    let offline_written = exec_e2ee(
+        &rt2,
+        &ws2,
+        "write_device_note",
+        json!({ "deviceId": dev2, "by": "device", "label": "Offline Mac" }),
+    )
+    .await
+    .expect("authorized offline write_device_note succeeds");
+    assert_eq!(offline_written["written"], true);
+    assert!(wire2.lock().flock_writers.iter().any(|(ns, id, w)| {
+        ns == &ws2.0 && id == "ws-dn-lock:dn" && w.as_deref() == Some("default")
+    }));
+    rt2.stop().await.expect("stop rt2 offline");
 }
