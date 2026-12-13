@@ -53,6 +53,8 @@ pub mod keys {
     pub const LODY_APP_SERVER_HOST_SECRET: &str = "LODY_APP_SERVER_HOST_SECRET";
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
+    pub const LODY_TEST_NODE_BIN: &str = "LODY_TEST_NODE_BIN";
+    pub const E2EE_INTEROP_TS_WORKTREE: &str = "E2EE_INTEROP_TS_WORKTREE";
 }
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -596,6 +598,30 @@ impl ConformanceEnv {
     }
 }
 
+/// Test-only environment overrides for the TS/Rust E2EE interop harness.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct E2eeInteropTestEnv {
+    pub node_bin: Option<std::ffi::OsString>,
+    pub ts_worktree: Option<PathBuf>,
+}
+
+impl E2eeInteropTestEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var_os(key))
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<std::ffi::OsString>,
+    {
+        let non_empty = |key: &str| lookup(key).filter(|v| !v.is_empty());
+        Self {
+            node_bin: non_empty(keys::LODY_TEST_NODE_BIN),
+            ts_worktree: non_empty(keys::E2EE_INTEROP_TS_WORKTREE).map(PathBuf::from),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,5 +676,49 @@ mod tests {
             parsed.socket_path_override,
             Some(PathBuf::from("/tmp/custom-control.sock"))
         );
+    }
+
+    #[test]
+    fn e2ee_interop_test_env_preserves_os_string_and_path_without_leaking_to_host_spawn() {
+        let mut raw_os = BTreeMap::new();
+        raw_os.insert(
+            keys::LODY_TEST_NODE_BIN.to_string(),
+            std::ffi::OsString::from("/opt/custom/node"),
+        );
+        raw_os.insert(
+            keys::E2EE_INTEROP_TS_WORKTREE.to_string(),
+            std::ffi::OsString::from("/tmp/ts-3878436b5"),
+        );
+
+        let interop = E2eeInteropTestEnv::from_lookup(|k| raw_os.get(k).cloned());
+        assert_eq!(
+            interop.node_bin,
+            Some(std::ffi::OsString::from("/opt/custom/node"))
+        );
+        assert_eq!(
+            interop.ts_worktree,
+            Some(PathBuf::from("/tmp/ts-3878436b5"))
+        );
+
+        let empty = E2eeInteropTestEnv::from_lookup(|_| Some(std::ffi::OsString::new()));
+        assert_eq!(empty, E2eeInteropTestEnv::default());
+
+        let host_env = HostEnv::from_lookup(|k| {
+            raw_os
+                .get(k)
+                .map(|v| v.to_string_lossy().into_owned())
+                .or_else(|| (k == keys::LODY_PLATFORM).then(|| "local".to_string()))
+        })
+        .unwrap();
+        let child_env = host_env.mcp_stdio_spawn_env(
+            Path::new("/Users/alice/.lody-oss"),
+            "sess-1",
+            "local",
+            "machine-1",
+            Path::new("/Users/alice/repo"),
+            None,
+        );
+        assert!(!child_env.contains_key(keys::LODY_TEST_NODE_BIN));
+        assert!(!child_env.contains_key(keys::E2EE_INTEROP_TS_WORKTREE));
     }
 }

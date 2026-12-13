@@ -14,6 +14,7 @@ mod connected_interop {
         WellKnownDiscoveryDoc,
     };
     use lody_engine::LoroEngineHub;
+    use lody_env::E2eeInteropTestEnv;
     use lody_ports::{
         CapabilitySet, ClockPort, DataPlaneSyncPort, MachineId, PlatformCapability, PortResult,
         SessionId, TurnId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
@@ -1239,7 +1240,6 @@ mod connected_interop {
     }
 
     impl TsPeerClient {
-        #[allow(clippy::disallowed_methods)]
         fn spawn(
             ts_worktree: &Path,
             rust_repo_root: &Path,
@@ -1260,8 +1260,9 @@ mod connected_interop {
                 "missing peer fixture script at {}",
                 peer_script.display()
             );
-            let node_bin =
-                std::env::var("LODY_TEST_NODE_BIN").unwrap_or_else(|_| "node".to_string());
+            let node_bin = E2eeInteropTestEnv::from_process()
+                .node_bin
+                .unwrap_or_else(|| std::ffi::OsString::from("node"));
 
             let mut cmd = Command::new(node_bin);
             cmd.arg("--disable-warning=MODULE_TYPELESS_PACKAGE_JSON")
@@ -1446,15 +1447,15 @@ mod connected_interop {
             .expect("resolve repository root")
     }
 
-    #[allow(clippy::disallowed_methods)]
     fn verify_prepared_ts_worktree(rust_repo_root: &Path) -> Result<PathBuf, String> {
-        let raw = std::env::var_os("E2EE_INTEROP_TS_WORKTREE").ok_or_else(|| {
-            format!(
-                "Missing E2EE_INTEROP_TS_WORKTREE. Run explicitly with a frozen-installed {TS_BASELINE_COMMIT} TS checkout:\n  \
-                 node apps/cli-rs/bins/lody-app-server/tests/fixtures/ts_e2ee_interop.mjs --ts-dir <path-to-3878436b5>"
-            )
-        })?;
-        let ts_worktree = PathBuf::from(raw)
+        let ts_worktree = E2eeInteropTestEnv::from_process()
+            .ts_worktree
+            .ok_or_else(|| {
+                format!(
+                    "Missing E2EE_INTEROP_TS_WORKTREE. Run explicitly with a frozen-installed {TS_BASELINE_COMMIT} TS checkout:\n  \
+                     node apps/cli-rs/bins/lody-app-server/tests/fixtures/ts_e2ee_interop.mjs --ts-dir <path-to-3878436b5>"
+                )
+            })?
             .canonicalize()
             .map_err(|e| format!("canonicalize E2EE_INTEROP_TS_WORKTREE failed: {e}"))?;
         ensure!(
@@ -1530,38 +1531,55 @@ mod connected_interop {
         Ok(ts_worktree)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[derive(Clone, Copy)]
+    struct InteropDirs<'a> {
+        ts_worktree: &'a Path,
+        rust_repo_root: &'a Path,
+        ts_root_dir: &'a Path,
+        rust_data_dir: &'a Path,
+    }
+
+    #[derive(Clone, Copy)]
+    struct InteropCloudContext<'a> {
+        cloud_state: &'a Arc<AsyncMutex<LoopbackCloudState>>,
+        origin: &'a str,
+        bearer_token: &'a str,
+        account_id: &'a str,
+        workspace_id: &'a str,
+        bucket_id: &'a str,
+    }
+
+    #[derive(Clone, Copy)]
+    struct InteropExpectedIdentity<'a> {
+        genesis_hash: &'a str,
+        member_id: &'a str,
+        user_id_hex: &'a str,
+        ts_device_id: &'a str,
+    }
+
     async fn run_interop_protocol(
         ts_peer: &mut TsPeerClient,
-        ts_worktree: &Path,
-        rust_repo_root: &Path,
-        ts_root_dir: &Path,
-        rust_data_dir: &Path,
-        cloud_state: &Arc<AsyncMutex<LoopbackCloudState>>,
-        origin: &str,
-        bearer_token: &str,
-        account_id: &str,
-        workspace_id: &str,
-        bucket_id: &str,
+        dirs: &InteropDirs<'_>,
+        cloud: &InteropCloudContext<'_>,
     ) -> Result<(), String> {
         let ts_init = ts_peer
             .call(
                 "init",
                 json!({
-                    "tempDir": ts_root_dir.to_string_lossy(),
-                    "convexOrigin": origin,
-                    "bearerToken": bearer_token,
-                    "accountId": account_id,
-                    "workspaceId": workspace_id,
+                    "tempDir": dirs.ts_root_dir.to_string_lossy(),
+                    "convexOrigin": cloud.origin,
+                    "bearerToken": cloud.bearer_token,
+                    "accountId": cloud.account_id,
+                    "workspaceId": cloud.workspace_id,
                     "workspaceName": "TS-Rust E2EE Interop",
-                    "bucketId": bucket_id,
+                    "bucketId": cloud.bucket_id,
                     "nowMs": 1_760_000_000_000u64,
                 }),
             )
             .await?;
 
-        let ts_worktree_str = ts_worktree.to_string_lossy().to_string();
-        let rust_repo_str = rust_repo_root.to_string_lossy().to_string();
+        let ts_worktree_str = dirs.ts_worktree.to_string_lossy().to_string();
+        let rust_repo_str = dirs.rust_repo_root.to_string_lossy().to_string();
         let loaded_from = &ts_init["loadedFrom"];
         ensure!(
             loaded_from["tsRoot"] == ts_worktree_str,
@@ -1612,18 +1630,18 @@ mod connected_interop {
             .ok_or("streamsBaseUrl missing")?
             .to_string();
 
-        cloud_state.lock().await.streams_base_url = Some(streams_base_url);
+        cloud.cloud_state.lock().await.streams_base_url = Some(streams_base_url);
         let _attached = ts_peer.call("attach_workspace", json!({})).await?;
 
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
         let profile = ServerProfile {
             server_id: ServerId("test-ts-rust-interop".to_string()),
-            server_origin: origin.to_string(),
+            server_origin: cloud.origin.to_string(),
             discovery: WellKnownDiscoveryDoc {
                 schema_version: 1,
                 instance_id: "test-ts-rust-interop".to_string(),
-                control_api_url: origin.to_string(),
-                auth_issuer_url: origin.to_string(),
+                control_api_url: cloud.origin.to_string(),
+                auth_issuer_url: cloud.origin.to_string(),
                 site_origin: None,
                 auth_methods: Vec::new(),
                 streams_sync_url: None,
@@ -1639,21 +1657,24 @@ mod connected_interop {
             network: BackendNetworkPolicy::default(),
         };
 
-        let hub = LoroEngineHub::open_dir(rust_data_dir, MachineId("m-rust-interop-1".to_string()))
-            .map_err(|e| format!("open rust LoroEngineHub: {e}"))?;
+        let hub = LoroEngineHub::open_dir(
+            dirs.rust_data_dir,
+            MachineId("m-rust-interop-1".to_string()),
+        )
+        .map_err(|e| format!("open rust LoroEngineHub: {e}"))?;
         let repo_client = hub.engine().connect_in_process(ClientOptions::default());
         let host_bridge: Arc<dyn ClientHostBridge> = Arc::new(TestHostBridge {
-            token: bearer_token.to_string(),
+            token: cloud.bearer_token.to_string(),
             kek: TestKekPort::default(),
         });
         let e2ee_store: Arc<dyn E2eeStore> = Arc::new(
-            SqliteE2eeStore::open(&rust_data_dir.join("e2ee.sqlite3"))
+            SqliteE2eeStore::open(&dirs.rust_data_dir.join("e2ee.sqlite3"))
                 .map_err(|e| format!("open rust e2ee store: {e}"))?,
         );
         let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
             ConvexControlBackend::from_profile(
                 profile.clone(),
-                Some(bearer_token.to_string()),
+                Some(cloud.bearer_token.to_string()),
                 Arc::clone(&clock) as Arc<dyn ClockPort>,
             )
             .map_err(|e| format!("rust ConvexControlBackend: {e}"))?,
@@ -1665,7 +1686,7 @@ mod connected_interop {
                     engine: std::sync::Weak::clone(weak_engine),
                 });
             let factory_profile = profile.clone();
-            let factory_bearer = Some(bearer_token.to_string());
+            let factory_bearer = Some(cloud.bearer_token.to_string());
             let factory_clock = Arc::clone(&clock) as Arc<dyn ClockPort>;
             let factory: BlindE2eeBackendFactory = Arc::new(move |ws_id: &WorkspaceId| {
                 ConvexE2eeBackend::from_profile_with_resolver(
@@ -1699,24 +1720,25 @@ mod connected_interop {
         rust_runtime
             .start(ClientStartConfig {
                 server_profile: profile,
-                base_data_dir: rust_data_dir.to_path_buf(),
+                base_data_dir: dirs.rust_data_dir.to_path_buf(),
                 initial_workspace_id: None,
                 read_only_offline: false,
             })
             .await
             .map_err(|e| format!("start rust LodyClientRuntime: {e}"))?;
 
+        let expected = InteropExpectedIdentity {
+            genesis_hash: &genesis_hash,
+            member_id: &expected_member_id,
+            user_id_hex: &user_id_hex,
+            ts_device_id: &ts_device_id,
+        };
         let outcome = Box::pin(run_interop_assertions(
             ts_peer,
             &hub,
             &rust_runtime,
-            cloud_state,
-            account_id,
-            workspace_id,
-            &genesis_hash,
-            &expected_member_id,
-            &user_id_hex,
-            &ts_device_id,
+            cloud,
+            &expected,
         ))
         .await;
 
@@ -1726,20 +1748,14 @@ mod connected_interop {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_interop_assertions(
         ts_peer: &mut TsPeerClient,
         hub: &LoroEngineHub,
         rust_runtime: &Arc<LodyClientRuntime>,
-        cloud_state: &Arc<AsyncMutex<LoopbackCloudState>>,
-        account_id: &str,
-        workspace_id: &str,
-        genesis_hash: &str,
-        expected_member_id: &str,
-        user_id_hex: &str,
-        ts_device_id: &str,
+        cloud: &InteropCloudContext<'_>,
+        expected: &InteropExpectedIdentity<'_>,
     ) -> Result<(), String> {
-        let ws = WorkspaceId(workspace_id.to_string());
+        let ws = WorkspaceId(cloud.workspace_id.to_string());
 
         // 1. Pairing: Rust discovers workspace, initiates pairing without manual genesis/memberId,
         // TS approves via official @lody/e2ee-client workflow, and Rust completes pairing.
@@ -1760,9 +1776,9 @@ mod connected_interop {
             discovered_list.len()
         );
         ensure!(
-            discovered_list[0]["workspaceId"] == workspace_id
-                && discovered_list[0]["genesisHash"] == genesis_hash
-                && discovered_list[0]["membershipId"] == expected_member_id
+            discovered_list[0]["workspaceId"] == cloud.workspace_id
+                && discovered_list[0]["genesisHash"] == expected.genesis_hash
+                && discovered_list[0]["membershipId"] == expected.member_id
                 && discovered_list[0]["trusted"] == false
                 && discovered_list[0]["admitted"] == false
                 && discovered_list[0]["readable"] == false,
@@ -1796,9 +1812,9 @@ mod connected_interop {
         .await
         .map_err(|e| format!("pair_initiate via discovery auto-binding: {e}"))?;
         ensure!(
-            pair_init["genesisHash"] == genesis_hash
-                && pair_init["memberId"] == expected_member_id
-                && pair_init["account"] == account_id,
+            pair_init["genesisHash"] == expected.genesis_hash
+                && pair_init["memberId"] == expected.member_id
+                && pair_init["account"] == cloud.account_id,
             "pair_initiate returned unexpected binding: {pair_init}"
         );
         let pairing_code = pair_init["pairingCode"]
@@ -1810,7 +1826,7 @@ mod connected_interop {
             .ok_or("rust deviceId missing")?
             .to_string();
         ensure!(
-            rust_device_id != ts_device_id,
+            rust_device_id != expected.ts_device_id,
             "rust and ts device IDs must differ"
         );
 
@@ -1818,7 +1834,7 @@ mod connected_interop {
             rust_runtime,
             &ws,
             "pair_complete",
-            json!({ "userIdHex": user_id_hex }),
+            json!({ "userIdHex": expected.user_id_hex }),
         )
         .await;
         ensure!(
@@ -1831,7 +1847,7 @@ mod connected_interop {
                 "approve_pairing",
                 json!({
                     "pairingCode": pairing_code,
-                    "workspaceId": workspace_id,
+                    "workspaceId": cloud.workspace_id,
                 }),
             )
             .await?;
@@ -1840,20 +1856,20 @@ mod connected_interop {
             rust_runtime,
             &ws,
             "pair_complete",
-            json!({ "userIdHex": user_id_hex }),
+            json!({ "userIdHex": expected.user_id_hex }),
         )
         .await
         .map_err(|e| format!("pair_complete after TS approval: {e}"))?;
         ensure!(
-            completed["genesisHash"] == genesis_hash
-                && completed["memberId"] == expected_member_id
+            completed["genesisHash"] == expected.genesis_hash
+                && completed["memberId"] == expected.member_id
                 && completed["state"]["phase"] == "unlocked",
             "unexpected pair_complete state: {completed}"
         );
         ensure!(
             rust_runtime.e2ee_engine().workspace_security_mode(&ws)
                 == WorkspaceSecurityMode::Encrypted {
-                    genesis_hash: genesis_hash.to_string(),
+                    genesis_hash: expected.genesis_hash.to_string(),
                 },
             "workspace security mode must be Encrypted after pairing"
         );
@@ -1872,7 +1888,7 @@ mod connected_interop {
             .await
             .map_err(|e| format!("rust sync_ledger: {e}"))?;
         ensure!(
-            rust_ledger["genesisHash"] == genesis_hash,
+            rust_ledger["genesisHash"] == expected.genesis_hash,
             "rust_ledger genesisHash mismatch: {}",
             rust_ledger["genesisHash"]
         );
@@ -1890,7 +1906,8 @@ mod connected_interop {
         ensure!(
             rust_devices
                 .iter()
-                .any(|d| d["deviceId"] == ts_device_id && d["membershipId"].as_str().is_some()),
+                .any(|d| d["deviceId"] == expected.ts_device_id
+                    && d["membershipId"].as_str().is_some()),
             "TS device missing from Rust list_devices: {rust_devices_reply}"
         );
         ensure!(
@@ -1904,7 +1921,7 @@ mod connected_interop {
             .call(
                 "verify_ledger",
                 json!({
-                    "workspaceId": workspace_id,
+                    "workspaceId": cloud.workspace_id,
                     "expectedRustDeviceId": rust_device_id,
                 }),
             )
@@ -1923,7 +1940,7 @@ mod connected_interop {
             .call(
                 "publish_doc",
                 json!({
-                    "workspaceId": workspace_id,
+                    "workspaceId": cloud.workspace_id,
                     "sessionId": session_id,
                     "title": session_title,
                     "messageText": secret_message,
@@ -1951,7 +1968,7 @@ mod connected_interop {
             return Err("expected json reply from workspace sync".to_string());
         };
         ensure!(
-            sync_json_1["workspaceId"] == workspace_id && sync_json_1["blockedRooms"] == 0,
+            sync_json_1["workspaceId"] == cloud.workspace_id && sync_json_1["blockedRooms"] == 0,
             "unexpected meta sync reply: {sync_json_1}"
         );
 
@@ -2092,7 +2109,7 @@ mod connected_interop {
             .call(
                 "verify_rust_writeback",
                 json!({
-                    "workspaceId": workspace_id,
+                    "workspaceId": cloud.workspace_id,
                     "sessionId": rust_session_id,
                     "expectedTitle": rust_title,
                     "expectedTurnId": rust_turn_id,
@@ -2102,7 +2119,7 @@ mod connected_interop {
             .await?;
 
         // Verify loopback content token calls used real distinct per-device credentials.
-        let token_calls = cloud_state.lock().await.content_token_calls.clone();
+        let token_calls = cloud.cloud_state.lock().await.content_token_calls.clone();
         let unique_creds: BTreeSet<String> = token_calls.into_iter().map(|(_, c)| c).collect();
         ensure!(
             unique_creds.len() >= 2,
@@ -2169,20 +2186,21 @@ mod connected_interop {
         let mut ts_peer = TsPeerClient::spawn(&ts_worktree, &rust_repo_root, ts_root.path())
             .expect("spawn TS peer client against prepared 3878436b5 worktree");
 
-        let result = Box::pin(run_interop_protocol(
-            &mut ts_peer,
-            &ts_worktree,
-            &rust_repo_root,
-            ts_root.path(),
-            &rust_data_dir,
-            &cloud_state,
-            &origin,
-            &bearer_token,
-            &account_id,
-            &workspace_id,
-            &bucket_id,
-        ))
-        .await;
+        let dirs = InteropDirs {
+            ts_worktree: &ts_worktree,
+            rust_repo_root: &rust_repo_root,
+            ts_root_dir: ts_root.path(),
+            rust_data_dir: &rust_data_dir,
+        };
+        let cloud = InteropCloudContext {
+            cloud_state: &cloud_state,
+            origin: &origin,
+            bearer_token: &bearer_token,
+            account_id: &account_id,
+            workspace_id: &workspace_id,
+            bucket_id: &bucket_id,
+        };
+        let result = Box::pin(run_interop_protocol(&mut ts_peer, &dirs, &cloud)).await;
 
         let teardown = ts_peer.shutdown_or_kill(result.is_ok()).await;
         drop(server_guard);
