@@ -168,9 +168,131 @@ async fn read_replay_entries(
     .map_err(|e| PortError::new(lody_ports::PortErrorKind::Internal, format!("{e}")))?
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CreateHistorySignal {
+    strong_prior: bool,
+    latest_differs_id: Option<String>,
+}
+
+impl CreateHistorySignal {
+    fn expects_prior_history(&self) -> bool {
+        self.strong_prior || self.latest_differs_id.is_some()
+    }
+}
+
+fn entry_id_str(entry: &Value) -> Option<&str> {
+    entry
+        .get("id")
+        .or_else(|| entry.get("lodyTurnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_undispatched_user_status(entry: &Value) -> bool {
+    if entry.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let status = entry.get("status").and_then(Value::as_str);
+    matches!(
+        status,
+        Some("pending" | "seen" | "prepared" | "pending_apply" | "queued")
+    ) || (status.is_none() && entry.get("read").and_then(Value::as_bool) == Some(false))
+}
+
+async fn inspect_create_history_signal(
+    data_plane: &Arc<dyn lody_ports::DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    meta: &LoroMetaSessionInfo,
+    trigger_turn_id: &str,
+) -> CreateHistorySignal {
+    let last_handled_differs = non_empty_trimmed(meta.last_handled_user_msg_id.as_deref())
+        .is_some_and(|id| id != trigger_turn_id);
+    let processing_differs = non_empty_trimmed(meta.processing_user_msg_id.as_deref())
+        .is_some_and(|id| id != trigger_turn_id);
+    let latest_differs_id = non_empty_trimmed(meta.latest_user_msg_id.as_deref())
+        .filter(|&id| id != trigger_turn_id)
+        .map(ToOwned::to_owned);
+    let imported = if last_handled_differs || processing_differs {
+        false
+    } else {
+        let dp = Arc::clone(data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            dp.read_session_meta_fields_map(&ws, &sid)
+                .ok()
+                .flatten()
+                .and_then(|fields| {
+                    fields
+                        .get("externalHistory")
+                        .and_then(|eh| eh.get("importedTurnCount"))
+                        .and_then(Value::as_u64)
+                })
+                .unwrap_or(0)
+                > 0
+        })
+        .await
+        .unwrap_or(false)
+    };
+    CreateHistorySignal {
+        strong_prior: last_handled_differs || processing_differs || imported,
+        latest_differs_id,
+    }
+}
+
+async fn is_only_local_pending_multi_request_or_queue(
+    data_plane: &Arc<dyn lody_ports::DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entries: &[Value],
+    trigger_turn_id: &str,
+    latest_differs_id: &str,
+) -> bool {
+    let trigger_pos = entries
+        .iter()
+        .position(|e| entry_id_str(e) == Some(trigger_turn_id));
+    if let Some(pos) = trigger_pos
+        && entries[pos + 1..]
+            .iter()
+            .any(|e| entry_id_str(e) == Some(latest_differs_id) && is_undispatched_user_status(e))
+    {
+        return true;
+    }
+    if trigger_pos.is_none()
+        && entries
+            .iter()
+            .any(|e| entry_id_str(e) == Some(latest_differs_id) && is_undispatched_user_status(e))
+    {
+        return true;
+    }
+    let dp = Arc::clone(data_plane);
+    let ws = workspace_id.clone();
+    let sid = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        dp.read_loro_session_control(&ws, &sid)
+            .ok()
+            .is_some_and(|ctrl| ctrl.queued_count > 0 || ctrl.has_queued_drafts)
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn filter_create_entries(entries: &[Value], skip_future_id: Option<&str>) -> Vec<Value> {
+    let Some(future_id) = skip_future_id else {
+        return entries.to_vec();
+    };
+    entries
+        .iter()
+        .filter(|e| !(entry_id_str(e) == Some(future_id) && is_undispatched_user_status(e)))
+        .cloned()
+        .collect()
+}
+
 /// Wait on `history_sync_wake` up to `sync_timeout` until replayable prior history exists.
 ///
-/// Uses `tokio::time::sleep_until` so simulated paused-time tests advance deterministically
+/// Uses `tokio::time::sleep` so simulated paused-time tests advance deterministically
 /// without wall-clock sleeps, and returns `None` if history remains empty at the deadline.
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_replayable_history(
@@ -184,6 +306,8 @@ async fn wait_for_replayable_history(
     sync_timeout: Duration,
     turn_cancel: &CancellationToken,
     shutdown_token: &CancellationToken,
+    future_latest_id: Option<&str>,
+    short_circuit_on_local_future: bool,
 ) -> Result<Option<(AgentSwitchReplayResult, Vec<Value>)>, String> {
     let sync_ms = u64::try_from(sync_timeout.as_millis()).unwrap_or(u64::MAX);
     let deadline_ms = deps.clock.now_monotonic_ms().0.saturating_add(sync_ms);
@@ -195,17 +319,33 @@ async fn wait_for_replayable_history(
         let entries = read_replay_entries(data_plane, workspace_id, session_id, is_roost)
             .await
             .map_err(|e| format!("failed reading session history for resume fallback: {e}"))?;
+        let filtered_entries = filter_create_entries(&entries, future_latest_id);
         let replay = build_bounded_replay(
-            &entries,
+            &filtered_entries,
             Some(session_id),
             Some(trigger_turn_id),
-            false,
+            true,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
         );
         if replay.messages_included > 0 && !replay.prompt_text.is_empty() {
             return Ok(Some((replay, entries)));
+        }
+
+        if short_circuit_on_local_future
+            && let Some(latest_id) = future_latest_id
+            && is_only_local_pending_multi_request_or_queue(
+                data_plane,
+                workspace_id,
+                session_id,
+                &entries,
+                trigger_turn_id,
+                latest_id,
+            )
+            .await
+        {
+            return Ok(None);
         }
 
         let remaining_ms = deadline_ms.saturating_sub(deps.clock.now_monotonic_ms().0);
@@ -230,11 +370,12 @@ async fn wait_for_replayable_history(
                 let final_entries = read_replay_entries(data_plane, workspace_id, session_id, is_roost)
                     .await
                     .map_err(|e| format!("failed reading session history for resume fallback: {e}"))?;
+                let filtered_final = filter_create_entries(&final_entries, future_latest_id);
                 let final_replay = build_bounded_replay(
-                    &final_entries,
+                    &filtered_final,
                     Some(session_id),
                     Some(trigger_turn_id),
-                    false,
+                    true,
                     DEFAULT_AGENT_SWITCH_MAX_CHARS,
                     DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
                     DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -246,6 +387,61 @@ async fn wait_for_replayable_history(
             }
         }
     }
+}
+
+/// Best-effort bounded history replay when launching an ID-less ACP session after earlier turns.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_create_history_replay(
+    deps: &Arc<DaemonDependencies>,
+    data_plane: &Arc<dyn lody_ports::DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    is_roost: bool,
+    meta: &LoroMetaSessionInfo,
+    trigger_turn_id: &str,
+    history_sync_tx: &watch::Sender<u64>,
+    sync_timeout: Duration,
+    turn_cancel: &CancellationToken,
+    shutdown_token: &CancellationToken,
+) -> Result<Option<ResumeHandoverPlan>, String> {
+    let signal =
+        inspect_create_history_signal(data_plane, workspace_id, session_id, meta, trigger_turn_id)
+            .await;
+    if !signal.expects_prior_history() {
+        return Ok(None);
+    }
+
+    let waited = wait_for_replayable_history(
+        deps,
+        data_plane,
+        workspace_id,
+        session_id,
+        is_roost,
+        trigger_turn_id,
+        history_sync_tx,
+        sync_timeout,
+        turn_cancel,
+        shutdown_token,
+        signal.latest_differs_id.as_deref(),
+        !signal.strong_prior,
+    )
+    .await?;
+
+    let Some((replay, _entries)) = waited else {
+        lody_telemetry::tracing::debug!(
+            workspace_id = %workspace_id.0,
+            session_id,
+            trigger_turn_id,
+            "continuing ID-less session create without history replay; no replayable prior turns"
+        );
+        return Ok(None);
+    };
+
+    Ok(Some(ResumeHandoverPlan {
+        replay_prompt_text: replay.prompt_text,
+        notice_id: String::new(),
+        notice_entry: Value::Null,
+    }))
 }
 
 /// Spawn or strictly resume an ACP agent session, falling back with bounded history replay
@@ -281,6 +477,29 @@ pub(crate) async fn spawn_or_resume_acp_agent(
     let acp_sink = PersistentAcpSink::new(ev_tx, active_generation.inner())
         as Arc<dyn lody_ports::AcpEventSink>;
 
+    let (is_roost, history_sync_tx) = {
+        let guard = req.slot.lock();
+        (guard.is_roost, guard.history_sync_tx.clone())
+    };
+    let create_replay_plan = if !switching_agent && resume_owned.is_none() {
+        prepare_create_history_replay(
+            req.deps,
+            data_plane,
+            req.workspace_id,
+            req.session_id,
+            is_roost,
+            meta,
+            trigger_turn_id,
+            &history_sync_tx,
+            history_sync_timeout,
+            turn_cancel,
+            req.shutdown_token,
+        )
+        .await?
+    } else {
+        None
+    };
+
     let first_attempt = launch_loro_acp_session_port_with_policy(
         Arc::clone(req.deps),
         req.cfg.clone(),
@@ -298,7 +517,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 install_warm_acp_port(&req, port, active_generation.inner(), ev_rx).await?;
             Ok(PreparedResumeAgentOutcome {
                 handle,
-                resume_handover: None,
+                resume_handover: create_replay_plan,
             })
         }
         Err(err)
@@ -306,10 +525,6 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 && resume_owned.is_some()
                 && is_resumable_session_fallback_error(&err) =>
         {
-            let (is_roost, history_sync_tx) = {
-                let guard = req.slot.lock();
-                (guard.is_roost, guard.history_sync_tx.clone())
-            };
             let _prior_sid = meta.acp_session_id.as_deref().unwrap_or("");
             let assistant_id = format!("assistant-{trigger_turn_id}");
 
@@ -324,6 +539,8 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 history_sync_timeout,
                 turn_cancel,
                 req.shutdown_token,
+                None,
+                false,
             )
             .await;
 
@@ -635,5 +852,194 @@ mod tests {
         );
         assert_eq!(notice["items"][0]["meta"]["thinkingOmitted"], true);
         assert_eq!(notice["items"][0]["meta"]["terminalOmitted"], true);
+    }
+
+    #[test]
+    fn create_and_replay_filters_skip_undispatched_future_and_queued_turns() {
+        let multi_request = vec![
+            json!({
+                "id": "u1",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "first prompt" }]
+            }),
+            json!({
+                "id": "u2",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "second queued-like prompt" }]
+            }),
+            json!({
+                "id": "q3",
+                "role": "user",
+                "status": "queued",
+                "items": [{ "type": "text", "text": "queued draft three" }]
+            }),
+        ];
+        let replay_u1 = crate::agent_switch_handover::build_bounded_replay(
+            &multi_request,
+            Some("s-multi"),
+            Some("u1"),
+            false,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(replay_u1.messages_included, 0);
+        assert!(replay_u1.prompt_text.is_empty());
+
+        let with_prior_failed = vec![
+            json!({
+                "id": "u0",
+                "role": "user",
+                "status": "failed",
+                "items": [{ "type": "text", "text": "prior rejected turn" }]
+            }),
+            json!({
+                "id": "u0-fail-notice",
+                "role": "system",
+                "items": [{
+                    "type": "system_notice",
+                    "name": "chat_failed",
+                    "meta": { "reason": "turn_pre_prompt_failed", "message": "secret cfg-missing" }
+                }]
+            }),
+            json!({
+                "id": "u1",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "current valid turn" }]
+            }),
+            json!({
+                "id": "u2",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "future multi request" }]
+            }),
+        ];
+        let filtered = filter_create_entries(&with_prior_failed, Some("u2"));
+        let replay_u1_after_fail = crate::agent_switch_handover::build_bounded_replay(
+            &filtered,
+            Some("s-multi"),
+            Some("u1"),
+            false,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(replay_u1_after_fail.messages_included, 1);
+        assert!(
+            replay_u1_after_fail
+                .prompt_text
+                .contains("[User]\nprior rejected turn")
+        );
+        assert!(
+            !replay_u1_after_fail
+                .prompt_text
+                .contains("current valid turn")
+        );
+        assert!(
+            !replay_u1_after_fail
+                .prompt_text
+                .contains("future multi request")
+        );
+        assert!(!replay_u1_after_fail.prompt_text.contains("cfg-missing"));
+    }
+
+    #[test]
+    fn resume_replay_stops_at_current_turn_and_never_includes_trailing_entries() {
+        let rows = vec![
+            json!({
+                "id": "t1",
+                "role": "user",
+                "status": "handled",
+                "items": [{ "type": "text", "text": "prior question t1" }]
+            }),
+            json!({
+                "id": "assistant-t1",
+                "role": "assistant",
+                "finished": true,
+                "items": [{ "type": "text", "text": "prior answer t1" }]
+            }),
+            json!({
+                "id": "t2",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "current prompt t2" }]
+            }),
+            json!({
+                "id": "t3",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "trailing input t3 must not leak" }]
+            }),
+        ];
+
+        let replay = crate::agent_switch_handover::build_bounded_replay(
+            &rows,
+            Some("s-stop"),
+            Some("t2"),
+            true,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(replay.messages_included, 2);
+        assert!(replay.prompt_text.contains("prior question t1"));
+        assert!(replay.prompt_text.contains("prior answer t1"));
+        assert!(!replay.prompt_text.contains("current prompt t2"));
+        assert!(!replay.prompt_text.contains("trailing input t3"));
+
+        let empty_before_t2 = vec![
+            json!({
+                "id": "t2",
+                "role": "user",
+                "status": "pending",
+                "items": [{ "type": "text", "text": "current prompt t2" }]
+            }),
+            json!({
+                "id": "t3",
+                "role": "user",
+                "status": "handled",
+                "items": [{ "type": "text", "text": "trailing entry with text" }]
+            }),
+        ];
+        let empty_replay = crate::agent_switch_handover::build_bounded_replay(
+            &empty_before_t2,
+            Some("s-empty-before"),
+            Some("t2"),
+            true,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(empty_replay.messages_included, 0);
+        assert!(empty_replay.prompt_text.is_empty());
+
+        let with_leading_assistant_stub = vec![
+            json!({
+                "id": "assistant-t2",
+                "role": "assistant",
+                "items": []
+            }),
+            rows[0].clone(),
+            rows[1].clone(),
+            rows[2].clone(),
+            rows[3].clone(),
+        ];
+        let stub_replay = crate::agent_switch_handover::build_bounded_replay(
+            &with_leading_assistant_stub,
+            Some("s-stub"),
+            Some("t2"),
+            true,
+            DEFAULT_AGENT_SWITCH_MAX_CHARS,
+            DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
+            DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
+        );
+        assert_eq!(stub_replay.messages_included, 2);
+        assert!(stub_replay.prompt_text.contains("prior question t1"));
+        assert!(stub_replay.prompt_text.contains("prior answer t1"));
+        assert!(!stub_replay.prompt_text.contains("current prompt t2"));
+        assert!(!stub_replay.prompt_text.contains("trailing input t3"));
     }
 }
