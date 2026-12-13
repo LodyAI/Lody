@@ -1812,7 +1812,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
 
         // Mark turn 1 completed so chat sees idle target.
         complete_remote_assistant_turn(
-            &remote_hub_c,
+            &remote_hub,
             &ws,
             &sess_retry_sid,
             "asst-turn-retry-1",
