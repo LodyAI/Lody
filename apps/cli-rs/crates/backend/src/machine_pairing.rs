@@ -96,6 +96,13 @@ impl From<loro_e2ee::BackendError> for MachinePairingError {
                         detail: msg,
                     };
                 }
+                if !msg.contains("HTTP 5") && msg.contains("ArgumentValidationError") {
+                    return Self::Fatal {
+                        code: "e2ee_pairing_invalid_command",
+                        kind: MachinePairingFatalKind::Protocol,
+                        detail: msg,
+                    };
+                }
                 Self::Retryable {
                     code: "e2ee_pairing_unavailable_retry_same_command",
                     detail: msg,
@@ -499,9 +506,13 @@ fn classify_claim_http_error(status: StatusCode, redacted_body: &str) -> Machine
     }
 }
 
+/// Mirrors TS `rejectsOptionalField(error, 'includeBootstrap')` in
+/// `packages/cloud-api/src/index.ts#makeInlineMachineComplete`: matches only explicit
+/// `ArgumentValidationError` responses naming `includeBootstrap`, never 5xx/transport/auth/other fields.
 fn rejects_include_bootstrap_field(detail: &str) -> bool {
-    detail.contains("Could not find public function")
-        || (detail.contains("ArgumentValidationError") && detail.contains("includeBootstrap"))
+    !detail.contains("HTTP 5")
+        && detail.contains("ArgumentValidationError")
+        && detail.contains("includeBootstrap")
 }
 
 impl ConvexE2eeBackend {
@@ -1138,6 +1149,8 @@ mod tests {
         claim_redirect_once: bool,
         claim_error_echoing_secrets_once: bool,
         gateway_503_before_ok: usize,
+        reject_other_validator_once: bool,
+        reject_complete_unauthorized_once: bool,
         reject_include_bootstrap: bool,
         return_other_machine_material: bool,
         return_multi_workspace_bootstrap: bool,
@@ -1296,6 +1309,27 @@ mod tests {
                 })),
             ),
             "e2eeMachinePairing:complete" => {
+                if guard.reject_other_validator_once {
+                    guard.reject_other_validator_once = false;
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "status": "error",
+                            "errorMessage": "ArgumentValidationError: Object contains extra field `otherUnexpectedField` that is not in the validator."
+                        })),
+                    );
+                }
+                if guard.reject_complete_unauthorized_once {
+                    guard.reject_complete_unauthorized_once = false;
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "status": "error",
+                            "errorData": { "code": "e2ee_device_revoked" },
+                            "errorMessage": "e2ee_device_revoked"
+                        })),
+                    );
+                }
                 if guard.reject_include_bootstrap && args.get("includeBootstrap").is_some() {
                     return (
                         StatusCode::OK,
@@ -1678,7 +1712,7 @@ mod tests {
         ));
         state.lock().return_other_machine_material = false;
 
-        // 5. Gateway 503 transient retry on complete + inline bootstrap fallback on legacy server.
+        // 5. Gateway 503 transient retry on complete + precise inline bootstrap fallback.
         state.lock().gateway_503_before_ok = 1;
         let complete_inline = backend
             .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
@@ -1687,7 +1721,91 @@ mod tests {
             .await
             .expect("complete inline");
         assert!(complete_inline.bootstrap.is_some());
+        assert!(
+            backend
+                .inline_machine_complete_flag()
+                .load(Ordering::Acquire)
+        );
 
+        // 5a-neg. Other validator field, permission denial, and persistent 503 must NOT trigger fallback.
+        let before_other_val = state.lock().calls.len();
+        state.lock().reject_other_validator_once = true;
+        let other_val_err = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect_err("other ArgumentValidationError must not fall back");
+        assert!(matches!(
+            other_val_err,
+            MachinePairingError::Fatal {
+                kind: MachinePairingFatalKind::Protocol,
+                ..
+            }
+        ));
+        assert!(
+            backend
+                .inline_machine_complete_flag()
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(state.lock().calls.len(), before_other_val + 1);
+
+        let before_unauth = state.lock().calls.len();
+        state.lock().reject_complete_unauthorized_once = true;
+        let unauth_err = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect_err("unauthorized complete must not fall back");
+        assert!(matches!(
+            unauth_err,
+            MachinePairingError::Fatal {
+                code: "e2ee_device_revoked",
+                kind: MachinePairingFatalKind::Unauthorized,
+                ..
+            }
+        ));
+        assert!(
+            backend
+                .inline_machine_complete_flag()
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(state.lock().calls.len(), before_unauth + 1);
+
+        let before_503 = state.lock().calls.len();
+        state.lock().gateway_503_before_ok = 10;
+        let err_503 = backend
+            .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
+                std::future::ready(())
+            })
+            .await
+            .expect_err("persistent 503 must fail as Retryable without fallback");
+        assert!(matches!(
+            err_503,
+            MachinePairingError::Retryable {
+                code: "e2ee_pairing_unavailable_retry_same_command",
+                ..
+            }
+        ));
+        assert!(
+            backend
+                .inline_machine_complete_flag()
+                .load(Ordering::Acquire)
+        );
+        {
+            let mut g = state.lock();
+            g.gateway_503_before_ok = 0;
+            let calls_503 = &g.calls[before_503..];
+            assert_eq!(calls_503.len(), 3);
+            assert!(
+                calls_503
+                    .iter()
+                    .all(|c| c.2.get("includeBootstrap").is_some())
+            );
+        }
+
+        let before_fallback = state.lock().calls.len();
         state.lock().reject_include_bootstrap = true;
         let complete_legacy = backend
             .machine_pairing_complete_with_sleeper(cmd.offer.pairing_session_id, |_| {
@@ -1696,6 +1814,21 @@ mod tests {
             .await
             .expect("complete legacy fallback");
         assert!(complete_legacy.bootstrap.is_none());
+        assert!(
+            !backend
+                .inline_machine_complete_flag()
+                .load(Ordering::Acquire)
+        );
+        {
+            let g = state.lock();
+            let fallback_calls = &g.calls[before_fallback..];
+            assert_eq!(fallback_calls.len(), 2);
+            assert_eq!(
+                fallback_calls[0].2.get("includeBootstrap"),
+                Some(&Value::Bool(true))
+            );
+            assert!(fallback_calls[1].2.get("includeBootstrap").is_none());
+        }
 
         // Second call remembers legacy fallback and sends only 1 RPC without includeBootstrap.
         let before = state.lock().calls.len();
@@ -1706,9 +1839,12 @@ mod tests {
             .await
             .expect("cached legacy complete");
         assert!(cached_legacy.bootstrap.is_none());
-        let new_calls = &state.lock().calls[before..];
-        assert_eq!(new_calls.len(), 1);
-        assert!(new_calls[0].2.get("includeBootstrap").is_none());
+        {
+            let g = state.lock();
+            let new_calls = &g.calls[before..];
+            assert_eq!(new_calls.len(), 1);
+            assert!(new_calls[0].2.get("includeBootstrap").is_none());
+        }
 
         // 5b. Approver inspect/authorizeExisting/cancel + machine bootstrap via RemoteMachinePairingPort.
         let port: &dyn RemoteMachinePairingPort = &backend;
@@ -1773,6 +1909,7 @@ mod tests {
         assert!(verify_offer_matches_profile(&wrong_profile, &cmd.offer).is_err());
 
         // 7. Claim budget exhaustion stops bounded loop at 8 attempts or 60s.
+        let before_budget_calls = state.lock().claim_calls.len();
         state.lock().claim_transient_failures = 100;
         let clock_exhaust = Arc::clone(&clock);
         let budget_err = backend
@@ -1783,6 +1920,7 @@ mod tests {
             })
             .await
             .expect_err("budget exhaustion must stop retry loop");
+        assert_eq!(state.lock().claim_calls.len() - before_budget_calls, 8);
         let err_str = format!("{budget_err}");
         assert!(!err_str.contains(&hex::encode(cmd.offer.token)));
         assert!(!err_str.contains(&hex::encode(secret)));
