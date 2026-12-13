@@ -21,7 +21,7 @@ mod cases {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let paths = Arc::clone(&seen_paths_srv);
                 tokio::spawn(async move {
-                    let Some((_method, _req_path, bearer, body)) =
+                    let Some((_method, _req_path, bearer, body, _raw)) =
                         read_test_http_req(&mut stream).await
                     else {
                         return;
@@ -197,7 +197,7 @@ mod cases {
     #[cfg(feature = "connected")]
     async fn read_test_http_req(
         stream: &mut tokio::net::TcpStream,
-    ) -> Option<(String, String, Option<String>, Value)> {
+    ) -> Option<(String, String, Option<String>, Value, Vec<u8>)> {
         use tokio::io::AsyncReadExt;
 
         let mut raw = Vec::new();
@@ -235,26 +235,31 @@ mod cases {
             }
             raw.extend_from_slice(&tmp[..n]);
         }
+        let raw_body = raw[header_end..header_end + content_len].to_vec();
         let body = if content_len == 0 || req_path.starts_with("/streams/") {
             Value::Null
         } else {
-            serde_json::from_slice(&raw[header_end..header_end + content_len]).ok()?
+            serde_json::from_slice(&raw_body).ok()?
         };
-        Some((method, req_path, bearer, body))
+        Some((method, req_path, bearer, body, raw_body))
     }
 
     #[derive(Default)]
-    struct ConnectedTestHub {
-        groups: HashMap<String, ([u8; 32], &'static str)>,
-        token_accounts: HashMap<String, &'static str>,
-        member_id: [u8; 16],
+    pub(super) struct ConnectedTestHub {
+        pub(super) groups: HashMap<String, ([u8; 32], &'static str)>,
+        pub(super) token_accounts: HashMap<String, &'static str>,
+        pub(super) member_id: [u8; 16],
         plaintext_workspaces: Vec<&'static str>,
         verify_fetch_cred_hash: bool,
         cred_hashes: HashMap<[u8; 32], String>,
         device_ids: HashMap<[u8; 32], [u8; 32]>,
+        cred_to_device: HashMap<([u8; 32], String), [u8; 32]>,
         fetched_creds: Vec<(String, String)>,
         published_creds: Vec<(String, String)>,
-        http_calls: Vec<(String, String)>,
+        pub(super) http_calls: Vec<(String, String)>,
+        pub(super) streams_chunks: HashMap<String, Vec<Vec<u8>>>,
+        pub(super) streams_appends: Vec<(String, Vec<u8>)>,
+        pub(super) streams_fail_post_status: Option<u16>,
         force_error_path: Option<&'static str>,
         pause_skip: usize,
         pause: Option<(
@@ -265,7 +270,102 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    fn connected_test_profile(server_id: &str, origin: &str) -> ServerProfile {
+    async fn handle_streams_test_http(
+        srv_state: &AsyncMutex<ConnectedTestHub>,
+        method: &str,
+        req_path: &str,
+        tok: String,
+        raw_body: Vec<u8>,
+    ) -> Vec<u8> {
+        let (path_only, query) = req_path.split_once('?').unwrap_or((req_path, ""));
+        let mut g = srv_state.lock().await;
+        g.http_calls.push((req_path.to_string(), tok));
+        if method == "PUT" {
+            let len = g
+                .streams_chunks
+                .entry(path_only.to_string())
+                .or_default()
+                .len();
+            return format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\nStream-Next-Offset: {len:020}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if method == "POST" {
+            if let Some(code) = g.streams_fail_post_status {
+                return format!(
+                    "HTTP/1.1 {code} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+            }
+            let Some(chunks) = g.streams_chunks.get_mut(path_only) else {
+                return b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            };
+            chunks.push(raw_body.clone());
+            let next = chunks.len();
+            g.streams_appends.push((path_only.to_string(), raw_body));
+            return format!(
+                "HTTP/1.1 200 OK\r\nStream-Next-Offset: {next:020}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes();
+        }
+        if method == "GET"
+            && let Some(base) = path_only.strip_suffix("/bootstrap")
+            && let Some(chunks) = g.streams_chunks.get(base)
+        {
+            let b = "lody-boot-b";
+            let mut body =
+                format!("--{b}\r\nContent-Type: application/octet-stream\r\n\r\n\r\n").into_bytes();
+            for chunk in chunks {
+                body.extend_from_slice(
+                    format!("--{b}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+                );
+                body.extend_from_slice(chunk);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+            let next = chunks.len();
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary={b}\r\nStream-Snapshot-Offset: -1\r\nStream-Next-Offset: {next:020}\r\nStream-Up-To-Date: true\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(&body);
+            return resp;
+        }
+        if method == "GET"
+            && let Some(chunks) = g.streams_chunks.get(path_only)
+        {
+            let idx = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("offset="))
+                .filter(|v| *v != "-1")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let total = chunks.len();
+            if idx >= total {
+                return format!(
+                    "HTTP/1.1 204 No Content\r\nStream-Next-Offset: {total:020}\r\nStream-Up-To-Date: true\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes();
+            }
+            let chunk = &chunks[idx];
+            let next = idx + 1;
+            let up_to_date = next >= total;
+            let mut resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nStream-Next-Offset: {next:020}\r\nStream-Up-To-Date: {up_to_date}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                chunk.len()
+            )
+            .into_bytes();
+            resp.extend_from_slice(chunk);
+            return resp;
+        }
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    }
+
+    #[cfg(feature = "connected")]
+    pub(super) fn connected_test_profile(server_id: &str, origin: &str) -> ServerProfile {
         use lody_core::{
             BackendCapabilities, BackendNetworkPolicy, ServerId, WellKnownDiscoveryDoc,
         };
@@ -296,7 +396,7 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    async fn spawn_connected_test_hub(
+    pub(super) async fn spawn_connected_test_hub(
         cloud_sim: Arc<loro_e2ee::SimControlCloud>,
         hub_state: Arc<AsyncMutex<ConnectedTestHub>>,
     ) -> (String, tokio::task::JoinHandle<()>) {
@@ -324,23 +424,17 @@ mod cases {
                 let srv_state = Arc::clone(&hub_state);
                 let srv_origin = srv_origin.clone();
                 tokio::spawn(async move {
-                    let Some((method, req_path, bearer, body)) =
+                    let Some((method, req_path, bearer, body, raw_body)) =
                         read_test_http_req(&mut stream).await
                     else {
                         return;
                     };
                     if req_path.starts_with("/streams/") {
                         let tok = bearer.unwrap_or_default();
-                        srv_state.lock().await.http_calls.push((req_path, tok));
-                        let resp = match method.as_str() {
-                            "PUT" | "POST" => {
-                                "HTTP/1.1 200 OK\r\nStream-Next-Offset: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            }
-                            _ => {
-                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            }
-                        };
-                        drop(stream.write_all(resp.as_bytes()).await);
+                        let resp =
+                            handle_streams_test_http(&srv_state, &method, &req_path, tok, raw_body)
+                                .await;
+                        drop(stream.write_all(&resp).await);
                         return;
                     }
                     if req_path == "/api/loro-streams/token" {
@@ -469,14 +563,11 @@ mod cases {
                                     let kb =
                                         decode_device_evidence_key_bundle(&row.possession_evidence)
                                             .expect("decode possession evidence");
-                                    g.device_ids.insert(
-                                        row.genesis,
-                                        kb.device_id(&ProtocolProfile::LODY_V1),
-                                    );
-                                    g.cred_hashes.insert(
-                                        row.genesis,
-                                        loro_e2ee::to_lower_hex(&row.credential_hash),
-                                    );
+                                    let dev_id = kb.device_id(&ProtocolProfile::LODY_V1);
+                                    let ch = loro_e2ee::to_lower_hex(&row.credential_hash);
+                                    g.device_ids.insert(row.genesis, dev_id);
+                                    g.cred_hashes.insert(row.genesis, ch.clone());
+                                    g.cred_to_device.insert((row.genesis, ch), dev_id);
                                 }
                             }
                             serde_json::to_value(
@@ -530,15 +621,21 @@ mod cases {
                             let ws = args["workspaceId"].as_str().unwrap_or("");
                             let epoch = args["epoch"].as_u64().unwrap_or(0) as u32;
                             let cred = args["credential"].as_str().unwrap_or("");
+                            let cred_hash = hex::decode(cred)
+                                .ok()
+                                .map(|b| loro_e2ee::to_lower_hex(&Sha256::digest(&b)));
                             let (gid, exp_hash, verify, dev_id) = {
                                 let mut g = srv_state.lock().await;
                                 g.fetched_creds.push((ws.to_string(), cred.to_string()));
                                 let gid = g.groups.get(ws).expect("ws gid").0;
+                                let by_cred = cred_hash.as_deref().and_then(|h| {
+                                    g.cred_to_device.get(&(gid, h.to_string())).copied()
+                                });
                                 (
                                     gid,
                                     g.cred_hashes.get(&gid).cloned(),
                                     g.verify_fetch_cred_hash,
-                                    g.device_ids.get(&gid).copied(),
+                                    by_cred.or_else(|| g.device_ids.get(&gid).copied()),
                                 )
                             };
                             if verify {
@@ -615,7 +712,7 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    async fn setup_connected_test_peers(
+    pub(super) async fn setup_connected_test_peers(
         cloud_sim: &Arc<loro_e2ee::SimControlCloud>,
         server_id: &str,
         workspaces: &[(&str, [u8; 32])],
@@ -646,7 +743,7 @@ mod cases {
         peers
     }
 
-    async fn start_connected_test_runtime(
+    pub(super) async fn start_connected_test_runtime(
         dir: &std::path::Path,
         machine_id: &str,
         profile: &ServerProfile,
@@ -707,7 +804,7 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    async fn test_e2ee_json(
+    pub(super) async fn test_e2ee_json(
         rt: &LodyClientRuntime,
         ws: &WorkspaceId,
         action: &str,
@@ -727,7 +824,7 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    struct TestLoroDocAuthor {
+    pub(super) struct TestLoroDocAuthor {
         today: TodayManager,
         workspace_id: String,
         user_id: String,
@@ -736,7 +833,12 @@ mod cases {
 
     #[cfg(feature = "connected")]
     impl TestLoroDocAuthor {
-        fn new(clock: &Arc<VirtualClock>, workspace_id: &str, user_id: &str, date: &str) -> Self {
+        pub(super) fn new(
+            clock: &Arc<VirtualClock>,
+            workspace_id: &str,
+            user_id: &str,
+            date: &str,
+        ) -> Self {
             let today = TodayManager::new(Arc::clone(clock) as Arc<dyn ClockPort>);
             drop(
                 today
@@ -751,7 +853,7 @@ mod cases {
             }
         }
 
-        fn next_update(&self, text: &str) -> Vec<u8> {
+        pub(super) fn next_update(&self, text: &str) -> Vec<u8> {
             let res = self
                 .today
                 .run_command(
@@ -772,7 +874,10 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    fn decode_today_doc_texts(clock: &Arc<VirtualClock>, snapshot: &[u8]) -> Vec<String> {
+    pub(super) fn decode_today_doc_texts(
+        clock: &Arc<VirtualClock>,
+        snapshot: &[u8],
+    ) -> Vec<String> {
         assert!(
             !snapshot.is_empty(),
             "decoded LoroDoc snapshot bytes must be non-empty"
@@ -786,7 +891,7 @@ mod cases {
     }
 
     #[cfg(feature = "connected")]
-    async fn test_ws_sync(rt: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
+    pub(super) async fn test_ws_sync(rt: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
         drop(
             rt.execute(ClientCommand::Workspace {
                 action: "sync".into(),
@@ -2021,12 +2126,17 @@ mod cases {
             vec!["offline-write-1".to_string()]
         );
 
-        // 2. Same-account profile/switch(readOnlyOffline=true) preserves offline unlock, doc read/write, and plaintext access with 0 HTTP calls.
-        hub_state.lock().await.http_calls.clear();
+        // 2. Same-account profile/switch(readOnlyOffline=true) preserves offline unlock, doc read/write, and plaintext access with 0 HTTP calls across transition and offline ops.
+        let pre_offline_http = hub_state.lock().await.http_calls.len();
+        assert!(pre_offline_http > 0, "expected pre-switch HTTP calls");
         drop(
             Box::pin(host_ctrl.switch_profile(switch_params(true)))
                 .await
                 .expect("same-account offline switch"),
+        );
+        assert!(
+            hub_state.lock().await.http_calls[pre_offline_http..].is_empty(),
+            "switch_profile(true) itself must make 0 HTTP calls"
         );
         let unlocked = test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
             .await
@@ -2069,7 +2179,7 @@ mod cases {
                 .await
                 .expect("offline plain open"),
         );
-        assert!(hub_state.lock().await.http_calls.is_empty());
+        assert!(hub_state.lock().await.http_calls[pre_offline_http..].is_empty());
 
         // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject pair_discover_workspaces & unlock without HTTP calls or rebinding.
         *host_tok.lock() = Some("tok-beta-1".into());
@@ -2104,9 +2214,9 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
-        assert!(hub_state.lock().await.http_calls.is_empty());
+        assert!(hub_state.lock().await.http_calls[pre_offline_http..].is_empty());
 
-        // 4. Signed-out host (None) + profile/switch(readOnlyOffline=true) must also reject all cached E2EE access offline.
+        // 4. Signed-out host (None) + profile/switch(readOnlyOffline=true) must also reject all cached E2EE access offline with 0 HTTP calls.
         *host_tok.lock() = None;
         drop(
             Box::pin(host_ctrl.switch_profile(switch_params(true)))
@@ -2134,6 +2244,7 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
+        assert!(hub_state.lock().await.http_calls[pre_offline_http..].is_empty());
 
         // 5. Re-unlock online as A, verify persisted content excluded rejected writes, switch host to B, and call direct rt.start(read_only_offline=true) without stop() -> cleared unlocked state and rejected.
         *host_tok.lock() = Some("tok-alpha-1".into());
@@ -2165,6 +2276,7 @@ mod cases {
             "unexpected offline E2EE doc A texts after re-unlock: {texts_off_online:?}"
         );
         *host_tok.lock() = Some("tok-beta-1".into());
+        let pre_direct_off = hub_state.lock().await.http_calls.len();
         Box::pin(rt.start(ClientStartConfig {
             server_profile: profile,
             base_data_dir: dir.path().to_path_buf(),
@@ -2197,6 +2309,7 @@ mod cases {
         ] {
             assert_eq!(err.kind, PortErrorKind::Unauthorized);
         }
+        assert!(hub_state.lock().await.http_calls[pre_direct_off..].is_empty());
         rt.stop().await.expect("stop");
 
         srv_task.abort();
@@ -2730,3 +2843,7 @@ mod cases {
         srv_task.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "assembly_connected_outbox_tests.rs"]
+mod outbox_tests;
