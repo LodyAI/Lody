@@ -246,21 +246,20 @@ impl lody_ports::DataPlanePushSink for WatchPushSink {
     }
 }
 
-fn build_real_loro_runtime(
+fn build_real_loro_runtime_with_hub_and_dp(
     data_dir: &Path,
     mid: &MachineId,
+    hub: Arc<lody_engine::LoroEngineHub>,
+    dp: Arc<dyn DataPlaneSyncPort>,
     acp_state: Arc<RecordingAcpState>,
     history: Arc<MemoryHistory>,
     inbox: Arc<dyn InboxStorePort>,
 ) -> (
     DaemonRuntime,
-    Arc<lody_engine::LoroEngineHub>,
     Arc<lody_engine::RepoEngineClient>,
     Arc<WatchPushSink>,
 ) {
-    let hub =
-        lody_engine::LoroEngineHub::open_dir(data_dir, mid.clone()).expect("open LoroEngineHub");
-    let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let repo = Arc::new(lody_engine::RepoEngineClient::new(hub));
     let push_sink = Arc::new(WatchPushSink::default());
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
@@ -294,9 +293,36 @@ fn build_real_loro_runtime(
         Duration::from_millis(80),
     )
     .with_permission_timeout(Duration::from_secs(60))
-    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    .with_data_plane(dp);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
+    (runtime, repo, push_sink)
+}
+
+fn build_real_loro_runtime(
+    data_dir: &Path,
+    mid: &MachineId,
+    acp_state: Arc<RecordingAcpState>,
+    history: Arc<MemoryHistory>,
+    inbox: Arc<dyn InboxStorePort>,
+) -> (
+    DaemonRuntime,
+    Arc<lody_engine::LoroEngineHub>,
+    Arc<lody_engine::RepoEngineClient>,
+    Arc<WatchPushSink>,
+) {
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(data_dir, mid.clone()).expect("open LoroEngineHub");
+    let dp = Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>;
+    let (runtime, repo, push_sink) = build_real_loro_runtime_with_hub_and_dp(
+        data_dir,
+        mid,
+        Arc::clone(&hub),
+        dp,
+        acp_state,
+        history,
+        inbox,
+    );
     (runtime, hub, repo, push_sink)
 }
 
@@ -3290,6 +3316,1184 @@ async fn loro_cold_mid_launch_handoff_aborts_spawn_preserves_ts_and_discards_sta
         acp_state.launch_cwds.lock().expect("launch_cwds").len(),
         2,
         "only aborted cold launch + fresh return launch should call launch_session"
+    );
+
+    runtime_rust.shutdown().await;
+}
+
+struct ReadHistoryGate {
+    session_id: String,
+    entered_tx: tokio::sync::oneshot::Sender<()>,
+    release_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct MetaTakeoverWatch {
+    session_id: String,
+    expected_machine_id: String,
+    seen_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+struct PendingReadWatch {
+    session_id: String,
+    seen_tx: tokio::sync::oneshot::Sender<()>,
+}
+
+struct BlockingReadHistoryDataPlane {
+    inner: Arc<lody_engine::LoroEngineHub>,
+    history_gate: Mutex<Option<ReadHistoryGate>>,
+    meta_watch: Mutex<Option<MetaTakeoverWatch>>,
+    pending_watch: Mutex<Option<PendingReadWatch>>,
+    doc_mutations: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl BlockingReadHistoryDataPlane {
+    fn new(inner: Arc<lody_engine::LoroEngineHub>) -> Self {
+        Self {
+            inner,
+            history_gate: Mutex::new(None),
+            meta_watch: Mutex::new(None),
+            pending_watch: Mutex::new(None),
+            doc_mutations: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn arm_history_gate(
+        &self,
+        session_id: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.history_gate.lock().expect("history_gate") = Some(ReadHistoryGate {
+            session_id: session_id.to_string(),
+            entered_tx,
+            release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    fn arm_meta_takeover_watch(
+        &self,
+        session_id: &str,
+        expected_machine_id: &str,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        *self.meta_watch.lock().expect("meta_watch") = Some(MetaTakeoverWatch {
+            session_id: session_id.to_string(),
+            expected_machine_id: expected_machine_id.to_string(),
+            seen_tx,
+        });
+        seen_rx
+    }
+
+    fn arm_pending_turns_watch(&self, session_id: &str) -> tokio::sync::oneshot::Receiver<()> {
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        *self.pending_watch.lock().expect("pending_watch") = Some(PendingReadWatch {
+            session_id: session_id.to_string(),
+            seen_tx,
+        });
+        seen_rx
+    }
+
+    fn clear_mutations(&self) {
+        self.doc_mutations.lock().expect("doc_mutations").clear();
+    }
+
+    fn mutations_for_session(&self, session_id: &str) -> Vec<String> {
+        self.doc_mutations
+            .lock()
+            .expect("doc_mutations")
+            .iter()
+            .filter(|(sid, _)| sid == session_id)
+            .map(|(_, desc)| desc.clone())
+            .collect()
+    }
+}
+
+impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
+    fn session_doc_writer(
+        self: Arc<Self>,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<Arc<lody_ports::LoroSessionWriter>> {
+        let writer = Arc::clone(&self.inner).session_doc_writer(workspace_id, session_id)?;
+        let mutations = Arc::clone(&self.doc_mutations);
+        let sid = session_id.to_string();
+        Some(Arc::new(move |mutation| {
+            mutations
+                .lock()
+                .expect("doc_mutations")
+                .push((sid.clone(), format!("{mutation:?}")));
+            writer(mutation)
+        }))
+    }
+
+    fn export_room_delta(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+    ) -> lody_ports::PortResult<lody_ports::DataPlaneSyncResult> {
+        self.inner
+            .export_room_delta(workspace_id, room, have_version)
+    }
+
+    fn import_room_delta(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        payload: lody_ports::DataPlaneDelta,
+    ) -> lody_ports::PortResult<Option<String>> {
+        self.inner.import_room_delta(workspace_id, room, payload)
+    }
+
+    fn merge_imported_delta_versions(
+        &self,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        payloads: &[lody_ports::DataPlaneDelta],
+    ) -> lody_ports::PortResult<Option<String>> {
+        self.inner
+            .merge_imported_delta_versions(room, have_version, payloads)
+    }
+
+    fn flock_get_value(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        key: &[&str],
+    ) -> lody_ports::PortResult<Option<Value>> {
+        self.inner.flock_get_value(workspace_id, room, key)
+    }
+
+    fn flock_put_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        entries: &[(&[&str], &Value)],
+    ) -> lody_ports::PortResult<()> {
+        self.inner.flock_put_batch(workspace_id, room, entries)
+    }
+
+    fn flock_scan_prefix(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        prefix: &[&str],
+    ) -> lody_ports::PortResult<Vec<(Vec<String>, Value)>> {
+        self.inner.flock_scan_prefix(workspace_id, room, prefix)
+    }
+
+    fn flock_delete_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        key: &[&str],
+    ) -> lody_ports::PortResult<()> {
+        self.inner.flock_delete_key(workspace_id, room, key)
+    }
+
+    fn mark_remote_room_sync_pending(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> lody_ports::PortResult<()> {
+        self.inner.mark_remote_room_sync_pending(workspace_id, room)
+    }
+
+    fn mark_remote_room_bootstrapped(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+    ) -> lody_ports::PortResult<()> {
+        self.inner.mark_remote_room_bootstrapped(workspace_id, room)
+    }
+
+    fn clear_remote_workspace_bootstrap(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> lody_ports::PortResult<()> {
+        self.inner.clear_remote_workspace_bootstrap(workspace_id)
+    }
+
+    fn inspect_workspace_catalog_baseline(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> lody_ports::PortResult<lody_ports::WorkspaceCatalogBaselineStatus> {
+        self.inner.inspect_workspace_catalog_baseline(workspace_id)
+    }
+
+    fn register_local_machine(
+        &self,
+        workspace_id: &WorkspaceId,
+        registration: &lody_ports::LocalMachineRegistration,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .register_local_machine(workspace_id, registration)
+    }
+
+    fn encode_cloud_machine_presence(
+        &self,
+        mid: &str,
+        instance: &str,
+        now: u64,
+        resources: Option<&Value>,
+    ) -> lody_ports::PortResult<Option<String>> {
+        self.inner
+            .encode_cloud_machine_presence(mid, instance, now, resources)
+    }
+
+    fn encode_local_machine_presence(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        now_ms: u64,
+    ) -> lody_ports::PortResult<Option<String>> {
+        self.inner
+            .encode_local_machine_presence(machine_id, instance_id, now_ms)
+    }
+
+    fn control_machine_agents(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation: Value,
+    ) -> lody_ports::PortResult<Value> {
+        self.inner.control_machine_agents(workspace_id, operation)
+    }
+
+    fn control_machine_agents_with_capabilities(
+        &self,
+        workspace_id: &WorkspaceId,
+        operation: Value,
+        published_capabilities: &[&str],
+    ) -> lody_ports::PortResult<Value> {
+        self.inner.control_machine_agents_with_capabilities(
+            workspace_id,
+            operation,
+            published_capabilities,
+        )
+    }
+
+    fn read_provider_config(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+        id: &str,
+    ) -> lody_ports::PortResult<Option<Value>> {
+        self.inner.read_provider_config(ws, mid, id)
+    }
+
+    fn read_agent_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+    ) -> lody_ports::PortResult<Option<Value>> {
+        self.inner
+            .read_agent_config(workspace_id, machine_id, config_id)
+    }
+
+    fn read_private_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<Option<Vec<Value>>> {
+        self.inner
+            .read_private_machine_agent_configs(workspace_id, machine_id)
+    }
+
+    fn read_unmigrated_private_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<Vec<Value>> {
+        self.inner
+            .read_unmigrated_private_machine_agent_configs(workspace_id, machine_id)
+    }
+
+    fn write_acp_capabilities(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+        entry: &Value,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .write_acp_capabilities(workspace_id, machine_id, config_id, entry)
+    }
+
+    fn write_acp_auth_methods(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+        auth_methods: &Value,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .write_acp_auth_methods(workspace_id, machine_id, config_id, auth_methods)
+    }
+
+    fn write_acp_model_config_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        config_id: &str,
+        source_version: &str,
+        per_model: &BTreeMap<String, Value>,
+    ) -> lody_ports::PortResult<()> {
+        self.inner.write_acp_model_config_options(
+            workspace_id,
+            machine_id,
+            config_id,
+            source_version,
+            per_model,
+        )
+    }
+
+    fn list_machine_sessions_needing_dispatch(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<Vec<lody_ports::LoroMetaSessionInfo>> {
+        self.inner
+            .list_machine_sessions_needing_dispatch(workspace_id, machine_id)
+    }
+
+    fn read_local_project_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        local_project_id: &str,
+    ) -> lody_ports::PortResult<Option<PathBuf>> {
+        self.inner
+            .read_local_project_root(workspace_id, machine_id, local_project_id)
+    }
+
+    fn read_pending_loro_session_turns(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Vec<LoroPendingUserTurn>> {
+        let res = self
+            .inner
+            .read_pending_loro_session_turns(workspace_id, session_id);
+        let mut guard = self.pending_watch.lock().expect("pending_watch");
+        if guard
+            .as_ref()
+            .is_some_and(|watch| watch.session_id == session_id)
+            && let Some(watch) = guard.take()
+        {
+            let _ = watch.seen_tx.send(());
+        }
+        res
+    }
+
+    fn rpc_turn_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> lody_ports::PortResult<lody_ports::RpcTurnState> {
+        self.inner.rpc_turn_state(workspace_id, session_id, turn_id)
+    }
+
+    fn read_loro_session_control(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<lody_ports::LoroSessionControlSnapshot> {
+        self.inner
+            .read_loro_session_control(workspace_id, session_id)
+    }
+
+    fn update_loro_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .update_loro_session_meta_fields(workspace_id, session_id, fields)
+    }
+
+    fn mutate_loro_session_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+        mutation: &lody_ports::LoroSessionDocMutation,
+    ) -> lody_ports::PortResult<Option<String>> {
+        self.doc_mutations
+            .lock()
+            .expect("doc_mutations")
+            .push((session_id.to_string(), format!("{mutation:?}")));
+        self.inner
+            .mutate_loro_session_doc(workspace_id, session_id, is_roost, mutation)
+    }
+
+    fn drain_machine_flock_session_commands(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<Vec<lody_ports::MachineFlockSessionCommand>> {
+        self.inner
+            .drain_machine_flock_session_commands(workspace_id, machine_id)
+    }
+
+    fn discard_legacy_machine_flock_session_commands(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<usize> {
+        self.inner
+            .discard_legacy_machine_flock_session_commands(workspace_id, machine_id)
+    }
+
+    fn encode_session_presence(
+        &self,
+        machine_id: &str,
+        instance_id: &str,
+        session_id: &str,
+        status: Option<&Value>,
+        now_ms: u64,
+    ) -> lody_ports::PortResult<Option<String>> {
+        self.inner
+            .encode_session_presence(machine_id, instance_id, session_id, status, now_ms)
+    }
+
+    fn read_session_meta_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+        let res = self.inner.read_session_meta_entry(workspace_id, session_id);
+        if let Ok(Some(ref info)) = res {
+            let mut guard = self.meta_watch.lock().expect("meta_watch");
+            if guard.as_ref().is_some_and(|watch| {
+                watch.session_id == session_id && info.machine_id == watch.expected_machine_id
+            }) && let Some(watch) = guard.take()
+            {
+                let _ = watch.seen_tx.send(());
+            }
+        }
+        res
+    }
+
+    fn read_loro_session_history_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Vec<Value>> {
+        let snapshot = self
+            .inner
+            .read_loro_session_history_entries(workspace_id, session_id);
+        let gate = {
+            let mut guard = self.history_gate.lock().expect("history_gate");
+            if guard
+                .as_ref()
+                .is_some_and(|gate| gate.session_id == session_id)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.blocking_recv();
+        }
+        snapshot
+    }
+
+    fn read_loro_session_history_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> lody_ports::PortResult<Option<Value>> {
+        self.inner
+            .read_loro_session_history_entry(workspace_id, session_id, turn_id)
+    }
+
+    fn list_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> lody_ports::PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        self.inner.list_workspace_session_meta_fields(workspace_id)
+    }
+
+    fn read_session_meta_fields_map(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Option<serde_json::Map<String, Value>>> {
+        self.inner
+            .read_session_meta_fields_map(workspace_id, session_id)
+    }
+
+    fn read_session_doc_snapshot_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Option<lody_ports::SessionDocReadSnapshot>> {
+        self.inner
+            .read_session_doc_snapshot_fields(workspace_id, session_id)
+    }
+
+    fn roost_read_raw_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Vec<Value>> {
+        self.inner.roost_read_raw_entries(workspace_id, session_id)
+    }
+
+    fn roost_read_raw_entry_records(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<Vec<lody_ports::RoostRawEntryRecord>> {
+        self.inner
+            .roost_read_raw_entry_records(workspace_id, session_id)
+    }
+
+    fn roost_append_raw_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry: &Value,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .roost_append_raw_entry(workspace_id, session_id, entry)
+    }
+
+    fn roost_upsert_raw_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entry: &Value,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .roost_upsert_raw_entry(workspace_id, session_id, entry)
+    }
+
+    fn roost_replace_raw_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        entries: &[Value],
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .roost_replace_raw_entries(workspace_id, session_id, entries)
+    }
+
+    fn workspace_bundle_security_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> lody_ports::PortResult<lody_ports::WorkspaceSecurityMode> {
+        self.inner.workspace_bundle_security_mode(workspace_id)
+    }
+
+    fn export_workspace_bundle_rooms(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> lody_ports::PortResult<lody_ports::WorkspaceBundleEngineExport> {
+        self.inner.export_workspace_bundle_rooms(workspace_id)
+    }
+
+    fn plan_workspace_bundle_import(
+        &self,
+        workspace_id: &WorkspaceId,
+        request: &lody_ports::WorkspaceBundleImportPlanRequest,
+    ) -> lody_ports::PortResult<lody_ports::WorkspaceBundleImportPlanResult> {
+        self.inner
+            .plan_workspace_bundle_import(workspace_id, request)
+    }
+
+    fn apply_workspace_bundle_room(
+        &self,
+        workspace_id: &WorkspaceId,
+        request: &lody_ports::WorkspaceBundleApplyRoomRequest<'_>,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .apply_workspace_bundle_room(workspace_id, request)
+    }
+
+    fn write_workspace_bundle_receipt(
+        &self,
+        workspace_id: &WorkspaceId,
+        source_workspace_id: &str,
+        digest: &str,
+        actor_user_id: &str,
+        imported_at: &str,
+    ) -> lody_ports::PortResult<()> {
+        self.inner.write_workspace_bundle_receipt(
+            workspace_id,
+            source_workspace_id,
+            digest,
+            actor_user_id,
+            imported_at,
+        )
+    }
+
+    fn create_loro_session_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> lody_ports::PortResult<()> {
+        self.inner
+            .create_loro_session_meta(workspace_id, session_id, fields)
+    }
+
+    fn list_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<Vec<Value>> {
+        self.inner
+            .list_machine_agent_configs(workspace_id, machine_id)
+    }
+
+    fn read_local_project_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        project_id: &str,
+    ) -> lody_ports::PortResult<Option<Value>> {
+        self.inner
+            .read_local_project_entry(workspace_id, machine_id, project_id)
+    }
+
+    fn list_machine_mcp_servers(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> lody_ports::PortResult<Vec<Value>> {
+        self.inner
+            .list_machine_mcp_servers(workspace_id, machine_id)
+    }
+
+    fn has_ready_loro_mq_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> lody_ports::PortResult<bool> {
+        self.inner.has_ready_loro_mq_entry(workspace_id, session_id)
+    }
+}
+
+fn seed_finished_assistant_without_ended_at(
+    hub: &lody_engine::LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &str,
+    assistant_id: &str,
+    user_turn_id: &str,
+    started_at: u64,
+) {
+    hub.mutate_loro_session_doc(
+        ws,
+        sid,
+        false,
+        &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: assistant_id.to_string(),
+            user_turn_id: user_turn_id.to_string(),
+            timestamp: "2026-01-01T00:00:05.000Z".to_string(),
+            started_at,
+            model_info: None,
+        },
+    )
+    .expect("ensure assistant turn");
+    let room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{sid}"),
+    };
+    let doc = loro::LoroDoc::new();
+    let exported = hub
+        .export_room_delta(ws, &room, None)
+        .expect("export doc for unended finished assistant");
+    if let Some(lody_ports::DataPlaneDelta::DocUpdate { data_base64 }) = exported.payload {
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64)
+            .expect("decode doc delta");
+        doc.import(&bytes).expect("import doc delta");
+    }
+    let before_vv = doc.oplog_vv();
+    let history = doc.get_list("history");
+    let mut marked = false;
+    for idx in (0..history.len()).rev() {
+        if let Some(loro::ValueOrContainer::Container(container)) = history.get(idx)
+            && let Ok(map) = container.into_map()
+            && let Some(loro::ValueOrContainer::Value(loro::LoroValue::String(id))) = map.get("id")
+            && id.as_str() == assistant_id
+        {
+            map.insert("finished", true).expect("set finished: true");
+            marked = true;
+            break;
+        }
+    }
+    assert!(
+        marked,
+        "assistant turn {assistant_id} must exist in history"
+    );
+    doc.commit();
+    let delta = doc
+        .export(loro::ExportMode::updates(&before_vv))
+        .expect("export finished-without-endedAt delta");
+    hub.import_room_delta(
+        ws,
+        &room,
+        lody_ports::DataPlaneDelta::DocUpdate {
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, delta),
+        },
+    )
+    .expect("import finished-without-endedAt delta");
+}
+
+#[tokio::test]
+async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zero_writes() {
+    let dir_rust = tempfile::tempdir().expect("dir_rust");
+    let dir_ts = tempfile::tempdir().expect("dir_ts");
+    let ws = WorkspaceId::from("ws-late-repair-race");
+    let rust_mid = MachineId::from("m-rust-late-race");
+    let ts_mid = MachineId::from("m-ts-late-race");
+
+    let hub_ts =
+        lody_engine::LoroEngineHub::open_dir(dir_ts.path(), ts_mid.clone()).expect("open ts hub");
+    let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
+        .expect("open rust hub");
+    let dp_wrap = Arc::new(BlockingReadHistoryDataPlane::new(Arc::clone(&hub_rust)));
+
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox: Arc<dyn InboxStorePort> = Arc::new(MemoryInbox::default());
+    let (runtime_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime_with_hub_and_dp(
+        dir_rust.path(),
+        &rust_mid,
+        Arc::clone(&hub_rust),
+        Arc::clone(&dp_wrap) as Arc<dyn DataPlaneSyncPort>,
+        Arc::clone(&acp_state),
+        history,
+        inbox,
+    );
+    let caller = VerifiedPrincipal::user("u_host");
+    runtime_rust.start();
+
+    // Case 1: TS cancels the turn and takes Meta ownership while Rust is blocked reading history,
+    // firing `room_sync`'s `ownership_lost` path before the history read unblocks.
+    let sid_cancel = "s-late-race-cancel";
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, sid_cancel, false);
+    seed_loro_session_with_agent(&hub_ts, &ws, &ts_mid, sid_cancel, false);
+    set_loro_session_machine_and_status(
+        &hub_rust,
+        &ws,
+        sid_cancel,
+        &rust_mid.0,
+        json!("idle"),
+        None,
+    );
+    append_doc_pending_user_turn(
+        hub_rust.as_ref(),
+        &ws,
+        sid_cancel,
+        "t_race_cancel",
+        "pending turn canceled during takeover",
+    );
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid_cancel,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst_race_cancel".to_string(),
+                user_turn_id: "t_race_cancel".to_string(),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+                started_at: 1000,
+                model_info: None,
+            },
+        )
+        .expect("ensure cancel assistant");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid_cancel,
+            false,
+            &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "asst_race_cancel".to_string(),
+                ended_at: 1100,
+                error_text: None,
+            },
+        )
+        .expect("finish cancel assistant");
+    sync_room_delta_between_hubs(&hub_rust, &hub_ts, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(
+        &hub_rust,
+        &hub_ts,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_cancel}"),
+        },
+    );
+
+    dp_wrap.clear_mutations();
+    let (entered_cancel, release_cancel) = dp_wrap.arm_history_gate(sid_cancel);
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_cancel}"),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), entered_cancel)
+        .await
+        .expect("history read did not block for cancel race");
+
+    set_loro_session_machine_and_status(&hub_ts, &ws, sid_cancel, &ts_mid.0, json!("idle"), None);
+    hub_ts
+        .mutate_loro_session_doc(
+            &ws,
+            sid_cancel,
+            false,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t_race_cancel".to_string(),
+                status: "canceled".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("ts write canceled");
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(
+        &hub_ts,
+        &hub_rust,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_cancel}"),
+        },
+    );
+    let meta_seen_cancel = dp_wrap.arm_meta_takeover_watch(sid_cancel, &ts_mid.0);
+    runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(3), meta_seen_cancel)
+        .await
+        .expect("room_sync did not inspect new TS meta owner");
+    tokio::task::yield_now().await;
+
+    release_cancel.send(()).expect("release cancel gate");
+    wait_until_live_state(
+        &runtime_rust,
+        &caller,
+        &ws,
+        &SessionId::from(sid_cancel),
+        "unknown",
+        &push_sink_rust,
+    )
+    .await;
+
+    assert!(
+        dp_wrap.mutations_for_session(sid_cancel).is_empty(),
+        "old machine must perform zero doc mutations after takeover during blocked history read: {:?}",
+        dp_wrap.mutations_for_session(sid_cancel)
+    );
+    let cancel_entry = hub_rust
+        .read_loro_session_history_entry(&ws, sid_cancel, "t_race_cancel")
+        .expect("read t_race_cancel")
+        .expect("t_race_cancel present");
+    assert_eq!(
+        cancel_entry.get("status").and_then(Value::as_str),
+        Some("canceled"),
+        "TS canceled status must not be overwritten: {cancel_entry:?}"
+    );
+    let cancel_meta = hub_rust
+        .read_session_meta_entry(&ws, sid_cancel)
+        .expect("read cancel meta")
+        .expect("cancel meta present");
+    assert_eq!(cancel_meta.machine_id, ts_mid.0);
+
+    // Case 2: TS switches ownership and marks the turn `processing` + `processingUserMsgId`
+    // while blocked, and the blocked read unblocks BEFORE `Meta` room notification arrives.
+    let sid_proc = "s-late-race-processing";
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, sid_proc, false);
+    seed_loro_session_with_agent(&hub_ts, &ws, &ts_mid, sid_proc, false);
+    set_loro_session_machine_and_status(&hub_rust, &ws, sid_proc, &rust_mid.0, json!("idle"), None);
+    append_doc_pending_user_turn(
+        hub_rust.as_ref(),
+        &ws,
+        sid_proc,
+        "t_race_proc",
+        "pending turn switched to TS processing",
+    );
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid_proc,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst_race_proc".to_string(),
+                user_turn_id: "t_race_proc".to_string(),
+                timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+                started_at: 2000,
+                model_info: None,
+            },
+        )
+        .expect("ensure proc assistant");
+    hub_rust
+        .mutate_loro_session_doc(
+            &ws,
+            sid_proc,
+            false,
+            &lody_ports::LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "asst_race_proc".to_string(),
+                ended_at: 2100,
+                error_text: None,
+            },
+        )
+        .expect("finish proc assistant");
+    sync_room_delta_between_hubs(&hub_rust, &hub_ts, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(
+        &hub_rust,
+        &hub_ts,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_proc}"),
+        },
+    );
+
+    dp_wrap.clear_mutations();
+    let (entered_proc, release_proc) = dp_wrap.arm_history_gate(sid_proc);
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_proc}"),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), entered_proc)
+        .await
+        .expect("history read did not block for processing race");
+
+    set_loro_session_machine_and_status(
+        &hub_ts,
+        &ws,
+        sid_proc,
+        &ts_mid.0,
+        json!("processing"),
+        Some("t_race_proc"),
+    );
+    hub_ts
+        .mutate_loro_session_doc(
+            &ws,
+            sid_proc,
+            false,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t_race_proc".to_string(),
+                status: "processing".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("ts write processing");
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(
+        &hub_ts,
+        &hub_rust,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_proc}"),
+        },
+    );
+
+    let pending_watch_proc = dp_wrap.arm_pending_turns_watch(sid_proc);
+    release_proc.send(()).expect("release proc gate");
+    tokio::time::timeout(Duration::from_secs(3), pending_watch_proc)
+        .await
+        .expect("drain loop did not pass per-write recheck after gate release");
+    assert!(
+        dp_wrap.mutations_for_session(sid_proc).is_empty(),
+        "per-write recheck must make zero doc writes even before Meta room notification: {:?}",
+        dp_wrap.mutations_for_session(sid_proc)
+    );
+
+    runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
+    wait_until_live_state(
+        &runtime_rust,
+        &caller,
+        &ws,
+        &SessionId::from(sid_proc),
+        "unknown",
+        &push_sink_rust,
+    )
+    .await;
+
+    assert!(
+        dp_wrap.mutations_for_session(sid_proc).is_empty(),
+        "old machine must perform zero doc mutations for processing race: {:?}",
+        dp_wrap.mutations_for_session(sid_proc)
+    );
+    let proc_entry = hub_rust
+        .read_loro_session_history_entry(&ws, sid_proc, "t_race_proc")
+        .expect("read t_race_proc")
+        .expect("t_race_proc present");
+    assert_eq!(
+        proc_entry.get("status").and_then(Value::as_str),
+        Some("processing"),
+        "TS processing status must not be overwritten: {proc_entry:?}"
+    );
+    let proc_meta = hub_rust
+        .read_session_meta_entry(&ws, sid_proc)
+        .expect("read proc meta")
+        .expect("proc meta present");
+    assert_eq!(proc_meta.machine_id, ts_mid.0);
+    assert_eq!(
+        proc_meta.processing_user_msg_id.as_deref(),
+        Some("t_race_proc")
+    );
+    assert!(
+        !acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .any(|a| a.starts_with("send_prompt:")),
+        "no prompt may execute during blocked-read takeover"
+    );
+
+    runtime_rust.shutdown().await;
+}
+
+#[tokio::test]
+async fn loro_restart_finished_without_ended_at_repairs_late_pending_to_failed_without_rerun() {
+    let dir_rust = tempfile::tempdir().expect("dir_rust");
+    let dir_ts = tempfile::tempdir().expect("dir_ts");
+    let ws = WorkspaceId::from("ws-finished-no-ended-at");
+    let rust_mid = MachineId::from("m-rust-finished-no-ended-at");
+    let ts_mid = MachineId::from("m-ts-finished-no-ended-at");
+    let sid = "s-finished-no-ended-at";
+
+    // Seed pre-restart persisted state before creating DaemonRuntime so `terminal_turns` is empty:
+    // `lastHandledUserMsgId = "t_fin"` + assistant row with `finished: true` and NO `endedAt`.
+    let hub_rust = lody_engine::LoroEngineHub::open_dir(dir_rust.path(), rust_mid.clone())
+        .expect("open rust hub");
+    let hub_ts =
+        lody_engine::LoroEngineHub::open_dir(dir_ts.path(), ts_mid.clone()).expect("open ts hub");
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, sid, false);
+    seed_finished_assistant_without_ended_at(&hub_rust, &ws, sid, "asst_fin", "t_fin", 1000);
+    let asst_entry = hub_rust
+        .read_loro_session_history_entry(&ws, sid, "asst_fin")
+        .expect("read seeded assistant")
+        .expect("seeded assistant present");
+    assert_eq!(
+        asst_entry.get("finished").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        asst_entry.get("endedAt").is_none(),
+        "seeded assistant must omit numeric endedAt: {asst_entry:?}"
+    );
+    hub_rust
+        .update_loro_session_meta_fields(
+            &ws,
+            sid,
+            &BTreeMap::from([("lastHandledUserMsgId".to_string(), json!("t_fin"))]),
+        )
+        .expect("set lastHandledUserMsgId");
+    sync_room_delta_between_hubs(&hub_rust, &hub_ts, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(
+        &hub_rust,
+        &hub_ts,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+
+    let acp_state = Arc::new(RecordingAcpState::default());
+    let history = Arc::new(MemoryHistory::default());
+    let inbox: Arc<dyn InboxStorePort> = Arc::new(MemoryInbox::default());
+    let (runtime_rust, _repo_rust, push_sink_rust) = build_real_loro_runtime_with_hub_and_dp(
+        dir_rust.path(),
+        &rust_mid,
+        Arc::clone(&hub_rust),
+        Arc::clone(&hub_rust) as Arc<dyn DataPlaneSyncPort>,
+        Arc::clone(&acp_state),
+        history,
+        inbox,
+    );
+    let caller = VerifiedPrincipal::user("u_host");
+    runtime_rust.start();
+
+    append_doc_pending_user_turn(
+        hub_ts.as_ref(),
+        &ws,
+        sid,
+        "t_fin",
+        "late pending user row for finished-without-endedAt turn",
+    );
+    sync_room_delta_between_hubs(
+        &hub_ts,
+        &hub_rust,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid}"),
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut rx = push_sink_rust.doc_notify.subscribe();
+        loop {
+            if let Ok(Some(entry)) = hub_rust.read_loro_session_history_entry(&ws, sid, "t_fin")
+                && entry.get("status").and_then(Value::as_str) != Some("pending")
+            {
+                return entry;
+            }
+            if rx.changed().await.is_err() {
+                panic!("doc notify closed waiting for t_fin repair");
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for late t_fin repair");
+
+    let sink_after = Arc::new(RecordingAcpEventSink::default());
+    let probe_ctx = ProbeTurnCtx {
+        runtime: &runtime_rust,
+        hub: &hub_rust,
+        caller: &caller,
+        ws: &ws,
+        acp_state: &acp_state,
+        push_sink: &push_sink_rust,
+    };
+    run_probe_turn_inner(
+        &probe_ctx,
+        sid,
+        "t_after_failed_repair",
+        "confirm after failed repair",
+        Some(&sink_after),
+    )
+    .await;
+
+    let repaired = hub_rust
+        .read_loro_session_history_entry(&ws, sid, "t_fin")
+        .expect("read repaired t_fin")
+        .expect("t_fin present");
+    assert_eq!(
+        repaired.get("status").and_then(Value::as_str),
+        Some("failed"),
+        "assistant finished:true without numeric endedAt + lastHandledUserMsgId must repair late pending to failed, not handled: {repaired:?}"
+    );
+    let prompts: Vec<String> = acp_state
+        .actions
+        .lock()
+        .expect("actions")
+        .iter()
+        .filter(|a| a.starts_with("send_prompt:"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        prompts,
+        vec!["send_prompt:confirm after failed repair"],
+        "late t_fin with finished:true assistant must never re-run: {prompts:?}"
     );
 
     runtime_rust.shutdown().await;

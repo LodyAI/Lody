@@ -1044,6 +1044,7 @@ impl LoroSessionRunner {
                 || self.has_terminal_turns(&workspace_id, &session_id);
             if check_late_doc {
                 self.reconcile_late_settled_doc_entries(
+                    &slot,
                     &workspace_id,
                     &session_id,
                     &meta,
@@ -1068,11 +1069,18 @@ impl LoroSessionRunner {
                     self.settled_turn_outcome(&workspace_id, &session_id, &turn.turn_id)
                 {
                     self.repair_late_settled_turn(
+                        &slot,
                         &workspace_id,
                         &session_id,
                         &turn.turn_id,
                         status,
                         is_roost,
+                        rpc_turns::LateRepairExpectation {
+                            row_status: Some(turn.status.clone()),
+                            exact_row_status: false,
+                            turn_stamp: None,
+                            check_turn_stamp: false,
+                        },
                     )
                     .await;
                     continue;

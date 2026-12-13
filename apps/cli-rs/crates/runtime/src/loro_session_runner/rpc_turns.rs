@@ -1,16 +1,18 @@
 use super::settlement::LoroTurnSettlement;
 use super::{LoroSessionRunner, active_turn_id};
-use crate::kernel_action_exec::dp_read_pending_turns;
+use crate::kernel_action_exec::{SessionSlot, dp_read_pending_turns};
 use crate::loro_cancel::{CancelOutcome, persist_pause_inbox_and_mq, record_cancel_marker_seen};
 use crate::loro_session_lifecycle::dp_read_session_meta_entry;
 use lody_kernel::{SessionPhase, TurnOutcome, turn_id_matches_target};
 use lody_ports::{
-    DataPlaneRoom, LoroPendingUserTurn, LoroSessionDocMutation, PortError, PortErrorKind,
-    PortResult, RpcTurnState, WorkspaceId,
+    DataPlaneRoom, DataPlaneSyncPort, LoroPendingUserTurn, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, RpcTurnState, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 // Match the TS watcher. Offers may arrive even before their session metadata.
 const OFFER_LIFETIME_MS: u64 = 10 * 60_000;
@@ -74,6 +76,102 @@ impl BoundedTurnSet {
 
 pub(super) type TerminalTurnMap = BTreeMap<(String, String), BoundedTurnOutcomeMap>;
 pub(super) type PreStartCanceledMap = BTreeMap<(String, String), BoundedTurnSet>;
+
+#[derive(Debug, Clone)]
+pub(super) struct LateRepairExpectation {
+    pub(super) row_status: Option<String>,
+    pub(super) exact_row_status: bool,
+    pub(super) turn_stamp: Option<serde_json::Value>,
+    pub(super) check_turn_stamp: bool,
+}
+
+struct LateRepairTarget {
+    turn_id: String,
+    status: &'static str,
+    expected: LateRepairExpectation,
+}
+
+fn verify_fresh_late_repair_target(
+    dp: &dyn DataPlaneSyncPort,
+    ws: &WorkspaceId,
+    sid: &str,
+    mid: &str,
+    tid: &str,
+    fallback_is_roost: bool,
+    expected: &LateRepairExpectation,
+) -> Option<bool> {
+    let meta = match dp.read_session_meta_entry(ws, sid) {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return None,
+        Err(err) => {
+            Err::<(), _>(err).log_warn_if_err("loro_runner.repair_late_recheck_meta");
+            return None;
+        }
+    };
+    if meta.machine_id != mid
+        || meta.is_archived
+        || meta.is_deleted
+        || meta.processing_user_msg_id.as_deref() == Some(tid)
+    {
+        return None;
+    }
+    let fresh_is_roost = meta
+        .history_backend
+        .as_deref()
+        .map_or(fallback_is_roost, |backend| backend == "roost");
+    let entries = if fresh_is_roost {
+        dp.roost_read_raw_entries(ws, sid)
+    } else {
+        dp.read_loro_session_history_entries(ws, sid)
+    };
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(err) => {
+            Err::<(), _>(err).log_warn_if_err("loro_runner.repair_late_recheck_history");
+            return None;
+        }
+    };
+    let owner_entry = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(tid))?;
+    if owner_entry.get("role").and_then(serde_json::Value::as_str) != Some("user")
+        || owner_entry
+            .pointer("/inputConfig/_lodyDeliveryKind")
+            .and_then(serde_json::Value::as_str)
+            == Some("steer")
+    {
+        return None;
+    }
+    if expected.check_turn_stamp && owner_entry.get("timestamp") != expected.turn_stamp.as_ref() {
+        return None;
+    }
+    let row_status = owner_entry
+        .get("status")
+        .and_then(serde_json::Value::as_str);
+    let still_awaiting = match row_status {
+        Some("pending" | "seen" | "processing") => true,
+        Some("prepared" | "pending_apply") if !expected.exact_row_status => true,
+        None => {
+            owner_entry.get("read").and_then(serde_json::Value::as_bool) == Some(false)
+                || !expected.exact_row_status
+        }
+        _ => false,
+    };
+    if !still_awaiting {
+        return None;
+    }
+    let status_matches = if expected.exact_row_status {
+        row_status == expected.row_status.as_deref()
+    } else {
+        match expected.row_status.as_deref() {
+            Some("pending") => matches!(row_status, Some("pending") | None),
+            Some(exp) => row_status == Some(exp),
+            None => row_status.is_none(),
+        }
+    };
+    status_matches.then_some(fresh_is_roost)
+}
 
 impl LoroSessionRunner {
     pub(crate) fn is_session_busy_or_active(
@@ -327,36 +425,98 @@ impl LoroSessionRunner {
         );
     }
 
+    fn slot_stopped_for_repair(&self, slot: &Arc<Mutex<SessionSlot>>) -> bool {
+        if self.shutdown_token.is_cancelled() {
+            return true;
+        }
+        let guard = slot.lock();
+        guard.ownership_lost || guard.state.is_archived()
+    }
+
+    fn slot_turn_blocked_for_repair(&self, slot: &Arc<Mutex<SessionSlot>>, turn_id: &str) -> bool {
+        if self.shutdown_token.is_cancelled() {
+            return true;
+        }
+        let guard = slot.lock();
+        guard.ownership_lost
+            || guard.state.is_archived()
+            || guard.in_flight_turn_id.as_deref() == Some(turn_id)
+            || active_turn_id(&guard.state) == Some(turn_id)
+    }
+
     pub(super) async fn repair_late_settled_turn(
         &self,
+        slot: &Arc<Mutex<SessionSlot>>,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn_id: &str,
         status: &'static str,
         is_roost: bool,
+        expected: LateRepairExpectation,
     ) {
-        let dp = std::sync::Arc::clone(&self.data_plane);
+        if self.slot_turn_blocked_for_repair(slot, turn_id) {
+            return;
+        }
+        let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
         let tid = turn_id.to_string();
         let st = status.to_string();
-        if let Ok(res) = tokio::task::spawn_blocking(move || {
+        let mid = self.deps.machine_id.0.clone();
+        let shutdown = self.shutdown_token.clone();
+        let slot_for_write = Arc::clone(slot);
+        let wrote_is_roost = match tokio::task::spawn_blocking(move || {
+            let Some(fresh_is_roost) = verify_fresh_late_repair_target(
+                dp.as_ref(),
+                &ws,
+                &sid,
+                &mid,
+                &tid,
+                is_roost,
+                &expected,
+            ) else {
+                return Ok(None);
+            };
+            if shutdown.is_cancelled() || {
+                let guard = slot_for_write.lock();
+                guard.ownership_lost
+                    || guard.state.is_archived()
+                    || guard.in_flight_turn_id.as_deref() == Some(tid.as_str())
+                    || active_turn_id(&guard.state) == Some(tid.as_str())
+            } {
+                return Ok(None);
+            }
             dp.mutate_loro_session_doc(
                 &ws,
                 &sid,
-                is_roost,
+                fresh_is_roost,
                 &LoroSessionDocMutation::SetUserTurnStatus {
                     turn_id: tid,
                     status: st,
                     mark_read: true,
                 },
-            )
+            )?;
+            Ok::<Option<bool>, PortError>(Some(fresh_is_roost))
         })
         .await
         {
-            res.log_warn_if_err("loro_runner.repair_late_settled_turn");
-        }
-        if is_roost && let Some(cb) = self.roost_mutated.read().clone() {
+            Ok(Ok(Some(fresh_is_roost))) => fresh_is_roost,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                Err::<(), _>(err).log_warn_if_err("loro_runner.repair_late_settled_turn");
+                return;
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    session_id,
+                    turn_id,
+                    error = %err,
+                    "loro_runner.repair_late_settled_turn_join"
+                );
+                return;
+            }
+        };
+        if wrote_is_roost && let Some(cb) = self.roost_mutated.read().clone() {
             cb(workspace_id, session_id);
         }
         self.notify_room(
@@ -378,12 +538,16 @@ impl LoroSessionRunner {
     /// that already settled via the RPC fast-path or have terminal evidence in Doc/Meta.
     pub(super) async fn reconcile_late_settled_doc_entries(
         &self,
+        slot: &Arc<Mutex<SessionSlot>>,
         workspace_id: &WorkspaceId,
         session_id: &str,
         meta: &lody_ports::LoroMetaSessionInfo,
         is_roost: bool,
     ) {
-        let dp = std::sync::Arc::clone(&self.data_plane);
+        if self.slot_stopped_for_repair(slot) {
+            return;
+        }
+        let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let sid = session_id.to_string();
         let entries = match tokio::task::spawn_blocking(move || {
@@ -409,6 +573,9 @@ impl LoroSessionRunner {
                 return;
             }
         };
+        if self.slot_stopped_for_repair(slot) {
+            return;
+        }
 
         let mut last_positions: BTreeMap<&str, usize> = BTreeMap::new();
         let mut completed_assistants: BTreeSet<&str> = BTreeSet::new();
@@ -416,12 +583,13 @@ impl LoroSessionRunner {
             if let Some(id) = entry.get("id").and_then(serde_json::Value::as_str) {
                 last_positions.insert(id, idx);
             }
+            // TS (`session-dispatch-watcher.ts`) only treats numeric `endedAt` as proof of
+            // `handled`; `finished: true` alone only fences re-dispatch in `admission.rs`.
             let finished_assistant = entry.get("role").and_then(serde_json::Value::as_str)
                 == Some("assistant")
-                && (entry.get("finished").and_then(serde_json::Value::as_bool) == Some(true)
-                    || entry
-                        .get("endedAt")
-                        .is_some_and(serde_json::Value::is_number));
+                && entry
+                    .get("endedAt")
+                    .is_some_and(serde_json::Value::is_number);
             if finished_assistant
                 && let Some(uid) = entry.get("userTurnId").and_then(serde_json::Value::as_str)
             {
@@ -429,7 +597,7 @@ impl LoroSessionRunner {
             }
         }
 
-        let mut to_repair: Vec<(String, &'static str)> = Vec::new();
+        let mut to_repair: Vec<LateRepairTarget> = Vec::new();
         for (idx, entry) in entries.iter().enumerate() {
             if entry.get("role").and_then(serde_json::Value::as_str) != Some("user") {
                 continue;
@@ -450,7 +618,8 @@ impl LoroSessionRunner {
             if meta.processing_user_msg_id.as_deref() == Some(turn_id) {
                 continue;
             }
-            let awaiting = match entry.get("status").and_then(serde_json::Value::as_str) {
+            let row_status = entry.get("status").and_then(serde_json::Value::as_str);
+            let awaiting = match row_status {
                 Some("pending" | "seen" | "processing") => true,
                 None => entry.get("read").and_then(serde_json::Value::as_bool) == Some(false),
                 _ => false,
@@ -470,16 +639,33 @@ impl LoroSessionRunner {
                     (meta.last_handled_user_msg_id.as_deref() == Some(turn_id)).then_some("failed")
                 });
             if let Some(status) = terminal {
-                to_repair.push((turn_id.to_string(), status));
+                to_repair.push(LateRepairTarget {
+                    turn_id: turn_id.to_string(),
+                    status,
+                    expected: LateRepairExpectation {
+                        row_status: row_status.map(ToOwned::to_owned),
+                        exact_row_status: true,
+                        turn_stamp: entry.get("timestamp").cloned(),
+                        check_turn_stamp: true,
+                    },
+                });
             }
         }
 
-        for (turn_id, status) in to_repair {
-            if self.shutdown_token.is_cancelled() {
+        for target in to_repair {
+            if self.slot_stopped_for_repair(slot) {
                 return;
             }
-            self.repair_late_settled_turn(workspace_id, session_id, &turn_id, status, is_roost)
-                .await;
+            self.repair_late_settled_turn(
+                slot,
+                workspace_id,
+                session_id,
+                &target.turn_id,
+                target.status,
+                is_roost,
+                target.expected,
+            )
+            .await;
         }
     }
 
