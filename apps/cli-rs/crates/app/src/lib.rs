@@ -3,6 +3,7 @@
 pub mod error;
 pub mod history_query;
 pub mod mcp_catalog;
+pub mod mcp_session_orchestration;
 pub mod mcp_session_read;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
@@ -61,6 +62,10 @@ pub use mcp_catalog::{
     McpCatalogOutcome, McpCatalogProjectQuery, McpCatalogQuery, McpCatalogResourceQuery,
     McpCatalogScheduleAction, McpCatalogSource, McpMachineOnlineStatus, McpProjectKind,
     ParsedMcpCatalogCall, parse_lody_catalog_call,
+};
+pub use mcp_session_orchestration::{
+    McpChatRequest, McpCreateRequest, McpOperationGetRequest, McpOperationListRequest,
+    McpOrchestrationOutcome,
 };
 pub use mcp_session_read::{
     DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
@@ -218,6 +223,12 @@ pub enum AppCommand {
         custom_acp: Option<CustomCommandSpec>,
         prompt: String,
     },
+    McpSessionCreate {
+        req: McpCreateRequest,
+    },
+    McpSessionChat {
+        req: McpChatRequest,
+    },
     ArchiveSession {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -318,6 +329,12 @@ impl AppCommand {
             | Self::McpCancelSession { workspace_id, .. }
             | Self::ReplyPermission { workspace_id, .. }
             | Self::DelegateChildSession { workspace_id, .. }
+            | Self::McpSessionCreate {
+                req: McpCreateRequest { workspace_id, .. },
+            }
+            | Self::McpSessionChat {
+                req: McpChatRequest { workspace_id, .. },
+            }
             | Self::ArchiveSession { workspace_id, .. }
             | Self::ProposeSchedule { workspace_id, .. }
             | Self::ProposeScheduleEdit { workspace_id, .. }
@@ -360,6 +377,8 @@ impl AppCommand {
                 | Self::McpCancelSession { .. }
                 | Self::ReplyPermission { .. }
                 | Self::DelegateChildSession { .. }
+                | Self::McpSessionCreate { .. }
+                | Self::McpSessionChat { .. }
                 | Self::ArchiveSession { .. }
                 | Self::ProposeSchedule { .. }
                 | Self::ProposeScheduleEdit { .. }
@@ -381,6 +400,8 @@ impl AppCommand {
                     | Self::SendChat { .. }
                     | Self::SteerTurn { .. }
                     | Self::DelegateChildSession { .. }
+                    | Self::McpSessionCreate { .. }
+                    | Self::McpSessionChat { .. }
                     | Self::ProposeSchedule { .. }
                     | Self::ProposeScheduleEdit { .. }
                     | Self::AutomationRegister { .. }
@@ -511,6 +532,12 @@ pub enum AppQuery {
         workspace_id: WorkspaceId,
         params: McpCatalogQuery,
     },
+    McpOperationGet {
+        req: McpOperationGetRequest,
+    },
+    McpOperationList {
+        req: McpOperationListRequest,
+    },
     GetTurnDiff {
         workspace_id: WorkspaceId,
         session_id: SessionId,
@@ -595,6 +622,12 @@ impl AppQuery {
             | Self::McpGetSessionStatuses { workspace_id, .. }
             | Self::McpGetSessionHistory { workspace_id, .. }
             | Self::McpCatalog { workspace_id, .. }
+            | Self::McpOperationGet {
+                req: McpOperationGetRequest { workspace_id, .. },
+            }
+            | Self::McpOperationList {
+                req: McpOperationListRequest { workspace_id, .. },
+            }
             | Self::GetTurnDiff { workspace_id, .. }
             | Self::ListSchedules { workspace_id, .. }
             | Self::GetSchedule { workspace_id, .. }
@@ -728,6 +761,7 @@ pub enum AppResponse {
     },
     McpSessionRead(McpSessionReadOutcome),
     McpCatalog(McpCatalogOutcome),
+    McpOrchestration(McpOrchestrationOutcome),
     TurnDiff {
         diff: Option<TurnDiffSummary>,
     },
@@ -878,6 +912,18 @@ pub fn enforce_command_policy(
                     "agent session principal cannot spoof invoking_session_id",
                 ));
             }
+            AppCommand::McpSessionCreate { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only invoke lody_session_create from its own session",
+                ));
+            }
+            AppCommand::McpSessionChat { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only invoke lody_session_chat from its own session",
+                ));
+            }
             AppCommand::ProposeSchedule {
                 invoking_session_id,
                 ..
@@ -993,6 +1039,18 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
                     "Schedule tools require the invoking Session owner",
+                ));
+            }
+            AppQuery::McpOperationGet { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only query its own operations",
+                ));
+            }
+            AppQuery::McpOperationList { req } if &req.invoking_session_id != caller_sid => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "agent session principal can only list its own operations",
                 ));
             }
             AppQuery::AutomationSettings {

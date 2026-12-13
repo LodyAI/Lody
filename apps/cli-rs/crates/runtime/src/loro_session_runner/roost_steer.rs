@@ -73,7 +73,11 @@ impl LoroSessionRunner {
                 .await
             {
                 LoroActionStep::SteerRejected { reason } => {
-                    return Err(PortError::new(PortErrorKind::Conflict, reason));
+                    let kind = match reason {
+                        "session_not_running" | "session_cancelling" => PortErrorKind::NotFound,
+                        _ => PortErrorKind::Conflict,
+                    };
+                    return Err(PortError::new(kind, reason));
                 }
                 LoroActionStep::SendAgentSteer {
                     generation,
@@ -102,7 +106,9 @@ impl LoroSessionRunner {
                         }
                     };
                     verdict = v;
+                    let steer_tid_for_release = steer_turn_id.clone();
                     if outcome == SteerOutcome::Applied {
+                        slot.lock().absorbed_turn_ids.push(steer_turn_id.clone());
                         drop(self.step_slot(
                             &slot,
                             session_id,
@@ -121,6 +127,9 @@ impl LoroSessionRunner {
                         },
                         "steer_verdict",
                     ));
+                    if outcome == SteerOutcome::NotApplied {
+                        Self::release_rejected_steer_inbox_turn(&slot, &steer_tid_for_release);
+                    }
                 }
                 LoroActionStep::Done
                 | LoroActionStep::PrepareNewAgent { .. }

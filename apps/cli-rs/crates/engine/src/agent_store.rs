@@ -615,6 +615,24 @@ impl LoroEngineHub {
         Ok(out)
     }
 
+    // Until the first successful migration, private IDs augment the shared catalog.
+    // Never cache a partial store as authoritative. The ordinary per-ID read checks
+    // pending reviews, deletions and private overrides before returning the value.
+    pub(crate) fn unmigrated_agent_config_ids(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<BTreeSet<String>> {
+        let path = self.owner_path(ws)?;
+        let root = self.data_dir().ok_or_else(unavailable)?;
+        let store = AgentStore::load(root, ws, &self.machine_id().0, &path)?;
+        Ok(store
+            .rows
+            .iter()
+            .filter(|r| r["key"][0] == "agentConfig")
+            .filter_map(|r| r["key"][1].as_str().map(str::to_owned))
+            .collect())
+    }
+
     pub(crate) fn control_agents(&self, ws: &WorkspaceId, op: Value) -> PortResult<Value> {
         if !self.is_ordinary_workspace(ws) {
             return Err(unavailable());

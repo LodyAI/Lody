@@ -37,8 +37,8 @@ use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionOwner, PermissionPromptInput, RoostMutatedCallback, SessionHistorySink,
-    active_turn_id, cancel_pending_permission_sink, finish_loro_simple_failure,
-    flush_text_thought_buffers, is_switching_agent_config, publish_running_presence_for_slot,
+    active_turn_id, cancel_pending_permission_sink, flush_text_thought_buffers,
+    is_switching_agent_config, publish_running_presence_for_slot,
     reconcile_loro_session_startup_processing, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
@@ -72,8 +72,12 @@ const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
 mod accessors;
 mod roost_steer;
 mod rpc_turns;
+mod settlement;
 use rpc_turns::RpcPendingTurnMap;
+pub(crate) use settlement::{LoroTurnSettlement, TurnSettlementHook, take_settled_turn_ids};
+
 type SteerLockMap = Arc<Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -81,6 +85,7 @@ pub(crate) struct LoroSessionRunner {
     attachments: Arc<dyn SessionAttachmentPort>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
+    settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     data_dir: Option<PathBuf>,
@@ -118,6 +123,7 @@ impl LoroSessionRunner {
             attachments,
             push_sink: Arc::new(RwLock::new(None)),
             roost_mutated: Arc::new(RwLock::new(None)),
+            settlement_hook: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             data_dir: None,
@@ -591,21 +597,18 @@ impl LoroSessionRunner {
                             &owned_aid
                         }
                     };
-                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                    if outcome == TurnOutcome::Canceled {
-                        sink.persist_user_turn_outcome(&turn_id, "canceled", true)
-                            .await;
-                        sink.end_assistant_turn(&turn_id, aid, now_ms, None).await;
-                        sink.set_idle_meta_and_presence(now_ms, true).await;
-                        slot.lock().resolve_cancel_waiters();
-                    } else {
-                        let msg = match &reason {
-                            TurnTerminalReason::AgentFailed { code } => code.as_str(),
-                            _ => "Turn cancelled before start",
-                        };
-                        self.finish_simple_failure(&turn_id, aid, msg, slot, sink)
-                            .await;
-                    }
+                    self.finalize_turn_step(
+                        ws,
+                        session_id,
+                        &turn_id,
+                        aid,
+                        &reason,
+                        outcome,
+                        "Turn cancelled before start",
+                        slot,
+                        sink,
+                    )
+                    .await;
                 }
                 LoroActionStep::Done
                 | LoroActionStep::PrepareNewAgent { .. }
@@ -1149,7 +1152,7 @@ impl LoroSessionRunner {
         }
     }
 
-    fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
+    pub(crate) fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
         if self.shutdown_token.is_cancelled() {
             return;
         }
@@ -1441,6 +1444,11 @@ impl LoroSessionRunner {
 
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let turn_id = turn.turn_id.clone();
+        {
+            let mut guard = slot.lock();
+            guard.absorbed_turn_ids.clear();
+            guard.absorbed_turn_ids.push(turn_id.clone());
+        }
         let assistant_id = format!("assistant-{turn_id}");
         slot.lock().active_assistant_id = Some(assistant_id.clone());
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
@@ -1461,6 +1469,13 @@ impl LoroSessionRunner {
         )
         .await
         else {
+            self.emit_turn_settlement(LoroTurnSettlement::failed(
+                workspace_id,
+                session_id,
+                take_settled_turn_ids(slot, &turn_id),
+                &assistant_id,
+                "Failed to prepare agent config or working directory",
+            ));
             return;
         };
         let (cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
@@ -1485,15 +1500,16 @@ impl LoroSessionRunner {
         {
             Ok(plan) => plan,
             Err(err) => {
-                finish_loro_simple_failure(
-                    &sink,
-                    &self.deps.clock,
+                self.finish_simple_failure(
+                    workspace_id,
+                    session_id,
                     &turn_id,
                     &assistant_id,
                     &err.to_string(),
+                    slot,
+                    &sink,
                 )
                 .await;
-                slot.lock().resolve_cancel_waiters();
                 return;
             }
         };
@@ -1891,21 +1907,18 @@ impl LoroSessionRunner {
                         reason,
                         outcome,
                     } => {
-                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                        if outcome == TurnOutcome::Canceled {
-                            sink.persist_user_turn_outcome(&tid, "canceled", true).await;
-                            sink.end_assistant_turn(&tid, assistant_id, now_ms, None)
-                                .await;
-                            sink.set_idle_meta_and_presence(now_ms, true).await;
-                            slot.lock().resolve_cancel_waiters();
-                        } else {
-                            let msg = match &reason {
-                                TurnTerminalReason::AgentFailed { code } => code.as_str(),
-                                _ => "Turn failed before start",
-                            };
-                            self.finish_simple_failure(&tid, assistant_id, msg, slot, sink)
-                                .await;
-                        }
+                        self.finalize_turn_step(
+                            workspace_id,
+                            session_id,
+                            &tid,
+                            assistant_id,
+                            &reason,
+                            outcome,
+                            "Turn failed before start",
+                            slot,
+                            sink,
+                        )
+                        .await;
                         emit_parity_event(&ParityTraceEvent::TurnFinished {
                             workspace_id: workspace_id.0.clone(),
                             session_id: session_id.to_string(),
@@ -2222,6 +2235,8 @@ impl LoroSessionRunner {
                 LoroTurnLoopExit::FailedNoRetry => {
                     self.drop_warm_agent(slot).await;
                     self.finish_simple_failure(
+                        workspace_id,
+                        session_id,
                         turn_id,
                         assistant_id,
                         "ACP disconnected before responding",
@@ -2594,6 +2609,7 @@ impl LoroSessionRunner {
             notify_completion: None,
         };
 
+        let settled_error_text = error_text.clone();
         drop(
             run_finalization_pipeline(
                 FinalizationRunnerInput {
@@ -2619,18 +2635,15 @@ impl LoroSessionRunner {
             )
             .await,
         );
-    }
-
-    async fn finish_simple_failure(
-        &self,
-        turn_id: &str,
-        assistant_id: &str,
-        msg: &str,
-        slot: &Arc<Mutex<SessionSlot>>,
-        sink: &LoroHistorySink,
-    ) {
-        finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
-        slot.lock().resolve_cancel_waiters();
+        self.emit_settling_outcome(
+            workspace_id,
+            session_id,
+            turn_id,
+            assistant_id,
+            outcome,
+            settled_error_text,
+            slot,
+        );
     }
 
     async fn flush_text_thought(

@@ -1482,6 +1482,111 @@ impl DataPlaneSyncPort for LoroEngineHub {
             imported_at,
         )
     }
+
+    fn create_loro_session_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<()> {
+        let session_room = RoomKey::doc(format!("session-{session_id}"));
+        self.ensure_room(workspace_id, &session_room, BTreeMap::new())?;
+        if let Some(existing) = self.read_session_meta_fields_map(workspace_id, session_id)?
+            && (existing.contains_key("createdAt") || existing.contains_key("latestUserMsgId"))
+        {
+            return crate::session_loro::write_session_meta_entry(
+                self,
+                workspace_id,
+                session_id,
+                true,
+                &BTreeMap::new(),
+            );
+        }
+        crate::session_loro::write_session_meta_entry(self, workspace_id, session_id, true, fields)
+    }
+
+    fn list_machine_agent_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        if let Some(rows) = self.read_private_machine_agent_configs(workspace_id, machine_id)? {
+            return Ok(rows);
+        }
+
+        // Shared rows only supply candidate IDs. The same owner-aware read used
+        // for explicit selection decides whether each candidate is still valid.
+        let mut ids = BTreeSet::new();
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            ids.extend(self.unmigrated_agent_config_ids(workspace_id)?);
+        }
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        for (key, _) in self.flock_scan_prefix(workspace_id, &machine_flock, &["agentConfig"])? {
+            if let Some(id) = key.get(1) {
+                ids.insert(id.clone());
+            }
+        }
+        if self.is_ordinary_workspace(workspace_id) {
+            for (key, val) in self.flock_scan_prefix(workspace_id, &RoomKey::meta(), &["e"])? {
+                if let Some(id) = key.get(1).and_then(|k| k.strip_prefix("agent-"))
+                    && val.as_bool() == Some(true)
+                {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+        let mut configs = Vec::new();
+        for id in ids {
+            if let Some(config) = self.read_agent_config(workspace_id, machine_id, &id)? {
+                configs.push(config);
+            }
+        }
+        Ok(configs)
+    }
+
+    fn read_local_project_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        project_id: &str,
+    ) -> PortResult<Option<Value>> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        self.flock_get_optional(workspace_id, &machine_flock, &["localProject", project_id])
+    }
+
+    fn list_machine_mcp_servers(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        let machine_flock_id = format!("{}:mf:{machine_id}", workspace_id.0);
+        let machine_flock = RoomKey::flock(machine_flock_id);
+        let mut out = Vec::new();
+        for (key, mut val) in
+            self.flock_scan_prefix(workspace_id, &machine_flock, &["mcpServer"])?
+        {
+            if let Some(id) = key.get(1)
+                && let Some(obj) = val.as_object_mut()
+            {
+                obj.entry("id".to_string()).or_insert_with(|| json!(id));
+                out.push(val);
+            }
+        }
+        Ok(out)
+    }
+
+    fn has_ready_loro_mq_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<bool> {
+        crate::session_loro::has_ready_mq_entry(self, workspace_id, session_id)
+    }
 }
 
 #[cfg(test)]
