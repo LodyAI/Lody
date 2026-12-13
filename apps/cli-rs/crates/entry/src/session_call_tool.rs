@@ -139,15 +139,9 @@ fn parse_session_tool_output(result: &Value) -> PortResult<SessionToolBridgeOutp
     })
 }
 
-async fn is_allowed_session_tool(
-    dispatcher: &McpDispatcher,
-    ctx: &McpRequestContext,
-    principal: &VerifiedPrincipal,
-    tool_name: &str,
-    arguments: &Value,
-) -> PortResult<bool> {
+fn is_allowed_session_tool(dispatcher: &McpDispatcher, tool_name: &str, arguments: &Value) -> bool {
     if tool_name == "lody_help" {
-        return Ok(false);
+        return false;
     }
     if tool_name == "lody_session_manage"
         && arguments
@@ -156,30 +150,9 @@ async fn is_allowed_session_tool(
             .map(str::trim)
             == Some("share")
     {
-        return Ok(false);
+        return false;
     }
-    let reply = dispatcher
-        .dispatch_jsonrpc_with_principal(
-            ctx,
-            principal,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 0,
-                "method": "tools/list",
-                "params": {},
-            }),
-        )
-        .await
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "empty tools/list reply"))?;
-    Ok(reply
-        .get("result")
-        .and_then(|r| r.get("tools"))
-        .and_then(Value::as_array)
-        .is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|t| t.get("name").and_then(Value::as_str) == Some(tool_name))
-        }))
+    dispatcher.is_builtin_tool(tool_name)
 }
 
 /// Verifies active session ownership/context via `ApplicationService` and dispatches the
@@ -262,50 +235,18 @@ pub async fn execute_session_call_tool(
         account_id: Some(resolved.requester_user_id),
     };
 
-    if !is_allowed_session_tool(
-        req.dispatcher,
-        &ctx,
-        &agent_principal,
-        req.tool_name,
-        req.arguments,
-    )
-    .await?
-    {
+    if !is_allowed_session_tool(req.dispatcher, req.tool_name, req.arguments) {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             format!("Unsupported daemon Session tool: {}", req.tool_name),
         ));
     }
 
-    let resp = req
+    let result = req
         .dispatcher
-        .dispatch_jsonrpc_with_principal(
-            &ctx,
-            &agent_principal,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": req.tool_name,
-                    "arguments": req.arguments,
-                },
-            }),
-        )
-        .await
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "empty tools/call reply"))?;
-
-    if let Some(err_val) = resp.get("error") {
-        let msg = err_val
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("session tool dispatch failed");
-        return Err(PortError::new(PortErrorKind::Internal, msg.to_string()));
-    }
-    let result = resp
-        .get("result")
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing tools/call result"))?;
-    parse_session_tool_output(result)
+        .call_tool(&ctx, &agent_principal, req.tool_name, req.arguments)
+        .await;
+    parse_session_tool_output(&result)
 }
 
 pub(crate) async fn handle_machine_rpc_session_call_tool(

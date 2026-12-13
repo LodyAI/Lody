@@ -562,6 +562,37 @@ impl DaemonAgentRunnerPort {
         })
     }
 
+    /// Active daemon machine id, falling back to a `DaemonStatus` probe when the controller
+    /// has not cached one yet.
+    async fn resolve_scoped_machine_id(
+        &self,
+        runtime: &DaemonRuntime,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<String> {
+        if let Some(mid) = self.controller.active_machine_id()
+            && !mid.trim().is_empty()
+        {
+            return Ok(mid);
+        }
+        let probe_caller = VerifiedPrincipal::AgentSession {
+            workspace_id: workspace_id.clone(),
+            session_id: session_id.clone(),
+            machine_id: MachineId("local".to_string()),
+            account_id: None,
+        };
+        match runtime
+            .query_async(&probe_caller, AppQuery::DaemonStatus)
+            .await?
+        {
+            AppResponse::DaemonStatus(v) => Ok(v.machine_id.0),
+            _ => Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected response to DaemonStatus query",
+            )),
+        }
+    }
+
     fn agent_session_caller(
         &self,
         workspace_id: WorkspaceId,
@@ -606,29 +637,9 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
 
         let ws_id = WorkspaceId(scope.workspace_id.clone());
         let session_id = SessionId(scope.session_id.clone());
-        let machine_id = match self.controller.active_machine_id() {
-            Some(mid) if !mid.trim().is_empty() => mid,
-            _ => {
-                let probe_caller = VerifiedPrincipal::AgentSession {
-                    workspace_id: ws_id.clone(),
-                    session_id: session_id.clone(),
-                    machine_id: MachineId("local".to_string()),
-                    account_id: None,
-                };
-                match runtime
-                    .query_async(&probe_caller, AppQuery::DaemonStatus)
-                    .await?
-                {
-                    AppResponse::DaemonStatus(v) => v.machine_id.0,
-                    _ => {
-                        return Err(PortError::new(
-                            PortErrorKind::Internal,
-                            "unexpected response to DaemonStatus query",
-                        ));
-                    }
-                }
-            }
-        };
+        let machine_id = self
+            .resolve_scoped_machine_id(&runtime, &ws_id, &session_id)
+            .await?;
 
         if let Some(req_mid) = params
             .machine_id
@@ -666,34 +677,9 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
     }
 
     async fn mcp_list_tools(&self, _params: McpListToolsParams) -> PortResult<McpListToolsResult> {
-        let (dispatcher, machine_id) = self.require_mcp_dispatcher()?;
-        let ctx = lody_entry::McpRequestContext {
-            session_id: SessionId("mcp-list".to_string()),
-            workspace_id: WorkspaceId("local".to_string()),
-            machine_id,
-            workdir: self.workspace_root.to_string_lossy().into_owned(),
-            source_turn_id: None,
-        };
-        let resp = dispatcher
-            .dispatch_jsonrpc(
-                &ctx,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/list",
-                    "params": {},
-                }),
-            )
-            .await
-            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "empty tools/list reply"))?;
-        let tools_arr = resp
-            .get("result")
-            .and_then(|r| r.get("tools"))
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                PortError::new(PortErrorKind::Internal, "invalid tools/list reply payload")
-            })?;
-        let tools = tools_arr
+        let (dispatcher, _) = self.require_mcp_dispatcher()?;
+        let tools = dispatcher
+            .tool_definitions()
             .iter()
             .filter_map(|item| {
                 let name = item.get("name").and_then(Value::as_str)?.to_string();
@@ -743,29 +729,15 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             workdir: self.workspace_root.to_string_lossy().into_owned(),
             source_turn_id: None,
         };
-        let resp = dispatcher
-            .dispatch_jsonrpc(
-                &ctx,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": params.tool_name,
-                        "arguments": params.arguments,
-                    },
-                }),
-            )
-            .await
-            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "empty tools/call reply"))?;
-
-        if let Some(err_val) = resp.get("error") {
-            return Ok(McpCallToolResult {
-                is_error: true,
-                content: err_val.clone(),
-            });
-        }
-        let result = resp.get("result").cloned().unwrap_or(Value::Null);
+        let principal = VerifiedPrincipal::AgentSession {
+            workspace_id: ctx.workspace_id.clone(),
+            session_id: ctx.session_id.clone(),
+            machine_id: MachineId(ctx.machine_id.clone()),
+            account_id: None,
+        };
+        let result = dispatcher
+            .call_tool(&ctx, &principal, &params.tool_name, &params.arguments)
+            .await;
         let is_error = result
             .get("isError")
             .and_then(Value::as_bool)
@@ -811,29 +783,9 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
         }
         let ws_id = WorkspaceId(scope.workspace_id.clone());
         let session_id = SessionId(scope.session_id.clone());
-        let machine_id = match self.controller.active_machine_id() {
-            Some(mid) if !mid.trim().is_empty() => mid,
-            _ => {
-                let probe_caller = VerifiedPrincipal::AgentSession {
-                    workspace_id: ws_id.clone(),
-                    session_id: session_id.clone(),
-                    machine_id: MachineId("local".to_string()),
-                    account_id: None,
-                };
-                match runtime
-                    .query_async(&probe_caller, AppQuery::DaemonStatus)
-                    .await?
-                {
-                    AppResponse::DaemonStatus(v) => v.machine_id.0,
-                    _ => {
-                        return Err(PortError::new(
-                            PortErrorKind::Internal,
-                            "unexpected response to DaemonStatus query",
-                        ));
-                    }
-                }
-            }
-        };
+        let machine_id = self
+            .resolve_scoped_machine_id(&runtime, &ws_id, &session_id)
+            .await?;
         let account_id = self.resolve_session_call_tool_account(&runtime).await?;
         let caller = VerifiedPrincipal::AgentSession {
             workspace_id: ws_id.clone(),
