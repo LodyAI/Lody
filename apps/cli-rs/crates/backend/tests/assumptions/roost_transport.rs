@@ -803,12 +803,12 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
             .ok()
             .flatten()
             .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let sh_sse_count = *sh_sse_count_rx.borrow();
+        let doc_sse_count = *doc_sse_count_rx.borrow();
+        let meta_sse_count = *meta_sse_count_rx.borrow();
         format!(
-            "{stage}: sh_sse_offsets={sse_offsets:?} sh_410_sent={} imported_frame_order={frames:?} inbound_offset={inbound_off:?} imported_count={imported_count} live_imported={live_imported} sh_sse_count={} doc_sse_count={} meta_sse_count={}",
+            "{stage}: sh_sse_offsets={sse_offsets:?} sh_410_sent={} imported_frame_order={frames:?} inbound_offset={inbound_off:?} imported_count={imported_count} live_imported={live_imported} sh_sse_count={sh_sse_count} doc_sse_count={doc_sse_count} meta_sse_count={meta_sse_count}",
             state.sh_410_sent.load(Ordering::SeqCst),
-            *sh_sse_count_rx.borrow(),
-            *doc_sse_count_rx.borrow(),
-            *meta_sse_count_rx.borrow(),
         )
     };
     let imported_ready = matches!(
@@ -820,12 +820,14 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         Ok(Ok(_))
     );
     if !imported_ready {
+        let imported_count = *imported_rx.borrow();
+        let live_imported = *live_imported_rx.borrow();
         panic!(
             "{}",
             phase1_diag(
                 "phase1 timed out waiting for imported_rx >= 3",
-                *imported_rx.borrow(),
-                *live_imported_rx.borrow(),
+                imported_count,
+                live_imported,
             )
         );
     }
@@ -834,12 +836,14 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
         Ok(Ok(_))
     );
     if !live_ready {
+        let imported_count = *imported_rx.borrow();
+        let live_imported = *live_imported_rx.borrow();
         panic!(
             "{}",
             phase1_diag(
                 "phase1 timed out waiting for live_imported_rx",
-                *imported_rx.borrow(),
-                *live_imported_rx.borrow(),
+                imported_count,
+                live_imported,
             )
         );
     }
