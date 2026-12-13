@@ -4,6 +4,7 @@ use crate::history_ipc::{execute_history_read_value, execute_history_write_value
 use crate::host::parse_dispatch_turn_payload;
 use crate::host::{dispatch_machine_rpc_value, execute_machine_status};
 use crate::ipc::{ServerState, check_token};
+use crate::machine_rpc_ops::{MachineRpcOpOutcome, dispatch_machine_rpc_op};
 use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -167,16 +168,24 @@ pub(crate) async fn handle_machine_rpc(
         }
     };
     let workspace_id = WorkspaceId(explicit_workspace_id.unwrap_or_else(|| "local".to_string()));
-    let user_id = params
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| UserId(s.to_string()))
-        .or_else(|| Some(UserId(st.local_user_id.clone())));
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: None,
-        account_id: user_id,
+    let caller = if method == "session/get-active-invocation-context" {
+        VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: (!st.local_user_id.trim().is_empty())
+                .then(|| UserId(st.local_user_id.clone())),
+        }
+    } else {
+        let user_id = params
+            .get("userId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| UserId(s.to_string()))
+            .or_else(|| Some(UserId(st.local_user_id.clone())));
+        VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: user_id,
+        }
     };
 
     match method.as_str() {
@@ -186,7 +195,7 @@ pub(crate) async fn handle_machine_rpc(
                 &st.machine_id,
                 caller,
                 &params,
-                Some((&st.data_dir, &st.version)),
+                None,
             )
             .await
             {
@@ -198,6 +207,7 @@ pub(crate) async fn handle_machine_rpc(
         | "session/dispatch-turn"
         | "session/cancel"
         | "session/steer"
+        | "session/get-active-invocation-context"
         | "machine/ping"
         | "machine/acp-binary-status" => {
             match dispatch_machine_rpc_value(
@@ -315,10 +325,28 @@ pub(crate) async fn handle_machine_rpc(
                 Err(e) => rpc_port_err(&PortError::new(PortErrorKind::Internal, e)),
             }
         }
-        other => rpc_port_err(&PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("unsupported machine-rpc method '{other}'"),
-        )),
+        other => {
+            if let Some(op_res) = dispatch_machine_rpc_op(
+                &st,
+                &caller,
+                workspace_id,
+                other,
+                owner_session_id.as_deref(),
+                &params,
+            )
+            .await
+            {
+                return match op_res {
+                    Ok(MachineRpcOpOutcome::Ok(val)) => rpc_ok(val),
+                    Ok(MachineRpcOpOutcome::Err200(msg)) => rpc_err_200(msg),
+                    Err(err) => rpc_port_err(&err),
+                };
+            }
+            rpc_port_err(&PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported machine-rpc method '{other}'"),
+            ))
+        }
     }
 }
 

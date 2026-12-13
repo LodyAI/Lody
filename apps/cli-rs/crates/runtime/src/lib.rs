@@ -10,6 +10,7 @@ mod cloud_provider;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+mod invocation_context;
 mod kernel_action_exec;
 pub mod lock;
 mod loro_cancel;
@@ -2914,5 +2915,56 @@ impl ApplicationService for DaemonRuntime {
             PortErrorKind::Internal,
             "tokio runtime unavailable for remote E2EE RPC",
         ))
+    }
+
+    fn active_invocation_context(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<lody_ports::ActiveInvocationContext>> {
+        crate::invocation_context::resolve_active_invocation_context(
+            self,
+            caller,
+            workspace_id,
+            session_id,
+        )
+    }
+
+    fn session_exists_in_workspace(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        crate::invocation_context::resolve_session_exists_in_workspace(
+            self,
+            workspace_id,
+            session_id,
+        )
+    }
+
+    fn session_workdir(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<Option<String>> {
+        crate::invocation_context::resolve_session_workdir(self, workspace_id, session_id)
+    }
+
+    fn revoke_preview_candidate(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        stop_process: bool,
+    ) -> PortResult<bool> {
+        crate::invocation_context::revoke_preview_candidate_in_workspace(
+            self,
+            workspace_id,
+            session_id,
+            stop_process,
+        )
     }
 }

@@ -1272,3 +1272,13 @@ pub struct PreviewCandidateRecord {
     pub pid: Option<u32>,
     pub reported_at_ms: i64,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveInvocationContext {
+    pub requester_user_id: String,
+    pub source_turn_id: String,
+    pub input_config: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_origin_turn_ids: Option<Vec<String>>,
+}

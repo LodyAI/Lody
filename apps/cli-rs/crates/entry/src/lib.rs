@@ -10,6 +10,7 @@ pub mod host;
 pub mod ipc;
 mod machine_monitor_plane;
 mod machine_rpc_ipc;
+mod machine_rpc_ops;
 mod mcp_catalog;
 pub mod mcp_http;
 mod mcp_session_read;

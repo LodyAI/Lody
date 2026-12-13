@@ -75,8 +75,8 @@ mod rpc_turns;
 use rpc_turns::RpcPendingTurnMap;
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
-    deps: Arc<DaemonDependencies>,
-    data_plane: Arc<dyn DataPlaneSyncPort>,
+    pub(crate) deps: Arc<DaemonDependencies>,
+    pub(crate) data_plane: Arc<dyn DataPlaneSyncPort>,
     attachments: Arc<dyn SessionAttachmentPort>,
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
@@ -86,7 +86,7 @@ pub(crate) struct LoroSessionRunner {
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
-    slots: Arc<Mutex<SessionSlotMap>>,
+    pub(crate) slots: Arc<Mutex<SessionSlotMap>>,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
     seen_cancel_markers: SeenCancelMarkerMap,
@@ -1661,6 +1661,13 @@ impl LoroSessionRunner {
                 "user_turn_durable",
             ));
         }
+
+        let turn_input_cfg = crate::invocation_context::sanitize_loro_turn_input_config(&turn);
+        crate::invocation_context::record_turn_input_config(
+            &mut slot.lock().turn_input_configs,
+            &turn_id,
+            turn_input_cfg,
+        );
 
         let actions = VecDeque::from(self.step_slot(
             slot,

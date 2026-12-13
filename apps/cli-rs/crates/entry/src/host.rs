@@ -607,13 +607,8 @@ pub(crate) async fn execute_machine_status(
         Err(err) if err.kind == PortErrorKind::Forbidden => return Err(err),
         Err(err) => MachineStatusResponse::err(machine_id.to_string(), None, err.message),
     };
-    if include_daemon_update {
-        let daemon_update = match runner_ctx {
-            Some((data_dir, cli_version)) => {
-                read_daemon_update_status(data_dir, machine_id, cli_version)
-            }
-            None => Some(None),
-        };
+    if include_daemon_update && let Some((data_dir, cli_version)) = runner_ctx {
+        let daemon_update = read_daemon_update_status(data_dir, machine_id, cli_version);
         response = response.with_daemon_update(daemon_update);
     }
     serialize_wire(response)
@@ -995,6 +990,36 @@ pub async fn dispatch_machine_rpc_value(
         }
         "session/steer" => {
             execute_session_steer(service, caller, workspace_id, session_id_hint, params).await
+        }
+        "session/get-active-invocation-context" => {
+            if workspace_id.0.trim().is_empty() || workspace_id.0.trim() == "*" {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "workspaceId must be an explicit non-wildcard workspace",
+                ));
+            }
+            let sid_str = extract_session_id(params, session_id_hint).ok_or_else(|| {
+                PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
+            })?;
+            let session_id = SessionId(sid_str.clone());
+            let ws_for_task = workspace_id.clone();
+            let sid_for_task = session_id.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                service.active_invocation_context(&caller, &ws_for_task, &sid_for_task)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            let resp = match res {
+                Some(ctx) => lody_wire::SessionActiveInvocationContextResponse::active(
+                    sid_str,
+                    ctx.requester_user_id,
+                    ctx.source_turn_id,
+                    ctx.input_config,
+                    ctx.notification_origin_turn_ids,
+                ),
+                None => lody_wire::SessionActiveInvocationContextResponse::inactive(sid_str),
+            };
+            serialize_wire(resp)
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,
