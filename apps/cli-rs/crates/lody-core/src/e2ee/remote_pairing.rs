@@ -835,7 +835,7 @@ impl<'de> Deserialize<'de> for RemoteMachineStatusV2 {
         let expires_val = take_required_key(&mut obj, "expiresAt").map_err(serde_err)?;
         let expires_at = expires_val
             .as_u64()
-            .filter(|&ts| ts > 0 && ts <= (1u64 << 53) - 1)
+            .filter(|&ts| ts > 0 && ts < (1u64 << 53))
             .ok_or_else(|| {
                 serde::de::Error::custom(
                     "expiresAt must be a positive safe integer millisecond timestamp",
@@ -1359,7 +1359,7 @@ mod tests {
     #[test]
     fn cross_verifies_ts_command_claim_mac_status_and_policy_rejections() {
         let ts_vector: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/remote-pairing-v2-ts-vector.json"
+            "../../tests/fixtures/remote-pairing-v2-ts-vector.json"
         ))
         .expect("parse TS remote-pairing-v2 vector");
 
