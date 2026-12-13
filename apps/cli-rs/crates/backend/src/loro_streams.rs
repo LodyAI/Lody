@@ -2,16 +2,134 @@ use crate::convex_client::build_async_http_client;
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use lody_ports::{BackendNetworkPolicy, PortResult, encode_uri_component};
+use lody_ports::{
+    BackendNetworkPolicy, PortError, PortErrorKind, PortResult, encode_uri_component,
+};
 use reqwest::StatusCode;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub const BINARY_CONTENT_TYPE: &str = "application/octet-stream";
+pub const LORO_STREAMS_BUCKET_ID: &str = "lody";
+pub const LORO_STREAMS_E2EE_BUCKET_ID: &str = "lody-ec";
+pub const LORO_SESSION_HISTORY_STREAM_SEGMENT: &str = "sh";
+const MAX_LORO_STREAMS_RESOURCE_ID_BYTES: usize = 512;
+
+fn is_valid_loro_streams_resource_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_LORO_STREAMS_RESOURCE_ID_BYTES
+        && !id.contains('/')
+        && !id.contains('\0')
+        && !id.contains("..")
+}
+
+fn is_valid_loro_streams_space_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphanumeric() || first == b'-') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn is_valid_session_history_id_segment(id: &str) -> bool {
+    !id.is_empty()
+        && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+        && !id.contains(':')
+        && !id.contains('/')
+        && !id.contains("..")
+}
 
 pub fn durable_stream_url(gateway_base_url: &str, stream_id: &str) -> String {
     let base = gateway_base_url.trim_end_matches('/');
     format!("{base}/ds/lody/{}", encode_uri_component(stream_id))
+}
+
+/// Builds a validated Durable Streams URL for an explicit `(bucket_id, stream_id)` pair
+/// (for example `lody` for plaintext Roost `:sh:` streams or `lody-ec` for encrypted ones).
+pub fn durable_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    stream_id: &str,
+) -> PortResult<String> {
+    if !is_valid_loro_streams_resource_id(bucket_id) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid Loro Streams bucketId: {bucket_id:?}"),
+        ));
+    }
+    if !is_valid_loro_streams_resource_id(stream_id) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid Loro Streams streamId: {stream_id:?}"),
+        ));
+    }
+    let base = gateway_base_url.trim_end_matches('/');
+    Ok(format!(
+        "{base}/ds/{}/{}",
+        encode_uri_component(bucket_id),
+        encode_uri_component(stream_id)
+    ))
+}
+
+/// Canonical Roost session history stream ID (`{workspaceId}:sh:{sessionId}`).
+/// Distinct from `:s:` Loro CRDT session documents (`session_doc_stream_url`).
+pub fn session_history_stream_id(workspace_id: &str, session_id: &str) -> PortResult<String> {
+    if !is_valid_loro_streams_space_id(workspace_id) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid Loro Streams workspaceId: {workspace_id:?}"),
+        ));
+    }
+    if !is_valid_session_history_id_segment(session_id) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid Loro Streams sessionId: {session_id:?}"),
+        ));
+    }
+    let stream_id = format!("{workspace_id}:{LORO_SESSION_HISTORY_STREAM_SEGMENT}:{session_id}");
+    if !is_valid_loro_streams_resource_id(&stream_id) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid Loro Streams session history streamId: {stream_id:?}"),
+        ));
+    }
+    Ok(stream_id)
+}
+
+pub fn parse_session_history_stream_id(stream_id: &str) -> Option<(&str, &str)> {
+    if !is_valid_loro_streams_resource_id(stream_id) {
+        return None;
+    }
+    let mut parts = stream_id.split(':');
+    let workspace_id = parts.next()?;
+    let segment = parts.next()?;
+    let session_id = parts.next()?;
+    if parts.next().is_some() || segment != LORO_SESSION_HISTORY_STREAM_SEGMENT {
+        return None;
+    }
+    (is_valid_loro_streams_space_id(workspace_id)
+        && is_valid_session_history_id_segment(session_id))
+    .then_some((workspace_id, session_id))
+}
+
+pub fn is_session_history_stream_id(stream_id: &str) -> bool {
+    parse_session_history_stream_id(stream_id).is_some()
+}
+
+pub fn session_history_stream_url(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+) -> PortResult<String> {
+    let stream_id = session_history_stream_id(workspace_id, session_id)?;
+    durable_stream_url_in_bucket(gateway_base_url, bucket_id, &stream_id)
 }
 
 pub fn meta_stream_url(gateway_base_url: &str, workspace_id: &str) -> String {
@@ -439,5 +557,70 @@ impl StreamsHttpClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roost_session_history_stream_routing_is_distinct_from_s_doc_streams() {
+        let base = "https://streams.invalid/";
+        let doc_url = session_doc_stream_url(base, "ws-alpha", "sess-1");
+        let sh_plain =
+            session_history_stream_url(base, LORO_STREAMS_BUCKET_ID, "ws-alpha", "sess-1")
+                .expect("plaintext :sh: url");
+        let sh_e2ee =
+            session_history_stream_url(base, LORO_STREAMS_E2EE_BUCKET_ID, "ws-alpha", "sess-1")
+                .expect("e2ee :sh: url");
+
+        assert_eq!(
+            doc_url,
+            "https://streams.invalid/ds/lody/ws-alpha%3As%3Asess-1"
+        );
+        assert_eq!(
+            sh_plain,
+            "https://streams.invalid/ds/lody/ws-alpha%3Ash%3Asess-1"
+        );
+        assert_eq!(
+            sh_e2ee,
+            "https://streams.invalid/ds/lody-ec/ws-alpha%3Ash%3Asess-1"
+        );
+        assert_ne!(sh_plain, doc_url);
+
+        assert_eq!(
+            parse_session_history_stream_id("ws-alpha:sh:sess-1"),
+            Some(("ws-alpha", "sess-1"))
+        );
+        assert!(is_session_history_stream_id("ws-alpha:sh:sess-1"));
+        assert!(!is_session_history_stream_id("ws-alpha:s:sess-1"));
+        assert!(!is_session_history_stream_id("sh:ws-alpha:sess-1"));
+
+        assert_eq!(
+            session_history_stream_id("_bad", "sess-1")
+                .expect_err("leading underscore workspaceId must fail")
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+        assert_eq!(
+            session_history_stream_id("ws-alpha", "bad:id")
+                .expect_err("colon in sessionId must fail")
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+        assert_eq!(
+            session_history_stream_id("ws-alpha", "bad..id")
+                .expect_err("path traversal in sessionId must fail")
+                .kind,
+            PortErrorKind::InvalidInput
+        );
+        let long_sid = "x".repeat(512);
+        assert_eq!(
+            session_history_stream_id("ws-alpha", &long_sid)
+                .expect_err("overlong streamId must fail")
+                .kind,
+            PortErrorKind::InvalidInput
+        );
     }
 }
