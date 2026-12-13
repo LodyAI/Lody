@@ -4,10 +4,7 @@ use crate::host::dispatch_machine_rpc_value;
 use crate::ipc::ServerState;
 use crate::machine_rpc_ipc::{rpc_err_200, rpc_ok, rpc_port_err};
 use axum::response::Response;
-use lody_app::{
-    ParsedMachineAgentConfigRpc, PortError, PortErrorKind, PortResult, UserId, VerifiedPrincipal,
-    WorkspaceId, parse_machine_agent_config_rpc_params,
-};
+use lody_app::{PortError, PortErrorKind, PortResult, UserId, VerifiedPrincipal, WorkspaceId};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -105,14 +102,6 @@ pub(crate) async fn handle_agent_config_rpc(
         Ok(ws) => ws,
         Err(err) => return rpc_port_err(&err),
     };
-
-    match parse_machine_agent_config_rpc_params(params) {
-        Ok(ParsedMachineAgentConfigRpc::Exchange { .. }) => {
-            return rpc_err_200("e2ee_feature_unavailable");
-        }
-        Ok(ParsedMachineAgentConfigRpc::Operation { .. }) => {}
-        Err(err) => return rpc_port_err(&err),
-    }
 
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,

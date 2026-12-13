@@ -15,10 +15,6 @@ const MAX_URL_LEN: usize = 2048;
 const MAX_MAGPIE_URL_LEN: usize = 256;
 const PI_EXTENSION_PATH_MAX_LENGTH: usize = 4096;
 const PI_EXTENSIONS_MAX_SELECTIONS: usize = 32;
-const XWING_PUBLIC_KEY_BASE64URL_LEN: usize = 1622;
-const MIN_SEALED_CHARS: usize = 1579;
-const MAX_SEALED_CHARS: usize = 8 * 1024 * 1024;
-const MAX_KEY_ID_LEN: usize = 128;
 
 const AGENT_BRAND_IDS: &[&str] = &["deepseek", "mimo", "minimax", "glm"];
 const CLI_TYPES: &[&str] = &["builtin", "registry", "custom"];
@@ -81,32 +77,16 @@ pub fn parse_machine_agent_config_rpc_params(
         .ok_or_else(|| invalid("params.action must be a string"))?;
 
     match action {
-        "prepare" => {
-            reject_unknown_keys(obj, &["action", "exchangeId"], "params")?;
-            let _exchange_id = require_uuid(obj, "exchangeId", "params")?;
+        "prepare" | "execute" => {
+            let allowed: &[&str] = if action == "prepare" {
+                &["action", "exchangeId"]
+            } else {
+                &["action", "exchangeId", "operationEnvelope", "responseKey"]
+            };
+            reject_unknown_keys(obj, allowed, "params")?;
+            require_uuid(obj, "exchangeId", "params")?;
             Ok(ParsedMachineAgentConfigRpc::Exchange {
-                action: "prepare".to_string(),
-            })
-        }
-        "execute" => {
-            reject_unknown_keys(
-                obj,
-                &["action", "exchangeId", "operationEnvelope", "responseKey"],
-                "params",
-            )?;
-            let _exchange_id = require_uuid(obj, "exchangeId", "params")?;
-            validate_secret_envelope(
-                obj.get("operationEnvelope")
-                    .ok_or_else(|| invalid("missing params.operationEnvelope"))?,
-                "params.operationEnvelope",
-            )?;
-            validate_public_key_v2(
-                obj.get("responseKey")
-                    .ok_or_else(|| invalid("missing params.responseKey"))?,
-                "params.responseKey",
-            )?;
-            Ok(ParsedMachineAgentConfigRpc::Exchange {
-                action: "execute".to_string(),
+                action: action.to_string(),
             })
         }
         "list" => {
@@ -275,12 +255,6 @@ fn reject_unknown_keys(obj: &Map<String, Value>, allowed: &[&str], path: &str) -
     Ok(())
 }
 
-fn is_base64url(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
 fn require_uuid(obj: &Map<String, Value>, key: &str, path: &str) -> PortResult<String> {
     let raw = obj
         .get(key)
@@ -334,56 +308,6 @@ fn require_positive_revision(val: &Value, path: &str) -> PortResult<u64> {
         return Err(invalid(format!("{path} must be a positive integer")));
     }
     Ok(n)
-}
-
-fn validate_secret_envelope(val: &Value, path: &str) -> PortResult<()> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| invalid(format!("{path} must be an object")))?;
-    reject_unknown_keys(obj, &["type", "algorithm", "keyId", "sealed"], path)?;
-    if obj.get("type").and_then(Value::as_str) != Some("rpc-secret-envelope-v2") {
-        return Err(invalid(format!("{path}.type is invalid")));
-    }
-    if obj.get("algorithm").and_then(Value::as_str) != Some("XWING-HPKE-CHACHA20POLY1305") {
-        return Err(invalid(format!("{path}.algorithm is invalid")));
-    }
-    let key_id = require_trimmed_str(obj, "keyId", 1, MAX_KEY_ID_LEN, path)?;
-    if !is_base64url(&key_id) {
-        return Err(invalid(format!("{path}.keyId must be base64url")));
-    }
-    let sealed = obj
-        .get("sealed")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid(format!("{path}.sealed must be a string")))?;
-    if !(MIN_SEALED_CHARS..=MAX_SEALED_CHARS).contains(&sealed.len()) || !is_base64url(sealed) {
-        return Err(invalid(format!("{path}.sealed is invalid")));
-    }
-    Ok(())
-}
-
-fn validate_public_key_v2(val: &Value, path: &str) -> PortResult<()> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| invalid(format!("{path} must be an object")))?;
-    reject_unknown_keys(obj, &["type", "algorithm", "keyId", "publicKey"], path)?;
-    if obj.get("type").and_then(Value::as_str) != Some("rpc-secret-public-key-v2") {
-        return Err(invalid(format!("{path}.type is invalid")));
-    }
-    if obj.get("algorithm").and_then(Value::as_str) != Some("XWING-HPKE-CHACHA20POLY1305") {
-        return Err(invalid(format!("{path}.algorithm is invalid")));
-    }
-    let key_id = require_trimmed_str(obj, "keyId", 1, MAX_KEY_ID_LEN, path)?;
-    if !is_base64url(&key_id) {
-        return Err(invalid(format!("{path}.keyId must be base64url")));
-    }
-    let pk = obj
-        .get("publicKey")
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid(format!("{path}.publicKey must be a string")))?;
-    if pk.len() != XWING_PUBLIC_KEY_BASE64URL_LEN || !is_base64url(pk) {
-        return Err(invalid(format!("{path}.publicKey is invalid")));
-    }
-    Ok(())
 }
 
 fn validate_and_normalize_draft(raw: &Value) -> PortResult<Value> {
