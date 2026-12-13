@@ -1829,7 +1829,10 @@ mod connected_interop {
             pair_init["genesisHash"] == expected.genesis_hash
                 && pair_init["memberId"] == expected.member_id
                 && pair_init["account"] == cloud.account_id,
-            "pair_initiate returned unexpected binding: {pair_init}"
+            "pair_initiate returned unexpected binding (genesis_match={}, member_match={}, account_match={})",
+            pair_init["genesisHash"] == expected.genesis_hash,
+            pair_init["memberId"] == expected.member_id,
+            pair_init["account"] == cloud.account_id
         );
         let pairing_code = pair_init["pairingCode"]
             .as_str()
@@ -1878,7 +1881,10 @@ mod connected_interop {
             completed["genesisHash"] == expected.genesis_hash
                 && completed["memberId"] == expected.member_id
                 && completed["state"]["phase"] == "unlocked",
-            "unexpected pair_complete state: {completed}"
+            "unexpected pair_complete state (genesis_match={}, member_match={}, phase={:?})",
+            completed["genesisHash"] == expected.genesis_hash,
+            completed["memberId"] == expected.member_id,
+            completed["state"]["phase"].as_str()
         );
         ensure!(
             rust_runtime.e2ee_engine().workspace_security_mode(&ws)
