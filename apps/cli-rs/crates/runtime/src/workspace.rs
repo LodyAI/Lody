@@ -642,6 +642,36 @@ pub(crate) async fn shutdown_drained_workspaces(
     );
 }
 
+/// Resolves the authoritative requester `userId` for `session/steer`:
+/// a trusted local host may preserve an unpinned or matching `turn.user_id` (matching TS local RPC),
+/// whereas non-local callers (`AgentSession`, `ConnectedMember`, `EncryptedMember`) and any mismatched
+/// `LocalHost` account use the verified `requester` resolved from the principal.
+fn resolve_verified_steer_user_id(
+    caller: &lody_app::VerifiedPrincipal,
+    verified_requester: &UserId,
+    claimed_user_id: Option<&str>,
+) -> String {
+    match caller {
+        lody_app::VerifiedPrincipal::LocalHost {
+            account_id: None, ..
+        } => claimed_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| verified_requester.0.clone()),
+        lody_app::VerifiedPrincipal::LocalHost {
+            account_id: Some(acct),
+            ..
+        } => match claimed_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(claimed) if claimed == acct.0 => claimed.to_string(),
+            _ => verified_requester.0.clone(),
+        },
+        lody_app::VerifiedPrincipal::AgentSession { .. }
+        | lody_app::VerifiedPrincipal::ConnectedMember { .. }
+        | lody_app::VerifiedPrincipal::EncryptedMember { .. } => verified_requester.0.clone(),
+    }
+}
+
 impl DaemonRuntime {
     pub(crate) async fn handle_steer_turn_command(
         &self,
@@ -694,6 +724,13 @@ impl DaemonRuntime {
         expected_turn_id: Option<&str>,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        let policy_cmd = lody_app::AppCommand::SteerTurn {
+            workspace_id: workspace_id.clone(),
+            session_id: session_id.clone(),
+            turn_id: lody_ports::TurnId(turn.turn_id.clone()),
+            prompt: turn.prompt.clone(),
+        };
+        self.enforce_command_policy_for_workspace(caller, &policy_cmd)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -701,10 +738,12 @@ impl DaemonRuntime {
                 | lody_app::VerifiedPrincipal::AgentSession { .. }
                 | lody_app::VerifiedPrincipal::EncryptedMember { .. }
         );
+        let verified_user_id =
+            resolve_verified_steer_user_id(caller, &requester, turn.user_id.as_deref());
         if let Some(handle) = self.session_handle(workspace_id, session_id) {
             let invocation = lody_kernel::FrozenTurnInvocation {
                 turn_id: turn.turn_id,
-                requester_user_id: turn.user_id.unwrap_or(requester.0),
+                requester_user_id: verified_user_id,
                 prompt_text: turn.prompt,
                 source: lody_kernel::TurnSourceKind::Human,
                 adapter_id: "default".to_string(),
@@ -717,13 +756,25 @@ impl DaemonRuntime {
             );
         }
         if let Some(runner) = &self.loro_runner {
-            let mut normalized_turn = turn;
-            if normalized_turn.user_id.is_none() {
-                normalized_turn.user_id = Some(requester.0);
+            let mut target_ws = workspace_id.clone();
+            if (workspace_id.0 == "*" || workspace_id.0.is_empty()) && caller.is_remote() {
+                let (resolved_ws, _) = runner
+                    .resolve_steer_workspace_and_meta(workspace_id, &session_id.0)
+                    .await?;
+                let resolved_cmd = lody_app::AppCommand::SteerTurn {
+                    workspace_id: resolved_ws.clone(),
+                    session_id: session_id.clone(),
+                    turn_id: lody_ports::TurnId(turn.turn_id.clone()),
+                    prompt: turn.prompt.clone(),
+                };
+                self.enforce_command_policy_for_workspace(caller, &resolved_cmd)?;
+                target_ws = resolved_ws;
             }
+            let mut normalized_turn = turn;
+            normalized_turn.user_id = Some(verified_user_id);
             return runner
                 .steer_session_rpc(
-                    workspace_id,
+                    &target_ws,
                     &session_id.0,
                     expected_turn_id,
                     normalized_turn,

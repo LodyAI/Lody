@@ -404,7 +404,7 @@ impl LoroSessionRunner {
         )
     }
 
-    async fn resolve_steer_workspace_and_meta(
+    pub(crate) async fn resolve_steer_workspace_and_meta(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,

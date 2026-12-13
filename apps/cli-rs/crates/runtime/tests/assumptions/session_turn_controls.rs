@@ -1649,3 +1649,594 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
+    use lody_app::ApplicationService as _;
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, DataPlaneRoom, EntitlementPort, EntitlementStatus, MachineAccessCheck,
+        MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
+    };
+
+    struct ExpiredEntitlement;
+    impl EntitlementPort for ExpiredEntitlement {
+        fn workspace_entitlement(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<EntitlementStatus> {
+            Ok(EntitlementStatus::ExpiredReadOnly {
+                reason: "subscription expired".to_string(),
+            })
+        }
+    }
+
+    struct StubControlPlane;
+    impl ControlPlanePort for StubControlPlane {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct ExpiredBackend {
+        profile: BackendProfile,
+        cp: StubControlPlane,
+        ent: ExpiredEntitlement,
+    }
+    impl BackendPort for ExpiredBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.cp
+        }
+        fn entitlement(&self) -> Option<&dyn EntitlementPort> {
+            Some(&self.ent)
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId("ws_d17_policy".to_string());
+    let mid = MachineId("m_rec".to_string());
+    let sid = SessionId("sess_d17_policy".to_string());
+
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    let saved = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": Value::Null,
+                "operationId": "33333333-3333-4333-8333-333333333331",
+                "config": {
+                    "id": "cfg-d17-pol",
+                    "machineId": mid.0,
+                    "name": "Custom D17 Policy",
+                    "cliType": "custom",
+                    "agentType": "custom-d17-pol",
+                    "customAcp": {
+                        "command": "/opt/lody-test/custom-d17-pol",
+                        "args": ["--stdio"],
+                    },
+                    "env": {},
+                },
+            }),
+        )
+        .expect("save agent cfg");
+    assert_eq!(saved["ok"], true, "{saved}");
+
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-sess_d17_policy"], &json!(true)),
+            (
+                &["m", "session-sess_d17_policy"],
+                &json!({
+                    "id": sid.0,
+                    "machineId": mid.0,
+                    "userId": "u_real_owner",
+                    "cliType": "custom",
+                    "agentType": "custom-d17-pol",
+                    "agentConfigId": "cfg-d17-pol",
+                    "historyBackend": "roost",
+                }),
+            ),
+        ],
+    )
+    .expect("seed roost session meta");
+
+    let acp = Arc::new(RecordingAcpState::default());
+    let engine = Arc::new(ConfigurableEngine::new(Vec::new()));
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: UserId("u_real_owner".to_string()),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("cfg-d17-pol".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("seed engine session meta for agent requester resolution");
+    let inbox = Arc::new(RecordingInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let history_check = Arc::clone(&history);
+    let backend = Arc::new(ExpiredBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof_pol".to_string()),
+            server_origin: "https://cloud.example.test".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_pol".to_string(),
+                control_api_url: "https://cloud.example.test".to_string(),
+                auth_issuer_url: "https://cloud.example.test/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: StubControlPlane,
+        ent: ExpiredEntitlement,
+    });
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubArtifacts),
+            acp: Arc::new(RecordingAcpLauncher {
+                state: Arc::clone(&acp),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: Some(backend),
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_permission_timeout(Duration::from_secs(60))
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    let rpc = runtime.session_history_rpc().expect("roost rpc");
+    let make_turn = |id: &str, prompt: &str, claimed_user: Option<&str>| LoroPendingUserTurn {
+        turn_id: id.to_string(),
+        user_id: claimed_user.map(ToOwned::to_owned),
+        prompt: prompt.to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: Some("cfg-d17-pol".to_string()),
+        cli_type: Some("custom".to_string()),
+        agent_type: Some("custom-d17-pol".to_string()),
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+
+    // Seed a pending_apply entry for rejection guards: rejected calls must neither promote nor dispatch.
+    rpc.write_history(
+        &ws,
+        &sid,
+        "append",
+        &json!({
+            "entry": {
+                "id": "steer-guard-pending-apply",
+                "role": "user",
+                "userId": "u_real_owner",
+                "timestamp": "2026-12-13T00:00:01Z",
+                "status": "pending_apply",
+                "read": false,
+                "inputConfig": {
+                    "prompt": "must-not-run-when-rejected",
+                    "cliType": "custom",
+                    "agentType": "custom-d17-pol",
+                    "agentConfigId": "cfg-d17-pol",
+                },
+            }
+        }),
+    )
+    .expect("seed pending_apply guard entry");
+
+    // 1. Remote principals are blocked by ExpiredReadOnly entitlement policy (including wildcard ws).
+    let remote_connected = VerifiedPrincipal::ConnectedMember {
+        profile_id: ProfileId("prof_pol".to_string()),
+        user_id: UserId("u_remote".to_string()),
+    };
+    let err_conn = runtime
+        .steer_session_rpc(
+            &remote_connected,
+            &ws,
+            &sid,
+            None,
+            make_turn(
+                "steer-guard-pending-apply",
+                "must-not-run-when-rejected",
+                Some("u_remote"),
+            ),
+        )
+        .expect_err("expired entitlement must block remote ConnectedMember steer");
+    assert_eq!(err_conn.kind, PortErrorKind::EntitlementReadOnly);
+
+    let remote_encrypted = VerifiedPrincipal::EncryptedMember {
+        profile_id: ProfileId("prof_pol".to_string()),
+        account_id: UserId("u_remote".to_string()),
+        execution_user_id: UserId("e2ee-member:u_remote".to_string()),
+        device_pubkey_hex: "00".to_string(),
+    };
+    let err_enc_wild = runtime
+        .steer_session_rpc(
+            &remote_encrypted,
+            &WorkspaceId("*".to_string()),
+            &sid,
+            None,
+            make_turn(
+                "steer-guard-pending-apply",
+                "must-not-run-when-rejected",
+                Some("u_remote"),
+            ),
+        )
+        .expect_err("expired entitlement must block remote EncryptedMember even via wildcard ws");
+    assert_eq!(err_enc_wild.kind, PortErrorKind::EntitlementReadOnly);
+
+    // 2. Cross-workspace and wrong-machine AgentSession principals are rejected fail-closed.
+    let agent_wrong_ws = VerifiedPrincipal::AgentSession {
+        workspace_id: WorkspaceId("ws_other".to_string()),
+        session_id: sid.clone(),
+        machine_id: mid.clone(),
+        account_id: None,
+    };
+    let err_ws = runtime
+        .steer_session_rpc(
+            &agent_wrong_ws,
+            &ws,
+            &sid,
+            None,
+            make_turn(
+                "steer-guard-pending-apply",
+                "must-not-run-when-rejected",
+                Some("u_spoof"),
+            ),
+        )
+        .expect_err("cross-workspace AgentSession must be forbidden");
+    assert_eq!(err_ws.kind, PortErrorKind::Forbidden);
+
+    let agent_wrong_mid = VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        machine_id: MachineId("m_other".to_string()),
+        account_id: None,
+    };
+    let err_mid = runtime
+        .steer_session_rpc(
+            &agent_wrong_mid,
+            &ws,
+            &sid,
+            None,
+            make_turn(
+                "steer-guard-pending-apply",
+                "must-not-run-when-rejected",
+                Some("u_spoof"),
+            ),
+        )
+        .expect_err("wrong-machine AgentSession must be forbidden");
+    assert_eq!(err_mid.kind, PortErrorKind::Forbidden);
+
+    // Confirm zero Roost mutation, zero Meta steerTurnStatuses/ledger write, and zero ACP dispatches.
+    let entries_after_reject = hub.roost_read_raw_entries(&ws, &sid.0).expect("read roost");
+    assert_eq!(entries_after_reject.len(), 1);
+    assert_eq!(entries_after_reject[0]["status"], "pending_apply");
+    let meta_after_reject = hub
+        .read_session_meta_fields_map(&ws, &sid.0)
+        .expect("read meta")
+        .expect("meta exists");
+    assert!(meta_after_reject.get("steerTurnStatuses").is_none());
+    assert!(meta_after_reject.get("steerOperationLedger").is_none());
+    assert!(
+        acp.actions.lock().expect("actions").is_empty(),
+        "rejected steer must not launch or prompt ACP"
+    );
+
+    let wait_roost_handled = |tid: &str| {
+        let h_ref = Arc::clone(&hub);
+        let ws_owned = ws.clone();
+        let sid_owned = sid.0.clone();
+        let tid_owned = tid.to_string();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let entries = h_ref.roost_read_raw_entries(&ws_owned, &sid_owned).unwrap();
+                    let u_done = entries.iter().any(|e| {
+                        e["id"] == tid_owned && e["role"] == "user" && e["status"] == "handled"
+                    });
+                    let a_done = entries.iter().any(|e| {
+                        e["role"] == "assistant"
+                            && e["userTurnId"] == tid_owned
+                            && e["finished"] == true
+                    });
+                    if u_done && a_done {
+                        return entries;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("roost turn {tid_owned} never handled"))
+        }
+    };
+
+    // 3. LocalHost remains usable on ExpiredReadOnly workspace, preserves legitimate userId, and completes idle pending_apply steer.
+    let p_local_legit = acp.prompt_notify.subscribe_next();
+    let local_matching = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_ts_legit".to_string())),
+    };
+    let out_local = runtime
+        .steer_session_rpc(
+            &local_matching,
+            &ws,
+            &sid,
+            None,
+            make_turn(
+                "steer-guard-pending-apply",
+                "must-not-run-when-rejected",
+                Some("u_ts_legit"),
+            ),
+        )
+        .expect("local host steer allowed even when entitlement expired");
+    assert!(!out_local.applied);
+    assert!(out_local.recovery_owned);
+    assert_eq!(out_local.disposition, "no-active-turn");
+
+    let sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), p_local_legit)
+        .await
+        .expect("local legit steer reached acp");
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply-legit".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_roost_handled("steer-guard-pending-apply").await;
+
+    let wait_roost_assistant_handled = |tid: &str| {
+        let h_ref = Arc::clone(&hub);
+        let ws_owned = ws.clone();
+        let sid_owned = sid.0.clone();
+        let tid_owned = tid.to_string();
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let entries = h_ref.roost_read_raw_entries(&ws_owned, &sid_owned).unwrap();
+                    let a_done = entries.iter().any(|e| {
+                        e["role"] == "assistant"
+                            && e["userTurnId"] == tid_owned
+                            && e["finished"] == true
+                    });
+                    let meta_done = h_ref
+                        .read_session_meta_fields_map(&ws_owned, &sid_owned)
+                        .unwrap()
+                        .and_then(|m| m.get("steerTurnStatuses").cloned())
+                        .and_then(|s| {
+                            s.get(&tid_owned)
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned)
+                        })
+                        .is_some_and(|st| st == "handled");
+                    if a_done && meta_done {
+                        return entries;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("roost assistant turn {tid_owned} never settled"))
+        }
+    };
+
+    // 4. Same-workspace AgentSession completes idle Roost steer and promotes AwaitingHistory cleanly.
+    let agent_valid = VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: sid.clone(),
+        machine_id: mid.clone(),
+        account_id: None,
+    };
+    let p_agent = acp.prompt_notify.subscribe_next();
+    let out_agent = runtime
+        .steer_session_rpc(
+            &agent_valid,
+            &ws,
+            &sid,
+            None,
+            make_turn(
+                "steer-agent-override",
+                "agent prompt",
+                Some("u_spoofed_attacker"),
+            ),
+        )
+        .expect("valid same-workspace AgentSession idle steer");
+    assert!(out_agent.recovery_owned);
+    assert_eq!(out_agent.disposition, "no-active-turn");
+    tokio::time::timeout(Duration::from_secs(5), p_agent)
+        .await
+        .expect("agent steer reached acp");
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "reply-agent".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_roost_assistant_handled("steer-agent-override").await;
+
+    // 5. Verify requester identity resolution across AgentSession, pinned LocalHost, and unpinned LocalHost
+    //    via persisted HistoryTurnRecord.author_user_id on active SessionActor steers.
+    let actor_sid = SessionId("sess_d17_actor_id".to_string());
+    let local_unpinned = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let p_actor = acp.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &local_unpinned,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: actor_sid.clone(),
+                turn_id: TurnId("t_actor_base".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "actor base".to_string(),
+            },
+        )
+        .await
+        .expect("create actor session");
+    let actor_handle = runtime
+        .session_handle(&ws, &actor_sid)
+        .expect("actor handle");
+    wait_for_running_or_idle(&actor_handle, true).await;
+    let actor_sink = wait_for_acp_sink(&acp).await;
+    tokio::time::timeout(Duration::from_secs(5), p_actor)
+        .await
+        .expect("actor base prompt");
+
+    let agent_actor_caller = VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: actor_sid.clone(),
+        machine_id: mid.clone(),
+        account_id: Some(UserId("u_real_owner".to_string())),
+    };
+    let out_actor_agent = runtime
+        .steer_session_rpc(
+            &agent_actor_caller,
+            &ws,
+            &actor_sid,
+            None,
+            make_turn(
+                "steer-actor-agent",
+                "actor agent",
+                Some("u_spoofed_attacker"),
+            ),
+        )
+        .expect("actor agent steer");
+    assert!(out_actor_agent.applied);
+
+    let local_pinned = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u_verified_host".to_string())),
+    };
+    let out_actor_pinned = runtime
+        .steer_session_rpc(
+            &local_pinned,
+            &ws,
+            &actor_sid,
+            None,
+            make_turn(
+                "steer-actor-pinned",
+                "actor pinned",
+                Some("u_spoofed_attacker"),
+            ),
+        )
+        .expect("actor pinned steer");
+    assert!(out_actor_pinned.applied);
+
+    let out_actor_orig = runtime
+        .steer_session_rpc(
+            &local_unpinned,
+            &ws,
+            &actor_sid,
+            None,
+            make_turn("steer-actor-orig", "actor orig", Some("u_ts_original")),
+        )
+        .expect("actor orig steer");
+    assert!(out_actor_orig.applied);
+
+    actor_sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_running_or_idle(&actor_handle, false).await;
+
+    let actor_turns = history_check
+        .read_session_turns(&ws, &actor_sid)
+        .expect("read actor history");
+    let author_for = |tid: &str| {
+        actor_turns
+            .iter()
+            .find(|t| t.turn_id.0 == tid)
+            .and_then(|t| t.author_user_id.as_ref().map(|u| u.0.clone()))
+    };
+    assert_eq!(
+        author_for("steer-actor-agent").as_deref(),
+        Some("u_real_owner"),
+        "non-local AgentSession must override spoofed userId with verified requester"
+    );
+    assert_eq!(
+        author_for("steer-actor-pinned").as_deref(),
+        Some("u_verified_host"),
+        "pinned LocalHost must override mismatched turn userId with verified account"
+    );
+    assert_eq!(
+        author_for("steer-actor-orig").as_deref(),
+        Some("u_ts_original"),
+        "unpinned LocalHost must preserve legitimate original requester userId"
+    );
+
+    runtime.shutdown().await;
+}
