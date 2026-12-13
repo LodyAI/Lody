@@ -215,7 +215,7 @@ impl ConnectionSession {
                 );
             }
             METHOD_SESSION_CALL_TOOL => {
-                let Ok(parsed) = self.parse_rpc_params::<SessionCallToolParams>(
+                let Ok(mut parsed) = self.parse_rpc_params::<SessionCallToolParams>(
                     ClientRole::AgentRunner,
                     req_id_str,
                     method,
@@ -242,8 +242,18 @@ impl ConnectionSession {
                     );
                     return;
                 }
+                if parsed.turn_id.is_none()
+                    && let Some(scope) = &self.runner_scope
+                {
+                    parsed.turn_id = scope.turn_id.clone();
+                }
                 let ws_eff = parsed.workspace_id.clone();
-                let res = self.server.ports.agent_port.session_call_tool(parsed).await;
+                let res = self
+                    .server
+                    .ports
+                    .agent_port
+                    .session_call_tool(parsed, self.runner_scope.as_ref())
+                    .await;
                 self.finish_rpc_result(
                     ClientRole::AgentRunner,
                     req_id_str,

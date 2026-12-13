@@ -163,7 +163,7 @@ pub(crate) fn extract_active_invocation_from_state(
 
 type SlotMap = BTreeMap<(String, String), Arc<Mutex<SessionSlot>>>;
 
-fn effective_workspace_security_mode(
+pub(crate) fn effective_workspace_security_mode(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
 ) -> WorkspaceSecurityMode {
@@ -181,7 +181,7 @@ fn effective_workspace_security_mode(
         .unwrap_or(WorkspaceSecurityMode::Unknown)
 }
 
-fn caller_authorized_for_encrypted_workspace(
+pub(crate) fn caller_authorized_for_encrypted_workspace(
     runtime: &DaemonRuntime,
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -258,7 +258,7 @@ fn runner_active_invocation_context_opt(
     extract_active_invocation_from_state(&guard.state, has_live_agent, &guard.turn_input_configs)
 }
 
-fn block_on_runtime<F, T>(runtime: &DaemonRuntime, fut: F) -> PortResult<T>
+pub(crate) fn block_on_runtime<F, T>(runtime: &DaemonRuntime, fut: F) -> PortResult<T>
 where
     F: std::future::Future<Output = PortResult<T>>,
 {

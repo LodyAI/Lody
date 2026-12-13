@@ -77,6 +77,18 @@ pub struct SessionRuntimeStatus {
     pub active_turn_id: Option<TurnId>,
 }
 
+/// Verified active invocation context resolved by the daemon runtime for `session/call-tool`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionToolInvocationContext {
+    pub workspace_id: WorkspaceId,
+    pub session_id: SessionId,
+    pub machine_id: MachineId,
+    pub turn_id: Option<TurnId>,
+    pub requester_user_id: UserId,
+    pub workdir: Option<PathBuf>,
+    pub fallback_workdir: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum AppCommand {
@@ -1079,5 +1091,16 @@ pub trait ApplicationService: Send + Sync {
         _stop_process: bool,
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("session/preview-revoke"))
+    }
+    fn resolve_session_tool_invocation_context(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<SessionToolInvocationContext> {
+        Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "session tool invocation context is unavailable",
+        ))
     }
 }

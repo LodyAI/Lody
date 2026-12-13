@@ -16,6 +16,7 @@ mod mcp_session_read;
 mod preview_ipc;
 mod project_ipc;
 pub mod runner;
+mod session_call_tool;
 pub mod terminal;
 
 use clap::{Parser, Subcommand};
@@ -54,6 +55,9 @@ pub use runner::{
     save_runner_state, verify_release_binary,
 };
 use serde_json::{Value, json};
+pub use session_call_tool::{
+    SessionCallToolRequest, SessionToolBridgeOutput, execute_session_call_tool,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
