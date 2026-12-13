@@ -35,7 +35,15 @@ impl CloudCoordinator {
         let coord = Arc::clone(self);
         let link_spawn = Arc::clone(&link);
         let link_task = Arc::clone(&link);
+        let boot_gen_guard = super::RoomSyncGenerationGuard::new(
+            Arc::clone(self),
+            Arc::clone(&link),
+            workspace_id.clone(),
+            room.clone(),
+            initial_gen,
+        );
         link_spawn.spawn(async move {
+            let mut boot_gen_guard = boot_gen_guard;
             let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
                 0x5352_5245_4749_5354,
                 &[&coord.ctx.machine_id, &workspace_id],
@@ -64,13 +72,14 @@ impl CloudCoordinator {
                             &WorkspaceId(workspace_id.clone()),
                             &room,
                         );
+                        let handed_gen = boot_gen_guard.disarm();
                         coord.spawn_crdt_sse_loop_with_sync_gate(
                             Arc::clone(&link_task),
                             link_task.cancel.clone(),
                             room.clone(),
                             entry,
                             offset,
-                            Some(initial_gen),
+                            handed_gen,
                         );
                         return;
                     }
@@ -182,7 +191,15 @@ impl CloudCoordinator {
             let sched_owned = schedule_id.clone();
             let link_spawn = Arc::clone(&link);
             let link_task = Arc::clone(&link);
+            let boot_gen_guard = super::RoomSyncGenerationGuard::new(
+                Arc::clone(self),
+                Arc::clone(&link),
+                ws_owned.clone(),
+                room.clone(),
+                initial_gen,
+            );
             link_spawn.spawn(async move {
+                let mut boot_gen_guard = boot_gen_guard;
                 let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
                     0x5343_4844_424F_4F54,
                     &[&coord.ctx.machine_id, &ws_owned, &sched_owned],
@@ -233,13 +250,14 @@ impl CloudCoordinator {
                     .local_push_sink
                     .notify_room_updated(&ws_owned, room.clone());
                 (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
+                let handed_gen = boot_gen_guard.disarm();
                 coord.spawn_crdt_sse_loop_with_sync_gate(
                     Arc::clone(&link_task),
                     link_task.cancel.clone(),
                     room,
                     entry,
                     next_offset,
-                    Some(initial_gen),
+                    handed_gen,
                 );
             });
         }
@@ -256,7 +274,7 @@ mod tests {
     use crate::loro_streams::StreamsHttpClient;
     use crate::roost_transport::RoostTransportCoordinator;
     use lody_ports::{
-        BackendNetworkPolicy, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncPort,
+        BackendNetworkPolicy, ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncPort,
         DataPlaneSyncResult, RemoteCatalogBootstrap, RemoteRoomConnectionSyncStatus,
         RemoteSyncContext, RoomChangedNotifier, SequentialIdGenerator, VirtualClock,
     };
@@ -264,9 +282,12 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::time::Duration;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio_util::sync::CancellationToken;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     struct GenTrackSyncPort {
         next_gen: AtomicU64,
@@ -373,6 +394,15 @@ mod tests {
         fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
+    struct TestHarness {
+        coord: Arc<CloudCoordinator>,
+        sync_port: Arc<GenTrackSyncPort>,
+        room_ev_rx:
+            tokio::sync::mpsc::UnboundedReceiver<(DataPlaneRoom, RemoteRoomConnectionSyncStatus)>,
+        root_cancel: CancellationToken,
+        clock: Arc<VirtualClock>,
+    }
+
     fn synth_snap(gen_num: u64, gw_origin: &str) -> TokenSnapshot {
         TokenSnapshot {
             token: SecretString::new(format!("tok_synth_{gen_num}")),
@@ -382,101 +412,11 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn stale_sse_exit_never_clobbers_rebuilt_sync_generation_and_preserves_410_resync() {
-        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gw_addr = gw_listener.local_addr().unwrap();
-        let gw_origin = format!("http://{gw_addr}");
-
-        let (hold_sse_1_tx, hold_sse_1_rx) = tokio::sync::watch::channel(false);
-        let (sse_1_opened_tx, mut sse_1_opened_rx) = tokio::sync::watch::channel(false);
-        let (allow_rebootstrap_tx, allow_rebootstrap_rx) = tokio::sync::watch::channel(false);
-        let (rebootstrap_hit_tx, mut rebootstrap_hit_rx) = tokio::sync::watch::channel(false);
-        let sse_attempt = Arc::new(AtomicU32::new(0));
-
-        let gw_task = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = gw_listener.accept().await else {
-                    break;
-                };
-                let mut hold_1 = hold_sse_1_rx.clone();
-                let sse_1_tx = sse_1_opened_tx.clone();
-                let mut allow_boot = allow_rebootstrap_rx.clone();
-                let boot_hit_tx = rebootstrap_hit_tx.clone();
-                let attempt_ctr = Arc::clone(&sse_attempt);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(stream);
-                    let mut req_line = String::new();
-                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let target = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if line == "\r\n" || line == "\n" {
-                            break;
-                        }
-                    }
-                    let mut sock = reader.into_inner();
-                    if target.contains("/bootstrap") {
-                        let _noted = boot_hit_tx.send(true).is_ok();
-                        drop(allow_boot.wait_for(|v| *v).await);
-                        drop(
-                            sock.write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nStream-Next-Offset: 00000000000000000005\r\nConnection: close\r\n\r\n",
-                            )
-                            .await,
-                        );
-                        drop(sock.flush().await);
-                        return;
-                    }
-                    if target.contains("live=sse") {
-                        let n = attempt_ctr.fetch_add(1, Ordering::SeqCst) + 1;
-                        if n == 2 {
-                            drop(
-                                sock.write_all(
-                                    b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                                )
-                                .await,
-                            );
-                            drop(sock.flush().await);
-                            return;
-                        }
-                        let frame = if n == 1 {
-                            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000001\",\"upToDate\":true}\n\n"
-                        } else {
-                            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000006\",\"upToDate\":true}\n\n"
-                        };
-                        drop(
-                            sock.write_all(
-                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-                            )
-                            .await,
-                        );
-                        let chunk_hdr = format!("{:x}\r\n", frame.len());
-                        drop(sock.write_all(chunk_hdr.as_bytes()).await);
-                        drop(sock.write_all(frame.as_bytes()).await);
-                        drop(sock.write_all(b"\r\n").await);
-                        drop(sock.flush().await);
-                        if n == 1 {
-                            let _noted = sse_1_tx.send(true).is_ok();
-                            drop(hold_1.wait_for(|v| *v).await);
-                        }
-                        drop(sock.write_all(b"0\r\n\r\n").await);
-                        drop(sock.flush().await);
-                    }
-                });
-            }
-        });
-
+    fn setup_coordinator(gw_origin: &str) -> TestHarness {
         let cfg = CloudSessionConfig {
-            auth_base_url: gw_origin.clone(),
-            convex_base_url: gw_origin.clone(),
-            api_base_url: gw_origin.clone(),
+            auth_base_url: gw_origin.to_string(),
+            convex_base_url: gw_origin.to_string(),
+            api_base_url: gw_origin.to_string(),
             ws_enabled: false,
             credentials: CloudCredentials {
                 token: "tok_synth".to_string(),
@@ -487,7 +427,7 @@ mod tests {
             network: BackendNetworkPolicy::default(),
         };
         let sync_port = Arc::new(GenTrackSyncPort::new());
-        let (room_ev_tx, mut room_ev_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        let (room_ev_tx, room_ev_rx) = tokio::sync::mpsc::unbounded_channel::<(
             DataPlaneRoom,
             RemoteRoomConnectionSyncStatus,
         )>();
@@ -505,7 +445,7 @@ mod tests {
         let roost = Arc::new(
             RoostTransportCoordinator::new(
                 Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-                Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
                 notifier.clone(),
                 Arc::new(NoopSink),
                 streams.clone(),
@@ -533,7 +473,7 @@ mod tests {
                 local_push_sink: Arc::new(NoopSink),
                 room_changed_notifier: notifier,
                 machine_monitor_sampler: None,
-                clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
                 ids: Arc::new(SequentialIdGenerator::new(1)),
             },
             convex,
@@ -542,7 +482,7 @@ mod tests {
             monitor: CloudMachineMonitor::new(
                 "m_synth".to_string(),
                 None,
-                clock,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
                 StreamsHttpClient::new(&cfg.network).unwrap(),
             ),
             presence_instance_id: "inst_synth".to_string(),
@@ -564,7 +504,165 @@ mod tests {
             link_ready_tx,
             _link_ready_rx,
         });
+        TestHarness {
+            coord,
+            sync_port,
+            room_ev_rx,
+            root_cancel,
+            clock,
+        }
+    }
 
+    async fn read_http_target(stream: TcpStream) -> Option<(TcpStream, String)> {
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        let Ok(n) = reader.read_line(&mut req_line).await else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        let target = req_line.split_whitespace().nth(1)?.to_string();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(read_n) = reader.read_line(&mut line).await else {
+                break;
+            };
+            if read_n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        Some((reader.into_inner(), target))
+    }
+
+    async fn send_sse_control_frame(
+        sock: &mut TcpStream,
+        frame: &str,
+        opened_tx: Option<&tokio::sync::watch::Sender<bool>>,
+        hold_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) {
+        if sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let chunk_hdr = format!("{:x}\r\n", frame.len());
+        if sock.write_all(chunk_hdr.as_bytes()).await.is_err()
+            || sock.write_all(frame.as_bytes()).await.is_err()
+            || sock.write_all(b"\r\n").await.is_err()
+            || sock.flush().await.is_err()
+        {
+            return;
+        }
+        if let Some(tx) = opened_tx {
+            drop(tx.send(true));
+        }
+        if let Some(hold) = hold_rx {
+            drop(hold.wait_for(|v| *v).await);
+        }
+        drop(sock.write_all(b"0\r\n\r\n").await);
+        drop(sock.flush().await);
+    }
+
+    async fn wait_flag(rx: &mut tokio::sync::watch::Receiver<bool>, label: &str) {
+        tokio::time::timeout(TEST_TIMEOUT, rx.wait_for(|v| *v))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+            .expect("watch channel open");
+    }
+
+    async fn recv_room_status(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<(
+            DataPlaneRoom,
+            RemoteRoomConnectionSyncStatus,
+        )>,
+        target_room: &DataPlaneRoom,
+        pred: impl Fn(&RemoteRoomConnectionSyncStatus) -> bool,
+    ) -> RemoteRoomConnectionSyncStatus {
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let (room, status) = rx.recv().await.expect("room event channel open");
+                if &room == target_room && pred(&status) {
+                    return status;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for room status event")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_sse_exit_never_clobbers_rebuilt_sync_generation_and_preserves_410_resync() {
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_origin = format!("http://{gw_addr}");
+
+        let (hold_sse_1_tx, hold_sse_1_rx) = tokio::sync::watch::channel(false);
+        let (sse_1_opened_tx, mut sse_1_opened_rx) = tokio::sync::watch::channel(false);
+        let (allow_rebootstrap_tx, allow_rebootstrap_rx) = tokio::sync::watch::channel(false);
+        let (rebootstrap_hit_tx, mut rebootstrap_hit_rx) = tokio::sync::watch::channel(false);
+        let sse_attempt = Arc::new(AtomicU32::new(0));
+
+        let gw_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = gw_listener.accept().await else {
+                    break;
+                };
+                let mut hold_1 = hold_sse_1_rx.clone();
+                let sse_1_tx = sse_1_opened_tx.clone();
+                let mut allow_boot = allow_rebootstrap_rx.clone();
+                let boot_hit_tx = rebootstrap_hit_tx.clone();
+                let attempt_ctr = Arc::clone(&sse_attempt);
+                tokio::spawn(async move {
+                    let Some((mut sock, target)) = read_http_target(stream).await else {
+                        return;
+                    };
+                    if target.contains("/bootstrap") {
+                        drop(boot_hit_tx.send(true));
+                        drop(allow_boot.wait_for(|v| *v).await);
+                        drop(
+                            sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nStream-Next-Offset: 00000000000000000005\r\nConnection: close\r\n\r\n",
+                            )
+                            .await,
+                        );
+                        drop(sock.flush().await);
+                        return;
+                    }
+                    if target.contains("live=sse") {
+                        let n = attempt_ctr.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 2 {
+                            drop(
+                                sock.write_all(
+                                    b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await,
+                            );
+                            drop(sock.flush().await);
+                            return;
+                        }
+                        let frame = if n == 1 {
+                            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000001\",\"upToDate\":true}\n\n"
+                        } else {
+                            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000006\",\"upToDate\":true}\n\n"
+                        };
+                        let (opened, hold) = if n == 1 {
+                            (Some(&sse_1_tx), Some(&mut hold_1))
+                        } else {
+                            (None, None)
+                        };
+                        send_sse_control_frame(&mut sock, frame, opened, hold).await;
+                    }
+                });
+            }
+        });
+
+        let mut h = setup_coordinator(&gw_origin);
         let ws = WorkspaceId("ws_s".to_string());
         let sr_room = DataPlaneRoom::FlockDoc {
             flock_doc_id: "ws_s:sr".to_string(),
@@ -574,99 +672,110 @@ mod tests {
         };
 
         // 1. Verify schedule stream URLs imported into cloud_bridge::mark_room_dirty work.
-        let link1 = coord.get_or_create_workspace_link("ws_s", synth_snap(1, &gw_origin));
-        let (_, sr_entry) = coord.mark_room_dirty("ws_s", &sr_room).expect(":sr dirty");
+        let link1 = h
+            .coord
+            .get_or_create_workspace_link("ws_s", synth_snap(1, &gw_origin));
+        let (_, sr_entry) = h
+            .coord
+            .mark_room_dirty("ws_s", &sr_room)
+            .expect(":sr dirty");
         assert!(sr_entry.stream_url.contains("ws_s%3Asr"));
-        let (_, doc_entry) = coord
+        let (_, doc_entry) = h
+            .coord
             .mark_room_dirty("ws_s", &doc_room)
             .expect("schedule doc dirty");
         assert!(doc_entry.stream_url.contains("ws_s%3Aschedule%3Asched-1"));
+        drop(doc_entry);
 
-        // 2. Old SSE 1 syncs g1 and stays open until after rebuild.
-        let weak_entry_1 = Arc::downgrade(&sr_entry);
-        let g1 = coord
+        // 2. Old SSE 1 syncs g1 and stays open while link2 takes over the workspace.
+        let g1 = h
+            .coord
             .start_remote_room_sync_generation(&link1, "ws_s", &sr_room)
             .unwrap();
         let stream_cancel_1 = CancellationToken::new();
-        coord.spawn_crdt_sse_loop_with_sync_gate(
+        h.coord.spawn_crdt_sse_loop_with_sync_gate(
             Arc::clone(&link1),
-            stream_cancel_1.clone(),
+            stream_cancel_1,
             sr_room.clone(),
             sr_entry,
             "00000000000000000000".to_string(),
             Some(g1),
         );
-        drop(doc_entry);
-        sse_1_opened_rx.wait_for(|v| *v).await.unwrap();
-        let (ev_room, ev_status) = room_ev_rx.recv().await.unwrap();
-        assert_eq!(ev_room, sr_room);
+        wait_flag(&mut sse_1_opened_rx, "sse_1 open").await;
+        let synced_1 = recv_room_status(&mut h.room_ev_rx, &sr_room, |s| {
+            matches!(s, RemoteRoomConnectionSyncStatus::Synced { .. })
+        })
+        .await;
         assert_eq!(
-            ev_status,
+            synced_1,
             RemoteRoomConnectionSyncStatus::Synced { generation: g1 }
         );
 
-        // 3. Rebuild workspace -> clears old generation, creates link2 with g2 Synced.
-        coord.remove_workspace("ws_s");
-        assert_eq!(
-            sync_port.remote_room_connection_sync_status(&ws, &sr_room),
-            Ok(RemoteRoomConnectionSyncStatus::Unmanaged)
+        // 3. Install newer link2 with g2 Synced while link1 is still finishing late.
+        let link2 = WorkspaceCloudLink::new(
+            "ws_s",
+            synth_snap(2, &gw_origin),
+            Arc::clone(&h.clock) as Arc<dyn ClockPort>,
+            &h.root_cancel,
         );
-        let link2 = coord.get_or_create_workspace_link("ws_s", synth_snap(2, &gw_origin));
-        let sr_entry_2 = coord.register_room_entry(
+        h.coord
+            .workspace_links
+            .lock()
+            .insert("ws_s".to_string(), Arc::clone(&link2));
+        let sr_entry_2 = h.coord.register_room_entry(
             "ws_s",
             sr_room.clone(),
             schedule_registry_stream_url(&format!("{gw_origin}/gw"), "ws_s"),
             true,
             false,
         );
-        let g2 = coord
+        let g2 = h
+            .coord
             .start_remote_room_sync_generation(&link2, "ws_s", &sr_room)
             .unwrap();
+        assert!(g2 > g1);
         assert!(
-            sync_port
+            h.sync_port
                 .mark_remote_room_connection_synced(&ws, &sr_room, g2)
                 .unwrap()
         );
 
-        // Even an uncancelled attempt carrying stale g1 cannot replace g2.
+        // Stale generation g1 on link2 and late EOF/Drop on link1 must not overwrite g2.
         let uncancelled = CancellationToken::new();
         assert!(
-            coord
+            h.coord
                 .advance_remote_room_sync_generation(&link2, &uncancelled, "ws_s", &sr_room, g1)
                 .is_none()
         );
-        let begins_before_late_exit = sync_port.begin_calls.load(Ordering::SeqCst);
-
-        // Release old SSE 1 EOF late -> must not call begin_remote_room_sync_generation or overwrite g2.
+        let begins_before_late_exit = h.sync_port.begin_calls.load(Ordering::SeqCst);
         assert!(hold_sse_1_tx.send(true).is_ok());
-        for _ in 0..1024 {
-            if weak_entry_1.strong_count() == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(weak_entry_1.strong_count(), 0);
+        tokio::time::timeout(TEST_TIMEOUT, link1.wait_closed())
+            .await
+            .expect("link1 wait_closed timeout");
         assert_eq!(
-            sync_port.begin_calls.load(Ordering::SeqCst),
+            h.sync_port.begin_calls.load(Ordering::SeqCst),
             begins_before_late_exit
         );
         assert_eq!(
-            sync_port.remote_room_connection_sync_status(&ws, &sr_room),
+            h.sync_port
+                .remote_room_connection_sync_status(&ws, &sr_room),
             Ok(RemoteRoomConnectionSyncStatus::Synced { generation: g2 })
         );
 
-        // 4. Active link2 hits 410 StreamGone -> advances to Syncing { g3 }, re-bootstraps, then Synced { g3 }.
-        let stream_cancel_2 = CancellationToken::new();
-        coord.spawn_crdt_sse_loop_with_sync_gate(
+        // 4. Active link2 hits 410 StreamGone -> transitions Syncing { g3 }, re-bootstraps, then Synced { g3 }.
+        h.coord.spawn_crdt_sse_loop_with_sync_gate(
             Arc::clone(&link2),
-            stream_cancel_2.clone(),
+            link2.cancel.clone(),
             sr_room.clone(),
             sr_entry_2,
             "00000000000000000001".to_string(),
             Some(g2),
         );
-        rebootstrap_hit_rx.wait_for(|v| *v).await.unwrap();
-        let g3 = match sync_port.remote_room_connection_sync_status(&ws, &sr_room) {
+        wait_flag(&mut rebootstrap_hit_rx, "410 rebootstrap").await;
+        let g3 = match h
+            .sync_port
+            .remote_room_connection_sync_status(&ws, &sr_room)
+        {
             Ok(RemoteRoomConnectionSyncStatus::Syncing { generation }) => {
                 assert!(generation > g2);
                 generation
@@ -675,23 +784,147 @@ mod tests {
         };
 
         assert!(allow_rebootstrap_tx.send(true).is_ok());
-        loop {
-            let (room, status) = room_ev_rx.recv().await.unwrap();
-            if room == sr_room
-                && matches!(status, RemoteRoomConnectionSyncStatus::Synced { generation } if generation == g3)
-            {
-                break;
-            }
-        }
+        let synced_3 = recv_room_status(&mut h.room_ev_rx, &sr_room, |s| {
+            matches!(s, RemoteRoomConnectionSyncStatus::Synced { generation } if *generation == g3)
+        })
+        .await;
+        assert_eq!(
+            synced_3,
+            RemoteRoomConnectionSyncStatus::Synced { generation: g3 }
+        );
 
         // 5. Offline/workspace removal invalidates readiness cleanly.
-        coord.remove_workspace("ws_s");
+        h.coord.remove_workspace("ws_s");
+        tokio::time::timeout(TEST_TIMEOUT, link2.wait_closed())
+            .await
+            .expect("link2 wait_closed timeout");
         assert_eq!(
-            sync_port.remote_room_connection_sync_status(&ws, &sr_room),
+            h.sync_port
+                .remote_room_connection_sync_status(&ws, &sr_room),
             Ok(RemoteRoomConnectionSyncStatus::Unmanaged)
         );
 
-        root_cancel.cancel();
+        h.root_cancel.cancel();
+        gw_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auth_revocation_invalidates_active_room_sync_status_without_remove_workspace() {
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_origin = format!("http://{gw_addr}");
+
+        let (close_sr_tx, close_sr_rx) = tokio::sync::watch::channel(false);
+        let gw_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = gw_listener.accept().await else {
+                    break;
+                };
+                let mut hold_sr = close_sr_rx.clone();
+                tokio::spawn(async move {
+                    let Some((mut sock, target)) = read_http_target(stream).await else {
+                        return;
+                    };
+                    if target.contains("/api/loro-streams/token") || target.contains("sched-rev") {
+                        drop(
+                            sock.write_all(
+                                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await,
+                        );
+                        drop(sock.flush().await);
+                        return;
+                    }
+                    if target.contains("ws_rev%3Asr") && target.contains("live=sse") {
+                        let frame = "event: control\ndata: {\"streamNextOffset\":\"00000000000000000001\",\"upToDate\":true}\n\n";
+                        send_sse_control_frame(&mut sock, frame, None, Some(&mut hold_sr)).await;
+                    }
+                });
+            }
+        });
+
+        let mut h = setup_coordinator(&gw_origin);
+        let ws = WorkspaceId("ws_rev".to_string());
+        let sr_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: "ws_rev:sr".to_string(),
+        };
+        let doc_room = DataPlaneRoom::Doc {
+            doc_id: "schedule-sched-rev".to_string(),
+        };
+
+        let link_rev = h
+            .coord
+            .get_or_create_workspace_link("ws_rev", synth_snap(1, &gw_origin));
+        let (_, sr_entry) = h
+            .coord
+            .mark_room_dirty("ws_rev", &sr_room)
+            .expect(":sr dirty");
+        let (_, doc_entry) = h
+            .coord
+            .mark_room_dirty("ws_rev", &doc_room)
+            .expect("sched-rev dirty");
+
+        let g_sr = h
+            .coord
+            .start_remote_room_sync_generation(&link_rev, "ws_rev", &sr_room)
+            .unwrap();
+        h.coord.spawn_crdt_sse_loop_with_sync_gate(
+            Arc::clone(&link_rev),
+            link_rev.cancel.clone(),
+            sr_room.clone(),
+            sr_entry,
+            "00000000000000000000".to_string(),
+            Some(g_sr),
+        );
+        let sr_synced = recv_room_status(&mut h.room_ev_rx, &sr_room, |s| {
+            matches!(s, RemoteRoomConnectionSyncStatus::Synced { .. })
+        })
+        .await;
+        assert_eq!(
+            sr_synced,
+            RemoteRoomConnectionSyncStatus::Synced { generation: g_sr }
+        );
+
+        // Trigger HTTP 401 revocation on sibling room without calling remove_workspace.
+        let g_doc = h
+            .coord
+            .start_remote_room_sync_generation(&link_rev, "ws_rev", &doc_room)
+            .unwrap();
+        h.coord.spawn_crdt_sse_loop_with_sync_gate(
+            Arc::clone(&link_rev),
+            link_rev.cancel.clone(),
+            doc_room.clone(),
+            doc_entry,
+            "00000000000000000000".to_string(),
+            Some(g_doc),
+        );
+
+        tokio::time::timeout(TEST_TIMEOUT, link_rev.wait_closed())
+            .await
+            .expect("revoked link wait_closed timeout");
+        assert!(close_sr_tx.send(true).is_ok());
+        assert!(link_rev.auth.is_revoked());
+
+        let sr_invalidated = recv_room_status(&mut h.room_ev_rx, &sr_room, |s| {
+            matches!(s, RemoteRoomConnectionSyncStatus::Syncing { generation } if *generation > g_sr)
+        })
+        .await;
+        assert_eq!(
+            h.sync_port
+                .remote_room_connection_sync_status(&ws, &sr_room),
+            Ok(sr_invalidated)
+        );
+        assert!(
+            !h.sync_port
+                .mark_remote_room_connection_synced(&ws, &sr_room, g_sr)
+                .unwrap()
+        );
+        assert!(matches!(
+            h.sync_port.remote_room_connection_sync_status(&ws, &doc_room),
+            Ok(RemoteRoomConnectionSyncStatus::Syncing { generation }) if generation > g_doc
+        ));
+
+        h.root_cancel.cancel();
         gw_task.abort();
     }
 }
