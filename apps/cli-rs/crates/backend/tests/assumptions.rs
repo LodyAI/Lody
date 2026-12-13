@@ -2700,7 +2700,7 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
     );
 
     // Emit Frame 2 with `upToDate: true` on the same SSE connections -> same generations become Synced.
-    drop(allow_up_to_date_tx.send(true));
+    assert!(allow_up_to_date_tx.send(true).is_ok());
     let mut sr_synced = false;
     let mut doc_synced = false;
     while !sr_synced || !doc_synced {
@@ -2722,7 +2722,7 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
         }
     }
 
-    drop(close_sse_tx.send(true));
+    let _closed = close_sse_tx.send(true).is_ok();
     handle.shutdown();
     api_server.abort();
     gw_server.abort();
