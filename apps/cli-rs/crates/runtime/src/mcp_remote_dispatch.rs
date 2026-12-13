@@ -35,7 +35,9 @@ enum HeldWatchGeneration {
 struct HeldRemoteWatch {
     workspace_id: WorkspaceId,
     target_sid: String,
-    sink_ptr: usize,
+    /// The sink the observer was retained on. A `Weak` keeps the allocation alive, so a
+    /// replacement sink can never reuse its address and be mistaken for it.
+    sink: std::sync::Weak<dyn DataPlanePushSink>,
     generation: HeldWatchGeneration,
 }
 
@@ -1272,8 +1274,7 @@ impl DaemonRuntime {
         let Some(sink) = self.push_sink_slot.read().clone() else {
             return;
         };
-        let current_sink_ptr = Arc::as_ptr(&sink).cast::<()>() as usize;
-        if entry.sink_ptr != current_sink_ptr {
+        if !std::sync::Weak::ptr_eq(&entry.sink, &Arc::downgrade(&sink)) {
             return;
         }
         let room = DataPlaneRoom::Doc {
@@ -1311,8 +1312,7 @@ impl DaemonRuntime {
         let Some(sink) = self.push_sink_slot.read().clone() else {
             return false;
         };
-        let current_sink_ptr = Arc::as_ptr(&sink).cast::<()>() as usize;
-        if entry.sink_ptr != current_sink_ptr {
+        if !std::sync::Weak::ptr_eq(&entry.sink, &Arc::downgrade(&sink)) {
             return false;
         }
         match entry.generation {
@@ -1357,13 +1357,13 @@ impl DaemonRuntime {
         let room = DataPlaneRoom::Doc {
             doc_id: format!("session-{target_sid}"),
         };
-        let sink_ptr = Arc::as_ptr(&sink).cast::<()>() as usize;
+        let sink_ref = Arc::downgrade(&sink);
         let gen_before = sink.room_observer_generation(&workspace_id.0, &room);
         let key = (requester_session_id.to_string(), operation_id.to_string());
         let already_live = {
             let held = self.remote_retry_state.held_session_watches.lock();
             held.get(&key).is_some_and(|existing| {
-                existing.sink_ptr == sink_ptr
+                std::sync::Weak::ptr_eq(&existing.sink, &sink_ref)
                     && match (existing.generation, gen_before) {
                         (HeldWatchGeneration::Unsupported, RoomObserverGeneration::Unsupported) => {
                             true
@@ -1395,7 +1395,7 @@ impl DaemonRuntime {
             HeldRemoteWatch {
                 workspace_id: workspace_id.clone(),
                 target_sid: target_sid.to_string(),
-                sink_ptr,
+                sink: sink_ref,
                 generation: recorded_gen,
             },
         );
@@ -2479,6 +2479,13 @@ mod tests {
         assert!(coord.subscribe_and_register_inflight(key).is_some());
     }
 
+    struct NoopSink;
+
+    impl DataPlanePushSink for NoopSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
     #[test]
     fn deadline_reaper_guard_disarm_and_drop_preserve_newer_owner() {
         let coord = Arc::new(RemoteRetryCoordinator::default());
@@ -2486,7 +2493,7 @@ mod tests {
         let watch = HeldRemoteWatch {
             workspace_id: WorkspaceId("ws-test".to_string()),
             target_sid: "sess-target-1".to_string(),
-            sink_ptr: 1,
+            sink: std::sync::Weak::<NoopSink>::new(),
             generation: HeldWatchGeneration::Unsupported,
         };
 
