@@ -214,18 +214,31 @@ fn non_empty_trimmed_str(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TargetEvaluationContext<'a> {
+    pub(super) item: &'a OperationItemRecord,
+    pub(super) user_turn_id: &'a str,
+    pub(super) entries: &'a [Value],
+    pub(super) meta: Option<&'a LoroMetaSessionInfo>,
+    pub(super) raw_meta: Option<&'a Map<String, Value>>,
+    pub(super) is_roost: bool,
+    pub(super) is_remote_target: bool,
+    pub(super) on_startup: bool,
+}
+
 /// TS `isTargetInputDurable` (`coordinator-workflow.ts:724-755`), hardened for remote dispatch:
 /// caller-prewritten `latestUserMsgId` and `status: "pending"` prove only local Loro writes, never
 /// remote push durability. Unconfirmed remote operations require target-side execution evidence
 /// (`processingUserMsgId`, `lastHandledUserMsgId`, non-pending progression, or terminal reply).
-fn is_target_input_durable(
-    meta: Option<&LoroMetaSessionInfo>,
-    raw_meta: Option<&Map<String, Value>>,
-    user_entry: Option<&Value>,
-    user_turn_id: &str,
-    entries: &[Value],
-    is_remote_target: bool,
-) -> bool {
+fn is_target_input_durable(ctx: &TargetEvaluationContext<'_>, user_entry: Option<&Value>) -> bool {
+    let TargetEvaluationContext {
+        meta,
+        raw_meta,
+        user_turn_id,
+        entries,
+        is_remote_target,
+        ..
+    } = *ctx;
     if meta.is_none() && raw_meta.is_none() {
         return false;
     }
@@ -283,15 +296,18 @@ pub(super) struct TargetEvaluationOutcome {
 /// - Steer handoff (`:400-414`): if no successor assistant row exists yet, only missing/processing/
 ///   `pending_apply` keeps waiting; `pending`/terminal steer leaves the prior assistant standing.
 pub(super) fn evaluate_target_settlement(
-    item: &OperationItemRecord,
-    user_turn_id: &str,
-    entries: &[Value],
-    meta: Option<&LoroMetaSessionInfo>,
-    raw_meta: Option<&Map<String, Value>>,
-    is_roost: bool,
-    is_remote_target: bool,
-    on_startup: bool,
+    ctx: &TargetEvaluationContext<'_>,
 ) -> TargetEvaluationOutcome {
+    let TargetEvaluationContext {
+        item,
+        user_turn_id,
+        entries,
+        meta,
+        raw_meta,
+        is_roost,
+        on_startup,
+        ..
+    } = *ctx;
     let is_archived = raw_meta
         .and_then(|m| m.get("isArchived"))
         .and_then(Value::as_bool)
@@ -304,14 +320,7 @@ pub(super) fn evaluate_target_settlement(
 
     let mut promoted_input_durable = false;
     if !item.input_durable {
-        if is_target_input_durable(
-            meta,
-            raw_meta,
-            user_entry,
-            user_turn_id,
-            entries,
-            is_remote_target,
-        ) {
+        if is_target_input_durable(ctx, user_entry) {
             promoted_input_durable = true;
         } else {
             if roost_unknown {
@@ -571,16 +580,16 @@ impl DaemonRuntime {
             .as_deref()
             .is_none_or(|mid| mid != self.deps.machine_id.0);
 
-        let outcome = evaluate_target_settlement(
+        let outcome = evaluate_target_settlement(&TargetEvaluationContext {
             item,
             user_turn_id,
-            &entries,
-            meta.as_ref(),
-            raw_meta.as_ref(),
+            entries: &entries,
+            meta: meta.as_ref(),
+            raw_meta: raw_meta.as_ref(),
             is_roost,
             is_remote_target,
             on_startup,
-        );
+        });
 
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
         let mut promoted_op = None;
@@ -689,6 +698,24 @@ mod tests {
         }
     }
 
+    fn eval_ctx<'a>(
+        item: &'a OperationItemRecord,
+        entries: &'a [Value],
+        meta: Option<&'a LoroMetaSessionInfo>,
+        is_remote_target: bool,
+    ) -> TargetEvaluationContext<'a> {
+        TargetEvaluationContext {
+            item,
+            user_turn_id: "turn-1",
+            entries,
+            meta,
+            raw_meta: None,
+            is_roost: false,
+            is_remote_target,
+            on_startup: false,
+        }
+    }
+
     #[test]
     fn raw_assistant_without_or_conflicting_user_turn_id_is_rejected_against_positive_control() {
         let meta = test_meta("child-1", "m-1");
@@ -701,16 +728,9 @@ mod tests {
             "endedAt": 1_770_000_002_000i64,
             "text": "should not match by id prefix",
         });
-        let out_missing = evaluate_target_settlement(
-            &item,
-            "turn-1",
-            &[missing_user_turn_id],
-            Some(&meta),
-            None,
-            false,
-            false,
-            false,
-        );
+        let missing_entries = [missing_user_turn_id];
+        let out_missing =
+            evaluate_target_settlement(&eval_ctx(&item, &missing_entries, Some(&meta), false));
         assert!(out_missing.settlement.is_none());
 
         let conflicting_user_turn_id = json!({
@@ -721,16 +741,9 @@ mod tests {
             "endedAt": 1_770_000_002_000i64,
             "text": "should not match wrong turn",
         });
-        let out_conflict = evaluate_target_settlement(
-            &item,
-            "turn-1",
-            &[conflicting_user_turn_id],
-            Some(&meta),
-            None,
-            false,
-            false,
-            false,
-        );
+        let conflict_entries = [conflicting_user_turn_id];
+        let out_conflict =
+            evaluate_target_settlement(&eval_ctx(&item, &conflict_entries, Some(&meta), false));
         assert!(out_conflict.settlement.is_none());
 
         let matching_control = json!({
@@ -741,16 +754,9 @@ mod tests {
             "endedAt": 1_770_000_002_000i64,
             "text": "matched reply",
         });
-        let out_matched = evaluate_target_settlement(
-            &item,
-            "turn-1",
-            &[matching_control],
-            Some(&meta),
-            None,
-            false,
-            false,
-            false,
-        );
+        let matched_entries = [matching_control];
+        let out_matched =
+            evaluate_target_settlement(&eval_ctx(&item, &matched_entries, Some(&meta), false));
         let settled = out_matched.settlement.expect("matching control settles");
         assert_eq!(settled.status, OperationItemStatus::Succeeded);
         assert_eq!(
@@ -764,40 +770,32 @@ mod tests {
     fn non_durable_input_distinguishes_local_from_remote_prewritten_state() {
         let mut meta = test_meta("child-1", "m-remote");
         meta.latest_user_msg_id = Some("turn-1".to_string());
-        let prewritten_pending_user = json!({
+        let prewritten_pending_user = [json!({
             "role": "user",
             "id": "turn-1",
             "status": "pending",
             "text": "hi",
-        });
+        })];
 
         // Unconfirmed remote standalone must NOT promote or settle from caller prewritten state.
         let remote_sa = test_item(false, true);
-        let remote_out = evaluate_target_settlement(
+        let remote_out = evaluate_target_settlement(&eval_ctx(
             &remote_sa,
-            "turn-1",
-            std::slice::from_ref(&prewritten_pending_user),
+            &prewritten_pending_user,
             Some(&meta),
-            None,
-            false,
             true,
-            false,
-        );
+        ));
         assert!(!remote_out.promoted_input_durable);
         assert!(remote_out.settlement.is_none());
 
         // Local target with metadata + latestUserMsgId promotes and settles normally.
         meta.machine_id = "m-local".to_string();
-        let local_out = evaluate_target_settlement(
+        let local_out = evaluate_target_settlement(&eval_ctx(
             &remote_sa,
-            "turn-1",
-            &[prewritten_pending_user],
+            &prewritten_pending_user,
             Some(&meta),
-            None,
             false,
-            false,
-            false,
-        );
+        ));
         assert!(local_out.promoted_input_durable);
         let local_settled = local_out.settlement.expect("local standalone settles");
         assert_eq!(local_settled.status, OperationItemStatus::Succeeded);
@@ -807,37 +805,20 @@ mod tests {
     #[test]
     fn non_durable_input_requires_meta_and_user_turn_before_settling() {
         let item = test_item(false, true);
-        let handled_user = json!({
+        let handled_user = [json!({
             "role": "user",
             "id": "turn-1",
             "status": "handled",
             "text": "hi",
-        });
+        })];
 
-        let without_meta = evaluate_target_settlement(
-            &item,
-            "turn-1",
-            std::slice::from_ref(&handled_user),
-            None,
-            None,
-            false,
-            false,
-            false,
-        );
+        let without_meta = evaluate_target_settlement(&eval_ctx(&item, &handled_user, None, false));
         assert!(!without_meta.promoted_input_durable);
         assert!(without_meta.settlement.is_none());
 
         let meta = test_meta("child-1", "m-1");
-        let with_meta = evaluate_target_settlement(
-            &item,
-            "turn-1",
-            &[handled_user],
-            Some(&meta),
-            None,
-            false,
-            false,
-            false,
-        );
+        let with_meta =
+            evaluate_target_settlement(&eval_ctx(&item, &handled_user, Some(&meta), false));
         assert!(with_meta.promoted_input_durable);
         let settled = with_meta.settlement.expect("standalone durable settles");
         assert_eq!(settled.status, OperationItemStatus::Succeeded);
