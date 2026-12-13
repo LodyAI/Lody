@@ -1,6 +1,10 @@
+use crate::acp_resume_handover::{
+    DEFAULT_HISTORY_SYNC_TIMEOUT, PrepareAgentSpawnArgs, ResumeHandoverPlan,
+    commit_resume_handover_notice, run_cancellable_prepare_agent_spawn,
+};
 use crate::actor::extract_auto_resolve_at_ms;
 use crate::agent_switch_handover::{
-    AgentSwitchHandoverPlan, commit_agent_switch_notice, prepare_agent_switch_handover,
+    AgentSwitchHandoverPlan, commit_agent_switch_notice, prepare_agent_switch_handover_or_fail,
 };
 use crate::finalize_runner::{
     FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
@@ -8,12 +12,12 @@ use crate::finalize_runner::{
 };
 use crate::kernel_action_exec::{
     DispatchPromptOutcome, DrainActiveGuard, IdlePumpHandle, LoroActionStep, LoroPendingExit,
-    LoroTurnLoopExit, RunningAcpEventStep, SessionSlot, TaggedAcpEvent, WarmAgentSpawnRequest,
+    LoroTurnLoopExit, RunningAcpEventStep, SessionSlot, TaggedAcpEvent,
     build_live_status_from_slot, cancel_pending_permissions_for_settling, compute_pending_exit,
     dispatch_loro_prompt_to_port, dp_lookup_owned_session_meta, dp_read_pending_turns,
     dp_read_session_control, drain_loro_acp_turn, execute_or_classify_loro_action,
     forward_loro_permission_reply, is_turn_scoped_acp_event, map_idle_acp_event_to_kernel,
-    spawn_and_install_warm_agent, translate_running_acp_event,
+    translate_running_acp_event,
 };
 use crate::loro_cancel::{
     CancelOutcome, DocCancelResolution, PostCancelArgs, SeenCancelMarkerMap, SlotCancelCtx,
@@ -81,6 +85,7 @@ pub(crate) struct LoroSessionRunner {
     data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
+    history_sync_timeout: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
     slots: Arc<Mutex<SessionSlotMap>>,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
@@ -116,6 +121,7 @@ impl LoroSessionRunner {
             data_dir: None,
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
+            history_sync_timeout: Arc::new(RwLock::new(DEFAULT_HISTORY_SYNC_TIMEOUT)),
             cancel_drain_timeout,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
             known_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
@@ -161,6 +167,23 @@ impl LoroSessionRunner {
         let map = self.slots.lock();
         for slot in map.values() {
             slot.lock().state.permission_timeout_ms = timeout_ms;
+        }
+    }
+
+    pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
+        *self.history_sync_timeout.write() = timeout;
+    }
+
+    fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        if let Some(slot) = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()
+        {
+            slot.lock()
+                .history_sync_tx
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
         }
     }
 
@@ -1185,6 +1208,7 @@ impl LoroSessionRunner {
                     if needs_check {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
+                    self.wake_history_sync_slot(&workspace_id, &info.session_id);
                 }
             }
             DataPlaneRoom::Doc { doc_id } => {
@@ -1192,6 +1216,7 @@ impl LoroSessionRunner {
                 else {
                     return;
                 };
+                self.wake_history_sync_slot(&workspace_id, &session_id);
                 if let Ok(Some(meta)) = dp_read_session_meta_entry(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
@@ -1615,8 +1640,9 @@ impl LoroSessionRunner {
         }
         let switching_agent = is_switching_agent_config(meta, &turn, &cfg);
         let started_iso = self.deps.clock.now_iso_utc();
-        let handover = match prepare_agent_switch_handover(
+        let Some(handover) = prepare_agent_switch_handover_or_fail(
             &self.data_plane,
+            &self.deps.clock,
             &self.deps.machine_id.0,
             workspace_id,
             session_id,
@@ -1624,24 +1650,15 @@ impl LoroSessionRunner {
             meta,
             &cfg,
             &turn_id,
+            &assistant_id,
             &started_iso,
             switching_agent,
+            &sink,
+            slot,
         )
         .await
-        {
-            Ok(plan) => plan,
-            Err(err) => {
-                finish_loro_simple_failure(
-                    &sink,
-                    &self.deps.clock,
-                    &turn_id,
-                    &assistant_id,
-                    &err.to_string(),
-                )
-                .await;
-                slot.lock().resolve_cancel_waiters();
-                return;
-            }
+        else {
+            return;
         };
 
         let external_mcp_mounts = if workspace_encrypted && !turn.mcp_server_ids.is_empty() {
@@ -1773,6 +1790,7 @@ impl LoroSessionRunner {
         sink: &LoroHistorySink,
         mut actions: VecDeque<KernelAction>,
     ) {
+        let mut active_resume_handover: Option<ResumeHandoverPlan> = None;
         'turn_exec: loop {
             let mut active_gen: Option<Generation> = None;
             let mut active_events_rx: Option<
@@ -1796,59 +1814,36 @@ impl LoroSessionRunner {
                         if self.shutdown_token.is_cancelled() {
                             return;
                         }
-                        let turn_cancel = slot.lock().turn_cancel.clone();
-                        let shutdown_token = self.shutdown_token.clone();
-                        let runner_clone = self.clone();
-                        let ws_owned = workspace_id.clone();
-                        let sid_owned = session_id.to_string();
-                        let cfg_owned = cfg.clone();
-                        let cwd_owned = cwd.to_path_buf();
-                        let fp_owned = fingerprint.to_string();
-                        let external_mcp_mounts = external_mcp_mounts.to_vec();
-                        let mcp_selection_digest = mcp_selection_digest.to_owned();
-                        let resume_owned = (!switching_agent)
-                            .then(|| meta.acp_session_id.clone())
-                            .flatten();
-                        let slot_owned = Arc::clone(slot);
-                        let mut spawn_task = tokio::spawn(async move {
-                            spawn_and_install_warm_agent(WarmAgentSpawnRequest {
-                                deps: &runner_clone.deps,
-                                mcp_endpoint: &runner_clone.mcp_endpoint,
-                                mcp_stdio_mount_builder: runner_clone
-                                    .mcp_stdio_mount_builder
-                                    .as_ref(),
-                                warm_agent_seq: &runner_clone.warm_agent_seq,
-                                shutdown_token: &runner_clone.shutdown_token,
-                                workspace_id: &ws_owned,
-                                session_id: &sid_owned,
-                                cfg: &cfg_owned,
-                                cwd: &cwd_owned,
-                                fingerprint: &fp_owned,
-                                external_mcp_mounts: &external_mcp_mounts,
-                                mcp_selection_digest: &mcp_selection_digest,
-                                resume_session_id: resume_owned.as_deref(),
+                        let history_sync_timeout = *self.history_sync_timeout.read();
+                        let Some(spawn_res) =
+                            run_cancellable_prepare_agent_spawn(PrepareAgentSpawnArgs {
+                                deps: Arc::clone(&self.deps),
+                                data_plane: Arc::clone(&self.data_plane),
+                                mcp_endpoint: Arc::clone(&self.mcp_endpoint),
+                                mcp_stdio_mount_builder: self.mcp_stdio_mount_builder.clone(),
+                                warm_agent_seq: Arc::clone(&self.warm_agent_seq),
+                                shutdown_token: self.shutdown_token.clone(),
+                                history_sync_timeout,
+                                workspace_id: workspace_id.clone(),
+                                session_id: session_id.to_string(),
+                                cfg: cfg.clone(),
+                                meta: meta.clone(),
+                                turn_id: turn_id.to_string(),
+                                switching_agent,
+                                cwd: cwd.to_path_buf(),
+                                fingerprint: fingerprint.to_string(),
+                                external_mcp_mounts: external_mcp_mounts.to_vec(),
+                                mcp_selection_digest: mcp_selection_digest.to_owned(),
                                 generation,
-                                slot: &slot_owned,
+                                slot: Arc::clone(slot),
+                                sink: sink.clone(),
                             })
                             .await
-                        });
-                        let spawn_res = tokio::select! {
-                            biased;
-                            _ = turn_cancel.cancelled() => {
-                                return;
-                            }
-                            _ = shutdown_token.cancelled() => {
-                                return;
-                            }
-                            res = &mut spawn_task => {
-                                match res {
-                                    Ok(inner) => inner,
-                                    Err(err) => Err(err.to_string()),
-                                }
-                            }
+                        else {
+                            return;
                         };
                         match spawn_res {
-                            Ok(handle) => {
+                            Ok(outcome) => {
                                 let still_preparing = matches!(
                                     &slot.lock().state.phase,
                                     SessionPhase::Preparing { generation: g, .. } if *g == generation
@@ -1856,6 +1851,7 @@ impl LoroSessionRunner {
                                 if !still_preparing {
                                     self.drop_warm_agent(slot).await;
                                 } else {
+                                    active_resume_handover = outcome.resume_handover;
                                     active_events_rx =
                                         slot.lock().warm.as_ref().map(|w| Arc::clone(&w.events_rx));
                                     actions.extend(self.step_slot(
@@ -1863,7 +1859,7 @@ impl LoroSessionRunner {
                                         session_id,
                                         KernelEvent::AgentPrepared {
                                             generation,
-                                            agent: handle,
+                                            agent: outcome.handle,
                                         },
                                         "agent_prepared",
                                     ));
@@ -1950,6 +1946,8 @@ impl LoroSessionRunner {
                         .await;
                         if switching_agent {
                             commit_agent_switch_notice(sink, turn_id, handover).await;
+                        } else if let Some(resume_plan) = active_resume_handover.as_ref() {
+                            commit_resume_handover_notice(sink, turn_id, Some(resume_plan)).await;
                         }
                     }
                     LoroActionStep::StartAgentPrompt { generation } => {
@@ -1966,6 +1964,13 @@ impl LoroSessionRunner {
                             ));
                             continue;
                         };
+                        let active_replay = handover
+                            .and_then(|h| h.replay_prompt_text.as_deref())
+                            .or_else(|| {
+                                active_resume_handover
+                                    .as_ref()
+                                    .map(|r| r.replay_prompt_text.as_str())
+                            });
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
@@ -1975,7 +1980,7 @@ impl LoroSessionRunner {
                             slot,
                             generation,
                             workspace_encrypted,
-                            handover.and_then(|h| h.replay_prompt_text.as_deref()),
+                            active_replay,
                         )
                         .await
                         {

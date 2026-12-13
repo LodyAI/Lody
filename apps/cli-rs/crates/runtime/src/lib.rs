@@ -2,6 +2,7 @@
 #![deny(clippy::await_holding_lock)]
 
 mod acp_helpers;
+mod acp_resume_handover;
 pub mod actor;
 mod agent_switch_handover;
 mod attachments;
@@ -285,6 +286,12 @@ impl DaemonRuntime {
             runner.set_permission_timeout(timeout);
         }
         self
+    }
+
+    pub fn set_history_sync_timeout(&self, timeout: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_history_sync_timeout(timeout);
+        }
     }
 
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {

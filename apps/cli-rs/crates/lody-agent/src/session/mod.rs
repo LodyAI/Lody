@@ -9,7 +9,7 @@ pub mod rpc;
 use crate::extensions::{AcknowledgedSteerCapability, SteerTransport};
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::ProviderQuirks;
-use handshake::{NegotiateOptions, negotiate, open_session, source_version_hint};
+use handshake::{NegotiateOptions, negotiate, open_session_with_policy, source_version_hint};
 use lody_ports::{
     AcpEventSink, AcpFailure, AcpInboundEvent, AcpPhase, AcpPromptBlock, AcpProtocolVersion,
     AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind, PortResult,
@@ -940,6 +940,25 @@ impl StdioAcpSession {
         handshake_timeout: Duration,
         version_cache: Option<&ProtocolVersionCache>,
     ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_policy(spec, sink, handshake_timeout, version_cache, true)
+    }
+
+    pub fn spawn_strict_resume_with_cache(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+    ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_policy(spec, sink, handshake_timeout, version_cache, false)
+    }
+
+    fn spawn_with_policy(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        allow_resume_fallback: bool,
+    ) -> Result<Self, AcpFailure> {
         let (supervisor, stdout) = ProcessSupervisor::spawn(
             &spec.command,
             &spec.args,
@@ -970,7 +989,13 @@ impl StdioAcpSession {
                     },
                     cache_tuple,
                 )?;
-                let sid = open_session(&rpc, spec, &negotiated, handshake_timeout)?;
+                let sid = open_session_with_policy(
+                    &rpc,
+                    spec,
+                    &negotiated,
+                    handshake_timeout,
+                    allow_resume_fallback,
+                )?;
                 Ok((sid, negotiated))
             })();
 

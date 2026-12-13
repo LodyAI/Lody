@@ -7,9 +7,9 @@
 //! structured `[Tool: ...]` / `[Diff: ...]` evidence, referenced files, and
 //! an idempotent `agent_switched` notice written after switched meta commits.
 
-use crate::session_history_sink::LoroHistorySink;
+use crate::session_history_sink::{LoroHistorySink, finish_loro_simple_failure};
 use lody_ports::{
-    AgentConfigRecord, DataPlaneSyncPort, LoroMetaSessionInfo, PortError, PortErrorKind,
+    AgentConfigRecord, ClockPort, DataPlaneSyncPort, LoroMetaSessionInfo, PortError, PortErrorKind,
     PortResult, WorkspaceId,
 };
 use serde_json::{Value, json};
@@ -358,6 +358,14 @@ fn extract_agent_switch_raw_parts(
                         }
                     }
 
+                    let is_stale_inflight_tool = matches!(
+                        item.get("status").and_then(Value::as_str),
+                        Some("pending" | "in_progress" | "running" | "waiting_permission")
+                    );
+                    if is_stale_inflight_tool {
+                        raw_tool_content_omitted = true;
+                        continue;
+                    }
                     let mut structured_parts = Vec::new();
                     let tool_label = item
                         .get("toolName")
@@ -666,6 +674,27 @@ pub(crate) fn build_agent_switch_replay(
     max_source_messages: usize,
     tool_evidence_max_chars: usize,
 ) -> AgentSwitchReplayResult {
+    build_bounded_replay(
+        entries,
+        session_id,
+        exclude_turn_id,
+        true,
+        max_chars,
+        max_source_messages,
+        tool_evidence_max_chars,
+    )
+}
+
+/// Build bounded replay prompt from raw history entries with configurable exclusion boundary.
+pub(crate) fn build_bounded_replay(
+    entries: &[Value],
+    session_id: Option<&str>,
+    exclude_turn_id: Option<&str>,
+    stop_at_exclude: bool,
+    max_chars: usize,
+    max_source_messages: usize,
+    tool_evidence_max_chars: usize,
+) -> AgentSwitchReplayResult {
     let caps = AgentSwitchCaps::resolve(max_chars, max_source_messages, tool_evidence_max_chars);
     let mut paths = BoundedPathCollector::default();
     let mut anchored_first_user: Option<CapturedEntry> = None;
@@ -677,7 +706,10 @@ pub(crate) fn build_agent_switch_replay(
 
     for entry in entries {
         if is_replay_entry_excluded(entry, exclude_turn_id) {
-            break;
+            if stop_at_exclude {
+                break;
+            }
+            continue;
         }
         let Some((raw_prose, raw_tool, raw_omitted)) =
             extract_agent_switch_raw_parts(entry, &mut paths)
@@ -901,7 +933,7 @@ pub(crate) fn build_agent_switch_replay(
     }
 }
 
-fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
     raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -1045,6 +1077,47 @@ pub(crate) async fn prepare_agent_switch_handover(
         notice_id,
         notice_entry,
     }))
+}
+
+/// Prepare switch handover or record a clean turn failure when preparation fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn prepare_agent_switch_handover_or_fail(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    clock: &Arc<dyn ClockPort>,
+    machine_id: &str,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    is_roost: bool,
+    meta: &LoroMetaSessionInfo,
+    cfg: &AgentConfigRecord,
+    turn_id: &str,
+    assistant_id: &str,
+    now_iso: &str,
+    switching_agent: bool,
+    sink: &LoroHistorySink,
+    slot: &Arc<parking_lot::Mutex<crate::kernel_action_exec::SessionSlot>>,
+) -> Option<Option<AgentSwitchHandoverPlan>> {
+    match prepare_agent_switch_handover(
+        data_plane,
+        machine_id,
+        workspace_id,
+        session_id,
+        is_roost,
+        meta,
+        cfg,
+        turn_id,
+        now_iso,
+        switching_agent,
+    )
+    .await
+    {
+        Ok(plan) => Some(plan),
+        Err(err) => {
+            finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &err.to_string()).await;
+            slot.lock().resolve_cancel_waiters();
+            None
+        }
+    }
 }
 
 /// Commit the `agent_switched` system notice idempotently after switched session meta has committed.
