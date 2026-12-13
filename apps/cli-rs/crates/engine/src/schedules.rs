@@ -112,7 +112,7 @@ impl EngineScheduleRepo {
             .is_some())
     }
 
-    fn is_activation_import_fenced(
+    pub(super) fn is_activation_import_fenced(
         &self,
         workspace_id: &WorkspaceId,
         schedule_id: &str,
