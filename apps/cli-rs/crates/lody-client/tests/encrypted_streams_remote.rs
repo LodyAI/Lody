@@ -1694,7 +1694,9 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
         .to_string();
 
     // Wire TodayManager against peer's unpinned RepoClient + E2EE engine as well.
-    let today_mgr = lody_client::today::TodayManager::new(Arc::clone(&clock) as Arc<dyn ClockPort>);
+    let today_mgr = Arc::new(lody_client::today::TodayManager::new(
+        Arc::clone(&clock) as Arc<dyn ClockPort>
+    ));
     today_mgr.attach_repo_client(
         Arc::clone(peer_engine.repo_client()),
         Some(Arc::clone(&peer_engine) as Arc<dyn ClientE2eeEngine>),
