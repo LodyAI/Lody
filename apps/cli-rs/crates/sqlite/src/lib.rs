@@ -256,10 +256,26 @@ fn recover_interrupted_inbox_batches(conn: &mut Connection) -> PortResult<()> {
                                 WHERE t.batch_id = b.batch_id
                                   AND t.state IN ('pending', 'prepared')
                             )
+                            -- TS `deactivate()` sets `inbox_modes.owner = ''` without clearing ownership;
+                            -- only Rust's own `'lodyd'` fallback batch (matching `batch:<ws>:<sid>:<input>`
+                            -- and non-automatic kind) may recover across a deactivated empty owner.
                             OR EXISTS(
                                 SELECT 1 FROM inbox_modes m
                                 WHERE m.workspace_id = b.workspace_id
-                                  AND m.owner <> b.owner
+                                  AND (
+                                      b.owner = ''
+                                      OR (
+                                          m.owner <> b.owner
+                                          AND NOT (
+                                              m.owner = ''
+                                              AND b.owner = 'lodyd'
+                                              AND b.batch_id = (
+                                                  'batch:' || b.workspace_id || ':' || b.session_id || ':' || b.input_id
+                                              )
+                                              AND b.kind IN ('human', 'task', 'automation')
+                                          )
+                                      )
+                                  )
                             )
                         ) AS uncertain_fenced_or_external
                  FROM inbox_batches b
