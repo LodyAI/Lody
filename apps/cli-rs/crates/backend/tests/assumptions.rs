@@ -3133,14 +3133,8 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             _: &WorkspaceId,
             _: &DataPlaneRoom,
             _: DataPlaneDelta,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn read_loro_meta_session_info(
-            &self,
-            _: &WorkspaceId,
-        ) -> PortResult<Vec<LoroMetaSessionInfo>> {
-            Ok(Vec::new())
+        ) -> PortResult<Option<String>> {
+            Ok(None)
         }
         fn register_local_machine(
             &self,
