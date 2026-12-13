@@ -154,6 +154,7 @@ const [
   convexServerMod,
   loroCrdtMod,
   loroRepoClientMod,
+  loroRepoEngineMod,
   riverrunMod,
   cloudApiMod,
   e2eeCoreProto,
@@ -174,6 +175,7 @@ const [
   importPkg(clientE2eeReq, 'convex/server'),
   importPkg(sharedReq, 'loro-crdt'),
   importPkg(sharedReq, '@loro-dev/loro-repo-client'),
+  importPkg(sharedReq, '@loro-dev/loro-repo-engine'),
   importPkg(sharedReq, '@loro-dev/sqlite-riverrun'),
   importFromTsBaseline('packages/cloud-api/src/index.ts'),
   importFromTsBaseline('packages/e2ee-core/src/protocol/index.ts'),
@@ -191,10 +193,13 @@ const [
   importFromTsBaseline('packages/shared/src/node/native-docs.ts'),
 ]);
 
-const { Context, Effect, Layer, Result } = effectMod;
+const { Context, Effect, Exit, Layer, Result, Scope } = effectMod;
 const { getFunctionName } = convexServerMod;
 const { LoroDoc, LoroList, LoroMap, LoroText } = loroCrdtMod;
 const { META_ROOM } = loroRepoClientMod;
+const { spawnDetachedHost } = loroRepoEngineMod as {
+  spawnDetachedHost: (command: string, args: string[], opts: { env: Record<string, string> }) => number;
+};
 const { startDevServer } = riverrunMod;
 const { api } = cloudApiMod;
 const {
@@ -250,7 +255,7 @@ const {
   nativeLocalIdentities,
   nativePendingWipeMarker,
 } = nativeEncryptedMod;
-const { commitDocUpdates, createDocRoom } = nativeDocsMod;
+const { commitDocUpdates, createDocRoom, createNativeRemoteHistoryPort } = nativeDocsMod;
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex');
 const unhex = (value: string): Uint8Array => new Uint8Array(Buffer.from(value, 'hex'));
@@ -275,6 +280,13 @@ const nativeRepoHostLauncher = () => {
       hookPath,
       hostPath,
     ],
+    spawn: (command: string, args: string[], env: Record<string, string>) => {
+      const pid = spawnDetachedHost(command, args, { env });
+      if (Number.isInteger(pid) && pid > 0) {
+        state.detachedHostPids.add(pid);
+      }
+      return pid;
+    },
   };
 };
 
@@ -454,24 +466,45 @@ interface State {
       gatewayBaseUrl: string;
       expiresIn: number;
     }>;
-    accountApproval: () => Promise<unknown>;
+    accountApproval: () => Promise<{
+      release: () => Promise<void>;
+      device: string;
+      deviceId: string;
+      sign: (row: { possessionEvidence: Uint8Array }) => Promise<unknown>;
+      settle: (record: Uint8Array, refresh?: boolean) => Promise<unknown>;
+      original?: (row: { possessionEvidence: Uint8Array }) => Promise<Uint8Array | null>;
+      checkpoint?: () => Promise<{ headHash: string; length: number; position?: string }>;
+      ingest?: (page: unknown) => Promise<void>;
+      prepareDelivery?: (recipient: string) => Promise<{ id: string; frameHex: string } | null>;
+      access: () => Promise<{ workspaceId: string; credential: string }>;
+      refresh: () => Promise<void>;
+      keyRound: (mode?: 'full' | 'distribute', recipients?: readonly string[]) => Promise<void>;
+      keyDeliveryEvidence: (device: string) => Promise<unknown>;
+    }>;
   } | null;
   accountPairing: {
-    inspectAccountPairing: (code: string) => Promise<{
-      requestId: string;
-      workspaces: { workspaceId: string; name: string }[];
-    } | null>;
+    inspectAccountPairing: (code: string) => unknown;
     approveAccountPairing: (opts: {
       pairingString: string;
       requestId: string;
       workspaceIds: string[];
-    }) => Promise<unknown>;
+    }) => unknown;
   } | null;
+  peerScope: unknown | null;
+  runtimeScope: unknown | null;
+  detachedHostPids: Set<number>;
+  secretBuffers: Uint8Array[];
+  nowMs: number;
+  repoDir: string;
   workspaceId: string;
   genesisHash: string;
+  genesis: unknown | null;
   accountId: string;
   tsDeviceId: string;
   tsSigningPublicKey: string;
+  deviceId: { toBytes(): Uint8Array } | null;
+  signatureSeed: Uint8Array | null;
+  epoch0Key: Uint8Array | null;
   fatalErrors: string[];
   closeAll: (() => Promise<void>) | null;
 }
@@ -482,14 +515,84 @@ const state: State = {
   nativeHandle: null,
   runtime: null,
   accountPairing: null,
+  peerScope: null,
+  runtimeScope: null,
+  detachedHostPids: new Set(),
+  secretBuffers: [],
+  nowMs: 0,
+  repoDir: '',
   workspaceId: '',
   genesisHash: '',
+  genesis: null,
   accountId: '',
   tsDeviceId: '',
   tsSigningPublicKey: '',
+  deviceId: null,
+  signatureSeed: null,
+  epoch0Key: null,
   fatalErrors: [],
   closeAll: null,
 };
+
+async function terminateOwnedDetachedHosts(): Promise<void> {
+  const pids = [...state.detachedHostPids];
+  state.detachedHostPids.clear();
+  for (const pid of pids) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // Ignore ESRCH if the host already exited.
+    }
+  }
+}
+
+function zeroSecretBuffers(): void {
+  for (const buf of state.secretBuffers) {
+    buf.fill(0);
+  }
+  state.secretBuffers.length = 0;
+  state.signatureSeed = null;
+  state.epoch0Key = null;
+}
+
+function registerEarlyCleanup(): void {
+  if (state.closeAll) return;
+  state.closeAll = async () => {
+    const handle = state.nativeHandle;
+    state.nativeHandle = null;
+    handle?.close();
+
+    const conn = state.nativeConn;
+    state.nativeConn = null;
+    await conn?.close().catch(() => {});
+
+    await terminateOwnedDetachedHosts();
+
+    const rt = state.runtime;
+    state.runtime = null;
+    if (rt && state.workspaceId && state.accountId) {
+      await rt.close(state.workspaceId, state.accountId, 'ts-approver').catch(() => {});
+    }
+
+    const rScope = state.runtimeScope;
+    state.runtimeScope = null;
+    if (rScope) {
+      await Effect.runPromise(Scope.close(rScope as never, Exit.void)).catch(() => {});
+    }
+
+    const pScope = state.peerScope;
+    state.peerScope = null;
+    if (pScope) {
+      await Effect.runPromise(Scope.close(pScope as never, Exit.void)).catch(() => {});
+    }
+
+    const srv = state.streamsServer;
+    state.streamsServer = null;
+    await srv?.close().catch(() => {});
+
+    zeroSecretBuffers();
+  };
+}
 
 async function handleInit(params: {
   tempDir: string;
@@ -499,13 +602,32 @@ async function handleInit(params: {
   workspaceId: string;
   workspaceName: string;
   bucketId: string;
+  nowMs: number;
 }) {
-  const { tempDir, convexOrigin, bearerToken, accountId, workspaceId, workspaceName, bucketId } =
-    params;
+  const {
+    tempDir,
+    convexOrigin,
+    bearerToken,
+    accountId,
+    workspaceId,
+    workspaceName,
+    bucketId,
+    nowMs,
+  } = params;
+  if (!Number.isFinite(nowMs) || nowMs <= 0) {
+    throw new Error(`handleInit requires finite positive nowMs, got ${String(nowMs)}`);
+  }
+
+  // Register teardown before allocating any sockets, scopes, or keys so init failures clean up too.
+  registerEarlyCleanup();
+  state.nowMs = nowMs;
+  state.workspaceId = workspaceId;
+  state.accountId = accountId;
 
   const sqliteDir = path.join(tempDir, 'ts-e2ee-sqlite');
   const repoDir = path.join(tempDir, 'ts-native-repo');
   const riverrunDir = path.join(tempDir, 'ts-riverrun');
+  state.repoDir = repoDir;
   await fs.mkdir(sqliteDir, { recursive: true, mode: 0o700 });
   await fs.mkdir(repoDir, { recursive: true, mode: 0o700 });
   await fs.mkdir(riverrunDir, { recursive: true, mode: 0o700 });
@@ -528,16 +650,31 @@ async function handleInit(params: {
   const epoch0Key = randomBytes(32);
   const credentialBytes = randomBytes(32);
   const membershipIdBytes = randomBytes(16);
+  state.secretBuffers.push(
+    signatureSeed,
+    signingPrivate,
+    encryptionPrivate,
+    epoch0Key,
+    credentialBytes
+  );
+  state.signatureSeed = signatureSeed;
+  state.epoch0Key = epoch0Key;
+
+  const peerScope = Effect.runSync(Scope.make());
+  state.peerScope = peerScope;
 
   const userId = Result.getOrThrow(accountUserId(accountId));
   const browserDevice = await Effect.runPromise(
     importBrowserDevice({
       signingPrivate,
       encryptionPrivate,
-    })
+    }).pipe(Scope.provide(peerScope))
   );
-  const ledgerSigner = await Effect.runPromise(openLedgerSigner(signatureSeed, browserDevice));
+  const ledgerSigner = await Effect.runPromise(
+    openLedgerSigner(signatureSeed, browserDevice).pipe(Scope.provide(peerScope))
+  );
   const deviceId = Result.getOrThrow(Bytes.deviceId(ledgerSigner.deviceId));
+  state.deviceId = deviceId;
   const signedGenesis = await Effect.runPromise(
     signGenesisRecord({
       signer: ledgerSigner,
@@ -890,7 +1027,8 @@ async function handleInit(params: {
     )
   );
 
-  const runtimeScope = Effect.runSync(effectMod.Scope.make());
+  const runtimeScope = Effect.runSync(Scope.make());
+  state.runtimeScope = runtimeScope;
   const runtime = await Effect.runPromise(
     makePersonalWorkspaceRuntime({
       accountId,
@@ -902,7 +1040,7 @@ async function handleInit(params: {
       ledgerRecords: () =>
         Effect.sync(() => localRecords.map((record, position) => ({ position, record }))),
       run: (program: unknown) => Effect.runPromise(program as never),
-    }).pipe(effectMod.Scope.provide(runtimeScope))
+    }).pipe(Scope.provide(runtimeScope))
   );
   state.runtime = runtime as State['runtime'];
   await state.runtime!.open(workspaceId, undefined, accountId, 'ts-approver');
@@ -915,7 +1053,53 @@ async function handleInit(params: {
     workspaces: () => [{ workspaceId, name: workspaceName, genesisHash }],
     session: (wsId: string) =>
       wsId === workspaceId
-        ? Effect.tryPromise(() => state.runtime!.accountApproval() as Promise<never>)
+        ? Effect.tryPromise({
+            try: async () => {
+              const approval = await state.runtime!.accountApproval();
+              const promise = <A>(work: () => Promise<A>) =>
+                Effect.tryPromise({ try: work, catch: (cause) => cause });
+              return {
+                binding: {
+                  device: { toBytes: () => unhex(approval.device) },
+                  deviceId: { toBytes: () => unhex(approval.deviceId) },
+                },
+                accountApproval: {
+                  sign: (row: { possessionEvidence: Uint8Array }) =>
+                    promise(() => approval.sign(row)),
+                  settle: (bytes: Uint8Array, refresh?: boolean) =>
+                    promise(() => approval.settle(bytes, refresh)),
+                  ...(approval.original
+                    ? {
+                        original: (row: { possessionEvidence: Uint8Array }) =>
+                          promise(() => approval.original!(row)),
+                      }
+                    : {}),
+                  ...(approval.checkpoint
+                    ? { checkpoint: () => promise(() => approval.checkpoint!()) }
+                    : {}),
+                  ...(approval.ingest
+                    ? {
+                        ingest: (page: unknown) => promise(() => approval.ingest!(page)),
+                      }
+                    : {}),
+                  ...(approval.prepareDelivery
+                    ? {
+                        prepareDelivery: (recipient: string) =>
+                          promise(() => approval.prepareDelivery!(recipient)),
+                      }
+                    : {}),
+                  access: () => promise(() => approval.access()),
+                },
+                refresh: () => promise(() => approval.refresh()),
+                keyRound: (mode?: 'full' | 'distribute', recipients?: readonly string[]) =>
+                  promise(() => approval.keyRound(mode, recipients)),
+                release: () => promise(() => approval.release()),
+                keyDeliveryEvidence: (device: string) =>
+                  promise(() => approval.keyDeliveryEvidence(device)),
+              };
+            },
+            catch: (cause) => cause,
+          })
         : Effect.succeed(null),
     appendRecord: (req: unknown) => Effect.tryPromise(() => pairingPorts.appendRecord(req)),
     historyBatch: (items: unknown) => Effect.tryPromise(() => pairingPorts.historyBatch(items)),
@@ -924,7 +1108,7 @@ async function handleInit(params: {
   });
   state.accountPairing = makeAccountPairing({
     store: makeMemoryAccountPairingStore(),
-    now: () => Date.now(),
+    now: () => state.nowMs,
     account: accountId,
     deviceName: 'TS Creator Device',
     relay: pairingPorts.relay,
@@ -932,7 +1116,38 @@ async function handleInit(params: {
     requesterWorkspaces: () => Effect.succeed([]),
   });
 
-  // Connect TS native repo engine and attach the encrypted workspace backed by @loro-dev/sqlite-riverrun.
+  state.genesis = genesis;
+  state.genesisHash = genesisHash;
+  state.tsDeviceId = tsDeviceId;
+  state.tsSigningPublicKey = tsSigningPublicKey;
+
+  return {
+    workspaceId,
+    genesisHash,
+    memberId: membershipIdHex,
+    userIdHex: hex(userId.toBytes()),
+    tsDeviceId,
+    tsSigningPublicKey,
+    streamsBaseUrl: streamsServer.baseUrl,
+    bucketId,
+    loadedFrom: {
+      tsRoot: TS_ROOT,
+      tsSourceRoot: TS_SOURCE_ROOT,
+      streamsClientVersion,
+      sqliteRiverrunVersion,
+      workspaceModules: resolvedWorkspaceModules,
+      packages: resolvedPackages,
+    },
+  };
+}
+
+async function handleAttachWorkspace() {
+  if (!state.runtime || !state.repoDir || !state.genesis || !state.deviceId || !state.signatureSeed || !state.epoch0Key) {
+    throw new Error('peer not initialized before attach_workspace');
+  }
+  const { workspaceId, genesisHash, genesis, deviceId, signatureSeed, epoch0Key, repoDir, tsSigningPublicKey } = state;
+
+  // Connect TS native repo engine and attach the encrypted workspace AFTER loopback Convex knows streamsBaseUrl.
   const nativeConn = await connectNativeRepo({ launcher: nativeRepoHostLauncher, dataDir: repoDir });
   state.nativeConn = nativeConn;
   const repoClient = nativeConn.client as {
@@ -974,7 +1189,7 @@ async function handleInit(params: {
         deviceId: entry.deviceId.toBytes(),
         publicKey: new Uint8Array(entry.signingPublicKey),
       }));
-      await repoClient.keyringConfigure(workspaceId, genesis.toBytes(), { contentVersion: 1 });
+      await repoClient.keyringConfigure(workspaceId, (genesis as { toBytes(): Uint8Array }).toBytes(), { contentVersion: 1 });
       await repoClient.keyringAdmitDevices(workspaceId, admittedDevices);
       await repoClient.keyringInstallEpoch(workspaceId, 0, epoch0Key);
       await repoClient.keyringSetDeviceSigner(workspaceId, writer, deviceId.toBytes(), p384DeviceKey.pkcs8);
@@ -999,56 +1214,28 @@ async function handleInit(params: {
     throw new Error(`TS native encrypted workspace attach failed: ${state.fatalErrors.join('; ')}`);
   }
   state.nativeHandle = nativeHandle;
-
-  state.workspaceId = workspaceId;
-  state.genesisHash = genesisHash;
-  state.accountId = accountId;
-  state.tsDeviceId = tsDeviceId;
-  state.tsSigningPublicKey = tsSigningPublicKey;
-  state.closeAll = async () => {
-    nativeHandle.close();
-    await nativeConn.close().catch(() => {});
-    await state.runtime?.close(workspaceId, accountId, 'ts-approver').catch(() => {});
-    await streamsServer.close().catch(() => {});
-    signatureSeed.fill(0);
-    signingPrivate.fill(0);
-    encryptionPrivate.fill(0);
-    epoch0Key.fill(0);
-    credentialBytes.fill(0);
-  };
-
-  return {
-    workspaceId,
-    genesisHash,
-    memberId: membershipIdHex,
-    userIdHex: hex(userId.toBytes()),
-    tsDeviceId,
-    tsSigningPublicKey,
-    streamsBaseUrl: streamsServer.baseUrl,
-    bucketId,
-    loadedFrom: {
-      tsRoot: TS_ROOT,
-      tsSourceRoot: TS_SOURCE_ROOT,
-      streamsClientVersion,
-      sqliteRiverrunVersion,
-      workspaceModules: resolvedWorkspaceModules,
-      packages: resolvedPackages,
-    },
-  };
+  return { attached: true };
 }
 
 async function handleApprovePairing(params: { pairingCode: string; workspaceId: string }) {
   if (!state.accountPairing || !state.runtime) throw new Error('peer not initialized');
-  const preview = await state.accountPairing.inspectAccountPairing(params.pairingCode);
+  const preview = (await Effect.runPromise(
+    state.accountPairing.inspectAccountPairing(params.pairingCode) as never
+  )) as {
+    requestId: string;
+    workspaces: { workspaceId: string; name: string }[];
+  } | null;
   if (!preview) throw new Error('inspectAccountPairing returned null');
   if (!preview.workspaces.some((w) => w.workspaceId === params.workspaceId)) {
     throw new Error(`pairing preview missing workspace ${params.workspaceId}`);
   }
-  const approval = await state.accountPairing.approveAccountPairing({
-    pairingString: params.pairingCode,
-    requestId: preview.requestId,
-    workspaceIds: [params.workspaceId],
-  });
+  const approval = await Effect.runPromise(
+    state.accountPairing.approveAccountPairing({
+      pairingString: params.pairingCode,
+      requestId: preview.requestId,
+      workspaceIds: [params.workspaceId],
+    }) as never
+  );
   await state.runtime.refresh(params.workspaceId, { keyMode: 'distribute' });
   await state.nativeHandle?.refresh();
   return {
@@ -1145,6 +1332,73 @@ async function handlePublishDoc(params: {
   };
 }
 
+async function handleVerifyRustWriteback(params: {
+  workspaceId: string;
+  sessionId: string;
+  expectedTitle: string;
+  expectedTurnId: string;
+  expectedPrompt: string;
+}) {
+  if (!state.nativeConn) throw new Error('native connection not initialized');
+  const repoClient = state.nativeConn.client as {
+    flockScan: (
+      ws: string,
+      room: unknown,
+      query?: { prefix?: readonly string[] }
+    ) => Promise<readonly { key: readonly unknown[]; value: unknown; deleted?: boolean }[]>;
+    syncNamespace: (
+      ws: string,
+      remoteId: string
+    ) => Promise<{ blockedRooms: number; pulledFrames: number; pushedFrames: number }>;
+  };
+  const { workspaceId, sessionId, expectedTitle, expectedTurnId, expectedPrompt } = params;
+  const roomId = `session-${sessionId}`;
+
+  const metaReport = await repoClient.syncNamespace(workspaceId, NATIVE_CONTENT_REMOTE_ID);
+  if (state.fatalErrors.length > 0) {
+    throw new Error(`TS native encrypted workspace failed: ${state.fatalErrors.join('; ')}`);
+  }
+  if (metaReport.blockedRooms !== 0) {
+    throw new Error(`TS encrypted writeback meta sync left blockedRooms=${metaReport.blockedRooms}`);
+  }
+
+  const metaEntries = await repoClient.flockScan(workspaceId, META_ROOM, { prefix: ['m', roomId] });
+  const titleEntry = metaEntries.find(
+    (row) => !row.deleted && row.key[0] === 'm' && row.key[1] === roomId && row.key[2] === 'title'
+  );
+  if (!titleEntry || titleEntry.value !== expectedTitle) {
+    throw new Error(
+      `TS decrypted Meta Flock missing Rust writeback title '${expectedTitle}', got: ${JSON.stringify(metaEntries)}`
+    );
+  }
+
+  const historyPort = createNativeRemoteHistoryPort(state.nativeConn.client, workspaceId, roomId);
+  const mqValue = await historyPort.readPath(['mq']);
+  if (!Array.isArray(mqValue)) {
+    throw new Error(`Expected array mq in Rust writeback session doc ${roomId}, got: ${String(mqValue)}`);
+  }
+  const matchedTurn = mqValue.find(
+    (entry: unknown) =>
+      entry &&
+      typeof entry === 'object' &&
+      (entry as { turnId?: unknown }).turnId === expectedTurnId &&
+      (entry as { prompt?: unknown }).prompt === expectedPrompt
+  );
+  if (!matchedTurn) {
+    throw new Error(
+      `TS decrypted LoroDoc missing Rust writeback marker (${expectedTurnId} / ${expectedPrompt}), got: ${JSON.stringify(mqValue)}`
+    );
+  }
+  if (state.fatalErrors.length > 0) {
+    throw new Error(`TS native encrypted workspace failed: ${state.fatalErrors.join('; ')}`);
+  }
+  return {
+    roomId,
+    title: titleEntry.value,
+    matchedTurn,
+  };
+}
+
 let exitPromise: Promise<never> | null = null;
 let closeStarted = false;
 
@@ -1201,12 +1455,17 @@ try {
     try {
       let result: unknown;
       if (req.op === 'init') result = await handleInit(req.params as Parameters<typeof handleInit>[0]);
+      else if (req.op === 'attach_workspace') result = await handleAttachWorkspace();
       else if (req.op === 'approve_pairing')
         result = await handleApprovePairing(req.params as Parameters<typeof handleApprovePairing>[0]);
       else if (req.op === 'verify_ledger')
         result = await handleVerifyLedger(req.params as Parameters<typeof handleVerifyLedger>[0]);
       else if (req.op === 'publish_doc')
         result = await handlePublishDoc(req.params as Parameters<typeof handlePublishDoc>[0]);
+      else if (req.op === 'verify_rust_writeback')
+        result = await handleVerifyRustWriteback(
+          req.params as Parameters<typeof handleVerifyRustWriteback>[0]
+        );
       else if (req.op === 'shutdown') {
         await closePeerResources();
         await new Promise<void>((resolveWrite) => {

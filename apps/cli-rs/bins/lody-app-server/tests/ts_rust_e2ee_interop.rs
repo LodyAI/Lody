@@ -6,7 +6,8 @@ mod connected_interop {
     use lody_backend::{ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver};
     use lody_client::{
         BlindE2eeBackendFactory, ClientCommand, ClientE2eeEngine, ClientHostBridge, ClientReply,
-        ClientStartConfig, KekCustodyPort, LodyClientRuntime, LoroE2eeRuntimeEngine,
+        ClientStartConfig, KekCustodyPort, LodyClientPort, LodyClientRuntime,
+        LoroE2eeRuntimeEngine,
     };
     use lody_core::{
         BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId, ServerProfile,
@@ -14,8 +15,8 @@ mod connected_interop {
     };
     use lody_engine::LoroEngineHub;
     use lody_ports::{
-        CapabilitySet, ClockPort, MachineId, PlatformCapability, PortResult, VirtualClock,
-        WorkspaceDataPlanePort, WorkspaceId, WorkspaceSecurityMode,
+        CapabilitySet, ClockPort, MachineId, PlatformCapability, PortResult, SessionId, TurnId,
+        VirtualClock, WorkspaceDataPlanePort, WorkspaceId, WorkspaceSecurityMode,
     };
     use loro_e2ee::loro_e2ee_core::ProtocolProfile;
     use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::envelope_routing;
@@ -1439,7 +1440,7 @@ mod connected_interop {
 
     fn repo_root_from_manifest() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../..")
+            .join("../../../..")
             .canonicalize()
             .expect("resolve repository root")
     }
@@ -1551,6 +1552,7 @@ mod connected_interop {
                     "workspaceId": workspace_id,
                     "workspaceName": "TS-Rust E2EE Interop",
                     "bucketId": bucket_id,
+                    "nowMs": 1_760_000_000_000u64,
                 }),
             )
             .await?;
@@ -1608,6 +1610,7 @@ mod connected_interop {
             .to_string();
 
         cloud_state.lock().await.streams_base_url = Some(streams_base_url);
+        let _attached = ts_peer.call("attach_workspace", json!({})).await?;
 
         let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
         let profile = ServerProfile {
@@ -2028,6 +2031,71 @@ mod connected_interop {
             history_json.contains("u_ts_1") && history_json.contains(secret_message),
             "Rust must read TS-encrypted document plaintext '{secret_message}', got: {history_json}"
         );
+
+        // 4. Bidirectional encrypted write-back: Rust creates a session & message via
+        // production ClientCommand APIs and pushes over encrypted Streams; TS pulls and decrypts.
+        let rust_session_id = "e2ee-rust-writeback-1";
+        let rust_title = "Rust-to-TS Encrypted Writeback Session";
+        let rust_turn_id = "u_rs_1";
+        let rust_marker = "encrypted-hello-from-rust-peer";
+
+        rust_runtime
+            .execute(ClientCommand::Session {
+                action: "create".to_string(),
+                workspace_id: Some(ws.clone()),
+                session_id: Some(SessionId(rust_session_id.to_string())),
+                payload: json!({ "title": rust_title }),
+            })
+            .await
+            .map_err(|e| format!("rust create session for writeback: {e}"))?;
+
+        rust_runtime
+            .execute(ClientCommand::Message {
+                action: "send_message".to_string(),
+                workspace_id: Some(ws.clone()),
+                session_id: Some(SessionId(rust_session_id.to_string())),
+                turn_id: Some(TurnId(rust_turn_id.to_string())),
+                payload: json!({ "prompt": rust_marker }),
+            })
+            .await
+            .map_err(|e| format!("rust send_message for writeback: {e}"))?;
+
+        let writeback_sync = rust_runtime
+            .execute(ClientCommand::Workspace {
+                action: "sync".to_string(),
+                workspace_id: Some(ws.clone()),
+                payload: json!({}),
+            })
+            .await
+            .map_err(|e| format!("rust sync writeback to encrypted streams: {e}"))?;
+        let ClientReply::Json {
+            data: writeback_sync_json,
+            ..
+        } = writeback_sync
+        else {
+            return Err("expected json reply from writeback workspace sync".to_string());
+        };
+        ensure!(
+            writeback_sync_json["blockedRooms"] == 0,
+            "writeback sync left blockedRooms: {writeback_sync_json}"
+        );
+        ensure!(
+            writeback_sync_json["pushedFrames"].as_u64().unwrap_or(0) >= 1,
+            "writeback sync must push encrypted frames: {writeback_sync_json}"
+        );
+
+        let _ts_verified_writeback = ts_peer
+            .call(
+                "verify_rust_writeback",
+                json!({
+                    "workspaceId": workspace_id,
+                    "sessionId": rust_session_id,
+                    "expectedTitle": rust_title,
+                    "expectedTurnId": rust_turn_id,
+                    "expectedPrompt": rust_marker,
+                }),
+            )
+            .await?;
 
         // Verify loopback content token calls used real distinct per-device credentials.
         let token_calls = cloud_state.lock().await.content_token_calls.clone();
