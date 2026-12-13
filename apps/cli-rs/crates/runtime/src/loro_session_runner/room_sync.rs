@@ -232,7 +232,14 @@ impl LoroSessionRunner {
                                 self.release_foreign_session(&workspace_id, &sid).await;
                             }
                         }
-                        Err(_) => {}
+                        Err(err) => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %workspace_id.0,
+                                session_id = %sid,
+                                error = %err,
+                                "keep local slot while session meta lookup failed"
+                            );
+                        }
                     }
                 }
                 for sid in self.rpc_pending_session_ids_for_workspace(&workspace_id.0) {

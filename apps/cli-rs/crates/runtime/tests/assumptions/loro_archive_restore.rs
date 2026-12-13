@@ -2684,7 +2684,13 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
     )
     .await;
 
-    assert!(!inbox.is_paused(&ws, &sid));
+    assert!(
+        !inbox
+            .paused
+            .lock()
+            .expect("paused")
+            .contains(&(ws.clone(), sid.clone()))
+    );
     assert!(
         !acp_state
             .actions
@@ -2799,7 +2805,13 @@ async fn loro_targeted_cancel_isolates_active_turn_pre_start_and_queue() {
         ],
         "queued t_c3 and same-batch canceled t_c_batch must never reach ACP: {prompts:?}"
     );
-    assert!(!inbox.is_paused(&ws, &sid));
+    assert!(
+        !inbox
+            .paused
+            .lock()
+            .expect("paused")
+            .contains(&(ws.clone(), sid.clone()))
+    );
 
     runtime.shutdown().await;
 }
