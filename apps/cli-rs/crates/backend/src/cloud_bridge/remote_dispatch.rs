@@ -706,7 +706,15 @@ mod tests {
 
         handle.shutdown();
         let (sr1, sr2) = tokio::join!(s1, s2);
-        assert_eq!(sr1.unwrap().unwrap_err().kind, PortErrorKind::Unavailable);
-        assert_eq!(sr2.unwrap().unwrap_err().kind, PortErrorKind::Unavailable);
+        let Err(e1) = sr1.unwrap() else {
+            panic!("waiter 1 should fail with Unavailable on shutdown");
+        };
+        assert_eq!(e1.kind, PortErrorKind::Unavailable);
+        assert_eq!(e1.code, lody_ports::ErrorCode::UpstreamUnavailable);
+        let Err(e2) = sr2.unwrap() else {
+            panic!("waiter 2 should fail with Unavailable on shutdown");
+        };
+        assert_eq!(e2.kind, PortErrorKind::Unavailable);
+        assert_eq!(e2.code, lody_ports::ErrorCode::UpstreamUnavailable);
     }
 }
