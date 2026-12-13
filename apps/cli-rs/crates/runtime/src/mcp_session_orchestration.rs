@@ -5,6 +5,8 @@ use crate::mcp_session_read_helpers::{
 };
 use crate::{DaemonDependencies, DaemonRuntime};
 
+#[path = "mcp_chat_recovery.rs"]
+mod mcp_chat_recovery;
 #[path = "mcp_operation_reconcile.rs"]
 mod mcp_operation_reconcile;
 use lody_app::{
@@ -2172,14 +2174,14 @@ impl DaemonRuntime {
         cfg_obj.insert("agentType".to_string(), json!(agent_type));
         cfg_obj.insert("agentConfigId".to_string(), json!(agent_config_id));
         cfg_obj.insert("chainDepth".to_string(), json!(target_chain_depth));
-        if let Some(m) = mode_id {
+        if let Some(ref m) = mode_id {
             cfg_obj.insert("modeId".to_string(), json!(m));
         }
-        if let Some(m) = model_id {
+        if let Some(ref m) = model_id {
             cfg_obj.insert("modelId".to_string(), json!(m));
         }
-        if let Some(cov) = config_option_values {
-            cfg_obj.insert("configOptionValues".to_string(), cov);
+        if let Some(ref cov) = config_option_values {
+            cfg_obj.insert("configOptionValues".to_string(), cov.clone());
         }
         if let Some(ref ids) = mcp_server_ids {
             cfg_obj.insert("mcpServerIds".to_string(), json!(ids));
@@ -2261,6 +2263,7 @@ impl DaemonRuntime {
             already_delivery_unknown,
             already_progressed,
             entry_status,
+            entry_input_config,
             already_has_user_entry,
             is_latest_user_turn,
         ) = {
@@ -2287,6 +2290,7 @@ impl DaemonRuntime {
             let entry_status = entry
                 .and_then(|e| e.get("status").and_then(Value::as_str))
                 .map(ToOwned::to_owned);
+            let entry_input_config = entry.and_then(|e| e.get("inputConfig")).cloned();
             let is_steer_delivery_kind = entry
                 .and_then(|e| e.get("inputConfig"))
                 .and_then(|cfg| cfg.get("_lodyDeliveryKind"))
@@ -2333,6 +2337,7 @@ impl DaemonRuntime {
                 unknown,
                 progressed,
                 entry_status,
+                entry_input_config,
                 already_has_user_entry,
                 is_latest_user_turn,
             )
@@ -2597,70 +2602,33 @@ impl DaemonRuntime {
                 ));
             }
         } else {
-            let update_meta_activation = || -> PortResult<()> {
-                let mut meta_patch = BTreeMap::new();
-                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
-                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-                data_plane.update_loro_session_meta_fields(
-                    &req.workspace_id,
-                    &target_sid,
-                    &meta_patch,
-                )
-            };
-            let write_res: PortResult<()> = if !already_has_user_entry {
+            let write_res = if !already_has_user_entry {
                 persist_turn_ordinarily(has_ready_mq)
-            } else if is_remote {
-                match entry_status.as_deref() {
-                    Some("pending_apply") => {
-                        match data_plane.mutate_loro_session_doc(
-                            &req.workspace_id,
-                            &target_sid,
-                            is_roost,
-                            &LoroSessionDocMutation::PromotePendingApplyUserTurn {
-                                turn_id: user_turn_id.clone(),
-                            },
-                        ) {
-                            Ok(Some(_)) if !meta_latest_matches && is_latest_user_turn => {
-                                update_meta_activation()
-                            }
-                            Ok(_) => Ok(()),
-                            Err(err) => Err(err),
-                        }
-                    }
-                    Some("pending" | "seen") if !meta_latest_matches && is_latest_user_turn => {
-                        update_meta_activation()
-                    }
-                    _ => Ok(()),
-                }
-            } else if is_roost
-                && (entry_status.as_deref() == Some("pending_apply")
-                    || (matches!(entry_status.as_deref(), Some("pending" | "seen"))
-                        && !meta_latest_matches
-                        && is_latest_user_turn))
-                && let Some(runner) = local_runner_opt
-            {
-                let recovery_turn = lody_ports::LoroPendingUserTurn {
-                    turn_id: user_turn_id.clone(),
-                    user_id: Some(requester_uid.0.clone()),
-                    prompt: prompt.clone(),
-                    input_blocks: Vec::new(),
-                    mcp_server_ids: mcp_server_ids.clone().unwrap_or_default(),
-                    agent_config_id: Some(agent_config_id.clone()),
-                    cli_type: Some(cli_type.clone()),
-                    agent_type: Some(agent_type.clone()),
-                    mode_id: mode_id.clone(),
-                    model_id: model_id.clone(),
-                    config_option_values: BTreeMap::new(),
-                    status: entry_status
-                        .clone()
-                        .unwrap_or_else(|| "pending_apply".to_string()),
-                };
-                runner
-                    .recover_local_pre_acp_steer(&req.workspace_id, &target_sid, &recovery_turn)
-                    .await
             } else {
-                Ok(())
+                self.recover_existing_chat_entry(mcp_chat_recovery::ExistingChatRecoveryParams {
+                    data_plane: &data_plane,
+                    workspace_id: &req.workspace_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    requester_uid: &requester_uid,
+                    prompt: &prompt,
+                    agent_config_id: &agent_config_id,
+                    cli_type: &cli_type,
+                    agent_type: &agent_type,
+                    mode_id: mode_id.as_deref(),
+                    model_id: model_id.as_deref(),
+                    config_option_values: config_option_values.as_ref(),
+                    mcp_server_ids: mcp_server_ids.as_deref(),
+                    entry_input_config: entry_input_config.as_ref(),
+                    entry_status: entry_status.as_deref(),
+                    is_remote,
+                    is_roost,
+                    is_latest_user_turn,
+                    meta_latest_matches,
+                    now_ms,
+                    local_runner_opt,
+                })
+                .await
             };
             if let Err(err) = write_res {
                 let op_err = OperationItemError {

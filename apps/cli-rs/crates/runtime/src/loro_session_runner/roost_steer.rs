@@ -479,16 +479,26 @@ impl LoroSessionRunner {
         match classify_roost_history_steer(&fields, &entries, &resolved_ws, &turn.turn_id) {
             RoostHistorySteerState::PendingApply { .. }
             | RoostHistorySteerState::AlreadyPending => {
-                drop(
-                    self.requeue_roost_undelivered_steer(
+                let outcome = self
+                    .requeue_roost_undelivered_steer(
                         &resolved_ws,
                         session_id,
                         None,
                         turn,
                         "no-active-turn",
                     )
-                    .await?,
-                );
+                    .await?;
+                if outcome.disposition == "promotion-failed" {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        outcome
+                            .error
+                            .unwrap_or_else(|| "pending_apply promotion failed".to_string()),
+                    ));
+                }
+                if outcome.applied || outcome.disposition != "no-active-turn" {
+                    return Ok(());
+                }
                 let is_latest_user = entries
                     .iter()
                     .rev()

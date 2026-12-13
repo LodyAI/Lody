@@ -1212,6 +1212,7 @@ mod cases {
                     input_config: json!({ "prompt": "hello" }),
                     timestamp: "2026-12-13T00:00:00Z".to_string(),
                 },
+                None,
             )
             .expect("append pending_apply");
 
@@ -1223,6 +1224,7 @@ mod cases {
                 &LoroSessionDocMutation::PromotePendingApplyUserTurn {
                     turn_id: "t-pa".to_string(),
                 },
+                None,
             )
             .expect("conditional promote");
             assert_eq!(promoted.as_deref(), Some("promoted"));
@@ -1235,6 +1237,7 @@ mod cases {
                 &LoroSessionDocMutation::PromotePendingApplyUserTurn {
                     turn_id: "t-pa".to_string(),
                 },
+                None,
             )
             .expect("already pending must not rematch");
             assert_eq!(second, None);
@@ -1249,6 +1252,7 @@ mod cases {
                     status: "handled".to_string(),
                     mark_read: true,
                 },
+                None,
             )
             .expect("mark handled");
 
@@ -1260,6 +1264,7 @@ mod cases {
                 &LoroSessionDocMutation::PromotePendingApplyUserTurn {
                     turn_id: "t-pa".to_string(),
                 },
+                None,
             )
             .expect("handled must not regress");
             assert_eq!(after_handled, None);
@@ -1271,6 +1276,31 @@ mod cases {
             };
             assert_eq!(entries.len(), 1);
             assert_eq!(entries[0]["status"], "handled");
+            assert_eq!(entries[0]["read"], true);
         }
+
+        // Duplicate-copy veto in non-Roost Loro history: progressed earlier copy vetoes pending_apply canonical.
+        let (room, doc) = load_session_doc(&hub, &ws, "s-loro-pa-dup").unwrap();
+        let before = doc.oplog_vv();
+        let history = doc.get_list("history");
+        for status in ["processing", "pending_apply"] {
+            let m = history.push_container(LoroMap::new()).unwrap();
+            m.insert("id", "t-dup").unwrap();
+            m.insert("role", "user").unwrap();
+            m.insert("status", status).unwrap();
+        }
+        commit_session_doc_delta(&hub, &ws, &room, &doc, &before).unwrap();
+        let vetoed = mutate_loro_session_doc(
+            &hub,
+            &ws,
+            "s-loro-pa-dup",
+            false,
+            &LoroSessionDocMutation::PromotePendingApplyUserTurn {
+                turn_id: "t-dup".to_string(),
+            },
+            None,
+        )
+        .expect("vetoed promote returns Ok");
+        assert_eq!(vetoed, None);
     }
 }
