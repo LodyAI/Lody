@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod history_query;
+pub mod machine_agent_config;
 pub mod mcp_session_read;
 
 pub use error::{IntoPortError, kernel_error_to_port_error};
@@ -48,6 +49,10 @@ pub use lody_ports::{
     WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceId, WorkspaceSecurityMode,
     encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
     platform_machine_monitor_sample_ms,
+};
+pub use machine_agent_config::{
+    ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
+    parse_machine_agent_config_rpc_params,
 };
 pub use mcp_session_read::{
     DEFAULT_MCP_SESSION_HISTORY_LIMIT, DEFAULT_MCP_SESSION_HISTORY_TOKENS,
@@ -1045,5 +1050,13 @@ pub trait ApplicationService: Send + Sync {
     }
     fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {
         Err(PortError::capability_unavailable("e2eeRemoteRpc"))
+    }
+    fn control_machine_agent_config(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 }
