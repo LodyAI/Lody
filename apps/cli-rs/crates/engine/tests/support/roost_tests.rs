@@ -170,15 +170,20 @@ fn ts_3878436b5_real_fixture_projects_identically_in_rust() {
     let room = canonical_roost_room(&ws, sid).expect("canonical room");
 
     let mut entries = roost_read_raw_entries(&hub_rs, &ws, sid).expect("read imported TS entries");
-    if let Some(first_user) = entries
-        .iter_mut()
-        .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
-    {
-        first_user["status"] = json!("handled");
-        first_user["read"] = json!(true);
-        roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, first_user, true)
-            .expect("rust updates sealed TS user turn via state segment");
-    }
+    let initial_count = entries.len();
+    let first_user_idx = entries
+        .iter()
+        .position(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+        .expect("imported TS history must contain at least one user turn");
+    let first_user_id = entries[first_user_idx]["id"]
+        .as_str()
+        .expect("first TS user turn id")
+        .to_string();
+    entries[first_user_idx]["status"] = json!("handled");
+    entries[first_user_idx]["read"] = json!(true);
+    roost_upsert_raw_entry_with_seal(&hub_rs, &ws, sid, &entries[first_user_idx], true)
+        .expect("rust updates sealed TS user turn via state segment");
+
     let rs_user = json!({
         "id": "u-rs-written-1",
         "role": "user",
@@ -209,6 +214,54 @@ fn ts_3878436b5_real_fixture_projects_identically_in_rust() {
 
     let expected_visible =
         roost_read_raw_entries(&hub_rs, &ws, sid).expect("read expected visible");
+    assert_eq!(
+        expected_visible.len(),
+        initial_count + 2,
+        "Rust writes must append exactly two visible turns"
+    );
+    let projected_first_user = expected_visible
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some(first_user_id.as_str()))
+        .expect("first TS user turn must remain in expectedVisible");
+    assert_eq!(projected_first_user["status"], json!("handled"));
+    assert_eq!(projected_first_user["read"], json!(true));
+
+    let projected_rs_user = expected_visible
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some("u-rs-written-1"))
+        .expect("u-rs-written-1 must be present in expectedVisible");
+    assert_eq!(projected_rs_user["role"], json!("user"));
+    assert_eq!(
+        projected_rs_user["items"][0]["text"],
+        json!("authored by Rust")
+    );
+
+    let projected_rs_asst = expected_visible
+        .iter()
+        .find(|e| e.get("id").and_then(Value::as_str) == Some("a-rs-written-1"))
+        .expect("a-rs-written-1 must be present in expectedVisible");
+    assert_eq!(projected_rs_asst["role"], json!("assistant"));
+    assert_eq!(projected_rs_asst["userTurnId"], json!("u-rs-written-1"));
+    assert_eq!(projected_rs_asst["finished"], json!(true));
+    assert_eq!(
+        projected_rs_asst["items"][0]["text"],
+        json!("streaming done")
+    );
+
+    let projection = read_room_projection(&hub_rs, &ws, &room).expect("read projection seals");
+    let rs_user_proj = projection
+        .visible
+        .iter()
+        .find(|p| entry_business_id(&p.entry) == Some("u-rs-written-1"))
+        .expect("u-rs-written-1 projection");
+    assert!(rs_user_proj.sealed, "u-rs-written-1 must be sealed");
+    let rs_asst_proj = projection
+        .visible
+        .iter()
+        .find(|p| entry_business_id(&p.entry) == Some("a-rs-written-1"))
+        .expect("a-rs-written-1 projection");
+    assert!(rs_asst_proj.sealed, "a-rs-written-1 must be sealed");
+
     let exported_batches_b64 = export_roost_room_batches_b64(&hub_rs, &ws, &room);
     for b64 in &exported_batches_b64 {
         let raw_bytes = STANDARD.decode(b64).expect("decode exported batch");
@@ -227,6 +280,7 @@ fn ts_3878436b5_real_fixture_projects_identically_in_rust() {
         "workspaceId": ws.0,
         "sessionId": sid,
         "streamId": room.id,
+        "firstUserId": first_user_id,
         "batches_b64": exported_batches_b64,
         "expectedVisible": expected_visible,
     });
