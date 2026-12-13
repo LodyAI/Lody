@@ -17,6 +17,13 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+pub(super) fn ts_execution_eligible(
+    row: &TsScheduleRegistryRow,
+    doc: &ParsedTsScheduleDoc,
+    doc_val: &Value,
+) -> bool {
+    ts_schedule_exec::ts_execution_eligible(row, doc, doc_val)
+}
 
 pub(super) const MAX_SCHEDULE_DATE_MS: i64 = 8_640_000_000_000_000;
 
