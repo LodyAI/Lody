@@ -1540,11 +1540,20 @@ async function handleVerifyRustWriteback(params: {
 }) {
   if (!state.nativeConn) throw new Error('native connection not initialized');
   const repoClient = state.nativeConn.client as {
-    flockScan: (
+    flockReadMany: (
       ws: string,
       room: unknown,
-      query?: { prefix?: readonly string[] }
-    ) => Promise<readonly { key: readonly unknown[]; value: unknown; deleted?: boolean }[]>;
+      selectors: readonly (
+        | { kind: 'key'; key: readonly unknown[] }
+        | { kind: 'prefix'; prefix: readonly unknown[] }
+      )[],
+      budget: { maxRows: number; maxBytes: number }
+    ) => Promise<{
+      txId: string;
+      roomTxId: string;
+      results: readonly (readonly { key: readonly unknown[]; deleted: boolean; value: unknown }[])[];
+      readSet: string;
+    }>;
     syncNamespace: (
       ws: string,
       remoteId: string
@@ -1561,31 +1570,53 @@ async function handleVerifyRustWriteback(params: {
     throw new Error(`TS encrypted writeback meta sync left blockedRooms=${metaReport.blockedRooms}`);
   }
 
-  const metaEntries = await repoClient.flockScan(workspaceId, META_ROOM, { prefix: ['m', roomId] });
-  const titleEntry = metaEntries.find(
-    (row) => !row.deleted && row.key[0] === 'm' && row.key[1] === roomId && row.key[2] === 'title'
+  const metaRead = await repoClient.flockReadMany(
+    workspaceId,
+    META_ROOM,
+    [
+      { kind: 'key', key: ['e', roomId] },
+      { kind: 'prefix', prefix: ['m', roomId] },
+    ],
+    { maxRows: 4096, maxBytes: 1024 * 1024 }
   );
-  if (!titleEntry || titleEntry.value !== expectedTitle) {
+  if (!Array.isArray(metaRead.results) || metaRead.results.length !== 2) {
+    throw new Error(`Unexpected Meta Flock readMany results shape for ${roomId}`);
+  }
+  const [existsRows, metaRows] = metaRead.results;
+  const existsEntry = existsRows.find(
+    (row) => row.key.length === 2 && row.key[0] === 'e' && row.key[1] === roomId
+  );
+  if (!existsEntry || existsEntry.deleted || existsEntry.value !== true) {
+    throw new Error(`TS decrypted Meta Flock missing live existence entry for ${roomId}`);
+  }
+  const titleEntry = metaRows.find(
+    (row) => row.key.length === 3 && row.key[0] === 'm' && row.key[1] === roomId && row.key[2] === 'title'
+  );
+  if (!titleEntry || titleEntry.deleted || titleEntry.value !== expectedTitle) {
     throw new Error(
-      `TS decrypted Meta Flock missing Rust writeback title '${expectedTitle}', got: ${JSON.stringify(metaEntries)}`
+      `TS decrypted Meta Flock missing or mismatched title for ${roomId} (found=${Boolean(titleEntry)}, deleted=${titleEntry?.deleted ?? false})`
     );
   }
 
   const historyPort = createNativeRemoteHistoryPort(state.nativeConn.client, workspaceId, roomId);
   const mqValue = await historyPort.readPath(['mq']);
   if (!Array.isArray(mqValue)) {
-    throw new Error(`Expected array mq in Rust writeback session doc ${roomId}, got: ${String(mqValue)}`);
+    throw new Error(`Expected array mq in Rust writeback session doc ${roomId}, got: ${typeof mqValue}`);
   }
-  const matchedTurn = mqValue.find(
-    (entry: unknown) =>
-      entry &&
-      typeof entry === 'object' &&
-      (entry as { turnId?: unknown }).turnId === expectedTurnId &&
-      (entry as { prompt?: unknown }).prompt === expectedPrompt
-  );
-  if (!matchedTurn) {
+  if (mqValue.length !== 1) {
     throw new Error(
-      `TS decrypted LoroDoc missing Rust writeback marker (${expectedTurnId} / ${expectedPrompt}), got: ${JSON.stringify(mqValue)}`
+      `Expected exactly 1 message in Rust writeback session doc ${roomId} mq, got ${mqValue.length}`
+    );
+  }
+  const matchedTurn = mqValue[0];
+  if (
+    !matchedTurn ||
+    typeof matchedTurn !== 'object' ||
+    (matchedTurn as { turnId?: unknown }).turnId !== expectedTurnId ||
+    (matchedTurn as { prompt?: unknown }).prompt !== expectedPrompt
+  ) {
+    throw new Error(
+      `TS decrypted LoroDoc mq entry mismatch in ${roomId} (turnId_match=${Boolean(matchedTurn && typeof matchedTurn === 'object' && (matchedTurn as { turnId?: unknown }).turnId === expectedTurnId)})`
     );
   }
   if (state.fatalErrors.length > 0) {
