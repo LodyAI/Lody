@@ -500,10 +500,11 @@ impl LodyClientPort for LodyClientRuntime {
             .set_read_only_offline(config.read_only_offline);
         self.session_guard
             .observe_start(&config.server_profile.server_id, config.read_only_offline);
-        if let Err(err) = self
-            .remote_coordinator
-            .ensure_wildcard_auth_provider(&self.repo_client, &self.auth_provider, false)
-            .await
+        if config.read_only_offline
+            && let Err(err) = self
+                .remote_coordinator
+                .ensure_wildcard_auth_provider(&self.repo_client, &self.auth_provider, false)
+                .await
         {
             let mut state = self.state.lock();
             state.started = false;
