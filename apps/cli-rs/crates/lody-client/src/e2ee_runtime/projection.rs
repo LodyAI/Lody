@@ -103,7 +103,7 @@ fn device_notes_namespace(
         &workspace_id.0,
         NamespaceConfig {
             encryption: EncryptionPolicy::Encrypted,
-            writer: None,
+            writer: engine.writer_id_for_workspace(workspace_id),
             remote_id,
             ..NamespaceConfig::default()
         },

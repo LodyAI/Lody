@@ -210,6 +210,8 @@ struct TestWireServer {
     tx: u64,
     engine_capabilities: Vec<String>,
     created_rooms: Vec<(String, RoomKind, String, EncryptionPolicy)>,
+    import_writers: Vec<(String, String, Option<String>)>,
+    flock_writers: Vec<(String, String, Option<String>)>,
     configured_remotes: Vec<(String, RemoteConfig)>,
     registered_auth_providers: Vec<Vec<String>>,
     sync_requests: Vec<(String, Option<String>)>,
@@ -238,6 +240,8 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
         tx: 0,
         engine_capabilities: Vec::new(),
         created_rooms: Vec::new(),
+        import_writers: Vec::new(),
+        flock_writers: Vec::new(),
         configured_remotes: Vec::new(),
         registered_auth_providers: Vec::new(),
         sync_requests: Vec::new(),
@@ -397,16 +401,30 @@ fn spawn_test_wire_server() -> (Arc<RepoClient>, Arc<Mutex<TestWireServer>>) {
                         namespace,
                         room,
                         bytes_b64,
+                        writer,
                         ..
                     } => {
                         let bytes = BASE64_STANDARD.decode(&bytes_b64).unwrap_or_default();
-                        let key = (namespace, room.id);
+                        let key = (namespace.clone(), room.id.clone());
+                        g.import_writers.push((namespace, room.id, writer));
                         g.docs_raw.insert(key.clone(), bytes);
                         let next_rtx = *g.room_tx.get(&key).unwrap_or(&0) + 1;
                         g.room_tx.insert(key, next_rtx);
                         Some(RpcResult::Ack {
                             tx_id: tx,
                             room_tx_id: TxId(next_rtx),
+                        })
+                    }
+                    ClientRequest::FlockBatch {
+                        namespace,
+                        room,
+                        writer,
+                        ..
+                    } => {
+                        g.flock_writers.push((namespace, room.id, writer));
+                        Some(RpcResult::Ack {
+                            tx_id: tx,
+                            room_tx_id: tx,
                         })
                     }
                     ClientRequest::DocSubscribeUpdates { namespace, room } => {
@@ -1729,6 +1747,7 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
         peer.e2ee_engine().workspace_security_mode(&ws),
         WorkspaceSecurityMode::Unknown
     );
+    assert_eq!(peer.e2ee_engine().writer_id_for_workspace(&ws), None);
     assert!(
         peer_wire.lock().created_rooms.is_empty(),
         "pair_initiate on unpinned workspace must never create plaintext :dn or workspace rooms"
@@ -1810,6 +1829,10 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
             genesis_hash: genesis_hash.clone(),
         }
     );
+    assert_eq!(
+        peer.e2ee_engine().writer_id_for_workspace(&ws).as_deref(),
+        Some("default")
+    );
 
     // Real product paths open docs, sync workspace, and access device notes strictly Encrypted.
     peer.set_active(Some(ws.clone())).await.expect("set_active");
@@ -1879,8 +1902,27 @@ async fn unpinned_pairing_and_doc_entry_never_open_plaintext_rooms_before_pinnin
             .iter()
             .any(|(ns, cfg)| ns == &ws.0 && cfg.encrypted)
     );
+    assert!(log.import_writers.iter().any(|(ns, id, w)| {
+        ns == &ws.0 && id == "today-user-alice-2026-12-13" && w.as_deref() == Some("default")
+    }));
+    assert!(log.flock_writers.iter().any(|(ns, id, w)| {
+        ns == &ws.0 && id == "ws-pair-room:dn" && w.as_deref() == Some("default")
+    }));
 
     drop(log);
+    drop(
+        exec_e2ee(&peer, &ws, "lock", json!({}))
+            .await
+            .expect("lock encrypted workspace"),
+    );
+    assert_eq!(peer.e2ee_engine().writer_id_for_workspace(&ws), None);
+    let locked_err = peer
+        .doc_bridge()
+        .apply_local_update("today-user-alice-2026-12-13", vec![9])
+        .await
+        .expect_err("locked encrypted write must remain rejected");
+    assert_eq!(locked_err.kind, PortErrorKind::Unavailable);
+
     admin.stop().await.expect("stop admin");
     peer.stop().await.expect("stop peer");
 }
