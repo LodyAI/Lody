@@ -2368,6 +2368,87 @@ pub(crate) fn mutate_loro_session_doc(
     Ok(returned_id)
 }
 
+/// Conditionally applies a late user-turn status repair when current Meta ownership/fences and
+/// the stored row still satisfy `request` at the storage write point.
+///
+/// Cross-room boundary: Meta (`Meta`) and Doc (`session-<sid>`) / Roost live in separate rooms
+/// without a single cross-room transaction, so Meta ownership and exclusions are rechecked right
+/// before loading and committing Doc (under `session_doc_lock`) or updating Roost.
+pub(crate) fn repair_user_turn_status_if_matches(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    request: &lody_ports::LoroUserTurnStatusRepair,
+) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let _doc_guard = doc_lock.lock();
+    let Some(fields) = read_session_meta_fields(hub, workspace_id, session_id)? else {
+        return Ok(lody_ports::LoroUserTurnRepairOutcome::default());
+    };
+    let meta = parse_meta_session_info(session_id, &fields);
+    if meta.machine_id != request.expected_machine_id
+        || meta.is_archived
+        || meta.is_deleted
+        || meta.processing_user_msg_id.as_deref() == Some(request.turn_id.as_str())
+        || lody_ports::is_meta_map_excluding_turn(&fields, &workspace_id.0, &request.turn_id)
+    {
+        return Ok(lody_ports::LoroUserTurnRepairOutcome::default());
+    }
+    let is_roost = meta.history_backend.as_deref() == Some("roost");
+    if is_roost {
+        let entries = roost_read_raw_entries(hub, workspace_id, session_id)?;
+        let Some(mut found) = entries
+            .into_iter()
+            .rev()
+            .find(|e| e.get("id").and_then(Value::as_str) == Some(request.turn_id.as_str()))
+        else {
+            return Ok(lody_ports::LoroUserTurnRepairOutcome {
+                applied: false,
+                is_roost: true,
+            });
+        };
+        if !lody_ports::is_user_turn_repair_candidate_entry(&found, request) {
+            return Ok(lody_ports::LoroUserTurnRepairOutcome {
+                applied: false,
+                is_roost: true,
+            });
+        }
+        if let Some(obj) = found.as_object_mut() {
+            obj.insert("status".to_string(), json!(request.target_status));
+            if request.mark_read {
+                obj.insert("read".to_string(), json!(true));
+            }
+        }
+        roost_upsert_raw_entry(hub, workspace_id, session_id, &found)?;
+        return Ok(lody_ports::LoroUserTurnRepairOutcome {
+            applied: true,
+            is_roost: true,
+        });
+    }
+
+    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let before_vv = doc.oplog_vv();
+    let history = doc.get_list("history");
+    let Some(map) = find_history_entry_map(&history, &request.turn_id) else {
+        return Ok(lody_ports::LoroUserTurnRepairOutcome::default());
+    };
+    let current = loro_to_json(&map.get_deep_value());
+    if !lody_ports::is_user_turn_repair_candidate_entry(&current, request) {
+        return Ok(lody_ports::LoroUserTurnRepairOutcome::default());
+    }
+    map.insert("status", request.target_status.as_str())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    if request.mark_read {
+        map.insert("read", true)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    }
+    commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
+    Ok(lody_ports::LoroUserTurnRepairOutcome {
+        applied: true,
+        is_roost: false,
+    })
+}
+
 pub(crate) fn discard_legacy_machine_flock_session_commands(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

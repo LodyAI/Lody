@@ -3338,11 +3338,18 @@ struct PendingReadWatch {
     seen_tx: tokio::sync::oneshot::Sender<()>,
 }
 
+struct RepairAttemptWatch {
+    session_id: String,
+    seen_tx: tokio::sync::oneshot::Sender<lody_ports::LoroUserTurnRepairOutcome>,
+}
+
 struct BlockingReadHistoryDataPlane {
     inner: Arc<lody_engine::LoroEngineHub>,
     history_gate: Mutex<Option<ReadHistoryGate>>,
+    pending_gate: Mutex<Option<ReadHistoryGate>>,
     meta_watch: Mutex<Option<MetaTakeoverWatch>>,
     pending_watch: Mutex<Option<PendingReadWatch>>,
+    repair_watch: Mutex<Option<RepairAttemptWatch>>,
     doc_mutations: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -3351,8 +3358,10 @@ impl BlockingReadHistoryDataPlane {
         Self {
             inner,
             history_gate: Mutex::new(None),
+            pending_gate: Mutex::new(None),
             meta_watch: Mutex::new(None),
             pending_watch: Mutex::new(None),
+            repair_watch: Mutex::new(None),
             doc_mutations: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -3367,6 +3376,23 @@ impl BlockingReadHistoryDataPlane {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         *self.history_gate.lock().expect("history_gate") = Some(ReadHistoryGate {
+            session_id: session_id.to_string(),
+            entered_tx,
+            release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+
+    fn arm_pending_turns_gate(
+        &self,
+        session_id: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.pending_gate.lock().expect("pending_gate") = Some(ReadHistoryGate {
             session_id: session_id.to_string(),
             entered_tx,
             release_rx,
@@ -3391,6 +3417,18 @@ impl BlockingReadHistoryDataPlane {
     fn arm_pending_turns_watch(&self, session_id: &str) -> tokio::sync::oneshot::Receiver<()> {
         let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
         *self.pending_watch.lock().expect("pending_watch") = Some(PendingReadWatch {
+            session_id: session_id.to_string(),
+            seen_tx,
+        });
+        seen_rx
+    }
+
+    fn arm_repair_attempt_watch(
+        &self,
+        session_id: &str,
+    ) -> tokio::sync::oneshot::Receiver<lody_ports::LoroUserTurnRepairOutcome> {
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        *self.repair_watch.lock().expect("repair_watch") = Some(RepairAttemptWatch {
             session_id: session_id.to_string(),
             seen_tx,
         });
@@ -3679,6 +3717,21 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         let res = self
             .inner
             .read_pending_loro_session_turns(workspace_id, session_id);
+        let gate = {
+            let mut guard = self.pending_gate.lock().expect("pending_gate");
+            if guard
+                .as_ref()
+                .is_some_and(|gate| gate.session_id == session_id)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered_tx.send(());
+            let _ = gate.release_rx.blocking_recv();
+        }
         let mut guard = self.pending_watch.lock().expect("pending_watch");
         if guard
             .as_ref()
@@ -3982,6 +4035,35 @@ impl DataPlaneSyncPort for BlockingReadHistoryDataPlane {
         session_id: &str,
     ) -> lody_ports::PortResult<bool> {
         self.inner.has_ready_loro_mq_entry(workspace_id, session_id)
+    }
+
+    fn repair_user_turn_status_if_matches(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        request: &lody_ports::LoroUserTurnStatusRepair,
+    ) -> lody_ports::PortResult<lody_ports::LoroUserTurnRepairOutcome> {
+        let outcome =
+            self.inner
+                .repair_user_turn_status_if_matches(workspace_id, session_id, request)?;
+        if outcome.applied {
+            self.doc_mutations.lock().expect("doc_mutations").push((
+                session_id.to_string(),
+                format!(
+                    "ConditionalRepair({}:{}:{})",
+                    request.turn_id, request.target_status, outcome.is_roost
+                ),
+            ));
+        }
+        let mut guard = self.repair_watch.lock().expect("repair_watch");
+        if guard
+            .as_ref()
+            .is_some_and(|watch| watch.session_id == session_id)
+            && let Some(watch) = guard.take()
+        {
+            let _ = watch.seen_tx.send(outcome);
+        }
+        Ok(outcome)
     }
 }
 
@@ -4351,6 +4433,169 @@ async fn loro_late_repair_blocked_history_read_rechecks_ownership_and_status_zer
             .iter()
             .any(|a| a.starts_with("send_prompt:")),
         "no prompt may execute during blocked-read takeover"
+    );
+
+    // Case 3: Second read (`read_pending_loro_session_turns`) takes a stale `pending` snapshot
+    // and blocks AFTER Read #1 (`reconcile_late_settled_doc_entries`). While blocked, TS takes
+    // ownership and marks the turn `processing` + `processingUserMsgId` WITHOUT Meta room
+    // notification so `ownership_lost` stays false when `repair_late_settled_turn` reaches the
+    // storage-level conditional update.
+    let sid_second = SessionId::from("s-late-race-second-read");
+    seed_loro_session_with_agent(&hub_rust, &ws, &rust_mid, &sid_second.0, false);
+    seed_loro_session_with_agent(&hub_ts, &ws, &ts_mid, &sid_second.0, false);
+    set_loro_session_machine_and_status(
+        &hub_rust,
+        &ws,
+        &sid_second.0,
+        &rust_mid.0,
+        json!("idle"),
+        None,
+    );
+    sync_room_delta_between_hubs(&hub_rust, &hub_ts, &ws, &DataPlaneRoom::Meta);
+
+    let (entered_first, release_first) = dp_wrap.arm_history_gate(&sid_second.0);
+    runtime_rust.notify_data_plane_room_changed(
+        &ws,
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", sid_second.0),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), entered_first)
+        .await
+        .expect("Read #1 did not enter blocked history gate");
+
+    assert_eq!(
+        runtime_rust
+            .dispatch_session_turn(
+                &caller,
+                &ws,
+                &sid_second,
+                make_loro_pending_turn("t_second_read", "second read race"),
+            )
+            .expect("dispatch t_second_read"),
+        "accepted"
+    );
+    runtime_rust
+        .execute_async(
+            &caller,
+            AppCommand::CancelSession {
+                workspace_id: ws.clone(),
+                session_id: sid_second.clone(),
+                turn_id: Some(TurnId("t_second_read".to_string())),
+                subagent_task_id: None,
+                cancel_id: Some("rpc-cancel-second-read".to_string()),
+                pause_inbox: false,
+            },
+        )
+        .await
+        .expect("cancel t_second_read before Read #2");
+    append_doc_pending_user_turn(
+        hub_rust.as_ref(),
+        &ws,
+        &sid_second.0,
+        "t_second_read",
+        "late pending arriving after Read #1",
+    );
+    sync_room_delta_between_hubs(
+        &hub_rust,
+        &hub_ts,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", sid_second.0),
+        },
+    );
+
+    let (entered_second, release_second) = dp_wrap.arm_pending_turns_gate(&sid_second.0);
+    release_first.send(()).expect("release Read #1 gate");
+    tokio::time::timeout(Duration::from_secs(3), entered_second)
+        .await
+        .expect(
+            "Read #2 (read_pending_loro_session_turns) did not block on stale pending snapshot",
+        );
+
+    set_loro_session_machine_and_status(
+        &hub_ts,
+        &ws,
+        &sid_second.0,
+        &ts_mid.0,
+        json!("processing"),
+        Some("t_second_read"),
+    );
+    hub_ts
+        .mutate_loro_session_doc(
+            &ws,
+            &sid_second.0,
+            false,
+            &lody_ports::LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t_second_read".to_string(),
+                status: "processing".to_string(),
+                mark_read: true,
+            },
+        )
+        .expect("ts write processing during Read #2 block");
+    sync_room_delta_between_hubs(&hub_ts, &hub_rust, &ws, &DataPlaneRoom::Meta);
+    sync_room_delta_between_hubs(
+        &hub_ts,
+        &hub_rust,
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", sid_second.0),
+        },
+    );
+
+    dp_wrap.clear_mutations();
+    let repair_watch_second = dp_wrap.arm_repair_attempt_watch(&sid_second.0);
+    release_second.send(()).expect("release Read #2 gate");
+    let repair_outcome = tokio::time::timeout(Duration::from_secs(3), repair_watch_second)
+        .await
+        .expect("repair_late_settled_turn did not invoke storage conditional repair");
+    assert!(
+        !repair_outcome.applied,
+        "conditional storage repair must reject stale write when Meta/Doc changed after Read #2 without Meta notify"
+    );
+    assert!(
+        dp_wrap.mutations_for_session(&sid_second.0).is_empty(),
+        "old machine must apply zero doc writes on Read #2 race: {:?}",
+        dp_wrap.mutations_for_session(&sid_second.0)
+    );
+
+    runtime_rust.notify_data_plane_room_changed(&ws, DataPlaneRoom::Meta);
+    wait_until_live_state(
+        &runtime_rust,
+        &caller,
+        &ws,
+        &sid_second,
+        "unknown",
+        &push_sink_rust,
+    )
+    .await;
+
+    let second_entry = hub_rust
+        .read_loro_session_history_entry(&ws, &sid_second.0, "t_second_read")
+        .expect("read t_second_read")
+        .expect("t_second_read present");
+    assert_eq!(
+        second_entry.get("status").and_then(Value::as_str),
+        Some("processing"),
+        "TS processing status must survive Read #2 race without ownership_lost notify: {second_entry:?}"
+    );
+    let second_meta = hub_rust
+        .read_session_meta_entry(&ws, &sid_second.0)
+        .expect("read second meta")
+        .expect("second meta present");
+    assert_eq!(second_meta.machine_id, ts_mid.0);
+    assert_eq!(
+        second_meta.processing_user_msg_id.as_deref(),
+        Some("t_second_read")
+    );
+    assert!(
+        !acp_state
+            .actions
+            .lock()
+            .expect("actions")
+            .iter()
+            .any(|a| a.starts_with("send_prompt:")),
+        "no prompt may execute during Read #2 takeover"
     );
 
     runtime_rust.shutdown().await;
