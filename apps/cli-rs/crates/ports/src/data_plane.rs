@@ -824,6 +824,10 @@ pub enum DataPlaneDelta {
     FlockJson {
         bundle: Value,
     },
+    FlockBinary {
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1105,6 +1109,10 @@ pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
 
 pub trait DataPlaneSyncPort: Send + Sync {
+    /// Register the daemon's push sink so direct engine writes outside `runtime`
+    /// still wake local and remote data-plane listeners.
+    fn set_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
+
     /// Optionally reuse a replica across appends within a single plaintext Loro turn.
     /// Writes must be durable on return, even if the writer is never called again.
     fn session_doc_writer(

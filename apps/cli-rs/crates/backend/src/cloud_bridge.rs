@@ -9,8 +9,8 @@ use crate::convex_client::{
     ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking_for_data_dir,
 };
 use crate::loro_streams::{
-    StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url, meta_stream_url,
-    presence_stream_url, session_doc_stream_url,
+    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url,
+    meta_stream_url, presence_stream_url, session_doc_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use base64::Engine as _;
@@ -73,6 +73,7 @@ struct CloudCoordinator {
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
     rooms: Mutex<BTreeMap<(String, DataPlaneRoom), Arc<RoomSyncEntry>>>,
     synced_sessions: Mutex<BTreeSet<(String, String)>>,
+    pending_offline_rooms: Mutex<BTreeMap<String, Vec<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
@@ -141,6 +142,7 @@ impl CloudCoordinator {
         self.synced_sessions
             .lock()
             .retain(|(ws, _)| ws != workspace_id);
+        self.pending_offline_rooms.lock().remove(workspace_id);
         self.active_session_presence
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
@@ -245,21 +247,36 @@ impl CloudCoordinator {
         map.get(&(workspace_id.to_string(), room.clone())).cloned()
     }
 
-    fn decode_deltas(is_flock: bool, items: &[Vec<u8>]) -> Vec<DataPlaneDelta> {
-        items
-            .iter()
-            .filter(|raw| !raw.is_empty())
-            .filter_map(|raw| {
-                if is_flock {
-                    serde_json::from_slice::<Value>(raw)
-                        .ok()
-                        .map(|bundle| DataPlaneDelta::FlockJson { bundle })
-                } else {
-                    Some(DataPlaneDelta::DocUpdate {
-                        data_base64: STANDARD.encode(raw),
-                    })
-                }
+    fn decode_raw_delta(is_flock: bool, raw: &[u8]) -> Option<DataPlaneDelta> {
+        if raw.is_empty() {
+            return None;
+        }
+        if is_flock {
+            if raw.starts_with(b"FLK2") || raw.starts_with(b"FLOK") || raw.starts_with(b"FLKD") {
+                Some(DataPlaneDelta::FlockBinary {
+                    data_base64: STANDARD.encode(raw),
+                })
+            } else {
+                serde_json::from_slice::<Value>(raw)
+                    .ok()
+                    .map(|bundle| DataPlaneDelta::FlockJson { bundle })
+            }
+        } else {
+            Some(DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(raw),
             })
+        }
+    }
+
+    fn decode_deltas(
+        is_flock: bool,
+        snapshot: Option<&[u8]>,
+        items: &[Vec<u8>],
+    ) -> Vec<DataPlaneDelta> {
+        snapshot
+            .into_iter()
+            .chain(items.iter().map(Vec::as_slice))
+            .filter_map(|raw| Self::decode_raw_delta(is_flock, raw))
             .collect()
     }
 
@@ -429,7 +446,8 @@ impl CloudCoordinator {
             };
             let raw_opt = match delta {
                 DataPlaneDelta::FlockJson { bundle } => serde_json::to_vec(&bundle).ok(),
-                DataPlaneDelta::DocUpdate { data_base64 } => STANDARD.decode(&data_base64).ok(),
+                DataPlaneDelta::DocUpdate { data_base64 }
+                | DataPlaneDelta::FlockBinary { data_base64 } => STANDARD.decode(&data_base64).ok(),
             };
             let Some(raw) = raw_opt else {
                 return Ok(());
@@ -600,12 +618,33 @@ impl CloudCoordinator {
         });
     }
 
+    fn queue_offline_room(&self, workspace_id: &str, room: &DataPlaneRoom) {
+        if workspace_id == "local" || workspace_id.starts_with("lw_") {
+            return;
+        }
+        let mut pending = self.pending_offline_rooms.lock();
+        let rooms = pending.entry(workspace_id.to_string()).or_default();
+        if !rooms.contains(room) {
+            rooms.push(room.clone());
+        }
+    }
+
+    fn take_offline_rooms(&self, workspace_id: &str) -> Vec<DataPlaneRoom> {
+        self.pending_offline_rooms
+            .lock()
+            .remove(workspace_id)
+            .unwrap_or_default()
+    }
+
     fn mark_room_dirty(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
     ) -> Option<(Arc<WorkspaceCloudLink>, Arc<RoomSyncEntry>)> {
-        let link = self.workspace_link_for(workspace_id)?;
+        let Some(link) = self.workspace_link_for(workspace_id) else {
+            self.queue_offline_room(workspace_id, room);
+            return None;
+        };
         if link.cancel.is_cancelled() || link.auth.is_revoked() {
             return None;
         }
@@ -657,8 +696,27 @@ impl CloudCoordinator {
             self.push_room_delta_locked(workspace_id, room, entry, link)
                 .await
         };
-        if let Err(err) = res {
-            self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, &err);
+        match res {
+            Ok(()) => {
+                if let DataPlaneRoom::Doc { doc_id } = room
+                    && let Some(sid) = doc_id.strip_prefix("session-")
+                    && !self
+                        .synced_sessions
+                        .lock()
+                        .contains(&(workspace_id.to_string(), sid.to_string()))
+                    && let Ok(snap) = link.auth.current()
+                {
+                    self.spawn_session_doc_sync(
+                        Arc::clone(link),
+                        &snap.gateway_base_url,
+                        sid.to_string(),
+                        false,
+                    );
+                }
+            }
+            Err(err) => {
+                self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, &err);
+            }
         }
     }
 
@@ -698,7 +756,7 @@ impl CloudCoordinator {
                 None,
             )
         })?;
-        let deltas = Self::decode_deltas(entry.is_flock, &boot.items);
+        let deltas = Self::decode_deltas(entry.is_flock, boot.snapshot.as_deref(), &boot.items);
         if !deltas.is_empty() {
             self.import_deltas_into_local(workspace_id, room, &deltas)
                 .await?;
@@ -733,7 +791,7 @@ impl CloudCoordinator {
             {
                 pending_push_err = Some(err);
             }
-            let deltas = Self::decode_deltas(entry.is_flock, items);
+            let deltas = Self::decode_deltas(entry.is_flock, None, items);
             if !deltas.is_empty() {
                 self.import_deltas_into_local(workspace_id, room, &deltas)
                     .await?;
@@ -834,7 +892,7 @@ impl CloudCoordinator {
 
                 let res = coord
                     .streams
-                    .open_sse_once(
+                    .open_crdt_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
                         &link.cancel,
@@ -884,6 +942,54 @@ impl CloudCoordinator {
                     return;
                 }
 
+                if matches!(res, Ok(SseOutcome::StreamGone)) {
+                    match coord
+                        .bootstrap_room_from_remote(&ws, &room, &entry, &link)
+                        .await
+                    {
+                        Ok(new_offset) => {
+                            offset = new_offset;
+                            backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                0x4352_4454_5353_4531,
+                                &[&coord.ctx.machine_id, &ws, &room_label],
+                            ));
+                            coord
+                                .ctx
+                                .local_push_sink
+                                .notify_room_updated(&ws, room.clone());
+                            if matches!(room, DataPlaneRoom::Meta) {
+                                coord.ensure_machine_sessions_synced(&ws).await;
+                            }
+                            (coord.ctx.room_changed_notifier)(&WorkspaceId(ws.clone()), &room);
+                            continue;
+                        }
+                        Err(err) if err.kind == PortErrorKind::Forbidden => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws,
+                                error_code = err.code.as_str(),
+                                error = %err,
+                                "cloud crdt re-bootstrap forbidden after 410; stopping stream"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            let retry_after = match err.disposition {
+                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                                _ => None,
+                            };
+                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                            if !delay.is_zero() {
+                                tokio::select! {
+                                    _ = link.cancel.cancelled() => return,
+                                    _ = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 let est = if import_failed.load(Ordering::SeqCst) {
                     None
                 } else {
@@ -891,7 +997,7 @@ impl CloudCoordinator {
                 };
                 let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
                 let reconnect_delay = match res {
-                    Ok(()) => backoff.on_connection_closed(est, now_mono, None),
+                    Ok(_) => backoff.on_connection_closed(est, now_mono, None),
                     Err(err) if err.kind == PortErrorKind::Forbidden => {
                         lody_telemetry::tracing::warn!(
                             workspace_id = %ws,
@@ -1042,6 +1148,96 @@ impl CloudCoordinator {
         });
     }
 
+    fn spawn_session_doc_sync(
+        self: &Arc<Self>,
+        link: Arc<WorkspaceCloudLink>,
+        gateway_base_url: &str,
+        session_id: String,
+        initial_pending: bool,
+    ) {
+        let ws_owned = link.workspace_id.clone();
+        let key = (ws_owned.clone(), session_id.clone());
+        if !self.synced_sessions.lock().insert(key.clone()) {
+            return;
+        }
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        let url = session_doc_stream_url(gateway_base_url, &ws_owned, &session_id);
+        let entry = self.register_room_entry(&ws_owned, room.clone(), url, false, false);
+        let coord = Arc::clone(self);
+        let link_spawn = Arc::clone(&link);
+        let link_task = Arc::clone(&link);
+        link_spawn.spawn(async move {
+            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                0x5345_5353_424F_4F54,
+                &[&coord.ctx.machine_id, &ws_owned, &session_id],
+            ));
+            let mut idle_retries = 0usize;
+            let next_offset = loop {
+                match coord
+                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
+                    .await
+                {
+                    Ok(offset) => break offset,
+                    Err(err) if !initial_pending && err.kind == PortErrorKind::NotFound => {
+                        coord.synced_sessions.lock().remove(&key);
+                        return;
+                    }
+                    Err(err) if CloudCoordinator::is_transient_session_bootstrap_error(&err) => {
+                        if initial_pending {
+                            if coord.session_still_needs_sync(&ws_owned, &session_id).await
+                                == Some(false)
+                            {
+                                coord.synced_sessions.lock().remove(&key);
+                                return;
+                            }
+                        } else {
+                            idle_retries += 1;
+                            if idle_retries >= 3 {
+                                coord.synced_sessions.lock().remove(&key);
+                                return;
+                            }
+                        }
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => err.retry_after_ms(),
+                        };
+                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %ws_owned,
+                            session_id = %session_id,
+                            delay_ms = delay.as_millis() as u64,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "session document bootstrap failed transiently; retrying"
+                        );
+                        tokio::select! {
+                            _ = link_task.cancel.cancelled() => {
+                                coord.synced_sessions.lock().remove(&key);
+                                return;
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    Err(err) => {
+                        coord.synced_sessions.lock().remove(&key);
+                        Err::<(), _>(err)
+                            .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
+                        return;
+                    }
+                }
+            };
+            coord
+                .ctx
+                .local_push_sink
+                .notify_room_updated(&ws_owned, room.clone());
+            coord.spawn_crdt_sse_loop(Arc::clone(&link_task), room.clone(), entry, next_offset);
+            (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned), &room);
+        });
+    }
+
     async fn ensure_machine_sessions_synced(self: &Arc<Self>, workspace_id: &str) {
         let Some(link) = self.workspace_link_for(workspace_id) else {
             return;
@@ -1052,96 +1248,51 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let mid = self.ctx.machine_id.clone();
-        let sessions = tokio::task::spawn_blocking(move || {
-            sync_port.list_machine_sessions_needing_dispatch(&ws, &mid)
+        let (machine_sessions, workspace_meta_rows) = tokio::task::spawn_blocking(move || {
+            let machine = sync_port
+                .list_machine_sessions_needing_dispatch(&ws, &mid)
+                .unwrap_or_default();
+            let all_meta = sync_port
+                .list_workspace_session_meta_fields(&ws)
+                .unwrap_or_default();
+            (machine, all_meta)
         })
         .await
-        .ok()
-        .and_then(|r| r.ok())
         .unwrap_or_default();
 
-        for info in sessions {
-            if info.is_archived {
+        let mut seen_sessions = BTreeSet::new();
+        for info in machine_sessions {
+            seen_sessions.insert(info.session_id.clone());
+            if info.is_archived || info.is_deleted {
                 continue;
             }
             let needs_sync = (info.latest_user_msg_id.is_some()
                 && info.latest_user_msg_id != info.last_handled_user_msg_id)
                 || info.message_queue_updated_at.is_some();
-            if !needs_sync {
+            self.spawn_session_doc_sync(
+                Arc::clone(&link),
+                &snap.gateway_base_url,
+                info.session_id,
+                needs_sync,
+            );
+        }
+
+        for (session_id, fields) in workspace_meta_rows {
+            if !seen_sessions.insert(session_id.clone()) {
                 continue;
             }
-            let key = (workspace_id.to_string(), info.session_id.clone());
-            let inserted = self.synced_sessions.lock().insert(key.clone());
-            if !inserted {
+            let is_archived = fields.get("isArchived").and_then(Value::as_bool) == Some(true);
+            let is_deleted = fields.get("isDeleted").and_then(Value::as_bool) == Some(true)
+                || fields.get("deleted").and_then(Value::as_bool) == Some(true);
+            if is_archived || is_deleted {
                 continue;
             }
-            let room = DataPlaneRoom::Doc {
-                doc_id: format!("session-{}", info.session_id),
-            };
-            let url =
-                session_doc_stream_url(&snap.gateway_base_url, workspace_id, &info.session_id);
-            let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
-            let coord = Arc::clone(self);
-            let ws_owned = workspace_id.to_string();
-            let link_spawn = Arc::clone(&link);
-            let link_task = Arc::clone(&link);
-            link_spawn.spawn(async move {
-                let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                    0x5345_5353_424F_4F54,
-                    &[&coord.ctx.machine_id, &ws_owned, &info.session_id],
-                ));
-                let next_offset = loop {
-                    match coord
-                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
-                        .await
-                    {
-                        Ok(offset) => break offset,
-                        Err(err) if CloudCoordinator::is_transient_session_bootstrap_error(&err) => {
-                            if coord
-                                .session_still_needs_sync(&ws_owned, &info.session_id)
-                                .await
-                                == Some(false)
-                            {
-                                coord.synced_sessions.lock().remove(&key);
-                                return;
-                            }
-                            let retry_after = match err.disposition {
-                                ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                                _ => err.retry_after_ms(),
-                            };
-                            let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
-                            let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                            lody_telemetry::tracing::debug!(
-                                workspace_id = %ws_owned,
-                                session_id = %info.session_id,
-                                delay_ms = delay.as_millis() as u64,
-                                error_code = err.code.as_str(),
-                                error = %err,
-                                "session document bootstrap failed transiently; retrying while messages remain pending"
-                            );
-                            tokio::select! {
-                                _ = link_task.cancel.cancelled() => {
-                                    coord.synced_sessions.lock().remove(&key);
-                                    return;
-                                }
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                        }
-                        Err(err) => {
-                            coord.synced_sessions.lock().remove(&key);
-                            Err::<(), _>(err)
-                                .log_warn_if_err("cloud_bridge.session_bootstrap_from_remote");
-                            return;
-                        }
-                    }
-                };
-                coord
-                    .ctx
-                    .local_push_sink
-                    .notify_room_updated(&ws_owned, room.clone());
-                coord.spawn_crdt_sse_loop(Arc::clone(&link_task), room.clone(), entry, next_offset);
-                (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned), &room);
-            });
+            self.spawn_session_doc_sync(
+                Arc::clone(&link),
+                &snap.gateway_base_url,
+                session_id,
+                false,
+            );
         }
     }
 
@@ -1577,6 +1728,16 @@ impl CloudCoordinator {
             .local_push_sink
             .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
 
+        mf_entry.dirty.store(true, Ordering::SeqCst);
+        let mf_push_res = {
+            let _guard = mf_entry.lock.lock().await;
+            self.push_room_delta_locked(workspace_id, &mf_room, &mf_entry, &link)
+                .await
+        };
+        if let Err(err) = mf_push_res {
+            self.maybe_schedule_room_push_retry(workspace_id, &mf_room, &mf_entry, &link, &err);
+        }
+
         self.spawn_crdt_sse_loop(
             Arc::clone(&link),
             DataPlaneRoom::Meta,
@@ -1593,6 +1754,15 @@ impl CloudCoordinator {
         self.spawn_presence_tasks(Arc::clone(&link));
         self.spawn_agent_rpc(Arc::clone(&link));
         self.ensure_machine_sessions_synced(workspace_id).await;
+        let queued_offline = self.take_offline_rooms(workspace_id);
+        for offline_room in queued_offline {
+            let coord = Arc::clone(self);
+            let ws_owned = workspace_id.to_string();
+            let spawn_link = Arc::clone(&link);
+            spawn_link.spawn(async move {
+                coord.push_room_delta(&ws_owned, offline_room).await;
+            });
+        }
         Ok(true)
     }
 
@@ -1915,6 +2085,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             sync_machines: Mutex::new(BTreeMap::new()),
             rooms: Mutex::new(BTreeMap::new()),
             synced_sessions: Mutex::new(BTreeSet::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),

@@ -2265,6 +2265,7 @@ async fn serve_local_daemon_inner(
         let initial_workspaces: Vec<String> =
             local_machine_cfg.workspace_owners.keys().cloned().collect();
         let effective_machine_name = local_machine_cfg.registration.machine_name.clone();
+        let sync_port_for_push_sink = Arc::clone(&sync_port);
         let sync_port_for_remote = Arc::clone(&sync_port);
         let (path, broadcaster, task) =
             crate::data_plane::start_local_loro_data_plane_server_with_broadcaster(
@@ -2365,7 +2366,8 @@ async fn serve_local_daemon_inner(
             )),
             None => local_sink,
         };
-        service.set_data_plane_push_sink(push_sink);
+        service.set_data_plane_push_sink(Arc::clone(&push_sink));
+        sync_port_for_push_sink.set_push_sink(push_sink);
         let svc_for_dp = Arc::clone(&service);
         let remote_for_dp = started_remote.clone();
         broadcaster.set_room_changed_callback(Arc::new(move |ws, room| {

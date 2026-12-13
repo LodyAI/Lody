@@ -994,10 +994,18 @@ fn encode_delta_payloads(
             else {
                 return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
             };
-            Ok(chunks
-                .into_iter()
-                .map(|b| json!({ "kind": "flock-json", "bundle": b }))
-                .collect())
+            let mut out = Vec::with_capacity(chunks.len());
+            for b in chunks {
+                let encoded = serde_json::to_value(DataPlaneDelta::FlockJson { bundle: b })
+                    .map_err(|_| LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE)?;
+                out.push(encoded);
+            }
+            Ok(out)
+        }
+        DataPlaneDelta::FlockBinary { data_base64 } => {
+            let encoded = serde_json::to_value(DataPlaneDelta::FlockBinary { data_base64 })
+                .map_err(|_| LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE)?;
+            Ok(vec![encoded])
         }
     }
 }
@@ -1360,6 +1368,14 @@ async fn handle_client_line(
                         return;
                     };
                     DataPlaneDelta::FlockJson { bundle }
+                }
+                "flock-binary" => {
+                    let Some(b64) = payload_val.get("dataBase64").and_then(Value::as_str) else {
+                        return;
+                    };
+                    DataPlaneDelta::FlockBinary {
+                        data_base64: b64.to_string(),
+                    }
                 }
                 _ => return,
             };

@@ -1882,3 +1882,523 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     handle.shutdown();
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410_and_flushes_offline_rooms()
+ {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use lody_ports::LoroMetaSessionInfo;
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use tokio::sync::watch;
+
+    struct InteropState {
+        origin: String,
+        meta_boot_calls: AtomicU32,
+        session_sse_connected: watch::Sender<u32>,
+        rust_new_sse_connected: watch::Sender<u32>,
+        meta_410_sent: AtomicBool,
+        meta_sse_offsets: Mutex<Vec<String>>,
+        sse_offset_20_tx: watch::Sender<bool>,
+        rust_session_posts: AtomicU32,
+        rust_session_post_tx: watch::Sender<u32>,
+        offline_doc_posts: AtomicU32,
+        offline_doc_post_tx: watch::Sender<u32>,
+        mf_posts: AtomicU32,
+        mf_post_tx: watch::Sender<u32>,
+        zstd_flk2_initial: Vec<u8>,
+        zstd_flk2_after_410: Vec<u8>,
+        zstd_idle_doc_snap: Vec<u8>,
+        live_ts_reply_doc: Vec<u8>,
+    }
+
+    struct InteropSyncPort {
+        imported_flock_bins: Mutex<Vec<Vec<u8>>>,
+        imported_docs: Mutex<BTreeMap<String, Vec<String>>>,
+        imported_tx: watch::Sender<u32>,
+        post_410_tx: watch::Sender<bool>,
+        live_reply_tx: watch::Sender<bool>,
+        list_idle: AtomicBool,
+    }
+
+    impl DataPlaneSyncPort for InteropSyncPort {
+        fn import_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            delta: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            match (room, delta) {
+                (DataPlaneRoom::Meta, DataPlaneDelta::FlockBinary { data_base64 }) => {
+                    let bytes = STANDARD.decode(&data_base64).unwrap();
+                    if bytes == b"FLK2-after-410" {
+                        let _delivered = self.post_410_tx.send(true).is_ok();
+                    } else if bytes == b"FLK2-initial" {
+                        self.list_idle.store(true, Ordering::SeqCst);
+                    }
+                    self.imported_flock_bins.lock().push(bytes);
+                    let next = self.imported_tx.borrow().saturating_add(1);
+                    let _delivered = self.imported_tx.send(next).is_ok();
+                }
+                (DataPlaneRoom::Doc { doc_id }, DataPlaneDelta::DocUpdate { data_base64 }) => {
+                    let raw = STANDARD.decode(&data_base64).unwrap();
+                    let doc = loro::LoroDoc::new();
+                    doc.import(&raw).unwrap();
+                    let txt = doc.get_text("msg").to_string();
+                    if txt == "ts-live-reply" {
+                        let _delivered = self.live_reply_tx.send(true).is_ok();
+                    }
+                    self.imported_docs
+                        .lock()
+                        .entry(doc_id.clone())
+                        .or_default()
+                        .push(txt);
+                    let next = self.imported_tx.borrow().saturating_add(1);
+                    let _delivered = self.imported_tx.send(next).is_ok();
+                }
+                _ => {}
+            }
+            Ok(Some("v_ok".to_string()))
+        }
+
+        fn merge_imported_delta_versions(
+            &self,
+            _room: &DataPlaneRoom,
+            _have_version: Option<&str>,
+            _payloads: &[DataPlaneDelta],
+        ) -> PortResult<Option<String>> {
+            Ok(Some("v_merged".to_string()))
+        }
+
+        fn export_room_delta(
+            &self,
+            _ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            have_version: Option<&str>,
+        ) -> PortResult<DataPlaneSyncResult> {
+            match room {
+                DataPlaneRoom::FlockDoc { flock_doc_id } if flock_doc_id.contains(":mf:") => {
+                    if have_version.is_none() {
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("mf_v1".to_string()),
+                            payload: Some(DataPlaneDelta::FlockJson {
+                                bundle: json!({ "version": 0, "entries": {} }),
+                            }),
+                        })
+                    } else {
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("mf_v1".to_string()),
+                            payload: None,
+                        })
+                    }
+                }
+                DataPlaneRoom::Doc { doc_id }
+                    if doc_id == "session-rust-new" || doc_id == "session-offline-local" =>
+                {
+                    if have_version.is_none() {
+                        let d = loro::LoroDoc::new();
+                        d.get_text("msg").insert(0, doc_id).unwrap();
+                        let bytes = d.export(loro::ExportMode::Snapshot).unwrap();
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("doc_v1".to_string()),
+                            payload: Some(DataPlaneDelta::DocUpdate {
+                                data_base64: STANDARD.encode(bytes),
+                            }),
+                        })
+                    } else {
+                        Ok(DataPlaneSyncResult {
+                            server_version: Some("doc_v1".to_string()),
+                            payload: None,
+                        })
+                    }
+                }
+                _ => Ok(DataPlaneSyncResult {
+                    server_version: Some("v1".to_string()),
+                    payload: None,
+                }),
+            }
+        }
+
+        fn register_local_machine(
+            &self,
+            _ws: &WorkspaceId,
+            _reg: &lody_ports::LocalMachineRegistration,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn list_workspace_session_meta_fields(
+            &self,
+            ws: &WorkspaceId,
+        ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+            if ws.0 == "ws_interop" && self.list_idle.load(Ordering::SeqCst) {
+                let mut m = serde_json::Map::new();
+                m.insert("id".to_string(), json!("s-idle-ts"));
+                m.insert("machineId".to_string(), json!("peer-ts-machine"));
+                m.insert("isArchived".to_string(), json!(false));
+                return Ok(vec![("s-idle-ts".to_string(), m)]);
+            }
+            Ok(Vec::new())
+        }
+
+        fn list_machine_sessions_needing_dispatch(
+            &self,
+            _ws: &WorkspaceId,
+            _mid: &str,
+        ) -> PortResult<Vec<LoroMetaSessionInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct RecordingSink(tokio::sync::mpsc::UnboundedSender<(String, DataPlaneRoom)>);
+    impl DataPlanePushSink for RecordingSink {
+        fn notify_room_updated(&self, ws: &str, room: DataPlaneRoom) {
+            drop(self.0.send((ws.to_string(), room)));
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    fn multipart_snapshot(
+        snap_offset: &str,
+        next_offset: &str,
+        body_bytes: &[u8],
+    ) -> (HeaderMap, Vec<u8>) {
+        let boundary = "b_test_snap";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(body_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_str(&format!("multipart/mixed; boundary={boundary}"))
+                .unwrap(),
+        );
+        h.insert(
+            "stream-snapshot-offset",
+            axum::http::HeaderValue::from_str(snap_offset).unwrap(),
+        );
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_str(next_offset).unwrap(),
+        );
+        (h, body)
+    }
+
+    async fn i_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
+        let val = match body.path.as_str() {
+            "deviceAuth:listMyWorkspacesForCliToken" => json!({
+                "valid": true,
+                "userId": "user_i_1",
+                "workspaces": [
+                    { "id": "ws_interop", "name": "Interop WS", "slug": "interop", "role": "owner", "contentMode": "plaintext" }
+                ]
+            }),
+            _ => json!(null),
+        };
+        Json(json!({ "status": "success", "value": val }))
+    }
+
+    async fn i_mutation() -> Json<Value> {
+        Json(json!({ "status": "success", "value": {} }))
+    }
+
+    async fn i_time() -> Json<Value> {
+        Json(json!({ "serverTimeMs": 1_760_000_000_000u64 }))
+    }
+
+    async fn i_mint(State(st): State<Arc<InteropState>>) -> Response {
+        Json(json!({
+            "token": "tok_interop",
+            "gatewayBaseUrl": format!("{}/gw", st.origin),
+            "expiresIn": 3600
+        }))
+        .into_response()
+    }
+
+    async fn i_stream_get(
+        State(st): State<Arc<InteropState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+        Query(q): Query<HarnessStreamQuery>,
+    ) -> Result<(HeaderMap, Vec<u8>), StatusCode> {
+        if q.ephemeral.is_some() {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("text/event-stream"),
+            );
+            return Ok((h, b":ok\n\n".to_vec()));
+        }
+        if stream_id.ends_with(":meta") {
+            if q.live.as_deref() == Some("sse") {
+                let off = q.offset.unwrap_or_default();
+                st.meta_sse_offsets.lock().push(off.clone());
+                if off == "00000000000000000020" {
+                    let _delivered = st.sse_offset_20_tx.send(true).is_ok();
+                }
+                if !st.meta_410_sent.swap(true, Ordering::SeqCst) {
+                    return Err(StatusCode::GONE);
+                }
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((h, b":ok\n\n".to_vec()));
+            }
+            let call = st.meta_boot_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                return Ok(multipart_snapshot(
+                    "00000000000000000005",
+                    "00000000000000000005",
+                    &st.zstd_flk2_initial,
+                ));
+            }
+            return Ok(multipart_snapshot(
+                "00000000000000000020",
+                "00000000000000000020",
+                &st.zstd_flk2_after_410,
+            ));
+        }
+        if stream_id.ends_with(":s:s-idle-ts") {
+            if q.live.as_deref() == Some("sse") {
+                let next = st.session_sse_connected.borrow().saturating_add(1);
+                let _delivered = st.session_sse_connected.send(next).is_ok();
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((h, b":ok\n\n".to_vec()));
+            }
+            return Ok(multipart_snapshot(
+                "00000000000000000003",
+                "00000000000000000003",
+                &st.zstd_idle_doc_snap,
+            ));
+        }
+        if stream_id.ends_with(":s:rust-new") {
+            if q.live.as_deref() == Some("sse") {
+                let next = st.rust_new_sse_connected.borrow().saturating_add(1);
+                let _delivered = st.rust_new_sse_connected.send(next).is_ok();
+                let mut framed = Vec::new();
+                let item = &st.live_ts_reply_doc;
+                framed.extend_from_slice(&(item.len() as u32).to_be_bytes());
+                framed.extend_from_slice(item);
+                let b64 = STANDARD.encode(&framed);
+                let mut h = HeaderMap::new();
+                h.insert(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("text/event-stream"),
+                );
+                return Ok((
+                    h,
+                    format!(
+                        "event: data\ndata: {b64}\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000008\"}}\n\n"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            let mut h = HeaderMap::new();
+            h.insert(
+                "stream-next-offset",
+                axum::http::HeaderValue::from_static("00000000000000000004"),
+            );
+            return Ok((h, Vec::new()));
+        }
+        let mut h = HeaderMap::new();
+        h.insert(
+            "stream-next-offset",
+            axum::http::HeaderValue::from_static("00000000000000000001"),
+        );
+        Ok((h, Vec::new()))
+    }
+
+    async fn i_stream_post_or_put(
+        State(st): State<Arc<InteropState>>,
+        axum::extract::Path(stream_id): axum::extract::Path<String>,
+    ) -> StatusCode {
+        if stream_id.contains(":mf:") {
+            let n = st.mf_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.mf_post_tx.send(n).is_ok();
+        } else if stream_id.ends_with(":s:rust-new") {
+            let n = st.rust_session_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.rust_session_post_tx.send(n).is_ok();
+        } else if stream_id.ends_with(":s:offline-local") {
+            let n = st.offline_doc_posts.fetch_add(1, Ordering::SeqCst) + 1;
+            let _delivered = st.offline_doc_post_tx.send(n).is_ok();
+        }
+        StatusCode::OK
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+
+    let idle_doc = loro::LoroDoc::new();
+    idle_doc.get_text("msg").insert(0, "hello from ts").unwrap();
+    let idle_snap = idle_doc.export(loro::ExportMode::Snapshot).unwrap();
+    let zstd_idle_doc_snap = zstd::bulk::compress(&idle_snap, 3).unwrap();
+
+    let ts_reply = loro::LoroDoc::new();
+    ts_reply.get_text("msg").insert(0, "ts-live-reply").unwrap();
+    let live_ts_reply_doc = ts_reply.export(loro::ExportMode::Snapshot).unwrap();
+
+    let zstd_flk2_initial = zstd::bulk::compress(b"FLK2-initial", 3).unwrap();
+    let zstd_flk2_after_410 = zstd::bulk::compress(b"FLK2-after-410", 3).unwrap();
+
+    let (session_sse_tx, mut session_sse_rx) = watch::channel(0u32);
+    let (rust_new_sse_tx, mut rust_new_sse_rx) = watch::channel(0u32);
+    let (rust_post_tx, mut rust_post_rx) = watch::channel(0u32);
+    let (offline_post_tx, mut offline_post_rx) = watch::channel(0u32);
+    let (mf_post_tx, mut mf_post_rx) = watch::channel(0u32);
+    let (imported_tx, mut imported_rx) = watch::channel(0u32);
+    let (post_410_tx, mut post_410_rx) = watch::channel(false);
+    let (sse_offset_20_tx, mut sse_offset_20_rx) = watch::channel(false);
+    let (live_reply_tx, mut live_reply_rx) = watch::channel(false);
+
+    let state = Arc::new(InteropState {
+        origin: origin.clone(),
+        meta_boot_calls: AtomicU32::new(0),
+        session_sse_connected: session_sse_tx,
+        rust_new_sse_connected: rust_new_sse_tx,
+        meta_410_sent: AtomicBool::new(false),
+        meta_sse_offsets: Mutex::new(Vec::new()),
+        sse_offset_20_tx,
+        rust_session_posts: AtomicU32::new(0),
+        rust_session_post_tx: rust_post_tx,
+        offline_doc_posts: AtomicU32::new(0),
+        offline_doc_post_tx: offline_post_tx,
+        mf_posts: AtomicU32::new(0),
+        mf_post_tx,
+        zstd_flk2_initial,
+        zstd_flk2_after_410,
+        zstd_idle_doc_snap,
+        live_ts_reply_doc,
+    });
+
+    let app = Router::new()
+        .route("/api/query", post(i_query))
+        .route("/api/mutation", post(i_mutation))
+        .route("/api/time", get(i_time))
+        .route("/api/loro-streams/token", post(i_mint))
+        .route("/gw/ds/lody/{stream_id}/bootstrap", get(i_stream_get))
+        .route(
+            "/gw/ds/lody/{stream_id}",
+            get(i_stream_get)
+                .post(i_stream_post_or_put)
+                .put(i_stream_post_or_put),
+        )
+        .with_state(Arc::clone(&state));
+    let server = tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("credentials.json"),
+        json!({ "token": "cli_tok_i", "user": { "id": "user_i_1" } }).to_string(),
+    )
+    .unwrap();
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
+    let bootstrap = tokio::task::spawn_blocking({
+        let b = Arc::clone(&bridge);
+        let p = temp.path().to_path_buf();
+        move || b.bootstrap_catalog(&p, "m_i_1").unwrap().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let sync_port = Arc::new(InteropSyncPort {
+        imported_flock_bins: Mutex::new(Vec::new()),
+        imported_docs: Mutex::new(BTreeMap::new()),
+        imported_tx,
+        post_410_tx,
+        live_reply_tx,
+        list_idle: AtomicBool::new(false),
+    });
+    let (push_tx, _push_rx) = tokio::sync::mpsc::unbounded_channel();
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    let handle = bridge
+        .start(RemoteSyncContext {
+            provider_check: None,
+            data_dir: temp.path().to_path_buf(),
+            machine_id: "m_i_1".to_string(),
+            default_machine_name: "m_i_1".to_string(),
+            cli_version: "1.0.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap,
+            sync_port: sync_port.clone(),
+            local_push_sink: Arc::new(RecordingSink(push_tx)),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock,
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .unwrap();
+
+    // Queue an offline session doc update BEFORE bootstrap finishes (yield_now hasn't run bootstrap).
+    handle.notify_room_updated(
+        "ws_interop",
+        DataPlaneRoom::Doc {
+            doc_id: "session-offline-local".to_string(),
+        },
+    );
+
+    // 1. Zstd FLK2 bootstrap + 410 re-bootstrap + idle TS session zstd doc bootstrap & SSE:
+    wait_watch_at_least(&mut imported_rx, 2, 30).await;
+    wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
+    wait_watch_at_least(&mut mf_post_rx, 1, 30).await;
+    wait_watch_at_least(&mut offline_post_rx, 1, 30).await;
+
+    post_410_rx.wait_for(|v| *v).await.unwrap();
+    sse_offset_20_rx.wait_for(|v| *v).await.unwrap();
+    let offsets = state.meta_sse_offsets.lock().clone();
+    assert!(
+        offsets.contains(&"00000000000000000005".to_string())
+            && offsets.contains(&"00000000000000000020".to_string()),
+        "410 Gone must re-bootstrap :meta and advance SSE offset: {offsets:?}"
+    );
+    assert_eq!(
+        sync_port
+            .imported_docs
+            .lock()
+            .get("session-s-idle-ts")
+            .cloned(),
+        Some(vec!["hello from ts".to_string()]),
+        "idle TS session doc must bootstrap & decompress zstd snapshot"
+    );
+
+    // 2. Rust pushes new session -> lazy SSE attaches and receives TS live reply:
+    handle.notify_room_updated(
+        "ws_interop",
+        DataPlaneRoom::Doc {
+            doc_id: "session-rust-new".to_string(),
+        },
+    );
+    wait_watch_at_least(&mut rust_post_rx, 1, 30).await;
+    wait_watch_at_least(&mut rust_new_sse_rx, 1, 30).await;
+    live_reply_rx.wait_for(|v| *v).await.unwrap();
+    assert_eq!(
+        sync_port
+            .imported_docs
+            .lock()
+            .get("session-rust-new")
+            .cloned(),
+        Some(vec!["ts-live-reply".to_string()])
+    );
+
+    handle.shutdown();
+    server.abort();
+}
