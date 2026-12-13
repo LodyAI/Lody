@@ -1287,6 +1287,7 @@ impl DaemonRuntime {
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
+            && existing_op.requester_user_id == requester_uid.0
             && (existing_op.state == OperationState::Finished
                 || existing_op.items.first().is_some_and(|it| it.input_durable))
         {
@@ -1312,27 +1313,37 @@ impl DaemonRuntime {
             if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd)
                 && sha256_hex(&candidate_json) == existing_op.fingerprint
             {
+                let _op_guard = self
+                    .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
+                    .await;
+                if let Ok(Some(reloaded)) = self
+                    .deps
+                    .inbox
+                    .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
+                {
+                    existing_op = reloaded;
+                }
                 let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                if is_remote && existing_op.state == OperationState::Active {
-                    self.ensure_remote_operation_session_synced(&existing_op)
-                        .await;
-                    if let Some(reconciled) =
-                        self.reconcile_single_active_operation(&data_plane, &existing_op, false)
-                    {
-                        existing_op = reconciled;
+                match self
+                    .resolve_matched_mcp_operation_retry(
+                        &data_plane,
+                        &req.workspace_id,
+                        existing_op,
+                        is_remote,
+                        &requester_uid,
+                        "mcp_orchestration.ack_retry",
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: err },
+                        ));
                     }
                 }
-                if existing_op.state == OperationState::Finished {
-                    self.deps
-                        .inbox
-                        .acknowledge_operation_receipt(
-                            &req.invoking_session_id.0,
-                            &operation_id,
-                            now_ms,
-                        )
-                        .log_warn_if_err("mcp_orchestration.ack_retry");
-                }
-                return Ok(ok_json(existing_op.to_snapshot_json()));
             }
         }
 
@@ -1614,31 +1625,28 @@ impl DaemonRuntime {
 
         let existing_or_created = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
-            AcceptOperationOutcome::MatchedExisting(mut op) => {
-                let already_done = op.state == OperationState::Finished
-                    || op.items.first().is_some_and(|it| it.input_durable);
-                if already_done {
-                    if is_remote && op.state == OperationState::Active {
-                        self.ensure_remote_operation_session_synced(&op).await;
-                        if let Some(reconciled) =
-                            self.reconcile_single_active_operation(&data_plane, &op, false)
-                        {
-                            op = reconciled;
-                        }
+            AcceptOperationOutcome::MatchedExisting(op) => {
+                let fallback_op = op.clone();
+                match self
+                    .resolve_matched_mcp_operation_retry(
+                        &data_plane,
+                        &req.workspace_id,
+                        op,
+                        is_remote,
+                        &requester_uid,
+                        "mcp_orchestration.ack_retry",
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
+                    Ok(None) => fallback_op,
+                    Err(err) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: err },
+                        ));
                     }
-                    if op.state == OperationState::Finished {
-                        self.deps
-                            .inbox
-                            .acknowledge_operation_receipt(
-                                &req.invoking_session_id.0,
-                                &operation_id,
-                                now_ms,
-                            )
-                            .log_warn_if_err("mcp_orchestration.ack_retry");
-                    }
-                    return Ok(ok_json(op.to_snapshot_json()));
                 }
-                op
             }
             AcceptOperationOutcome::ReusedConflict | AcceptOperationOutcome::Retired => {
                 return Ok(err_resp(
@@ -1761,21 +1769,31 @@ impl DaemonRuntime {
                     &meta_fields,
                 )?;
             }
-            data_plane.mutate_loro_session_doc(
-                &req.workspace_id,
-                &target_sid,
-                is_roost,
-                &LoroSessionDocMutation::AppendUserTurn {
-                    turn_id: user_turn_id.clone(),
-                    user_id: requester_uid.0.clone(),
-                    author: Some(author),
-                    status: "pending".to_string(),
-                    text: prompt.clone(),
-                    items: None,
-                    input_config: Value::Object(cfg_obj),
-                    timestamp: now_iso,
-                },
-            )?;
+            let already_has_turn = data_plane
+                .read_loro_session_history_entries(&req.workspace_id, &target_sid)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("user")
+                        && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
+                });
+            if !already_has_turn {
+                data_plane.mutate_loro_session_doc(
+                    &req.workspace_id,
+                    &target_sid,
+                    is_roost,
+                    &LoroSessionDocMutation::AppendUserTurn {
+                        turn_id: user_turn_id.clone(),
+                        user_id: requester_uid.0.clone(),
+                        author: Some(author),
+                        status: "pending".to_string(),
+                        text: prompt.clone(),
+                        items: None,
+                        input_config: Value::Object(cfg_obj),
+                        timestamp: now_iso,
+                    },
+                )?;
+            }
             Ok(())
         })();
 
@@ -1846,35 +1864,17 @@ impl DaemonRuntime {
             }
         }
 
-        let updated = if standalone {
-            self.deps.inbox.settle_operation_direct(
+        let updated = self
+            .finalize_session_write_operation(
                 &req.invoking_session_id.0,
                 &operation_id,
-                OperationItemStatus::Succeeded,
-                Some(&target_sid),
-                Some(&user_turn_id),
-                None,
-                None,
-                None,
-                true,
-                true,
-                self.deps.clock.now_epoch_ms().as_i64(),
-            )?
-        } else {
-            self.deps.inbox.update_operation_item_target(
-                &req.invoking_session_id.0,
-                &operation_id,
-                0,
-                Some(&target_sid),
-                Some(&user_turn_id),
-                true,
-                self.deps.clock.now_epoch_ms().as_i64(),
-            )?
-        };
-        if is_remote {
-            self.dispatch_remote_session_write(&req.workspace_id, &target_sid)
-                .await;
-        }
+                &req.workspace_id,
+                &target_sid,
+                &user_turn_id,
+                is_remote,
+                standalone,
+            )
+            .await?;
 
         let snapshot = updated
             .map(|o| o.to_snapshot_json())
@@ -2042,6 +2042,7 @@ impl DaemonRuntime {
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
+            && existing_op.requester_user_id == requester_uid.0
             && (existing_op.state == OperationState::Finished
                 || existing_op.items.first().is_some_and(|it| it.input_durable))
         {
@@ -2061,27 +2062,37 @@ impl DaemonRuntime {
             if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd)
                 && sha256_hex(&candidate_json) == existing_op.fingerprint
             {
+                let _op_guard = self
+                    .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
+                    .await;
+                if let Ok(Some(reloaded)) = self
+                    .deps
+                    .inbox
+                    .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
+                {
+                    existing_op = reloaded;
+                }
                 let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                if is_remote && existing_op.state == OperationState::Active {
-                    self.ensure_remote_operation_session_synced(&existing_op)
-                        .await;
-                    if let Some(reconciled) =
-                        self.reconcile_single_active_operation(&data_plane, &existing_op, false)
-                    {
-                        existing_op = reconciled;
+                match self
+                    .resolve_matched_mcp_operation_retry(
+                        &data_plane,
+                        &req.workspace_id,
+                        existing_op,
+                        is_remote,
+                        &requester_uid,
+                        "mcp_orchestration.ack_chat_retry",
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: err },
+                        ));
                     }
                 }
-                if existing_op.state == OperationState::Finished {
-                    self.deps
-                        .inbox
-                        .acknowledge_operation_receipt(
-                            &req.invoking_session_id.0,
-                            &operation_id,
-                            now_ms,
-                        )
-                        .log_warn_if_err("mcp_orchestration.ack_chat_retry");
-                }
-                return Ok(ok_json(existing_op.to_snapshot_json()));
             }
         }
 
@@ -2261,31 +2272,28 @@ impl DaemonRuntime {
 
         let op_record = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
             AcceptOperationOutcome::Created(op) => op,
-            AcceptOperationOutcome::MatchedExisting(mut op) => {
-                let already_done = op.state == OperationState::Finished
-                    || op.items.first().is_some_and(|it| it.input_durable);
-                if already_done {
-                    if is_remote && op.state == OperationState::Active {
-                        self.ensure_remote_operation_session_synced(&op).await;
-                        if let Some(reconciled) =
-                            self.reconcile_single_active_operation(&data_plane, &op, false)
-                        {
-                            op = reconciled;
-                        }
+            AcceptOperationOutcome::MatchedExisting(op) => {
+                let fallback_op = op.clone();
+                match self
+                    .resolve_matched_mcp_operation_retry(
+                        &data_plane,
+                        &req.workspace_id,
+                        op,
+                        is_remote,
+                        &requester_uid,
+                        "mcp_orchestration.ack_chat_retry",
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(Some(resolved)) => return Ok(ok_json(resolved.to_snapshot_json())),
+                    Ok(None) => fallback_op,
+                    Err(err) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: err },
+                        ));
                     }
-                    if op.state == OperationState::Finished {
-                        self.deps
-                            .inbox
-                            .acknowledge_operation_receipt(
-                                &req.invoking_session_id.0,
-                                &operation_id,
-                                now_ms,
-                            )
-                            .log_warn_if_err("mcp_orchestration.ack_chat_retry");
-                    }
-                    return Ok(ok_json(op.to_snapshot_json()));
                 }
-                op
             }
             AcceptOperationOutcome::ReusedConflict | AcceptOperationOutcome::Retired => {
                 return Ok(err_resp(
@@ -2397,7 +2405,7 @@ impl DaemonRuntime {
             Ok(())
         };
 
-        let (already_delivery_unknown, already_progressed, entry_status) = {
+        let (already_delivery_unknown, already_progressed, entry_status, already_has_user_entry) = {
             let entries = if is_roost {
                 data_plane
                     .roost_read_raw_entries(&req.workspace_id, &target_sid)
@@ -2411,6 +2419,7 @@ impl DaemonRuntime {
                 e.get("role").and_then(Value::as_str) == Some("user")
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
             });
+            let already_has_user_entry = entry.is_some();
             let entry_status = entry
                 .and_then(|e| e.get("status").and_then(Value::as_str))
                 .map(ToOwned::to_owned);
@@ -2456,7 +2465,7 @@ impl DaemonRuntime {
                     )
                 )
                 || ledger_delivery == Some("applied");
-            (unknown, progressed, entry_status)
+            (unknown, progressed, entry_status, already_has_user_entry)
         };
 
         if already_delivery_unknown {
@@ -2713,7 +2722,7 @@ impl DaemonRuntime {
                 ));
             }
         } else {
-            if let Err(err) = persist_turn_ordinarily(has_ready_mq) {
+            if !already_has_user_entry && let Err(err) = persist_turn_ordinarily(has_ready_mq) {
                 let op_err = OperationItemError {
                     code: "CHAT_WRITE_FAILED".to_string(),
                     message: err.message().to_string(),
@@ -2757,19 +2766,17 @@ impl DaemonRuntime {
             runner.schedule_session_drain(req.workspace_id.clone(), target_sid.clone());
         }
 
-        let updated = self.deps.inbox.update_operation_item_target(
-            &req.invoking_session_id.0,
-            &operation_id,
-            0,
-            Some(&target_sid),
-            Some(&user_turn_id),
-            true,
-            self.deps.clock.now_epoch_ms().as_i64(),
-        )?;
-        if is_remote {
-            self.dispatch_remote_session_write(&req.workspace_id, &target_sid)
-                .await;
-        }
+        let updated = self
+            .finalize_session_write_operation(
+                &req.invoking_session_id.0,
+                &operation_id,
+                &req.workspace_id,
+                &target_sid,
+                &user_turn_id,
+                is_remote,
+                false,
+            )
+            .await?;
 
         let mut final_delivery = delivery_label;
         if delivery_mode == "interrupt"

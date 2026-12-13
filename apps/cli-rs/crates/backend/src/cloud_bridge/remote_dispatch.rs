@@ -275,6 +275,33 @@ impl CloudCoordinator {
         Ok(())
     }
 
+    async fn flush_room_push_result(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        room: &DataPlaneRoom,
+        entry: &Arc<RoomSyncEntry>,
+        link: &Arc<WorkspaceCloudLink>,
+    ) -> PortResult<()> {
+        let res = {
+            let _guard = entry.lock.lock().await;
+            if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "cloud sync link closed",
+                ));
+            }
+            if !entry.dirty.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            self.push_room_delta_locked(workspace_id, room, entry, link)
+                .await
+        };
+        if let Err(ref err) = res {
+            self.maybe_schedule_room_push_retry(workspace_id, room, entry, link, err);
+        }
+        res
+    }
+
     pub(super) async fn dispatch_remote_session_rooms(
         self: &Arc<Self>,
         workspace_id: &str,
@@ -316,64 +343,51 @@ impl CloudCoordinator {
         }
 
         // Push the session document before Meta so the remote executor finds the doc ready as
-        // soon as Meta updates `latestUserMsgId`. Errors trigger background retries without rolling
-        // back the accepted Operation.
+        // soon as Meta updates `latestUserMsgId`. Return errors before pushing Meta so failed
+        // or timed-out doc pushes never publish an orphaned Meta pointer.
         doc_entry.dirty.store(true, Ordering::SeqCst);
-        let coord = Arc::clone(self);
-        let ws_doc = workspace_id.to_string();
-        let doc_room_push = doc_room.clone();
-        let doc_entry_push = Arc::clone(&doc_entry);
-        let link_doc = Arc::clone(&link);
-        if tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async move {
-            coord
-                .flush_room_push(&ws_doc, &doc_room_push, &doc_entry_push, &link_doc, false)
-                .await;
-        })
-        .await
-        .is_err()
-        {
-            let coord_bg = Arc::clone(self);
-            let ws_bg = workspace_id.to_string();
-            let room_bg = doc_room.clone();
-            let entry_bg = Arc::clone(&doc_entry);
-            let link_bg = Arc::clone(&link);
-            link.spawn(async move {
-                coord_bg
-                    .flush_room_push(&ws_bg, &room_bg, &entry_bg, &link_bg, false)
-                    .await;
-            });
+        let doc_flush = tokio::time::timeout(
+            REMOTE_DISPATCH_FLUSH_WAIT,
+            self.flush_room_push_result(workspace_id, &doc_room, &doc_entry, &link),
+        )
+        .await;
+        match doc_flush {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::Timeout,
+                    format!("Timed out flushing remote session doc '{session_id}'"),
+                ));
+            }
         }
 
-        if let Some((meta_link, meta_entry)) =
+        let Some((meta_link, meta_entry)) =
             self.mark_room_dirty(workspace_id, &DataPlaneRoom::Meta)
-        {
-            let coord_meta = Arc::clone(self);
-            let ws_meta = workspace_id.to_string();
-            let meta_entry_push = Arc::clone(&meta_entry);
-            let link_meta = Arc::clone(&meta_link);
-            if tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async move {
-                coord_meta
-                    .flush_room_push(
-                        &ws_meta,
-                        &DataPlaneRoom::Meta,
-                        &meta_entry_push,
-                        &link_meta,
-                        false,
-                    )
-                    .await;
-            })
-            .await
-            .is_err()
-            {
-                let coord_bg = Arc::clone(self);
-                let ws_bg = workspace_id.to_string();
-                let entry_bg = Arc::clone(&meta_entry);
-                let link_bg = Arc::clone(&meta_link);
-                meta_link.spawn(async move {
-                    coord_bg
-                        .flush_room_push(&ws_bg, &DataPlaneRoom::Meta, &entry_bg, &link_bg, false)
-                        .await;
-                });
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                format!("Workspace Meta sync link unavailable for '{workspace_id}'"),
+            ));
+        };
+        let meta_flush = tokio::time::timeout(
+            REMOTE_DISPATCH_FLUSH_WAIT,
+            self.flush_room_push_result(
+                workspace_id,
+                &DataPlaneRoom::Meta,
+                &meta_entry,
+                &meta_link,
+            ),
+        )
+        .await;
+        match meta_flush {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::Timeout,
+                    format!("Timed out flushing workspace Meta for remote session '{session_id}'"),
+                ));
             }
         }
 

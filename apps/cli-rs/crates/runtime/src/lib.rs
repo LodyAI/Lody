@@ -2805,7 +2805,7 @@ impl ApplicationService for DaemonRuntime {
             let this = self.clone();
             drop(rt.spawn(async move {
                 for op in &active {
-                    this.ensure_remote_operation_session_synced(op).await;
+                    this.recover_remote_active_operation_on_startup(op).await;
                 }
                 this.reconcile_active_operations_from_history();
             }));

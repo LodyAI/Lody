@@ -193,6 +193,7 @@ struct InMemoryOperationInbox {
     inner: MemoryInbox,
     ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
     acked: Mutex<BTreeSet<(String, String)>>,
+    notify: tokio::sync::Notify,
 }
 
 impl InMemoryOperationInbox {
@@ -201,6 +202,35 @@ impl InMemoryOperationInbox {
             .lock()
             .expect("acked")
             .contains(&(requester_sid.to_string(), op_id.to_string()))
+    }
+
+    async fn wait_for_op<F>(
+        &self,
+        requester_sid: &str,
+        op_id: &str,
+        mut pred: F,
+    ) -> StoredOperationRecord
+    where
+        F: FnMut(&StoredOperationRecord) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let notified = self.notify.notified();
+                if let Some(op) = self
+                    .ops
+                    .lock()
+                    .expect("ops")
+                    .get(&(requester_sid.to_string(), op_id.to_string()))
+                    .cloned()
+                    && pred(&op)
+                {
+                    return op;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("timed out waiting for operation transition")
     }
 }
 
@@ -283,6 +313,8 @@ impl InboxStorePort for InMemoryOperationInbox {
             finished_at: None,
         };
         ops.insert(key, rec.clone());
+        drop(ops);
+        self.notify.notify_waiters();
         Ok(AcceptOperationOutcome::Created(rec))
     }
 
@@ -323,7 +355,10 @@ impl InboxStorePort for InMemoryOperationInbox {
             }
             item.input_durable = input_durable;
         }
-        Ok(Some(op.clone()))
+        let out = Some(op.clone());
+        drop(ops);
+        self.notify.notify_waiters();
+        Ok(out)
     }
 
     fn settle_operation_direct(
@@ -374,7 +409,10 @@ impl InboxStorePort for InMemoryOperationInbox {
         op.state = OperationState::Finished;
         op.completion_json = Some(completion_json);
         op.finished_at = Some(format_iso_millis(now_ms));
-        Ok(Some(op.clone()))
+        let out = Some(op.clone());
+        drop(ops);
+        self.notify.notify_waiters();
+        Ok(out)
     }
 
     fn acknowledge_operation_receipt(
@@ -410,6 +448,8 @@ struct BridgedRemoteSyncHandle {
     flock_sync_calls: Mutex<Vec<(String, String)>>,
     session_sync_calls: Mutex<Vec<(String, String)>>,
     fail_flock_sync: Mutex<bool>,
+    fail_doc_push_remaining: Mutex<usize>,
+    fail_meta_push_remaining: Mutex<usize>,
 }
 
 impl BridgedRemoteSyncHandle {
@@ -422,7 +462,16 @@ impl BridgedRemoteSyncHandle {
             flock_sync_calls: Mutex::new(Vec::new()),
             session_sync_calls: Mutex::new(Vec::new()),
             fail_flock_sync: Mutex::new(false),
+            fail_doc_push_remaining: Mutex::new(0),
+            fail_meta_push_remaining: Mutex::new(0),
         }
+    }
+
+    fn set_fail_doc_push_once(&self) {
+        *self
+            .fail_doc_push_remaining
+            .lock()
+            .expect("fail_doc_push_remaining") = 1;
     }
 
     fn set_presence(&self, machine_id: &str, status: RemoteMachinePresence) {
@@ -514,13 +563,92 @@ impl RemoteSyncHandle for BridgedRemoteSyncHandle {
             .lock()
             .expect("dispatched")
             .push((workspace_id.to_string(), session_id.to_string()));
+        {
+            let mut rem = self
+                .fail_doc_push_remaining
+                .lock()
+                .expect("fail_doc_push_remaining");
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(PortError::retryable(
+                    "503 simulated session push failure",
+                    None,
+                ));
+            }
+        }
         let ws = WorkspaceId(workspace_id.to_string());
         let doc_room = DataPlaneRoom::Doc {
             doc_id: format!("session-{session_id}"),
         };
         self.sync_room_to_remote(&ws, &doc_room)?;
+        {
+            let mut rem = self
+                .fail_meta_push_remaining
+                .lock()
+                .expect("fail_meta_push_remaining");
+            if *rem > 0 {
+                *rem -= 1;
+                return Err(PortError::retryable(
+                    "503 simulated meta push failure",
+                    None,
+                ));
+            }
+        }
         self.sync_room_to_remote(&ws, &DataPlaneRoom::Meta)
     }
+}
+
+fn build_remote_runtime_from_stores(
+    caller_hub: &Arc<LoroEngineHub>,
+    inbox: &Arc<InMemoryOperationInbox>,
+    launches: &Arc<AtomicUsize>,
+    cp: Option<RemoteTestControlPlane>,
+) -> DaemonRuntime {
+    let caller_mid = MachineId("machine-caller".to_string());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(caller_hub)));
+    let caller_projects = Arc::new(CallerLocalProjects(vec![LocalProjectRecord {
+        project_id: LocalProjectId("caller-only-proj".to_string()),
+        name: "Caller Only Project".to_string(),
+        root_path: PathBuf::from("/tmp/caller-only"),
+        git_summary: None,
+    }]));
+    let backend: Option<Arc<dyn BackendPort>> =
+        cp.map(|c| Arc::new(RemoteTestBackend::new(c)) as Arc<dyn BackendPort>);
+
+    DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: caller_mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(caller_mid)),
+            default_cwd: PathBuf::from("/tmp/lody-remote-test"),
+            shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
+            projects: caller_projects,
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(CountingRemoteAcpLauncher {
+                launches: Arc::clone(launches),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend,
+            clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_data_plane(Arc::clone(caller_hub) as Arc<dyn DataPlaneSyncPort>)
 }
 
 fn setup_remote_env(
@@ -547,53 +675,14 @@ fn setup_remote_env(
             .expect("configure caller e2ee");
     }
 
-    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&caller_hub)));
     let inbox = Arc::new(InMemoryOperationInbox::default());
     let launches = Arc::new(AtomicUsize::new(0));
-    let caller_projects = Arc::new(CallerLocalProjects(vec![LocalProjectRecord {
-        project_id: LocalProjectId("caller-only-proj".to_string()),
-        name: "Caller Only Project".to_string(),
-        root_path: PathBuf::from("/tmp/caller-only"),
-        git_summary: None,
-    }]));
-
-    let backend: Option<Arc<dyn BackendPort>> =
-        with_backend.then(|| Arc::new(RemoteTestBackend::new(cp)) as Arc<dyn BackendPort>);
-
-    let runtime = DaemonRuntime::with_settling_timeout(
-        DaemonDependencies {
-            machine_id: caller_mid.clone(),
-            identity: Arc::new(StaticMachineIdentity(caller_mid.clone())),
-            default_cwd: PathBuf::from("/tmp/lody-remote-test"),
-            shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
-            agent_env_builder: Arc::new(|_| BTreeMap::new()),
-            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
-            storage_lease_mode: StorageLeaseMode::OnlineHost,
-            storage_lease: None,
-            engine,
-            history: Arc::new(MemoryHistory::default()),
-            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
-            projects: caller_projects,
-            schedule_repo: Arc::new(UnavailableScheduleRepo),
-            schedule_ledger: Arc::new(UnavailableScheduleLedger),
-            automation_store: Arc::new(UnavailableAutomationStore),
-            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
-            pr_poller_store: Arc::new(UnavailablePrPollerStore),
-            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
-            diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(CountingRemoteAcpLauncher {
-                launches: Arc::clone(&launches),
-            }),
-            pty: Arc::new(lody_ports::UnavailablePtyPort),
-            worktree: Arc::new(RecordingWorktree::default()),
-            backend,
-            clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
-            ids: Arc::new(SequentialIdGenerator::default()),
-        },
-        Duration::from_millis(80),
-    )
-    .with_data_plane(Arc::clone(&caller_hub) as Arc<dyn DataPlaneSyncPort>);
+    let runtime = build_remote_runtime_from_stores(
+        &caller_hub,
+        &inbox,
+        &launches,
+        with_backend.then_some(cp),
+    );
 
     let remote_handle = Arc::new(BridgedRemoteSyncHandle::new(
         Arc::clone(&caller_hub),
@@ -1275,4 +1364,511 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
         );
         assert_eq!(steer_code, "UNSUPPORTED");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalidation() {
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let principal = caller_principal("user-1");
+
+    // 1. Create: initial push fails (simulated 503) -> same operationId retry recovers cleanly.
+    let (sess_retry_sid, turn_retry_id, caller_hub, remote_hub, inbox, launches) = {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime, caller_hub, remote_hub, remote_handle, inbox, launches) =
+            setup_remote_env(cp, true, false);
+        remote_handle.set_fail_doc_push_once();
+
+        let first = extract_json_payload(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-fail-retry",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(first["state"], json!("active"));
+        assert_eq!(first["items"][0]["inputDurable"], json!(false));
+        let sid = first["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid = first["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            remote_hub
+                .read_loro_session_history_entries(&ws, &sid)
+                .unwrap_or_default()
+                .is_empty(),
+            "failed session doc push must leave remote doc empty"
+        );
+        assert!(
+            remote_hub
+                .read_session_meta_entry(&ws, &sid)
+                .unwrap()
+                .is_none(),
+            "failed session doc push must NOT publish Meta to remote"
+        );
+
+        let retried = extract_json_payload(
+            runtime
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-fail-retry",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(retried["items"][0]["inputDurable"], json!(true));
+        let remote_entries = remote_hub
+            .read_loro_session_history_entries(&ws, &sid)
+            .unwrap();
+        assert_eq!(
+            remote_entries
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(tid.as_str()))
+                .count(),
+            1,
+            "same-operationId retry must push turn exactly once"
+        );
+        let remote_meta = remote_hub
+            .read_session_meta_entry(&ws, &sid)
+            .unwrap()
+            .expect("remote meta present after retry");
+        assert_eq!(
+            remote_meta.get("latestUserMsgId").and_then(Value::as_str),
+            Some(tid.as_str())
+        );
+        (sid, tid, caller_hub, remote_hub, inbox, launches)
+    };
+
+    // 2. Create: push fails -> rebuild runtime on persisted stores + set_remote_sync_handle recovers.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime1, caller_hub2, remote_hub2, remote_handle1, inbox2, launches2) =
+            setup_remote_env(cp, true, false);
+        remote_handle1.set_fail_doc_push_once();
+
+        let first = extract_json_payload(
+            runtime1
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-fail-restart-create",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(first["items"][0]["inputDurable"], json!(false));
+        let sid2 = first["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid2 = first["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            remote_hub2
+                .read_session_meta_entry(&ws, &sid2)
+                .unwrap()
+                .is_none()
+        );
+
+        let cp_restarted = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let runtime2 =
+            build_remote_runtime_from_stores(&caller_hub2, &inbox2, &launches2, Some(cp_restarted));
+        let remote_handle2 = Arc::new(BridgedRemoteSyncHandle::new(
+            Arc::clone(&caller_hub2),
+            Arc::clone(&remote_hub2),
+        ));
+        remote_handle2.set_presence("machine-remote", RemoteMachinePresence::Online);
+        runtime2.set_remote_sync_handle(Arc::clone(&remote_handle2) as Arc<dyn RemoteSyncHandle>);
+
+        let recovered = inbox2
+            .wait_for_op("seed-sess-1", "op-fail-restart-create", |op| {
+                op.items.first().is_some_and(|it| it.input_durable)
+            })
+            .await;
+        assert_eq!(recovered.state, OperationState::Active);
+        let remote_entries = remote_hub2
+            .read_loro_session_history_entries(&ws, &sid2)
+            .unwrap();
+        assert_eq!(
+            remote_entries
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(tid2.as_str()))
+                .count(),
+            1
+        );
+        let remote_meta = remote_hub2
+            .read_session_meta_entry(&ws, &sid2)
+            .unwrap()
+            .expect("remote meta recovered on startup");
+        assert_eq!(
+            remote_meta.get("latestUserMsgId").and_then(Value::as_str),
+            Some(tid2.as_str())
+        );
+    }
+
+    // 3. Chat: first push fails -> same-operationId retry AND restart recovery both deliver turn once.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let runtime_chat =
+            build_remote_runtime_from_stores(&caller_hub, &inbox, &launches, Some(cp));
+        let handle_chat = Arc::new(BridgedRemoteSyncHandle::new(
+            Arc::clone(&caller_hub),
+            Arc::clone(&remote_hub),
+        ));
+        handle_chat.set_presence("machine-remote", RemoteMachinePresence::Online);
+        runtime_chat.set_remote_sync_handle(Arc::clone(&handle_chat) as Arc<dyn RemoteSyncHandle>);
+
+        // Mark turn 1 completed so chat sees idle target.
+        remote_hub
+            .mutate_loro_session_doc(
+                &ws,
+                &sess_retry_sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
+                    turn_id: "asst-turn-retry-1".to_string(),
+                    user_turn_id: turn_retry_id.clone(),
+                    text: "done".to_string(),
+                    finished: true,
+                    status: Some("completed".to_string()),
+                    timestamp: "2026-12-13T10:00:05.000Z".to_string(),
+                    items: None,
+                    model_id: None,
+                    model_name: None,
+                    agent_config_id: None,
+                    completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
+                },
+            )
+            .expect("complete turn 1");
+        handle_chat.refresh_workspace_meta(&ws.0).expect("meta");
+        handle_chat
+            .ensure_remote_session_synced(&ws.0, &sess_retry_sid)
+            .expect("sync session");
+
+        handle_chat.set_fail_doc_push_once();
+        let chat1 = extract_json_payload(
+            runtime_chat
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionChat {
+                        req: make_chat_req("op-chat-fail-retry", &sess_retry_sid, "Turn 2 retry"),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(chat1["items"][0]["inputDurable"], json!(false));
+        let turn2_id = chat1["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            !remote_hub
+                .read_loro_session_history_entries(&ws, &sess_retry_sid)
+                .unwrap()
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some(turn2_id.as_str())),
+            "failed chat push must not reach remote yet"
+        );
+
+        let chat1_retry = extract_json_payload(
+            runtime_chat
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionChat {
+                        req: make_chat_req("op-chat-fail-retry", &sess_retry_sid, "Turn 2 retry"),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(chat1_retry["items"][0]["inputDurable"], json!(true));
+        let entries_after_chat_retry = remote_hub
+            .read_loro_session_history_entries(&ws, &sess_retry_sid)
+            .unwrap();
+        assert_eq!(
+            entries_after_chat_retry
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(turn2_id.as_str()))
+                .count(),
+            1
+        );
+
+        // Now fail a 3rd chat push and recover via rebuild + set_remote_sync_handle.
+        handle_chat.set_fail_doc_push_once();
+        let chat2 = extract_json_payload(
+            runtime_chat
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionChat {
+                        req: make_chat_req(
+                            "op-chat-fail-restart",
+                            &sess_retry_sid,
+                            "Turn 3 restart",
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(chat2["items"][0]["inputDurable"], json!(false));
+        let turn3_id = chat2["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let cp_after = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let runtime_restarted =
+            build_remote_runtime_from_stores(&caller_hub, &inbox, &launches, Some(cp_after));
+        let handle_restarted = Arc::new(BridgedRemoteSyncHandle::new(
+            Arc::clone(&caller_hub),
+            Arc::clone(&remote_hub),
+        ));
+        handle_restarted.set_presence("machine-remote", RemoteMachinePresence::Online);
+        runtime_restarted
+            .set_remote_sync_handle(Arc::clone(&handle_restarted) as Arc<dyn RemoteSyncHandle>);
+
+        let recovered_chat = inbox
+            .wait_for_op("seed-sess-1", "op-chat-fail-restart", |op| {
+                op.items.first().is_some_and(|it| it.input_durable)
+            })
+            .await;
+        assert_eq!(recovered_chat.state, OperationState::Active);
+        let remote_entries = remote_hub
+            .read_loro_session_history_entries(&ws, &sess_retry_sid)
+            .unwrap();
+        assert_eq!(
+            remote_entries
+                .iter()
+                .filter(|e| e.get("id").and_then(Value::as_str) == Some(turn3_id.as_str()))
+                .count(),
+            1
+        );
+        let remote_meta = remote_hub
+            .read_session_meta_entry(&ws, &sess_retry_sid)
+            .unwrap()
+            .expect("remote meta updated");
+        assert_eq!(
+            remote_meta.get("latestUserMsgId").and_then(Value::as_str),
+            Some(turn3_id.as_str())
+        );
+    }
+
+    // 4. Startup recovery MUST re-validate account/permissions and settle Failed instead of pushing.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime_a, caller_hub_r, remote_hub_r, handle_a, inbox_r, launches_r) =
+            setup_remote_env(cp, true, false);
+        handle_a.set_fail_doc_push_once();
+
+        let first = extract_json_payload(
+            runtime_a
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-revoked-after-crash",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        let revoked_sid = first["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Account switched / machine permission revoked before restart recovery runs.
+        let cp_switched = RemoteTestControlPlane {
+            auth_user: Some("other-user".to_string()),
+            denied_machines: BTreeSet::from(["machine-remote".to_string()]),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let runtime_b = build_remote_runtime_from_stores(
+            &caller_hub_r,
+            &inbox_r,
+            &launches_r,
+            Some(cp_switched),
+        );
+        let handle_b = Arc::new(BridgedRemoteSyncHandle::new(
+            Arc::clone(&caller_hub_r),
+            Arc::clone(&remote_hub_r),
+        ));
+        handle_b.set_presence("machine-remote", RemoteMachinePresence::Online);
+        runtime_b.set_remote_sync_handle(Arc::clone(&handle_b) as Arc<dyn RemoteSyncHandle>);
+
+        let failed = inbox_r
+            .wait_for_op("seed-sess-1", "op-revoked-after-crash", |op| {
+                op.state == OperationState::Finished
+            })
+            .await;
+        assert_eq!(failed.items[0].status, OperationItemStatus::Failed);
+        assert!(
+            remote_hub_r
+                .read_loro_session_history_entries(&ws, &revoked_sid)
+                .unwrap_or_default()
+                .is_empty(),
+            "revoked/cross-account recovery must never push session doc to remote"
+        );
+    }
+
+    // 5. Anti-double-send: if remote ALREADY completed the turn before retry while local
+    //    `input_durable == false`, same-operationId retry settles cleanly without duplicate turns.
+    {
+        let cp = RemoteTestControlPlane {
+            auth_user: Some("user-1".to_string()),
+            denied_machines: BTreeSet::new(),
+            denied_projects: BTreeSet::new(),
+            fail_kind: None,
+        };
+        let (runtime_c, _, remote_hub_c, handle_c, _, launches_c) =
+            setup_remote_env(cp, true, false);
+        handle_c.set_fail_doc_push_once();
+
+        let first = extract_json_payload(
+            runtime_c
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-remote-already-finished",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(first["items"][0]["inputDurable"], json!(false));
+        let sid_c = first["items"][0]["target"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let tid_c = first["items"][0]["target"]["userTurnId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Simulate late cloud arrival already processed & completed on remote.
+        remote_hub_c
+            .mutate_loro_session_doc(
+                &ws,
+                &sid_c,
+                false,
+                &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: tid_c.clone(),
+                    user_id: "user-1".to_string(),
+                    author: None,
+                    status: "handled".to_string(),
+                    text: "Execute remote task".to_string(),
+                    items: None,
+                    input_config: json!({}),
+                    timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+                },
+            )
+            .expect("seed remote user turn");
+        remote_hub_c
+            .mutate_loro_session_doc(
+                &ws,
+                &sid_c,
+                false,
+                &lody_ports::LoroSessionDocMutation::UpsertAssistantTurn {
+                    turn_id: "asst-already-done".to_string(),
+                    user_turn_id: tid_c.clone(),
+                    text: "Already finished on remote".to_string(),
+                    finished: true,
+                    status: Some("completed".to_string()),
+                    timestamp: "2026-12-13T10:00:05.000Z".to_string(),
+                    items: None,
+                    model_id: None,
+                    model_name: None,
+                    agent_config_id: None,
+                    completed_at: Some("2026-12-13T10:00:05.000Z".to_string()),
+                },
+            )
+            .expect("seed remote assistant turn");
+
+        let dispatch_count_before = handle_c.dispatched_sessions.lock().expect("disp").len();
+        let settled = extract_json_payload(
+            runtime_c
+                .execute(
+                    &principal,
+                    AppCommand::McpSessionCreate {
+                        req: make_create_req(
+                            "op-remote-already-finished",
+                            Some("machine-remote"),
+                            Some("remote-proj-1"),
+                        ),
+                    },
+                )
+                .unwrap(),
+        );
+        assert_eq!(settled["state"], json!("finished"));
+        assert_eq!(
+            settled["completion"]["value"]["items"][0]["status"],
+            json!("succeeded")
+        );
+        assert_eq!(
+            handle_c.dispatched_sessions.lock().expect("disp").len(),
+            dispatch_count_before,
+            "already-finished remote op must NOT re-push to cloud"
+        );
+        assert_eq!(launches_c.load(Ordering::SeqCst), 0);
+    }
+
+    assert_eq!(
+        launches.load(Ordering::SeqCst),
+        0,
+        "remote retry/recovery must never launch local ACP"
+    );
 }

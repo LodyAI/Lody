@@ -9,8 +9,9 @@ use crate::mcp_session_read_helpers::NormalizedSessionMeta;
 use lody_app::{McpStructuredError, SessionId, UserId, WorkspaceId};
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
-    MachineId, OperationState, PortError, PortErrorKind, RemoteMachinePresence, RemoteSyncHandle,
-    StoredOperationRecord, WorkspaceSecurityMode,
+    MachineId, OperationItemError, OperationItemStatus, OperationKind, OperationState, PortError,
+    PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle, StoredOperationRecord,
+    WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
@@ -108,6 +109,173 @@ fn remote_session_is_busy(meta: &NormalizedSessionMeta, entries: &[Value], now_m
         return true;
     }
     false
+}
+
+/// Validates that `local_project_id` exists, is not deleted, and belongs to `target_machine_id`
+/// in the target machine's synced Flock (no caller-local fallback).
+fn verify_remote_local_project_ownership(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    target_machine_id: &str,
+    pid: &str,
+) -> Result<Value, McpStructuredError> {
+    let proj = data_plane
+        .read_local_project_entry(workspace_id, target_machine_id, pid)
+        .map_err(map_port_err)?
+        .ok_or_else(|| {
+            err_struct(
+                "PROJECT_NOT_FOUND",
+                format!("Local project '{pid}' not found on target machine '{target_machine_id}'"),
+                false,
+            )
+        })?;
+    if proj.get("isDeleted").and_then(Value::as_bool) == Some(true)
+        || proj.get("deletedAt").is_some_and(|v| !v.is_null())
+    {
+        return Err(err_struct(
+            "PROJECT_NOT_FOUND",
+            format!("Local project '{pid}' is deleted on target machine '{target_machine_id}'"),
+            false,
+        ));
+    }
+    if let Some(proj_mid) = proj
+        .get("machineId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && proj_mid != target_machine_id
+    {
+        return Err(err_struct(
+            "PROJECT_NOT_FOUND",
+            format!(
+                "Local project '{pid}' does not belong to target machine '{target_machine_id}'"
+            ),
+            false,
+        ));
+    }
+    Ok(proj)
+}
+
+fn non_empty_trimmed_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+struct RemoteOpTargetContext {
+    target_sid: String,
+    user_turn_id: String,
+    item_index: u32,
+    standalone: bool,
+    input_durable: bool,
+    expected_machine_id: String,
+    cmd_local_project_id: Option<String>,
+    cmd_agent_config_id: Option<String>,
+}
+
+fn build_remote_op_target_context(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    local_machine_id: &str,
+    op: &StoredOperationRecord,
+) -> Option<RemoteOpTargetContext> {
+    let item = op.items.first()?;
+    let target_sid = non_empty_trimmed_str(item.target_session_id.as_deref())?;
+    let user_turn_id = non_empty_trimmed_str(item.user_turn_id.as_deref())?;
+    let frozen: Value = serde_json::from_str(&op.frozen_config_json).unwrap_or(Value::Null);
+    let canonical: Value = serde_json::from_str(&op.canonical_command_json).unwrap_or(Value::Null);
+    let ws = WorkspaceId(op.workspace_id.clone());
+    let meta = data_plane
+        .read_session_meta_entry(&ws, &target_sid)
+        .ok()
+        .flatten();
+
+    let expected_machine_id =
+        non_empty_trimmed_str(frozen.get("targetMachineId").and_then(Value::as_str))
+            .or_else(|| non_empty_trimmed_str(canonical.get("machineId").and_then(Value::as_str)))
+            .or_else(|| {
+                meta.as_ref()
+                    .and_then(|m| non_empty_trimmed_str(Some(&m.machine_id)))
+            })?;
+
+    if expected_machine_id == local_machine_id {
+        return None;
+    }
+
+    let cmd_local_project_id = canonical
+        .get("workContext")
+        .filter(|wc| wc.get("kind").and_then(Value::as_str) == Some("local"))
+        .and_then(|wc| {
+            wc.get("projectId")
+                .or_else(|| wc.get("localProjectId"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let cmd_agent_config_id =
+        non_empty_trimmed_str(frozen.get("agentConfigId").and_then(Value::as_str)).or_else(|| {
+            non_empty_trimmed_str(canonical.get("agentConfigId").and_then(Value::as_str))
+        });
+
+    Some(RemoteOpTargetContext {
+        target_sid,
+        user_turn_id,
+        item_index: item.index,
+        standalone: item.standalone,
+        input_durable: item.input_durable,
+        expected_machine_id,
+        cmd_local_project_id,
+        cmd_agent_config_id,
+    })
+}
+
+pub(crate) fn remote_turn_already_progressed(
+    meta: Option<&NormalizedSessionMeta>,
+    entries: &[Value],
+    user_turn_id: &str,
+) -> bool {
+    if let Some(m) = meta
+        && (m.processing_user_msg_id.as_deref() == Some(user_turn_id)
+            || m.last_handled_user_msg_id.as_deref() == Some(user_turn_id))
+    {
+        return true;
+    }
+    entries.iter().rev().any(|e| {
+        e.get("role").and_then(Value::as_str) == Some("user")
+            && e.get("id").and_then(Value::as_str) == Some(user_turn_id)
+            && matches!(
+                e.get("status").and_then(Value::as_str),
+                Some("processing" | "handled" | "completed" | "failed" | "canceled" | "cancelled")
+            )
+    })
+}
+
+fn local_session_has_materialized_turn(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    ws: &WorkspaceId,
+    op_kind: OperationKind,
+    target_sid: &str,
+    user_turn_id: &str,
+    meta: Option<&NormalizedSessionMeta>,
+    entries: &[Value],
+) -> bool {
+    if meta.is_none() {
+        return false;
+    }
+    let has_entry = entries.iter().any(|e| {
+        e.get("role").and_then(Value::as_str) == Some("user")
+            && e.get("id").and_then(Value::as_str) == Some(user_turn_id)
+    });
+    if has_entry {
+        return true;
+    }
+    op_kind == OperationKind::SessionChat
+        && data_plane
+            .read_session_doc_snapshot_fields(ws, target_sid)
+            .ok()
+            .flatten()
+            .is_some_and(|snap| snap.queued_count > 0)
 }
 
 fn verify_agent_config_machine_ownership(
@@ -432,44 +600,12 @@ impl DaemonRuntime {
 
                 // Remote local projects exist exclusively in the target machine's synced Flock;
                 // never fall back to the caller's own SQLite project store.
-                let proj = data_plane
-                    .read_local_project_entry(workspace_id, target_machine_id, pid)
-                    .map_err(map_port_err)?
-                    .ok_or_else(|| {
-                        err_struct(
-                            "PROJECT_NOT_FOUND",
-                            format!(
-                                "Local project '{pid}' not found on target machine '{target_machine_id}'"
-                            ),
-                            false,
-                        )
-                    })?;
-                if proj.get("isDeleted").and_then(Value::as_bool) == Some(true)
-                    || proj.get("deletedAt").is_some_and(|v| !v.is_null())
-                {
-                    return Err(err_struct(
-                        "PROJECT_NOT_FOUND",
-                        format!(
-                            "Local project '{pid}' is deleted on target machine '{target_machine_id}'"
-                        ),
-                        false,
-                    ));
-                }
-                if let Some(proj_mid) = proj
-                    .get("machineId")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && proj_mid != target_machine_id
-                {
-                    return Err(err_struct(
-                        "PROJECT_NOT_FOUND",
-                        format!(
-                            "Local project '{pid}' does not belong to target machine '{target_machine_id}'"
-                        ),
-                        false,
-                    ));
-                }
+                let _proj = verify_remote_local_project_ownership(
+                    data_plane,
+                    workspace_id,
+                    target_machine_id,
+                    pid,
+                )?;
 
                 // Strictly adhere to TS ProjectRefSchema (`kind`, `localProjectId`, optional
                 // `useWorktree`, `branch`) so remote executors accept the metadata cleanly.
@@ -629,36 +765,411 @@ impl DaemonRuntime {
         })
     }
 
-    /// Pushes remote session doc and workspace Meta deltas to cloud and ensures SSE observation
-    /// stays active. Best-effort after durable acceptance; transient failures schedule retries.
+    /// Pushes remote session doc and workspace Meta deltas to cloud (`session-{sid}` before
+    /// `Meta`) and ensures SSE observation stays active.
     pub(crate) async fn dispatch_remote_session_write(
         &self,
         workspace_id: &WorkspaceId,
         target_sid: &str,
-    ) {
-        if let Some(sink) = self.push_sink_slot.read().clone() {
-            sink.notify_room_updated(
-                &workspace_id.0,
-                DataPlaneRoom::Doc {
-                    doc_id: format!("session-{target_sid}"),
-                },
-            );
-            sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+    ) -> PortResult<()> {
+        let Some(remote_handle) = self.remote_sync_handle_cloned() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Remote machine dispatch requires an active cloud sync handle",
+            ));
+        };
+        let ws = workspace_id.0.clone();
+        let sid = target_sid.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            remote_handle.dispatch_remote_session_rooms(&ws, &sid)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if let Err(ref err) = res {
+            Err::<(), _>(err.clone()).log_warn_if_err("mcp_remote_dispatch.dispatch_rooms");
         }
-        if let Some(remote_handle) = self.remote_sync_handle_cloned() {
-            let ws = workspace_id.0.clone();
-            let sid = target_sid.to_string();
-            let res = tokio::task::spawn_blocking(move || {
-                remote_handle.dispatch_remote_session_rooms(&ws, &sid)
+        res
+    }
+
+    async fn revalidate_active_remote_operation_before_push(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        ws: &WorkspaceId,
+        op: &StoredOperationRecord,
+        ctx: &RemoteOpTargetContext,
+    ) -> Result<(), McpStructuredError> {
+        let requester_uid = UserId(op.requester_user_id.clone());
+        let remote_handle = self
+            .verify_remote_preconditions(data_plane, ws, &requester_uid, &ctx.expected_machine_id)
+            .await?;
+
+        let meta_entry = data_plane
+            .read_session_meta_entry(ws, &ctx.target_sid)
+            .map_err(map_port_err)?;
+        let Some(meta) = meta_entry.as_ref() else {
+            return Err(err_struct(
+                "SESSION_NOT_FOUND",
+                format!(
+                    "Remote target session '{}' metadata is missing",
+                    ctx.target_sid
+                ),
+                false,
+            ));
+        };
+        let normalized_meta = NormalizedSessionMeta::from_entry(meta);
+        if normalized_meta.machine_id != ctx.expected_machine_id {
+            return Err(err_struct(
+                "SESSION_PERMISSION_DENIED",
+                format!(
+                    "Target session '{}' machine binding changed from '{}' to '{}'",
+                    ctx.target_sid, ctx.expected_machine_id, normalized_meta.machine_id
+                ),
+                false,
+            ));
+        }
+        if !normalized_meta.owner_user_id.is_empty()
+            && normalized_meta.owner_user_id != requester_uid.0
+        {
+            return Err(err_struct(
+                "SESSION_PERMISSION_DENIED",
+                "Target session ownership does not match operation requester",
+                false,
+            ));
+        }
+
+        let meta_local_project_id = extract_local_project_id_from_meta(&normalized_meta);
+        if let (Some(cmd_pid), Some(meta_pid)) = (
+            ctx.cmd_local_project_id.as_deref(),
+            meta_local_project_id.as_deref(),
+        ) && cmd_pid != meta_pid
+        {
+            return Err(err_struct(
+                "SESSION_PERMISSION_DENIED",
+                "Target session project binding no longer matches operation command",
+                false,
+            ));
+        }
+        let local_project_id = meta_local_project_id.or_else(|| ctx.cmd_local_project_id.clone());
+
+        let meta_agent_cfg = non_empty_trimmed_str(normalized_meta.agent_config_id.as_deref());
+        if let (Some(cmd_cfg), Some(meta_cfg)) = (
+            ctx.cmd_agent_config_id.as_deref(),
+            meta_agent_cfg.as_deref(),
+        ) && cmd_cfg != meta_cfg
+        {
+            return Err(err_struct(
+                "INVALID_INPUT",
+                "Target session agentConfigId binding no longer matches operation command",
+                false,
+            ));
+        }
+        let agent_cfg_id = ctx.cmd_agent_config_id.clone().or(meta_agent_cfg);
+
+        self.sync_remote_machine_flock(&remote_handle, ws, &ctx.expected_machine_id)
+            .await?;
+
+        if let Some(pid) = local_project_id.as_deref() {
+            let _ = verify_remote_local_project_ownership(
+                data_plane,
+                ws,
+                &ctx.expected_machine_id,
+                pid,
+            )?;
+        }
+        if let Some(cfg_id) = agent_cfg_id.as_deref() {
+            let cfg = resolve_agent_config(data_plane, ws, &ctx.expected_machine_id, cfg_id)?;
+            verify_agent_config_machine_ownership(&cfg, &ctx.expected_machine_id, cfg_id)?;
+        }
+
+        self.verify_remote_delegated_access(
+            ws,
+            &requester_uid,
+            &ctx.expected_machine_id,
+            local_project_id.as_deref(),
+        )
+        .await
+    }
+
+    /// Reconciles, re-validates, and pushes an `Active` remote operation when its local write
+    /// has not yet been confirmed on cloud or its completion has not yet settled.
+    pub(crate) async fn recover_remote_active_operation(
+        &self,
+        op: &StoredOperationRecord,
+        fail_non_retryable_in_inbox: bool,
+    ) -> Result<StoredOperationRecord, McpStructuredError> {
+        if op.state != OperationState::Active {
+            return Ok(op.clone());
+        }
+        let Some(dp) = self.data_plane.as_ref().map(Arc::clone) else {
+            return Ok(op.clone());
+        };
+        let Some(ctx) = build_remote_op_target_context(&dp, &self.deps.machine_id.0, op) else {
+            return Ok(op.clone());
+        };
+        let ws = WorkspaceId(op.workspace_id.clone());
+
+        if let Some(rh) = self.remote_sync_handle_cloned() {
+            let rh_meta = Arc::clone(&rh);
+            let ws_meta = op.workspace_id.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || rh_meta.refresh_workspace_meta(&ws_meta)).await;
+            let rh_sess = Arc::clone(&rh);
+            let ws_sess = op.workspace_id.clone();
+            let sid_sess = ctx.target_sid.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                rh_sess.ensure_remote_session_synced(&ws_sess, &sid_sess)
             })
             .await;
-            match res {
-                Ok(inner) => inner.log_warn_if_err("mcp_remote_dispatch.dispatch_rooms"),
-                Err(err) => {
-                    Err::<(), _>(PortError::new(PortErrorKind::Internal, err.to_string()))
-                        .log_warn_if_err("mcp_remote_dispatch.dispatch_join");
+        }
+
+        let mut latest_op = op.clone();
+        if let Some(reconciled) = self.reconcile_single_active_operation(&dp, &latest_op, false) {
+            latest_op = reconciled;
+            if latest_op.state == OperationState::Finished {
+                return Ok(latest_op);
+            }
+        }
+
+        let meta_opt = dp
+            .read_session_meta_entry(&ws, &ctx.target_sid)
+            .ok()
+            .flatten()
+            .map(|e| NormalizedSessionMeta::from_entry(&e));
+        let entries = dp
+            .read_loro_session_history_entries(&ws, &ctx.target_sid)
+            .unwrap_or_default();
+
+        if remote_turn_already_progressed(meta_opt.as_ref(), &entries, &ctx.user_turn_id) {
+            if !ctx.input_durable {
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                    ctx.item_index,
+                    Some(&ctx.target_sid),
+                    Some(&ctx.user_turn_id),
+                    true,
+                    now_ms,
+                ) {
+                    latest_op = marked;
                 }
             }
+            return Ok(latest_op);
+        }
+
+        let locally_materialized = local_session_has_materialized_turn(
+            &dp,
+            &ws,
+            op.kind,
+            &ctx.target_sid,
+            &ctx.user_turn_id,
+            meta_opt.as_ref(),
+            &entries,
+        );
+        if !locally_materialized {
+            return Ok(latest_op);
+        }
+
+        if let Err(err) = self
+            .revalidate_active_remote_operation_before_push(&dp, &ws, &latest_op, &ctx)
+            .await
+        {
+            if fail_non_retryable_in_inbox && !err.retryable && !ctx.input_durable {
+                let op_err = OperationItemError {
+                    code: err.code.clone(),
+                    message: err.message.clone(),
+                    retryable: false,
+                };
+                self.deps
+                    .inbox
+                    .settle_operation_direct(
+                        &op.requester_session_id,
+                        &op.operation_id,
+                        OperationItemStatus::Failed,
+                        Some(&ctx.target_sid),
+                        Some(&ctx.user_turn_id),
+                        None,
+                        None,
+                        Some(&op_err),
+                        ctx.standalone,
+                        false,
+                        self.deps.clock.now_epoch_ms().as_i64(),
+                    )
+                    .log_warn_if_err("mcp_remote_dispatch.fail_revalidation");
+            }
+            return Err(err);
+        }
+
+        if self
+            .dispatch_remote_session_write(&ws, &ctx.target_sid)
+            .await
+            .is_ok()
+        {
+            let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+            if !ctx.input_durable {
+                if ctx.standalone {
+                    if let Ok(Some(settled)) = self.deps.inbox.settle_operation_direct(
+                        &op.requester_session_id,
+                        &op.operation_id,
+                        OperationItemStatus::Succeeded,
+                        Some(&ctx.target_sid),
+                        Some(&ctx.user_turn_id),
+                        None,
+                        None,
+                        None,
+                        true,
+                        true,
+                        now_ms,
+                    ) {
+                        return Ok(settled);
+                    }
+                } else if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                    ctx.item_index,
+                    Some(&ctx.target_sid),
+                    Some(&ctx.user_turn_id),
+                    true,
+                    now_ms,
+                ) {
+                    latest_op = marked;
+                }
+            }
+            if let Some(reconciled) = self.reconcile_single_active_operation(&dp, &latest_op, false)
+            {
+                latest_op = reconciled;
+            }
+        }
+        Ok(latest_op)
+    }
+
+    /// Startup recovery helper invoked when [`RemoteSyncHandle`] is attached. Serializes per
+    /// operation lock with concurrent retries so unpushed remote writes are flushed cleanly.
+    pub(crate) async fn recover_remote_active_operation_on_startup(
+        &self,
+        op: &StoredOperationRecord,
+    ) {
+        let _op_guard = self
+            .acquire_mcp_op_lock(&op.requester_session_id, &op.operation_id)
+            .await;
+        let current = self
+            .deps
+            .inbox
+            .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| op.clone());
+        if let Err(err) = self.recover_remote_active_operation(&current, true).await {
+            Err::<(), _>(PortError::new(PortErrorKind::Unavailable, err.message))
+                .log_warn_if_err("mcp_remote_dispatch.startup_recovery");
+        }
+    }
+
+    /// Resolves a matched existing MCP operation on retry (re-validating and re-pushing active
+    /// remote writes when needed, acknowledging finished receipts, or returning `Ok(None)` when
+    /// un-materialized local/remote input should continue into the materialization path).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_matched_mcp_operation_retry(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &WorkspaceId,
+        mut op: StoredOperationRecord,
+        is_remote: bool,
+        requester_uid: &UserId,
+        ack_label: &'static str,
+        now_ms: i64,
+    ) -> Result<Option<StoredOperationRecord>, McpStructuredError> {
+        if op.requester_user_id != requester_uid.0 {
+            return Err(err_struct(
+                "SESSION_PERMISSION_DENIED",
+                "Operation belongs to a different account",
+                false,
+            ));
+        }
+        if is_remote && op.state == OperationState::Active {
+            let already_durable = op.items.first().is_some_and(|it| it.input_durable);
+            if already_durable {
+                op = self.recover_remote_active_operation(&op, false).await?;
+            } else if let Some(sid) = op
+                .items
+                .first()
+                .and_then(|it| it.target_session_id.as_deref())
+            {
+                if let Some(rh) = self.remote_sync_handle_cloned() {
+                    let ws_str = workspace_id.0.clone();
+                    let sid_str = sid.to_string();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        rh.ensure_remote_session_synced(&ws_str, &sid_str)
+                    })
+                    .await;
+                }
+                if let Some(reconciled) =
+                    self.reconcile_single_active_operation(data_plane, &op, false)
+                {
+                    op = reconciled;
+                }
+            }
+        }
+        let already_done = op.state == OperationState::Finished
+            || op.items.first().is_some_and(|it| it.input_durable);
+        if !already_done {
+            return Ok(None);
+        }
+        if op.state == OperationState::Finished {
+            self.deps
+                .inbox
+                .acknowledge_operation_receipt(&op.requester_session_id, &op.operation_id, now_ms)
+                .log_warn_if_err(ack_label);
+        }
+        Ok(Some(op))
+    }
+
+    /// Dispatches remote session/Meta rooms first (failing closed before marking `input_durable`
+    /// or settling standalone), or immediately marks local writes durable.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn finalize_session_write_operation(
+        &self,
+        invoking_session_id: &str,
+        operation_id: &str,
+        workspace_id: &WorkspaceId,
+        target_sid: &str,
+        user_turn_id: &str,
+        is_remote: bool,
+        standalone: bool,
+    ) -> PortResult<Option<StoredOperationRecord>> {
+        if is_remote
+            && self
+                .dispatch_remote_session_write(workspace_id, target_sid)
+                .await
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        if standalone {
+            self.deps.inbox.settle_operation_direct(
+                invoking_session_id,
+                operation_id,
+                OperationItemStatus::Succeeded,
+                Some(target_sid),
+                Some(user_turn_id),
+                None,
+                None,
+                None,
+                true,
+                true,
+                now_ms,
+            )
+        } else {
+            self.deps.inbox.update_operation_item_target(
+                invoking_session_id,
+                operation_id,
+                0,
+                Some(target_sid),
+                Some(user_turn_id),
+                true,
+                now_ms,
+            )
         }
     }
 
