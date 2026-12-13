@@ -21,7 +21,8 @@ use loro_repo_client::loro_repo_types::repo_meta::{
     RepoMetaSnapshot, mark_doc_deleted, set_doc_meta_field, upsert_doc,
 };
 use loro_repo_client::loro_repo_types::{
-    FlockScanQuery, RepoError, RoostBatchWrite, RoostQuery, TextIndexDefinition, TxId,
+    ClientRequest, FlockEntry, FlockReadBudget, FlockReadSelector, FlockScanQuery, RepoError,
+    RoomKey, RoostBatchWrite, RoostQuery, RpcResult, TextIndexDefinition, TxId, WireValue,
     WritePrecondition,
 };
 use loro_repo_client::{
@@ -100,9 +101,14 @@ async fn ensure_session_doc_created(
     ))
 }
 
+struct SessionMetaState {
+    room_tx_id: TxId,
+    snapshot: RepoMetaSnapshot,
+}
+
 struct EnqueueMqOutcome {
     tx_id: TxId,
-    is_latest_in_mq: bool,
+    check_meta_publish: bool,
 }
 
 fn mq_item_turn_id(item: &Value) -> Option<&str> {
@@ -114,6 +120,11 @@ fn mq_item_turn_id(item: &Value) -> Option<&str> {
 fn mq_item_matches_turn_id(item: &Value, turn_id: &TurnId) -> bool {
     item.get("turnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
         || item.get("userTurnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
+}
+
+fn history_item_matches_turn_id(item: &Value, turn_id: &TurnId) -> bool {
+    mq_item_matches_turn_id(item, turn_id)
+        || item.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
 }
 
 fn normalized_mq_author(item: &Value) -> Option<&str> {
@@ -145,123 +156,324 @@ fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
     prompt_matches && blocks_matches && author_matches
 }
 
-fn meta_doc_string_field(
-    meta_snap: &RepoMetaSnapshot,
-    doc_id: &str,
-    field: &str,
-) -> Option<String> {
+fn same_history_user_input(existing: &Value, incoming: &Value) -> bool {
+    let existing_prompt = existing
+        .get("prompt")
+        .or_else(|| existing.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let incoming_prompt = incoming
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim);
+    if let (Some(a), Some(b)) = (existing_prompt, incoming_prompt)
+        && a != b
+    {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (
+        normalized_mq_author(existing),
+        normalized_mq_author(incoming),
+    ) && a != b
+    {
+        return false;
+    }
+    if let Some(existing_blocks) = existing.get("inputBlocks").filter(|v| !v.is_null())
+        && incoming.get("inputBlocks").filter(|v| !v.is_null()) != Some(existing_blocks)
+    {
+        return false;
+    }
+    true
+}
+
+fn meta_doc_field_json(meta_snap: &RepoMetaSnapshot, doc_id: &str, field: &str) -> Option<Value> {
     let rec = meta_snap.docs.get(doc_id)?;
     if rec.deleted {
         return None;
     }
     let raw = rec.meta.get(field)?;
-    let jv =
-        serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(raw.clone())).ok()?;
-    jv.as_str()
+    serde_json::to_value(WireValue(raw.clone())).ok()
+}
+
+fn meta_doc_string_field(
+    meta_snap: &RepoMetaSnapshot,
+    doc_id: &str,
+    field: &str,
+) -> Option<String> {
+    meta_doc_field_json(meta_snap, doc_id, field)?
+        .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
 }
 
+fn meta_doc_missing_history_contains(
+    meta_snap: &RepoMetaSnapshot,
+    doc_id: &str,
+    turn_id: &TurnId,
+) -> bool {
+    meta_doc_field_json(meta_snap, doc_id, "missingHistoryUserMsgIds")
+        .and_then(|v| v.get(&turn_id.0).and_then(Value::as_bool))
+        == Some(true)
+}
+
+fn meta_turn_already_accepted_or_terminal(
+    meta_snap: &RepoMetaSnapshot,
+    doc_id: &str,
+    turn_id: &TurnId,
+) -> bool {
+    let tid = turn_id.0.as_str();
+    [
+        "lastHandledUserMsgId",
+        "settledActivationUserMsgId",
+        "processingUserMsgId",
+        "lastCanceledTurn",
+        "lastMissingHistoryUserMsgId",
+        "latestUserMsgId",
+    ]
+    .into_iter()
+    .any(|field| meta_doc_string_field(meta_snap, doc_id, field).as_deref() == Some(tid))
+        || meta_doc_missing_history_contains(meta_snap, doc_id, turn_id)
+}
+
+async fn read_session_meta_with_tx(
+    repo_client: &loro_repo_client::RepoClient,
+    namespace_id: &str,
+    meta: &loro_repo_client::MetaHandle,
+    doc_id: &str,
+) -> PortResult<SessionMetaState> {
+    let _ = meta
+        .read(ReadMode::PullOnce)
+        .await
+        .map_err(crate::error::map_client_err)?;
+    let res = repo_client
+        .raw_call(ClientRequest::FlockReadMany {
+            namespace: namespace_id.to_owned(),
+            room: RoomKey::meta(),
+            selectors: vec![
+                FlockReadSelector::Key {
+                    key: vec![
+                        wire_value_from_json(&json!("e"))?,
+                        wire_value_from_json(&json!(doc_id))?,
+                    ],
+                },
+                FlockReadSelector::Prefix {
+                    prefix: vec![
+                        wire_value_from_json(&json!("m"))?,
+                        wire_value_from_json(&json!(doc_id))?,
+                    ],
+                },
+            ],
+            budget: FlockReadBudget {
+                max_rows: 1024,
+                max_bytes: 262_144,
+            },
+        })
+        .await
+        .map_err(crate::error::map_client_err)?;
+    match res {
+        RpcResult::FlockReadMany {
+            room_tx_id,
+            results,
+            ..
+        } => {
+            let live_entries: Vec<FlockEntry> = results
+                .into_iter()
+                .flatten()
+                .filter(|entry| !entry.deleted)
+                .map(|entry| FlockEntry {
+                    key: entry.key,
+                    value: entry.value,
+                })
+                .collect();
+            Ok(SessionMetaState {
+                room_tx_id,
+                snapshot: RepoMetaSnapshot::from_entries(&live_entries),
+            })
+        }
+        other => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("expected flock_read_many for meta, got {other:?}"),
+        )),
+    }
+}
+
 async fn read_session_mq_state(
     doc: &loro_repo_client::DocHandle,
-) -> PortResult<(TxId, Option<(TxId, Vec<Value>)>)> {
+) -> PortResult<(TxId, TxId, Option<Vec<Value>>)> {
     let mq_path = wire_path_from_segments(&[json!("mq")])?.0;
     let root_path = wire_path_from_segments(&[])?.0;
     match doc.read(mq_path, ReadMode::PullOnce).await {
         Ok(snap) => {
-            let items =
-                json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(snap.value))?
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-            Ok((snap.room_tx_id, Some((snap.tx_id, items))))
+            let items = json_from_wire_value(WireValue(snap.value))?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            Ok((snap.room_tx_id, snap.tx_id, Some(items)))
         }
         Err(err) if is_path_not_found_client_error(&err) => {
             let root_snap = doc
                 .read(root_path, ReadMode::PullOnce)
                 .await
                 .map_err(crate::error::map_client_err)?;
-            let root_val = json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(
-                root_snap.value,
-            ))?;
-            let maybe_items = root_val
-                .get("mq")
-                .and_then(Value::as_array)
-                .cloned()
-                .map(|arr| (root_snap.tx_id, arr));
-            Ok((root_snap.room_tx_id, maybe_items))
+            let root_val = json_from_wire_value(WireValue(root_snap.value))?;
+            let maybe_items = root_val.get("mq").and_then(Value::as_array).cloned();
+            Ok((root_snap.room_tx_id, root_snap.tx_id, maybe_items))
         }
         Err(err) => Err(crate::error::map_client_err(err)),
     }
 }
 
-async fn should_publish_queued_meta(
+async fn read_session_history_items(doc: &loro_repo_client::DocHandle) -> PortResult<Vec<Value>> {
+    let history_path = wire_path_from_segments(&[json!("history")])?.0;
+    match doc.read(history_path, ReadMode::PullOnce).await {
+        Ok(snap) => Ok(json_from_wire_value(WireValue(snap.value))?
+            .as_array()
+            .cloned()
+            .unwrap_or_default()),
+        Err(err) if is_path_not_found_client_error(&err) => Ok(Vec::new()),
+        Err(err) => Err(crate::error::map_client_err(err)),
+    }
+}
+
+async fn publish_queued_meta_cas(
+    repo_client: &loro_repo_client::RepoClient,
+    namespace_id: &str,
     meta: &loro_repo_client::MetaHandle,
     doc: &loro_repo_client::DocHandle,
     doc_id: &str,
     turn_id: &TurnId,
-    outcome: &EnqueueMqOutcome,
+    now_ms: u64,
 ) -> PortResult<bool> {
-    if !outcome.is_latest_in_mq {
-        return Ok(false);
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let meta_state = read_session_meta_with_tx(repo_client, namespace_id, meta, doc_id).await?;
+        if meta_turn_already_accepted_or_terminal(&meta_state.snapshot, doc_id, turn_id) {
+            return Ok(false);
+        }
+        let (_, _, mq_state) = read_session_mq_state(doc).await?;
+        let is_still_tail = mq_state.is_some_and(|items| {
+            items.last().and_then(mq_item_turn_id) == Some(turn_id.0.as_str())
+        });
+        if !is_still_tail {
+            return Ok(false);
+        }
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: meta_state.room_tx_id,
+        };
+        match meta
+            .batch(
+                vec![
+                    set_doc_meta_field(
+                        doc_id,
+                        "latestUserMsgId",
+                        wire_value_from_json(&Value::String(turn_id.0.clone()))?,
+                    ),
+                    set_doc_meta_field(
+                        doc_id,
+                        "messageQueueUpdatedAt",
+                        wire_value_from_json(&json!(now_ms))?,
+                    ),
+                ],
+                Some(pre),
+            )
+            .await
+        {
+            Ok(_ack) => return Ok(true),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
     }
-    let meta_snap = meta
-        .read(ReadMode::PullOnce)
-        .await
-        .map_err(crate::error::map_client_err)?;
-    let latest_msg_id = meta_doc_string_field(&meta_snap, doc_id, "latestUserMsgId");
-    let last_handled_msg_id = meta_doc_string_field(&meta_snap, doc_id, "lastHandledUserMsgId");
-    if latest_msg_id.as_deref() == Some(turn_id.0.as_str())
-        || last_handled_msg_id.as_deref() == Some(turn_id.0.as_str())
-    {
-        return Ok(false);
-    }
-    let (_, mq_state) = read_session_mq_state(doc).await?;
-    Ok(mq_state.is_some_and(|(_, items)| {
-        items.last().and_then(mq_item_turn_id) == Some(turn_id.0.as_str())
-    }))
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session meta update conflicted after bounded CAS retries",
+    ))
 }
 
 async fn enqueue_session_mq_item(
+    repo_client: &loro_repo_client::RepoClient,
+    namespace_id: &str,
+    meta: &loro_repo_client::MetaHandle,
     doc: &loro_repo_client::DocHandle,
+    doc_id: &str,
     turn_id: &TurnId,
     item: Value,
 ) -> PortResult<EnqueueMqOutcome> {
     for attempt in 0..SESSION_DOC_CAS_RETRIES {
-        let (expected_room_tx_id, mq_state) = read_session_mq_state(doc).await?;
+        let (expected_room_tx_id, doc_tx_id, mq_state) = read_session_mq_state(doc).await?;
 
-        let patch = match mq_state {
-            Some((cur_tx, items)) => {
-                if let Some((idx, existing)) = items
-                    .iter()
-                    .enumerate()
-                    .find(|(_, entry)| mq_item_matches_turn_id(entry, turn_id))
-                {
-                    if !same_mq_user_input(existing, &item) {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
-                            format!(
-                                "turn '{}' already queued with conflicting payload",
-                                turn_id.0
-                            ),
-                        ));
-                    }
-                    return Ok(EnqueueMqOutcome {
-                        tx_id: cur_tx,
-                        is_latest_in_mq: idx + 1 == items.len(),
-                    });
-                }
-                wire_patch_from_ops(json!([
-                    {
-                        "op": "arr_splice",
-                        "path": ["mq"],
-                        "at": items.len(),
-                        "del": 0,
-                        "items": [item.clone()]
-                    }
-                ]))?
+        let existing_in_mq = mq_state.as_ref().and_then(|items| {
+            items
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| mq_item_matches_turn_id(entry, turn_id))
+                .map(|(idx, entry)| (idx, entry, items.len()))
+        });
+        if let Some((idx, existing, len)) = existing_in_mq {
+            if !same_mq_user_input(existing, &item) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!(
+                        "turn '{}' already queued with conflicting payload",
+                        turn_id.0
+                    ),
+                ));
             }
+            return Ok(EnqueueMqOutcome {
+                tx_id: doc_tx_id,
+                check_meta_publish: idx + 1 == len,
+            });
+        }
+        let history = read_session_history_items(doc).await?;
+        if let Some(existing_user_history) = history.iter().find(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && history_item_matches_turn_id(entry, turn_id)
+        }) {
+            if !same_history_user_input(existing_user_history, &item) {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    format!(
+                        "turn '{}' already recorded in history with conflicting payload",
+                        turn_id.0
+                    ),
+                ));
+            }
+            return Ok(EnqueueMqOutcome {
+                tx_id: doc_tx_id,
+                check_meta_publish: false,
+            });
+        }
+        if history
+            .iter()
+            .any(|entry| history_item_matches_turn_id(entry, turn_id))
+        {
+            return Ok(EnqueueMqOutcome {
+                tx_id: doc_tx_id,
+                check_meta_publish: false,
+            });
+        }
+        // Boundary: without adding new storage fields or opening/creating a roost room,
+        // once a turn leaves `mq` and is absent from `doc["history"]`, `meta` still guards
+        // turns present in trusted terminal/cursor fields, though evicted cursors and
+        // non-history payload diffs cannot be detected without schema/storage changes.
+        let meta_state = read_session_meta_with_tx(repo_client, namespace_id, meta, doc_id).await?;
+        if meta_turn_already_accepted_or_terminal(&meta_state.snapshot, doc_id, turn_id) {
+            return Ok(EnqueueMqOutcome {
+                tx_id: doc_tx_id,
+                check_meta_publish: false,
+            });
+        }
+        let patch = match mq_state {
+            Some(items) => wire_patch_from_ops(json!([
+                {
+                    "op": "arr_splice",
+                    "path": ["mq"],
+                    "at": items.len(),
+                    "del": 0,
+                    "items": [item.clone()]
+                }
+            ]))?,
             None => wire_patch_from_ops(json!([
                 {
                     "op": "set",
@@ -277,7 +489,7 @@ async fn enqueue_session_mq_item(
             Ok(ack) => {
                 return Ok(EnqueueMqOutcome {
                     tx_id: ack.tx_id,
-                    is_latest_in_mq: true,
+                    check_meta_publish: true,
                 });
             }
             Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
@@ -988,35 +1200,38 @@ async fn execute_session(
             if let Some(blocks) = input_blocks {
                 item["inputBlocks"] = blocks;
             }
-            let outcome = enqueue_session_mq_item(&doc, &tid, item).await?;
             let meta = ns.meta();
-            if should_publish_queued_meta(&meta, &doc, &doc_id, &tid, &outcome).await? {
+            let outcome = enqueue_session_mq_item(
+                runtime.repo_client(),
+                ns.id(),
+                &meta,
+                &doc,
+                &doc_id,
+                &tid,
+                item,
+            )
+            .await?;
+            if outcome.check_meta_publish {
                 let now_ms = runtime.clock().now_epoch_ms().as_u64();
-                let _ack = meta
-                    .batch(
-                        vec![
-                            set_doc_meta_field(
-                                &doc_id,
-                                "latestUserMsgId",
-                                wire_value_from_json(&Value::String(tid.0.clone()))?,
-                            ),
-                            set_doc_meta_field(
-                                &doc_id,
-                                "messageQueueUpdatedAt",
-                                wire_value_from_json(&json!(now_ms))?,
-                            ),
-                        ],
-                        None,
-                    )
-                    .await
-                    .map_err(crate::error::map_client_err)?;
-                drop(runtime.event_bus().emit(ClientEventKind::Session(
-                    SessionEvent::ActivityChanged {
-                        workspace_id: workspace_id.clone(),
-                        session_id: sid.clone(),
-                        state: "queued".to_string(),
-                    },
-                )));
+                let published = publish_queued_meta_cas(
+                    runtime.repo_client(),
+                    ns.id(),
+                    &meta,
+                    &doc,
+                    &doc_id,
+                    &tid,
+                    now_ms,
+                )
+                .await?;
+                if published {
+                    drop(runtime.event_bus().emit(ClientEventKind::Session(
+                        SessionEvent::ActivityChanged {
+                            workspace_id: workspace_id.clone(),
+                            session_id: sid.clone(),
+                            state: "queued".to_string(),
+                        },
+                    )));
+                }
             }
             json_reply(json!({
                 "workspaceId": workspace_id.0,
