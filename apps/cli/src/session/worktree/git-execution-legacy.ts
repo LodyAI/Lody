@@ -6,6 +6,10 @@ import {
   findProjectSubmoduleReference,
 } from './project-submodules';
 import {
+  dissociateSiblingWorktreeAlternates,
+  type DissociateSiblingAlternatesOptions,
+} from './worktree-alternates';
+import {
   FileLockCleanupFailed,
   LockOwnershipLost,
   LockReleaseFailed,
@@ -61,6 +65,14 @@ export const worktreeGitLegacy = {
   probeLocalProjectMember: (rootPath: string, options: PlatformFacadeOptions = {}) =>
     executeLegacy(
       probeLocalProjectMember(rootPath).pipe(Effect.provide(NodeFileSystem.layer)),
+      options
+    ),
+  dissociateSiblingWorktreeAlternates: (
+    input: DissociateSiblingAlternatesOptions,
+    options: PlatformFacadeOptions = {}
+  ) =>
+    executeLegacy(
+      dissociateSiblingWorktreeAlternates(input).pipe(Effect.provide(NodeFileSystem.layer)),
       options
     ),
   findProjectSubmoduleReference: (

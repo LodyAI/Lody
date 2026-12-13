@@ -735,6 +735,76 @@ describe('WorktreeManager', () => {
         manager.createWorktree('missing-remote-base' as SessionId, 'feat/unpushed-branch')
       ).rejects.toThrow(/BRANCH_NOT_FOUND: GitHub branch "feat\/unpushed-branch" was not found/);
     });
+
+    it('restores an existing worktree when a submodule has broken alternates, while keeping inspect and parent corruption strict', async () => {
+      const subContainer = path.join(testDir, 'sub-origin');
+      fs.mkdirSync(subContainer);
+      const subOrigin = createLocalRepo(subContainer);
+      const { sourceDir, remoteBareDir } = createRemoteRepo(testDir, 'main');
+      runGit(sourceDir, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'add',
+        subOrigin,
+        'lody-oss',
+      ]);
+      gitCommit(sourceDir, 'add submodule');
+      runGit(sourceDir, ['push', 'origin', 'main']);
+
+      manager.updateRepoUrl(toFileUrl(remoteBareDir));
+      const sessionId = 'broken-sub-restore' as SessionId;
+      const created = await manager.createWorktree(sessionId, 'main');
+      runGit(created.hostPath, [
+        '-c',
+        'protocol.file.allow=always',
+        'submodule',
+        'update',
+        '--init',
+        'lody-oss',
+      ]);
+
+      const subGitDir = path.resolve(
+        created.hostPath,
+        'lody-oss',
+        runGit(path.join(created.hostPath, 'lody-oss'), ['rev-parse', '--git-dir'])
+      );
+      const subObjectsDir = path.join(subGitDir, 'objects');
+      for (const entry of fs.readdirSync(subObjectsDir)) {
+        if (entry === 'info') continue;
+        fs.rmSync(path.join(subObjectsDir, entry), { recursive: true, force: true });
+      }
+      fs.mkdirSync(path.join(subObjectsDir, 'info'), { recursive: true });
+      fs.writeFileSync(
+        path.join(subObjectsDir, 'info', 'alternates'),
+        path.join(testDir, 'deleted-worktree', 'modules', 'lody-oss', 'objects') + '\n'
+      );
+
+      const restored = await manager.createWorktree(sessionId, 'main');
+      expect(restored).toEqual({
+        sessionId,
+        hostPath: created.hostPath,
+        branch: created.branch,
+        headSha: created.headSha,
+        isClean: false,
+      });
+
+      expect(await manager.renameBranch(sessionId, created.branch)).toEqual(restored);
+
+      expect(await manager.inspectWorktree(sessionId)).toMatchObject({ state: 'failed' });
+      await expect(manager.removeWorktree(sessionId, false)).rejects.toMatchObject({
+        _tag: 'WorktreeGitCommandFailed',
+      });
+
+      const parentGitDir = path.resolve(
+        created.hostPath,
+        runGit(created.hostPath, ['rev-parse', '--git-dir'])
+      );
+      fs.writeFileSync(path.join(parentGitDir, 'index'), 'not-a-valid-git-index');
+      await expect(manager.createWorktree(sessionId, 'main')).rejects.toMatchObject({
+        _tag: 'WorktreeGitCommandFailed',
+      });
+    });
   });
 });
 

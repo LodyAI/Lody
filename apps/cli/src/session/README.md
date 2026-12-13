@@ -1009,7 +1009,13 @@ Worktree observations use the native `WorktreeObservations` service: official
 filesystem, WorktreeGit and the existing FileLocks coordinator. The Promise manager
 executes them through `runObservationLegacy`; list/inspect own repo leases, while
 mutation information reads reuse the caller's lock. Missing and unborn state remain
-distinct from repository/infrastructure failures. See the
+distinct from repository/infrastructure failures. Existing-worktree restore and
+same-name `renameBranch` pass `allowBrokenSubmodules: true` so a submodule status
+failure degrades `isClean` to `false` once parent `git status --porcelain --ignore-submodules=all`
+succeeds, keeping `inspect`, `list`, non-force removal, and parent corruption strict.
+Before removing a worktree, `worktree/worktree-alternates.ts` repacks and dissociates
+any sibling worktree or submodule `objects/info/alternates` entry referencing the
+vanishing worktree or its admin directory. See the
 [decision](../../../../.agents/notes/implemented/architecture/2026-10-10-effect-worktree-observations.md).
 
 Local-shared `ensureRepo`/creation consumes `LocalWorktreePreparation`: source

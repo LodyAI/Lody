@@ -1,5 +1,10 @@
-import { Effect } from 'effect';
-import { WorktreeGit, worktreeGitLayer } from '@/session/worktree/git-execution';
+import { Cause, Effect, Option } from 'effect';
+import {
+  WorktreeGit,
+  WorktreeGitCommandFailed,
+  WorktreeGitExecutionFailed,
+  worktreeGitLayer,
+} from '@/session/worktree/git-execution';
 
 const WORKDIR_GIT_PROBE_TIMEOUT_MS = 1_500;
 
@@ -61,17 +66,53 @@ export const probeWorkdirGitStatusEffect = (
   if (!workdir) return Effect.succeed(undefined);
   return Effect.gen(function* () {
     const git = yield* WorktreeGit;
-    const stdout = yield* git.run({
-      cwd: workdir,
-      args: ['status', '--porcelain=v2', '--branch'],
-      timeout: WORKDIR_GIT_PROBE_TIMEOUT_MS,
-    });
-    return parseGitStatusPorcelainV2Branch(stdout);
+    return yield* git
+      .run({
+        cwd: workdir,
+        args: ['status', '--porcelain=v2', '--branch'],
+        timeout: WORKDIR_GIT_PROBE_TIMEOUT_MS,
+      })
+      .pipe(
+        Effect.map(parseGitStatusPorcelainV2Branch),
+        Effect.catchCause((cause) => {
+          const error = Cause.findErrorOption(cause);
+          if (
+            cause.reasons.length !== 1 ||
+            Option.isNone(error) ||
+            !(error.value instanceof WorktreeGitCommandFailed)
+          ) {
+            return Effect.failCause(cause);
+          }
+          return git
+            .run({
+              cwd: workdir,
+              args: ['status', '--porcelain=v2', '--branch', '--ignore-submodules=all'],
+              timeout: WORKDIR_GIT_PROBE_TIMEOUT_MS,
+            })
+            .pipe(
+              Effect.map((stdout) => ({ ...parseGitStatusPorcelainV2Branch(stdout), dirty: true }))
+            );
+        })
+      );
   }).pipe(
-    // Catch only typed Git command/execution failures; preserve ProcessReleaseFailed defects.
-    Effect.catchTags({
-      WorktreeGitCommandFailed: () => Effect.succeed(undefined),
-      WorktreeGitExecutionFailed: () => Effect.succeed(undefined),
+    // Catch only a single typed Git command/execution failure; preserve ProcessReleaseFailed defects.
+    Effect.catchCause((cause) => {
+      const error = Cause.findErrorOption(cause);
+      if (
+        cause.reasons.length === 1 &&
+        Option.isSome(error) &&
+        (error.value instanceof WorktreeGitCommandFailed ||
+          error.value instanceof WorktreeGitExecutionFailed)
+      ) {
+        return Effect.succeed(undefined);
+      }
+      return Effect.failCause(
+        Cause.fromReasons(
+          cause.reasons.map((reason) =>
+            reason._tag === 'Fail' ? Cause.makeDieReason(reason.error) : reason
+          )
+        )
+      );
     })
   );
 };
