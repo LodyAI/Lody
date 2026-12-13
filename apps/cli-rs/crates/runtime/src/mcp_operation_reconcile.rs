@@ -1,8 +1,8 @@
 use crate::DaemonRuntime;
-use crate::mcp_session_read_helpers::{NormalizedSessionMeta, assistant_output_text};
+use crate::mcp_session_read_helpers::assistant_output_text;
 use lody_ports::{
-    DataPlaneSyncPort, OperationItemError, OperationItemRecord, OperationItemStatus,
-    OperationState, StoredOperationRecord, WorkspaceId,
+    DataPlaneSyncPort, LoroMetaSessionInfo, OperationItemError, OperationItemRecord,
+    OperationItemStatus, OperationState, StoredOperationRecord, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value};
@@ -208,14 +208,23 @@ fn has_roost_delivery_unknown(
     ledger_settled_unknown || (on_startup && meta_unknown)
 }
 
-/// TS `isTargetInputDurable` (`coordinator-workflow.ts:724-755`):
-/// requires target metadata, a matching user turn row, and at least one durability signal.
+fn non_empty_trimmed_str(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// TS `isTargetInputDurable` (`coordinator-workflow.ts:724-755`), hardened for remote dispatch:
+/// caller-prewritten `latestUserMsgId` and `status: "pending"` prove only local Loro writes, never
+/// remote push durability. Unconfirmed remote operations require target-side execution evidence
+/// (`processingUserMsgId`, `lastHandledUserMsgId`, non-pending progression, or terminal reply).
 fn is_target_input_durable(
-    meta: Option<&NormalizedSessionMeta>,
+    meta: Option<&LoroMetaSessionInfo>,
     raw_meta: Option<&Map<String, Value>>,
     user_entry: Option<&Value>,
     user_turn_id: &str,
     entries: &[Value],
+    is_remote_target: bool,
 ) -> bool {
     if meta.is_none() && raw_meta.is_none() {
         return false;
@@ -223,24 +232,38 @@ fn is_target_input_durable(
     let Some(user) = user_entry else {
         return false;
     };
-    let meta_matches = meta.is_some_and(|m| {
-        m.latest_user_msg_id.as_deref() == Some(user_turn_id)
-            || m.processing_user_msg_id.as_deref() == Some(user_turn_id)
+    let target_progressed_meta = meta.is_some_and(|m| {
+        m.processing_user_msg_id.as_deref() == Some(user_turn_id)
+            || m.last_handled_user_msg_id.as_deref() == Some(user_turn_id)
     }) || raw_meta.is_some_and(|rm| {
-        rm.get("latestUserMsgId").and_then(Value::as_str) == Some(user_turn_id)
-            || rm.get("processingUserMsgId").and_then(Value::as_str) == Some(user_turn_id)
+        rm.get("processingUserMsgId").and_then(Value::as_str) == Some(user_turn_id)
             || rm.get("lastHandledUserMsgId").and_then(Value::as_str) == Some(user_turn_id)
     });
+    let prewritten_latest_meta = meta
+        .is_some_and(|m| m.latest_user_msg_id.as_deref() == Some(user_turn_id))
+        || raw_meta.is_some_and(|rm| {
+            rm.get("latestUserMsgId").and_then(Value::as_str) == Some(user_turn_id)
+        });
     let user_status = entry_status(Some(user));
     let assistant_is_terminal = entries.iter().any(|e| {
         matches_assistant_for_user_turn(e, user_turn_id) && is_terminal_assistant_entry(e)
     });
-    meta_matches
-        || matches!(
+    if is_remote_target {
+        let remote_progressed_status = matches!(
             user_status,
-            Some("handled" | "failed" | "canceled" | "cancelled")
-        )
-        || assistant_is_terminal
+            Some("processing" | "handled" | "completed" | "failed" | "canceled" | "cancelled")
+        );
+        target_progressed_meta || remote_progressed_status || assistant_is_terminal
+    } else {
+        let local_progressed_status = matches!(
+            user_status,
+            Some("handled" | "completed" | "failed" | "canceled" | "cancelled")
+        );
+        prewritten_latest_meta
+            || target_progressed_meta
+            || local_progressed_status
+            || assistant_is_terminal
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,25 +276,27 @@ pub(super) struct TargetEvaluationOutcome {
 ///
 /// Matches TS `coordinator-workflow.ts:562-618, 645-721`:
 /// - Unconfirmed input (`!item.input_durable`) first checks `is_target_input_durable` (requiring
-///   metadata + user row + durability evidence) and stays active when unconfirmed.
+///   metadata + user row + local or remote-confirmed durability evidence) and stays active otherwise.
 /// - `user.status === "handled" | "completed"` proves durability only, never turn completion.
 /// - Non-standalone success requires a matching terminal assistant entry (`userTurnId == user_turn_id`,
 ///   `finished == true` or numeric `endedAt`) with a real non-empty `id` (`assistantTurnId`).
-/// - Steer handoff (`:400-414`): if no successor assistant row exists yet, settled/failed/cancelled
-///   steer leaves the prior terminal assistant standing rather than failing the original turn.
+/// - Steer handoff (`:400-414`): if no successor assistant row exists yet, only missing/processing/
+///   `pending_apply` keeps waiting; `pending`/terminal steer leaves the prior assistant standing.
 pub(super) fn evaluate_target_settlement(
     item: &OperationItemRecord,
     user_turn_id: &str,
     entries: &[Value],
-    meta: Option<&NormalizedSessionMeta>,
+    meta: Option<&LoroMetaSessionInfo>,
     raw_meta: Option<&Map<String, Value>>,
     is_roost: bool,
+    is_remote_target: bool,
     on_startup: bool,
 ) -> TargetEvaluationOutcome {
     let is_archived = raw_meta
         .and_then(|m| m.get("isArchived"))
         .and_then(Value::as_bool)
-        == Some(true);
+        == Some(true)
+        || meta.is_some_and(|m| m.is_archived);
     let user_entry = find_user_entry(entries, user_turn_id);
     let user_status = entry_status(user_entry);
     let roost_unknown =
@@ -279,7 +304,14 @@ pub(super) fn evaluate_target_settlement(
 
     let mut promoted_input_durable = false;
     if !item.input_durable {
-        if is_target_input_durable(meta, raw_meta, user_entry, user_turn_id, entries) {
+        if is_target_input_durable(
+            meta,
+            raw_meta,
+            user_entry,
+            user_turn_id,
+            entries,
+            is_remote_target,
+        ) {
             promoted_input_durable = true;
         } else {
             if roost_unknown {
@@ -349,7 +381,7 @@ pub(super) fn evaluate_target_settlement(
                 "TARGET_CANCELLED",
                 "Target turn was cancelled",
             )),
-            _ if effective_durable && is_archived => Some(cancelled_decision(
+            _ if is_archived => Some(cancelled_decision(
                 "TARGET_ARCHIVED",
                 "Target session was archived before turn finished",
             )),
@@ -378,14 +410,12 @@ pub(super) fn evaluate_target_settlement(
             .rev()
             .find(|e| matches_assistant_for_user_turn(e, &successor_turn_id));
 
-        // TS :400-409: if successor assistant entry is absent, only unsettled input keeps waiting;
-        // otherwise an unstarted steer loses the race and `current` stands.
+        // TS :400-409: if successor assistant entry is absent, only unsettled input (`None`,
+        // `processing`, or `pending_apply`) keeps waiting; `pending` or terminal steer loses the
+        // race and `current` stands.
         if succ_latest.is_none() {
             let settling = succ_user.is_none()
-                || matches!(
-                    succ_user_status,
-                    Some("processing" | "pending_apply" | "pending")
-                );
+                || matches!(succ_user_status, Some("processing" | "pending_apply"));
             if settling {
                 return TargetEvaluationOutcome {
                     promoted_input_durable,
@@ -520,6 +550,27 @@ impl DaemonRuntime {
                 .unwrap_or_default()
         };
 
+        let frozen: Value = serde_json::from_str(&op.frozen_config_json).unwrap_or(Value::Null);
+        let canonical: Value =
+            serde_json::from_str(&op.canonical_command_json).unwrap_or(Value::Null);
+        let target_machine_id =
+            non_empty_trimmed_str(frozen.get("targetMachineId").and_then(Value::as_str))
+                .or_else(|| {
+                    non_empty_trimmed_str(canonical.get("machineId").and_then(Value::as_str))
+                })
+                .or_else(|| {
+                    meta.as_ref()
+                        .and_then(|m| non_empty_trimmed_str(Some(&m.machine_id)))
+                })
+                .or_else(|| {
+                    raw_meta.as_ref().and_then(|rm| {
+                        non_empty_trimmed_str(rm.get("machineId").and_then(Value::as_str))
+                    })
+                });
+        let is_remote_target = target_machine_id
+            .as_deref()
+            .is_none_or(|mid| mid != self.deps.machine_id.0);
+
         let outcome = evaluate_target_settlement(
             item,
             user_turn_id,
@@ -527,6 +578,7 @@ impl DaemonRuntime {
             meta.as_ref(),
             raw_meta.as_ref(),
             is_roost,
+            is_remote_target,
             on_startup,
         );
 
@@ -591,35 +643,34 @@ impl DaemonRuntime {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::collections::{BTreeMap, BTreeSet};
 
-    fn test_meta(id: &str) -> NormalizedSessionMeta {
-        NormalizedSessionMeta {
-            id: id.to_string(),
-            title: None,
-            created_at_ms: 0,
-            last_activity_ms: 0,
-            archived: false,
-            owner_user_id: "user-1".to_string(),
-            has_explicit_owner: true,
-            machine_id: "m-1".to_string(),
+    fn test_meta(session_id: &str, machine_id: &str) -> LoroMetaSessionInfo {
+        LoroMetaSessionInfo {
+            session_id: session_id.to_string(),
+            machine_id: machine_id.to_string(),
+            owner_user_id: Some("user-1".to_string()),
             agent_config_id: None,
-            agent_role_id: None,
-            opened_by_session_id: None,
-            opened_by_root_session_id: None,
+            cli_type: "custom".to_string(),
+            agent_type: "custom".to_string(),
+            project_kind: None,
+            local_project_id: None,
+            local_project_path: None,
+            use_worktree: false,
+            is_worktree: false,
+            project_branch: None,
+            base_branch: None,
+            branch_name: None,
             parent_session_id: None,
-            parent_conversation_id: None,
-            child_session_placement: None,
-            settled_at_ms: None,
-            execution_context: Value::Null,
-            branch: None,
-            pull_requests: Vec::new(),
+            repo_full_name: None,
+            acp_session_id: None,
             history_backend: Some("loro".to_string()),
+            message_queue_updated_at: None,
             latest_user_msg_id: None,
             last_handled_user_msg_id: None,
             processing_user_msg_id: None,
-            steer_turn_statuses: BTreeMap::new(),
-            missing_history_user_turns: BTreeSet::new(),
+            last_canceled_turn: None,
+            is_archived: false,
+            is_deleted: false,
         }
     }
 
@@ -639,14 +690,15 @@ mod tests {
     }
 
     #[test]
-    fn raw_assistant_without_or_conflicting_user_turn_id_is_rejected() {
-        let meta = test_meta("child-1");
+    fn raw_assistant_without_or_conflicting_user_turn_id_is_rejected_against_positive_control() {
+        let meta = test_meta("child-1", "m-1");
         let item = test_item(true, false);
 
         let missing_user_turn_id = json!({
             "role": "assistant",
             "id": "assistant-turn-1",
-            "status": "finished",
+            "finished": true,
+            "endedAt": 1_770_000_002_000i64,
             "text": "should not match by id prefix",
         });
         let out_missing = evaluate_target_settlement(
@@ -657,6 +709,7 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(out_missing.settlement.is_none());
 
@@ -664,7 +717,8 @@ mod tests {
             "role": "assistant",
             "id": "assistant-turn-1",
             "userTurnId": "turn-other",
-            "status": "finished",
+            "finished": true,
+            "endedAt": 1_770_000_002_000i64,
             "text": "should not match wrong turn",
         });
         let out_conflict = evaluate_target_settlement(
@@ -675,8 +729,79 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(out_conflict.settlement.is_none());
+
+        let matching_control = json!({
+            "role": "assistant",
+            "id": "assistant-turn-1",
+            "userTurnId": "turn-1",
+            "finished": true,
+            "endedAt": 1_770_000_002_000i64,
+            "text": "matched reply",
+        });
+        let out_matched = evaluate_target_settlement(
+            &item,
+            "turn-1",
+            &[matching_control],
+            Some(&meta),
+            None,
+            false,
+            false,
+            false,
+        );
+        let settled = out_matched.settlement.expect("matching control settles");
+        assert_eq!(settled.status, OperationItemStatus::Succeeded);
+        assert_eq!(
+            settled.assistant_turn_id.as_deref(),
+            Some("assistant-turn-1")
+        );
+        assert_eq!(settled.output_text.as_deref(), Some("matched reply"));
+    }
+
+    #[test]
+    fn non_durable_input_distinguishes_local_from_remote_prewritten_state() {
+        let mut meta = test_meta("child-1", "m-remote");
+        meta.latest_user_msg_id = Some("turn-1".to_string());
+        let prewritten_pending_user = json!({
+            "role": "user",
+            "id": "turn-1",
+            "status": "pending",
+            "text": "hi",
+        });
+
+        // Unconfirmed remote standalone must NOT promote or settle from caller prewritten state.
+        let remote_sa = test_item(false, true);
+        let remote_out = evaluate_target_settlement(
+            &remote_sa,
+            "turn-1",
+            std::slice::from_ref(&prewritten_pending_user),
+            Some(&meta),
+            None,
+            false,
+            true,
+            false,
+        );
+        assert!(!remote_out.promoted_input_durable);
+        assert!(remote_out.settlement.is_none());
+
+        // Local target with metadata + latestUserMsgId promotes and settles normally.
+        meta.machine_id = "m-local".to_string();
+        let local_out = evaluate_target_settlement(
+            &remote_sa,
+            "turn-1",
+            &[prewritten_pending_user],
+            Some(&meta),
+            None,
+            false,
+            false,
+            false,
+        );
+        assert!(local_out.promoted_input_durable);
+        let local_settled = local_out.settlement.expect("local standalone settles");
+        assert_eq!(local_settled.status, OperationItemStatus::Succeeded);
+        assert!(local_settled.standalone);
     }
 
     #[test]
@@ -697,17 +822,19 @@ mod tests {
             None,
             false,
             false,
+            false,
         );
         assert!(!without_meta.promoted_input_durable);
         assert!(without_meta.settlement.is_none());
 
-        let meta = test_meta("child-1");
+        let meta = test_meta("child-1", "m-1");
         let with_meta = evaluate_target_settlement(
             &item,
             "turn-1",
             &[handled_user],
             Some(&meta),
             None,
+            false,
             false,
             false,
         );

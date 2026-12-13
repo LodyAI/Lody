@@ -1,15 +1,22 @@
 use super::*;
-use lody_app::{ApplicationService as _, McpOperationGetRequest, McpOrchestrationOutcome};
+use lody_app::{
+    AppCommand, AppQuery, AppResponse, ApplicationService as _, McpCreateRequest,
+    McpOperationGetRequest, McpOrchestrationOutcome,
+};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcceptOperationOutcome, AcceptOperationRequest, DataPlaneRoom, DataPlaneSyncPort,
-    LoroSessionDocMutation, OperationItemError, OperationItemRecord, OperationItemStatus,
-    OperationKind, OperationState, SequentialIdGenerator, StoredOperationRecord, VirtualClock,
-    build_operation_completion_value, format_iso_millis,
+    AcceptOperationOutcome, AcceptOperationRequest, AuthMethodDescriptor, BackendNetworkPolicy,
+    BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink, DataPlaneRoom,
+    DataPlaneSyncPort, LocalMachineRegistration, LoroSessionDocMutation, MachineAccessCheck,
+    MachineAccessDecision, OperationItemError, OperationItemRecord, OperationItemStatus,
+    OperationKind, OperationState, ProfileId, RemoteMachinePresence, RemoteSyncHandle,
+    RoomObserverGeneration, SequentialIdGenerator, StoredOperationRecord, StreamsSyncToken,
+    VirtualClock, WellKnownDiscoveryDocument, build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1336,7 +1343,96 @@ async fn non_durable_input_strict_assistant_match_and_steer_no_successor() {
         json!("base wins")
     );
 
-    // 6. Steer handoff with processing successor user row waits until successor assistant arrives, then fails/succeeds with it.
+    // Unstarted `pending` steer without successor assistant also keeps original reply (TS :400-408).
+    seed_session_meta(&hub, &ws, "child-steer-pending", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "op-steer-pending",
+        "child-steer-pending",
+        "turn-steer-p-base",
+        false,
+        true,
+    );
+    let mut pending_ledger = BTreeMap::new();
+    pending_ledger.insert(
+        "steerOperationLedger".to_string(),
+        json!({
+            "steer:turn-steer-p-succ": {
+                "expectedTurnId": "asst-steer-p-base",
+                "delivery": "applied",
+                "userTurnId": "turn-steer-p-succ",
+            }
+        }),
+    );
+    hub.update_loro_session_meta_fields(&ws, "child-steer-pending", &pending_ledger)
+        .expect("set pending steer ledger");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-pending",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-steer-p-base".to_string(),
+            user_turn_id: "turn-steer-p-base".to_string(),
+            timestamp: "2026-12-13T10:00:01.000Z".to_string(),
+            started_at: 1_770_000_001_000,
+            model_info: None,
+        },
+    )
+    .expect("ensure pending base assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-pending",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "asst-steer-p-base".to_string(),
+            text: "pending steer leaves base".to_string(),
+        },
+    )
+    .expect("append pending base text");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-pending",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-steer-p-base".to_string(),
+            ended_at: 1_770_000_002_000,
+            error_text: None,
+        },
+    )
+    .expect("finish pending base assistant");
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-pending",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-steer-p-succ".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "pending".to_string(),
+            text: "unstarted pending steer".to_string(),
+            items: None,
+            input_config: json!({}),
+            timestamp: "2026-12-13T10:00:02.500Z".to_string(),
+        },
+    )
+    .expect("append pending unstarted steer");
+    let pending_done = query_op_json(&runtime, &ws, "op-steer-pending").await;
+    assert_eq!(pending_done["state"], json!("finished"));
+    assert_eq!(
+        pending_done["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        pending_done["completion"]["value"]["items"][0]["assistantTurnId"],
+        json!("asst-steer-p-base")
+    );
+    assert_eq!(
+        pending_done["completion"]["value"]["items"][0]["output"]["text"],
+        json!("pending steer leaves base")
+    );
+
+    // 6. Steer handoff with processing/pending_apply successor user row waits until successor assistant arrives, then settles with it.
     seed_session_meta(&hub, &ws, "child-steer-wait", "loro");
     seed_op(
         &inbox,
@@ -1403,6 +1499,21 @@ async fn non_durable_input_strict_assistant_match_and_steer_no_successor() {
     let wait_snap = query_op_json(&runtime, &ws, "op-steer-wait").await;
     assert_eq!(wait_snap["state"], json!("active"));
 
+    // `pending_apply` without successor assistant also keeps waiting.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-steer-wait",
+        false,
+        &LoroSessionDocMutation::SetUserTurnStatus {
+            turn_id: "turn-steer-w-succ".to_string(),
+            status: "pending_apply".to_string(),
+            mark_read: false,
+        },
+    )
+    .expect("set pending_apply steer user");
+    let wait_pending_apply = query_op_json(&runtime, &ws, "op-steer-wait").await;
+    assert_eq!(wait_pending_apply["state"], json!("active"));
+
     hub.mutate_loro_session_doc(
         &ws,
         "child-steer-wait",
@@ -1447,4 +1558,688 @@ async fn non_durable_input_strict_assistant_match_and_steer_no_successor() {
         wait_done["completion"]["value"]["items"][0]["output"]["text"],
         json!("successor arrived")
     );
+}
+
+struct ReconcileRemoteControlPlane;
+
+impl ControlPlanePort for ReconcileRemoteControlPlane {
+    fn verify_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+    }
+
+    fn verify_session_history_read(
+        &self,
+        _: &WorkspaceId,
+        _: &MachineId,
+        _: &SessionId,
+        _: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+
+    fn has_authenticated_session(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(Some(UserId("user-1".to_string())))
+    }
+}
+
+struct ReconcileRemoteBackend {
+    profile: BackendProfile,
+    cp: ReconcileRemoteControlPlane,
+}
+
+impl ReconcileRemoteBackend {
+    fn new() -> Self {
+        Self {
+            profile: BackendProfile {
+                profile_id: ProfileId("prof-reconcile-remote".to_string()),
+                server_origin: "https://example.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-reconcile-remote".to_string(),
+                    control_api_url: "https://example.invalid/api".to_string(),
+                    auth_issuer_url: "https://example.invalid/auth".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            cp: ReconcileRemoteControlPlane,
+        }
+    }
+}
+
+impl BackendPort for ReconcileRemoteBackend {
+    fn profile(&self) -> &BackendProfile {
+        &self.profile
+    }
+
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        &self.cp
+    }
+}
+
+struct ReconcileRemoteSyncHandle {
+    caller_hub: Arc<LoroEngineHub>,
+    remote_hub: Arc<LoroEngineHub>,
+    fail_push: Arc<AtomicBool>,
+    push_attempts: Arc<AtomicUsize>,
+    push_ok_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl ReconcileRemoteSyncHandle {
+    fn sync_room_from_remote(&self, ws: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+        let exported = self.remote_hub.export_room_delta(ws, room, None)?;
+        if let Some(payload) = exported.payload {
+            drop(self.caller_hub.import_room_delta(ws, room, payload)?);
+        }
+        Ok(())
+    }
+
+    fn sync_room_to_remote(&self, ws: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+        let exported = self.caller_hub.export_room_delta(ws, room, None)?;
+        if let Some(payload) = exported.payload {
+            drop(self.remote_hub.import_room_delta(ws, room, payload)?);
+        }
+        Ok(())
+    }
+}
+
+impl DataPlanePushSink for ReconcileRemoteSyncHandle {
+    fn notify_room_updated(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+
+    fn push_session_presence(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _status: Option<Value>,
+    ) {
+    }
+
+    fn room_observer_generation(
+        &self,
+        _workspace_id: &str,
+        _room: &DataPlaneRoom,
+    ) -> RoomObserverGeneration {
+        RoomObserverGeneration::Active(1)
+    }
+
+    fn sync_room_for_read_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        _timeout_ms: u64,
+        _retain_ms: u64,
+    ) -> PortResult<()> {
+        if let DataPlaneRoom::Doc { doc_id } = room
+            && let Some(sid) = doc_id.strip_prefix("session-")
+        {
+            return self.ensure_remote_session_synced(workspace_id, sid);
+        }
+        Ok(())
+    }
+}
+
+impl RemoteSyncHandle for ReconcileRemoteSyncHandle {
+    fn shutdown(&self) {}
+
+    fn machine_presence(&self, _workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
+        if machine_id == "machine-remote" {
+            RemoteMachinePresence::Online
+        } else {
+            RemoteMachinePresence::Unknown
+        }
+    }
+
+    fn refresh_workspace_meta(&self, workspace_id: &str) -> PortResult<()> {
+        self.sync_room_from_remote(&WorkspaceId(workspace_id.to_string()), &DataPlaneRoom::Meta)
+    }
+
+    fn ensure_remote_machine_flock_synced(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{workspace_id}:mf:{machine_id}"),
+        };
+        self.sync_room_from_remote(&WorkspaceId(workspace_id.to_string()), &room)
+    }
+
+    fn ensure_remote_session_synced(&self, workspace_id: &str, session_id: &str) -> PortResult<()> {
+        let room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        self.sync_room_from_remote(&WorkspaceId(workspace_id.to_string()), &room)
+    }
+
+    fn dispatch_remote_session_rooms(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> PortResult<()> {
+        self.push_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_push.load(Ordering::SeqCst) {
+            return Err(PortError::retryable(
+                "503 simulated remote push failure",
+                None,
+            ));
+        }
+        let ws = WorkspaceId(workspace_id.to_string());
+        let doc_room = DataPlaneRoom::Doc {
+            doc_id: format!("session-{session_id}"),
+        };
+        self.sync_room_to_remote(&ws, &doc_room)?;
+        self.sync_room_to_remote(&ws, &DataPlaneRoom::Meta)?;
+        self.push_ok_tx.send_modify(|n| *n += 1);
+        Ok(())
+    }
+}
+
+struct WatchingAcpLauncher {
+    launches: tokio::sync::watch::Sender<u64>,
+    cancel_calls: Arc<AtomicUsize>,
+}
+
+impl AcpLauncherPort for WatchingAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+
+    fn launch_session(
+        &self,
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.launches.send_modify(|n| *n += 1);
+        FakeAcpLauncher {
+            cancel_calls: Arc::clone(&self.cancel_calls),
+        }
+        .launch_session(spec, sink)
+    }
+}
+
+fn build_e2e_remote_runtime(
+    caller_hub: &Arc<LoroEngineHub>,
+    inbox: &Arc<ReconcileTestInbox>,
+    clock: Arc<VirtualClock>,
+) -> (DaemonRuntime, tokio::sync::watch::Receiver<u64>) {
+    let mid = MachineId("machine-caller".to_string());
+    let (launch_tx, launch_rx) = tokio::sync::watch::channel(0u64);
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("/tmp/lody-reconcile-e2e"),
+            shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(caller_hub))),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::clone(inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(WatchingAcpLauncher {
+                launches: launch_tx,
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: Some(Arc::new(ReconcileRemoteBackend::new())),
+            clock,
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(80),
+    )
+    .with_data_plane(Arc::clone(caller_hub) as Arc<dyn DataPlaneSyncPort>);
+    (runtime, launch_rx)
+}
+
+async fn query_e2e_op(runtime: &DaemonRuntime, ws: &WorkspaceId, op_id: &str) -> Value {
+    let caller = VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: SessionId("seed-sess-1".to_string()),
+        machine_id: MachineId("machine-caller".to_string()),
+        account_id: Some(UserId("user-1".to_string())),
+    };
+    let resp = runtime
+        .query_async(
+            &caller,
+            AppQuery::McpOperationGet {
+                req: McpOperationGetRequest {
+                    workspace_id: ws.clone(),
+                    invoking_session_id: SessionId("seed-sess-1".to_string()),
+                    operation_id: op_id.to_string(),
+                },
+            },
+        )
+        .await
+        .expect("query e2e op");
+    match resp {
+        AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => payload,
+        other => panic!("expected Json payload, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn remote_push_failure_preserves_retry_and_restart_without_settling_pending() {
+    let caller_mid = MachineId("machine-caller".to_string());
+    let remote_mid = MachineId("machine-remote".to_string());
+    let ws = WorkspaceId("ws-reconcile-e2e".to_string());
+
+    let caller_hub = LoroEngineHub::in_memory(caller_mid.clone());
+    let remote_hub = LoroEngineHub::in_memory(remote_mid.clone());
+    let inbox = Arc::new(ReconcileTestInbox::default());
+    let clock = Arc::new(VirtualClock::new(1_770_000_000_000));
+
+    let fail_push = Arc::new(AtomicBool::new(true));
+    let push_attempts = Arc::new(AtomicUsize::new(0));
+    let (push_ok_tx, mut push_ok_rx) = tokio::sync::watch::channel(0u64);
+
+    let (runtime1, mut launch_rx) =
+        build_e2e_remote_runtime(&caller_hub, &inbox, Arc::clone(&clock));
+    let handle1 = Arc::new(ReconcileRemoteSyncHandle {
+        caller_hub: Arc::clone(&caller_hub),
+        remote_hub: Arc::clone(&remote_hub),
+        fail_push: Arc::clone(&fail_push),
+        push_attempts: Arc::clone(&push_attempts),
+        push_ok_tx: push_ok_tx.clone(),
+    });
+    runtime1.set_data_plane_push_sink(Arc::clone(&handle1) as Arc<dyn DataPlanePushSink>);
+    runtime1.set_remote_sync_handle(Arc::clone(&handle1) as Arc<dyn RemoteSyncHandle>);
+
+    caller_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: caller_mid.0.clone(),
+                machine_name: "Caller".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "macos".to_string(),
+            },
+        )
+        .expect("register caller");
+    remote_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: remote_mid.0.clone(),
+                machine_name: "Remote".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "linux".to_string(),
+            },
+        )
+        .expect("register remote");
+    let remote_mf = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, remote_mid.0),
+    };
+    remote_hub
+        .flock_put_batch(
+            &ws,
+            &remote_mf,
+            &[(
+                &["agentConfig", "cfg-remote-1"],
+                &json!({
+                    "id": "cfg-remote-1",
+                    "name": "Remote Agent",
+                    "machineId": remote_mid.0,
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "enabled": true,
+                }),
+            )],
+        )
+        .expect("seed remote cfg flock");
+    handle1.refresh_workspace_meta(&ws.0).expect("sync meta");
+
+    let mut seed_meta = BTreeMap::new();
+    seed_meta.insert("id".to_string(), json!("seed-sess-1"));
+    seed_meta.insert("machineId".to_string(), json!(caller_mid.0));
+    seed_meta.insert("userId".to_string(), json!("user-1"));
+    seed_meta.insert("cliType".to_string(), json!("custom"));
+    seed_meta.insert("agentType".to_string(), json!("custom"));
+    seed_meta.insert("agentConfigId".to_string(), json!("cfg-seed"));
+    seed_meta.insert("title".to_string(), json!("Seed"));
+    seed_meta.insert("historyBackend".to_string(), json!("loro"));
+    caller_hub
+        .create_loro_session_meta(&ws, "seed-sess-1", &seed_meta)
+        .expect("seed parent meta");
+    let host = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("user-1".to_string())),
+    };
+    runtime1
+        .execute_async(
+            &host,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId("seed-sess-1".to_string()),
+                turn_id: TurnId("seed-turn-1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "seed-parent".to_string(),
+                custom_acp: None,
+                mcp_server_ids: Vec::new(),
+                prompt: "Activate parent".to_string(),
+            },
+        )
+        .await
+        .expect("activate parent");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *launch_rx.borrow() < 1 {
+            if launch_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("parent active");
+
+    let agent_caller = VerifiedPrincipal::AgentSession {
+        workspace_id: ws.clone(),
+        session_id: SessionId("seed-sess-1".to_string()),
+        machine_id: caller_mid.clone(),
+        account_id: Some(UserId("user-1".to_string())),
+    };
+    let make_req = |op_id: &str, standalone: bool| McpCreateRequest {
+        workspace_id: ws.clone(),
+        invoking_session_id: SessionId("seed-sess-1".to_string()),
+        operation_id: Some(op_id.to_string()),
+        prompt: Some("Remote turn".to_string()),
+        resume: None,
+        standalone: Some(standalone),
+        parent_conversation_id: None,
+        use_current_session_as_parent: Some(false),
+        work_context: Some(json!({ "kind": "chat" })),
+        agent_config_id: Some("cfg-remote-1".to_string()),
+        agent_role_id: None,
+        agent_role_machine_id: None,
+        title: None,
+        machine_id: Some(remote_mid.0.clone()),
+        delivery_mode: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: None,
+        mcp_server_ids: None,
+        deadline_seconds: None,
+        attachments: None,
+        items: None,
+        defaults: None,
+        wait: None,
+        session_id: None,
+        adapter_id: None,
+    };
+
+    // 1. Standalone remote create whose initial push fails: caller prewrote `latestUserMsgId` and
+    //    `pending` user turn locally, so it must stay `active` with `inputDurable: false`.
+    let sa_resp = runtime1
+        .execute_async(
+            &agent_caller,
+            AppCommand::McpSessionCreate {
+                req: make_req("op-remote-sa-fail", true),
+            },
+        )
+        .await
+        .expect("create standalone remote op");
+    let AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload: sa_init }) = sa_resp
+    else {
+        panic!("expected json create response");
+    };
+    assert_eq!(sa_init["state"], json!("active"));
+    assert_eq!(sa_init["items"][0]["inputDurable"], json!(false));
+
+    // 2. Normal remote create whose initial push fails: must stay `active` + `inputDurable: false`.
+    let norm_resp = runtime1
+        .execute_async(
+            &agent_caller,
+            AppCommand::McpSessionCreate {
+                req: make_req("op-remote-norm-fail", false),
+            },
+        )
+        .await
+        .expect("create normal remote op");
+    let AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload: norm_init }) =
+        norm_resp
+    else {
+        panic!("expected json create response");
+    };
+    assert_eq!(norm_init["state"], json!("active"));
+    assert_eq!(norm_init["items"][0]["inputDurable"], json!(false));
+    let norm_target_sid = norm_init["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("norm target sid")
+        .to_string();
+    let norm_user_turn_id = norm_init["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .expect("norm user turn id")
+        .to_string();
+
+    // Retry while push still fails: neither standalone nor normal promotes/settles from `pending`.
+    let attempts_before_retry = push_attempts.load(Ordering::SeqCst);
+    let sa_retry = query_e2e_op(&runtime1, &ws, "op-remote-sa-fail").await;
+    let norm_retry = query_e2e_op(&runtime1, &ws, "op-remote-norm-fail").await;
+    assert_eq!(sa_retry["state"], json!("active"));
+    assert_eq!(sa_retry["items"][0]["inputDurable"], json!(false));
+    assert_eq!(norm_retry["state"], json!("active"));
+    assert_eq!(norm_retry["items"][0]["inputDurable"], json!(false));
+    assert!(push_attempts.load(Ordering::SeqCst) >= attempts_before_retry + 2);
+    assert!(
+        remote_hub
+            .read_loro_session_history_entries(&ws, &norm_target_sid)
+            .unwrap_or_default()
+            .is_empty()
+    );
+
+    // 3. Simulated daemon restart onto persisted `caller_hub` and `inbox` while push recovers.
+    runtime1.shutdown().await;
+    let (runtime2, _launch_rx2) = build_e2e_remote_runtime(&caller_hub, &inbox, Arc::clone(&clock));
+    let handle2 = Arc::new(ReconcileRemoteSyncHandle {
+        caller_hub: Arc::clone(&caller_hub),
+        remote_hub: Arc::clone(&remote_hub),
+        fail_push: Arc::clone(&fail_push),
+        push_attempts: Arc::clone(&push_attempts),
+        push_ok_tx,
+    });
+    runtime2.set_data_plane_push_sink(Arc::clone(&handle2) as Arc<dyn DataPlanePushSink>);
+
+    // While still disconnected/failing, restart poll does not falsely mark `pending` durable.
+    let norm_restarted_fail = query_e2e_op(&runtime2, &ws, "op-remote-norm-fail").await;
+    assert_eq!(norm_restarted_fail["state"], json!("active"));
+    assert_eq!(
+        norm_restarted_fail["items"][0]["inputDurable"],
+        json!(false)
+    );
+
+    // Recover transport and attach sync handle on restarted daemon; startup recovery flushes both.
+    let target_ok = *push_ok_rx.borrow() + 2;
+    fail_push.store(false, Ordering::SeqCst);
+    runtime2.set_remote_sync_handle(Arc::clone(&handle2) as Arc<dyn RemoteSyncHandle>);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while *push_ok_rx.borrow() < target_ok {
+            if push_ok_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("restarted runtime flushed both pending remote pushes");
+
+    // Standalone now settles succeeded once remote push succeeded; normal promotes `inputDurable`
+    // and continues waiting until remote target finishes matching assistant turn.
+    let sa_done = query_e2e_op(&runtime2, &ws, "op-remote-sa-fail").await;
+    assert_eq!(sa_done["state"], json!("finished"));
+    assert_eq!(
+        sa_done["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        sa_done["completion"]["value"]["items"][0]["standalone"],
+        json!(true)
+    );
+
+    let norm_after_push = query_e2e_op(&runtime2, &ws, "op-remote-norm-fail").await;
+    assert_eq!(norm_after_push["state"], json!("active"));
+    assert_eq!(norm_after_push["items"][0]["inputDurable"], json!(true));
+    assert!(
+        remote_hub
+            .read_loro_session_history_entries(&ws, &norm_target_sid)
+            .unwrap_or_default()
+            .iter()
+            .any(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("id").and_then(Value::as_str) == Some(norm_user_turn_id.as_str())
+            })
+    );
+
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &norm_target_sid,
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst-remote-e2e-1".to_string(),
+                user_turn_id: norm_user_turn_id.clone(),
+                timestamp: "2026-12-13T10:00:05.000Z".to_string(),
+                started_at: 1_770_000_005_000,
+                model_info: None,
+            },
+        )
+        .expect("ensure remote e2e assistant");
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &norm_target_sid,
+            false,
+            &LoroSessionDocMutation::AppendAssistantText {
+                assistant_id: "asst-remote-e2e-1".to_string(),
+                text: "remote completed".to_string(),
+            },
+        )
+        .expect("append remote e2e text");
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &norm_target_sid,
+            false,
+            &LoroSessionDocMutation::FinishAssistantTurn {
+                assistant_id: "asst-remote-e2e-1".to_string(),
+                ended_at: 1_770_000_006_000,
+                error_text: None,
+            },
+        )
+        .expect("finish remote e2e assistant");
+    let norm_done = query_e2e_op(&runtime2, &ws, "op-remote-norm-fail").await;
+    assert_eq!(norm_done["state"], json!("finished"));
+    assert_eq!(
+        norm_done["completion"]["value"]["items"][0]["assistantTurnId"],
+        json!("asst-remote-e2e-1")
+    );
+    assert_eq!(
+        norm_done["completion"]["value"]["items"][0]["output"]["text"],
+        json!("remote completed")
+    );
+
+    // 4. Local operation with `inputDurable: false` + `latestUserMsgId` + `pending` user turn is NOT blocked.
+    let mut local_meta = BTreeMap::new();
+    local_meta.insert("id".to_string(), json!("local-child-pending"));
+    local_meta.insert("machineId".to_string(), json!(caller_mid.0));
+    local_meta.insert("userId".to_string(), json!("user-1"));
+    local_meta.insert("historyBackend".to_string(), json!("loro"));
+    local_meta.insert("latestUserMsgId".to_string(), json!("turn-local-nd"));
+    caller_hub
+        .create_loro_session_meta(&ws, "local-child-pending", &local_meta)
+        .expect("seed local meta");
+    caller_hub
+        .mutate_loro_session_doc(
+            &ws,
+            "local-child-pending",
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "turn-local-nd".to_string(),
+                user_id: "user-1".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "local pending".to_string(),
+                items: None,
+                input_config: json!({}),
+                timestamp: "2026-12-13T10:00:00.000Z".to_string(),
+            },
+        )
+        .expect("append local pending user");
+    inbox.seed_active_op(&AcceptOperationRequest {
+        workspace_id: ws.clone(),
+        owner_machine_id: caller_mid.0.clone(),
+        requester_session_id: SessionId("seed-sess-1".to_string()),
+        requester_user_id: UserId("user-1".to_string()),
+        operation_id: "op-local-sa-pending".to_string(),
+        kind: OperationKind::SessionCreate,
+        fingerprint: "fp-local-sa".to_string(),
+        canonical_command_json: "{}".to_string(),
+        frozen_config_json: json!({ "targetMachineId": caller_mid.0 }).to_string(),
+        initiator_chain_depth: 0,
+        created_at_ms: 1_770_000_000_000,
+        deadline_at_ms: 1_770_000_120_000,
+        initial_items: vec![OperationItemRecord {
+            index: 0,
+            key: "session".to_string(),
+            status: OperationItemStatus::Accepted,
+            target_session_id: Some("local-child-pending".to_string()),
+            user_turn_id: Some("turn-local-nd".to_string()),
+            assistant_turn_id: None,
+            output_text: None,
+            error: None,
+            standalone: true,
+            input_durable: false,
+        }],
+    });
+    let local_done = query_e2e_op(&runtime2, &ws, "op-local-sa-pending").await;
+    assert_eq!(local_done["state"], json!("finished"));
+    assert_eq!(
+        local_done["completion"]["value"]["items"][0]["status"],
+        json!("succeeded")
+    );
+    assert_eq!(
+        local_done["completion"]["value"]["items"][0]["standalone"],
+        json!(true)
+    );
+    runtime2.shutdown().await;
 }
