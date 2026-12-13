@@ -18,6 +18,7 @@ mod cases {
         format_iso_millis,
     };
     use parking_lot::Mutex;
+    use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -618,7 +619,7 @@ mod cases {
             ids: Arc::new(SequentialIdGenerator::new(1)),
         })
         .with_data_plane(dp);
-        runtime.set_data_plane_push_sink(Arc::clone(&sync_handle) as Arc<dyn DataPlanePushSink>);
+        runtime.attach_data_plane_push_sink(Arc::clone(&sync_handle) as Arc<dyn DataPlanePushSink>);
         *runtime.remote_sync_handle.write() = Some(sync_handle as Arc<dyn RemoteSyncHandle>);
         runtime
     }
@@ -681,29 +682,18 @@ mod cases {
         assert!(entered_rx.changed().await.is_ok());
 
         // 2. Concurrent mcp_operation_cancel waits on the same op_guard until in-flight retry exits.
-        let (cancel_done_tx, cancel_done_rx) = tokio::sync::watch::channel(0u64);
-        let rt_cancel = runtime.clone();
-        let caller_cancel = caller.clone();
-        let ws_cancel = ws.clone();
-        let cancel_task = tokio::spawn(async move {
-            let resp = rt_cancel
-                .mcp_operation_cancel(
-                    &caller_cancel,
-                    McpOperationCancelRequest {
-                        workspace_id: ws_cancel,
-                        invoking_session_id: SessionId("sess-req-1".to_string()),
-                        operation_id: "op-cancel-1".to_string(),
-                    },
-                )
-                .await;
-            cancel_done_tx.send_modify(|n| *n = n.wrapping_add(1));
-            resp
-        });
-
-        tokio::task::yield_now().await;
-        assert_eq!(
-            *cancel_done_rx.borrow(),
-            0,
+        let mut cancel_fut = Box::pin(runtime.mcp_operation_cancel(
+            &caller,
+            McpOperationCancelRequest {
+                workspace_id: ws.clone(),
+                invoking_session_id: SessionId("sess-req-1".to_string()),
+                operation_id: "op-cancel-1".to_string(),
+            },
+        ));
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(cancel_fut.as_mut().poll(cx))).await;
+        assert!(
+            first_poll.is_pending(),
             "cancel must serialize on op_guard behind active retry"
         );
         assert!(runtime.has_live_delegated_operation_watch("sess-req-1", "op-cancel-1"));
@@ -712,12 +702,11 @@ mod cases {
         // cancels operation, and releases only `op-cancel-1`'s watch.
         assert!(release_tx.send(()).is_ok());
         assert!(recover_task.await.is_ok());
-        let cancel_resp = cancel_task.await;
-        assert!(cancel_resp.is_ok());
-        let Ok(Ok(AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }))) =
+        let cancel_resp = cancel_fut.await;
+        let Ok(AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload })) =
             cancel_resp
         else {
-            panic!("expected cancelled operation json response");
+            panic!("expected cancelled operation json response: {cancel_resp:?}");
         };
         assert_eq!(payload["state"], json!("finished"));
         assert_eq!(payload["completion"]["type"], json!("cancelled"));
@@ -744,8 +733,11 @@ mod cases {
         runtime
             .recover_remote_active_operation_on_startup(&stale_op)
             .await;
-        runtime.schedule_bounded_remote_op_retry("sess-req-1", "op-cancel-1");
-        tokio::task::yield_now().await;
+        runtime
+            .wait_for_bounded_remote_op_retry_exit_after("sess-req-1", "op-cancel-1", || {
+                runtime.schedule_bounded_remote_op_retry("sess-req-1", "op-cancel-1");
+            })
+            .await;
         assert_eq!(
             pushes.load(Ordering::SeqCst),
             0,
