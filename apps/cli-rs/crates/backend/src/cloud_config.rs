@@ -59,6 +59,51 @@ fn clean_opt(raw: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn normalize_endpoint_origin(raw: &str, field_name: &str) -> PortResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) || trimmed.contains("..")
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid discovery {field_name} '{raw}'"),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid discovery {field_name} '{raw}': {e}"),
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!(
+                "invalid discovery {field_name} '{raw}': unsupported scheme '{}'",
+                parsed.scheme()
+            ),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("discovery {field_name} must not contain userinfo credentials"),
+        ));
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid discovery {field_name} '{raw}': missing host"),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("discovery {field_name} must not contain query parameters or fragments"),
+        ));
+    }
+    Ok(parsed.origin().ascii_serialization())
+}
+
 pub fn read_cloud_credentials(data_dir: &Path) -> Option<CloudCredentials> {
     let raw = fs::read_to_string(data_dir.join("credentials.json")).ok()?;
     let parsed: RawCredentialsFile = serde_json::from_str(&raw).ok()?;
@@ -97,8 +142,10 @@ impl CloudSessionConfig {
         env: &CloudEnvConfig,
     ) -> PortResult<()> {
         let profile_origin = normalize_server_origin(&profile.server_origin)?;
-        let control_origin = normalize_server_origin(&profile.discovery.control_api_url)?;
-        let auth_origin = normalize_server_origin(&profile.discovery.auth_issuer_url)?;
+        let control_origin =
+            normalize_endpoint_origin(&profile.discovery.control_api_url, "control_api_url")?;
+        let auth_origin =
+            normalize_endpoint_origin(&profile.discovery.auth_issuer_url, "auth_issuer_url")?;
         let site_origin = profile
             .discovery
             .site_origin
@@ -250,5 +297,120 @@ impl CloudSessionConfig {
             credentials,
             network,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_env(server: Option<&str>, auth: Option<&str>, site: Option<&str>) -> CloudEnvConfig {
+        CloudEnvConfig {
+            is_cloud_platform: true,
+            auth_url: auth.map(str::to_string),
+            auth_site_url: site.map(str::to_string),
+            server_url: server.map(str::to_string),
+            loro_streams_ws_enabled: false,
+            https_proxy: None,
+            no_proxy: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn profile_env_conflicts_allow_discovery_endpoint_paths_while_keeping_origin_isolation() {
+        let official_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "lody-cloud",
+            "controlApiUrl": "https://api.lody.ai/api",
+            "authIssuerUrl": "https://lody.ai",
+            "siteOrigin": "https://lody.ai",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let official = ServerProfile::from_discovery_json(
+            "https://api.lody.ai",
+            official_doc,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_official_synthetic","user":{"id":"u_official"}}"#,
+        )
+        .unwrap();
+
+        let desktop_env = test_env(
+            Some("https://api.lody.ai"),
+            Some("https://api.lody.ai"),
+            Some("https://lody.ai"),
+        );
+        let session = CloudSessionConfig::resolve_from_profile(&official, &desktop_env, dir.path())
+            .unwrap()
+            .expect("resolved official session");
+        assert_eq!(session.api_base_url, "https://api.lody.ai");
+        assert_eq!(session.convex_base_url, "https://api.lody.ai/api");
+        assert_eq!(session.auth_base_url, "https://lody.ai");
+
+        // Self-hosted discovery endpoint paths (/sub/api, /auth) resolve cleanly and isolate hosts.
+        let self_doc = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-selfhost",
+            "controlApiUrl": "https://self.example:8443/sub/api",
+            "authIssuerUrl": "https://self.example:8443/auth",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+        let self_hosted = ServerProfile::from_discovery_json(
+            "https://self.example:8443",
+            self_doc,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        CloudSessionConfig::check_profile_env_conflicts(
+            &self_hosted,
+            &test_env(
+                Some("https://self.example:8443"),
+                Some("https://self.example:8443"),
+                Some("https://self.example:8443"),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            CloudSessionConfig::check_profile_env_conflicts(
+                &self_hosted,
+                &test_env(Some("https://api.lody.ai"), None, None),
+            )
+            .unwrap_err()
+            .kind,
+            PortErrorKind::Conflict
+        );
+
+        // HostEnv overrides and discovery controlApiUrl still reject invalid paths/queries.
+        for bad_env in [
+            test_env(Some("https://api.lody.ai/api"), None, None),
+            test_env(None, Some("https://api.lody.ai/auth"), None),
+            test_env(None, None, Some("https://lody.ai/site")),
+        ] {
+            assert_eq!(
+                CloudSessionConfig::check_profile_env_conflicts(&official, &bad_env)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::InvalidInput
+            );
+        }
+        for bad_control in [
+            "https://api.lody.ai/api?q=1",
+            "https://api.lody.ai/api#frag",
+            "https://api.lody.ai/../evil",
+        ] {
+            let mut mutated = official.clone();
+            mutated.discovery.control_api_url = bad_control.to_string();
+            assert_eq!(
+                CloudSessionConfig::check_profile_env_conflicts(&mutated, &desktop_env)
+                    .unwrap_err()
+                    .kind,
+                PortErrorKind::InvalidInput
+            );
+        }
     }
 }
