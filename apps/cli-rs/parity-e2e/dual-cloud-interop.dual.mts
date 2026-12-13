@@ -269,9 +269,12 @@ async function prepareMachine(cloud: Cloud, node: DualNode) {
   const scoped = { ...daemon, workspaceId: cloud.wsId };
   const dp = await daemon.connectDataPlane();
   try {
-    await registerMockAcpV2(scoped, dp, [
-      { id: AGENT_CONFIG_ID, name: 'Dual Mock V2', args: [wrapperPath] },
-    ]);
+    await registerMockAcpV2(
+      scoped,
+      dp,
+      [{ id: AGENT_CONFIG_ID, name: 'Dual Mock V2', args: [wrapperPath] }],
+      { mode: 'rpc' }
+    );
   } finally {
     dp.close();
   }
@@ -691,6 +694,8 @@ async function runDirection(callerTarget: ParityTarget, executorTarget: ParityTa
     seedMeta.set(['m', seedRoomId, 'cliType'], 'custom');
     seedMeta.set(['m', seedRoomId, 'agentType'], 'mock-parity-v2');
     seedMeta.set(['m', seedRoomId, 'agentConfigId'], AGENT_CONFIG_ID);
+    seedMeta.set(['m', seedRoomId, 'title'], 'Dual Seed Session');
+    seedMeta.set(['m', seedRoomId, 'titleSource'], 'user');
     seedMeta.set(['m', seedRoomId, 'isArchived'], false);
     seedMeta.set(['m', seedRoomId, 'createdAt'], new Date().toISOString());
     seedMeta.set(['m', seedRoomId, 'status'], { type: 'initializing' });
@@ -1490,4 +1495,70 @@ test('dual.6 regression: startDaemon returns full handle with hostPort and clean
     if (daemon) await daemon.stop().catch(() => {});
     fs.rmSync(fixtureDir, { recursive: true, force: true });
   }
+});
+
+test('dual.7 regression: registerMockAcpV2 supports explicit machine/agent-config RPC mode for Rust while preserving default Flock mode', async () => {
+  const wsId = 'ws-reg-7';
+  const mid = 'mid-reg-7';
+  const makeStubHarness = (target: ParityTarget) => {
+    const rpcCalls: any[] = [];
+    const dpUpdates: any[] = [];
+    const savedConfigs = new Map<string, any>();
+    const makeDp = () =>
+      ({
+        join: async (_ws: string, _peer: string, _room: any) => {
+          const flock = new Flock('stub-reader');
+          for (const [id, cfg] of savedConfigs.entries()) {
+            flock.set(['agentConfig', id], cfg);
+          }
+          return { payload: { bundle: flock.exportJson() } };
+        },
+        sendUpdate: (_ws: string, _peer: string, room: any, payload: any) => {
+          dpUpdates.push({ room, payload });
+          if (payload?.kind === 'flock-json' && payload.bundle) {
+            const flock = new Flock('stub-ingest');
+            flock.importJson(payload.bundle);
+            const cfg = flock.get(['agentConfig', 'cfg-reg-7']);
+            if (cfg) savedConfigs.set('cfg-reg-7', cfg);
+          }
+        },
+        close: () => {},
+      }) as unknown as DataPlaneTestClient;
+
+    const daemon = {
+      target,
+      machineId: mid,
+      workspaceId: wsId,
+      machineRpc: async (payload: any) => {
+        rpcCalls.push(payload);
+        const cfg = payload?.params?.config;
+        if (cfg?.id) savedConfigs.set(cfg.id, cfg);
+        return { status: 200, json: { ok: true, result: { outcome: { ok: true } } } };
+      },
+      connectDataPlane: async () => makeDp(),
+    } as unknown as DaemonHandle;
+
+    return { daemon, dp: makeDp(), rpcCalls, dpUpdates };
+  };
+
+  const rpcRust = makeStubHarness('rust');
+  await registerMockAcpV2(
+    rpcRust.daemon,
+    rpcRust.dp,
+    [{ id: 'cfg-reg-7', name: 'Dual Mock V2', args: ['/tmp/mock.mjs'] }],
+    { mode: 'rpc' }
+  );
+  assert.equal(rpcRust.rpcCalls.length, 1);
+  assert.equal(rpcRust.rpcCalls[0].method, 'machine/agent-config');
+  assert.equal(rpcRust.rpcCalls[0].params.action, 'save');
+  assert.equal(rpcRust.rpcCalls[0].params.expectedRevision, null);
+  assert.equal(rpcRust.rpcCalls[0].params.config.id, 'cfg-reg-7');
+  assert.equal(rpcRust.dpUpdates.length, 0);
+
+  const defaultRust = makeStubHarness('rust');
+  await registerMockAcpV2(defaultRust.daemon, defaultRust.dp, [
+    { id: 'cfg-reg-7', name: 'Mock Parity V2', args: ['/tmp/mock.mjs'] },
+  ]);
+  assert.equal(defaultRust.rpcCalls.length, 0);
+  assert.equal(defaultRust.dpUpdates.length, 1);
 });

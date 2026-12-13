@@ -847,7 +847,8 @@ export async function registerMockAcpV2(
   dp: DataPlaneTestClient,
   agents: readonly { id: string; name: string; args: string[] }[] = [
     { id: 'cfg-parity-v2', name: 'Mock Parity V2', args: [createMockAcpV2Script(daemon.tmpRoot)] },
-  ]
+  ],
+  options: { mode?: 'auto' | 'rpc' } = {}
 ) {
   const { machineId, workspaceId } = daemon;
   const room = { scope: 'flock-doc' as const, flockDocId: `${workspaceId}:mf:${machineId}` };
@@ -864,7 +865,8 @@ export async function registerMockAcpV2(
     customAcp: { command: process.execPath, args },
   }));
 
-  if (daemon.target === 'node') {
+  const useRpc = options.mode === 'rpc' || daemon.target === 'node';
+  if (useRpc) {
     for (const config of configs) {
       const saved = await daemon.machineRpc({
         workspaceId,
