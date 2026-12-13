@@ -2438,7 +2438,7 @@ async fn first_time_personal_device_discovers_e2ee_workspaces_and_pairs_without_
         }
     }
 
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let (admin, _admin_wire, _admin_kek, _admin_engine) =
         make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
@@ -2885,7 +2885,7 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
         }
     }
 
-    let cloud = Arc::new(SimControlCloud::new());
+    let cloud = Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1));
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let auth = Arc::new(SwitchableAuthAccess {
         current: Mutex::new(Ok(Some(UserId("acct-one".to_string())))),
@@ -2973,7 +2973,7 @@ async fn pair_initiate_requires_authenticated_account_and_reflects_account_switc
     );
     let (rt_2, _) = start_client_with_backend(
         acct_backend(&auth),
-        Arc::new(SimControlCloud::new()),
+        Arc::new(SimControlCloud::new(ProtocolProfile::LODY_V1)),
         clock,
         tmp.clone(),
         "tok-switch-2",
