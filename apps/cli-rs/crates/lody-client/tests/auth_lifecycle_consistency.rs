@@ -393,7 +393,7 @@ fn spawn_wire_server() -> (Arc<RepoClient>, Arc<Mutex<WireState>>) {
                     ClientRequest::AuthTokenReply { .. } => {
                         g.auth_replies.push_back(env.request);
                         let next = g.auth_reply_notify.borrow().saturating_add(1);
-                        drop(g.auth_reply_notify.send(next));
+                        g.auth_reply_notify.send_replace(next);
                         None
                     }
                     ClientRequest::EngineInfo => Some(RpcResult::EngineInfo {
@@ -910,13 +910,18 @@ async fn plaintext_fetch_token_discards_late_grant_on_switch_signout_and_mode_wi
         "in-flight connected plaintext grant must be rejected after host disconnect"
     );
 
-    // 5. Standalone mode: local credential change during mint discards late token; normal standalone works.
+    // 5. Same runtime, same server after host disconnect (`305` stayed rejected): explicit
+    // standalone credential + `verify_and_pin_mode` + `rt.set_active(Some(ws_sa))` registers
+    // `ws_sa`, `306` returns a standalone token for `ws-plain-sa`, and `307` discards on swap.
     let ws_sa = WorkspaceId("ws-plain-sa".to_string());
     host_bridge.set_connected(false);
     assert!(backend.auth.sync_bearer_token(Some("tok-alpha")));
     stub_e2ee
         .verify_and_pin_mode(&ws_sa, &WorkspaceSecurityMode::Plaintext)
         .expect("pin standalone plaintext");
+    rt.set_active(Some(ws_sa.clone()))
+        .await
+        .expect("activate standalone workspace");
 
     wire.lock().send_server_msg(ServerMessage::AuthTokenReq {
         auth_id: 306,
@@ -926,7 +931,12 @@ async fn plaintext_fetch_token_discards_late_grant_on_switch_signout_and_mode_wi
     });
     let (auth_id6, tok6, err6, _) = wait_for_auth_reply(&wire).await;
     assert_eq!(auth_id6, 306);
-    assert!(err6.is_none() && tok6.is_some());
+    assert!(err6.is_none());
+    assert!(
+        tok6.as_deref()
+            .is_some_and(|t| t.starts_with("streams-standalone-ws-plain-sa-")),
+        "expected standalone token for ws-plain-sa, got {tok6:?}"
+    );
 
     let (ent_sa, rel_sa) = backend.streams.arm_standalone_pause();
     wire.lock().send_server_msg(ServerMessage::AuthTokenReq {

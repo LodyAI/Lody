@@ -138,19 +138,6 @@ impl HostSessionGuard {
         self.state.lock().generation == ticket.generation
     }
 
-    fn fence(&self, reason: impl Into<String>) -> PortError {
-        let msg = {
-            let mut guard = self.state.lock();
-            guard.generation = guard.generation.saturating_add(1);
-            guard
-                .fenced_reason
-                .get_or_insert_with(|| reason.into())
-                .clone()
-        };
-        self.clear_remote_grants();
-        PortError::new(PortErrorKind::Unauthorized, msg)
-    }
-
     fn fence_for_generation(&self, reason: impl Into<String>, expected_gen: u64) -> PortError {
         let msg = {
             let mut guard = self.state.lock();
@@ -506,7 +493,7 @@ impl HostSessionGuard {
         };
         let auth = self.control_backend.auth_and_access();
         if had_session {
-            drop(auth.sync_bearer_token(None));
+            _ = auth.sync_bearer_token(None);
             return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
         }
         if !auth.sync_bearer_token(None)
@@ -579,12 +566,10 @@ impl HostSessionGuard {
                     guard.bound_token_digest.get_or_insert(curr_digest);
                     guard.last_session_token_digest.get_or_insert(curr_digest);
                 }
-                Some(None) => {
-                    if bound_digest.is_some() || had_prior {
-                        return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
-                    }
+                Some(None) if bound_digest.is_some() || had_prior => {
+                    return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
                 }
-                None => {}
+                Some(None) | None => {}
             }
             return Ok(self.snapshot_ticket());
         }
