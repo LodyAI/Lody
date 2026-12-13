@@ -220,22 +220,22 @@ impl ConvexControlBackend {
         })
     }
 
-    /// Constructs a [`ConvexControlBackend`] sharing an existing cloud session's [`ConvexAsyncClient`]
-    /// connection and optional revocation signal without altering persisted-profile storage layout.
-    pub fn from_cloud_client(
-        session: &CloudSessionConfig,
+    /// Constructs a [`ConvexControlBackend`] sharing an explicit [`ServerProfile`], existing
+    /// [`ConvexAsyncClient`] connection, and optional revocation signal.
+    pub fn from_profile_and_client(
+        profile: ServerProfile,
         convex: Arc<ConvexAsyncClient>,
         clock: Arc<dyn ClockPort>,
         auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> PortResult<Self> {
-        let profile = build_cloud_env_server_profile(session)?;
         profile.validate()?;
         let scm_provider_kind = if profile.server_id.is_official_cloud() {
             ScmProviderKind::GitHubCloud
         } else {
             ScmProviderKind::GenericGit
         };
-        let default_machine_name = session
+        let default_machine_name = convex
+            .config()
             .credentials
             .machine_name
             .clone()
@@ -250,6 +250,18 @@ impl ConvexControlBackend {
             os: std::env::consts::OS.to_string(),
             cli_version: env!("CARGO_PKG_VERSION").to_string(),
         })
+    }
+
+    /// Constructs a [`ConvexControlBackend`] sharing an existing cloud session's [`ConvexAsyncClient`]
+    /// connection and optional revocation signal without altering persisted-profile storage layout.
+    pub fn from_cloud_client(
+        session: &CloudSessionConfig,
+        convex: Arc<ConvexAsyncClient>,
+        clock: Arc<dyn ClockPort>,
+        auth_revoked: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> PortResult<Self> {
+        let profile = build_cloud_env_server_profile(session)?;
+        Self::from_profile_and_client(profile, convex, clock, auth_revoked)
     }
 
     /// Constructs a [`ConvexControlBackend`] strictly from [`ServerProfile`] endpoints

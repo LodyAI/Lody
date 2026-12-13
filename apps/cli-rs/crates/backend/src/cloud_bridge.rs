@@ -1,7 +1,7 @@
 mod agent_rpc;
 mod provider;
 mod remote_dispatch;
-use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig, read_cloud_credentials};
 use crate::cloud_link::{
     SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
 };
@@ -2137,13 +2137,6 @@ impl CloudCoordinator {
                             .workspace_link_for(workspace_id)
                             .is_some_and(|l| l.auth.is_revoked());
                     if is_terminal {
-                        if err.disposition.is_auth_revoked()
-                            || self
-                                .workspace_link_for(workspace_id)
-                                .is_some_and(|l| l.auth.is_revoked())
-                        {
-                            self.auth_revoked.store(true, Ordering::SeqCst);
-                        }
                         self.sync_machines
                             .lock()
                             .entry(workspace_id.to_string())
@@ -2523,6 +2516,7 @@ impl DataPlanePushSink for CloudSyncHandle {
 pub struct CloudSyncBridge {
     env: CloudEnvConfig,
     cfg: CloudSessionConfig,
+    fixed_profile: Option<lody_core::ServerProfile>,
     data_dir: PathBuf,
     convex: Arc<ConvexAsyncClient>,
     auth_revoked: Arc<AtomicBool>,
@@ -2535,10 +2529,65 @@ impl CloudSyncBridge {
         Some(Arc::new(Self {
             env,
             cfg,
+            fixed_profile: None,
             data_dir: data_dir.to_path_buf(),
             convex,
             auth_revoked: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    /// Builds a [`CloudSyncBridge`] pinned strictly to an explicit persisted [`lody_core::ServerProfile`],
+    /// rejecting any conflicting `HostEnv` URLs instead of connecting to an unintended backend.
+    pub fn from_profile_and_env(
+        profile: &lody_core::ServerProfile,
+        env: &CloudEnvConfig,
+        effective_data_dir: &Path,
+    ) -> PortResult<Option<Arc<Self>>> {
+        let Some(cfg) = CloudSessionConfig::resolve_from_profile(profile, env, effective_data_dir)?
+        else {
+            return Ok(None);
+        };
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
+        Ok(Some(Arc::new(Self {
+            env: env.clone(),
+            cfg,
+            fixed_profile: Some(profile.clone()),
+            data_dir: effective_data_dir.to_path_buf(),
+            convex,
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+        })))
+    }
+
+    fn resolve_current_session(&self, data_dir: &Path) -> Option<CloudSessionConfig> {
+        if let Some(profile) = &self.fixed_profile {
+            return CloudSessionConfig::resolve_from_profile(profile, &self.env, data_dir)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    self.env
+                        .is_cloud_platform
+                        .then(|| {
+                            read_cloud_credentials(data_dir).map(|c| self.cfg.with_credentials(c))
+                        })
+                        .flatten()
+                });
+        }
+        CloudSessionConfig::resolve(&self.env, data_dir)
+    }
+
+    /// Returns the configured API/server origin for this sync bridge.
+    pub fn api_base_url(&self) -> &str {
+        &self.cfg.api_base_url
+    }
+
+    /// Returns the configured Convex control-plane URL for this sync bridge.
+    pub fn convex_base_url(&self) -> &str {
+        &self.cfg.convex_base_url
+    }
+
+    /// Returns the configured auth issuer URL for this sync bridge.
+    pub fn auth_base_url(&self) -> &str {
+        &self.cfg.auth_base_url
     }
 
     /// Builds a [`lody_ports::BackendPort`] sharing this bridge's resolved cloud session,
@@ -2547,12 +2596,20 @@ impl CloudSyncBridge {
         &self,
         clock: Arc<dyn lody_ports::ClockPort>,
     ) -> PortResult<Arc<dyn lody_ports::BackendPort>> {
-        let control = crate::control_backend::ConvexControlBackend::from_cloud_client(
-            &self.cfg,
-            Arc::clone(&self.convex),
-            clock,
-            Some(Arc::clone(&self.auth_revoked)),
-        )?;
+        let control = match &self.fixed_profile {
+            Some(profile) => crate::control_backend::ConvexControlBackend::from_profile_and_client(
+                profile.clone(),
+                Arc::clone(&self.convex),
+                clock,
+                Some(Arc::clone(&self.auth_revoked)),
+            )?,
+            None => crate::control_backend::ConvexControlBackend::from_cloud_client(
+                &self.cfg,
+                Arc::clone(&self.convex),
+                clock,
+                Some(Arc::clone(&self.auth_revoked)),
+            )?,
+        };
         Ok(Arc::new(
             crate::control_backend::ControlBackendPortAdapter::new(Arc::new(control)),
         ))
@@ -2565,20 +2622,32 @@ impl RemoteSyncBridge for CloudSyncBridge {
         data_dir: &Path,
         machine_id: &str,
     ) -> PortResult<Option<RemoteCatalogBootstrap>> {
-        let Some(cfg) = CloudSessionConfig::resolve(&self.env, data_dir) else {
+        let Some(cfg) = self.resolve_current_session(data_dir) else {
             return Ok(None);
         };
-        let bootstrap = discover_cloud_catalog_blocking_for_data_dir(&cfg, data_dir, machine_id)?;
-        Ok(Some(bootstrap))
+        match discover_cloud_catalog_blocking_for_data_dir(&cfg, data_dir, machine_id) {
+            Ok(bootstrap) => {
+                self.auth_revoked.store(false, Ordering::SeqCst);
+                Ok(Some(bootstrap))
+            }
+            Err(err) => {
+                if err.disposition.is_auth_revoked() {
+                    self.auth_revoked.store(true, Ordering::SeqCst);
+                }
+                Err(err)
+            }
+        }
     }
 
     fn start(&self, ctx: RemoteSyncContext) -> PortResult<Arc<dyn RemoteSyncHandle>> {
-        let cfg = CloudSessionConfig::resolve(&self.env, &self.data_dir).ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                "cloud credentials missing when starting cloud sync bridge",
-            )
-        })?;
+        let cfg = self
+            .resolve_current_session(&self.data_dir)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "cloud credentials missing when starting cloud sync bridge",
+                )
+            })?;
         let rt = tokio::runtime::Handle::try_current().map_err(|e| {
             PortError::new(
                 PortErrorKind::Internal,
