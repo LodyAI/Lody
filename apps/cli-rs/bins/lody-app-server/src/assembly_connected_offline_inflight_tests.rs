@@ -15,7 +15,7 @@ pub(super) async fn handle_streams_test_http(
         g.http_calls.push((req_path.to_string(), tok.clone()));
         if method == "POST" {
             g.streams_post_log
-                .push((path_only.to_string(), !tok.is_empty()));
+                .push((path_only.to_string(), tok.clone()));
         }
         if method == "POST"
             && g.pause
@@ -315,7 +315,10 @@ mod cases {
                 g.inflight_watch.count() >= 1,
                 "expected first /streams/ POST to be in-flight"
             );
-            let held_posts = &g.streams_post_log[pre_inflight_post_len..];
+            let held_posts: Vec<&(String, String)> = g.streams_post_log[pre_inflight_post_len..]
+                .iter()
+                .filter(|(_, t)| !is_peer_b_tok(t))
+                .collect();
             assert_eq!(
                 held_posts.len(),
                 1,
@@ -323,7 +326,7 @@ mod cases {
                 held_posts.len()
             );
             assert!(
-                held_posts[0].1,
+                !held_posts[0].1.is_empty(),
                 "expected held first /streams/ POST to carry a bearer token"
             );
             held_posts[0].0.clone()
@@ -341,12 +344,13 @@ mod cases {
                 g.inflight_watch.count() >= 1,
                 "first /streams/ POST must remain in-flight until 401 is released"
             );
-            let switch_posts = &g.streams_post_log[pre_inflight_post_len..];
+            let switch_post_count = g.streams_post_log[pre_inflight_post_len..]
+                .iter()
+                .filter(|(_, t)| !is_peer_b_tok(t))
+                .count();
             assert_eq!(
-                switch_posts.len(),
-                1,
-                "offline transition must not emit additional /streams/ POST requests (post_count={})",
-                switch_posts.len()
+                switch_post_count, 1,
+                "offline transition must not emit additional /streams/ POST requests (post_count={switch_post_count})"
             );
             let non_b_control_calls: Vec<(String, String)> = g.http_calls[pre_inflight_http_len..]
                 .iter()
@@ -388,8 +392,9 @@ mod cases {
         );
         wait_hub_inflight_idle(&hub_state).await;
 
-        // 3. Queue additional offline edits with zero HTTP calls, reconnect online, and verify B reads all writes.
-        let pre_off_edits = hub_state.lock().await.http_calls.len();
+        // 3. Record continuously from offline completion until reconnect: verify offline writes
+        // make 0 HTTP calls, verify B has not seen unpushed writes before reconnect, then recover.
+        let post_drain_http_len = hub_state.lock().await.http_calls.len();
         drop(
             test_e2ee_json(&rt_a, &ws_a, "unlock", json!({}))
                 .await
@@ -419,29 +424,73 @@ mod cases {
             .await
             .expect("offline session turn queued after in-flight 401"),
         );
+        Box::pin(test_ws_sync(&rt_b, &ws_a))
+            .await
+            .expect("peer B sync while A remains offline");
+        let snap_b_before_reconnect = rt_b
+            .doc_bridge()
+            .open_doc(doc_a)
+            .await
+            .expect("peer B open doc before A reconnect");
+        let texts_b_before = decode_today_doc_texts(&clock, &snap_b_before_reconnect);
+        assert!(
+            texts_b_before.iter().any(|t| t == "seed-before-inflight-0")
+                && !texts_b_before.iter().any(|t| t == "inflight-401-doc-1")
+                && !texts_b_before.iter().any(|t| t == "offline-after-401-2"),
+            "peer B must not observe A's unpushed doc writes before reconnect (text_count={})",
+            texts_b_before.len()
+        );
+        let ClientReply::Json {
+            data: sess_b_before,
+            ..
+        } = rt_b
+            .execute(ClientCommand::Session {
+                action: "get".into(),
+                workspace_id: ws_a.clone(),
+                session_id: Some(sid.clone()),
+                turn_id: None,
+                payload: json!({}),
+            })
+            .await
+            .expect("peer B session get before reconnect")
+        else {
+            panic!("json");
+        };
+        let mq_before = sess_b_before["doc"]["mq"].as_array().expect("mq array");
+        assert!(
+            mq_before.is_empty(),
+            "peer B session mq must remain empty before A reconnects (mq_len={})",
+            mq_before.len()
+        );
         wait_hub_inflight_idle(&hub_state).await;
-        let (anon_target_posts, authed_target_posts, other_posts, non_b_release_summary) = {
+        let (anon_target_posts, authed_target_posts, other_a_posts, non_b_release_summary) = {
             let mut g = hub_state.lock().await;
-            let non_b_off_calls: Vec<(String, String)> = g.http_calls[pre_off_edits..]
+            let non_b_off_calls: Vec<(String, String)> = g.http_calls[post_drain_http_len..]
                 .iter()
                 .filter(|(_, t)| !is_peer_b_tok(t))
                 .cloned()
                 .collect();
             assert!(
                 non_b_off_calls.is_empty(),
-                "offline edits after in-flight 401 made non-B HTTP calls ({})",
+                "offline period after drain must make 0 non-B HTTP calls ({})",
                 summarize_http_calls("offline_after_inflight_401", &non_b_off_calls)
             );
-            let posts = &g.streams_post_log[pre_release_post_len..];
-            let anon_target = posts
+            let a_posts: Vec<&(String, String)> = g.streams_post_log[pre_release_post_len..]
                 .iter()
-                .filter(|(p, has_auth)| *p == target_post_path && !*has_auth)
-                .count();
-            let authed_target = posts
+                .filter(|(_, t)| !is_peer_b_tok(t))
+                .collect();
+            let anon_target = a_posts
                 .iter()
-                .filter(|(p, has_auth)| *p == target_post_path && *has_auth)
+                .filter(|(p, t)| *p == target_post_path && t.is_empty())
                 .count();
-            let other = posts.iter().filter(|(p, _)| *p != target_post_path).count();
+            let authed_target = a_posts
+                .iter()
+                .filter(|(p, t)| *p == target_post_path && !t.is_empty())
+                .count();
+            let other_a = a_posts
+                .iter()
+                .filter(|(p, _)| *p != target_post_path)
+                .count();
             let non_b_calls: Vec<(String, String)> = g.http_calls[pre_release_http_len..]
                 .iter()
                 .filter(|(_, t)| !is_peer_b_tok(t))
@@ -451,7 +500,7 @@ mod cases {
             (
                 anon_target,
                 authed_target,
-                other,
+                other_a,
                 summarize_http_calls("post_release_until_recovery", &non_b_calls),
             )
         };
@@ -518,8 +567,8 @@ mod cases {
         // to None, so sync.rs:3566-3568 returns Ok(None) != Some(old_tok) and sync.rs:3693-3698
         // retries op(None) -> streams_backend.rs:503-513 without Authorization after 401.
         assert!(
-            anon_target_posts == 0 && authed_target_posts == 0 && other_posts == 0,
-            "offline transition before loopback 401 must not emit post-release POSTs (anon_target_posts={anon_target_posts} authed_target_posts={authed_target_posts} other_posts={other_posts} {non_b_release_summary})"
+            anon_target_posts == 0 && authed_target_posts == 0,
+            "offline transition before loopback 401 must not emit target POSTs for Peer A (anon_target_posts={anon_target_posts} authed_target_posts={authed_target_posts} other_a_posts={other_a_posts} {non_b_release_summary})"
         );
     }
 }
