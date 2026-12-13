@@ -1,10 +1,10 @@
-use crate::hub::{flock_key, value_to_wire};
+use crate::hub::{flock_key, map_v2_err, value_to_wire};
 use crate::schedules::{
     EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, ParsedTsScheduleDoc, json_as_i64, json_as_u64,
     json_values_canonically_equal, non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc,
     parse_ts_scheduled_message_prompt, schedule_doc_room, schedule_registry_room,
     trimmed_non_empty_str, ts_definition_fingerprint, ts_doc_matches_registry_row,
-    write_canonical_json,
+    verify_pure_local_ts_origin, write_canonical_json,
 };
 use crate::session_read::read_session_meta_fields_map;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -14,7 +14,7 @@ use lody_ports::{
     validate_schedule_rule, validate_schedule_title,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
-use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey};
+use loro_repo_engine::{ClientRequest, DocRootContainerKind, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, WirePatch, WritePrecondition};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -996,6 +996,28 @@ fn build_post_edit_ts_doc_value(
     Value::Object(next_doc)
 }
 
+fn is_ts_subset_eligible(schedule_id: &str, row_val: &Value, doc_val: &Value) -> bool {
+    parse_ts_registry_row(schedule_id, row_val)
+        .zip(parse_ts_schedule_doc(schedule_id, doc_val))
+        .is_some_and(|(parsed_row, parsed_doc)| {
+            crate::schedules::ts_execution_eligible(&parsed_row, &parsed_doc, doc_val)
+        })
+}
+
+fn is_valid_local_agent_entry(
+    cfg: &Value,
+    machine_id: &str,
+    agent_config_id: &str,
+) -> bool {
+    non_empty_str(cfg.get("machineId")) == Some(machine_id)
+        && cfg.get("needsReview").and_then(Value::as_bool) != Some(true)
+        && cfg
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id == agent_config_id)
+        && non_empty_str(cfg.get("cliType")).is_some()
+}
+
 fn ts_required_protocol_version(has_message: bool, has_mcp_servers: bool) -> i64 {
     if has_mcp_servers {
         4
@@ -1101,7 +1123,7 @@ impl EngineScheduleRepo {
     ) -> PortResult<()> {
         match self.hub.owner_read(workspace_id, agent_config_id, false)? {
             Some(Some(cfg)) => {
-                if non_empty_str(cfg.get("machineId")) == Some(machine_id) {
+                if is_valid_local_agent_entry(&cfg, machine_id, agent_config_id) {
                     return Ok(());
                 }
                 return Err(PortError::new(
@@ -1123,7 +1145,7 @@ impl EngineScheduleRepo {
             workspace_id,
             &machine_flock,
             &["agentConfig", agent_config_id],
-        )? && non_empty_str(cfg.get("machineId")) == Some(machine_id)
+        )? && is_valid_local_agent_entry(&cfg, machine_id, agent_config_id)
         {
             return Ok(());
         }
@@ -1136,18 +1158,21 @@ impl EngineScheduleRepo {
             .and_then(|v| v.as_bool())
             == Some(true)
         {
-            let mid_from_scalar = self
+            let rows = self
                 .hub
-                .flock_get_optional(workspace_id, &meta_room, &["m", &doc_id, "machineId"])?
-                .and_then(|v| v.as_str().map(str::to_string));
-            let mid_from_obj = if mid_from_scalar.is_none() {
-                self.hub
-                    .flock_get_optional(workspace_id, &meta_room, &["m", &doc_id])?
-                    .and_then(|v| non_empty_str(v.get("machineId")).map(str::to_string))
-            } else {
-                None
-            };
-            if mid_from_scalar.or(mid_from_obj).as_deref() == Some(machine_id) {
+                .flock_scan_prefix(workspace_id, &meta_room, &["m", &doc_id])?;
+            let mut fields = Map::new();
+            for (key, val) in rows {
+                if key.len() == 2
+                    && let Some(obj) = val.as_object()
+                {
+                    fields.extend(obj.clone());
+                } else if key.len() >= 3 {
+                    fields.insert(key[2].clone(), val);
+                }
+            }
+            let cfg_val = Value::Object(fields);
+            if is_valid_local_agent_entry(&cfg_val, machine_id, agent_config_id) {
                 return Ok(());
             }
         }
@@ -1255,6 +1280,70 @@ impl EngineScheduleRepo {
         Ok(parsed)
     }
 
+    fn put_schedule_row_absent_cas(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        next_row: &Value,
+    ) -> PortResult<()> {
+        let registry = schedule_registry_room(workspace_id);
+        self.hub
+            .ensure_room(workspace_id, &registry, BTreeMap::new())?;
+        let wire = value_to_wire(next_row)?;
+        for attempt in 0..3 {
+            if self.is_tombstoned(workspace_id, schedule_id)? {
+                return Err(PortError::new(
+                    PortErrorKind::Conflict,
+                    "Schedule was deleted",
+                ));
+            }
+            let expected_room_tx_id = match self.hub.engine().execute(ClientRequest::FlockGet {
+                namespace: workspace_id.0.clone(),
+                room: registry.clone(),
+                key: flock_key(&["schedule", schedule_id]),
+            }) {
+                Ok(RpcResult::FlockValue {
+                    room_tx_id, found, ..
+                }) => {
+                    if found {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "Schedule id already exists",
+                        ));
+                    }
+                    room_tx_id
+                }
+                Ok(_) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "unexpected rpc result for flock_get",
+                    ));
+                }
+                Err(err) => return Err(map_v2_err(err)),
+            };
+            match self.hub.execute(ClientRequest::FlockBatch {
+                namespace: workspace_id.0.clone(),
+                room: registry.clone(),
+                ops: vec![FlockOp::Put {
+                    key: flock_key(&["schedule", schedule_id]),
+                    value: wire.clone(),
+                }],
+                precondition: Some(WritePrecondition::Cas {
+                    expected_room_tx_id,
+                }),
+                writer: None,
+            }) {
+                Ok(_) => return Ok(()),
+                Err(err) if err.kind == PortErrorKind::Conflict && attempt < 2 => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(PortError::new(
+            PortErrorKind::Conflict,
+            "schedule registry changed concurrently while saving; retry",
+        ))
+    }
+
     pub(super) fn create_schedule_impl(
         &self,
         workspace_id: &WorkspaceId,
@@ -1323,10 +1412,30 @@ impl EngineScheduleRepo {
                 }
                 return Ok(());
             }
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "creating or publishing TS schedules is unavailable until local TS schedule execution is supported",
-            ));
+            verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+            let created_at = doc
+                .definition_obj
+                .get("createdAt")
+                .and_then(json_as_i64)
+                .unwrap_or(doc.active_from);
+            let updated_at = doc.updated_at.unwrap_or(doc.active_from);
+            let next_row = parsed.build_registry_row(
+                &schedule_id,
+                author,
+                doc.enabled,
+                &doc.activation_id,
+                (doc.active_from, created_at, updated_at),
+                &doc.computed_fingerprint,
+            );
+            if !is_ts_subset_eligible(&schedule_id, &next_row, doc_val)
+                || self.is_activation_import_fenced(workspace_id, &schedule_id, &doc.activation_id)?
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "creating or publishing TS schedules outside the supported local subset is unavailable until full local TS schedule execution is supported",
+                ));
+            }
+            return self.put_schedule_row_absent_cas(workspace_id, &schedule_id, &next_row);
         }
 
         if existing_row.is_some() {
@@ -1336,10 +1445,85 @@ impl EngineScheduleRepo {
             ));
         }
 
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "creating TS schedules is unavailable until local TS schedule execution is supported",
-        ))
+        verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+        let now_ms = self.now_pause_timestamp_ms(0);
+        let active_from = parsed.once_at_ms.unwrap_or(now_ms);
+        let def_map = parsed.build_definition_map(
+            &schedule_id,
+            author,
+            true,
+            &request_id,
+            (active_from, now_ms, &author.0),
+            now_ms,
+        );
+        let fp =
+            ts_definition_fingerprint(&def_map, &parsed.prompt, parsed.message_payload.as_ref())
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Internal, "failed to digest new schedule")
+                })?;
+        let next_row = parsed.build_registry_row(
+            &schedule_id,
+            author,
+            true,
+            &request_id,
+            (active_from, now_ms, now_ms),
+            &fp,
+        );
+        let activity = json!({
+            "id": request_id,
+            "kind": "created",
+            "actorId": author.0,
+            "createdAt": now_ms,
+        });
+        let synthesized_doc = json!({
+            "definition": Value::Object(def_map.clone()),
+            "prompt": parsed.prompt.clone(),
+            "message": {},
+            "timeline": [activity.clone()],
+        });
+        if !is_ts_subset_eligible(&schedule_id, &next_row, &synthesized_doc)
+            || self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)?
+        {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "creating TS schedules outside the supported local subset is unavailable until full local TS schedule execution is supported",
+            ));
+        }
+
+        let roots = schedule_doc_root_containers();
+        self.hub
+            .ensure_room(workspace_id, &doc_room, roots.clone())?;
+        let (initial_doc_tx, _) = self
+            .doc_read_with_tx(workspace_id, &doc_room)?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "doc room unreadable"))?;
+        let ops = vec![
+            JsonOp::Set {
+                path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
+                value: value_to_wire(&Value::Object(def_map))?.0,
+            },
+            JsonOp::Set {
+                path: JsonPath::from(vec![PathSeg::Key("prompt".to_string())]),
+                value: value_to_wire(&Value::String(parsed.prompt))?.0,
+            },
+            JsonOp::ArrSplice {
+                path: JsonPath::from(vec![PathSeg::Key("timeline".to_string())]),
+                at: 0,
+                del: 0,
+                items: vec![value_to_wire(&activity)?.0],
+            },
+        ];
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
+            namespace: workspace_id.0.clone(),
+            room: doc_room,
+            patch: WirePatch(JsonPatch::from(ops)),
+            writer: None,
+            precondition: Some(WritePrecondition::Cas {
+                expected_room_tx_id: initial_doc_tx,
+            }),
+            root_containers: roots,
+            doc_schema: None,
+        })?);
+        self.put_schedule_row_absent_cas(workspace_id, &schedule_id, &next_row)
     }
 
     pub(super) fn edit_schedule_impl(
@@ -1499,11 +1683,7 @@ impl EngineScheduleRepo {
                 parsed.message_payload.as_ref(),
                 &activity,
             );
-            let still_executable = parse_ts_registry_row(&schedule_id, &next_row)
-                .zip(parse_ts_schedule_doc(&schedule_id, &next_doc_val))
-                .is_some_and(|(parsed_row, parsed_doc)| {
-                    crate::schedules::ts_execution_eligible(&parsed_row, &parsed_doc, &next_doc_val)
-                });
+            let still_executable = is_ts_subset_eligible(&schedule_id, &next_row, &next_doc_val);
             if !still_executable {
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
@@ -1690,7 +1870,7 @@ impl EngineScheduleRepo {
             ));
         }
         let doc_room = schedule_doc_room(&schedule_id);
-        let Some((_doc_tx_id, doc_val)) = self.doc_read_with_tx(workspace_id, &doc_room)? else {
+        let Some((doc_tx_id, doc_val)) = self.doc_read_with_tx(workspace_id, &doc_room)? else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "schedule definition is still syncing and cannot be resumed yet",
@@ -1749,10 +1929,136 @@ impl EngineScheduleRepo {
             return Ok(false);
         }
 
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "resuming a TS schedule is unavailable until local TS schedule execution is supported",
-        ))
+        verify_pure_local_ts_origin(&self.hub, workspace_id, author)?;
+        self.verify_local_agent_config(workspace_id, &doc.machine_id, &doc.adapter_id)?;
+        if self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)? {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "schedule activation is import-fenced",
+            ));
+        }
+
+        let created_at = doc
+            .definition_obj
+            .get("createdAt")
+            .and_then(json_as_i64)
+            .or(row.created_at)
+            .unwrap_or(doc.active_from);
+        let now_ms = self.now_pause_timestamp_ms(
+            doc.updated_at
+                .or(row.updated_at)
+                .unwrap_or(0)
+                .max(doc.active_from)
+                .max(created_at),
+        );
+        let mut next_def = doc.definition_obj.clone();
+        next_def.insert("enabled".to_string(), Value::Bool(true));
+        next_def.insert(
+            "activationId".to_string(),
+            Value::String(request_id.clone()),
+        );
+        next_def.insert("activeFrom".to_string(), json!(now_ms));
+        next_def.insert("updatedAt".to_string(), json!(now_ms));
+
+        let new_fp =
+            ts_definition_fingerprint(&next_def, &doc.prompt_text, doc.message_payload.as_ref())
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "failed to digest resumed schedule definition",
+                    )
+                })?;
+
+        let mut next_row_obj = flock_val
+            .as_object()
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "expected row object"))?;
+        next_row_obj.insert("enabled".to_string(), Value::Bool(true));
+        next_row_obj.insert(
+            "activationId".to_string(),
+            Value::String(request_id.clone()),
+        );
+        next_row_obj.insert("activeFrom".to_string(), json!(now_ms));
+        next_row_obj.insert("updatedAt".to_string(), json!(now_ms));
+        next_row_obj.insert("definitionFingerprint".to_string(), Value::String(new_fp));
+        let next_row_val = Value::Object(next_row_obj);
+
+        let activity = json!({
+            "id": request_id,
+            "kind": "resumed",
+            "actorId": author.0,
+            "createdAt": now_ms,
+        });
+        let next_doc_val = build_post_edit_ts_doc_value(
+            &doc_val,
+            &doc,
+            &next_def,
+            &doc.prompt_text,
+            doc.message_payload.as_ref(),
+            &activity,
+        );
+        if !is_ts_subset_eligible(&schedule_id, &next_row_val, &next_doc_val) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "resuming a TS schedule outside the supported local subset is unavailable until full local TS schedule execution is supported",
+            ));
+        }
+
+        let patch = JsonPatch::from(vec![
+            JsonOp::Set {
+                path: JsonPath::from(vec![
+                    PathSeg::Key("definition".to_string()),
+                    PathSeg::Key("enabled".to_string()),
+                ]),
+                value: value_to_wire(&Value::Bool(true))?.0,
+            },
+            JsonOp::Set {
+                path: JsonPath::from(vec![
+                    PathSeg::Key("definition".to_string()),
+                    PathSeg::Key("activationId".to_string()),
+                ]),
+                value: value_to_wire(&Value::String(request_id))?.0,
+            },
+            JsonOp::Set {
+                path: JsonPath::from(vec![
+                    PathSeg::Key("definition".to_string()),
+                    PathSeg::Key("activeFrom".to_string()),
+                ]),
+                value: value_to_wire(&json!(now_ms))?.0,
+            },
+            JsonOp::Set {
+                path: JsonPath::from(vec![
+                    PathSeg::Key("definition".to_string()),
+                    PathSeg::Key("updatedAt".to_string()),
+                ]),
+                value: value_to_wire(&json!(now_ms))?.0,
+            },
+            JsonOp::ArrSplice {
+                path: JsonPath::from(vec![PathSeg::Key("timeline".to_string())]),
+                at: doc.timeline_len,
+                del: 0,
+                items: vec![value_to_wire(&activity)?.0],
+            },
+        ]);
+        drop(self.hub.execute(ClientRequest::DocApplyPatch {
+            namespace: workspace_id.0.clone(),
+            room: doc_room,
+            patch: WirePatch(patch),
+            writer: None,
+            precondition: Some(WritePrecondition::Cas {
+                expected_room_tx_id: doc_tx_id,
+            }),
+            root_containers: schedule_doc_root_containers(),
+            doc_schema: None,
+        })?);
+        self.put_schedule_row_cas(
+            workspace_id,
+            &schedule_id,
+            &flock_val,
+            &next_row_val,
+            flock_tx_id,
+        )?;
+        Ok(true)
     }
 
     pub(super) fn delete_schedule_impl(
@@ -1916,159 +2222,52 @@ impl EngineScheduleRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hub::{LoroEngineHub, map_v2_err};
+    use crate::hub::LoroEngineHub;
     use lody_ports::{MachineId, VirtualClock};
     use std::sync::Arc;
 
-    fn put_schedule_row_absent_cas(
-        repo: &EngineScheduleRepo,
-        workspace_id: &WorkspaceId,
-        schedule_id: &str,
-        next_row: &Value,
-    ) -> PortResult<()> {
-        let registry = schedule_registry_room(workspace_id);
-        repo.hub
-            .ensure_room(workspace_id, &registry, BTreeMap::new())?;
-        let wire = value_to_wire(next_row)?;
-        for attempt in 0..3 {
-            if repo.is_tombstoned(workspace_id, schedule_id)? {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "Schedule was deleted",
-                ));
-            }
-            let expected_room_tx_id = match repo.hub.engine().execute(ClientRequest::FlockGet {
-                namespace: workspace_id.0.clone(),
-                room: registry.clone(),
-                key: flock_key(&["schedule", schedule_id]),
-            }) {
-                Ok(loro_repo_engine::RpcResult::FlockValue {
-                    room_tx_id, found, ..
-                }) => {
-                    if found {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
-                            "Schedule id already exists",
-                        ));
-                    }
-                    room_tx_id
-                }
-                Ok(_) => {
-                    return Err(PortError::new(
-                        PortErrorKind::Internal,
-                        "unexpected rpc result for flock_get",
-                    ));
-                }
-                Err(err) => return Err(map_v2_err(err)),
-            };
-            match repo.hub.execute(ClientRequest::FlockBatch {
-                namespace: workspace_id.0.clone(),
-                room: registry.clone(),
-                ops: vec![FlockOp::Put {
-                    key: flock_key(&["schedule", schedule_id]),
-                    value: wire.clone(),
-                }],
-                precondition: Some(WritePrecondition::Cas {
-                    expected_room_tx_id,
-                }),
-                writer: None,
-            }) {
-                Ok(_) => return Ok(()),
-                Err(err) if err.kind == PortErrorKind::Conflict && attempt < 2 => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(PortError::new(
-            PortErrorKind::Conflict,
-            "schedule registry changed concurrently while saving; retry",
-        ))
-    }
-
-    /// Reference TS doc + registry row writer kept verified for when local TS execution lands.
-    fn persist_ts_schedule_create_for_executor_handoff(
-        repo: &EngineScheduleRepo,
-        workspace_id: &WorkspaceId,
-        author: &UserId,
-        schedule_id: &str,
-        request_id: &str,
-        draft: &Value,
-    ) -> PortResult<()> {
-        let parsed = repo.validate_draft_for_target(workspace_id, author, schedule_id, draft)?;
-        let doc_room = schedule_doc_room(schedule_id);
-        let now_ms = repo.now_pause_timestamp_ms(0);
-        let active_from = parsed.once_at_ms.unwrap_or(now_ms);
-        let def_map = parsed.build_definition_map(
-            schedule_id,
-            author,
-            true,
-            request_id,
-            (active_from, now_ms, &author.0),
-            now_ms,
-        );
-        let fp =
-            ts_definition_fingerprint(&def_map, &parsed.prompt, parsed.message_payload.as_ref())
-                .ok_or_else(|| {
-                    PortError::new(PortErrorKind::Internal, "failed to digest new schedule")
-                })?;
-        let next_row = parsed.build_registry_row(
-            schedule_id,
-            author,
-            true,
-            request_id,
-            (active_from, now_ms, now_ms),
-            &fp,
-        );
-        let activity = json!({
-            "id": request_id,
-            "kind": "created",
-            "actorId": author.0,
-            "createdAt": now_ms,
-        });
-        let roots = schedule_doc_root_containers();
-        repo.hub
-            .ensure_room(workspace_id, &doc_room, roots.clone())?;
-        let (initial_doc_tx, _) = repo
-            .doc_read_with_tx(workspace_id, &doc_room)?
-            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "doc room unreadable"))?;
-        let ops = vec![
-            JsonOp::Set {
-                path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
-                value: value_to_wire(&Value::Object(def_map))?.0,
-            },
-            JsonOp::Set {
-                path: JsonPath::from(vec![PathSeg::Key("prompt".to_string())]),
-                value: value_to_wire(&Value::String(parsed.prompt.clone()))?.0,
-            },
-            JsonOp::ArrSplice {
-                path: JsonPath::from(vec![PathSeg::Key("timeline".to_string())]),
-                at: 0,
-                del: 0,
-                items: vec![value_to_wire(&activity)?.0],
-            },
-        ];
-        drop(repo.hub.execute(ClientRequest::DocApplyPatch {
-            namespace: workspace_id.0.clone(),
-            room: doc_room,
-            patch: WirePatch(JsonPatch::from(ops)),
-            writer: None,
-            precondition: Some(WritePrecondition::Cas {
-                expected_room_tx_id: initial_doc_tx,
-            }),
-            root_containers: roots,
-            doc_schema: None,
-        })?);
-        put_schedule_row_absent_cas(repo, workspace_id, schedule_id, &next_row)
-    }
-
     #[test]
-    fn future_create_cas_helper_persists_valid_ts_schedule_and_blocks_tombstone_resurrection() {
+    fn create_persists_valid_ts_schedule_and_blocks_tombstone_resurrection() {
         use lody_ports::ScheduleRepoPort as _;
 
         let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
         let mid = MachineId("m_mut_unit".to_string());
-        let ws = WorkspaceId("ws_mut_unit".to_string());
-        let owner = UserId("u_unit".to_string());
-        let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+        let ws = WorkspaceId("lw_mut_unit".to_string());
+        let owner = UserId("local:u_unit".to_string());
+        std::fs::write(
+            data_dir.join("local-identity.json"),
+            json!({ "userId": owner.0 }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            data_dir.join("workspace-catalog.json"),
+            json!({
+                "identity": { "userId": owner.0 },
+                "machine": { "machineId": mid.0 },
+                "workspaces": [{
+                    "workspaceId": ws.0,
+                    "slug": "local",
+                    "role": "owner",
+                    "state": "active"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let meta_room = RoomKey::meta();
+        let m_doc = format!("machine-{}", mid.0);
+        hub.flock_put(&ws, &meta_room, &["e", &m_doc], &json!(true))
+            .unwrap();
+        hub.flock_put(
+            &ws,
+            &meta_room,
+            &["m", &m_doc, "ownerUserId"],
+            &json!(owner.0),
+        )
+        .unwrap();
         let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
         hub.flock_put(
             &ws,
@@ -2080,28 +2279,27 @@ mod tests {
         let repo = EngineScheduleRepo::new(Arc::clone(&hub))
             .with_clock(Arc::new(VirtualClock::new(1_700_000_000_000)));
         let draft = json!({
-            "title": "Future Executor Schedule",
+            "title": "Local Interval Schedule",
             "machineId": mid.0,
-            "trigger": { "kind": "manual" },
+            "trigger": {
+                "kind": "interval",
+                "everyMs": 60_000,
+                "anchorAt": "2026-01-01T00:00:00.000Z"
+            },
             "misfirePolicy": { "kind": "skip" },
             "overlapPolicy": "skip",
             "agent": { "agentConfigId": "agent_codex" },
+            "mcpServerIds": [],
             "destination": { "kind": "new_session" },
             "retryPolicy": { "dispatchMaxAttempts": 1, "dispatchMaxAgeMs": 60_000 },
             "prompt": "Verified create shape"
         });
-        persist_ts_schedule_create_for_executor_handoff(
-            &repo,
-            &ws,
-            &owner,
-            "s_future_1",
-            "r_future_1",
-            &draft,
-        )
-        .unwrap();
+        repo.create_schedule(&ws, &owner, "s_future_1", "r_future_1", &draft)
+            .unwrap();
         let rec = repo.get_schedule(&ws, "s_future_1").unwrap().unwrap();
-        assert_eq!(rec.title, "Future Executor Schedule");
+        assert_eq!(rec.title, "Local Interval Schedule");
         assert_eq!(rec.prompt_text, "Verified create shape");
+        assert_eq!(repo.list_ts_executable_schedules(&ws, 10, 0).unwrap().len(), 1);
 
         // Tombstone prevents put_schedule_row_absent_cas from resurrecting deleted id.
         hub.flock_put(
@@ -2111,13 +2309,9 @@ mod tests {
             &json!({ "deletedAt": 1_700_000_001_000_i64, "actorId": owner.0 }),
         )
         .unwrap();
-        let err = put_schedule_row_absent_cas(
-            &repo,
-            &ws,
-            "s_tomb_1",
-            &json!({ "scheduleId": "s_tomb_1" }),
-        )
-        .unwrap_err();
+        let err = repo
+            .put_schedule_row_absent_cas(&ws, "s_tomb_1", &json!({ "scheduleId": "s_tomb_1" }))
+            .unwrap_err();
         assert_eq!(err.kind, PortErrorKind::Conflict);
     }
 }

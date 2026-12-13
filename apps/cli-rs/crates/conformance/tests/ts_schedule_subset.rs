@@ -513,7 +513,9 @@ impl FixtureEnv {
         let layout = SqliteDataLayout::with_machine_id(&self.data_dir, &self.mid.0);
         let sqlite = Arc::new(SqliteStore::open(layout.clone()).unwrap());
         let ledger = Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db()).unwrap());
-        let repo = Arc::new(EngineScheduleRepo::new(Arc::clone(hub)));
+        let repo = Arc::new(
+            EngineScheduleRepo::new(Arc::clone(hub)).with_clock(Arc::clone(&clock) as _),
+        );
         let acp = Arc::new(RecordingAcpLauncher::new());
         let artifacts = Arc::new(
             ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
@@ -784,7 +786,7 @@ async fn ts_subset_positive_executes_once_with_prepared_loro_and_restart_idempot
 
     let start_ms: i64 = 1_776_000_070_000;
     let clock = Arc::new(VirtualClock::new(start_ms as u64));
-    let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
 
     tick_schedules(&runtime, &env.ws, &env.owner, start_ms).await;
 
@@ -1123,7 +1125,7 @@ async fn ts_subset_preexisting_prepared_run_recovers_without_duplicate_dispatch(
     .unwrap();
 
     let clock = Arc::new(VirtualClock::new((slot_ms + 5_000) as u64));
-    let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
     let fp = compute_ts_definition_fingerprint(&def, prompt);
     let preexisting = json!({
         "runKey": run_key,
@@ -1333,7 +1335,7 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
         let fp = compute_ts_definition_fingerprint(&def, prompt);
 
         let clock = Arc::new(VirtualClock::new((slot_ms + 5_000) as u64));
-        let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+        let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
 
         let prepared_payload = json!({
             "runKey": run_key,
@@ -2194,7 +2196,7 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
         .unwrap();
 
         let clock = Arc::new(VirtualClock::new(dispatch_now as u64));
-        let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+        let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
         tick_schedules(&runtime, &env.ws, &env.owner, dispatch_now).await;
 
         wait_for_run_state(
@@ -2457,6 +2459,432 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
             ledger.get_run(&rk_disp_plain).unwrap().unwrap().state,
             ScheduleRunState::Dispatched
         );
+        runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplicates() {
+    let env = FixtureEnv::new("lw_local_cpr_1", "local:owner-1");
+    let hub = env.open_hub();
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+    let create_ms: i64 = 1_776_000_030_000; // 2026-04-12T10:00:30.000Z (anchor 10:00:00, every 60s)
+    let clock = Arc::new(VirtualClock::new(create_ms as u64));
+    let (runtime, ledger, repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
+    let human = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(env.owner.clone())),
+    };
+
+    let draft = json!({
+        "title": "Create Pause Resume Interval",
+        "machineId": env.mid.0,
+        "trigger": {
+            "kind": "interval",
+            "everyMs": 60_000,
+            "anchorAt": "2026-04-12T10:00:00.000Z"
+        },
+        "misfirePolicy": { "kind": "run_once" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": "cfg-ts-local-1" },
+        "mcpServerIds": [],
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+        "prompt": "Run cpr ping [MARK:ts-cpr] [SCRIPTED:REPLY:cpr-ok]"
+    });
+
+    assert_eq!(
+        runtime
+            .execute_async(
+                &human,
+                AppCommand::CreateSchedule {
+                    workspace_id: env.ws.clone(),
+                    invoking_session_id: None,
+                    schedule_id: "sched-cpr-1".to_string(),
+                    request_id: "req-cpr-create".to_string(),
+                    draft: draft.clone(),
+                },
+            )
+            .await
+            .unwrap(),
+        AppResponse::ScheduleMutated {
+            schedule_id: "sched-cpr-1".to_string(),
+        }
+    );
+
+    // At T=10:00:30 (< next slot 10:01:00), no slot is due yet.
+    let wake_before_slot = tick_schedules(&runtime, &env.ws, &env.owner, create_ms).await;
+    assert_eq!(wake_before_slot, Some(1_776_000_060_000));
+    assert!(query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cpr-1").is_empty());
+
+    // Advance to first slot 10:01:00 -> executes exactly once.
+    let slot_1_ms: i64 = 1_776_000_065_000;
+    clock.set_epoch_ms(slot_1_ms as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, slot_1_ms).await;
+    let runs_after_1 = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cpr-1");
+    assert_eq!(runs_after_1.len(), 1);
+    let rk_1 = runs_after_1[0].0.clone();
+    wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &rk_1,
+        &clock,
+        slot_1_ms,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    assert_eq!(acp.launches().len(), 1);
+
+    // Seed a pre-dispatch SessionPrepared run for slot 2, then pause before it dispatches.
+    let slot_2_ms: i64 = 1_776_000_120_000;
+    let rk_2 = lody_kernel::schedule_run_key("sched-cpr-1", "req-cpr-create", slot_2_ms);
+    let ids_2 = lody_kernel::schedule_run_ids(
+        &rk_2,
+        "sched-cpr-1",
+        &lody_kernel::KernelScheduleDestination::NewSession,
+    );
+    let created_rec = repo
+        .get_schedule(&env.ws, "sched-cpr-1")
+        .unwrap()
+        .expect("expected created schedule");
+    let prepared_slot_2 = json!({
+        "runKey": rk_2,
+        "workspaceId": env.ws.0,
+        "scheduleId": "sched-cpr-1",
+        "activationId": "req-cpr-create",
+        "definitionFingerprint": created_rec.definition_fingerprint,
+        "state": "session_prepared",
+        "manual": false,
+        "sessionId": ids_2.session_id,
+        "userTurnId": ids_2.user_turn_id,
+        "sourceEntryId": ids_2.source_entry_id,
+        "attempts": 0,
+        "definition": { "updatedAt": create_ms },
+        "prepared": {
+            "sessionId": ids_2.session_id,
+            "meta": {
+                "id": ids_2.session_id,
+                "machineId": env.mid.0,
+                "userId": env.owner,
+                "historyBackend": "loro",
+                "agentConfigId": "cfg-ts-local-1",
+                "title": "Create Pause Resume Interval"
+            },
+            "userTurn": {
+                "id": ids_2.user_turn_id,
+                "role": "user",
+                "status": "prepared",
+                "scheduleRun": {
+                    "scheduleId": "sched-cpr-1",
+                    "turnId": ids_2.user_turn_id,
+                    "title": "Create Pause Resume Interval"
+                },
+                "inputConfig": {
+                    "prompt": "Run cpr ping",
+                    "agentConfigId": "cfg-ts-local-1",
+                    "mcpServerIds": []
+                }
+            },
+            "source": { "id": ids_2.source_entry_id, "role": "system" }
+        }
+    });
+    ledger
+        .commit_planned_slot(
+            &ScheduleCursorRecord {
+                workspace_id: env.ws.clone(),
+                schedule_id: "sched-cpr-1".to_string(),
+                activation_id: "req-cpr-create".to_string(),
+                fingerprint: created_rec.definition_fingerprint.clone(),
+                last_slot: Some(slot_2_ms),
+                next_slot: Some(slot_2_ms + 60_000),
+                updated_at: slot_2_ms,
+            },
+            Some(&ScheduleLedgerRunRecord {
+                run_key: rk_2.clone(),
+                workspace_id: env.ws.clone(),
+                schedule_id: "sched-cpr-1".to_string(),
+                state: ScheduleRunState::SessionPrepared,
+                planned_at: slot_2_ms,
+                payload_json: prepared_slot_2.to_string(),
+            }),
+        )
+        .unwrap();
+
+    let pause_ms: i64 = 1_776_000_125_000;
+    clock.set_epoch_ms(pause_ms as u64);
+    assert!(matches!(
+        runtime
+            .execute_async(
+                &human,
+                AppCommand::PauseSchedule {
+                    workspace_id: env.ws.clone(),
+                    invoking_session_id: None,
+                    schedule_id: "sched-cpr-1".to_string(),
+                    request_id: "req-cpr-pause".to_string(),
+                },
+            )
+            .await
+            .unwrap(),
+        AppResponse::SchedulePaused { changed: true, .. }
+    ));
+
+    // Tick across several missed intervals while paused: pre-dispatch slot 2 is Skipped, 0 launches.
+    let paused_tick_ms: i64 = 1_776_000_390_000; // 10:06:30
+    clock.set_epoch_ms(paused_tick_ms as u64);
+    let paused_wake = tick_schedules(&runtime, &env.ws, &env.owner, paused_tick_ms).await;
+    assert_eq!(paused_wake, None);
+    assert_eq!(acp.launches().len(), 1);
+    let run_2 = ledger.get_run(&rk_2).unwrap().unwrap();
+    assert_eq!(run_2.state, ScheduleRunState::Skipped);
+
+    // Resume at 10:06:40: activeFrom becomes resume time; missed slots during pause must NOT fire.
+    let resume_ms: i64 = 1_776_000_400_000;
+    clock.set_epoch_ms(resume_ms as u64);
+    assert_eq!(
+        runtime
+            .execute_async(
+                &human,
+                AppCommand::ResumeSchedule {
+                    workspace_id: env.ws.clone(),
+                    invoking_session_id: None,
+                    schedule_id: "sched-cpr-1".to_string(),
+                    request_id: "req-cpr-resume".to_string(),
+                },
+            )
+            .await
+            .unwrap(),
+        AppResponse::ScheduleMutated {
+            schedule_id: "sched-cpr-1".to_string(),
+        }
+    );
+
+    let wake_at_resume = tick_schedules(&runtime, &env.ws, &env.owner, resume_ms).await;
+    assert_eq!(wake_at_resume, Some(1_776_000_420_000)); // 10:07:00
+    assert_eq!(acp.launches().len(), 1);
+    assert_eq!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cpr-1").len(),
+        2
+    );
+
+    // Advance to post-resume slot 10:07:05 -> executes once with new activationId.
+    let post_resume_slot_ms: i64 = 1_776_000_425_000;
+    clock.set_epoch_ms(post_resume_slot_ms as u64);
+    tick_schedules(&runtime, &env.ws, &env.owner, post_resume_slot_ms).await;
+    let runs_after_resume = query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cpr-1");
+    assert_eq!(runs_after_resume.len(), 3);
+    let rk_3 = runs_after_resume[2].0.clone();
+    assert_eq!(runs_after_resume[2].2["activationId"], "req-cpr-resume");
+    wait_for_run_state(
+        &runtime,
+        &ledger,
+        &env,
+        &rk_3,
+        &clock,
+        post_resume_slot_ms,
+        ScheduleRunState::Finished,
+    )
+    .await;
+    assert_eq!(acp.launches().len(), 2);
+    runtime.shutdown().await;
+
+    // Reopen from disk and tick at same window: must remain idempotent with 0 extra launches.
+    drop(hub);
+    let reopened_hub = env.open_hub();
+    let reopened_now = post_resume_slot_ms + 5_000;
+    let reopened_clock = Arc::new(VirtualClock::new(reopened_now as u64));
+    let (reopened_runtime, _ledger2, _repo2, reopened_acp) =
+        env.open_runtime(&reopened_hub, reopened_clock, None);
+    tick_schedules(&reopened_runtime, &env.ws, &env.owner, reopened_now).await;
+    assert_eq!(reopened_acp.launches().len(), 0);
+    assert_eq!(
+        query_schedule_runs(&env.schedules_db_path(), &env.ws, "sched-cpr-1").len(),
+        3
+    );
+    reopened_runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with_zero_writes() {
+    let valid_draft = |mid: &str| {
+        json!({
+            "title": "Subset Guard",
+            "machineId": mid,
+            "trigger": {
+                "kind": "interval",
+                "everyMs": 60_000,
+                "anchorAt": "2026-04-12T10:00:00.000Z"
+            },
+            "misfirePolicy": { "kind": "skip" },
+            "overlapPolicy": "skip",
+            "agent": { "agentConfigId": "cfg-ts-local-1" },
+            "mcpServerIds": [],
+            "destination": { "kind": "new_session" },
+            "retryPolicy": { "dispatchMaxAttempts": 2, "dispatchMaxAgeMs": 300_000 },
+            "prompt": "Guard check"
+        })
+    };
+
+    // 1) Connected backend (`backend: Some`) must reject create and paused resume with zero writes.
+    {
+        let env = FixtureEnv::new("lw_neg_backend", "local:owner-1");
+        let hub = env.open_hub();
+        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+        let paused_def = make_ts_interval_definition(
+            "sched-paused-backend",
+            &env.owner,
+            &env.mid.0,
+            false,
+            "act-paused-be",
+            "cfg-ts-local-1",
+        );
+        seed_ts_schedule(
+            &hub,
+            &env.ws,
+            "sched-paused-backend",
+            &paused_def,
+            "paused",
+            false,
+            None,
+            None,
+        );
+
+        let now_ms: i64 = 1_776_000_070_000;
+        let clock = Arc::new(VirtualClock::new(now_ms as u64));
+        let (runtime, _ledger, repo, acp) =
+            env.open_runtime(&hub, clock, Some(DummyBackend::new()));
+        let human = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId(env.owner.clone())),
+        };
+
+        assert_eq!(
+            runtime
+                .execute_async(
+                    &human,
+                    AppCommand::CreateSchedule {
+                        workspace_id: env.ws.clone(),
+                        invoking_session_id: None,
+                        schedule_id: "sched-be-new".to_string(),
+                        request_id: "req-be-create".to_string(),
+                        draft: valid_draft(&env.mid.0),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert!(repo.get_schedule(&env.ws, "sched-be-new").unwrap().is_none());
+
+        assert_eq!(
+            runtime
+                .execute_async(
+                    &human,
+                    AppCommand::ResumeSchedule {
+                        workspace_id: env.ws.clone(),
+                        invoking_session_id: None,
+                        schedule_id: "sched-paused-backend".to_string(),
+                        request_id: "req-be-resume".to_string(),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert!(
+            !repo
+                .get_schedule(&env.ws, "sched-paused-backend")
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(acp.launches().len(), 0);
+        runtime.shutdown().await;
+    }
+
+    // 2) Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
+    {
+        let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
+        let hub = env.open_hub();
+        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+
+        let enc_ws = WorkspaceId("lw_neg_enc".to_string());
+        hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
+            .unwrap();
+
+        let now_ms: i64 = 1_776_000_070_000;
+        let clock = Arc::new(VirtualClock::new(now_ms as u64));
+        let (runtime, _ledger, repo, acp) = env.open_runtime(&hub, clock, None);
+        let human = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId(env.owner.clone())),
+        };
+        let agent = VerifiedPrincipal::AgentSession {
+            workspace_id: env.ws.clone(),
+            session_id: SessionId("sess-agent-neg".to_string()),
+            machine_id: env.mid.clone(),
+            account_id: Some(UserId(env.owner.clone())),
+        };
+
+        assert_eq!(
+            runtime
+                .execute_async(
+                    &human,
+                    AppCommand::CreateSchedule {
+                        workspace_id: enc_ws,
+                        invoking_session_id: None,
+                        schedule_id: "sched-enc-new".to_string(),
+                        request_id: "req-enc-create".to_string(),
+                        draft: valid_draft(&env.mid.0),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            lody_ports::ErrorCode::CapabilityUnavailable
+        );
+        assert_eq!(
+            runtime
+                .execute_async(
+                    &agent,
+                    AppCommand::CreateSchedule {
+                        workspace_id: env.ws.clone(),
+                        invoking_session_id: None,
+                        schedule_id: "sched-agent-new".to_string(),
+                        request_id: "req-agent-create".to_string(),
+                        draft: valid_draft(&env.mid.0),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        let mut mode_draft = valid_draft(&env.mid.0);
+        mode_draft["agent"] = json!({ "agentConfigId": "cfg-ts-local-1", "modeId": "agent-full-access" });
+        assert_eq!(
+            runtime
+                .execute_async(
+                    &human,
+                    AppCommand::CreateSchedule {
+                        workspace_id: env.ws.clone(),
+                        invoking_session_id: None,
+                        schedule_id: "sched-mode-new".to_string(),
+                        request_id: "req-mode-create".to_string(),
+                        draft: mode_draft,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .kind,
+            PortErrorKind::Unavailable
+        );
+        assert!(repo.get_schedule(&env.ws, "sched-mode-new").unwrap().is_none());
+        assert_eq!(acp.launches().len(), 0);
         runtime.shutdown().await;
     }
 }
