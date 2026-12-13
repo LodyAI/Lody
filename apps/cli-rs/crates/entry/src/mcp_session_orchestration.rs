@@ -4,12 +4,13 @@ use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, McpChatRequest, McpCreateRequest,
     McpErrorEnvelope, McpOperationGetRequest, McpOperationListRequest, McpOrchestrationOutcome,
     McpStructuredError, PortError, PortErrorKind, VerifiedPrincipal,
+    parse_lody_operation_cancel_call,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-fn mcp_envelope_result(payload: &Value, is_error: bool) -> Value {
+pub(crate) fn mcp_envelope_result(payload: &Value, is_error: bool) -> Value {
     json!({
         "content": [
             {
@@ -107,7 +108,7 @@ fn opt_string_map_field(
     }
 }
 
-fn render_orchestration_response(
+pub(crate) fn render_orchestration_response(
     resp: Result<Result<AppResponse, PortError>, impl std::fmt::Display>,
 ) -> Value {
     match resp {
@@ -453,4 +454,25 @@ pub(crate) async fn handle_lody_operation(
             false,
         ),
     }
+}
+
+pub(crate) async fn handle_lody_operation_cancel(
+    service: Arc<dyn ApplicationService>,
+    ctx: &McpRequestContext,
+    caller: VerifiedPrincipal,
+    args: &Value,
+) -> Value {
+    let req = match parse_lody_operation_cancel_call(
+        ctx.workspace_id.clone(),
+        ctx.session_id.clone(),
+        args,
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            return mcp_envelope_result(&json!(McpErrorEnvelope::from_error(err)), true);
+        }
+    };
+    let cmd = AppCommand::McpOperationCancel { req };
+    let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
+    render_orchestration_response(res)
 }

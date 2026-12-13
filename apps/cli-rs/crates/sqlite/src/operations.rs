@@ -599,6 +599,70 @@ pub(crate) fn acknowledge_operation_receipt(
     Ok(())
 }
 
+pub(crate) fn cancel_operation_for_requester(
+    conn: &mut Connection,
+    requester_session_id: &str,
+    operation_id: &str,
+    now_ms: i64,
+) -> PortResult<Option<(StoredOperationRecord, bool)>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    let Some(mut op) = query_operation(&tx, requester_session_id, operation_id)? else {
+        tx.commit().map_err(map_sql_err)?;
+        return Ok(None);
+    };
+    if op.state == OperationState::Finished {
+        tx.commit().map_err(map_sql_err)?;
+        return Ok(Some((op, false)));
+    }
+    let partial_items: Vec<serde_json::Value> = op
+        .items
+        .iter()
+        .map(OperationItemRecord::to_public_json)
+        .collect();
+    let completion_val = if partial_items.is_empty() {
+        serde_json::json!({ "type": "cancelled" })
+    } else {
+        serde_json::json!({
+            "type": "cancelled",
+            "partial": { "items": partial_items },
+        })
+    };
+    let completion_json = serde_json::to_string(&completion_val)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let now_iso = format_iso_millis(now_ms);
+    let standalone = op.items.iter().any(|item| item.standalone);
+    let source_turn_id = op.items.first().and_then(|item| item.user_turn_id.clone());
+    op.state = OperationState::Finished;
+    op.completion_json = Some(completion_json.clone());
+    op.finished_at = Some(now_iso.clone());
+
+    tx.execute(
+        "UPDATE operations
+         SET state = 'finished', completion_json = ?1, finished_at = ?2
+         WHERE requester_session_id = ?3 AND operation_id = ?4 AND state = 'active'",
+        params![
+            &completion_json,
+            &now_iso,
+            requester_session_id,
+            operation_id,
+        ],
+    )
+    .map_err(map_sql_err)?;
+    if !standalone {
+        insert_inbox_result_if_absent(
+            &tx,
+            &op,
+            &completion_json,
+            source_turn_id.as_deref(),
+            &now_iso,
+        )?;
+    }
+    tx.commit().map_err(map_sql_err)?;
+    Ok(Some((op, true)))
+}
+
 pub(crate) fn expire_overdue_operations(conn: &mut Connection, now_ms: i64) -> PortResult<usize> {
     let now_iso = format_iso_millis(now_ms);
     let tx = conn

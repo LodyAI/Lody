@@ -34,6 +34,7 @@ mod mcp_mounts;
 mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
+mod mcp_tools_extra;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -1157,6 +1158,12 @@ impl DaemonRuntime {
             }
             AppCommand::McpSessionCreate { req } => self.mcp_session_create(caller, req).await,
             AppCommand::McpSessionChat { req } => self.mcp_session_chat(caller, req).await,
+            AppCommand::McpOperationCancel { req } => self.mcp_operation_cancel(caller, req).await,
+            AppCommand::McpConfigureServer { req } => self.mcp_configure_server(caller, req).await,
+            AppCommand::McpAgentRolePropose { req } => {
+                self.mcp_agent_role_propose(caller, req).await
+            }
+            AppCommand::McpSessionManage { req } => self.mcp_session_manage(caller, req).await,
             AppCommand::CancelSession {
                 workspace_id,
                 session_id,
@@ -1303,18 +1310,8 @@ impl DaemonRuntime {
                 workspace_id,
                 session_id,
             } => {
-                self.deps.pty.close_session_terminals(&session_id);
-                self.record_archive_tombstone(&workspace_id, &session_id);
-                let removed = self
-                    .workspaces
-                    .write()
-                    .remove_session(&workspace_id, &session_id);
-                if let Some(handle) = removed {
-                    handle.archive().await?;
-                }
-                if let Some(runner) = &self.loro_runner {
-                    runner.archive_session(&workspace_id, &session_id.0).await;
-                }
+                self.archive_single_session(&workspace_id, &session_id)
+                    .await?;
                 Ok(AppResponse::SessionArchived { session_id })
             }
             AppCommand::ProposeSchedule {
@@ -1885,6 +1882,9 @@ impl DaemonRuntime {
             } => self.mcp_catalog(caller, workspace_id, params).await,
             AppQuery::McpOperationGet { req } => self.mcp_operation_get(caller, req).await,
             AppQuery::McpOperationList { req } => self.mcp_operation_list(caller, req).await,
+            AppQuery::McpSessionCreateOptions { req } => {
+                self.mcp_session_create_options(caller, req).await
+            }
             AppQuery::ListSchedules {
                 workspace_id,
                 invoking_session_id,
@@ -2527,7 +2527,8 @@ impl DaemonRuntime {
             | AppQuery::McpGetSessionHistory { .. }
             | AppQuery::McpCatalog { .. }
             | AppQuery::McpOperationGet { .. }
-            | AppQuery::McpOperationList { .. } => Err(PortError::new(
+            | AppQuery::McpOperationList { .. }
+            | AppQuery::McpSessionCreateOptions { .. } => Err(PortError::new(
                 PortErrorKind::Internal,
                 "async query requires async runtime execution",
             )),
