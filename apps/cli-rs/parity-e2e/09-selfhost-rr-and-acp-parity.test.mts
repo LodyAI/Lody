@@ -166,8 +166,6 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     const tmpRoot = fs.mkdtempSync('/tmp/lp-');
     preservedTmpRoot = tmpRoot;
     const acpEventLog = path.join(tmpRoot, 'scripted-acp.events.jsonl');
-    // Seed legacy Machine Flock agentConfig before first daemon boot so initial private-store
-    // migration imports it at takeover; post-migration Flock writes with commands are untrusted.
     const remoteMfFlock = new Flock('remote-rr-mf');
     const remoteMfUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:mf:${machineId}`)}`;
     await ensureRrStream(remoteMfUrl);
