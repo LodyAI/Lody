@@ -3297,7 +3297,6 @@ describe('remote machine command', () => {
         reported: { hostname: 'build-01', os: 'Ubuntu 24.04.1 LTS' },
         includeDetails: true,
       });
-      // The details ride beside the material; claim MAC v1 still covers the material alone.
       expect(Object.keys(bodies[0]!.material as object)).not.toContain('reported');
       expect(shown).toContainEqual(location);
     } finally {
