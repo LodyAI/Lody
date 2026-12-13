@@ -255,8 +255,8 @@ pub(super) fn normalize_meta_from_fields(
             .and_then(Value::as_str)
             == Some("archived");
     let explicit_owner = non_empty_str(fields, "userId")
-        .or_else(|| non_empty_str(fields, "ownerUserId"))
         .filter(|uid| *uid != "local-host")
+        .or_else(|| non_empty_str(fields, "ownerUserId").filter(|uid| *uid != "local-host"))
         .map(ToOwned::to_owned);
     let has_explicit_owner = explicit_owner.is_some();
     let owner_user_id = explicit_owner.unwrap_or_else(|| "local-host".to_string());

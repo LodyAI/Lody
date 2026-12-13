@@ -2923,6 +2923,144 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
         "OPERATION_ID_REUSED"
     );
 
+    // 8. `userId: "local-host"` must never mask an explicit `ownerUserId`: cross-account caller fails.
+    let mut masked_meta = BTreeMap::new();
+    masked_meta.insert("id".to_string(), json!("seed-masked-owner"));
+    masked_meta.insert("machineId".to_string(), json!(mid.0));
+    masked_meta.insert("userId".to_string(), json!("local-host"));
+    masked_meta.insert("ownerUserId".to_string(), json!("user-1"));
+    masked_meta.insert("cliType".to_string(), json!("custom"));
+    masked_meta.insert("agentType".to_string(), json!("custom"));
+    masked_meta.insert("agentConfigId".to_string(), json!("cfg-local"));
+    masked_meta.insert("title".to_string(), json!("Masked Owner"));
+    masked_meta.insert("historyBackend".to_string(), json!("loro"));
+    hub.create_loro_session_meta(&ws, "seed-masked-owner", &masked_meta)
+        .expect("seed masked owner session");
+    let masked_u1 = agent_for("seed-masked-owner", "user-1");
+    let masked_u2 = agent_for("seed-masked-owner", "user-2");
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &masked_u2,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-masked-owner", "op-masked-deny", None),
+                    },
+                )
+                .await
+                .expect("foreign caller must be denied even when userId is local-host"),
+        ),
+        "SESSION_PERMISSION_DENIED"
+    );
+    drop(expect_json(
+        runtime
+            .execute_async(
+                &masked_u1,
+                AppCommand::McpSessionCreate {
+                    req: make_create("seed-masked-owner", "op-masked-allow", None),
+                },
+            )
+            .await
+            .expect("explicit ownerUserId caller succeeds when userId is local-host"),
+    ));
+
+    // 9. Corrupt canonical_command_json with matching fingerprint (Finished / durable, pre-lock and
+    //    in-lock reload) must reject with OPERATION_ID_REUSED for both create and chat.
+    let mut corrupt_same_create = stored_c1.clone();
+    corrupt_same_create.operation_id = "op-corrupt-same-fp-create".to_string();
+    corrupt_same_create.state = OperationState::Finished;
+    corrupt_same_create.canonical_command_json = "{corrupt-same-fp".to_string();
+    inbox.ops.lock().expect("ops").insert(
+        (
+            "seed-shared".to_string(),
+            "op-corrupt-same-fp-create".to_string(),
+        ),
+        corrupt_same_create,
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u1,
+                    AppCommand::McpSessionCreate {
+                        req: make_create(
+                            "seed-shared",
+                            "op-corrupt-same-fp-create",
+                            Some("shared-turn-1"),
+                        ),
+                    },
+                )
+                .await
+                .expect("matching fingerprint create with corrupt JSON must fail"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    let mut corrupt_same_chat = stored_ch1.clone();
+    corrupt_same_chat.operation_id = "op-corrupt-same-fp-chat".to_string();
+    corrupt_same_chat.state = OperationState::Finished;
+    corrupt_same_chat.canonical_command_json = "null".to_string();
+    inbox.ops.lock().expect("ops").insert(
+        (
+            "seed-shared".to_string(),
+            "op-corrupt-same-fp-chat".to_string(),
+        ),
+        corrupt_same_chat,
+    );
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u1,
+                    AppCommand::McpSessionChat {
+                        req: make_chat(
+                            "seed-shared",
+                            "target-shared",
+                            "op-corrupt-same-fp-chat",
+                            Some("shared-turn-1"),
+                        ),
+                    },
+                )
+                .await
+                .expect("matching fingerprint chat with non-object JSON must fail"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+
+    let mut valid_precheck = stored_c1.clone();
+    valid_precheck.state = OperationState::Finished;
+    if let Some(item) = valid_precheck.items.first_mut() {
+        item.input_durable = true;
+    }
+    let mut corrupt_in_lock = valid_precheck.clone();
+    corrupt_in_lock.canonical_command_json = "{corrupt-in-lock".to_string();
+    {
+        let mut overrides = inbox.get_overrides.lock().expect("get_overrides");
+        overrides.push_back(Ok(Some(valid_precheck)));
+        overrides.push_back(Ok(Some(corrupt_in_lock)));
+    }
+    assert_eq!(
+        expect_err_code(
+            runtime
+                .execute_async(
+                    &shared_u1,
+                    AppCommand::McpSessionCreate {
+                        req: make_create("seed-shared", "op-turn-create", Some("shared-turn-1")),
+                    },
+                )
+                .await
+                .expect("in-lock reload with corrupt canonical_command_json must fail"),
+        ),
+        "OPERATION_ID_REUSED"
+    );
+    assert!(
+        inbox
+            .get_overrides
+            .lock()
+            .expect("get_overrides")
+            .is_empty()
+    );
+
     runtime.shutdown().await;
 }
 
