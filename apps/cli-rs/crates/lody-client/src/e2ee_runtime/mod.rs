@@ -359,6 +359,13 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             );
             let check_user = matches!(action, "pair_discover_workspaces" | "pair_initiate");
             let gate = Arc::clone(&*self.session_gate.read());
+            if action == "pair_discover_workspaces" && gate.is_read_only_offline() {
+                gate.ensure_encrypted_session(false, false).await?;
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "workspace discovery is unavailable in read_only_offline mode",
+                ));
+            }
             gate.ensure_encrypted_session(needs_online, check_user)
                 .await?;
         }

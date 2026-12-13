@@ -194,6 +194,7 @@ mod cases {
         published_creds: Vec<(String, String)>,
         http_calls: Vec<(String, String)>,
         force_error_path: Option<&'static str>,
+        pause_skip: usize,
         pause: Option<(
             &'static str,
             Arc<tokio::sync::Notify>,
@@ -311,13 +312,22 @@ mod cases {
                         let mut g = srv_state.lock().await;
                         g.http_calls.push((path.to_string(), tok.clone()));
                         let acct = g.token_accounts.get(&tok).copied().unwrap_or("");
-                        let p = g
+                        let p = if g
                             .pause
                             .as_ref()
-                            .filter(|(target, _, _)| *target == path)
-                            .map(|(_, entered, release)| {
-                                (Arc::clone(entered), Arc::clone(release))
-                            });
+                            .is_some_and(|(target, _, _)| *target == path)
+                        {
+                            if g.pause_skip > 0 {
+                                g.pause_skip -= 1;
+                                None
+                            } else {
+                                g.pause.as_ref().map(|(_, entered, release)| {
+                                    (Arc::clone(entered), Arc::clone(release))
+                                })
+                            }
+                        } else {
+                            None
+                        };
                         let ferr = g.force_error_path.is_some_and(|target| target == path);
                         (acct, p, ferr)
                     };
@@ -1520,6 +1530,7 @@ mod cases {
             groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
             token_accounts: HashMap::from([
                 ("tok-alpha-1".into(), "acct-alpha"),
+                ("tok-alpha-2".into(), "acct-alpha"),
                 ("tok-beta-1".into(), "acct-beta"),
             ]),
             member_id: mid,
@@ -1687,6 +1698,7 @@ mod cases {
             groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
             token_accounts: HashMap::from([
                 ("tok-alpha-1".into(), "acct-alpha"),
+                ("tok-alpha-2".into(), "acct-alpha"),
                 ("tok-beta-1".into(), "acct-beta"),
             ]),
             member_id: mid,
@@ -1779,6 +1791,13 @@ mod cases {
             .await
             .expect("same-account offline unlock");
         assert_eq!(unlocked["locked"], false);
+        assert_eq!(
+            test_e2ee_json(&rt, &ws_a, "pair_discover_workspaces", json!({}))
+                .await
+                .expect_err("offline pair_discover_workspaces unavailable")
+                .kind,
+            PortErrorKind::Unavailable
+        );
         drop(
             rt.doc_bridge()
                 .open_doc(doc_a)
@@ -1799,7 +1818,7 @@ mod cases {
         );
         assert!(hub_state.lock().await.http_calls.is_empty());
 
-        // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject all E2EE access offline with 0 HTTP calls.
+        // 3. Switched host account B + profile/switch(readOnlyOffline=true) must reject pair_discover_workspaces & unlock without HTTP calls or rebinding.
         *host_tok.lock() = Some("tok-beta-1".into());
         drop(
             Box::pin(host_ctrl.switch_profile(switch_params(true)))
@@ -1807,6 +1826,10 @@ mod cases {
                 .expect("switched-account offline switch"),
         );
         for err in [
+            test_e2ee_json(&rt, &ws_a, "pair_discover_workspaces", json!({}))
+                .await
+                .map(|_| ())
+                .expect_err("switched offline discover rejected"),
             test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
                 .await
                 .map(|_| ())
@@ -1930,6 +1953,7 @@ mod cases {
             ]),
             token_accounts: HashMap::from([
                 ("tok-alpha-1".into(), "acct-alpha"),
+                ("tok-alpha-2".into(), "acct-alpha"),
                 ("tok-beta-1".into(), "acct-beta"),
             ]),
             member_id: mid,
@@ -1954,14 +1978,18 @@ mod cases {
         )
         .await;
 
-        // 1. In-flight A current_user_id paused across stop() -> restart as B must reject late A without fencing B.
+        // 1. Pause 2nd current_user_id (inside resolve_authenticated_account) across stop() -> restart as B must reject late A without poisoning B.
         let ent_u = Arc::new(Notify::new());
         let rel_u = Arc::new(Notify::new());
-        hub_state.lock().await.pause = Some((
-            "deviceAuth:listMyWorkspacesForCliToken",
-            Arc::clone(&ent_u),
-            Arc::clone(&rel_u),
-        ));
+        {
+            let mut g = hub_state.lock().await;
+            g.pause_skip = 1;
+            g.pause = Some((
+                "deviceAuth:listMyWorkspacesForCliToken",
+                Arc::clone(&ent_u),
+                Arc::clone(&rel_u),
+            ));
+        }
         let rt_u = Arc::clone(&rt);
         let ws_u = ws_a.clone();
         let stale_a_ok = tokio::spawn(async move {
@@ -1972,7 +2000,11 @@ mod cases {
         rt.stop()
             .await
             .expect("stop after stale user check started");
-        hub_state.lock().await.pause = None;
+        {
+            let mut g = hub_state.lock().await;
+            g.pause = None;
+            g.pause_skip = 0;
+        }
         *host_tok.lock() = Some("tok-beta-1".into());
         rt.start(ClientStartConfig {
             server_profile: profile.clone(),
@@ -2125,8 +2157,27 @@ mod cases {
         drop(
             test_e2ee_json(&rt, &ws_a, "unlock", json!({}))
                 .await
-                .expect("unlock-only binds token digest without bound_user_id"),
+                .expect("restart A unlock-only preserves verified same-account identity"),
         );
+        // Same-account refresh (A -> A2) after unlock-only restart keeps read/write/sync working.
+        *host_tok.lock() = Some("tok-alpha-2".into());
+        test_ws_sync(&rt, &ws_a)
+            .await
+            .expect("same-account refresh after unlock-only must succeed");
+        drop(
+            rt.doc_bridge()
+                .open_doc("ws::ws-alpha::today-unlock-only")
+                .await
+                .expect("open doc after same-account refresh"),
+        );
+        drop(
+            rt.doc_bridge()
+                .apply_local_update("ws::ws-alpha::today-unlock-only", vec![7])
+                .await
+                .expect("write doc after same-account refresh"),
+        );
+
+        // Switching to a different account B after unlock-only must still fence immediately.
         *host_tok.lock() = Some("tok-beta-1".into());
         for err in [
             test_ws_sync(&rt, &ws_a)
@@ -2180,6 +2231,7 @@ mod cases {
             groups: HashMap::from([("ws-alpha".into(), (peers[0].2, "acct-alpha"))]),
             token_accounts: HashMap::from([
                 ("tok-alpha-1".into(), "acct-alpha"),
+                ("tok-alpha-2".into(), "acct-alpha"),
                 ("tok-beta-1".into(), "acct-beta"),
             ]),
             member_id: mid,

@@ -382,7 +382,7 @@ impl HostSessionGuard {
                 }
             }
             None => {
-                if offline && !require_online_token {
+                if offline {
                     if let Some(prev_digest) = prior_digest
                         && prev_digest != host_digest
                     {
@@ -396,26 +396,28 @@ impl HostSessionGuard {
                     {
                         return Err(self.fence_for_generation(SESSION_FENCE_MSG, expected_gen));
                     }
-                    let mut guard = self.state.lock();
-                    if guard.generation != expected_gen {
-                        return Err(PortError::new(
-                            PortErrorKind::Unauthorized,
-                            SESSION_FENCE_MSG,
-                        ));
+                    if !require_online_token {
+                        let mut guard = self.state.lock();
+                        if guard.generation != expected_gen {
+                            return Err(PortError::new(
+                                PortErrorKind::Unauthorized,
+                                SESSION_FENCE_MSG,
+                            ));
+                        }
+                        if let Some(ref reason) = guard.fenced_reason {
+                            let msg = reason.clone();
+                            drop(guard);
+                            self.clear_remote_grants();
+                            return Err(PortError::new(PortErrorKind::Unauthorized, msg));
+                        }
+                        guard.bound_token_digest = Some(host_digest);
+                        guard.bound_via_host = true;
+                        guard.last_session_token_digest = Some(host_digest);
+                        if prior_digest == Some(host_digest) && guard.bound_user_id.is_none() {
+                            guard.bound_user_id = prior_user;
+                        }
+                        return Ok(());
                     }
-                    if let Some(ref reason) = guard.fenced_reason {
-                        let msg = reason.clone();
-                        drop(guard);
-                        self.clear_remote_grants();
-                        return Err(PortError::new(PortErrorKind::Unauthorized, msg));
-                    }
-                    guard.bound_token_digest = Some(host_digest);
-                    guard.bound_via_host = true;
-                    guard.last_session_token_digest = Some(host_digest);
-                    if prior_digest == Some(host_digest) && guard.bound_user_id.is_none() {
-                        guard.bound_user_id = prior_user;
-                    }
-                    return Ok(());
                 }
 
                 if self.state.lock().generation != expected_gen {
@@ -435,7 +437,16 @@ impl HostSessionGuard {
                     ));
                 }
                 let switched_from_prior = prior_digest.is_some_and(|prev| prev != host_digest);
-                if check_verified_user || require_online_token || switched_from_prior {
+                let same_digest_prior_user = if prior_digest == Some(host_digest) {
+                    prior_user
+                } else {
+                    None
+                };
+                if check_verified_user
+                    || require_online_token
+                    || switched_from_prior
+                    || (!offline && same_digest_prior_user.is_none())
+                {
                     self.verify_active_backend_user(
                         require_online_token || switched_from_prior,
                         expected_gen,
@@ -458,6 +469,12 @@ impl HostSessionGuard {
                 guard.bound_token_digest = Some(host_digest);
                 guard.bound_via_host = true;
                 guard.last_session_token_digest = Some(host_digest);
+                if guard.bound_user_id.is_none()
+                    && let Some(uid) = same_digest_prior_user
+                {
+                    guard.bound_user_id = Some(uid.clone());
+                    guard.last_session_user_id.get_or_insert(uid);
+                }
                 Ok(())
             }
         }
@@ -745,6 +762,18 @@ impl ClientSessionGate for HostSessionGuard {
 
     fn record_verified_user(&self, user_id: &str) -> PortResult<()> {
         self.record_verified_user_inner(user_id)
+    }
+
+    fn record_verified_user_for_ticket(
+        &self,
+        ticket: &SessionOpTicket,
+        user_id: &str,
+    ) -> PortResult<()> {
+        self.record_verified_user_for_generation(user_id, ticket.generation)
+    }
+
+    fn is_read_only_offline(&self) -> bool {
+        self.read_only_offline.load(Ordering::Acquire)
     }
 
     async fn ensure_encrypted_session(

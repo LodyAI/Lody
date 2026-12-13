@@ -3,7 +3,7 @@ use super::binding::{
     parse_optional_membership_id, parse_user_id_or_default, require_str,
 };
 use super::{DEFAULT_OFFER_TTL_MS, DEFAULT_PAIRING_TTL_MS, LoroE2eeRuntimeEngine};
-use crate::e2ee::{ClientE2eeEngine, E2EE_REASON_PAIRING};
+use crate::e2ee::{ClientE2eeEngine, ClientSessionGate, E2EE_REASON_PAIRING, SessionOpTicket};
 use crate::port::E2eeState;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -25,13 +25,17 @@ fn is_valid_workspace_path_segment(id: &str) -> bool {
 }
 
 impl LoroE2eeRuntimeEngine {
-    async fn resolve_authenticated_account(&self) -> PortResult<String> {
-        match self
+    async fn resolve_authenticated_account(
+        &self,
+        op_ticket: &SessionOpTicket,
+    ) -> PortResult<String> {
+        let gate = std::sync::Arc::clone(&*self.session_gate.read());
+        let res = self
             .control_backend
             .auth_and_access()
             .current_user_id()
-            .await?
-        {
+            .await;
+        match res? {
             Some(uid) => {
                 let trimmed = uid.0.trim();
                 if trimmed.is_empty() {
@@ -40,8 +44,7 @@ impl LoroE2eeRuntimeEngine {
                         "authenticated account ID is empty",
                     ))
                 } else {
-                    let gate = std::sync::Arc::clone(&*self.session_gate.read());
-                    gate.record_verified_user(trimmed)?;
+                    gate.record_verified_user_for_ticket(op_ticket, trimmed)?;
                     Ok(trimmed.to_string())
                 }
             }
@@ -240,9 +243,8 @@ impl LoroE2eeRuntimeEngine {
         payload: &Value,
     ) -> PortResult<Value> {
         let gate = std::sync::Arc::clone(&*self.session_gate.read());
-        gate.ensure_encrypted_session(true, true).await?;
-        let account_id = self.resolve_authenticated_account().await?;
-        let op_ticket = gate.begin_encrypted_op(true, true).await?;
+        let op_ticket = gate.begin_encrypted_op(true, false).await?;
+        let account_id = self.resolve_authenticated_account(&op_ticket).await?;
         let e2ee_ctrl = self
             .control_backend
             .e2ee_control()
@@ -451,9 +453,8 @@ impl LoroE2eeRuntimeEngine {
         payload: &Value,
     ) -> PortResult<Value> {
         let gate = std::sync::Arc::clone(&*self.session_gate.read());
-        gate.ensure_encrypted_session(true, true).await?;
-        let account = self.resolve_authenticated_account().await?;
-        let op_ticket = gate.begin_encrypted_op(true, true).await?;
+        let op_ticket = gate.begin_encrypted_op(true, false).await?;
+        let account = self.resolve_authenticated_account(&op_ticket).await?;
         let pinned_gid = match self.pinned_mode(workspace_id) {
             Some(WorkspaceSecurityMode::Plaintext) => {
                 return Err(PortError::new(

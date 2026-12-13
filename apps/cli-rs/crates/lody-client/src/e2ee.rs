@@ -91,6 +91,18 @@ pub trait ClientSessionGate: Send + Sync {
 
     fn record_verified_user(&self, user_id: &str) -> PortResult<()>;
 
+    fn record_verified_user_for_ticket(
+        &self,
+        _ticket: &SessionOpTicket,
+        user_id: &str,
+    ) -> PortResult<()> {
+        self.record_verified_user(user_id)
+    }
+
+    fn is_read_only_offline(&self) -> bool {
+        false
+    }
+
     async fn ensure_encrypted_session(
         &self,
         require_online_token: bool,
