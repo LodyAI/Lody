@@ -6,7 +6,8 @@ use loro_repo_engine::{
     ClientRequest, LodyKeyringProtector, RepoError, RoomKey, RoomKind, RpcResult,
 };
 use loro_repo_types::{
-    RoostBatchWrite, RoostBatchWriteOp, RoostParentRef, RoostPathSegment, RoostQuery,
+    RoostBatchWrite, RoostBatchWriteOp, RoostErrorKind, RoostParentRef, RoostPathSegment,
+    RoostQuery,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -24,7 +25,7 @@ pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_m
 pub(in crate::session_loro) use roost_repair::{
     roost_test_append_cancel_state_with_seed, roost_test_create_turn_with_seed,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_seed_legacy_raw_turn,
+    roost_test_repair_with_conditional_write_override, roost_test_seed_legacy_raw_turn,
 };
 
 pub(crate) struct RoostStoredEntry {
@@ -2179,15 +2180,15 @@ fn choose_state_segment_id(
     unreachable!()
 }
 
-fn execute_batch_with_precondition(
+fn execute_batch_raw(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,
     seed: &str,
     writes: Vec<RoostBatchWrite>,
     expected_event_cursor: Option<u64>,
-) -> PortResult<(String, u64, bool, u64, u64)> {
-    let res = hub.execute(ClientRequest::RoostWriteBatch {
+) -> Result<RpcResult, RepoError> {
+    hub.engine().execute(ClientRequest::RoostWriteBatch {
         namespace: workspace_id.0.clone(),
         room: room.clone(),
         writer_seed_b64: seed.to_string(),
@@ -2200,7 +2201,10 @@ fn execute_batch_with_precondition(
         derived_indexes: None,
         exclusive: false,
         writer: None,
-    })?;
+    })
+}
+
+fn parse_batch_commit_result(res: RpcResult) -> PortResult<(String, u64, bool, u64, u64)> {
     let RpcResult::RoostBatch {
         updates,
         before,
@@ -2255,7 +2259,8 @@ fn execute_batch_with_cursor(
     seed: &str,
     writes: Vec<RoostBatchWrite>,
 ) -> PortResult<(String, u64, bool, u64, u64)> {
-    execute_batch_with_precondition(hub, workspace_id, room, seed, writes, None)
+    let res = execute_batch_raw(hub, workspace_id, room, seed, writes, None).map_err(map_v2_err)?;
+    parse_batch_commit_result(res)
 }
 
 fn execute_batch(
@@ -2330,14 +2335,47 @@ fn create_lody_turn(
     Ok((turn_id_hex, next_seq, sealed))
 }
 
-fn edit_existing_turn_with_precondition(
-    writer: RoostRoomWriter<'_>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionalTurnEdit {
+    Applied,
+    PreconditionUnmet,
+}
+
+fn is_roost_precondition_err(err: &RepoError) -> bool {
+    match err {
+        RepoError::PreconditionFailed { .. } => true,
+        RepoError::RoostError {
+            kind: RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed,
+            ..
+        } => true,
+        RepoError::InvalidPatch(msg) => {
+            msg.starts_with("roost:stale:")
+                || msg == "roost:conflict"
+                || msg.starts_with("roost:sealed:")
+        }
+        _ => false,
+    }
+}
+
+fn classify_conditional_roost_edit_result(
+    res: Result<RpcResult, RepoError>,
+) -> PortResult<ConditionalTurnEdit> {
+    match res {
+        Ok(rpc) => {
+            let _parsed = parse_batch_commit_result(rpc)?;
+            Ok(ConditionalTurnEdit::Applied)
+        }
+        Err(err) if is_roost_precondition_err(&err) => Ok(ConditionalTurnEdit::PreconditionUnmet),
+        Err(err) => Err(map_v2_err(err)),
+    }
+}
+
+fn build_edit_and_seal_writes(
     turn_id_hex: &str,
     expected_next_seq: u64,
-    expected_event_cursor: Option<u64>,
     ops: Vec<RoostBatchWriteOp>,
     seal: bool,
-) -> PortResult<(u64, bool, u64, u64)> {
+) -> Vec<RoostBatchWrite> {
     let mut writes = Vec::new();
     let seal_seq = if ops.is_empty() {
         expected_next_seq
@@ -2355,18 +2393,7 @@ fn edit_existing_turn_with_precondition(
             expected_next_seq: seal_seq,
         });
     }
-    if writes.is_empty() {
-        return Ok((expected_next_seq, false, 0, 0));
-    }
-    let (_, next_seq, _, before, through) = execute_batch_with_precondition(
-        writer.hub,
-        writer.workspace_id,
-        writer.room,
-        writer.seed,
-        writes,
-        expected_event_cursor,
-    )?;
-    Ok((next_seq, seal, before, through))
+    writes
 }
 
 fn edit_existing_turn_with_cursor(
@@ -2376,7 +2403,18 @@ fn edit_existing_turn_with_cursor(
     ops: Vec<RoostBatchWriteOp>,
     seal: bool,
 ) -> PortResult<(u64, bool, u64, u64)> {
-    edit_existing_turn_with_precondition(writer, turn_id_hex, expected_next_seq, None, ops, seal)
+    let writes = build_edit_and_seal_writes(turn_id_hex, expected_next_seq, ops, seal);
+    if writes.is_empty() {
+        return Ok((expected_next_seq, false, 0, 0));
+    }
+    let (_, next_seq, _, before, through) = execute_batch_with_cursor(
+        writer.hub,
+        writer.workspace_id,
+        writer.room,
+        writer.seed,
+        writes,
+    )?;
+    Ok((next_seq, seal, before, through))
 }
 
 fn edit_existing_turn_at_cursor(
@@ -2385,16 +2423,19 @@ fn edit_existing_turn_at_cursor(
     expected_next_seq: u64,
     expected_event_cursor: u64,
     ops: Vec<RoostBatchWriteOp>,
-) -> PortResult<u64> {
-    let (next_seq, _sealed, _before, _through) = edit_existing_turn_with_precondition(
-        writer,
-        turn_id_hex,
-        expected_next_seq,
+) -> PortResult<ConditionalTurnEdit> {
+    let writes = build_edit_and_seal_writes(turn_id_hex, expected_next_seq, ops, false);
+    if writes.is_empty() {
+        return Ok(ConditionalTurnEdit::PreconditionUnmet);
+    }
+    classify_conditional_roost_edit_result(execute_batch_raw(
+        writer.hub,
+        writer.workspace_id,
+        writer.room,
+        writer.seed,
+        writes,
         Some(expected_event_cursor),
-        ops,
-        false,
-    )?;
-    Ok(next_seq)
+    ))
 }
 
 fn edit_existing_turn(

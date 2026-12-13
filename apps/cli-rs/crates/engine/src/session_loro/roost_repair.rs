@@ -93,6 +93,7 @@ fn repair_roost_user_turn_status_with_hook(
     session_id: &str,
     request: &lody_ports::LoroUserTurnStatusRepair,
     after_read: Option<&mut dyn FnMut() -> PortResult<()>>,
+    raw_result_override: Option<&mut dyn FnMut() -> Result<RpcResult, RepoError>>,
 ) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
     let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
     let Some((found, observed_cursor)) =
@@ -140,48 +141,25 @@ fn repair_roost_user_turn_status_with_hook(
 
     let target_turn_id_hex = found.roost_turn_id;
     let expected_seq = found.next_seq;
-    match edit_existing_turn_at_cursor(
-        RoostRoomWriter {
-            hub,
-            workspace_id,
-            room: &room,
-            seed: &seed,
-        },
-        &target_turn_id_hex,
-        expected_seq,
-        observed_cursor,
-        ops,
-    ) {
-        Ok(_next_seq) => Ok(lody_ports::LoroUserTurnRepairOutcome {
-            applied: true,
-            is_roost: true,
-        }),
-        Err(err) => {
-            if err.kind == PortErrorKind::Conflict {
-                return Ok(lody_ports::LoroUserTurnRepairOutcome {
-                    applied: false,
-                    is_roost: true,
-                });
-            }
-            if let Ok(latest_opt) =
-                lookup_projected_roost_entry_with_cursor(hub, workspace_id, &room, &request.turn_id)
-            {
-                let still_same_snapshot = latest_opt.is_some_and(|(latest, latest_cursor)| {
-                    latest_cursor == observed_cursor
-                        && latest.roost_turn_id == target_turn_id_hex
-                        && latest.next_seq == expected_seq
-                        && can_repair_primary_in_place(&latest, &local_owner_hex, request)
-                });
-                if !still_same_snapshot {
-                    return Ok(lody_ports::LoroUserTurnRepairOutcome {
-                        applied: false,
-                        is_roost: true,
-                    });
-                }
-            }
-            Err(err)
-        }
-    }
+    let outcome = match raw_result_override {
+        Some(override_fn) => classify_conditional_roost_edit_result(override_fn())?,
+        None => edit_existing_turn_at_cursor(
+            RoostRoomWriter {
+                hub,
+                workspace_id,
+                room: &room,
+                seed: &seed,
+            },
+            &target_turn_id_hex,
+            expected_seq,
+            observed_cursor,
+            ops,
+        )?,
+    };
+    Ok(lody_ports::LoroUserTurnRepairOutcome {
+        applied: outcome == ConditionalTurnEdit::Applied,
+        is_roost: true,
+    })
 }
 
 /// Conditionally updates an unsealed, locally owned Roost primary turn in place
@@ -194,7 +172,7 @@ pub(in crate::session_loro) fn repair_roost_user_turn_status_if_matches(
     session_id: &str,
     request: &lody_ports::LoroUserTurnStatusRepair,
 ) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
-    repair_roost_user_turn_status_with_hook(hub, workspace_id, session_id, request, None)
+    repair_roost_user_turn_status_with_hook(hub, workspace_id, session_id, request, None, None)
 }
 
 #[cfg(test)]
@@ -211,6 +189,26 @@ pub(in crate::session_loro) fn roost_test_repair_with_after_read_hook(
         session_id,
         request,
         Some(after_read),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(in crate::session_loro) fn roost_test_repair_with_conditional_write_override(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    request: &lody_ports::LoroUserTurnStatusRepair,
+    after_read: &mut dyn FnMut() -> PortResult<()>,
+    raw_result_override: &mut dyn FnMut() -> Result<RpcResult, RepoError>,
+) -> PortResult<lody_ports::LoroUserTurnRepairOutcome> {
+    repair_roost_user_turn_status_with_hook(
+        hub,
+        workspace_id,
+        session_id,
+        request,
+        Some(after_read),
+        Some(raw_result_override),
     )
 }
 

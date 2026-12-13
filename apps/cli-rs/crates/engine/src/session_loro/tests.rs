@@ -958,6 +958,179 @@ mod cases {
     }
 
     #[test]
+    fn roost_conditional_late_repair_propagates_storage_errors_even_after_cursor_advance() {
+        use loro_repo_types::{ProtectFailureKind, RepoError, RoostErrorKind};
+
+        let hub = LoroEngineHub::in_memory(MachineId("m_err_prop".to_string()));
+        let ws = WorkspaceId("ws-err-prop".to_string());
+        let sid = "sess-err-prop";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid)),
+                ("machineId".to_string(), json!("m_err_prop")),
+                ("historyBackend".to_string(), json!("roost")),
+                ("userId".to_string(), json!("u_err")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+            ]),
+        )
+        .expect("seed meta");
+
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid,
+            &json!({
+                "id": "t_err_turn",
+                "role": "user",
+                "status": "pending",
+                "read": false,
+                "timestamp": "2026-01-01T00:00:06Z",
+            }),
+            false,
+        )
+        .expect("append turn");
+
+        let foreign_seed_b64 = STANDARD.encode([0x44u8; 32]);
+        let request = lody_ports::LoroUserTurnStatusRepair {
+            turn_id: "t_err_turn".to_string(),
+            target_status: "handled".to_string(),
+            mark_read: true,
+            expected_machine_id: "m_err_prop".to_string(),
+            fallback_is_roost: true,
+            expected_row_status: Some("pending".to_string()),
+            exact_row_status: true,
+            expected_turn_stamp: Some(json!("2026-01-01T00:00:06Z")),
+            check_turn_stamp: true,
+        };
+
+        // Simulate post-write `commit_roost_head` Storage failure after room event_cursor changed:
+        // must propagate `Unavailable` rather than converting into `applied: false`.
+        let storage_err = roost_test_repair_with_conditional_write_override(
+            &hub,
+            &ws,
+            sid,
+            &request,
+            &mut || {
+                roost_test_append_cancel_state_with_seed(
+                    &hub,
+                    &ws,
+                    sid,
+                    &foreign_seed_b64,
+                    "t_err_turn",
+                    &json!({
+                        "id": "t_err_turn",
+                        "role": "user",
+                        "status": "canceled",
+                        "timestamp": "2026-01-01T00:00:06Z",
+                    }),
+                )?;
+                Ok(())
+            },
+            &mut || Err(RepoError::Storage("commit_roost_head disk failure".into())),
+        )
+        .expect_err("storage error after cursor advance must propagate");
+        assert_eq!(storage_err.kind, lody_ports::PortErrorKind::Unavailable);
+
+        // Reset clean unsealed turn without cursor interference and check other error mappings.
+        let sid2 = "sess-err-kinds";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid2,
+            true,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid2)),
+                ("machineId".to_string(), json!("m_err_prop")),
+                ("historyBackend".to_string(), json!("roost")),
+                ("userId".to_string(), json!("u_err")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("ok")),
+            ]),
+        )
+        .expect("seed meta 2");
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid2,
+            &json!({
+                "id": "t_err_turn",
+                "role": "user",
+                "status": "pending",
+                "read": false,
+                "timestamp": "2026-01-01T00:00:06Z",
+            }),
+            false,
+        )
+        .expect("append turn 2");
+
+        for repo_err in [
+            RepoError::InvalidPatch("roost:stale: expected_next_seq mismatch".into()),
+            RepoError::InvalidPatch("roost:conflict".into()),
+            RepoError::InvalidPatch("roost:sealed: turn is already sealed".into()),
+            RepoError::RoostError {
+                kind: RoostErrorKind::Stale,
+                message: "stale".into(),
+            },
+            RepoError::RoostError {
+                kind: RoostErrorKind::Conflict,
+                message: "conflict".into(),
+            },
+            RepoError::RoostError {
+                kind: RoostErrorKind::Sealed,
+                message: "sealed".into(),
+            },
+        ] {
+            let res = roost_test_repair_with_conditional_write_override(
+                &hub,
+                &ws,
+                sid2,
+                &request,
+                &mut || Ok(()),
+                &mut || Err(repo_err.clone()),
+            )
+            .expect("explicit precondition mismatch returns applied: false");
+            assert!(!res.applied && res.is_roost);
+        }
+
+        for (repo_err, expected_kind) in [
+            (
+                RepoError::InvalidPatch("invalid set value_json".into()),
+                lody_ports::PortErrorKind::InvalidInput,
+            ),
+            (
+                RepoError::ProtectionBlocked {
+                    kind: ProtectFailureKind::UnknownKey,
+                    message: "key missing".into(),
+                },
+                lody_ports::PortErrorKind::Forbidden,
+            ),
+            (
+                RepoError::RoostError {
+                    kind: RoostErrorKind::Unauthorized,
+                    message: "unauthorized".into(),
+                },
+                lody_ports::PortErrorKind::Unavailable,
+            ),
+        ] {
+            let err = roost_test_repair_with_conditional_write_override(
+                &hub,
+                &ws,
+                sid2,
+                &request,
+                &mut || Ok(()),
+                &mut || Err(repo_err.clone()),
+            )
+            .expect_err("non-precondition error must propagate");
+            assert_eq!(err.kind, expected_kind);
+        }
+    }
+
+    #[test]
     fn meta_session_info_parses_local_worktree_branch_and_routing_fields() {
         let mut fields = serde_json::Map::new();
         fields.insert("machineId".into(), json!("m1"));
