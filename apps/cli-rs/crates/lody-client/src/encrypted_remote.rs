@@ -399,8 +399,15 @@ impl EncryptedRemoteCoordinator {
                         ));
                     }
                 }
+                if self.is_read_only_offline() {
+                    return Ok(None);
+                }
                 let remote = build_plaintext_remote_config(workspace_id, sync_url, include_roost)?;
                 ns.configure_remote(remote).await.map_err(map_client_err)?;
+                if self.is_read_only_offline() {
+                    drop(ns.remove_remote(DEFAULT_REMOTE_ID).await);
+                    return Ok(None);
+                }
                 self.workspaces.lock().insert(
                     workspace_id.clone(),
                     WorkspaceRemoteEntry {
@@ -522,6 +529,9 @@ impl EncryptedRemoteCoordinator {
             self.clock.now_epoch_ms().as_u64(),
             None,
         )?;
+        if self.is_read_only_offline() {
+            return Ok(None);
+        }
         let remote = build_encrypted_remote_config(
             workspace_id,
             genesis_hash,
@@ -535,10 +545,16 @@ impl EncryptedRemoteCoordinator {
             .finish_op(&op_ticket, strict_network)
             .await
         {
+            drop(ns.remove_remote(DEFAULT_REMOTE_ID).await);
             if self.session_guard.is_ticket_current(&op_ticket) {
                 self.clear_workspace(workspace_id);
             }
             return Err(fence_err);
+        }
+        if self.is_read_only_offline() {
+            drop(ns.remove_remote(DEFAULT_REMOTE_ID).await);
+            self.clear_workspace(workspace_id);
+            return Ok(None);
         }
 
         self.workspaces.lock().insert(
@@ -698,6 +714,13 @@ impl EncryptedRemoteCoordinator {
                 .and_then(|entry| entry.roost_route)
         };
         if gateway_changed && let Some(client) = repo_client {
+            if self.is_read_only_offline() {
+                self.clear_workspace(workspace_id);
+                return Err(ClientError::Rejected(format!(
+                    "workspace '{}' switched to read_only_offline during encrypted remote auth",
+                    workspace_id.0
+                )));
+            }
             let remote = build_encrypted_remote_config_with_id(
                 workspace_id,
                 remote_id,
@@ -719,6 +742,14 @@ impl EncryptedRemoteCoordinator {
             ns.configure_remote(remote).await?;
         }
         if let Err(fence_err) = self.session_guard.finish_op(&op_ticket, true).await {
+            if gateway_changed && let Some(client) = repo_client {
+                drop(
+                    client
+                        .namespace(&workspace_id.0, NamespaceConfig::default())
+                        .remove_remote(remote_id)
+                        .await,
+                );
+            }
             self.clear_workspace(workspace_id);
             return Err(ClientError::Rejected(fence_err.to_string()));
         }
