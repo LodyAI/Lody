@@ -405,9 +405,37 @@ struct MockCloudState {
     crdt_sse_gen1_hits: AtomicU32,
     crdt_sse_gen2_hits: AtomicU32,
     presence_sse_forbidden: AtomicBool,
+    in_flight_http: AtomicU32,
+    http_idle_tx: tokio::sync::watch::Sender<u32>,
     presence_total_tx: tokio::sync::watch::Sender<u32>,
     presence_gen2_tx: tokio::sync::watch::Sender<u32>,
+    crdt_sse_gen1_tx: tokio::sync::watch::Sender<u32>,
+    crdt_sse_gen2_tx: tokio::sync::watch::Sender<u32>,
     revoked_mint_tx: tokio::sync::watch::Sender<u32>,
+    gen3_401_tx: tokio::sync::watch::Sender<u32>,
+}
+
+struct InFlightGuard<'a> {
+    counter: &'a AtomicU32,
+    idle_tx: &'a tokio::sync::watch::Sender<u32>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.counter.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            let next = self.idle_tx.borrow().saturating_add(1);
+            let _delivered = self.idle_tx.send(next).is_ok();
+        }
+    }
+}
+
+fn enter_http<'a>(
+    counter: &'a AtomicU32,
+    idle_tx: &'a tokio::sync::watch::Sender<u32>,
+) -> InFlightGuard<'a> {
+    counter.fetch_add(1, Ordering::SeqCst);
+    InFlightGuard { counter, idle_tx }
 }
 
 #[derive(Deserialize)]
@@ -440,6 +468,7 @@ async fn mock_cloud_time(State(st): State<Arc<MockCloudState>>) -> Json<Value> {
 async fn mock_cloud_mint_token(
     State(st): State<Arc<MockCloudState>>,
 ) -> Result<Json<Value>, StatusCode> {
+    let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
     let n = st.token_mint_count.fetch_add(1, Ordering::SeqCst) + 1;
     let tok = if n == 1 {
         "tok_gen1".to_string()
@@ -465,6 +494,7 @@ async fn mock_streams_get(
     headers: HeaderMap,
     Query(q): Query<LiveQuery>,
 ) -> Result<(HeaderMap, String), StatusCode> {
+    let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -476,13 +506,21 @@ async fn mock_streams_get(
         return Err(StatusCode::FORBIDDEN);
     }
     if st.reject_all_tokens.load(Ordering::SeqCst) || auth != format!("Bearer {expected}") {
+        if st.reject_all_tokens.load(Ordering::SeqCst) && auth == "Bearer tok_gen3" {
+            let next = st.gen3_401_tx.borrow().saturating_add(1);
+            let _delivered = st.gen3_401_tx.send(next).is_ok();
+        }
         return Err(StatusCode::UNAUTHORIZED);
     }
     if q.live.as_deref() == Some("sse") {
-        if auth == "Bearer tok_gen1" {
-            st.crdt_sse_gen1_hits.fetch_add(1, Ordering::SeqCst);
-        } else if auth == "Bearer tok_gen2" {
-            st.crdt_sse_gen2_hits.fetch_add(1, Ordering::SeqCst);
+        if q.ephemeral.is_none() {
+            if auth == "Bearer tok_gen1" {
+                let hits = st.crdt_sse_gen1_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let _delivered = st.crdt_sse_gen1_tx.send(hits).is_ok();
+            } else if auth == "Bearer tok_gen2" {
+                let hits = st.crdt_sse_gen2_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                let _delivered = st.crdt_sse_gen2_tx.send(hits).is_ok();
+            }
         }
         let mut resp_headers = HeaderMap::new();
         resp_headers.insert(
@@ -510,12 +548,17 @@ async fn mock_streams_post_or_put(
     headers: HeaderMap,
     Query(q): Query<LiveQuery>,
 ) -> StatusCode {
+    let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
     let auth = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let expected = st.active_token.lock().clone();
     if st.reject_all_tokens.load(Ordering::SeqCst) || auth != format!("Bearer {expected}") {
+        if st.reject_all_tokens.load(Ordering::SeqCst) && auth == "Bearer tok_gen3" {
+            let next = st.gen3_401_tx.borrow().saturating_add(1);
+            let _delivered = st.gen3_401_tx.send(next).is_ok();
+        }
         return StatusCode::UNAUTHORIZED;
     }
     if q.ephemeral.as_deref() == Some("presence") {
@@ -603,18 +646,107 @@ impl DataPlanePushSink for NoopPushSink {
     }
 }
 
+struct NotifyingClock {
+    inner: Arc<VirtualClock>,
+    mono_tx: tokio::sync::watch::Sender<u32>,
+}
+
+impl NotifyingClock {
+    fn new(epoch_ms: u64) -> (Arc<Self>, tokio::sync::watch::Receiver<u32>) {
+        let (mono_tx, mono_rx) = tokio::sync::watch::channel(0u32);
+        (
+            Arc::new(Self {
+                inner: Arc::new(VirtualClock::new(epoch_ms)),
+                mono_tx,
+            }),
+            mono_rx,
+        )
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        self.inner.advance_ms(delta_ms);
+    }
+}
+
+impl ClockPort for NotifyingClock {
+    fn now_epoch_ms(&self) -> lody_ports::EpochMs {
+        self.inner.now_epoch_ms()
+    }
+
+    fn now_monotonic_ms(&self) -> lody_ports::MonotonicMs {
+        let next = self.mono_tx.borrow().saturating_add(1);
+        let _delivered = self.mono_tx.send(next).is_ok();
+        self.inner.now_monotonic_ms()
+    }
+
+    fn now_iso_utc(&self) -> String {
+        self.inner.now_iso_utc()
+    }
+}
+
+struct WallGuard {
+    cancel_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    timeout_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl WallGuard {
+    fn new(max_secs: u64) -> Self {
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::sync_channel::<()>(0);
+        let (timeout_tx, timeout_rx) = tokio::sync::watch::channel(false);
+        let handle = std::thread::Builder::new()
+            .name("backend-wall-guard".to_string())
+            .spawn(move || {
+                if matches!(
+                    cancel_rx.recv_timeout(Duration::from_secs(max_secs)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let _delivered = timeout_tx.send(true).is_ok();
+                }
+            })
+            .expect("spawn wall timeout guard");
+        Self {
+            cancel_tx: Some(cancel_tx),
+            handle: Some(handle),
+            timeout_rx,
+        }
+    }
+
+    fn is_timed_out(&mut self) -> bool {
+        *self.timeout_rx.borrow_and_update()
+    }
+}
+
+impl Drop for WallGuard {
+    fn drop(&mut self) {
+        drop(self.cancel_tx.take());
+        if let Some(h) = self.handle.take() {
+            drop(h.join());
+        }
+    }
+}
+
 async fn wait_watch_at_least(rx: &mut tokio::sync::watch::Receiver<u32>, min: u32, max_secs: u64) {
-    for _ in 0..(max_secs * 4) {
-        if *rx.borrow_and_update() >= min {
-            return;
+    if *rx.borrow_and_update() >= min {
+        return;
+    }
+    let mut guard = WallGuard::new(max_secs);
+    loop {
+        if *rx.borrow_and_update() >= min || guard.is_timed_out() {
+            break;
         }
         tokio::select! {
+            biased;
             res = rx.changed() => {
-                if res.is_ok() && *rx.borrow_and_update() >= min {
-                    return;
+                if res.is_err() || *rx.borrow_and_update() >= min {
+                    break;
                 }
             }
-            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            res = guard.timeout_rx.changed() => {
+                if res.is_err() || guard.is_timed_out() {
+                    break;
+                }
+            }
         }
     }
     assert!(
@@ -624,16 +756,60 @@ async fn wait_watch_at_least(rx: &mut tokio::sync::watch::Receiver<u32>, min: u3
     );
 }
 
+async fn wait_http_idle(
+    in_flight: &AtomicU32,
+    idle_rx: &mut tokio::sync::watch::Receiver<u32>,
+    max_secs: u64,
+) {
+    if in_flight.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let mut guard = WallGuard::new(max_secs);
+    while in_flight.load(Ordering::SeqCst) > 0 && !guard.is_timed_out() {
+        drop(idle_rx.borrow_and_update());
+        if in_flight.load(Ordering::SeqCst) == 0 {
+            break;
+        }
+        tokio::select! {
+            biased;
+            res = idle_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+            }
+            res = guard.timeout_rx.changed() => {
+                if res.is_err() || guard.is_timed_out() {
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        in_flight.load(Ordering::SeqCst),
+        0,
+        "timed out waiting for in-flight mock HTTP handlers to become idle"
+    );
+}
+
+async fn advance_virtual(dur: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(dur).await;
+    tokio::time::resume();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_on_second_401() {
-    tokio::time::pause();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let origin = format!("http://{addr}");
 
+    let (http_idle_tx, mut http_idle_rx) = tokio::sync::watch::channel(0u32);
     let (presence_total_tx, mut presence_total_rx) = tokio::sync::watch::channel(0u32);
     let (presence_gen2_tx, mut presence_gen2_rx) = tokio::sync::watch::channel(0u32);
+    let (crdt_sse_gen1_tx, mut crdt_sse_gen1_rx) = tokio::sync::watch::channel(0u32);
+    let (crdt_sse_gen2_tx, mut crdt_sse_gen2_rx) = tokio::sync::watch::channel(0u32);
     let (revoked_mint_tx, mut revoked_mint_rx) = tokio::sync::watch::channel(0u32);
+    let (gen3_401_tx, mut gen3_401_rx) = tokio::sync::watch::channel(0u32);
     let mock_state = Arc::new(MockCloudState {
         origin: origin.clone(),
         active_token: parking_lot::Mutex::new("tok_gen1".to_string()),
@@ -645,9 +821,14 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
         crdt_sse_gen1_hits: AtomicU32::new(0),
         crdt_sse_gen2_hits: AtomicU32::new(0),
         presence_sse_forbidden: AtomicBool::new(false),
+        in_flight_http: AtomicU32::new(0),
+        http_idle_tx,
         presence_total_tx,
         presence_gen2_tx,
+        crdt_sse_gen1_tx,
+        crdt_sse_gen2_tx,
         revoked_mint_tx,
+        gen3_401_tx,
     });
 
     let app = Router::new()
@@ -684,7 +865,7 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
         no_proxy: Vec::new(),
     };
     let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
-    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (clock, _mono_rx) = NotifyingClock::new(1_760_000_000_000);
     let bootstrap = tokio::task::spawn_blocking({
         let b = Arc::clone(&bridge);
         let p = temp.path().to_path_buf();
@@ -711,21 +892,25 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
         })
         .expect("start bridge");
 
-    // Wait deterministically via level-triggered watch for initial bootstrap + presence POST.
+    // Wait via real notification + independent OS guard while Tokio clock runs normally for loopback I/O.
     wait_watch_at_least(&mut presence_total_rx, 1, 30).await;
+    wait_watch_at_least(&mut crdt_sse_gen1_rx, 1, 30).await;
     assert!(mock_state.presence_posts_total.load(Ordering::SeqCst) >= 1);
 
-    // Advance virtual clock + virtual time in 250ms auto-advanced steps so in-flight HTTP I/O
-    // finishes without tripping reqwest's 10s connect / 20s request timers or timing out on jitter.
+    // Rotate active server token, advance AuthCell virtual TTL, and step SSE/heartbeat timers cleanly
+    // in bounded chunks (< connect_timeout) only when mock handlers are idle.
     *mock_state.active_token.lock() = "tok_gen2".to_string();
     clock.advance_ms(95_000);
+    wait_http_idle(&mock_state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(600)).await;
+    wait_watch_at_least(&mut crdt_sse_gen2_rx, 1, 45).await;
+
+    wait_http_idle(&mock_state.in_flight_http, &mut http_idle_rx, 30).await;
+    advance_virtual(Duration::from_secs(8)).await;
+    wait_http_idle(&mock_state.in_flight_http, &mut http_idle_rx, 30).await;
+    advance_virtual(Duration::from_secs(8)).await;
     wait_watch_at_least(&mut presence_gen2_rx, 1, 45).await;
-    for _ in 0..120 {
-        if mock_state.crdt_sse_gen2_hits.load(Ordering::SeqCst) >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 
     assert!(
         mock_state.presence_posts_with_gen2.load(Ordering::SeqCst) >= 1,
@@ -736,20 +921,29 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
         "crdt sse must also rotate to refreshed AuthCell token"
     );
 
-    // Now force server to reject ALL tokens (so freshly minted gen3 also returns 401 -> Revoked).
+    // Force server to reject ALL tokens (so freshly minted gen3 also returns 401 -> Revoked).
     mock_state.reject_all_tokens.store(true, Ordering::SeqCst);
     let mints_before_revoke = mock_state.token_mint_count.load(Ordering::SeqCst);
     clock.advance_ms(20_000);
+    wait_http_idle(&mock_state.in_flight_http, &mut http_idle_rx, 30).await;
+    advance_virtual(Duration::from_millis(600)).await;
     wait_watch_at_least(&mut revoked_mint_rx, 1, 45).await;
+    wait_watch_at_least(&mut gen3_401_rx, 1, 45).await;
+    wait_http_idle(&mock_state.in_flight_http, &mut http_idle_rx, 30).await;
     tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(300)).await;
+    wait_watch_at_least(&mut gen3_401_rx, 2, 45).await;
+    wait_http_idle(&mock_state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+
     let mints_after_revoke = mock_state.token_mint_count.load(Ordering::SeqCst);
     assert!(
         mints_after_revoke <= mints_before_revoke + 1,
         "revoked workspace must stop refreshing after new generation 401"
     );
     let posts_after_revoke = mock_state.presence_posts_total.load(Ordering::SeqCst);
-    for _ in 0..180 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    for _ in 0..3 {
+        advance_virtual(Duration::from_secs(15)).await;
         tokio::task::yield_now().await;
     }
     assert_eq!(
@@ -946,6 +1140,8 @@ struct HarnessSyncPort {
     exported_count: AtomicU32,
     session_pending: AtomicBool,
     workspace_catalog_exports: AtomicU32,
+    meta_import_failed_tx: tokio::sync::watch::Sender<u32>,
+    meta_import_ok_tx: tokio::sync::watch::Sender<u32>,
 }
 
 impl DataPlaneSyncPort for HarnessSyncPort {
@@ -959,6 +1155,8 @@ impl DataPlaneSyncPort for HarnessSyncPort {
         if matches!(room, DataPlaneRoom::Meta)
             && self.fail_doc_imports_left.swap(0, Ordering::SeqCst) > 0
         {
+            let next = self.meta_import_failed_tx.borrow().saturating_add(1);
+            let _delivered = self.meta_import_failed_tx.send(next).is_ok();
             return Err(PortError::retryable("transient local db failure", None));
         }
         Ok(Some("v_imported".to_string()))
@@ -966,11 +1164,14 @@ impl DataPlaneSyncPort for HarnessSyncPort {
 
     fn merge_imported_delta_versions(
         &self,
-        _room: &DataPlaneRoom,
+        room: &DataPlaneRoom,
         _have_version: Option<&str>,
         _payloads: &[DataPlaneDelta],
     ) -> PortResult<Option<String>> {
-        self.merge_calls.fetch_add(1, Ordering::SeqCst);
+        let count = self.merge_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if matches!(room, DataPlaneRoom::Meta) {
+            let _delivered = self.meta_import_ok_tx.send(count).is_ok();
+        }
         Ok(Some("v_merged".to_string()))
     }
 
@@ -1073,10 +1274,15 @@ impl DataPlaneSyncPort for HarnessSyncPort {
 
 struct BridgeHarnessState {
     origin: String,
+    in_flight_http: AtomicU32,
+    http_idle_tx: tokio::sync::watch::Sender<u32>,
     mint_calls_ws_retry: AtomicU32,
+    mint_retry_503_tx: tokio::sync::watch::Sender<u32>,
     mint_calls_ws_revoked: AtomicU32,
     meta_boot_attempts: AtomicU32,
+    meta_boot_tx: tokio::sync::watch::Sender<u32>,
     mf_boot_attempts: AtomicU32,
+    mf_boot_tx: tokio::sync::watch::Sender<u32>,
     meta_sse_offsets: parking_lot::Mutex<Vec<String>>,
     meta_sse_send_data_once: AtomicBool,
     session_boot_attempts: AtomicU32,
@@ -1088,6 +1294,7 @@ struct BridgeHarnessState {
     workspace_catalog_sse_hits: AtomicU32,
     workspace_catalog_sse_tx: tokio::sync::watch::Sender<u32>,
     push_session_attempts: AtomicU32,
+    push_503_tx: tokio::sync::watch::Sender<u32>,
     push_session_ok: AtomicU32,
     release_first_push: tokio::sync::Notify,
     push_ok_tx: tokio::sync::watch::Sender<u32>,
@@ -1148,6 +1355,7 @@ async fn harness_mint_token(
     State(st): State<Arc<BridgeHarnessState>>,
     Json(body): Json<HarnessMintBody>,
 ) -> Response {
+    let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
     if body.workspace_id == "ws_revoked" {
         st.mint_calls_ws_revoked.fetch_add(1, Ordering::SeqCst);
         return (
@@ -1158,6 +1366,7 @@ async fn harness_mint_token(
     }
     let attempt = st.mint_calls_ws_retry.fetch_add(1, Ordering::SeqCst) + 1;
     if attempt == 1 {
+        let _delivered = st.mint_retry_503_tx.send(1).is_ok();
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::RETRY_AFTER,
@@ -1183,6 +1392,7 @@ async fn harness_stream_get(
     axum::extract::Path(stream_id): axum::extract::Path<String>,
     Query(q): Query<HarnessStreamQuery>,
 ) -> Result<(HeaderMap, String), StatusCode> {
+    let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
     if stream_id.ends_with(":wf:workspace") {
         if q.live.as_deref() == Some("sse") {
             let hits = st.workspace_catalog_sse_hits.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1225,6 +1435,7 @@ async fn harness_stream_get(
     }
     if stream_id.ends_with(":meta") && q.live.is_none() && q.ephemeral.is_none() {
         let n = st.meta_boot_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let _delivered = st.meta_boot_tx.send(n).is_ok();
         if n == 1 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -1237,6 +1448,7 @@ async fn harness_stream_get(
     }
     if stream_id.contains(":mf:") && q.live.is_none() {
         let n = st.mf_boot_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        let _delivered = st.mf_boot_tx.send(n).is_ok();
         if n == 1 {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
@@ -1302,18 +1514,22 @@ async fn harness_stream_post_or_put(
     Query(q): Query<HarnessStreamQuery>,
 ) -> StatusCode {
     if q.ephemeral.as_deref() == Some("presence") {
+        let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
         let total = st.presence_posts.fetch_add(1, Ordering::SeqCst) + 1;
         let _delivered = st.presence_tx.send(total).is_ok();
         return StatusCode::OK;
     }
     if stream_id.ends_with(":s:push-retry") {
+        let _in_flight = enter_http(&st.in_flight_http, &st.http_idle_tx);
         let attempt = st.push_session_attempts.fetch_add(1, Ordering::SeqCst) + 1;
         if attempt <= 2 {
+            let _delivered = st.push_503_tx.send(attempt).is_ok();
             return StatusCode::SERVICE_UNAVAILABLE;
         }
         let ok = st.push_session_ok.fetch_add(1, Ordering::SeqCst) + 1;
         let _delivered = st.push_ok_tx.send(ok).is_ok();
         if ok == 1 {
+            drop(_in_flight);
             st.release_first_push.notified().await;
         }
         return StatusCode::OK;
@@ -1324,11 +1540,17 @@ async fn harness_stream_post_or_put(
 #[tokio::test(flavor = "current_thread")]
 async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and_retries_non_401_push()
  {
-    tokio::time::pause();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let origin = format!("http://{addr}");
 
+    let (http_idle_tx, mut http_idle_rx) = tokio::sync::watch::channel(0u32);
+    let (mint_retry_503_tx, mut mint_retry_503_rx) = tokio::sync::watch::channel(0u32);
+    let (meta_boot_tx, mut meta_boot_rx) = tokio::sync::watch::channel(0u32);
+    let (mf_boot_tx, mut mf_boot_rx) = tokio::sync::watch::channel(0u32);
+    let (push_503_tx, mut push_503_rx) = tokio::sync::watch::channel(0u32);
+    let (meta_import_failed_tx, mut meta_import_failed_rx) = tokio::sync::watch::channel(0u32);
+    let (meta_import_ok_tx, mut meta_import_ok_rx) = tokio::sync::watch::channel(0u32);
     let (push_ok_tx, mut push_ok_rx) = tokio::sync::watch::channel(0u32);
     let (presence_tx, mut presence_rx) = tokio::sync::watch::channel(0u32);
     let (sse_hits_tx, mut sse_hits_rx) = tokio::sync::watch::channel(0u32);
@@ -1342,10 +1564,15 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
 
     let state = Arc::new(BridgeHarnessState {
         origin: origin.clone(),
+        in_flight_http: AtomicU32::new(0),
+        http_idle_tx,
         mint_calls_ws_retry: AtomicU32::new(0),
+        mint_retry_503_tx,
         mint_calls_ws_revoked: AtomicU32::new(0),
         meta_boot_attempts: AtomicU32::new(0),
+        meta_boot_tx,
         mf_boot_attempts: AtomicU32::new(0),
+        mf_boot_tx,
         meta_sse_offsets: parking_lot::Mutex::new(Vec::new()),
         meta_sse_send_data_once: AtomicBool::new(false),
         session_boot_attempts: AtomicU32::new(0),
@@ -1357,6 +1584,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         workspace_catalog_sse_hits: AtomicU32::new(0),
         workspace_catalog_sse_tx,
         push_session_attempts: AtomicU32::new(0),
+        push_503_tx,
         push_session_ok: AtomicU32::new(0),
         release_first_push: tokio::sync::Notify::new(),
         push_ok_tx,
@@ -1402,7 +1630,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         no_proxy: Vec::new(),
     };
     let bridge = CloudSyncBridge::from_env_and_data_dir(env, temp.path()).expect("bridge");
-    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (clock, mut mono_rx) = NotifyingClock::new(1_760_000_000_000);
     {
         use sha2::{Digest, Sha256};
         let identities = temp
@@ -1455,6 +1683,8 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         exported_count: AtomicU32::new(0),
         session_pending: AtomicBool::new(true),
         workspace_catalog_exports: AtomicU32::new(0),
+        meta_import_failed_tx,
+        meta_import_ok_tx,
     });
 
     let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel::<(String, DataPlaneRoom)>();
@@ -1484,9 +1714,26 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         })
         .expect("start bridge");
 
-    // Y-01: ws_retry suffered 503 on token mint, 503 on meta bootstrap, and 503 on machine-flock
-    // bootstrap, yet must self-heal into Live with presence + SSE running; ws_revoked returned 401
-    // and must stop immediately after 1 attempt.
+    // Y-01: Handshake each 503 step on real loopback HTTP before advancing its exact retry timer
+    // (`ws_retry` is the sole caller of `now_monotonic_ms()` until `mf` bootstrap completes).
+    wait_watch_at_least(&mut mint_retry_503_rx, 1, 30).await;
+    wait_watch_at_least(&mut mono_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_secs(1)).await;
+
+    wait_watch_at_least(&mut meta_boot_rx, 1, 30).await;
+    wait_watch_at_least(&mut mono_rx, 2, 30).await;
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(550)).await;
+
+    wait_watch_at_least(&mut mf_boot_rx, 1, 30).await;
+    wait_watch_at_least(&mut mono_rx, 3, 30).await;
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(1_050)).await;
+
     wait_watch_at_least(&mut presence_rx, 1, 30).await;
     wait_watch_at_least(&mut sse_hits_rx, 2, 30).await;
     assert_eq!(state.mint_calls_ws_retry.load(Ordering::SeqCst), 2);
@@ -1497,6 +1744,10 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         1,
         "Revoked workspace must not retry bootstrap"
     );
+    wait_watch_at_least(&mut session_boot_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(550)).await;
     wait_watch_at_least(&mut session_boot_rx, 2, 30).await;
     wait_watch_at_least(&mut session_sse_rx, 1, 30).await;
     wait_watch_at_least(&mut workspace_catalog_boot_rx, 1, 30).await;
@@ -1524,11 +1775,23 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     // Drain the initial meta notify_room_updated emitted upon entering Live.
     while push_rx.try_recv().is_ok() {}
 
-    // Y-02: Now make `import_room_delta` fail once for `Meta` while SSE sends `data` + `control`
-    // (`streamNextOffset = 00000000000000000010`). Verify offset does NOT advance to 10 on retry
-    // and `merge_imported_delta_versions` is NOT called until import succeeds.
+    // Y-02: Make `import_room_delta` fail once for `Meta` while SSE sends `data` + `control`
+    // (`streamNextOffset = 00000000000000000010`), advancing each SSE backoff only after the
+    // sync-port handshake completes.
     sync_port.fail_doc_imports_left.store(1, Ordering::SeqCst);
     state.meta_sse_send_data_once.store(true, Ordering::SeqCst);
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    advance_virtual(Duration::from_millis(2_050)).await;
+    wait_watch_at_least(&mut meta_import_failed_rx, 1, 30).await;
+
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(4_050)).await;
+    wait_watch_at_least(&mut meta_import_ok_rx, 1, 30).await;
+
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(4_050)).await;
     wait_watch_at_least(&mut sse_offset_10_rx, 1, 30).await;
     let offsets = state.meta_sse_offsets.lock().clone();
     let offset_1_count = offsets
@@ -1561,6 +1824,16 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     }
     let queued = metrics.num_alive_tasks().saturating_sub(before);
     assert!(queued <= 1, "queued {queued} push tasks for one session");
+    wait_watch_at_least(&mut push_503_rx, 1, 30).await;
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(550)).await;
+
+    wait_watch_at_least(&mut push_503_rx, 2, 30).await;
+    wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
+    tokio::task::yield_now().await;
+    advance_virtual(Duration::from_millis(1_050)).await;
+
     wait_watch_at_least(&mut push_ok_rx, 1, 30).await;
     assert_eq!(state.push_session_attempts.load(Ordering::SeqCst), 3);
     assert_eq!(state.push_session_ok.load(Ordering::SeqCst), 1);

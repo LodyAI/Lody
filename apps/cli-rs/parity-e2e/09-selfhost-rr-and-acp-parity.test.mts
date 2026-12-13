@@ -232,11 +232,12 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       auth: remoteAuth,
     });
     await remoteMfCrdt.join();
+    const agentType = 'scripted-acp-rr';
     remoteMfFlock.set(['agentConfig', 'cfg-rr-scripted'], {
       id: 'cfg-rr-scripted',
       machineId,
       cliType: 'custom',
-      agentType: 'scripted-acp-rr',
+      agentType,
       name: 'Scripted ACP RR',
       env: {},
       customAcp: {
@@ -264,7 +265,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
       sid,
       turn1Id,
       'Approve edit [SCRIPTED:PERMISSION:Edit scripted.txt]',
-      { userId }
+      { userId, agentType }
     );
     await remoteSessCrdt.syncBarrier?.();
 
@@ -273,7 +274,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     remoteMetaFlock.set(['m', roomId, 'machineId'], machineId);
     remoteMetaFlock.set(['m', roomId, 'userId'], userId);
     remoteMetaFlock.set(['m', roomId, 'cliType'], 'custom');
-    remoteMetaFlock.set(['m', roomId, 'agentType'], 'scripted-acp-rr');
+    remoteMetaFlock.set(['m', roomId, 'agentType'], agentType);
     remoteMetaFlock.set(['m', roomId, 'agentConfigId'], 'cfg-rr-scripted');
     remoteMetaFlock.set(['m', roomId, 'isArchived'], false);
     remoteMetaFlock.set(['m', roomId, 'createdAt'], new Date().toISOString());
@@ -357,7 +358,10 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     const genBefore401 = fakeCloud.tokenGeneration();
     armOne401 = true;
     const turn2Id = 'rr-turn-401-recovery-2';
-    appendSessionUserTurn(remoteSessDoc, sid, turn2Id, '[SCRIPTED:TOOL_META:post401]', { userId });
+    appendSessionUserTurn(remoteSessDoc, sid, turn2Id, '[SCRIPTED:TOOL_META:post401]', {
+      userId,
+      agentType,
+    });
     await remoteSessCrdt.syncBarrier?.();
     remoteMetaFlock.set(['m', roomId, 'latestUserMsgId'], turn2Id);
     await remoteMetaCrdt.syncBarrier?.();
