@@ -941,7 +941,9 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
     use lody_backend::cloud_link::{SecretString, TokenSnapshot, WorkspaceCloudLink};
     use lody_backend::convex_client::ConvexAsyncClient;
     use lody_backend::loro_streams::StreamsHttpClient;
-    use lody_backend::roost_transport::{RoostSessionDemand, RoostTransportCoordinator};
+    use lody_backend::roost_transport::{
+        RoostReadSyncTarget, RoostSessionDemand, RoostTransportCoordinator,
+    };
     use lody_ports::BackendNetworkPolicy;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
@@ -1194,12 +1196,15 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         let link_c = Arc::clone(&link);
         let gw_c = format!("{origin}/gw");
         tokio::task::spawn_blocking(move || {
+            let sid_c = format!("s-{idx}");
             coord_c.sync_session_for_read_blocking(
                 &rt_c,
-                "ws_bound",
-                &format!("s-{idx}"),
-                link_c,
-                &gw_c,
+                RoostReadSyncTarget {
+                    workspace_id: "ws_bound",
+                    session_id: &sid_c,
+                    link: link_c,
+                    gateway_base_url: &gw_c,
+                },
                 5_000,
                 5_000,
             )
@@ -1241,8 +1246,17 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
     let link_r = Arc::clone(&link);
     let gw_r = format!("{origin}/gw");
     tokio::task::spawn_blocking(move || {
-        coord_r
-            .sync_session_for_read_blocking(&rt_r, "ws_bound", "s-0", link_r, &gw_r, 5_000, 5_000)
+        coord_r.sync_session_for_read_blocking(
+            &rt_r,
+            RoostReadSyncTarget {
+                workspace_id: "ws_bound",
+                session_id: "s-0",
+                link: link_r,
+                gateway_base_url: &gw_r,
+            },
+            5_000,
+            5_000,
+        )
     })
     .await
     .unwrap()
@@ -2205,7 +2219,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     use lody_backend::loro_streams::StreamsHttpClient;
     use lody_backend::roost_transport::{
         ROOST_MAX_CONCURRENT_JOINS, ROOST_MAX_HOLE_REPAIRS, ROOST_MAX_RESIDENT_ROOMS,
-        RoostTransportCoordinator,
+        RoostReadSyncTarget, RoostTransportCoordinator,
     };
     use lody_ports::BackendNetworkPolicy;
     use tokio_util::sync::CancellationToken;
@@ -2464,7 +2478,17 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     let l1 = Arc::clone(&link);
     let gw1 = gw.clone();
     tokio::task::spawn_blocking(move || {
-        c1.sync_session_for_read_blocking(&rt1, "ws_hole", "s-hole-catchup", l1, &gw1, 5_000, 5_000)
+        c1.sync_session_for_read_blocking(
+            &rt1,
+            RoostReadSyncTarget {
+                workspace_id: "ws_hole",
+                session_id: "s-hole-catchup",
+                link: l1,
+                gateway_base_url: &gw1,
+            },
+            5_000,
+            5_000,
+        )
     })
     .await
     .unwrap()
@@ -2498,7 +2522,17 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     let l2 = Arc::clone(&link);
     let gw2 = gw.clone();
     let stuck_res = tokio::task::spawn_blocking(move || {
-        c2.sync_session_for_read_blocking(&rt2, "ws_hole", "s-hole-stuck", l2, &gw2, 5_000, 5_000)
+        c2.sync_session_for_read_blocking(
+            &rt2,
+            RoostReadSyncTarget {
+                workspace_id: "ws_hole",
+                session_id: "s-hole-stuck",
+                link: l2,
+                gateway_base_url: &gw2,
+            },
+            5_000,
+            5_000,
+        )
     })
     .await
     .unwrap();
@@ -2537,10 +2571,12 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     let stuck_again = tokio::task::spawn_blocking(move || {
         c2_again.sync_session_for_read_blocking(
             &rt2_again,
-            "ws_hole",
-            "s-hole-stuck",
-            l2_again,
-            &gw2_again,
+            RoostReadSyncTarget {
+                workspace_id: "ws_hole",
+                session_id: "s-hole-stuck",
+                link: l2_again,
+                gateway_base_url: &gw2_again,
+            },
             5_000,
             5_000,
         )
@@ -2578,10 +2614,12 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     tokio::task::spawn_blocking(move || {
         c2_heal.sync_session_for_read_blocking(
             &rt2_heal,
-            "ws_hole",
-            "s-hole-stuck",
-            l2_heal,
-            &gw2_heal,
+            RoostReadSyncTarget {
+                workspace_id: "ws_hole",
+                session_id: "s-hole-stuck",
+                link: l2_heal,
+                gateway_base_url: &gw2_heal,
+            },
             5_000,
             5_000,
         )
@@ -2607,7 +2645,17 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     let l3 = Arc::clone(&link);
     let gw3 = gw.clone();
     tokio::task::spawn_blocking(move || {
-        c3.sync_session_for_read_blocking(&rt3, "ws_hole", "s-hole-sse", l3, &gw3, 5_000, 5_000)
+        c3.sync_session_for_read_blocking(
+            &rt3,
+            RoostReadSyncTarget {
+                workspace_id: "ws_hole",
+                session_id: "s-hole-sse",
+                link: l3,
+                gateway_base_url: &gw3,
+            },
+            5_000,
+            5_000,
+        )
     })
     .await
     .unwrap()
@@ -2651,7 +2699,7 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
     use lody_backend::loro_streams::StreamsHttpClient;
     use lody_backend::roost_transport::{
         ROOST_MAX_CONCURRENT_JOINS, ROOST_MAX_HOLE_REPAIRS, ROOST_MAX_RESIDENT_ROOMS,
-        RoostTransportCoordinator,
+        RoostReadSyncTarget, RoostTransportCoordinator,
     };
     use lody_ports::BackendNetworkPolicy;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -2881,7 +2929,17 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
         gw.clone(),
     );
     tokio::task::spawn_blocking(move || {
-        c1.sync_session_for_read_blocking(&rt1, "ws_live", "s-sse-live", l1, &gw1, 5_000, 30_000)
+        c1.sync_session_for_read_blocking(
+            &rt1,
+            RoostReadSyncTarget {
+                workspace_id: "ws_live",
+                session_id: "s-sse-live",
+                link: l1,
+                gateway_base_url: &gw1,
+            },
+            5_000,
+            30_000,
+        )
     })
     .await
     .unwrap()
@@ -2960,7 +3018,17 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
     // 4. Subsequent wakeup catchup pulls incrementally from offset 4 instead of full -1 replay.
     let (cw, rtw, lw, gww) = (coord, rt, link.clone(), gw);
     let wakeup_res = tokio::task::spawn_blocking(move || {
-        cw.sync_session_for_read_blocking(&rtw, "ws_live", "s-sse-live", lw, &gww, 5_000, 30_000)
+        cw.sync_session_for_read_blocking(
+            &rtw,
+            RoostReadSyncTarget {
+                workspace_id: "ws_live",
+                session_id: "s-sse-live",
+                link: lw,
+                gateway_base_url: &gww,
+            },
+            5_000,
+            30_000,
+        )
     })
     .await
     .unwrap();

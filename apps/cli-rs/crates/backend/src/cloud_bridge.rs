@@ -883,7 +883,7 @@ impl CloudCoordinator {
 
         if matches!(room, DataPlaneRoom::Meta) {
             self.ensure_machine_sessions_synced(workspace_id).await;
-            self.roost.flush_offline_workspace(Arc::clone(&link));
+            self.roost.flush_offline_workspace(Arc::clone(link));
         }
 
         (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), room);
@@ -2452,10 +2452,12 @@ impl DataPlanePushSink for CloudSyncHandle {
         if let DataPlaneRoom::RoostStream { session_id } = room {
             return self.coordinator.roost.sync_session_for_read_blocking(
                 &self.rt,
-                workspace_id,
-                &session_id,
-                link,
-                &snap.gateway_base_url,
+                crate::roost_transport::RoostReadSyncTarget {
+                    workspace_id,
+                    session_id: &session_id,
+                    link,
+                    gateway_base_url: &snap.gateway_base_url,
+                },
                 timeout_ms,
                 retain_ms,
             );

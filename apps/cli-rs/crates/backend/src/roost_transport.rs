@@ -93,11 +93,7 @@ fn cursor_digest_key(domain: &str, stream_id: &str) -> [u8; 16] {
 }
 
 fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option<&'a str> {
-    let val = headers.get(name)?;
-    match val.to_str() {
-        Ok(text) => Some(text),
-        Err(_) => None,
-    }
+    headers.get(name)?.to_str().ok()
 }
 
 /// Index key matching upstream `lody_streams_explicit_cursor_v1` in `loro-repo-engine`.
@@ -130,6 +126,15 @@ pub enum RoostSessionDemand {
     RetainObserver,
     ReleaseObserver,
     TransientRead { retain_ms: u64 },
+}
+
+/// Target session and workspace cloud link for [`RoostTransportCoordinator::sync_session_for_read_blocking`].
+#[derive(Clone)]
+pub struct RoostReadSyncTarget<'a> {
+    pub workspace_id: &'a str,
+    pub session_id: &'a str,
+    pub link: Arc<WorkspaceCloudLink>,
+    pub gateway_base_url: &'a str,
 }
 
 struct RoostSseState {
@@ -1319,13 +1324,16 @@ impl RoostTransportCoordinator {
     pub fn sync_session_for_read_blocking(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
-        workspace_id: &str,
-        session_id: &str,
-        link: Arc<WorkspaceCloudLink>,
-        gateway_base_url: &str,
+        target: RoostReadSyncTarget<'_>,
         timeout_ms: u64,
         retain_ms: u64,
     ) -> PortResult<()> {
+        let RoostReadSyncTarget {
+            workspace_id,
+            session_id,
+            link,
+            gateway_base_url,
+        } = target;
         let ws = WorkspaceId(workspace_id.to_string());
         if !self.sync_port.roost_is_plaintext_sync_allowed(&ws)? {
             return Err(PortError::capability_unavailable(
