@@ -1196,3 +1196,216 @@ fn oversized_index_catchup_shrinks_pages_atomically_and_falls_back_on_single_eve
     assert_eq!(big_visible[0]["status"], "handled");
     assert_eq!(big_visible, big_expected);
 }
+
+#[test]
+fn envelope_primary_without_content_id_projects_business_id_across_state_permissions_and_writeback()
+{
+    let hub_a = LoroEngineHub::in_memory(MachineId("m_env_a".to_string()));
+    let hub_b = LoroEngineHub::in_memory(MachineId("m_env_b".to_string()));
+    let ws = WorkspaceId("ws-env-id".to_string());
+    let sid = "sess-env-id";
+    let room = canonical_roost_room(&ws, sid).expect("canonical room");
+
+    hub_a
+        .ensure_room(&ws, &room, BTreeMap::new())
+        .expect("ensure room a");
+    let seed_a = hub_a.roost_writer_seed_b64().to_string();
+    let owner_a_hex = derive_roost_owner_hex(&seed_a).expect("owner a hex");
+    let writer_a = RoostRoomWriter {
+        hub: &hub_a,
+        workspace_id: &ws,
+        room: &room,
+        seed: &seed_a,
+    };
+
+    // Native/TS primaries omit `id` in envelope content and store it on `lodyHistory.businessId`.
+    let u_raw = json!({
+        "role": "user",
+        "status": "pending",
+        "timestamp": "2026-12-13T00:00:00Z",
+        "items": [{ "type": "text", "text": "hello envelope" }],
+    });
+    let (u_turn_id, _, u_sealed) =
+        create_lody_turn(writer_a, "u-env-1", "primary", Vec::new(), &u_raw, true)
+            .expect("create sealed user primary");
+    assert!(u_sealed);
+    assert_ne!(u_turn_id, "u-env-1");
+
+    assert_eq!(
+        roost_find_queued_turn_status(&hub_a, &ws, sid, "u-env-1").expect("queued status"),
+        (true, Some("pending".to_string()), false)
+    );
+    assert_eq!(
+        roost_find_queued_turn_status(&hub_a, &ws, sid, &u_turn_id)
+            .expect("physical turn id must not match business id"),
+        (false, None, false)
+    );
+
+    let a_raw = json!({
+        "role": "assistant",
+        "userTurnId": "u-env-1",
+        "timestamp": "2026-12-13T00:00:01Z",
+        "finished": false,
+        "items": [
+            { "type": "text", "text": "partial " },
+            {
+                "type": "tool_call",
+                "toolCallId": "tc-env-1",
+                "status": "pending",
+                "permissionRequest": { "requestId": "perm-env-1" },
+            }
+        ],
+    });
+    let (a_turn_id, _, a_sealed) =
+        create_lody_turn(writer_a, "a-env-1", "primary", Vec::new(), &a_raw, true)
+            .expect("create sealed assistant primary");
+    assert!(a_sealed);
+    assert_ne!(a_turn_id, "a-env-1");
+
+    let perm_env = json!({
+        "lodyHistory": {
+            "version": "1",
+            "kind": "permission_response",
+            "businessId": "perm-env-1",
+            "segmentId": format!("response:{owner_a_hex}"),
+        },
+        "content": {
+            "assistantBusinessId": "a-env-1",
+            "outcome": { "outcome": "selected", "optionId": "allow-once" },
+        },
+        "attachments": [],
+    });
+    let perm_key = lody_message_binding_key_b64(
+        "permission_response",
+        "perm-env-1",
+        &format!("response:{owner_a_hex}"),
+    );
+    execute_batch(
+        &hub_a,
+        &ws,
+        &room,
+        &seed_a,
+        vec![
+            RoostBatchWrite::CreateOnce {
+                key_b64: perm_key.clone(),
+                parents: Vec::new(),
+                content_json: perm_env.to_string(),
+            },
+            RoostBatchWrite::SealOnce {
+                key_b64: perm_key,
+                expected_next_seq: 1,
+            },
+        ],
+    )
+    .expect("create sealed permission response");
+
+    let valid_delta = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": a_turn_id,
+        "patches": [
+            {
+                "kind": "set",
+                "path": [{ "key": "items" }, { "index": 0 }, { "key": "text" }],
+                "contentJson": json!("partial delta").to_string(),
+            },
+            {
+                "kind": "set",
+                "path": [{ "key": "finished" }],
+                "contentJson": "true",
+            }
+        ],
+    });
+    let (_, _, s1_sealed) = create_lody_turn(
+        writer_a,
+        "a-env-1",
+        &format!("state:{a_turn_id}:{owner_a_hex}:s1"),
+        Vec::new(),
+        &valid_delta,
+        true,
+    )
+    .expect("create partial delta state");
+    assert!(s1_sealed);
+
+    let tampered_delta = json!({
+        "format": "lody-message-state",
+        "version": 1,
+        "primaryTurnId": a_turn_id,
+        "patches": [
+            {
+                "kind": "set",
+                "path": [{ "key": "id" }],
+                "contentJson": "\"wrong-id\"",
+            }
+        ],
+    });
+    let (_, _, s2_sealed) = create_lody_turn(
+        writer_a,
+        "a-env-1",
+        &format!("state:{a_turn_id}:{owner_a_hex}:s2-bad"),
+        Vec::new(),
+        &tampered_delta,
+        true,
+    )
+    .expect("create tampered state");
+    assert!(s2_sealed);
+
+    sync_roost_room_via_export_import(&hub_a, &hub_b, &ws, &room);
+
+    let b_entries = roost_read_raw_entries(&hub_b, &ws, sid).expect("peer b full projection");
+    assert_eq!(b_entries.len(), 2);
+    assert_eq!(b_entries[0]["id"], "u-env-1");
+    assert_eq!(b_entries[1]["id"], "a-env-1");
+    assert_eq!(b_entries[1]["finished"], true);
+    assert_eq!(b_entries[1]["items"][0]["text"], "partial delta");
+    assert_eq!(
+        b_entries[1]["items"][1]["permissionRequest"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "allow-once" })
+    );
+
+    assert_eq!(
+        roost_find_queued_turn_status(&hub_b, &ws, sid, "u-env-1").expect("queued after finish"),
+        (false, None, true)
+    );
+
+    let catchup = roost_index::ensure_roost_index_caught_up(&hub_b, &ws, &room).expect("catchup");
+    assert!(matches!(
+        catchup,
+        roost_index::IndexCatchupOutcome::Ready { .. }
+    ));
+    let phys_lookup =
+        roost_index::lookup_indexed_business(&hub_b, &ws, &room, &a_turn_id).expect("phys lookup");
+    assert!(phys_lookup.existing.is_none());
+    let biz_lookup =
+        roost_index::lookup_indexed_business(&hub_b, &ws, &room, "a-env-1").expect("biz lookup");
+    let indexed_a = biz_lookup.existing.expect("indexed a-env-1");
+    assert_eq!(indexed_a.roost_turn_id, a_turn_id);
+    assert_eq!(indexed_a.entry, b_entries[1]);
+
+    // Writing back from Rust emits a TS-compatible state patch establishing `id = a-env-1`.
+    let mut writeback = b_entries[1].clone();
+    writeback["items"][0]["text"] = json!("written-back-by-rust");
+    let stored = roost_upsert_raw_entry_with_seal(&hub_b, &ws, sid, &writeback, true)
+        .expect("rust writeback onto native primary");
+    assert_eq!(stored.roost_turn_id, a_turn_id);
+
+    sync_roost_room_via_export_import(&hub_b, &hub_a, &ws, &room);
+    let a_after = roost_read_raw_entries(&hub_a, &ws, sid).expect("peer a readback");
+    assert_eq!(a_after[1]["id"], "a-env-1");
+    assert_eq!(a_after[1]["items"][0]["text"], "written-back-by-rust");
+
+    let proj_after = read_room_projection(&hub_a, &ws, &room).expect("projection after writeback");
+    let latest_state = proj_after.visible[1]
+        .latest_state
+        .as_ref()
+        .expect("latest state after writeback");
+    assert_eq!(latest_state.content["format"], "lody-message-state");
+    let patches = latest_state.content["patches"]
+        .as_array()
+        .expect("patches array");
+    assert!(patches.iter().any(|p| {
+        p["kind"] == "set"
+            && p["path"] == json!([{ "key": "id" }])
+            && p["contentJson"] == "\"a-env-1\""
+    }));
+}
