@@ -94,11 +94,16 @@ fn device_notes_namespace(
             "encrypted workspace mode must be pinned before accessing device notes",
         ));
     }
-    let remote_id = engine
-        .control_backend
-        .profile()
-        .streams_sync_url()
-        .map(|_| "origin".to_string());
+    let offline = Arc::clone(&*engine.session_gate.read()).is_read_only_offline();
+    let remote_id = if offline {
+        None
+    } else {
+        engine
+            .control_backend
+            .profile()
+            .streams_sync_url()
+            .map(|_| "origin".to_string())
+    };
     Ok(engine.repo_client.namespace(
         &workspace_id.0,
         NamespaceConfig {
@@ -133,19 +138,30 @@ async fn load_device_notes(
     let Ok(ns) = device_notes_namespace(engine, workspace_id, mode) else {
         return BTreeMap::new();
     };
+    let offline = Arc::clone(&*engine.session_gate.read()).is_read_only_offline();
     let flock = ns.flock(device_notes_flock_id(workspace_id));
-    let rows = match flock
-        .scan(FlockScanQuery::default(), ReadMode::PullOnce)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(_) => match flock
+    let rows = if offline {
+        match flock
             .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
             .await
         {
             Ok(rows) => rows,
             Err(_) => return BTreeMap::new(),
-        },
+        }
+    } else {
+        match flock
+            .scan(FlockScanQuery::default(), ReadMode::PullOnce)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => match flock
+                .scan(FlockScanQuery::default(), ReadMode::LocalOnly)
+                .await
+            {
+                Ok(rows) => rows,
+                Err(_) => return BTreeMap::new(),
+            },
+        }
     };
 
     let mut notes: BTreeMap<String, DecryptedDeviceNote> = BTreeMap::new();

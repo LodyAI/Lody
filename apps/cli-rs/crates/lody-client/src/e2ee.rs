@@ -189,6 +189,12 @@ pub trait ClientE2eeEngine: Send + Sync {
     #[doc(hidden)]
     async fn reset_session_state(&self) {}
 
+    /// Lists workspace IDs known or pinned by this engine in the current process.
+    #[doc(hidden)]
+    fn known_workspace_ids(&self) -> Vec<WorkspaceId> {
+        Vec::new()
+    }
+
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(None)

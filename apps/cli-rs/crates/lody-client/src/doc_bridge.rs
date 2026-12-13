@@ -11,7 +11,7 @@ use loro_repo_client::{
     DocHandle, DocRawBaseline, DocUpdatesDelta, NamespaceConfig, Observation, Observed, RepoClient,
 };
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -107,6 +107,17 @@ impl LodyExternalDocBridge {
         for (_key, entry) in drained {
             entry.forwarder_task.abort();
         }
+    }
+
+    pub(crate) fn known_workspace_ids(&self) -> Vec<WorkspaceId> {
+        let state = self.state.lock();
+        let mut ids: BTreeSet<WorkspaceId> = state
+            .open_docs
+            .values()
+            .map(|entry| entry.workspace_id.clone())
+            .collect();
+        ids.extend(state.raw_pins.values().cloned());
+        ids.into_iter().collect()
     }
 
     /// Opens `doc_id` explicitly scoped to `workspace_id`, returning raw snapshot bytes.

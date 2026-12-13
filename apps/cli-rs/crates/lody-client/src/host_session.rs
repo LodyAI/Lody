@@ -57,6 +57,7 @@ pub(crate) struct HostSessionGuard {
     control_backend: Arc<dyn LodyControlBackend>,
     host_bridge: Arc<dyn ClientHostBridge>,
     server_id: RwLock<ServerId>,
+    runtime_active: AtomicBool,
     read_only_offline: AtomicBool,
     startup_depth: AtomicUsize,
     coordinator: Mutex<Option<Weak<EncryptedRemoteCoordinator>>>,
@@ -73,11 +74,21 @@ impl HostSessionGuard {
             control_backend,
             host_bridge,
             server_id: RwLock::new(server_id),
+            runtime_active: AtomicBool::new(true),
             read_only_offline: AtomicBool::new(false),
             startup_depth: AtomicUsize::new(0),
             coordinator: Mutex::new(None),
             state: Mutex::new(HostSessionState::default()),
         }
+    }
+
+    pub(crate) fn set_runtime_active(&self, active: bool) {
+        self.runtime_active.store(active, Ordering::Release);
+    }
+
+    pub(crate) fn is_network_blocked(&self) -> bool {
+        self.read_only_offline.load(Ordering::Acquire)
+            || !self.runtime_active.load(Ordering::Acquire)
     }
 
     pub(crate) fn attach_coordinator(&self, coordinator: &Arc<EncryptedRemoteCoordinator>) {
@@ -88,6 +99,7 @@ impl HostSessionGuard {
     /// reverse RPC on the transport loop, advancing session generation to fence pre-start work.
     pub(crate) fn observe_start(&self, server_id: &ServerId, read_only_offline: bool) {
         *self.server_id.write() = server_id.clone();
+        self.runtime_active.store(true, Ordering::Release);
         self.read_only_offline
             .store(read_only_offline, Ordering::Release);
         let mut guard = self.state.lock();
@@ -110,6 +122,8 @@ impl HostSessionGuard {
     /// Resets session bindings and increments session generation when `stop()` runs via
     /// host lifecycle (`daemon/stop`, `profile/switch`), allowing a new account to bind cleanly.
     pub(crate) fn reset_for_stop(&self) {
+        self.runtime_active.store(false, Ordering::Release);
+        self.read_only_offline.store(false, Ordering::Release);
         {
             let mut guard = self.state.lock();
             guard.generation = guard.generation.saturating_add(1);
