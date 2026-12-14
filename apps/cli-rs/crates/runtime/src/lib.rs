@@ -101,7 +101,8 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
 pub use pr_poller_runner::{PrPollPassSummary, PrPollTargetSpec, poll_github_targets};
 pub use remote_sync_runner::{
-    DEFAULT_CLOUD_REMOTE_ID, WorkspaceRemoteSyncState, tick_workspace_remote_sync,
+    DEFAULT_CLOUD_REMOTE_ID, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
+    tick_workspace_remote_sync, tick_workspace_remote_sync_at,
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
@@ -598,6 +599,31 @@ impl DaemonRuntime {
             .get(workspace_id)
             .and_then(|m| m.supervisor_wake().cloned());
         if let Some(wake) = wake_opt {
+            wake.notify_one();
+        }
+    }
+
+    /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
+    /// failure backoff window and waking the workspace supervisor immediately.
+    pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
+        let wake_opt = {
+            let table = self.workspaces.read();
+            let Some(mount) = table.get(workspace_id) else {
+                return;
+            };
+            if let Some(sync) = mount.remote_sync_state() {
+                sync.lock().request_reconnect();
+            }
+            mount.supervisor_wake().cloned()
+        };
+        if let Some(wake) = wake_opt {
+            wake.notify_one();
+        }
+    }
+
+    pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
+        let wakes = self.workspaces.read().request_all_remote_reconnects();
+        for wake in wakes {
             wake.notify_one();
         }
     }

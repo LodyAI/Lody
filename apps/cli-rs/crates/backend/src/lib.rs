@@ -30,7 +30,6 @@ pub use sync_fsm::{CloudSyncEffect, CloudSyncMachine, CloudSyncPhase};
 use lody_ports::{BackendNetworkPolicy, PortError, PortErrorKind, PortResult};
 use reqwest::StatusCode;
 use reqwest::blocking::Client;
-use std::fs;
 use std::time::Duration;
 
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000;
@@ -68,22 +67,8 @@ pub(crate) fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Cl
             .no_proxy(reqwest::NoProxy::from_string(&no_proxy_spec));
         builder = builder.proxy(proxy);
     }
-    if let Some(ca_path) = &network.custom_ca_bundle_path {
-        let pem = fs::read(ca_path).map_err(|e| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("failed to read custom CA bundle {:?}: {e}", ca_path),
-            )
-        })?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("invalid custom CA bundle {:?}: {e}", ca_path),
-            )
-        })?;
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
+    for cert in convex_client::load_custom_ca_certificates(network)? {
+        builder = builder.add_root_certificate(cert);
     }
     builder
         .build()
