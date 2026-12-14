@@ -24,6 +24,7 @@ fn invalid_input(msg: impl Into<String>) -> PortError {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct FileIndexParams {
     session_id: String,
+    #[serde(default, deserialize_with = "present_non_null")]
     root_id: Option<String>,
 }
 
@@ -31,9 +32,12 @@ struct FileIndexParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListDirParams {
     session_id: String,
+    #[serde(default, deserialize_with = "present_non_null")]
     root_id: Option<String>,
     path: String,
+    #[serde(default, deserialize_with = "present_non_null")]
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "present_non_null")]
     cursor: Option<String>,
 }
 
@@ -41,8 +45,10 @@ struct ListDirParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SearchFilesParams {
     session_id: String,
+    #[serde(default, deserialize_with = "present_non_null")]
     root_id: Option<String>,
     query: String,
+    #[serde(default, deserialize_with = "present_non_null")]
     limit: Option<usize>,
 }
 
@@ -50,8 +56,19 @@ struct SearchFilesParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OpenTextParams {
     session_id: String,
+    #[serde(default, deserialize_with = "present_non_null")]
     root_id: Option<String>,
     path: String,
+}
+
+/// Optional params may be omitted but not sent as `null`, matching the TS Zod
+/// `.optional()` schema the code-collab machine RPC validates against.
+fn present_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn parse_params<T: DeserializeOwned>(params: &Value) -> PortResult<T> {

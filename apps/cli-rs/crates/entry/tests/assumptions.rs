@@ -2602,6 +2602,17 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
         "{list_json}"
     );
 
+    // Optional params may be omitted but an explicit `null` is rejected like TS Zod `.optional()`.
+    for null_params in [
+        json!({ "sessionId": sid, "path": "src", "rootId": null }),
+        json!({ "sessionId": sid, "path": "src", "limit": null }),
+        json!({ "sessionId": sid, "path": "src", "cursor": null }),
+    ] {
+        let (null_code, null_body) =
+            post_rpc(token, "code-collab/list-dir", fixed_machine_id, null_params);
+        assert_eq!(null_code, 400, "{null_body}");
+    }
+
     // Pagination check on src/ (alpha.ts, hello.ts, zeta.ts).
     let (p1_code, p1_body) = post_rpc(
         token,
