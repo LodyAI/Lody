@@ -135,11 +135,9 @@ const dispatchTargets = [
 
 function Dispatch({ locale }: { locale: SiteLocale }) {
   const copy = LANDING_COPY[locale].delegation;
-  const seconds = new Intl.NumberFormat(locale, {
-    style: 'unit',
-    unit: 'second',
-    unitDisplay: 'narrow',
-  });
+  // Node and WebKit disagree on narrow unit labels and spacing during hydration.
+  const number = new Intl.NumberFormat(locale);
+  const formatSeconds = (value: number) => number.format(value) + copy.secondsSuffix;
   return (
     <>
       <div className="dispatch-sessions">
@@ -172,9 +170,9 @@ function Dispatch({ locale }: { locale: SiteLocale }) {
             const regression = after > before;
             const timing = (
               <>
-                {seconds.format(before)}
+                {formatSeconds(before)}
                 <span>→</span>
-                <b>{seconds.format(after)}</b>
+                <b>{formatSeconds(after)}</b>
               </>
             );
             return (
@@ -509,7 +507,11 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
               {t.title[0]} <br />
               {t.title[1]}
             </h1>
-            <p className="landing-hero__lead">{t.lead}</p>
+            <p className="landing-hero__lead">
+              {Array.isArray(t.lead)
+                ? t.lead.map((phrase) => <span key={phrase}>{phrase}</span>)
+                : t.lead}
+            </p>
             <LandingDownloads locale={locale} hero />
             {/* Anchor the light only once the HTML above it has established the intro height. */}
             <LightRibbon hero />

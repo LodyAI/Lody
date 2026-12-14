@@ -11,7 +11,7 @@ export type FeatureCopy = {
 export type LandingCopy = {
   skipToContent: string;
   title: [string, string];
-  lead: string;
+  lead: string | string[];
   source: string;
   acp: string;
   workspace: string;
@@ -27,6 +27,7 @@ export type LandingCopy = {
     summary: string;
     settled: string;
     regression: string;
+    secondsSuffix: string;
     skip: string;
     replay: string;
   };
@@ -70,8 +71,8 @@ export type LandingCopy = {
 export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   en: {
     skipToContent: 'Skip to content',
-    title: ['One workspace', 'for your coding agents'],
-    lead: 'Run agents on your own machines and hand\u00a0off a live session to a teammate on any device',
+    title: ['One workspace', 'for all your coding agents'],
+    lead: 'Use your existing subscription for Codex, Claude Code or Antigravity.\nRun agents on your own machines and hand\u00a0off live sessions to your team',
     source: 'Open-source client on GitHub',
     acp: 'ACP agents',
     workspace:
@@ -95,6 +96,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'Launch time quadrupled on Windows',
       settled: '3 sub-conversations settled',
       regression: '1 regression',
+      secondsSuffix: 's',
       skip: 'Skip to the report',
       replay: 'Replay the launch test',
       example:
@@ -162,8 +164,13 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   zh: {
     skipToContent: '跳到正文',
-    title: ['在一个工作区', '管理多个编程 Agent'],
-    lead: 'Agent 在你的电脑或服务器上运行，\n队友用手机也能接手正在进行的会话',
+    title: ['不同的 Coding Agent', '同一个工作区'],
+    lead: [
+      'Codex、Claude Code、Antigravity，',
+      '原来的订阅都能继续使用，',
+      '在自己的机器上运行，',
+      '随时与队友共享会话、接力开发',
+    ],
     source: '在 GitHub 查看开源客户端',
     acp: 'ACP Agent',
     workspace:
@@ -187,6 +194,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'Windows 上启动耗时变为原来的 4 倍',
       settled: '已将 3 个子对话标为完成',
       regression: '1 项异常',
+      secondsSuffix: '秒',
       skip: '直接查看报告',
       replay: '重播启动测试',
       example: '「发版前，帮我对比新旧版本在 Windows、macOS 和 Linux 上的启动耗时」',
@@ -249,8 +257,13 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   },
   'zh-hant': {
     skipToContent: '跳至主要內容',
-    title: ['在一個工作區', '管理多個程式 Agent'],
-    lead: 'Agent 在你的電腦或伺服器上執行，\n隊友用手機也能接手進行中的對話',
+    title: ['不同的 Coding Agent', '同一個工作區'],
+    lead: [
+      'Codex、Claude Code、Antigravity，',
+      '原來的訂閱都能繼續使用，',
+      '在自己的電腦上執行，',
+      '隨時與隊友分享對話、接力開發',
+    ],
     source: '在 GitHub 查看開源用戶端',
     acp: 'ACP Agent',
     workspace:
@@ -274,6 +287,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'Windows 上的啟動時間增為 4 倍',
       settled: '已將 3 個子對話標為完成',
       regression: '1 項異常',
+      secondsSuffix: ' 秒',
       skip: '直接查看報告',
       replay: '重播啟動測試',
       example: '「發版前，幫我比較新舊版本在 Windows、macOS 和 Linux 上的啟動時間」',
@@ -361,6 +375,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'Windows での起動時間が4倍に',
       settled: '子セッション3件を完了にしました',
       regression: '異常 1 件',
+      secondsSuffix: '秒',
       skip: '結果を表示',
       replay: '起動テストを再生',
       example:
@@ -450,6 +465,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'Windows에서 실행 시간이 4배로 증가',
       settled: '하위 세션 3개 완료 처리',
       regression: '이상 1건',
+      secondsSuffix: '초',
       skip: '보고서 보기',
       replay: '실행 테스트 다시 보기',
       example: '“출시 전에 Windows, macOS, Linux에서 앱 실행 시간을 이전 버전과 비교해 줘”',
@@ -537,6 +553,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'En Windows tarda 4 veces más',
       settled: '3 conversaciones completadas',
       regression: '1 regresión',
+      secondsSuffix: 's',
       skip: 'Ver el informe',
       replay: 'Repetir la prueba de arranque',
       example:
@@ -638,6 +655,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'Temps de démarrage ×4 sur Windows',
       settled: '3 sessions filles terminées',
       regression: '1 régression',
+      secondsSuffix: 's',
       skip: 'Voir le rapport',
       replay: 'Revoir le test de démarrage',
       example:
@@ -736,6 +754,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       summary: 'В Windows запуск в 4 раза дольше',
       settled: 'Завершены 3 дочерних чата',
       regression: '1 регрессия',
+      secondsSuffix: ' с',
       skip: 'Перейти к отчёту',
       replay: 'Повторить тест запуска',
       example: '«Сравни время запуска приложения с прошлой версией в Windows, macOS и Linux»',

@@ -310,6 +310,14 @@ html.light .landing-close .landing-ribbon {
   white-space: pre-line;
 }
 
+.landing-hero__lead > span {
+  display: inline-block;
+}
+
+.landing-home[data-locale='en'] .landing-hero__lead {
+  max-width: 36em;
+}
+
 .landing-downloads {
   margin-top: 26px;
 }
@@ -621,9 +629,16 @@ html:not(.light) .landing-window picture[data-theme='light'] {
     margin-top: 21px;
   }
 
-  .landing-home:is([data-locale^='zh'], [data-locale='ko'], [data-locale='ja'])
-    .landing-hero__title {
+  .landing-home[data-locale='en'] .landing-hero__title br {
+    display: none;
+  }
+
+  .landing-home[data-locale='ko'] .landing-hero__title {
     font-size: clamp(29px, 10.1vw, 52px);
+  }
+
+  .landing-home[data-locale^='zh'] .landing-hero__title {
+    font-size: min(9.75vw, 52px);
   }
 
   .landing-home[data-locale='ja'] .landing-hero__title {
@@ -647,6 +662,10 @@ html:not(.light) .landing-window picture[data-theme='light'] {
     font-size: clamp(15px, 4.3vw, 16px);
     max-width: 410px;
     line-height: 1.48;
+  }
+
+  .landing-home:is([data-locale='en'], [data-locale^='zh']) .landing-hero__lead {
+    max-width: 18em;
   }
 
   .landing-home[data-locale^='zh'] .landing-hero__lead {
