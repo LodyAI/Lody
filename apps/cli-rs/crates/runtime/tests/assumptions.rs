@@ -23,6 +23,51 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+struct AutoCompleteTestTitleSession {
+    sink: Arc<dyn AcpEventSink>,
+}
+
+impl AcpSessionPort for AutoCompleteTestTitleSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-test-auto-title"
+    }
+    fn send_prompt(&self, _prompt: &str) -> PortResult<()> {
+        self.sink
+            .on_acp_event(lody_ports::AcpInboundEvent::MessageChunk {
+                text: "Generated Test Title".to_string(),
+            });
+        self.sink
+            .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        Ok(())
+    }
+    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::NotApplied)
+    }
+    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn maybe_launch_test_title_session(
+    spec: &AcpSpawnSpec,
+    sink: &Arc<dyn AcpEventSink>,
+) -> Option<Box<dyn AcpSessionPort>> {
+    if spec.env.get("LODY_TITLE_AGENT").map(String::as_str) == Some("1") {
+        return Some(Box::new(AutoCompleteTestTitleSession {
+            sink: Arc::clone(sink),
+        }));
+    }
+    None
+}
+
 #[derive(Default)]
 struct TestEngine {
     sessions: Mutex<HashMap<(WorkspaceId, SessionId), SessionMetaSnapshot>>,

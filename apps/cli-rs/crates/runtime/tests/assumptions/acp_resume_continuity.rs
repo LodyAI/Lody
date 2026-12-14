@@ -218,7 +218,7 @@ const newSid = process.env.ACP_NEW_SID || "acp-new-default";
 const replyPrefix = process.env.ACP_REPLY_PREFIX || "reply";
 
 function record(obj) {
-  if (logFile) {
+  if (logFile && process.env.LODY_TITLE_AGENT !== "1") {
     appendFileSync(logFile, JSON.stringify(obj) + "\n");
   }
 }
@@ -1062,6 +1062,9 @@ impl AcpLauncherPort for SyncBarrierAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        if let Some(title_session) = maybe_launch_test_title_session(spec, &sink) {
+            return Ok(title_session);
+        }
         assert!(
             spec.resume_session_id.is_none(),
             "fresh fallback launch must clear resume_session_id"

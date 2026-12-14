@@ -29,8 +29,8 @@ use crate::text::non_empty_trimmed;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{Generation, WarmAgentHandle};
 use lody_ports::{
-    AcpFailure, AcpOp, DataPlanePushSink, DataPlaneRoom, LoroMetaSessionInfo, McpServerMount,
-    PortError, PortResult, SessionId, WorkspaceId,
+    AcpFailure, AcpObservedSessionCapabilities, AcpOp, DataPlanePushSink, DataPlaneRoom,
+    LoroMetaSessionInfo, McpServerMount, PortError, PortResult, SessionId, WorkspaceId,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -55,6 +55,7 @@ pub(crate) struct ResumeHandoverPlan {
 pub(crate) struct PreparedResumeAgentOutcome {
     pub handle: WarmAgentHandle,
     pub resume_handover: Option<ResumeHandoverPlan>,
+    pub observed_capabilities: Option<AcpObservedSessionCapabilities>,
 }
 
 fn is_ascii_word_byte(byte: u8) -> bool {
@@ -625,10 +626,12 @@ pub(crate) async fn spawn_or_resume_acp_agent(
 
     match first_attempt {
         Ok(port) => {
+            let observed_capabilities = port.observed_capabilities();
             let handle = install_warm_acp_port(&req, port, active_generation, ev_rx).await?;
             Ok(PreparedResumeAgentOutcome {
                 handle,
                 resume_handover: create_replay_plan,
+                observed_capabilities,
             })
         }
         Err(err)
@@ -689,6 +692,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             .await
             .map_err(|fallback_err| fallback_err.message().to_string())?;
 
+            let observed_capabilities = fresh_port.observed_capabilities();
             let handle =
                 install_warm_acp_port(&req, fresh_port, fresh_generation, fresh_rx).await?;
             let notice_id = format!("resume-history:{trigger_turn_id}");
@@ -706,6 +710,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             Ok(PreparedResumeAgentOutcome {
                 handle,
                 resume_handover: Some(plan),
+                observed_capabilities,
             })
         }
         Err(err) => {
@@ -768,16 +773,7 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
     let turn_cancel_child = turn_cancel.clone();
 
     let mut spawn_task = tokio::spawn(async move {
-        let probe_deps = Arc::clone(&args.deps);
-        let probe_dp = Arc::clone(&args.data_plane);
-        let probe_ws = args.workspace_id.clone();
-        let probe_cfg = args.cfg.clone();
-        let probe_cwd = args.cwd.clone();
-        let probe_push_sink = args.push_sink.clone();
-        let notify_ws = args.workspace_id.0.clone();
-        let notify_mf_doc_id = format!("{}:mf:{}", args.workspace_id.0, args.deps.machine_id.0);
-
-        let spawn_fut = spawn_or_resume_acp_agent(
+        let spawn_res = spawn_or_resume_acp_agent(
             WarmAgentSpawnRequest {
                 deps: &args.deps,
                 mcp_endpoint: &args.mcp_endpoint,
@@ -803,29 +799,38 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
             args.switching_agent,
             args.history_sync_timeout,
             &turn_cancel_child,
-        );
-        let probe_fut = async move {
+        )
+        .await;
+        if let Ok(ref outcome) = spawn_res
+            && let Some(observed) = outcome.observed_capabilities.clone()
+        {
+            let write_deps = Arc::clone(&args.deps);
+            let write_dp = Arc::clone(&args.data_plane);
+            let write_ws = args.workspace_id.clone();
+            let write_cfg = args.cfg.clone();
             let updated = tokio::task::spawn_blocking(move || {
-                crate::acp_helpers::refresh_live_acp_capabilities_if_missing(
-                    &probe_deps,
-                    probe_dp.as_ref(),
-                    &probe_ws,
-                    &probe_cfg,
-                    &probe_cwd,
+                crate::acp_helpers::write_live_acp_capabilities_if_missing(
+                    &write_deps,
+                    write_dp.as_ref(),
+                    &write_ws,
+                    &write_cfg,
+                    observed,
                 )
             })
             .await
             .unwrap_or(false);
-            if updated && let Some(push_sink) = probe_push_sink {
+            if updated && let Some(push_sink) = args.push_sink {
                 push_sink.notify_room_updated(
-                    &notify_ws,
+                    &args.workspace_id.0,
                     DataPlaneRoom::FlockDoc {
-                        flock_doc_id: notify_mf_doc_id,
+                        flock_doc_id: format!(
+                            "{}:mf:{}",
+                            args.workspace_id.0, args.deps.machine_id.0
+                        ),
                     },
                 );
             }
-        };
-        let (spawn_res, ()) = tokio::join!(spawn_fut, probe_fut);
+        }
         spawn_res
     });
 

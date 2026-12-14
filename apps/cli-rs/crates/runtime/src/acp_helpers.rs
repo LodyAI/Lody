@@ -1,13 +1,13 @@
 use lody_app::CustomCommandSpec;
 use lody_kernel::{Generation, KernelEvent};
 use lody_ports::{
-    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpFailure, AcpUserAction,
-    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId,
+    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpFailure, AcpObservedSessionCapabilities,
+    AcpUserAction, AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptFailureDisposition {
@@ -356,17 +356,35 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh(
     stored_cli != cfg.cli_type || stored_agent != cfg.agent_type
 }
 
-/// Probes live ACP capabilities on session startup when Machine Flock does not yet hold
-/// a fresh v14 capability entry (for instance, newly created Custom Agent configs that
-/// never ran `machine/acp-capabilities-refresh`), writing the observed capabilities back
-/// so `acknowledgedSteer: false`, `sessionFork`, `goalActions`, `sessionTitle`, `modes`,
-/// `models`, and `configOptions` are immediately visible to clients.
-pub(crate) fn refresh_live_acp_capabilities_if_missing(
+fn preserve_non_empty_array_field(
+    entry: &mut serde_json::Map<String, Value>,
+    existing: &serde_json::Map<String, Value>,
+    key: &str,
+) {
+    let incoming_empty = entry
+        .get(key)
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if incoming_empty
+        && let Some(prev) = existing.get(key)
+        && prev.as_array().is_some_and(|a| !a.is_empty())
+    {
+        entry.insert(key.to_string(), prev.clone());
+    }
+}
+
+/// Writes live ACP capabilities observed directly from an already-opened session handshake
+/// back into Machine Flock when no fresh v14 capability entry exists yet (for instance, newly
+/// created Custom Agent configs that never ran `machine/acp-capabilities-refresh`).
+///
+/// Never spawns a second ACP probe subprocess: doing so doubles startup cost, launches
+/// duplicate MCP servers, and emits a phantom `session/new` without a prompt.
+pub(crate) fn write_live_acp_capabilities_if_missing(
     deps: &crate::DaemonDependencies,
     data_plane: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
     cfg: &AgentConfigRecord,
-    cwd: &Path,
+    observed: AcpObservedSessionCapabilities,
 ) -> bool {
     if cfg.id.trim().is_empty() {
         return false;
@@ -375,88 +393,68 @@ pub(crate) fn refresh_live_acp_capabilities_if_missing(
     let mf_room = DataPlaneRoom::FlockDoc {
         flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
     };
-    if let Ok(existing) =
-        data_plane.flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
-        && !acp_capability_cache_entry_needs_refresh(existing.as_ref(), cfg)
-    {
+    let existing = data_plane
+        .flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
+        .ok()
+        .flatten();
+    if !acp_capability_cache_entry_needs_refresh(existing.as_ref(), cfg) {
         return false;
     }
 
-    let mut probe_cfg = cfg.clone();
-    let host_env = (deps.agent_env_builder)(cwd);
-    for key in ["PATH", "HOME", "USERPROFILE", "SystemRoot"] {
-        if let Some(val) = host_env.get(key) {
-            probe_cfg
-                .env
-                .entry(key.to_string())
-                .or_insert_with(|| val.clone());
+    let outcome = observed.into_refresh_outcome(cfg);
+    let mut entry = build_acp_capability_cache_entry(&outcome, deps.clock.now_epoch_ms().as_u64());
+    if let (Some(entry_obj), Some(existing_obj)) = (
+        entry.as_object_mut(),
+        existing.as_ref().and_then(Value::as_object),
+    ) {
+        let same_agent = existing_obj.get("cliType").and_then(Value::as_str)
+            == Some(cfg.cli_type.as_str())
+            && existing_obj.get("agentType").and_then(Value::as_str)
+                == Some(cfg.agent_type.as_str());
+        if same_agent {
+            preserve_non_empty_array_field(entry_obj, existing_obj, "modes");
+            preserve_non_empty_array_field(entry_obj, existing_obj, "models");
+            preserve_non_empty_array_field(entry_obj, existing_obj, "configOptions");
+            let same_source = existing_obj
+                .get("sourceVersion")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v == outcome.source_version);
+            if same_source {
+                preserve_non_empty_array_field(entry_obj, existing_obj, "authMethods");
+                preserve_non_empty_array_field(entry_obj, existing_obj, "availableCommands");
+            }
         }
     }
 
-    let outcome = match deps
-        .artifacts
-        .probe_acp_capabilities(&probe_cfg, false, &|_| {})
-    {
-        Ok(out) => out,
+    let wrote = match data_plane.write_acp_capabilities(workspace_id, mid, &cfg.id, &entry) {
+        Ok(()) => true,
         Err(err) => {
-            lody_telemetry::tracing::debug!(
+            lody_telemetry::tracing::warn!(
                 workspace_id = %workspace_id.0,
                 config_id = %cfg.id,
                 error = %err.message(),
-                "live ACP capability probe on session start skipped"
+                "failed to write live ACP capabilities"
             );
-            return false;
+            false
         }
     };
-
-    if outcome.success {
-        let entry = build_acp_capability_cache_entry(&outcome, deps.clock.now_epoch_ms().as_u64());
-        let wrote = match data_plane.write_acp_capabilities(workspace_id, mid, &cfg.id, &entry) {
-            Ok(()) => true,
-            Err(err) => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %workspace_id.0,
-                    config_id = %cfg.id,
-                    error = %err.message(),
-                    "failed to write live ACP capabilities"
-                );
-                false
-            }
-        };
-        if !outcome.observed_model_config_options.is_empty() {
-            let per_model: BTreeMap<String, Value> = outcome
-                .observed_model_config_options
-                .iter()
-                .map(|(m, opts)| (m.clone(), json!(opts)))
-                .collect();
-            data_plane
-                .write_acp_model_config_options(
-                    workspace_id,
-                    mid,
-                    &cfg.id,
-                    &outcome.source_version,
-                    &per_model,
-                )
-                .log_warn_if_err("runtime.write_live_acp_model_config_options");
-        }
-        return wrote;
+    if !outcome.observed_model_config_options.is_empty() {
+        let per_model: BTreeMap<String, Value> = outcome
+            .observed_model_config_options
+            .iter()
+            .map(|(m, opts)| (m.clone(), json!(opts)))
+            .collect();
+        data_plane
+            .write_acp_model_config_options(
+                workspace_id,
+                mid,
+                &cfg.id,
+                &outcome.source_version,
+                &per_model,
+            )
+            .log_warn_if_err("runtime.write_live_acp_model_config_options");
     }
-    if outcome.auth_required && !outcome.auth_methods.is_empty() {
-        let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
-        return match data_plane.write_acp_auth_methods(workspace_id, mid, &cfg.id, &methods) {
-            Ok(()) => true,
-            Err(err) => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %workspace_id.0,
-                    config_id = %cfg.id,
-                    error = %err.message(),
-                    "failed to write live ACP auth methods"
-                );
-                false
-            }
-        };
-    }
-    false
+    wrote
 }
 
 pub(crate) fn run_authenticate_acp(

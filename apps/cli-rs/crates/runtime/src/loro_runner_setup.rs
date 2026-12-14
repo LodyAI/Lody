@@ -23,14 +23,18 @@ impl DaemonRuntime {
         )
         .with_data_dir(self.project_catalog_data_dir.clone());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
+        let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,
         );
-        let runtime_for_auto_title = self.clone();
-        // Hook: asynchronously generate a session title after turn settlement when no explicit title exists.
+        // Never capture `self` (`DaemonRuntime`) inside the settlement hook: `roost_history`
+        // holds a strong `LoroSessionRunner` notifier, so capturing `DaemonRuntime` (which
+        // owns `roost_history`) creates a reference cycle that leaks `LoroEngineHub` (`files.lock`).
+        let auto_title_ctx =
+            crate::title_generator::AutoTitleContext::from_runtime(self, dp_for_auto_title);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
-            crate::title_generator::maybe_spawn_auto_title(&runtime_for_auto_title, &settlement);
+            crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
             mcp_settlement_hook(settlement);
         }));
         let workspaces_for_wake = Arc::clone(&self.workspaces);

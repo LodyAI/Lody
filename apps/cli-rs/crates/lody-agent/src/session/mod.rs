@@ -17,8 +17,9 @@ use handshake::{
 };
 use lody_ports::{
     AcpEventSink, AcpFailure, AcpForkRequest, AcpGoalCapability, AcpGoalControlResult,
-    AcpInboundEvent, AcpPhase, AcpPromptBlock, AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec,
-    PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
+    AcpInboundEvent, AcpObservedSessionCapabilities, AcpPhase, AcpPromptBlock, AcpProtocolVersion,
+    AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind, PortResult,
+    SteerVerdict,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -932,6 +933,7 @@ pub struct StdioAcpSession {
     goal_capability: Option<AcpGoalCapability>,
     steer_capability: Option<AcknowledgedSteerCapability>,
     subagents_cancel: bool,
+    observed_capabilities: AcpObservedSessionCapabilities,
     pub(crate) rpc: Arc<RpcChannel>,
 }
 
@@ -1041,7 +1043,7 @@ impl StdioAcpSession {
             version_cache.map(|c| (c, spec.adapter_id.as_str(), Some(ver_hint.as_str())));
 
         let handshake =
-            (|| -> Result<(String, handshake::NegotiatedAcpCapabilities), AcpFailure> {
+            (|| -> Result<(String, Value, handshake::NegotiatedAcpCapabilities), AcpFailure> {
                 let negotiated = negotiate(
                     &rpc,
                     &NegotiateOptions {
@@ -1052,7 +1054,7 @@ impl StdioAcpSession {
                     },
                     cache_tuple,
                 )?;
-                let sid = match fork {
+                let (sid, session_resp) = match fork {
                     Some(fork) => {
                         fork_session_over_channel(&rpc, spec, &negotiated, fork, handshake_timeout)?
                     }
@@ -1064,11 +1066,19 @@ impl StdioAcpSession {
                         allow_resume_fallback,
                     )?,
                 };
-                Ok((sid, negotiated))
+                Ok((sid, session_resp, negotiated))
             })();
 
         match handshake {
-            Ok((acp_session_id, negotiated)) => {
+            Ok((acp_session_id, session_resp, negotiated)) => {
+                let router_obs_cmds = rpc.state.lock().router_obs.available_commands.clone();
+                let observed_capabilities =
+                    crate::capabilities_probe::extract_observed_session_capabilities(
+                        &negotiated,
+                        &session_resp,
+                        &router_obs_cmds,
+                        ver_hint,
+                    );
                 lody_telemetry::tracing::debug!(
                     adapter_id = %rpc.supervisor.adapter_id(),
                     pid = rpc.supervisor.pid(),
@@ -1083,6 +1093,7 @@ impl StdioAcpSession {
                     goal_capability: negotiated.goal_capability,
                     steer_capability: negotiated.steer_capability,
                     subagents_cancel: negotiated.subagents_cancel,
+                    observed_capabilities,
                     rpc,
                 })
             }
@@ -1320,6 +1331,10 @@ impl AcpSessionPort for StdioAcpSession {
 
     fn last_adapter_turn_id(&self) -> Option<String> {
         self.rpc.state.lock().last_adapter_turn_id.clone()
+    }
+
+    fn observed_capabilities(&self) -> Option<AcpObservedSessionCapabilities> {
+        Some(self.observed_capabilities.clone())
     }
 
     fn advertises_session_activity(&self) -> bool {

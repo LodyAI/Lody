@@ -2,15 +2,15 @@ use crate::NoopAcpEventSink;
 use crate::launch::{LaunchRequest, resolve as resolve_acp_launch};
 use crate::managed_runtime::InFlightRegistry;
 use crate::protocol::ProtocolVersionCache;
-use crate::session::handshake::{NegotiateOptions, negotiate};
+use crate::session::handshake::{NegotiateOptions, NegotiatedAcpCapabilities, negotiate};
 use crate::session::process::ProcessSupervisor;
 use crate::session::reader::{ReaderCallbacks, spawn_stdout_reader};
 use crate::session::rpc::RpcChannel;
 use crate::session::{ConnEvent, ConnState};
 use lody_ports::{
     AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpCommandSummary, AcpConfigOptionChoice,
-    AcpConfigOptionSummary, AcpFailure, AcpModeSummary, AcpModelSummary, AcpProtocolVersion,
-    AgentConfigRecord, ManagedArtifactSource,
+    AcpConfigOptionSummary, AcpFailure, AcpModeSummary, AcpModelSummary,
+    AcpObservedSessionCapabilities, AcpProtocolVersion, AgentConfigRecord, ManagedArtifactSource,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -233,6 +233,59 @@ fn normalize_commands(raw: Option<&Value>) -> Vec<AcpCommandSummary> {
         }
     }
     out
+}
+
+fn strip_model_selector(opts: &[AcpConfigOptionSummary]) -> Vec<AcpConfigOptionSummary> {
+    opts.iter()
+        .filter(|o| !(o.category.as_deref() == Some("model") && o.option_type == "select"))
+        .cloned()
+        .collect()
+}
+
+/// Extracts live session capabilities directly from an already-completed ACP `initialize`
+/// and `session/new` / `session/resume` / `session/load` / `session/fork` handshake.
+pub(crate) fn extract_observed_session_capabilities(
+    negotiated: &NegotiatedAcpCapabilities,
+    session_resp: &Value,
+    router_obs_commands: &[Value],
+    source_version: String,
+) -> AcpObservedSessionCapabilities {
+    let config_options = normalize_config_options(session_resp.get("configOptions"));
+    let modes = normalize_modes(session_resp, &config_options);
+    let models = normalize_models(session_resp, &config_options);
+    let mut available_commands = normalize_commands(session_resp.get("availableCommands"));
+    if available_commands.is_empty() && !router_obs_commands.is_empty() {
+        available_commands = normalize_commands(Some(&Value::Array(router_obs_commands.to_vec())));
+    }
+    let mut observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>> =
+        BTreeMap::new();
+    if let Some(model_opt) = config_options
+        .iter()
+        .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
+        && let Some(current_model) = model_opt
+            .current_value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        observed_model_config_options.insert(
+            current_model.to_string(),
+            strip_model_selector(&config_options),
+        );
+    }
+    AcpObservedSessionCapabilities {
+        modes,
+        models,
+        config_options,
+        observed_model_config_options,
+        available_commands,
+        session_fork: negotiated.session_fork,
+        acknowledged_steer: negotiated.acknowledged_steer,
+        session_title: negotiated.session_set_title,
+        goal_actions: negotiated.goal_actions.clone(),
+        source_version,
+        auth_methods: negotiated.auth_methods.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,57 +563,33 @@ pub(crate) fn probe_acp_capabilities(
         }));
     }
 
-    let config_options = normalize_config_options(session_resp.get("configOptions"));
-    let modes = normalize_modes(&session_resp, &config_options);
-    let models = normalize_models(&session_resp, &config_options);
+    let router_obs_cmds = rpc.state.lock().router_obs.available_commands.clone();
+    let mut observed = extract_observed_session_capabilities(
+        &negotiated,
+        &session_resp,
+        &router_obs_cmds,
+        launch.source_version,
+    );
     // Devin can return a session with an empty selector before sign-in.
     // Such a session cannot populate the provider editor's model picker.
     let needs_login = config.cli_type == "builtin"
         && config.agent_type == "devin"
-        && models.is_empty()
-        && !negotiated.auth_methods.is_empty()
-        && config_options.iter().any(|o| {
+        && observed.models.is_empty()
+        && !observed.auth_methods.is_empty()
+        && observed.config_options.iter().any(|o| {
             o.category.as_deref() == Some("model")
                 && o.option_type == "select"
                 && o.options.is_empty()
         });
-    let mut available_commands = normalize_commands(session_resp.get("availableCommands"));
-    if available_commands.is_empty() {
-        let obs_cmds = rpc.state.lock().router_obs.available_commands.clone();
-        if !obs_cmds.is_empty() {
-            available_commands = normalize_commands(Some(&Value::Array(obs_cmds)));
-        }
-    }
-
-    let strip_model_selector = |opts: &[AcpConfigOptionSummary]| -> Vec<AcpConfigOptionSummary> {
-        opts.iter()
-            .filter(|o| !(o.category.as_deref() == Some("model") && o.option_type == "select"))
-            .cloned()
-            .collect()
-    };
-    let mut observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>> =
-        BTreeMap::new();
-    if let Some(model_opt) = config_options
-        .iter()
-        .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
-        && let Some(current_model) = model_opt
-            .current_value
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        observed_model_config_options.insert(
-            current_model.to_string(),
-            strip_model_selector(&config_options),
-        );
-    }
 
     if read_model_options
         && !use_options_probe
         && let Some(acp_session_id) = session_resp.get("sessionId").and_then(Value::as_str)
-        && let Some(model_opt) = config_options
+        && let Some(model_opt) = observed
+            .config_options
             .iter()
             .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
+            .cloned()
     {
         let current_model = model_opt.current_value.as_str().unwrap_or("");
         for choice in &model_opt.options {
@@ -589,7 +618,8 @@ pub(crate) fn probe_acp_capabilities(
                 Ok(sw_resp) => {
                     let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
                     if !sw_opts.is_empty() {
-                        observed_model_config_options
+                        observed
+                            .observed_model_config_options
                             .insert(choice.value.clone(), strip_model_selector(&sw_opts));
                     }
                 }
@@ -600,23 +630,77 @@ pub(crate) fn probe_acp_capabilities(
 
     rpc.shutdown();
 
-    Ok(AcpCapabilityRefreshOutcome {
-        config_id: config.id.clone(),
-        cli_type: config.cli_type.clone(),
-        agent_type: config.agent_type.clone(),
-        success: !needs_login,
-        modes,
-        models,
-        config_options,
-        observed_model_config_options,
-        available_commands,
-        session_fork: negotiated.session_fork,
-        acknowledged_steer: negotiated.acknowledged_steer,
-        session_title: negotiated.session_set_title,
-        goal_actions: negotiated.goal_actions,
-        source_version: launch.source_version,
-        auth_required: needs_login,
-        auth_methods: negotiated.auth_methods,
-        error: None,
-    })
+    let mut outcome = observed.into_refresh_outcome(config);
+    outcome.success = !needs_login;
+    outcome.auth_required = needs_login;
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::handshake::extract_negotiated_capabilities;
+
+    #[test]
+    fn extract_observed_session_capabilities_captures_handshake_and_session_open_fields() {
+        let init_res = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "sessionCapabilities": { "fork": {} },
+                "_meta": {
+                    "ai.lody/session_title": true,
+                    "ai.lody/goal": { "actions": ["pause", "clear"] }
+                }
+            }
+        });
+        let negotiated = extract_negotiated_capabilities(AcpProtocolVersion::V1, &init_res);
+        let session_resp = json!({
+            "sessionId": "acp-s1",
+            "modes": {
+                "availableModes": [{ "id": "code", "name": "Code" }]
+            },
+            "configOptions": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "m-fast",
+                    "options": [{ "value": "m-fast", "name": "Fast" }]
+                },
+                {
+                    "id": "reasoning",
+                    "name": "Reasoning",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [{ "value": "high", "name": "High" }]
+                }
+            ]
+        });
+        let router_cmds = vec![json!({ "name": "review", "description": "Review diff" })];
+        let observed = extract_observed_session_capabilities(
+            &negotiated,
+            &session_resp,
+            &router_cmds,
+            "/opt/acp:serve".to_string(),
+        );
+        assert!(observed.session_fork);
+        assert!(observed.session_title);
+        assert!(!observed.acknowledged_steer);
+        assert_eq!(observed.goal_actions, vec!["pause", "clear"]);
+        assert_eq!(observed.modes.len(), 1);
+        assert_eq!(observed.modes[0].id, "code");
+        assert_eq!(observed.models.len(), 1);
+        assert_eq!(observed.models[0].model_id, "m-fast");
+        assert_eq!(observed.available_commands.len(), 1);
+        assert_eq!(observed.available_commands[0].name, "review");
+        assert_eq!(
+            observed
+                .observed_model_config_options
+                .get("m-fast")
+                .map(|opts| opts.iter().map(|o| o.id.as_str()).collect::<Vec<_>>()),
+            Some(vec!["reasoning"])
+        );
+    }
 }

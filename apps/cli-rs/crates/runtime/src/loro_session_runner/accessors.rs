@@ -267,6 +267,7 @@ impl LoroSessionRunner {
 
     pub(crate) async fn shutdown(&self) {
         self.shutdown_token.cancel();
+        *self.settlement_hook.write() = None;
         let slots: Vec<(WorkspaceId, String, Arc<Mutex<SessionSlot>>)> = {
             let map = self.slots.lock();
             map.iter()
