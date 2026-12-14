@@ -15,6 +15,7 @@ use lody_kernel::SessionPhase;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 impl DaemonRuntime {
     pub(crate) async fn authorize_mcp_caller(
@@ -275,23 +276,35 @@ impl DaemonRuntime {
             }
         }
 
-        if entries.is_empty()
-            && history_backend != Some("roost")
-            && let Ok(turns) = self
-                .deps
-                .history
-                .read_session_turns(workspace_id, &SessionId(session_id.to_string()))
-        {
+        let deps_read = Arc::clone(&self.deps);
+        let ws_read = workspace_id.clone();
+        let sid_read = SessionId(session_id.to_string());
+        let check_history = entries.is_empty() && history_backend != Some("roost");
+        let (fallback_turns, pending_inbox) = tokio::task::spawn_blocking(move || {
+            let fallback_turns = if check_history {
+                deps_read
+                    .history
+                    .read_session_turns(&ws_read, &sid_read)
+                    .ok()
+            } else {
+                None
+            };
+            let pending_inbox = deps_read
+                .inbox
+                .list_pending_inbox_inputs(&ws_read, &sid_read)
+                .ok();
+            (fallback_turns, pending_inbox)
+        })
+        .await
+        .unwrap_or((None, None));
+
+        if let Some(turns) = fallback_turns {
             for turn in &turns {
                 entries.extend(turn_record_to_raw_entries(turn, &now_iso));
             }
         }
 
-        if let Ok(pending_inbox) = self
-            .deps
-            .inbox
-            .list_pending_inbox_inputs(workspace_id, &SessionId(session_id.to_string()))
-        {
+        if let Some(pending_inbox) = pending_inbox {
             for item in pending_inbox {
                 let already_present = entries
                     .iter()
@@ -450,12 +463,18 @@ impl DaemonRuntime {
         }
 
         if !read_doc {
-            let queued_from_inbox = self
-                .deps
-                .inbox
-                .list_pending_inbox_inputs(workspace_id, &sid)
-                .map(|v| v.len())
-                .unwrap_or(0);
+            let deps_q = Arc::clone(&self.deps);
+            let ws_q = workspace_id.clone();
+            let sid_q = sid.clone();
+            let queued_from_inbox = tokio::task::spawn_blocking(move || {
+                deps_q
+                    .inbox
+                    .list_pending_inbox_inputs(&ws_q, &sid_q)
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+            })
+            .await
+            .unwrap_or(0);
             let queued = live.queued_inputs.max(queued_from_inbox);
             return (live, None, queued, None);
         }
@@ -483,17 +502,24 @@ impl DaemonRuntime {
                 }
             });
 
-        let pending_inbox_count = self
-            .deps
-            .inbox
-            .list_pending_inbox_inputs(workspace_id, &sid)
-            .map(|items| {
-                items
-                    .into_iter()
-                    .filter(|it| active_turn_id.as_deref() != Some(it.turn_id.0.as_str()))
-                    .count()
-            })
-            .unwrap_or(0);
+        let deps_p = Arc::clone(&self.deps);
+        let ws_p = workspace_id.clone();
+        let sid_p = sid.clone();
+        let active_tid_p = active_turn_id.clone();
+        let pending_inbox_count = tokio::task::spawn_blocking(move || {
+            deps_p
+                .inbox
+                .list_pending_inbox_inputs(&ws_p, &sid_p)
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .filter(|it| active_tid_p.as_deref() != Some(it.turn_id.0.as_str()))
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+        .await
+        .unwrap_or(0);
 
         let mut queued_turn_count = doc_queued.max(live.queued_inputs).max(pending_inbox_count);
         if queued_turn_count == 0
@@ -1432,10 +1458,17 @@ impl DaemonRuntime {
 
         let all = self.load_workspace_session_metas(&workspace_id).await?;
         let delegated_ops = if !caller_sid.0.is_empty() {
-            self.deps
-                .inbox
-                .list_delegated_results(&workspace_id, Some(&caller_sid), 200)
-                .unwrap_or_default()
+            let deps_d = Arc::clone(&self.deps);
+            let ws_d = workspace_id.clone();
+            let caller_sid_d = caller_sid.clone();
+            tokio::task::spawn_blocking(move || {
+                deps_d
+                    .inbox
+                    .list_delegated_results(&ws_d, Some(&caller_sid_d), 200)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
         } else {
             Vec::new()
         };

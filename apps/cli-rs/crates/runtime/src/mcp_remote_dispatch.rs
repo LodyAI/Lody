@@ -452,7 +452,7 @@ impl DaemonRuntime {
     /// Stops recovery immediately if `op.deadline_at` has elapsed according to `self.deps.clock`.
     /// Never allows fallthrough to remote dispatch, even if `expire_overdue_operations` or the
     /// subsequent inbox read fails, returns `None`, or still observes an `Active` row.
-    fn stop_if_operation_expired(
+    async fn stop_if_operation_expired(
         &self,
         op: &StoredOperationRecord,
     ) -> Option<Result<StoredOperationRecord, McpStructuredError>> {
@@ -462,18 +462,29 @@ impl DaemonRuntime {
             return None;
         }
 
-        let expire_res = self.deps.inbox.expire_overdue_operations(now_ms);
-        if let Err(ref err) = expire_res {
-            Err::<(), _>(err.clone())
-                .log_warn_if_err("mcp_remote_dispatch.expire_recovery_deadline");
-        }
-        self.sync_held_delegated_operation_watches();
+        let this = self.clone();
+        let req_sid = op.requester_session_id.clone();
+        let op_id = op.operation_id.clone();
+        let (expire_res, reload_res) = tokio::task::spawn_blocking(move || {
+            let expire_res = this.deps.inbox.expire_overdue_operations(now_ms);
+            if let Err(ref err) = expire_res {
+                Err::<(), _>(err.clone())
+                    .log_warn_if_err("mcp_remote_dispatch.expire_recovery_deadline");
+            }
+            this.sync_held_delegated_operation_watches();
+            let reload_res = this
+                .deps
+                .inbox
+                .get_operation_for_requester(&req_sid, &op_id);
+            (expire_res, reload_res)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            let err = PortError::new(PortErrorKind::Internal, e.to_string());
+            (Err(err.clone()), Err(err))
+        });
 
-        match self
-            .deps
-            .inbox
-            .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
-        {
+        match reload_res {
             Ok(Some(reloaded)) if reloaded.state != OperationState::Active => {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
                 Some(Ok(reloaded))
@@ -1453,14 +1464,15 @@ impl DaemonRuntime {
                 // insertions or releases never miss a wakeup between scan and select!.
                 drop(deadline_rx.borrow_and_update());
                 let now_ms = this.deps.clock.now_epoch_ms().as_i64();
-                this.deps
-                    .inbox
-                    .expire_overdue_operations(now_ms)
-                    .log_warn_if_err("mcp_remote_dispatch.deadline_reaper");
-                this.sync_held_delegated_operation_watches();
-
-                let next_wait_ms = {
-                    let held_keys: BTreeSet<(String, String)> = this
+                let this_reap = this.clone();
+                let (has_held_watches, min_remaining_ms) = tokio::task::spawn_blocking(move || {
+                    this_reap
+                        .deps
+                        .inbox
+                        .expire_overdue_operations(now_ms)
+                        .log_warn_if_err("mcp_remote_dispatch.deadline_reaper");
+                    this_reap.sync_held_delegated_operation_watches();
+                    let held_keys: BTreeSet<(String, String)> = this_reap
                         .remote_retry_state
                         .held_session_watches
                         .lock()
@@ -1468,21 +1480,9 @@ impl DaemonRuntime {
                         .cloned()
                         .collect();
                     if held_keys.is_empty() {
-                        let mut reaper = this.remote_retry_state.deadline_reaper_state.lock();
-                        if this
-                            .remote_retry_state
-                            .held_session_watches
-                            .lock()
-                            .is_empty()
-                        {
-                            // Disarm under the reaper lock before returning so an overlapping
-                            // newly-spawned reaper's ownership token can never be cleared on Drop.
-                            guard.disarm_locked(&mut reaper);
-                            return;
-                        }
-                        continue;
+                        return (false, None);
                     }
-                    let min_remaining_ms = this
+                    let min_remaining_ms = this_reap
                         .deps
                         .inbox
                         .list_active_operations()
@@ -1497,6 +1497,26 @@ impl DaemonRuntime {
                         .filter_map(|op| parse_iso_ms(&op.deadline_at))
                         .map(|dl| dl.saturating_sub(now_ms).max(1) as u64)
                         .min();
+                    (true, min_remaining_ms)
+                })
+                .await
+                .unwrap_or((false, None));
+
+                let next_wait_ms = if !has_held_watches {
+                    let mut reaper = this.remote_retry_state.deadline_reaper_state.lock();
+                    if this
+                        .remote_retry_state
+                        .held_session_watches
+                        .lock()
+                        .is_empty()
+                    {
+                        // Disarm under the reaper lock before returning so an overlapping
+                        // newly-spawned reaper's ownership token can never be cleared on Drop.
+                        guard.disarm_locked(&mut reaper);
+                        return;
+                    }
+                    continue;
+                } else {
                     min_remaining_ms
                         .unwrap_or(MAX_REMOTE_PUSH_BACKOFF_MS)
                         .clamp(1, MAX_REMOTE_PUSH_BACKOFF_MS)
@@ -1580,7 +1600,15 @@ impl DaemonRuntime {
         .await;
 
         let mut latest_op = op.clone();
-        if let Some(reconciled) = self.reconcile_single_active_operation(&dp, &latest_op, false) {
+        let this_rec = self.clone();
+        let dp_rec = Arc::clone(&dp);
+        let op_rec = latest_op.clone();
+        if let Some(reconciled) = tokio::task::spawn_blocking(move || {
+            this_rec.reconcile_single_active_operation(&dp_rec, &op_rec, false)
+        })
+        .await
+        .unwrap_or(None)
+        {
             latest_op = reconciled;
             if latest_op.state == OperationState::Finished {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
@@ -1588,7 +1616,7 @@ impl DaemonRuntime {
             }
         }
 
-        if let Some(expired_res) = self.stop_if_operation_expired(&latest_op) {
+        if let Some(expired_res) = self.stop_if_operation_expired(&latest_op).await {
             return expired_res;
         }
 
@@ -1610,15 +1638,29 @@ impl DaemonRuntime {
         if remote_turn_already_progressed(meta_opt.as_ref(), &entries, &ctx.user_turn_id) {
             if !ctx.input_durable {
                 let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
-                    &op.requester_session_id,
-                    &op.operation_id,
-                    ctx.item_index,
-                    Some(&ctx.target_sid),
-                    Some(&ctx.user_turn_id),
-                    true,
-                    now_ms,
-                ) {
+                let deps_upd = Arc::clone(&self.deps);
+                let req_sid = op.requester_session_id.clone();
+                let op_id = op.operation_id.clone();
+                let item_index = ctx.item_index;
+                let target_sid = ctx.target_sid.clone();
+                let user_turn_id = ctx.user_turn_id.clone();
+                if let Ok(Some(marked)) = tokio::task::spawn_blocking(move || {
+                    deps_upd
+                        .inbox
+                        .update_operation_item_target(
+                            &req_sid,
+                            &op_id,
+                            item_index,
+                            Some(&target_sid),
+                            Some(&user_turn_id),
+                            true,
+                            now_ms,
+                        )
+                        .ok()
+                        .flatten()
+                })
+                .await
+                {
                     latest_op = marked;
                 }
             }
@@ -1635,7 +1677,7 @@ impl DaemonRuntime {
                     }
                     return Err(err);
                 }
-                if let Some(expired_res) = self.stop_if_operation_expired(&latest_op) {
+                if let Some(expired_res) = self.stop_if_operation_expired(&latest_op).await {
                     return expired_res;
                 }
                 if !ctx.standalone {
@@ -1673,22 +1715,19 @@ impl DaemonRuntime {
                     message: err.message.clone(),
                     retryable: false,
                 };
-                self.deps
-                    .inbox
-                    .settle_operation_direct(
-                        &op.requester_session_id,
-                        &op.operation_id,
-                        OperationItemStatus::Failed,
-                        Some(&ctx.target_sid),
-                        Some(&ctx.user_turn_id),
-                        None,
-                        None,
-                        Some(&op_err),
-                        ctx.standalone,
-                        false,
-                        self.deps.clock.now_epoch_ms().as_i64(),
-                    )
-                    .log_warn_if_err("mcp_remote_dispatch.fail_revalidation");
+                self.settle_failed_operation_async(
+                    crate::mcp_session_orchestration::FailedOperationSettlement {
+                        requester_session_id: &op.requester_session_id,
+                        operation_id: &op.operation_id,
+                        target_sid: &ctx.target_sid,
+                        user_turn_id: &ctx.user_turn_id,
+                        op_err,
+                        standalone: ctx.standalone,
+                        now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                        log_label: "mcp_remote_dispatch.fail_revalidation",
+                    },
+                )
+                .await;
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
             } else if !err.retryable {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
@@ -1698,11 +1737,17 @@ impl DaemonRuntime {
 
         // Re-verify fresh inbox state and current clock after async revalidation and before
         // dispatching so operations that expired, settled, or cancelled during `.await` never push.
-        match self
-            .deps
-            .inbox
-            .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
-        {
+        let deps_fresh = Arc::clone(&self.deps);
+        let req_sid_fresh = op.requester_session_id.clone();
+        let op_id_fresh = op.operation_id.clone();
+        let fresh_res = tokio::task::spawn_blocking(move || {
+            deps_fresh
+                .inbox
+                .get_operation_for_requester(&req_sid_fresh, &op_id_fresh)
+        })
+        .await
+        .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, e.to_string())));
+        match fresh_res {
             Ok(Some(fresh)) => {
                 if fresh.state != OperationState::Active {
                     self.release_delegated_operation_watch(
@@ -1726,7 +1771,7 @@ impl DaemonRuntime {
                 return Err(Self::map_inbox_port_err(err));
             }
         }
-        if let Some(expired_res) = self.stop_if_operation_expired(&latest_op) {
+        if let Some(expired_res) = self.stop_if_operation_expired(&latest_op).await {
             return expired_res;
         }
         if self.root_cancel.is_cancelled() {
@@ -1756,44 +1801,66 @@ impl DaemonRuntime {
         {
             Ok(()) => {
                 let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-                if !ctx.input_durable {
-                    if ctx.standalone {
-                        if let Ok(Some(settled)) = self.deps.inbox.settle_operation_direct(
-                            &op.requester_session_id,
-                            &op.operation_id,
-                            OperationItemStatus::Succeeded,
-                            Some(&ctx.target_sid),
-                            Some(&ctx.user_turn_id),
-                            None,
-                            None,
-                            None,
-                            true,
-                            true,
-                            now_ms,
-                        ) {
-                            self.release_delegated_operation_watch(
-                                &op.requester_session_id,
-                                &op.operation_id,
-                            );
-                            return Ok(settled);
+                let this_post = self.clone();
+                let dp_post = Arc::clone(&dp);
+                let mut latest_post = latest_op.clone();
+                let req_sid = op.requester_session_id.clone();
+                let op_id = op.operation_id.clone();
+                let input_durable = ctx.input_durable;
+                let standalone = ctx.standalone;
+                let item_index = ctx.item_index;
+                let target_sid = ctx.target_sid.clone();
+                let user_turn_id = ctx.user_turn_id.clone();
+                let (settled_early, updated_latest) = tokio::task::spawn_blocking(move || {
+                    if !input_durable {
+                        if standalone {
+                            if let Ok(Some(settled)) = this_post.deps.inbox.settle_operation_direct(
+                                &req_sid,
+                                &op_id,
+                                OperationItemStatus::Succeeded,
+                                Some(&target_sid),
+                                Some(&user_turn_id),
+                                None,
+                                None,
+                                None,
+                                true,
+                                true,
+                                now_ms,
+                            ) {
+                                return (Some(settled), latest_post);
+                            }
+                        } else if let Ok(Some(marked)) =
+                            this_post.deps.inbox.update_operation_item_target(
+                                &req_sid,
+                                &op_id,
+                                item_index,
+                                Some(&target_sid),
+                                Some(&user_turn_id),
+                                true,
+                                now_ms,
+                            )
+                        {
+                            latest_post = marked;
                         }
-                    } else if let Ok(Some(marked)) = self.deps.inbox.update_operation_item_target(
+                    }
+                    if let Some(reconciled) =
+                        this_post.reconcile_single_active_operation(&dp_post, &latest_post, false)
+                    {
+                        latest_post = reconciled;
+                    }
+                    (None, latest_post)
+                })
+                .await
+                .unwrap_or((None, latest_op.clone()));
+
+                if let Some(settled) = settled_early {
+                    self.release_delegated_operation_watch(
                         &op.requester_session_id,
                         &op.operation_id,
-                        ctx.item_index,
-                        Some(&ctx.target_sid),
-                        Some(&ctx.user_turn_id),
-                        true,
-                        now_ms,
-                    ) {
-                        latest_op = marked;
-                    }
+                    );
+                    return Ok(settled);
                 }
-                if let Some(reconciled) =
-                    self.reconcile_single_active_operation(&dp, &latest_op, false)
-                {
-                    latest_op = reconciled;
-                }
+                latest_op = updated_latest;
                 if latest_op.state == OperationState::Active {
                     if !ctx.standalone {
                         self.retain_delegated_operation_watch(
@@ -1811,7 +1878,7 @@ impl DaemonRuntime {
                 }
             }
             Err(_) => {
-                if let Some(expired_res) = self.stop_if_operation_expired(&latest_op) {
+                if let Some(expired_res) = self.stop_if_operation_expired(&latest_op).await {
                     return expired_res;
                 }
             }
@@ -1840,11 +1907,17 @@ impl DaemonRuntime {
         if self.root_cancel.is_cancelled() {
             return;
         }
-        let current = match self
-            .deps
-            .inbox
-            .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
-        {
+        let deps_load = Arc::clone(&self.deps);
+        let req_sid_load = op.requester_session_id.clone();
+        let op_id_load = op.operation_id.clone();
+        let load_res = tokio::task::spawn_blocking(move || {
+            deps_load
+                .inbox
+                .get_operation_for_requester(&req_sid_load, &op_id_load)
+        })
+        .await
+        .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, e.to_string())));
+        let current = match load_res {
             Ok(Some(found)) => found,
             Ok(None) => {
                 self.release_delegated_operation_watch(&op.requester_session_id, &op.operation_id);
@@ -1852,7 +1925,7 @@ impl DaemonRuntime {
             }
             Err(err) => {
                 Err::<(), _>(err.clone()).log_warn_if_err("mcp_remote_dispatch.startup_load_op");
-                if let Some(expired_res) = self.stop_if_operation_expired(op) {
+                if let Some(expired_res) = self.stop_if_operation_expired(op).await {
                     drop(expired_res);
                     return;
                 }
@@ -1932,10 +2005,19 @@ impl DaemonRuntime {
             return Ok(None);
         }
         if op.state == OperationState::Finished {
-            self.deps
-                .inbox
-                .acknowledge_operation_receipt(&op.requester_session_id, &op.operation_id, now_ms)
-                .log_warn_if_err(ack_label);
+            let deps_ack = Arc::clone(&self.deps);
+            let req_sid = op.requester_session_id.clone();
+            let op_id = op.operation_id.clone();
+            if let Some(res) = tokio::task::spawn_blocking(move || {
+                deps_ack
+                    .inbox
+                    .acknowledge_operation_receipt(&req_sid, &op_id, now_ms)
+            })
+            .await
+            .warn_on_err("mcp_remote_dispatch.ack_receipt_join")
+            {
+                res.log_warn_if_err(ack_label);
+            }
         }
         Ok(Some(op))
     }
@@ -1950,11 +2032,17 @@ impl DaemonRuntime {
         let _op_guard = self
             .acquire_mcp_op_lock(check.invoking_session_id, check.operation_id)
             .await;
-        let existing_op = match self
-            .deps
-            .inbox
-            .get_operation_for_requester(check.invoking_session_id, check.operation_id)
-        {
+        let deps_load = Arc::clone(&self.deps);
+        let req_sid = check.invoking_session_id.to_string();
+        let op_id = check.operation_id.to_string();
+        let load_res = tokio::task::spawn_blocking(move || {
+            deps_load
+                .inbox
+                .get_operation_for_requester(&req_sid, &op_id)
+        })
+        .await
+        .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, e.to_string())));
+        let existing_op = match load_res {
             Ok(Some(reloaded)) => reloaded,
             Ok(None) => {
                 self.release_delegated_operation_watch(
@@ -2027,31 +2115,40 @@ impl DaemonRuntime {
             return Ok(None);
         }
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        let out = if standalone {
-            self.deps.inbox.settle_operation_direct(
-                invoking_session_id,
-                operation_id,
-                OperationItemStatus::Succeeded,
-                Some(target_sid),
-                Some(user_turn_id),
-                None,
-                None,
-                None,
-                true,
-                true,
-                now_ms,
-            )
-        } else {
-            self.deps.inbox.update_operation_item_target(
-                invoking_session_id,
-                operation_id,
-                0,
-                Some(target_sid),
-                Some(user_turn_id),
-                true,
-                now_ms,
-            )
-        }?;
+        let deps_fin = Arc::clone(&self.deps);
+        let req_sid = invoking_session_id.to_string();
+        let op_id = operation_id.to_string();
+        let tgt_sid = target_sid.to_string();
+        let turn_id = user_turn_id.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            if standalone {
+                deps_fin.inbox.settle_operation_direct(
+                    &req_sid,
+                    &op_id,
+                    OperationItemStatus::Succeeded,
+                    Some(&tgt_sid),
+                    Some(&turn_id),
+                    None,
+                    None,
+                    None,
+                    true,
+                    true,
+                    now_ms,
+                )
+            } else {
+                deps_fin.inbox.update_operation_item_target(
+                    &req_sid,
+                    &op_id,
+                    0,
+                    Some(&tgt_sid),
+                    Some(&turn_id),
+                    true,
+                    now_ms,
+                )
+            }
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
         if is_remote && !standalone {
             self.retain_delegated_operation_watch(
                 invoking_session_id,
@@ -2113,7 +2210,16 @@ impl DaemonRuntime {
             let mut attempt: u32 = 0;
             loop {
                 let now_ms = this.deps.clock.now_epoch_ms().as_i64();
-                let cur_check = match this.deps.inbox.get_operation_for_requester(&key.0, &key.1) {
+                let deps_c1 = Arc::clone(&this.deps);
+                let key_c1 = key.clone();
+                let check_res = tokio::task::spawn_blocking(move || {
+                    deps_c1
+                        .inbox
+                        .get_operation_for_requester(&key_c1.0, &key_c1.1)
+                })
+                .await
+                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, e.to_string())));
+                let cur_check = match check_res {
                     Ok(Some(found)) => Some(found),
                     Ok(None) => return,
                     Err(err) => {
@@ -2133,7 +2239,7 @@ impl DaemonRuntime {
                     if let Some(dl_ms) = dl
                         && now_ms >= dl_ms
                     {
-                        drop(this.stop_if_operation_expired(cur));
+                        drop(this.stop_if_operation_expired(cur).await);
                         return;
                     }
                     dl
@@ -2169,12 +2275,23 @@ impl DaemonRuntime {
                     // Observe watch state BEFORE reading inbox + running recovery so any reconnect
                     // or Meta change landing during recovery wakes the next backoff immediately.
                     drop(reconnect_rx.borrow_and_update());
-                    match this.deps.inbox.get_operation_for_requester(&key.0, &key.1) {
+                    let deps_c2 = Arc::clone(&this.deps);
+                    let key_c2 = key.clone();
+                    let reload_res = tokio::task::spawn_blocking(move || {
+                        deps_c2
+                            .inbox
+                            .get_operation_for_requester(&key_c2.0, &key_c2.1)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(PortError::new(PortErrorKind::Internal, e.to_string()))
+                    });
+                    match reload_res {
                         Ok(Some(cur)) => {
                             if !this.remote_op_needs_recovery_retry(&cur) {
                                 return;
                             }
-                            if let Some(expired_res) = this.stop_if_operation_expired(&cur) {
+                            if let Some(expired_res) = this.stop_if_operation_expired(&cur).await {
                                 drop(expired_res);
                                 return;
                             }
@@ -2258,7 +2375,16 @@ impl DaemonRuntime {
                 for op in &active {
                     this.recover_remote_active_operation_on_startup(op).await;
                 }
-                this.reconcile_active_operations_from_history();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    this.reconcile_active_operations_from_history();
+                })
+                .await
+                {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "mcp_remote_dispatch.reconcile_history_join"
+                    );
+                }
             }));
         }
     }

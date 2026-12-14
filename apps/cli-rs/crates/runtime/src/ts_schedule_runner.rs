@@ -822,50 +822,69 @@ pub(crate) async fn process_ts_active_run(
         .pointer("/definition/updatedAt")
         .and_then(Value::as_i64);
 
-    let (local_uid, is_connected) = match evaluate_ts_run_live_gate(
-        runtime,
-        workspace_id,
-        &run.schedule_id,
-        Some(initial_sched),
-        &expected_act,
-        &expected_fp,
-    ) {
-        TsLiveGateVerdict::Authorized {
-            session_owner_uid,
-            is_connected,
-        } => (session_owner_uid, is_connected),
-        TsLiveGateVerdict::PreserveLedger => return Ok(()),
-        TsLiveGateVerdict::Mismatch => {
-            handle_ts_live_gate_miss(
-                runtime,
-                workspace_id,
-                run,
-                Some(initial_sched),
-                &expected_act,
-                &expected_fp,
-                expected_def_updated_at,
-                pre_dispatch_states,
-                payload,
-                now_ms,
-            )?;
-            return Ok(());
-        }
-    };
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    let run_c = run.clone();
+    let initial_c = initial_sched.clone();
+    let states = *pre_dispatch_states;
+    let act_c = expected_act.clone();
+    let fp_c = expected_fp.clone();
+    let mut payload_p1 = payload.clone();
+    let phase1 =
+        tokio::task::spawn_blocking(move || -> PortResult<Option<(String, bool, Value)>> {
+            let (local_uid, is_connected) = match evaluate_ts_run_live_gate(
+                &rt,
+                &ws,
+                &run_c.schedule_id,
+                Some(&initial_c),
+                &act_c,
+                &fp_c,
+            ) {
+                TsLiveGateVerdict::Authorized {
+                    session_owner_uid,
+                    is_connected,
+                } => (session_owner_uid, is_connected),
+                TsLiveGateVerdict::PreserveLedger => return Ok(None),
+                TsLiveGateVerdict::Mismatch => {
+                    handle_ts_live_gate_miss(
+                        &rt,
+                        &ws,
+                        &run_c,
+                        Some(&initial_c),
+                        &act_c,
+                        &fp_c,
+                        expected_def_updated_at,
+                        &states,
+                        &mut payload_p1,
+                        now_ms,
+                    )?;
+                    return Ok(None);
+                }
+            };
 
-    if now_ms.saturating_sub(run.planned_at)
-        >= initial_sched.record.retry_policy.dispatch_max_age_ms
-    {
-        mark_run_state(
-            runtime,
-            &run.run_key,
-            pre_dispatch_states,
-            ScheduleRunState::Skipped,
-            payload,
-            Some("DISPATCH_EXPIRED"),
-            now_ms,
-        )?;
+            if now_ms.saturating_sub(run_c.planned_at)
+                >= initial_c.record.retry_policy.dispatch_max_age_ms
+            {
+                mark_run_state(
+                    &rt,
+                    &run_c.run_key,
+                    &states,
+                    ScheduleRunState::Skipped,
+                    &mut payload_p1,
+                    Some("DISPATCH_EXPIRED"),
+                    now_ms,
+                )?;
+                return Ok(None);
+            }
+            Ok(Some((local_uid, is_connected, payload_p1)))
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+    let Some((local_uid, is_connected, payload_after_p1)) = phase1 else {
         return Ok(());
-    }
+    };
+    *payload = payload_after_p1;
 
     let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return Ok(());
@@ -878,369 +897,491 @@ pub(crate) async fn process_ts_active_run(
         )
         .await
     {
-        return defer_ts_owner_or_agent_unavailable(
-            runtime,
-            &run.run_key,
-            pre_dispatch_states,
-            payload,
-            None,
-            now_ms,
-            record_wake,
-        );
+        let rt = runtime.clone();
+        let run_key = run.run_key.clone();
+        let states = *pre_dispatch_states;
+        let mut payload_defer = payload.clone();
+        let wake = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
+            let mut wake = None;
+            defer_ts_owner_or_agent_unavailable(
+                &rt,
+                &run_key,
+                &states,
+                &mut payload_defer,
+                None,
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            Ok(wake)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        record_wake(wake);
+        return Ok(());
     }
-    if is_connected {
-        let post_auth_raw = runtime
+
+    struct TsPhase2Prepared {
+        target_session_id: SessionId,
+        turn_id: TurnId,
+        recheck_author: lody_app::UserId,
+        prior_attempts: u32,
+        payload: Value,
+    }
+    struct TsPhase2Result {
+        prepared: Option<TsPhase2Prepared>,
+        wake: Option<i64>,
+    }
+
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    let dp_c = Arc::clone(&dp);
+    let run_c = run.clone();
+    let initial_c = initial_sched.clone();
+    let states = *pre_dispatch_states;
+    let act_c = expected_act.clone();
+    let fp_c = expected_fp.clone();
+    let mut payload_p2 = payload.clone();
+    let phase2 = tokio::task::spawn_blocking(move || -> PortResult<TsPhase2Result> {
+        let mut wake = None;
+        if is_connected {
+            let post_auth_raw = rt
+                .deps
+                .schedule_repo
+                .get_ts_executable_schedule(&ws, &run_c.schedule_id)?;
+            match evaluate_ts_run_live_gate(
+                &rt,
+                &ws,
+                &run_c.schedule_id,
+                post_auth_raw.as_ref(),
+                &act_c,
+                &fp_c,
+            ) {
+                TsLiveGateVerdict::Authorized { .. } => {}
+                TsLiveGateVerdict::PreserveLedger => {
+                    return Ok(TsPhase2Result {
+                        prepared: None,
+                        wake,
+                    });
+                }
+                TsLiveGateVerdict::Mismatch => {
+                    handle_ts_live_gate_miss(
+                        &rt,
+                        &ws,
+                        &run_c,
+                        post_auth_raw.as_ref(),
+                        &act_c,
+                        &fp_c,
+                        expected_def_updated_at,
+                        &states,
+                        &mut payload_p2,
+                        now_ms,
+                    )?;
+                    return Ok(TsPhase2Result {
+                        prepared: None,
+                        wake,
+                    });
+                }
+            }
+        }
+        let Some((cfg, agent_prompt)) = validate_local_agent_config(
+            dp_c.as_ref(),
+            &ws,
+            &rt.deps.machine_id.0,
+            &initial_c.record.adapter_id,
+        ) else {
+            defer_ts_owner_or_agent_unavailable(
+                &rt,
+                &run_c.run_key,
+                &states,
+                &mut payload_p2,
+                None,
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
+        };
+
+        let ids = schedule_run_ids(
+            &run_c.run_key,
+            &initial_c.record.schedule_id,
+            &KernelScheduleDestination::NewSession,
+        );
+        let target_session_id = SessionId(ids.session_id.clone());
+        let turn_id = TurnId(ids.user_turn_id.clone());
+        let source_entry_id = ids.source_entry_id.clone();
+        let scheduled_for = payload_p2
+            .get("scheduledFor")
+            .and_then(Value::as_i64)
+            .unwrap_or(run_c.planned_at);
+
+        if is_session_archived_or_deleted(&rt, &ws, &target_session_id) {
+            mark_run_state(
+                &rt,
+                &run_c.run_key,
+                &states,
+                ScheduleRunState::Skipped,
+                &mut payload_p2,
+                Some("SESSION_ARCHIVED"),
+                now_ms,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
+        }
+
+        let prior_attempts = payload_p2
+            .get("attempts")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let attempts = if matches!(
+            run_c.state,
+            ScheduleRunState::Pending | ScheduleRunState::RetryWait
+        ) {
+            prior_attempts.saturating_add(1)
+        } else {
+            prior_attempts.max(1)
+        };
+        if let Some(obj) = payload_p2.as_object_mut() {
+            obj.insert("attempts".to_string(), json!(attempts));
+            obj.insert("sessionId".to_string(), json!(target_session_id.0));
+            obj.insert("userTurnId".to_string(), json!(turn_id.0));
+            obj.insert("sourceEntryId".to_string(), json!(source_entry_id));
+            obj.entry("definition")
+                .or_insert_with(|| initial_c.raw_definition.clone());
+            obj.entry("prompt")
+                .or_insert_with(|| json!(initial_c.record.prompt_text));
+            obj.remove("retryAt");
+            obj.remove("errorCode");
+        }
+
+        if run_c.state != ScheduleRunState::SessionPrepared {
+            if let Some(obj) = payload_p2.as_object_mut() {
+                obj.insert(
+                    "state".to_string(),
+                    Value::String(ScheduleRunState::Claimed.as_wire_str().to_string()),
+                );
+                obj.insert("updatedAt".to_string(), json!(now_ms));
+            }
+            if rt
+                .deps
+                .schedule_ledger
+                .transition_run(
+                    &run_c.run_key,
+                    &[
+                        ScheduleRunState::Pending,
+                        ScheduleRunState::RetryWait,
+                        ScheduleRunState::Claimed,
+                    ],
+                    ScheduleRunState::Claimed,
+                    &payload_p2.to_string(),
+                )
+                .is_err()
+            {
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        }
+
+        if payload_p2.get("prepared").is_none() {
+            let prepared = build_prepared_session_input_json(PreparedSessionInputSpec {
+                ts_sched: &initial_c,
+                local_uid: &local_uid,
+                machine_id: &rt.deps.machine_id.0,
+                cfg: &cfg,
+                agent_prompt: agent_prompt.as_deref(),
+                session_id: &target_session_id.0,
+                user_turn_id: &turn_id.0,
+                source_entry_id: &source_entry_id,
+                scheduled_for,
+                planned_at: run_c.planned_at,
+                now_ms,
+            });
+            if let Some(obj) = payload_p2.as_object_mut() {
+                obj.insert("prepared".to_string(), prepared);
+                obj.insert("updatedAt".to_string(), json!(now_ms));
+            }
+            let allowed_for_prepared = if run_c.state == ScheduleRunState::SessionPrepared {
+                &[ScheduleRunState::SessionPrepared][..]
+            } else {
+                &[ScheduleRunState::Claimed][..]
+            };
+            if rt
+                .deps
+                .schedule_ledger
+                .transition_run(
+                    &run_c.run_key,
+                    allowed_for_prepared,
+                    if run_c.state == ScheduleRunState::SessionPrepared {
+                        ScheduleRunState::SessionPrepared
+                    } else {
+                        ScheduleRunState::Claimed
+                    },
+                    &payload_p2.to_string(),
+                )
+                .is_err()
+            {
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        }
+
+        let prepared_val = payload_p2
+            .get("prepared")
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing prepared payload"))?;
+        materialize_prepared_session(&dp_c, &ws, &prepared_val)?;
+
+        if run_c.state != ScheduleRunState::SessionPrepared {
+            if let Some(obj) = payload_p2.as_object_mut() {
+                obj.insert(
+                    "state".to_string(),
+                    Value::String(ScheduleRunState::SessionPrepared.as_wire_str().to_string()),
+                );
+                obj.insert("updatedAt".to_string(), json!(now_ms));
+            }
+            if rt
+                .deps
+                .schedule_ledger
+                .transition_run(
+                    &run_c.run_key,
+                    &[ScheduleRunState::Claimed, ScheduleRunState::SessionPrepared],
+                    ScheduleRunState::SessionPrepared,
+                    &payload_p2.to_string(),
+                )
+                .is_err()
+            {
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        }
+
+        // Recheck 2 (after materialize): re-read registry + document + origin/sync gate.
+        let recheck_2_raw = rt
             .deps
             .schedule_repo
-            .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
+            .get_ts_executable_schedule(&ws, &run_c.schedule_id)?;
+        let recheck_2 = match evaluate_ts_run_live_gate(
+            &rt,
+            &ws,
+            &run_c.schedule_id,
+            recheck_2_raw.as_ref(),
+            &act_c,
+            &fp_c,
+        ) {
+            TsLiveGateVerdict::Authorized { .. } => match recheck_2_raw.as_ref() {
+                Some(sched) => sched,
+                None => {
+                    return Ok(TsPhase2Result {
+                        prepared: None,
+                        wake,
+                    });
+                }
+            },
+            TsLiveGateVerdict::PreserveLedger => {
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+            TsLiveGateVerdict::Mismatch => {
+                handle_ts_live_gate_miss(
+                    &rt,
+                    &ws,
+                    &run_c,
+                    recheck_2_raw.as_ref(),
+                    &act_c,
+                    &fp_c,
+                    expected_def_updated_at,
+                    &[ScheduleRunState::SessionPrepared],
+                    &mut payload_p2,
+                    now_ms,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        };
+        if now_ms.saturating_sub(run_c.planned_at)
+            >= recheck_2.record.retry_policy.dispatch_max_age_ms
+        {
+            mark_run_state(
+                &rt,
+                &run_c.run_key,
+                &[ScheduleRunState::SessionPrepared],
+                ScheduleRunState::Skipped,
+                &mut payload_p2,
+                Some("DISPATCH_EXPIRED"),
+                now_ms,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
+        }
+
+        // Validate target + Recheck 3 (close authorization window immediately before pointer commit).
+        if validate_local_agent_config(
+            dp_c.as_ref(),
+            &ws,
+            &rt.deps.machine_id.0,
+            &recheck_2.record.adapter_id,
+        )
+        .is_none()
+        {
+            defer_ts_owner_or_agent_unavailable(
+                &rt,
+                &run_c.run_key,
+                &[ScheduleRunState::SessionPrepared],
+                &mut payload_p2,
+                Some(prior_attempts),
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
+        }
+        if is_session_archived_or_deleted(&rt, &ws, &target_session_id) {
+            mark_run_state(
+                &rt,
+                &run_c.run_key,
+                &[ScheduleRunState::SessionPrepared],
+                ScheduleRunState::Skipped,
+                &mut payload_p2,
+                Some("SESSION_ARCHIVED"),
+                now_ms,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
+        }
+        Ok(TsPhase2Result {
+            prepared: Some(TsPhase2Prepared {
+                target_session_id,
+                turn_id,
+                recheck_author: recheck_2.record.author_user_id.clone(),
+                prior_attempts,
+                payload: payload_p2,
+            }),
+            wake,
+        })
+    })
+    .await
+    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+    record_wake(phase2.wake);
+    let Some(TsPhase2Prepared {
+        target_session_id,
+        turn_id,
+        recheck_author,
+        prior_attempts,
+        payload: payload_after_p2,
+    }) = phase2.prepared
+    else {
+        return Ok(());
+    };
+    *payload = payload_after_p2;
+
+    if is_connected
+        && !verify_connected_schedule_member_access(runtime, workspace_id, &recheck_author).await
+    {
+        let rt = runtime.clone();
+        let run_key = run.run_key.clone();
+        let mut payload_defer = payload.clone();
+        let wake = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
+            let mut wake = None;
+            defer_ts_owner_or_agent_unavailable(
+                &rt,
+                &run_key,
+                &[ScheduleRunState::SessionPrepared],
+                &mut payload_defer,
+                Some(prior_attempts),
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            Ok(wake)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        record_wake(wake);
+        return Ok(());
+    }
+
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    let dp_disp = Arc::clone(&dp);
+    let sid_disp = target_session_id.clone();
+    let tid_disp = turn_id.clone();
+    let run_c = run.clone();
+    let mut payload_p3 = payload.clone();
+    let dispatched = tokio::task::spawn_blocking(move || -> PortResult<bool> {
+        let recheck_3 = rt
+            .deps
+            .schedule_repo
+            .get_ts_executable_schedule(&ws, &run_c.schedule_id)?;
         match evaluate_ts_run_live_gate(
-            runtime,
-            workspace_id,
-            &run.schedule_id,
-            post_auth_raw.as_ref(),
+            &rt,
+            &ws,
+            &run_c.schedule_id,
+            recheck_3.as_ref(),
             &expected_act,
             &expected_fp,
         ) {
             TsLiveGateVerdict::Authorized { .. } => {}
-            TsLiveGateVerdict::PreserveLedger => return Ok(()),
+            TsLiveGateVerdict::PreserveLedger => return Ok(false),
             TsLiveGateVerdict::Mismatch => {
                 handle_ts_live_gate_miss(
-                    runtime,
-                    workspace_id,
-                    run,
-                    post_auth_raw.as_ref(),
+                    &rt,
+                    &ws,
+                    &run_c,
+                    recheck_3.as_ref(),
                     &expected_act,
                     &expected_fp,
                     expected_def_updated_at,
-                    pre_dispatch_states,
-                    payload,
+                    &[ScheduleRunState::SessionPrepared],
+                    &mut payload_p3,
                     now_ms,
                 )?;
-                return Ok(());
+                return Ok(false);
             }
         }
-    }
-    let Some((cfg, agent_prompt)) = validate_local_agent_config(
-        dp.as_ref(),
-        workspace_id,
-        &runtime.deps.machine_id.0,
-        &initial_sched.record.adapter_id,
-    ) else {
-        return defer_ts_owner_or_agent_unavailable(
-            runtime,
-            &run.run_key,
-            pre_dispatch_states,
-            payload,
-            None,
-            now_ms,
-            record_wake,
-        );
-    };
 
-    let ids = schedule_run_ids(
-        &run.run_key,
-        &initial_sched.record.schedule_id,
-        &KernelScheduleDestination::NewSession,
-    );
-    let target_session_id = SessionId(ids.session_id.clone());
-    let turn_id = TurnId(ids.user_turn_id.clone());
-    let source_entry_id = ids.source_entry_id.clone();
-    let scheduled_for = payload
-        .get("scheduledFor")
-        .and_then(Value::as_i64)
-        .unwrap_or(run.planned_at);
-
-    if is_session_archived_or_deleted(runtime, workspace_id, &target_session_id) {
-        mark_run_state(
-            runtime,
-            &run.run_key,
-            pre_dispatch_states,
-            ScheduleRunState::Skipped,
-            payload,
-            Some("SESSION_ARCHIVED"),
-            now_ms,
-        )?;
-        return Ok(());
-    }
-
-    let prior_attempts = payload.get("attempts").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let attempts = if matches!(
-        run.state,
-        ScheduleRunState::Pending | ScheduleRunState::RetryWait
-    ) {
-        prior_attempts.saturating_add(1)
-    } else {
-        prior_attempts.max(1)
-    };
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("attempts".to_string(), json!(attempts));
-        obj.insert("sessionId".to_string(), json!(target_session_id.0));
-        obj.insert("userTurnId".to_string(), json!(turn_id.0));
-        obj.insert("sourceEntryId".to_string(), json!(source_entry_id));
-        obj.entry("definition")
-            .or_insert_with(|| initial_sched.raw_definition.clone());
-        obj.entry("prompt")
-            .or_insert_with(|| json!(initial_sched.record.prompt_text));
-        obj.remove("retryAt");
-        obj.remove("errorCode");
-    }
-
-    if run.state != ScheduleRunState::SessionPrepared {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "state".to_string(),
-                Value::String(ScheduleRunState::Claimed.as_wire_str().to_string()),
-            );
-            obj.insert("updatedAt".to_string(), json!(now_ms));
-        }
-        if runtime
-            .deps
-            .schedule_ledger
-            .transition_run(
-                &run.run_key,
-                &[
-                    ScheduleRunState::Pending,
-                    ScheduleRunState::RetryWait,
-                    ScheduleRunState::Claimed,
-                ],
-                ScheduleRunState::Claimed,
-                &payload.to_string(),
-            )
-            .is_err()
-        {
-            return Ok(());
-        }
-    }
-
-    if payload.get("prepared").is_none() {
-        let prepared = build_prepared_session_input_json(PreparedSessionInputSpec {
-            ts_sched: initial_sched,
-            local_uid: &local_uid,
-            machine_id: &runtime.deps.machine_id.0,
-            cfg: &cfg,
-            agent_prompt: agent_prompt.as_deref(),
-            session_id: &target_session_id.0,
-            user_turn_id: &turn_id.0,
-            source_entry_id: &source_entry_id,
-            scheduled_for,
-            planned_at: run.planned_at,
-            now_ms,
-        });
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("prepared".to_string(), prepared);
-            obj.insert("updatedAt".to_string(), json!(now_ms));
-        }
-        let allowed_for_prepared = if run.state == ScheduleRunState::SessionPrepared {
-            &[ScheduleRunState::SessionPrepared][..]
-        } else {
-            &[ScheduleRunState::Claimed][..]
-        };
-        if runtime
-            .deps
-            .schedule_ledger
-            .transition_run(
-                &run.run_key,
-                allowed_for_prepared,
-                if run.state == ScheduleRunState::SessionPrepared {
-                    ScheduleRunState::SessionPrepared
-                } else {
-                    ScheduleRunState::Claimed
-                },
-                &payload.to_string(),
-            )
-            .is_err()
-        {
-            return Ok(());
-        }
-    }
-
-    let prepared_val = payload
-        .get("prepared")
-        .cloned()
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing prepared payload"))?;
-    let dp_mat = Arc::clone(&dp);
-    let ws_mat = workspace_id.clone();
-    tokio::task::spawn_blocking(move || {
-        materialize_prepared_session(&dp_mat, &ws_mat, &prepared_val)
-    })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-
-    if run.state != ScheduleRunState::SessionPrepared {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert(
-                "state".to_string(),
-                Value::String(ScheduleRunState::SessionPrepared.as_wire_str().to_string()),
-            );
-            obj.insert("updatedAt".to_string(), json!(now_ms));
-        }
-        if runtime
-            .deps
-            .schedule_ledger
-            .transition_run(
-                &run.run_key,
-                &[ScheduleRunState::Claimed, ScheduleRunState::SessionPrepared],
-                ScheduleRunState::SessionPrepared,
-                &payload.to_string(),
-            )
-            .is_err()
-        {
-            return Ok(());
-        }
-    }
-
-    // Recheck 2 (after materialize): re-read registry + document + origin/sync gate.
-    let recheck_2_raw = runtime
-        .deps
-        .schedule_repo
-        .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
-    let recheck_2 = match evaluate_ts_run_live_gate(
-        runtime,
-        workspace_id,
-        &run.schedule_id,
-        recheck_2_raw.as_ref(),
-        &expected_act,
-        &expected_fp,
-    ) {
-        TsLiveGateVerdict::Authorized { .. } => match recheck_2_raw.as_ref() {
-            Some(sched) => sched,
-            None => return Ok(()),
-        },
-        TsLiveGateVerdict::PreserveLedger => return Ok(()),
-        TsLiveGateVerdict::Mismatch => {
-            handle_ts_live_gate_miss(
-                runtime,
-                workspace_id,
-                run,
-                recheck_2_raw.as_ref(),
-                &expected_act,
-                &expected_fp,
-                expected_def_updated_at,
-                &[ScheduleRunState::SessionPrepared],
-                payload,
-                now_ms,
-            )?;
-            return Ok(());
-        }
-    };
-    if now_ms.saturating_sub(run.planned_at) >= recheck_2.record.retry_policy.dispatch_max_age_ms {
-        mark_run_state(
-            runtime,
-            &run.run_key,
-            &[ScheduleRunState::SessionPrepared],
-            ScheduleRunState::Skipped,
-            payload,
-            Some("DISPATCH_EXPIRED"),
-            now_ms,
-        )?;
-        return Ok(());
-    }
-
-    // Validate target + Recheck 3 (close authorization window immediately before pointer commit).
-    if validate_local_agent_config(
-        dp.as_ref(),
-        workspace_id,
-        &runtime.deps.machine_id.0,
-        &recheck_2.record.adapter_id,
-    )
-    .is_none()
-    {
-        return defer_ts_owner_or_agent_unavailable(
-            runtime,
-            &run.run_key,
-            &[ScheduleRunState::SessionPrepared],
-            payload,
-            Some(prior_attempts),
-            now_ms,
-            record_wake,
-        );
-    }
-    if is_session_archived_or_deleted(runtime, workspace_id, &target_session_id) {
-        mark_run_state(
-            runtime,
-            &run.run_key,
-            &[ScheduleRunState::SessionPrepared],
-            ScheduleRunState::Skipped,
-            payload,
-            Some("SESSION_ARCHIVED"),
-            now_ms,
-        )?;
-        return Ok(());
-    }
-    if is_connected
-        && !verify_connected_schedule_member_access(
-            runtime,
-            workspace_id,
-            &recheck_2.record.author_user_id,
-        )
-        .await
-    {
-        return defer_ts_owner_or_agent_unavailable(
-            runtime,
-            &run.run_key,
-            &[ScheduleRunState::SessionPrepared],
-            payload,
-            Some(prior_attempts),
-            now_ms,
-            record_wake,
-        );
-    }
-
-    let recheck_3 = runtime
-        .deps
-        .schedule_repo
-        .get_ts_executable_schedule(workspace_id, &run.schedule_id)?;
-    match evaluate_ts_run_live_gate(
-        runtime,
-        workspace_id,
-        &run.schedule_id,
-        recheck_3.as_ref(),
-        &expected_act,
-        &expected_fp,
-    ) {
-        TsLiveGateVerdict::Authorized { .. } => {}
-        TsLiveGateVerdict::PreserveLedger => return Ok(()),
-        TsLiveGateVerdict::Mismatch => {
-            handle_ts_live_gate_miss(
-                runtime,
-                workspace_id,
-                run,
-                recheck_3.as_ref(),
-                &expected_act,
-                &expected_fp,
-                expected_def_updated_at,
-                &[ScheduleRunState::SessionPrepared],
-                payload,
-                now_ms,
-            )?;
-            return Ok(());
-        }
-    }
-
-    let dp_disp = Arc::clone(&dp);
-    let ws_disp = workspace_id.clone();
-    let sid_disp = target_session_id.clone();
-    let tid_disp = turn_id.clone();
-    tokio::task::spawn_blocking(move || -> PortResult<()> {
-        if !has_loro_session_dispatch_evidence(dp_disp.as_ref(), &ws_disp, &sid_disp, &tid_disp)? {
+        if !has_loro_session_dispatch_evidence(dp_disp.as_ref(), &ws, &sid_disp, &tid_disp)? {
             let mut fields = BTreeMap::new();
             fields.insert("latestUserMsgId".to_string(), json!(tid_disp.0));
-            dp_disp.update_loro_session_meta_fields(&ws_disp, &sid_disp.0, &fields)?;
+            dp_disp.update_loro_session_meta_fields(&ws, &sid_disp.0, &fields)?;
         }
-        Ok(())
+
+        mark_run_state(
+            &rt,
+            &run_c.run_key,
+            &[ScheduleRunState::SessionPrepared],
+            ScheduleRunState::Dispatched,
+            &mut payload_p3,
+            None,
+            now_ms,
+        )?;
+        Ok(true)
     })
     .await
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-    mark_run_state(
-        runtime,
-        &run.run_key,
-        &[ScheduleRunState::SessionPrepared],
-        ScheduleRunState::Dispatched,
-        payload,
-        None,
-        now_ms,
-    )?;
+    if !dispatched {
+        return Ok(());
+    }
 
     let doc_room = DataPlaneRoom::Doc {
         doc_id: format!("session-{}", target_session_id.0),

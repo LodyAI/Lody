@@ -661,7 +661,53 @@ pub(crate) fn build_turn_settlement_hook(
     })
 }
 
+pub(crate) struct FailedOperationSettlement<'a> {
+    pub requester_session_id: &'a str,
+    pub operation_id: &'a str,
+    pub target_sid: &'a str,
+    pub user_turn_id: &'a str,
+    pub op_err: OperationItemError,
+    pub standalone: bool,
+    pub now_ms: i64,
+    pub log_label: &'static str,
+}
+
 impl DaemonRuntime {
+    pub(crate) async fn settle_failed_operation_async(
+        &self,
+        params: FailedOperationSettlement<'_>,
+    ) {
+        let deps = Arc::clone(&self.deps);
+        let req_sid = params.requester_session_id.to_string();
+        let op_id = params.operation_id.to_string();
+        let tgt = params.target_sid.to_string();
+        let tid = params.user_turn_id.to_string();
+        let op_err = params.op_err;
+        let standalone = params.standalone;
+        let now_ms = params.now_ms;
+        let log_label = params.log_label;
+        if let Some(res) = tokio::task::spawn_blocking(move || {
+            deps.inbox.settle_operation_direct(
+                &req_sid,
+                &op_id,
+                OperationItemStatus::Failed,
+                Some(&tgt),
+                Some(&tid),
+                None,
+                None,
+                Some(&op_err),
+                standalone,
+                false,
+                now_ms,
+            )
+        })
+        .await
+        .warn_on_err("mcp_orchestration.settle_failed_join")
+        {
+            res.log_warn_if_err(log_label);
+        }
+    }
+
     pub(crate) async fn acquire_mcp_op_lock(
         &self,
         requester_session_id: &str,
@@ -1079,10 +1125,16 @@ impl DaemonRuntime {
         };
 
         let mut deferred_retry_mismatch = false;
-        let precheck_op = match self
-            .deps
-            .inbox
-            .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
+        let deps_pre = Arc::clone(&self.deps);
+        let req_sid_pre = req.invoking_session_id.0.clone();
+        let op_id_pre = operation_id.clone();
+        let precheck_op = match tokio::task::spawn_blocking(move || {
+            deps_pre
+                .inbox
+                .get_operation_for_requester(&req_sid_pre, &op_id_pre)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
         {
             Ok(found) => found,
             Err(err) => {
@@ -1481,7 +1533,14 @@ impl DaemonRuntime {
             .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
             .await;
 
-        let existing_or_created = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
+        let deps_acc = Arc::clone(&self.deps);
+        let accept_req_c = accept_req.clone();
+        let accept_outcome = tokio::task::spawn_blocking(move || {
+            deps_acc.inbox.accept_or_match_operation(&accept_req_c)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        let existing_or_created = match accept_outcome {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
                 if !lody_ports::operation_retry_identity_matches(
@@ -1675,22 +1734,19 @@ impl DaemonRuntime {
                 message: err.message().to_string(),
                 retryable: false,
             };
-            self.deps
-                .inbox
-                .settle_operation_direct(
-                    &req.invoking_session_id.0,
-                    &operation_id,
-                    OperationItemStatus::Failed,
-                    Some(&target_sid),
-                    Some(&user_turn_id),
-                    None,
-                    None,
-                    Some(&op_err),
+            self.settle_failed_operation_async(
+                crate::mcp_session_orchestration::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
                     standalone,
-                    false,
-                    self.deps.clock.now_epoch_ms().as_i64(),
-                )
-                .log_warn_if_err("mcp_orchestration.fail_create_materialize");
+                    now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                    log_label: "mcp_orchestration.fail_create_materialize",
+                },
+            )
+            .await;
             return Ok(AppResponse::McpOrchestration(
                 McpOrchestrationOutcome::Error {
                     error: map_port_err(err),
@@ -1712,22 +1768,19 @@ impl DaemonRuntime {
                     message: "Loro session runner is not running on this daemon".to_string(),
                     retryable: true,
                 };
-                self.deps
-                    .inbox
-                    .settle_operation_direct(
-                        &req.invoking_session_id.0,
-                        &operation_id,
-                        OperationItemStatus::Failed,
-                        Some(&target_sid),
-                        Some(&user_turn_id),
-                        None,
-                        None,
-                        Some(&op_err),
+                self.settle_failed_operation_async(
+                    crate::mcp_session_orchestration::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
                         standalone,
-                        false,
-                        self.deps.clock.now_epoch_ms().as_i64(),
-                    )
-                    .log_warn_if_err("mcp_orchestration.fail_no_runner");
+                        now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                        log_label: "mcp_orchestration.fail_no_runner",
+                    },
+                )
+                .await;
                 return Ok(err_resp(
                     "UNAVAILABLE",
                     "Loro session runner is not running on this daemon",
@@ -1912,10 +1965,16 @@ impl DaemonRuntime {
             ));
         }
 
-        let precheck_op = match self
-            .deps
-            .inbox
-            .get_operation_for_requester(&req.invoking_session_id.0, &operation_id)
+        let deps_pre = Arc::clone(&self.deps);
+        let req_sid_pre = req.invoking_session_id.0.clone();
+        let op_id_pre = operation_id.clone();
+        let precheck_op = match tokio::task::spawn_blocking(move || {
+            deps_pre
+                .inbox
+                .get_operation_for_requester(&req_sid_pre, &op_id_pre)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
         {
             Ok(found) => found,
             Err(err) => {
@@ -2189,7 +2248,14 @@ impl DaemonRuntime {
             .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
             .await;
 
-        let op_record = match self.deps.inbox.accept_or_match_operation(&accept_req)? {
+        let deps_acc = Arc::clone(&self.deps);
+        let accept_req_c = accept_req.clone();
+        let accept_outcome = tokio::task::spawn_blocking(move || {
+            deps_acc.inbox.accept_or_match_operation(&accept_req_c)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        let op_record = match accept_outcome {
             AcceptOperationOutcome::Created(op) => op,
             AcceptOperationOutcome::MatchedExisting(op) => {
                 if !lody_ports::operation_retry_identity_matches(
@@ -2442,22 +2508,19 @@ impl DaemonRuntime {
                 message: "Steer delivery outcome is unknown; refusing automatic replay".to_string(),
                 retryable: false,
             };
-            self.deps
-                .inbox
-                .settle_operation_direct(
-                    &req.invoking_session_id.0,
-                    &operation_id,
-                    OperationItemStatus::Failed,
-                    Some(&target_sid),
-                    Some(&user_turn_id),
-                    None,
-                    None,
-                    Some(&op_err),
-                    false,
-                    false,
-                    self.deps.clock.now_epoch_ms().as_i64(),
-                )
-                .log_warn_if_err("mcp_orchestration.fail_steer_unknown_retry");
+            self.settle_failed_operation_async(
+                crate::mcp_session_orchestration::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
+                    standalone: false,
+                    now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                    log_label: "mcp_orchestration.fail_steer_unknown_retry",
+                },
+            )
+            .await;
             return Ok(err_resp(
                 "STEER_DELIVERY_UNKNOWN",
                 "Steer delivery outcome is unknown; refusing automatic replay",
@@ -2513,22 +2576,19 @@ impl DaemonRuntime {
                     message: err.message().to_string(),
                     retryable: true,
                 };
-                self.deps
-                    .inbox
-                    .settle_operation_direct(
-                        &req.invoking_session_id.0,
-                        &operation_id,
-                        OperationItemStatus::Failed,
-                        Some(&target_sid),
-                        Some(&user_turn_id),
-                        None,
-                        None,
-                        Some(&op_err),
-                        false,
-                        false,
+                self.settle_failed_operation_async(
+                    crate::mcp_session_orchestration::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
                         now_ms,
-                    )
-                    .log_warn_if_err("mcp_orchestration.fail_steer_write");
+                        log_label: "mcp_orchestration.fail_steer_write",
+                    },
+                )
+                .await;
                 return Ok(AppResponse::McpOrchestration(
                     McpOrchestrationOutcome::Error {
                         error: map_port_err(err),
@@ -2658,22 +2718,19 @@ impl DaemonRuntime {
                         .to_string(),
                     retryable: false,
                 };
-                self.deps
-                    .inbox
-                    .settle_operation_direct(
-                        &req.invoking_session_id.0,
-                        &operation_id,
-                        OperationItemStatus::Failed,
-                        Some(&target_sid),
-                        Some(&user_turn_id),
-                        None,
-                        None,
-                        Some(&op_err),
-                        false,
-                        false,
-                        self.deps.clock.now_epoch_ms().as_i64(),
-                    )
-                    .log_warn_if_err("mcp_orchestration.fail_steer_unknown");
+                self.settle_failed_operation_async(
+                    crate::mcp_session_orchestration::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
+                        now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                        log_label: "mcp_orchestration.fail_steer_unknown",
+                    },
+                )
+                .await;
                 return Ok(err_resp(
                     "STEER_DELIVERY_UNKNOWN",
                     "Steer delivery outcome is unknown; refusing automatic replay",
@@ -2715,22 +2772,19 @@ impl DaemonRuntime {
                     message: err.message().to_string(),
                     retryable: true,
                 };
-                self.deps
-                    .inbox
-                    .settle_operation_direct(
-                        &req.invoking_session_id.0,
-                        &operation_id,
-                        OperationItemStatus::Failed,
-                        Some(&target_sid),
-                        Some(&user_turn_id),
-                        None,
-                        None,
-                        Some(&op_err),
-                        false,
-                        false,
+                self.settle_failed_operation_async(
+                    crate::mcp_session_orchestration::FailedOperationSettlement {
+                        requester_session_id: &req.invoking_session_id.0,
+                        operation_id: &operation_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        op_err,
+                        standalone: false,
                         now_ms,
-                    )
-                    .log_warn_if_err("mcp_orchestration.fail_chat_write");
+                        log_label: "mcp_orchestration.fail_chat_write",
+                    },
+                )
+                .await;
                 return Ok(AppResponse::McpOrchestration(
                     McpOrchestrationOutcome::Error {
                         error: map_port_err(err),

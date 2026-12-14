@@ -639,21 +639,78 @@ impl SessionActor {
         self.active_turn.lock().as_ref().is_some_and(|b| b.dirty)
     }
 
-    fn flush_active_turn(&mut self) -> bool {
+    async fn flush_active_turn(&mut self) -> bool {
+        self.flush_active_turn_and_settle(None, "").await
+    }
+
+    async fn flush_active_turn_and_settle(
+        &mut self,
+        extra_turn_id: Option<&str>,
+        extra_op_label: &'static str,
+    ) -> bool {
         if self.terminal_flush_attempted {
-            return !self.has_dirty_turn();
+            let clean = !self.has_dirty_turn();
+            if clean && let Some(tid) = extra_turn_id {
+                let deps = Arc::clone(&self.deps);
+                let ws = self.opts.workspace_id.clone();
+                let sid = self.opts.session_id.clone();
+                let tid = tid.to_string();
+                if let Some(res) = tokio::task::spawn_blocking(move || {
+                    deps.inbox.update_submission_stage(
+                        &ws,
+                        &sid,
+                        &TurnId(tid),
+                        SubmissionStage::Settled,
+                    )
+                })
+                .await
+                .warn_on_err("actor.mark_settled_join")
+                {
+                    res.log_warn_if_err(extra_op_label);
+                }
+            }
+            return clean;
         }
-        let flushed = self.history_sink.flush_sync();
-        if flushed && let Some(turn_id) = self.pending_settlement_turn_id.take() {
-            self.deps
-                .inbox
-                .update_submission_stage(
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    &TurnId(turn_id),
-                    SubmissionStage::Settled,
-                )
-                .log_warn_if_err("actor.mark_settled_deferred");
+        let sink = Arc::clone(&self.history_sink);
+        let deps = Arc::clone(&self.deps);
+        let ws = self.opts.workspace_id.clone();
+        let sid = self.opts.session_id.clone();
+        let pending_turn_id = self.pending_settlement_turn_id.clone();
+        let extra_tid = extra_turn_id.map(ToOwned::to_owned);
+        let (flushed, settled_deferred) = tokio::task::spawn_blocking(move || {
+            let flushed = sink.flush_sync();
+            let mut settled_deferred = false;
+            if flushed {
+                if let Some(turn_id) = pending_turn_id {
+                    deps.inbox
+                        .update_submission_stage(
+                            &ws,
+                            &sid,
+                            &TurnId(turn_id),
+                            SubmissionStage::Settled,
+                        )
+                        .log_warn_if_err("actor.mark_settled_deferred");
+                    settled_deferred = true;
+                }
+                if let Some(turn_id) = extra_tid {
+                    deps.inbox
+                        .update_submission_stage(
+                            &ws,
+                            &sid,
+                            &TurnId(turn_id),
+                            SubmissionStage::Settled,
+                        )
+                        .log_warn_if_err(extra_op_label);
+                }
+            }
+            (flushed, settled_deferred)
+        })
+        .await
+        .warn_on_err("actor.flush_active_turn_join")
+        .unwrap_or((false, false));
+
+        if settled_deferred {
+            self.pending_settlement_turn_id = None;
             self.event_tx
                 .try_send(ActorEvent::WakeInbox)
                 .log_trace_if_err("actor.wake_inbox_after_deferred_flush");
@@ -667,15 +724,22 @@ impl SessionActor {
         match self.history_sink.flush_with_budget(budget).await {
             BoundedFlushOutcome::Clean | BoundedFlushOutcome::Flushed => {
                 if let Some(turn_id) = self.pending_settlement_turn_id.take() {
-                    self.deps
-                        .inbox
-                        .update_submission_stage(
-                            &self.opts.workspace_id,
-                            &self.opts.session_id,
+                    let deps = Arc::clone(&self.deps);
+                    let ws = self.opts.workspace_id.clone();
+                    let sid = self.opts.session_id.clone();
+                    if let Some(res) = tokio::task::spawn_blocking(move || {
+                        deps.inbox.update_submission_stage(
+                            &ws,
+                            &sid,
                             &TurnId(turn_id),
                             SubmissionStage::Settled,
                         )
-                        .log_warn_if_err("actor.mark_settled_shutdown");
+                    })
+                    .await
+                    .warn_on_err("actor.mark_settled_shutdown_join")
+                    {
+                        res.log_warn_if_err("actor.mark_settled_shutdown");
+                    }
                 }
                 true
             }
@@ -826,7 +890,7 @@ impl SessionActor {
                     }
                 }
                 _ = flush_interval.tick(), if dirty => {
-                    self.flush_active_turn();
+                    self.flush_active_turn().await;
                 }
                 _ = presence_interval.tick(), if late_timer => {
                     self.process_event_loop(KernelEvent::AdvanceClock {
@@ -841,7 +905,7 @@ impl SessionActor {
                 break;
             }
         }
-        self.flush_active_turn();
+        self.flush_active_turn().await;
         self.cleanup_resources().await;
         if self.state.is_archived() {
             self.notify_acp_session_archived().await;
@@ -1022,17 +1086,13 @@ impl SessionActor {
                             buf.mark_dirty();
                         }
                     }
-                    if self.flush_active_turn() {
-                        self.deps
-                            .inbox
-                            .update_submission_stage(
-                                &self.opts.workspace_id,
-                                &self.opts.session_id,
-                                &TurnId(old_turn_id.clone()),
-                                SubmissionStage::Settled,
-                            )
-                            .log_warn_if_err("actor.steer_settle_replaced_turn");
-                    } else {
+                    if !self
+                        .flush_active_turn_and_settle(
+                            Some(old_turn_id),
+                            "actor.steer_settle_replaced_turn",
+                        )
+                        .await
+                    {
                         lody_telemetry::tracing::error!(
                             workspace_id = %self.opts.workspace_id.0,
                             session_id = %self.opts.session_id.0,
@@ -1049,17 +1109,8 @@ impl SessionActor {
                 .await;
 
                 if let Some((_, replacement)) = applied_steer
-                    && self.admit_turn_record(&replacement)
+                    && self.admit_turn_record_with_stage(&replacement, true).await
                 {
-                    self.deps
-                        .inbox
-                        .update_submission_stage(
-                            &self.opts.workspace_id,
-                            &self.opts.session_id,
-                            &TurnId(replacement.turn_id.clone()),
-                            SubmissionStage::Submitted,
-                        )
-                        .log_warn_if_err("actor.steer_mark_submitted");
                     self.process_event_loop(KernelEvent::UserTurnBecameDurable {
                         turn_id: replacement.turn_id,
                     })
@@ -1076,10 +1127,13 @@ impl SessionActor {
     }
 
     async fn maybe_claim_from_durable_inbox(&mut self) {
-        if let Ok(ended_claims) = self
-            .deps
-            .inbox
-            .find_ended_active_claims(&self.opts.workspace_id, &self.opts.session_id)
+        let deps = Arc::clone(&self.deps);
+        let ws = self.opts.workspace_id.clone();
+        let sid = self.opts.session_id.clone();
+        if let Some(Ok(ended_claims)) =
+            tokio::task::spawn_blocking(move || deps.inbox.find_ended_active_claims(&ws, &sid))
+                .await
+                .warn_on_err("actor.find_ended_active_claims_join")
         {
             for tid in ended_claims {
                 self.process_event_loop(KernelEvent::ReconcileEndedInboxClaim { turn_id: tid.0 })
@@ -1090,86 +1144,110 @@ impl SessionActor {
         if !matches!(self.state.phase, SessionPhase::Idle { .. }) {
             return;
         }
-        if self.has_dirty_turn() && !self.flush_active_turn() {
+        if self.has_dirty_turn() && !self.flush_active_turn().await {
             return;
         }
-        if self
-            .deps
-            .engine
-            .read_session_meta(&self.opts.workspace_id, &self.opts.session_id)
-            .ok()
-            .flatten()
-            .is_some_and(|m| m.deleted || m.status == lody_ports::SessionRunStatus::Archived)
-        {
-            self.process_event_loop(KernelEvent::ArchiveRequested).await;
-            return;
+        enum ClaimStepOutcome {
+            Archived,
+            Empty,
+            Claimed {
+                admitted: Box<AdmittedTurnInput>,
+                became_durable: bool,
+            },
         }
-        let Ok(Some(admitted)) = self
-            .deps
-            .inbox
-            .claim_next_runnable(&self.opts.workspace_id, &self.opts.session_id)
-        else {
-            return;
-        };
-
-        if let Some(custom) = admitted.custom_acp.clone() {
-            self.opts.custom_acp = Some(custom);
-        }
-
-        self.turn_cancel = CancellationToken::new();
-        let claimed_record = HistoryTurnRecord {
-            turn_id: admitted.turn_id.clone(),
-            author_user_id: Some(admitted.verified_requester.clone()),
-            user_prompt: admitted.prompt_text.clone(),
-            assistant_blocks: Vec::new(),
-            outcome: None,
-        };
-        {
-            let mut guard = self.active_turn.lock();
-            *guard = Some(BufferedPortTurn::new(claimed_record.clone()));
-        }
-
-        let became_durable = match self.deps.history.is_user_turn_durable(
-            &self.opts.workspace_id,
-            &self.opts.session_id,
-            &admitted.turn_id,
-        ) {
-            Ok(true) => true,
-            Ok(false) => {
-                match self.deps.history.upsert_turn_record(
-                    &self.opts.workspace_id,
-                    &self.opts.session_id,
-                    &claimed_record,
-                ) {
-                    Ok(()) => true,
+        let deps = Arc::clone(&self.deps);
+        let ws = self.opts.workspace_id.clone();
+        let sid = self.opts.session_id.clone();
+        let active_turn = Arc::clone(&self.active_turn);
+        let Some(outcome) = tokio::task::spawn_blocking(move || {
+            if deps
+                .engine
+                .read_session_meta(&ws, &sid)
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.deleted || m.status == lody_ports::SessionRunStatus::Archived)
+            {
+                return ClaimStepOutcome::Archived;
+            }
+            let Ok(Some(admitted)) = deps.inbox.claim_next_runnable(&ws, &sid) else {
+                return ClaimStepOutcome::Empty;
+            };
+            let claimed_record = HistoryTurnRecord {
+                turn_id: admitted.turn_id.clone(),
+                author_user_id: Some(admitted.verified_requester.clone()),
+                user_prompt: admitted.prompt_text.clone(),
+                assistant_blocks: Vec::new(),
+                outcome: None,
+            };
+            {
+                let mut guard = active_turn.lock();
+                *guard = Some(BufferedPortTurn::new(claimed_record.clone()));
+            }
+            let became_durable =
+                match deps
+                    .history
+                    .is_user_turn_durable(&ws, &sid, &admitted.turn_id)
+                {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        match deps.history.upsert_turn_record(&ws, &sid, &claimed_record) {
+                            Ok(()) => true,
+                            Err(err) => {
+                                lody_telemetry::tracing::warn!(
+                                    workspace_id = %ws.0,
+                                    session_id = %sid.0,
+                                    turn_id = %admitted.turn_id.0,
+                                    error = %err,
+                                    "actor.claim_upsert_turn_record"
+                                );
+                                false
+                            }
+                        }
+                    }
                     Err(err) => {
                         lody_telemetry::tracing::warn!(
-                            workspace_id = %self.opts.workspace_id.0,
-                            session_id = %self.opts.session_id.0,
+                            workspace_id = %ws.0,
+                            session_id = %sid.0,
                             turn_id = %admitted.turn_id.0,
                             error = %err,
-                            "actor.claim_upsert_turn_record"
+                            "actor.check_turn_durable"
                         );
                         false
                     }
-                }
+                };
+            ClaimStepOutcome::Claimed {
+                admitted: Box::new(admitted),
+                became_durable,
             }
-            Err(err) => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %self.opts.workspace_id.0,
-                    session_id = %self.opts.session_id.0,
-                    turn_id = %admitted.turn_id.0,
-                    error = %err,
-                    "actor.check_turn_durable"
-                );
-                false
+        })
+        .await
+        .warn_on_err("actor.claim_next_runnable_join") else {
+            return;
+        };
+
+        let admitted = match outcome {
+            ClaimStepOutcome::Archived => {
+                self.process_event_loop(KernelEvent::ArchiveRequested).await;
+                return;
+            }
+            ClaimStepOutcome::Empty => return,
+            ClaimStepOutcome::Claimed {
+                admitted,
+                became_durable,
+            } => {
+                let admitted = *admitted;
+                self.turn_cancel = CancellationToken::new();
+                if let Some(custom) = admitted.custom_acp.clone() {
+                    self.opts.custom_acp = Some(custom);
+                }
+                if became_durable {
+                    self.state
+                        .durable_user_turn_ids
+                        .insert(admitted.turn_id.0.clone());
+                }
+                admitted
             }
         };
-        if became_durable {
-            self.state
-                .durable_user_turn_ids
-                .insert(admitted.turn_id.0.clone());
-        }
 
         let source = match admitted.category {
             InboxCategory::Human => TurnSourceKind::Human,
@@ -1289,14 +1367,17 @@ impl SessionActor {
                                 if turn_id_matches_target(&r.invocation.turn_id, req_tid)
                             ) {
                             self.state.inbox.paused = true;
-                            self.deps
-                                .inbox
-                                .set_inbox_paused(
-                                    &self.opts.workspace_id,
-                                    &self.opts.session_id,
-                                    true,
-                                )
-                                .log_warn_if_err("actor.set_inbox_paused");
+                            let deps = Arc::clone(&self.deps);
+                            let ws = self.opts.workspace_id.clone();
+                            let sid = self.opts.session_id.clone();
+                            if let Some(res) = tokio::task::spawn_blocking(move || {
+                                deps.inbox.set_inbox_paused(&ws, &sid, true)
+                            })
+                            .await
+                            .warn_on_err("actor.set_inbox_paused_join")
+                            {
+                                res.log_warn_if_err("actor.set_inbox_paused");
+                            }
                             true
                         } else {
                             false
@@ -1318,10 +1399,17 @@ impl SessionActor {
                     self.abort_pending_prepare();
                 }
                 if pause_inbox && !self.state.is_archived() {
-                    self.deps
-                        .inbox
-                        .set_inbox_paused(&self.opts.workspace_id, &self.opts.session_id, true)
-                        .log_warn_if_err("actor.set_inbox_paused");
+                    let deps = Arc::clone(&self.deps);
+                    let ws = self.opts.workspace_id.clone();
+                    let sid = self.opts.session_id.clone();
+                    if let Some(res) = tokio::task::spawn_blocking(move || {
+                        deps.inbox.set_inbox_paused(&ws, &sid, true)
+                    })
+                    .await
+                    .warn_on_err("actor.set_inbox_paused_join")
+                    {
+                        res.log_warn_if_err("actor.set_inbox_paused");
+                    }
                 }
                 self.process_event_loop(KernelEvent::CancelRequested {
                     target_turn_id,
@@ -1329,7 +1417,7 @@ impl SessionActor {
                     marker,
                 })
                 .await;
-                self.flush_active_turn();
+                self.flush_active_turn().await;
                 let outcome = CancelOutcome {
                     applied: should_interrupt,
                     paused_inbox: pause_inbox && !self.state.is_archived(),
@@ -1388,7 +1476,7 @@ impl SessionActor {
                 self.turn_cancel.cancel();
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ArchiveRequested).await;
-                self.flush_active_turn();
+                self.flush_active_turn().await;
                 self.cleanup_resources().await;
                 self.notify_acp_session_archived().await;
                 // Preserve worktree, ignored files, and session branch across archive (deferred
@@ -1618,7 +1706,7 @@ impl SessionActor {
                     .as_ref()
                     .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
                 if !matches_active {
-                    let _admitted = self.admit_turn_record(invocation);
+                    let _admitted = self.admit_turn_record(invocation).await;
                 }
             }
 
@@ -1646,7 +1734,7 @@ impl SessionActor {
                     .is_some_and(|b| b.record.turn_id.0 == invocation.turn_id);
                 if !matches_active {
                     let inv = invocation.clone();
-                    let _admitted = self.admit_turn_record(&inv);
+                    let _admitted = self.admit_turn_record(&inv).await;
                 }
             }
 
@@ -1656,7 +1744,15 @@ impl SessionActor {
         }
     }
 
-    fn admit_turn_record(&mut self, invocation: &FrozenTurnInvocation) -> bool {
+    async fn admit_turn_record(&mut self, invocation: &FrozenTurnInvocation) -> bool {
+        self.admit_turn_record_with_stage(invocation, false).await
+    }
+
+    async fn admit_turn_record_with_stage(
+        &mut self,
+        invocation: &FrozenTurnInvocation,
+        mark_submitted: bool,
+    ) -> bool {
         if !matches!(self.state.phase, SessionPhase::Running(_)) {
             self.turn_cancel = CancellationToken::new();
         }
@@ -1666,22 +1762,19 @@ impl SessionActor {
             TurnSourceKind::HostAutomation => InboxCategory::Automation,
             _ => InboxCategory::Human,
         };
-        self.deps
-            .inbox
-            .admit_turn(&AdmittedTurnInput {
-                mcp_server_ids: Vec::new(),
-                workspace_id: self.opts.workspace_id.clone(),
-                session_id: self.opts.session_id.clone(),
-                turn_id: TurnId(invocation.turn_id.clone()),
-                category: cat,
-                verified_requester: UserId(invocation.requester_user_id.clone()),
-                prompt_text: invocation.prompt_text.clone(),
-                adapter_id: invocation.adapter_id.clone(),
-                custom_acp: self.opts.custom_acp.clone(),
-                signed_intent_verified: invocation.signed_intent_verified,
-                signature_hex: None,
-            })
-            .log_warn_if_err("actor.admit_turn");
+        let admitted = AdmittedTurnInput {
+            mcp_server_ids: Vec::new(),
+            workspace_id: self.opts.workspace_id.clone(),
+            session_id: self.opts.session_id.clone(),
+            turn_id: TurnId(invocation.turn_id.clone()),
+            category: cat,
+            verified_requester: UserId(invocation.requester_user_id.clone()),
+            prompt_text: invocation.prompt_text.clone(),
+            adapter_id: invocation.adapter_id.clone(),
+            custom_acp: self.opts.custom_acp.clone(),
+            signed_intent_verified: invocation.signed_intent_verified,
+            signature_hex: None,
+        };
         let rec = HistoryTurnRecord {
             turn_id: TurnId(invocation.turn_id.clone()),
             author_user_id: Some(UserId(invocation.requester_user_id.clone())),
@@ -1689,48 +1782,104 @@ impl SessionActor {
             assistant_blocks: Vec::new(),
             outcome: None,
         };
-        if self.has_dirty_turn() && !self.flush_active_turn() {
-            if let Some(unsaved) = self.history_sink.unsaved_turn_summary() {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %self.opts.workspace_id.0,
-                    session_id = %self.opts.session_id.0,
-                    previous_turn_id = %unsaved.turn_id.0,
-                    next_turn_id = %invocation.turn_id,
-                    unflushed_bytes = unsaved.unflushed_bytes,
-                    error = unsaved.last_error.as_deref().unwrap_or("unknown"),
-                    "actor.admit_turn_record replacing active turn while previous turn remains unsaved and unsettled"
-                );
-            }
+        let deps = Arc::clone(&self.deps);
+        let sink = Arc::clone(&self.history_sink);
+        let active_turn = Arc::clone(&self.active_turn);
+        let ws = self.opts.workspace_id.clone();
+        let sid = self.opts.session_id.clone();
+        let pending_turn_id = self.pending_settlement_turn_id.clone();
+        let terminal_flush_attempted = self.terminal_flush_attempted;
+        let turn_id_str = invocation.turn_id.clone();
+
+        let Some((persisted, settled_deferred, clear_pending_settlement)) =
+            tokio::task::spawn_blocking(move || {
+                deps.inbox.admit_turn(&admitted).log_warn_if_err("actor.admit_turn");
+                let mut settled_deferred = false;
+                let mut clear_pending_settlement = false;
+                let has_dirty = active_turn.lock().as_ref().is_some_and(|b| b.dirty);
+                if has_dirty {
+                    let flushed = if terminal_flush_attempted {
+                        false
+                    } else {
+                        let ok = sink.flush_sync();
+                        if ok && let Some(prev_tid) = pending_turn_id {
+                            deps.inbox
+                                .update_submission_stage(
+                                    &ws,
+                                    &sid,
+                                    &TurnId(prev_tid),
+                                    SubmissionStage::Settled,
+                                )
+                                .log_warn_if_err("actor.mark_settled_deferred");
+                            settled_deferred = true;
+                        }
+                        ok
+                    };
+                    if !flushed {
+                        if let Some(unsaved) = sink.unsaved_turn_summary() {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %ws.0,
+                                session_id = %sid.0,
+                                previous_turn_id = %unsaved.turn_id.0,
+                                next_turn_id = %turn_id_str,
+                                unflushed_bytes = unsaved.unflushed_bytes,
+                                error = unsaved.last_error.as_deref().unwrap_or("unknown"),
+                                "actor.admit_turn_record replacing active turn while previous turn remains unsaved and unsettled"
+                            );
+                        }
+                        clear_pending_settlement = true;
+                    }
+                }
+                {
+                    let mut guard = active_turn.lock();
+                    *guard = Some(BufferedPortTurn::new(rec.clone()));
+                }
+                let persisted = match deps.history.upsert_turn_record(&ws, &sid, &rec) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %ws.0,
+                            session_id = %sid.0,
+                            turn_id = %turn_id_str,
+                            error = %err,
+                            "actor.upsert_turn_record"
+                        );
+                        matches!(
+                            deps.history.is_user_turn_durable(
+                                &ws,
+                                &sid,
+                                &TurnId(turn_id_str.clone()),
+                            ),
+                            Ok(true)
+                        )
+                    }
+                };
+                if persisted && mark_submitted {
+                    deps.inbox
+                        .update_submission_stage(
+                            &ws,
+                            &sid,
+                            &TurnId(turn_id_str),
+                            SubmissionStage::Submitted,
+                        )
+                        .log_warn_if_err("actor.steer_mark_submitted");
+                }
+                (persisted, settled_deferred, clear_pending_settlement)
+            })
+            .await
+            .warn_on_err("actor.admit_turn_record_join")
+        else {
+            return false;
+        };
+
+        if settled_deferred {
+            self.pending_settlement_turn_id = None;
+            self.event_tx
+                .try_send(ActorEvent::WakeInbox)
+                .log_trace_if_err("actor.wake_inbox_after_deferred_flush");
+        } else if clear_pending_settlement {
             self.pending_settlement_turn_id = None;
         }
-        {
-            let mut guard = self.active_turn.lock();
-            *guard = Some(BufferedPortTurn::new(rec.clone()));
-        }
-        let persisted = match self.deps.history.upsert_turn_record(
-            &self.opts.workspace_id,
-            &self.opts.session_id,
-            &rec,
-        ) {
-            Ok(()) => true,
-            Err(err) => {
-                lody_telemetry::tracing::warn!(
-                    workspace_id = %self.opts.workspace_id.0,
-                    session_id = %self.opts.session_id.0,
-                    turn_id = %invocation.turn_id,
-                    error = %err,
-                    "actor.upsert_turn_record"
-                );
-                matches!(
-                    self.deps.history.is_user_turn_durable(
-                        &self.opts.workspace_id,
-                        &self.opts.session_id,
-                        &TurnId(invocation.turn_id.clone()),
-                    ),
-                    Ok(true)
-                )
-            }
-        };
         if persisted {
             self.state
                 .durable_user_turn_ids
@@ -1933,15 +2082,19 @@ impl SessionActor {
                         turn_id: turn_id.clone(),
                     });
                 });
-                self.deps
-                    .inbox
-                    .update_submission_stage(
-                        &self.opts.workspace_id,
-                        &self.opts.session_id,
-                        &TurnId(turn_id),
-                        SubmissionStage::Submitted,
-                    )
-                    .log_warn_if_err("actor.mark_submitted");
+                let deps = Arc::clone(&self.deps);
+                let ws = self.opts.workspace_id.clone();
+                let sid = self.opts.session_id.clone();
+                let tid = TurnId(turn_id);
+                if let Some(res) = tokio::task::spawn_blocking(move || {
+                    deps.inbox
+                        .update_submission_stage(&ws, &sid, &tid, SubmissionStage::Submitted)
+                })
+                .await
+                .warn_on_err("actor.mark_submitted_join")
+                {
+                    res.log_warn_if_err("actor.mark_submitted");
+                }
                 if let Some(slot) = &self.live_agent {
                     slot.prompt_in_flight.store(true, Ordering::SeqCst);
                     if let Err(err) = slot.port.send_prompt(&prompt_text) {
@@ -2134,17 +2287,11 @@ impl SessionActor {
                 follow_ups.push_back(KernelEvent::SettlingCompleted { generation });
             }
             KernelAction::FinalizeTurn { turn_id, .. } => {
-                if self.flush_active_turn() {
+                if self
+                    .flush_active_turn_and_settle(Some(&turn_id), "actor.mark_settled")
+                    .await
+                {
                     self.pending_settlement_turn_id = None;
-                    self.deps
-                        .inbox
-                        .update_submission_stage(
-                            &self.opts.workspace_id,
-                            &self.opts.session_id,
-                            &TurnId(turn_id),
-                            SubmissionStage::Settled,
-                        )
-                        .log_warn_if_err("actor.mark_settled");
                 } else {
                     self.pending_settlement_turn_id = Some(turn_id.clone());
                     let unsaved = self.history_sink.unsaved_turn_summary();

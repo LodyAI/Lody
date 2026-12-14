@@ -652,6 +652,17 @@ impl DaemonRuntime {
         ignore_unwired(self.deps.history.erase_workspace_turns(workspace_id))
     }
 
+    async fn erase_local_workspace_stores_async(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        let rt = self.clone();
+        let ws = workspace_id.clone();
+        tokio::task::spawn_blocking(move || rt.erase_local_workspace_stores(&ws))
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+    }
+
     pub async fn detach_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -664,7 +675,8 @@ impl DaemonRuntime {
         match disposition {
             DetachDisposition::Absent => {
                 if erase_local_state {
-                    self.erase_local_workspace_stores(workspace_id)?;
+                    self.erase_local_workspace_stores_async(workspace_id)
+                        .await?;
                 }
                 Ok(0)
             }
@@ -699,7 +711,7 @@ impl DaemonRuntime {
                     .await;
 
                 let erase_res = if erase_local_state {
-                    self.erase_local_workspace_stores(workspace_id)
+                    self.erase_local_workspace_stores_async(workspace_id).await
                 } else {
                     Ok(())
                 };
@@ -887,91 +899,97 @@ impl DaemonRuntime {
                 | VerifiedPrincipal::AgentSession { .. }
                 | VerifiedPrincipal::EncryptedMember { .. }
         );
-        self.deps.inbox.admit_turn(&AdmittedTurnInput {
-            workspace_id: workspace_id.clone(),
-            session_id: session_id.clone(),
-            turn_id: turn_id.clone(),
-            category: InboxCategory::Human,
-            verified_requester: requester.clone(),
-            prompt_text: prompt.clone(),
-            adapter_id,
-            custom_acp: custom_acp.clone(),
-            mcp_server_ids,
-            signed_intent_verified,
-            signature_hex: None,
-        })?;
+        let deps = Arc::clone(&self.deps);
+        let ws_persist = workspace_id.clone();
+        let sid_persist = session_id.clone();
+        let tid_persist = turn_id.clone();
+        let requester_persist = requester.clone();
+        let custom_acp_persist = custom_acp.clone();
+        let local_project_id_persist = local_project_id.clone();
+        let explicit_base_branch_persist = explicit_base_branch.clone();
+        tokio::task::spawn_blocking(move || -> PortResult<()> {
+            deps.inbox.admit_turn(&AdmittedTurnInput {
+                workspace_id: ws_persist.clone(),
+                session_id: sid_persist.clone(),
+                turn_id: tid_persist.clone(),
+                category: InboxCategory::Human,
+                verified_requester: requester_persist.clone(),
+                prompt_text: prompt.clone(),
+                adapter_id,
+                custom_acp: custom_acp_persist,
+                mcp_server_ids,
+                signed_intent_verified,
+                signature_hex: None,
+            })?;
 
-        match self
-            .deps
-            .history
-            .is_user_turn_durable(&workspace_id, &session_id, &turn_id)
-        {
-            Ok(false) => {
-                ignore_unwired(self.deps.history.upsert_turn_record(
-                    &workspace_id,
-                    &session_id,
-                    &HistoryTurnRecord {
-                        turn_id: turn_id.clone(),
-                        author_user_id: Some(requester.clone()),
-                        user_prompt: prompt,
-                        assistant_blocks: Vec::new(),
-                        outcome: None,
-                    },
-                ))?;
-            }
-            Ok(true) => {}
-            Err(err) if err.kind == PortErrorKind::Unavailable => {}
-            Err(err) => return Err(err),
-        }
-
-        if self.deps.engine.is_connected() {
-            match self
-                .deps
-                .engine
-                .read_session_meta(&workspace_id, &session_id)
+            match deps
+                .history
+                .is_user_turn_durable(&ws_persist, &sid_persist, &tid_persist)
             {
-                Ok(Some(mut meta)) => {
-                    meta.queue_paused = false;
-                    meta.latest_user_msg_id = Some(turn_id.clone());
-                    if meta.local_project_id.is_none() {
-                        meta.local_project_id = local_project_id.clone();
-                    }
-                    if meta.base_branch.is_none() {
-                        meta.base_branch = explicit_base_branch.clone();
-                    }
-                    self.deps
-                        .engine
-                        .upsert_session_meta(&meta)
-                        .log_warn_if_err("runtime.upsert_session_meta");
+                Ok(false) => {
+                    ignore_unwired(deps.history.upsert_turn_record(
+                        &ws_persist,
+                        &sid_persist,
+                        &HistoryTurnRecord {
+                            turn_id: tid_persist.clone(),
+                            author_user_id: Some(requester_persist.clone()),
+                            user_prompt: prompt,
+                            assistant_blocks: Vec::new(),
+                            outcome: None,
+                        },
+                    ))?;
                 }
-                Ok(None) => {
-                    let root_sid = session_id.clone();
-                    self.deps
-                        .engine
-                        .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
-                            workspace_id: workspace_id.clone(),
-                            session_id: session_id.clone(),
-                            root_session_id: root_sid,
-                            owner_user_id: requester.clone(),
-                            owner_machine_id: self.deps.machine_id.clone(),
-                            deleted: false,
-                            local_project_id: local_project_id.clone(),
-                            base_branch: explicit_base_branch.clone(),
-                            title: None,
-                            status: lody_ports::SessionRunStatus::Running,
-                            queue_paused: false,
-                            queued_count: 0,
-                            agent_config_id: None,
-                            agent_config_fingerprint: None,
-                            latest_user_msg_id: Some(turn_id.clone()),
-                            last_handled_user_msg_id: None,
-                            linked_pull_requests: Vec::new(),
-                        })
-                        .log_warn_if_err("runtime.upsert_initial_session_meta");
-                }
-                Err(_) => {}
+                Ok(true) => {}
+                Err(err) if err.kind == PortErrorKind::Unavailable => {}
+                Err(err) => return Err(err),
             }
-        }
+
+            if deps.engine.is_connected() {
+                match deps.engine.read_session_meta(&ws_persist, &sid_persist) {
+                    Ok(Some(mut meta)) => {
+                        meta.queue_paused = false;
+                        meta.latest_user_msg_id = Some(tid_persist);
+                        if meta.local_project_id.is_none() {
+                            meta.local_project_id = local_project_id_persist;
+                        }
+                        if meta.base_branch.is_none() {
+                            meta.base_branch = explicit_base_branch_persist;
+                        }
+                        deps.engine
+                            .upsert_session_meta(&meta)
+                            .log_warn_if_err("runtime.upsert_session_meta");
+                    }
+                    Ok(None) => {
+                        let root_sid = sid_persist.clone();
+                        deps.engine
+                            .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
+                                workspace_id: ws_persist,
+                                session_id: sid_persist,
+                                root_session_id: root_sid,
+                                owner_user_id: requester_persist,
+                                owner_machine_id: deps.machine_id.clone(),
+                                deleted: false,
+                                local_project_id: local_project_id_persist,
+                                base_branch: explicit_base_branch_persist,
+                                title: None,
+                                status: lody_ports::SessionRunStatus::Running,
+                                queue_paused: false,
+                                queued_count: 0,
+                                agent_config_id: None,
+                                agent_config_fingerprint: None,
+                                latest_user_msg_id: Some(tid_persist),
+                                last_handled_user_msg_id: None,
+                                linked_pull_requests: Vec::new(),
+                            })
+                            .log_warn_if_err("runtime.upsert_initial_session_meta");
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
         let handle = self.ensure_session_actor(
             &workspace_id,
@@ -1002,14 +1020,15 @@ impl DaemonRuntime {
             } if !matches!(caller, VerifiedPrincipal::AgentSession { .. })
                 && (workspace_id.0.trim().is_empty() || workspace_id.0 == "*") =>
             {
-                let resolved_ws =
-                    self.resolve_session_workspace_id(&session_id)?
-                        .ok_or_else(|| {
-                            PortError::with_code(
-                                ErrorCode::SessionNotFound,
-                                format!("session '{}' not found", session_id.0),
-                            )
-                        })?;
+                let resolved_ws = self
+                    .resolve_session_workspace_id_async(&session_id)
+                    .await?
+                    .ok_or_else(|| {
+                        PortError::with_code(
+                            ErrorCode::SessionNotFound,
+                            format!("session '{}' not found", session_id.0),
+                        )
+                    })?;
                 AppCommand::ArchiveSession {
                     workspace_id: resolved_ws,
                     session_id,
@@ -1440,14 +1459,19 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
-                let wait = self.deps.automation_store.register_wait(
-                    &scope,
-                    &session_id,
-                    &principal_uid,
-                    &registration,
-                    now_ms,
-                )?;
-                let payload = self.public_wait_json(&scope, &wait)?;
+                let rt = self.clone();
+                let payload = tokio::task::spawn_blocking(move || -> PortResult<Value> {
+                    let wait = rt.deps.automation_store.register_wait(
+                        &scope,
+                        &session_id,
+                        &principal_uid,
+                        &registration,
+                        now_ms,
+                    )?;
+                    rt.public_wait_json(&scope, &wait)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 self.wake_workspace_supervisor(&workspace_id);
                 Ok(AppResponse::AutomationResult { payload })
             }
@@ -1482,14 +1506,19 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
-                let wait = self.deps.automation_store.register_run(
-                    &scope,
-                    &session_id,
-                    &principal_uid,
-                    &run_spec,
-                    now_ms,
-                )?;
-                let payload = self.public_wait_json(&scope, &wait)?;
+                let rt = self.clone();
+                let payload = tokio::task::spawn_blocking(move || -> PortResult<Value> {
+                    let wait = rt.deps.automation_store.register_run(
+                        &scope,
+                        &session_id,
+                        &principal_uid,
+                        &run_spec,
+                        now_ms,
+                    )?;
+                    rt.public_wait_json(&scope, &wait)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 self.wake_workspace_supervisor(&workspace_id);
                 Ok(AppResponse::AutomationResult { payload })
             }
@@ -1514,13 +1543,18 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
-                let payload = self.deps.automation_store.configure_session_settings(
-                    &scope,
-                    &session_id,
-                    &principal_uid,
-                    &settings,
-                    now_ms,
-                )?;
+                let deps = Arc::clone(&self.deps);
+                let payload = tokio::task::spawn_blocking(move || {
+                    deps.automation_store.configure_session_settings(
+                        &scope,
+                        &session_id,
+                        &principal_uid,
+                        &settings,
+                        now_ms,
+                    )
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 self.wake_workspace_supervisor(&workspace_id);
                 Ok(AppResponse::AutomationResult { payload })
             }
@@ -1535,56 +1569,101 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
-                if let Some(wait) = self.deps.automation_store.get_wait(&scope, &item_id)? {
-                    if wait.owner_machine_id != self.deps.machine_id {
-                        return Err(PortError::new(
-                            PortErrorKind::NotFound,
-                            "AUTOMATION_NOT_FOUND",
-                        ));
-                    }
-                    self.verify_owned_automation_session(
-                        &workspace_id,
-                        &wait.session_id,
-                        &principal_uid,
-                    )
-                    .await?;
-                    drop(
-                        self.deps
-                            .automation_store
-                            .cancel_item(&scope, &wait.id, now_ms)?,
-                    );
-                    if wait.run.is_some()
-                        && let Some((_, runs, _, _)) =
-                            self.managed_runs_for_workspace(&workspace_id)
+                enum CancelTarget {
+                    Wait(Box<lody_ports::AutomationWaitRecord>),
+                    Receipt(Box<lody_ports::AutomationReceiptRecord>),
+                    Missing,
+                }
+                let deps = Arc::clone(&self.deps);
+                let scope_lookup = scope.clone();
+                let item_id_lookup = item_id.clone();
+                let target = tokio::task::spawn_blocking(move || -> PortResult<CancelTarget> {
+                    if let Some(wait) = deps
+                        .automation_store
+                        .get_wait(&scope_lookup, &item_id_lookup)?
                     {
-                        runs.stop(&wait.id);
+                        return Ok(CancelTarget::Wait(Box::new(wait)));
                     }
-                    let updated = self
-                        .deps
+                    if let Some(receipt) = deps
                         .automation_store
-                        .get_wait(&scope, &wait.id)?
-                        .unwrap_or(wait);
-                    let payload = self.public_wait_json(&scope, &updated)?;
-                    self.wake_workspace_supervisor(&workspace_id);
-                    return Ok(AppResponse::AutomationResult { payload });
-                }
-                if let Some(receipt) = self.deps.automation_store.get_receipt(&scope, &item_id)? {
-                    if let Some(ref sid) = receipt.session_id {
-                        self.verify_owned_automation_session(&workspace_id, sid, &principal_uid)
+                        .get_receipt(&scope_lookup, &item_id_lookup)?
+                    {
+                        return Ok(CancelTarget::Receipt(Box::new(receipt)));
+                    }
+                    Ok(CancelTarget::Missing)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+                match target {
+                    CancelTarget::Wait(wait) => {
+                        let wait = *wait;
+                        if wait.owner_machine_id != self.deps.machine_id {
+                            return Err(PortError::new(
+                                PortErrorKind::NotFound,
+                                "AUTOMATION_NOT_FOUND",
+                            ));
+                        }
+                        self.verify_owned_automation_session(
+                            &workspace_id,
+                            &wait.session_id,
+                            &principal_uid,
+                        )
+                        .await?;
+                        let has_run = wait.run.is_some();
+                        let wait_id = wait.id.clone();
+                        let rt = self.clone();
+                        let payload = tokio::task::spawn_blocking(move || -> PortResult<Value> {
+                            drop(
+                                rt.deps
+                                    .automation_store
+                                    .cancel_item(&scope, &wait.id, now_ms)?,
+                            );
+                            let updated = rt
+                                .deps
+                                .automation_store
+                                .get_wait(&scope, &wait.id)?
+                                .unwrap_or(wait);
+                            rt.public_wait_json(&scope, &updated)
+                        })
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                        if has_run
+                            && let Some((_, runs, _, _)) =
+                                self.managed_runs_for_workspace(&workspace_id)
+                        {
+                            runs.stop(&wait_id);
+                        }
+                        self.wake_workspace_supervisor(&workspace_id);
+                        Ok(AppResponse::AutomationResult { payload })
+                    }
+                    CancelTarget::Receipt(receipt) => {
+                        if let Some(ref sid) = receipt.session_id {
+                            self.verify_owned_automation_session(
+                                &workspace_id,
+                                sid,
+                                &principal_uid,
+                            )
                             .await?;
+                        }
+                        let deps = Arc::clone(&self.deps);
+                        let payload = tokio::task::spawn_blocking(move || {
+                            Ok::<_, PortError>(
+                                deps.automation_store
+                                    .cancel_item(&scope, &item_id, now_ms)?
+                                    .unwrap_or(Value::Null),
+                            )
+                        })
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                        self.wake_workspace_supervisor(&workspace_id);
+                        Ok(AppResponse::AutomationResult { payload })
                     }
-                    let payload = self
-                        .deps
-                        .automation_store
-                        .cancel_item(&scope, &item_id, now_ms)?
-                        .unwrap_or(Value::Null);
-                    self.wake_workspace_supervisor(&workspace_id);
-                    return Ok(AppResponse::AutomationResult { payload });
+                    CancelTarget::Missing => Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        "AUTOMATION_NOT_FOUND",
+                    )),
                 }
-                Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    "AUTOMATION_NOT_FOUND",
-                ))
             }
             AppCommand::TickWorkspaceSchedulers {
                 workspace_id,
@@ -1686,11 +1765,15 @@ impl DaemonRuntime {
                 session_id,
                 turn_id,
             } => {
-                let withdrawn = self.deps.inbox.withdraw_pending_inbox_input(
-                    &workspace_id,
-                    &session_id,
-                    &turn_id,
-                )?;
+                let deps = Arc::clone(&self.deps);
+                let ws = workspace_id;
+                let sid = session_id.clone();
+                let tid = turn_id.clone();
+                let withdrawn = tokio::task::spawn_blocking(move || {
+                    deps.inbox.withdraw_pending_inbox_input(&ws, &sid, &tid)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 Ok(AppResponse::QueuedInputWithdrawn {
                     session_id,
                     turn_id,
@@ -1872,10 +1955,13 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id,
                 };
-                let payload = self
-                    .deps
-                    .automation_store
-                    .read_session_settings(&scope, &session_id)?;
+                let deps = Arc::clone(&self.deps);
+                let payload = tokio::task::spawn_blocking(move || {
+                    deps.automation_store
+                        .read_session_settings(&scope, &session_id)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 Ok(AppResponse::AutomationResult { payload })
             }
             AppQuery::AutomationList {
@@ -1896,16 +1982,22 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id,
                 };
-                let owner_filter = sid_opt.is_none().then_some(&principal_uid);
-                let waits = self.deps.automation_store.list_waits(
-                    &scope,
-                    owner_filter,
-                    sid_opt.as_ref(),
-                )?;
-                let mut items = Vec::with_capacity(waits.len());
-                for w in &waits {
-                    items.push(self.public_wait_json(&scope, w)?);
-                }
+                let rt = self.clone();
+                let items = tokio::task::spawn_blocking(move || -> PortResult<Vec<Value>> {
+                    let owner_filter = sid_opt.is_none().then_some(&principal_uid);
+                    let waits = rt.deps.automation_store.list_waits(
+                        &scope,
+                        owner_filter,
+                        sid_opt.as_ref(),
+                    )?;
+                    let mut items = Vec::with_capacity(waits.len());
+                    for w in &waits {
+                        items.push(rt.public_wait_json(&scope, w)?);
+                    }
+                    Ok(items)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 Ok(AppResponse::AutomationResult {
                     payload: Value::Array(items),
                 })
@@ -1920,7 +2012,14 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id: workspace_id.clone(),
                 };
-                let Some(wait) = self.deps.automation_store.get_wait(&scope, &item_id)? else {
+                let deps = Arc::clone(&self.deps);
+                let scope_lookup = scope.clone();
+                let Some(wait) = tokio::task::spawn_blocking(move || {
+                    deps.automation_store.get_wait(&scope_lookup, &item_id)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
+                else {
                     return Err(PortError::new(
                         PortErrorKind::NotFound,
                         "AUTOMATION_NOT_FOUND",
@@ -1938,7 +2037,11 @@ impl DaemonRuntime {
                     &principal_uid,
                 )
                 .await?;
-                let payload = self.public_wait_json(&scope, &wait)?;
+                let rt = self.clone();
+                let payload =
+                    tokio::task::spawn_blocking(move || rt.public_wait_json(&scope, &wait))
+                        .await
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 Ok(AppResponse::AutomationResult { payload })
             }
             AppQuery::AutomationActivities {
@@ -1961,14 +2064,19 @@ impl DaemonRuntime {
                     machine_id: self.deps.machine_id.clone(),
                     workspace_id,
                 };
-                let owner_filter = sid_opt.is_none().then_some(&principal_uid);
-                let page = self.deps.automation_store.list_activities(
-                    &scope,
-                    owner_filter,
-                    sid_opt.as_ref(),
-                    limit,
-                    before.as_ref(),
-                )?;
+                let deps = Arc::clone(&self.deps);
+                let page = tokio::task::spawn_blocking(move || {
+                    let owner_filter = sid_opt.is_none().then_some(&principal_uid);
+                    deps.automation_store.list_activities(
+                        &scope,
+                        owner_filter,
+                        sid_opt.as_ref(),
+                        limit,
+                        before.as_ref(),
+                    )
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 let payload = serde_json::to_value(&page)
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 Ok(AppResponse::AutomationResult { payload })
@@ -2028,7 +2136,18 @@ impl DaemonRuntime {
                 };
                 Ok(AppResponse::ProjectFileRead { file })
             }
-            other => self.query_sync(caller, other),
+            other @ (AppQuery::DaemonStatus
+            | AppQuery::MachineIdentity
+            | AppQuery::ListAttachedWorkspaces
+            | AppQuery::ListTerminals { .. }
+            | AppQuery::ListPreviewCandidates { .. }) => self.query_sync(caller, other),
+            other => {
+                let rt = self.clone();
+                let caller = caller.clone();
+                tokio::task::spawn_blocking(move || rt.query_sync(&caller, other))
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            }
         }
     }
 

@@ -317,7 +317,49 @@ pub async fn tick_workspace_schedules(
         return Ok(None);
     }
 
-    let mut earliest_wake: Option<i64> = None;
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    let (ready, active_runs, mut earliest_wake) = tokio::task::spawn_blocking(move || {
+        let mut earliest_wake: Option<i64> = None;
+        let mut record_wake = |candidate: Option<i64>| {
+            if let Some(ts) = candidate {
+                earliest_wake = Some(match earliest_wake {
+                    Some(cur) => cur.min(ts),
+                    None => ts,
+                });
+            }
+        };
+
+        if !reconcile_dispatched_and_in_flight_runs(&rt, &ws, now_ms, &mut record_wake)? {
+            return Ok((false, Vec::new(), earliest_wake));
+        }
+
+        let unfinished = match rt.deps.schedule_ledger.unfinished_runs(&ws) {
+            Ok(rows) => rows,
+            Err(err) if err.kind == PortErrorKind::Unavailable => {
+                return Ok((false, Vec::new(), earliest_wake));
+            }
+            Err(err) => return Err(err),
+        };
+
+        crate::ts_schedule_runner::plan_ts_executable_schedules(
+            &rt,
+            &ws,
+            &unfinished,
+            now_ms,
+            &mut record_wake,
+        )?;
+
+        let active_runs = rt.deps.schedule_ledger.unfinished_runs(&ws)?;
+        Ok((true, active_runs, earliest_wake))
+    })
+    .await
+    .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+    if !ready {
+        return Ok(earliest_wake);
+    }
+
     let mut record_wake = |candidate: Option<i64>| {
         if let Some(ts) = candidate {
             earliest_wake = Some(match earliest_wake {
@@ -327,31 +369,12 @@ pub async fn tick_workspace_schedules(
         }
     };
 
-    if !reconcile_dispatched_and_in_flight_runs(runtime, workspace_id, now_ms, &mut record_wake)? {
-        return Ok(None);
-    }
-
-    let unfinished = match runtime.deps.schedule_ledger.unfinished_runs(workspace_id) {
-        Ok(rows) => rows,
-        Err(err) if err.kind == PortErrorKind::Unavailable => return Ok(earliest_wake),
-        Err(err) => return Err(err),
-    };
-
-    crate::ts_schedule_runner::plan_ts_executable_schedules(
-        runtime,
-        workspace_id,
-        &unfinished,
-        now_ms,
-        &mut record_wake,
-    )?;
-
     let pre_dispatch_states = [
         ScheduleRunState::Pending,
         ScheduleRunState::RetryWait,
         ScheduleRunState::Claimed,
         ScheduleRunState::SessionPrepared,
     ];
-    let active_runs = runtime.deps.schedule_ledger.unfinished_runs(workspace_id)?;
     for run in &active_runs {
         if !pre_dispatch_states.contains(&run.state) {
             continue;
@@ -391,120 +414,129 @@ async fn process_single_active_run(
     let expected_act = payload
         .get("activationId")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let expected_fp = payload
         .get("definitionFingerprint")
         .or_else(|| payload.get("activationFingerprint"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let expected_def_updated_at = payload
         .pointer("/definition/updatedAt")
         .and_then(Value::as_i64);
     let is_manual = is_manual_run(&payload);
 
-    // Only TS-authored schedules execute here; the ledger run is dispatched by the
-    // TS runner when the workspace gate admits it, otherwise it is preserved or skipped.
-    match crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(runtime, workspace_id) {
-        crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::PureLocal { .. } => {
-            if let Some(ts_sched) = runtime
-                .deps
-                .schedule_repo
-                .get_ts_executable_schedule(workspace_id, &run.schedule_id)?
-            {
-                return crate::ts_schedule_runner::process_ts_active_run(
-                    runtime,
-                    workspace_id,
-                    run,
-                    &ts_sched,
-                    &mut payload,
-                    pre_dispatch_states,
-                    now_ms,
-                    record_wake,
-                )
-                .await;
-            }
-        }
-        crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedSyncPending => {
-            // `:sr` has not synced on the current connection; preserve ledger
-            // without dispatching or falsely invalidating runs.
-            return Ok(());
-        }
-        crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedReady { .. } => {
-            if crate::ts_schedule_sync_gate::is_ts_schedule_doc_synced_for_runtime(
-                runtime,
-                workspace_id,
-                &run.schedule_id,
-            ) {
-                if let Some(ts_sched) = runtime
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    let run_clone = run.clone();
+    let states = *pre_dispatch_states;
+    let mut payload_for_blocking = payload.clone();
+    let ts_sched_opt =
+        tokio::task::spawn_blocking(
+            move || -> PortResult<Option<lody_ports::TsExecutableSchedule>> {
+                // Only TS-authored schedules execute here; the ledger run is dispatched by the
+                // TS runner when the workspace gate admits it, otherwise it is preserved or skipped.
+                match crate::ts_schedule_sync_gate::evaluate_ts_workspace_gate(&rt, &ws) {
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::PureLocal { .. } => {
+                if let Some(ts_sched) = rt
                     .deps
                     .schedule_repo
-                    .get_ts_executable_schedule(workspace_id, &run.schedule_id)?
+                    .get_ts_executable_schedule(&ws, &run_clone.schedule_id)?
                 {
-                    return crate::ts_schedule_runner::process_ts_active_run(
-                        runtime,
-                        workspace_id,
-                        run,
-                        &ts_sched,
-                        &mut payload,
-                        pre_dispatch_states,
-                        now_ms,
-                        record_wake,
-                    )
-                    .await;
+                    return Ok(Some(ts_sched));
                 }
-            } else {
-                let authority = runtime.deps.schedule_repo.inspect_schedule_run_authority(
-                    workspace_id,
-                    &run.schedule_id,
+            }
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedSyncPending => {
+                // `:sr` has not synced on the current connection; preserve ledger
+                // without dispatching or falsely invalidating runs.
+                return Ok(None);
+            }
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::ConnectedReady { .. } => {
+                if crate::ts_schedule_sync_gate::is_ts_schedule_doc_synced_for_runtime(
+                    &rt,
+                    &ws,
+                    &run_clone.schedule_id,
+                ) {
+                    if let Some(ts_sched) = rt
+                        .deps
+                        .schedule_repo
+                        .get_ts_executable_schedule(&ws, &run_clone.schedule_id)?
+                    {
+                        return Ok(Some(ts_sched));
+                    }
+                } else {
+                    let authority = rt.deps.schedule_repo.inspect_schedule_run_authority(
+                        &ws,
+                        &run_clone.schedule_id,
+                        &ScheduleRunExpectation {
+                            local_machine_id: &rt.deps.machine_id,
+                            activation_id: &expected_act,
+                            definition_fingerprint: &expected_fp,
+                            definition_updated_at: expected_def_updated_at,
+                            is_manual,
+                        },
+                    )?;
+                    if matches!(authority, ScheduleRunAuthority::Invalidated) {
+                        mark_run_state(
+                            &rt,
+                            &run_clone.run_key,
+                            &states,
+                            ScheduleRunState::Skipped,
+                            &mut payload_for_blocking,
+                            Some("DEFINITION_CHANGED_OR_DISABLED"),
+                            now_ms,
+                        )?;
+                    }
+                    return Ok(None);
+                }
+            }
+            crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::Blocked => {}
+        }
+
+                let authority = rt.deps.schedule_repo.inspect_schedule_run_authority(
+                    &ws,
+                    &run_clone.schedule_id,
                     &ScheduleRunExpectation {
-                        local_machine_id: &runtime.deps.machine_id,
-                        activation_id: expected_act,
-                        definition_fingerprint: expected_fp,
+                        local_machine_id: &rt.deps.machine_id,
+                        activation_id: &expected_act,
+                        definition_fingerprint: &expected_fp,
                         definition_updated_at: expected_def_updated_at,
                         is_manual,
                     },
                 )?;
                 if matches!(authority, ScheduleRunAuthority::Invalidated) {
                     mark_run_state(
-                        runtime,
-                        &run.run_key,
-                        pre_dispatch_states,
+                        &rt,
+                        &run_clone.run_key,
+                        &states,
                         ScheduleRunState::Skipped,
-                        &mut payload,
+                        &mut payload_for_blocking,
                         Some("DEFINITION_CHANGED_OR_DISABLED"),
                         now_ms,
                     )?;
                 }
-                return Ok(());
-            }
-        }
-        crate::ts_schedule_sync_gate::TsWorkspaceExecutionGate::Blocked => {}
-    }
+                // Preserved / Indeterminate: keep foreign-store (`loro-repo`), partially synced or
+                // unauthorized runs intact without mutating or polling.
+                Ok(None)
+            },
+        )
+        .await
+        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-    let authority = runtime.deps.schedule_repo.inspect_schedule_run_authority(
-        workspace_id,
-        &run.schedule_id,
-        &ScheduleRunExpectation {
-            local_machine_id: &runtime.deps.machine_id,
-            activation_id: expected_act,
-            definition_fingerprint: expected_fp,
-            definition_updated_at: expected_def_updated_at,
-            is_manual,
-        },
-    )?;
-    if matches!(authority, ScheduleRunAuthority::Invalidated) {
-        mark_run_state(
+    if let Some(ts_sched) = ts_sched_opt {
+        return crate::ts_schedule_runner::process_ts_active_run(
             runtime,
-            &run.run_key,
-            pre_dispatch_states,
-            ScheduleRunState::Skipped,
+            workspace_id,
+            run,
+            &ts_sched,
             &mut payload,
-            Some("DEFINITION_CHANGED_OR_DISABLED"),
+            pre_dispatch_states,
             now_ms,
-        )?;
+            record_wake,
+        )
+        .await;
     }
-    // Preserved / Indeterminate: keep foreign-store (`loro-repo`), partially synced or
-    // unauthorized runs intact without mutating or polling.
     Ok(())
 }
 

@@ -884,15 +884,20 @@ impl DaemonRuntime {
         }
         let paused_inbox = pause_inbox && turn_id.is_none();
         if paused_inbox {
-            self.deps
-                .inbox
-                .set_inbox_paused(workspace_id, session_id, true)?;
-            if self.deps.engine.is_connected() {
-                self.deps
-                    .engine
-                    .set_message_queue_paused(workspace_id, session_id, true)
-                    .log_warn_if_err("runtime.pause_mq_on_cancel");
-            }
+            let deps = Arc::clone(&self.deps);
+            let ws = workspace_id.clone();
+            let sid = session_id.clone();
+            tokio::task::spawn_blocking(move || -> PortResult<()> {
+                deps.inbox.set_inbox_paused(&ws, &sid, true)?;
+                if deps.engine.is_connected() {
+                    deps.engine
+                        .set_message_queue_paused(&ws, &sid, true)
+                        .log_warn_if_err("runtime.pause_mq_on_cancel");
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
         }
         Ok(crate::loro_cancel::CancelOutcome {
             applied: false,
@@ -941,7 +946,7 @@ impl DaemonRuntime {
             .is_some_and(|runner| runner.is_session_archived(workspace_id, &session_id.0))
     }
 
-    pub(crate) fn record_archive_tombstone(
+    pub(crate) async fn record_archive_tombstone(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
@@ -953,62 +958,93 @@ impl DaemonRuntime {
             );
             return;
         }
-        crate::ignore_unwired(
-            self.deps
-                .inbox
-                .set_inbox_paused(workspace_id, session_id, true),
-        )
-        .log_warn_if_err("runtime.pause_inbox_on_archive");
+        let deps = Arc::clone(&self.deps);
+        let dp_opt = self.data_plane_slot.read().clone();
+        let ws = workspace_id.clone();
+        let sid = session_id.clone();
+        let dp_confirmed = tokio::task::spawn_blocking(move || {
+            crate::ignore_unwired(deps.inbox.set_inbox_paused(&ws, &sid, true))
+                .log_warn_if_err("runtime.pause_inbox_on_archive");
 
-        let meta = match self.deps.engine.read_session_meta(workspace_id, session_id) {
-            Ok(Some(mut existing)) => {
-                existing.status = SessionRunStatus::Archived;
-                existing.queue_paused = true;
-                existing
+            let meta = match deps.engine.read_session_meta(&ws, &sid) {
+                Ok(Some(mut existing)) => {
+                    existing.status = SessionRunStatus::Archived;
+                    existing.queue_paused = true;
+                    existing
+                }
+                Ok(None) | Err(_) => SessionMetaSnapshot {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    root_session_id: sid.clone(),
+                    owner_user_id: UserId("local-host".to_string()),
+                    owner_machine_id: deps.machine_id.clone(),
+                    deleted: false,
+                    local_project_id: None,
+                    base_branch: None,
+                    title: None,
+                    status: SessionRunStatus::Archived,
+                    queue_paused: true,
+                    queued_count: 0,
+                    agent_config_id: None,
+                    agent_config_fingerprint: None,
+                    latest_user_msg_id: None,
+                    last_handled_user_msg_id: None,
+                    linked_pull_requests: Vec::new(),
+                },
+            };
+            crate::ignore_unwired(deps.engine.upsert_session_meta(&meta))
+                .log_warn_if_err("runtime.upsert_archived_session_meta");
+
+            let mut dp_confirmed = false;
+            if let Some(dp) = dp_opt {
+                let mut fields = BTreeMap::new();
+                fields.insert("isArchived".to_string(), json!(true));
+                fields.insert("status".to_string(), json!({ "type": "idle" }));
+                crate::ignore_unwired(dp.update_loro_session_meta_fields(&ws, &sid.0, &fields))
+                    .log_warn_if_err("runtime.upsert_loro_archived_tombstone");
+                dp_confirmed = dp
+                    .read_session_meta_entry(&ws, &sid.0)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|info| info.is_archived);
             }
-            Ok(None) | Err(_) => SessionMetaSnapshot {
-                workspace_id: workspace_id.clone(),
-                session_id: session_id.clone(),
-                root_session_id: session_id.clone(),
-                owner_user_id: UserId("local-host".to_string()),
-                owner_machine_id: self.deps.machine_id.clone(),
-                deleted: false,
-                local_project_id: None,
-                base_branch: None,
-                title: None,
-                status: SessionRunStatus::Archived,
-                queue_paused: true,
-                queued_count: 0,
-                agent_config_id: None,
-                agent_config_fingerprint: None,
-                latest_user_msg_id: None,
-                last_handled_user_msg_id: None,
-                linked_pull_requests: Vec::new(),
-            },
-        };
-        crate::ignore_unwired(self.deps.engine.upsert_session_meta(&meta))
-            .log_warn_if_err("runtime.upsert_archived_session_meta");
-
-        let mut dp_confirmed = false;
-        if let Some(dp) = self.data_plane_slot.read().clone() {
-            let mut fields = BTreeMap::new();
-            fields.insert("isArchived".to_string(), json!(true));
-            fields.insert("status".to_string(), json!({ "type": "idle" }));
-            crate::ignore_unwired(dp.update_loro_session_meta_fields(
-                workspace_id,
-                &session_id.0,
-                &fields,
-            ))
-            .log_warn_if_err("runtime.upsert_loro_archived_tombstone");
-            dp_confirmed = dp
-                .read_session_meta_entry(workspace_id, &session_id.0)
-                .ok()
-                .flatten()
-                .is_some_and(|info| info.is_archived);
-        }
+            dp_confirmed
+        })
+        .await
+        .warn_on_err("runtime.record_archive_tombstone_join")
+        .unwrap_or(false);
         self.archived_sessions
             .write()
             .insert((workspace_id.clone(), session_id.clone()), dp_confirmed);
+    }
+
+    pub(crate) async fn resolve_session_workspace_id_async(
+        &self,
+        session_id: &SessionId,
+    ) -> PortResult<Option<WorkspaceId>> {
+        if session_id.0.trim().is_empty() {
+            return Ok(None);
+        }
+        {
+            let guard = self.workspaces.read();
+            if let Some((ws_id, handle)) = guard.find_session_by_id(session_id)
+                && !handle.is_closed()
+                && !ws_id.0.trim().is_empty()
+                && ws_id.0 != "*"
+            {
+                return Ok(Some(ws_id));
+            }
+        }
+        if let Some(runner) = &self.loro_runner
+            && let Some(ws_id) = runner.find_session_workspace(&session_id.0)
+        {
+            return Ok(Some(ws_id));
+        }
+        let rt = self.clone();
+        let sid = session_id.clone();
+        tokio::task::spawn_blocking(move || rt.resolve_session_workspace_id(&sid))
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
     }
 
     pub(crate) fn resolve_session_workspace_id_fast(
@@ -1384,6 +1420,7 @@ impl DaemonRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lody_ports::TurnId;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -1479,5 +1516,908 @@ mod tests {
         assert_eq!(reports.len(), 2);
         assert!(ok_closed.load(Ordering::SeqCst));
         root.shutdown(budget).await;
+    }
+
+    struct BlockingGate {
+        entered_tx: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        entered_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        release_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl BlockingGate {
+        fn new() -> Arc<Self> {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(4);
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            Arc::new(Self {
+                entered_tx: Mutex::new(Some(entered_tx)),
+                entered_rx: Mutex::new(Some(entered_rx)),
+                release_rx: Mutex::new(Some(release_rx)),
+                release_tx: Mutex::new(Some(release_tx)),
+            })
+        }
+
+        fn hit_once(&self) {
+            let rx_opt = self.release_rx.lock().take();
+            if let Some(rx) = rx_opt {
+                if let Some(tx) = self.entered_tx.lock().take() {
+                    tx.send(()).expect("notify gate entered");
+                }
+                assert!(
+                    rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+                    "blocking gate timed out waiting for release"
+                );
+            }
+        }
+
+        fn wait_entered(&self) {
+            let rx = self
+                .entered_rx
+                .lock()
+                .take()
+                .expect("wait_entered called at most once");
+            assert!(
+                rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+                "timed out waiting for task to enter gated store call"
+            );
+        }
+
+        fn release(&self) {
+            if let Some(tx) = self.release_tx.lock().take()
+                && tx.send(()).is_err()
+            {
+                lody_telemetry::tracing::debug!("gate receiver dropped");
+            }
+        }
+    }
+
+    struct TestStubEngine;
+    impl lody_ports::EnginePort for TestStubEngine {
+        fn is_connected(&self) -> bool {
+            false
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+        fn read_session_meta(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _: &WorkspaceId,
+            _: &[lody_ports::EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct TestStubHistory;
+    impl lody_ports::HistoryPort for TestStubHistory {
+        fn backend_name(&self) -> &'static str {
+            "stub"
+        }
+        fn upsert_turn_record(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &lody_ports::HistoryTurnRecord,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn read_session_turns(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Vec<lody_ports::HistoryTurnRecord>> {
+            Ok(Vec::new())
+        }
+        fn is_user_turn_durable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct TestStubProjects;
+    impl lody_ports::ProjectStorePort for TestStubProjects {
+        fn register_project(
+            &self,
+            name: &str,
+            root: &std::path::Path,
+        ) -> PortResult<lody_ports::LocalProjectRecord> {
+            Ok(lody_ports::LocalProjectRecord {
+                project_id: lody_ports::LocalProjectId("p1".to_string()),
+                name: name.to_string(),
+                root_path: root.to_path_buf(),
+                git_summary: None,
+            })
+        }
+        fn get_project(
+            &self,
+            _: &lody_ports::LocalProjectId,
+        ) -> PortResult<Option<lody_ports::LocalProjectRecord>> {
+            Ok(None)
+        }
+        fn list_projects(&self) -> PortResult<Vec<lody_ports::LocalProjectRecord>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct TestStubDiff;
+    impl lody_ports::DiffStorePort for TestStubDiff {
+        fn capture_turn_snapshot(
+            &self,
+            _: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            _: &std::path::Path,
+            _: &lody_ports::DiffCaptureScope,
+            _: i64,
+        ) -> PortResult<lody_ports::TurnDiffSummary> {
+            Ok(lody_ports::TurnDiffSummary {
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                files: Vec::new(),
+            })
+        }
+        fn read_turn_diff(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: i64,
+        ) -> PortResult<Option<lody_ports::TurnDiffSummary>> {
+            Ok(None)
+        }
+    }
+
+    struct TestStubArtifacts(lody_ports::ManagedArtifactSource);
+    impl lody_ports::ArtifactRegistryPort for TestStubArtifacts {
+        fn source(&self) -> &lody_ports::ManagedArtifactSource {
+            &self.0
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &std::path::Path,
+            _: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<lody_ports::AcpSpawnSpec> {
+            Ok(lody_ports::AcpSpawnSpec {
+                adapter_id: cfg.agent_type.clone(),
+                command: std::path::PathBuf::from("true"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<lody_ports::InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+    }
+
+    struct TestStubWorktree;
+    impl lody_ports::WorktreePort for TestStubWorktree {
+        fn supports_git_worktree(&self) -> bool {
+            false
+        }
+        fn acquire_worktree(
+            &self,
+            pid: &lody_ports::LocalProjectId,
+            root: &std::path::Path,
+            sid: &SessionId,
+            base_branch: Option<&str>,
+        ) -> PortResult<lody_ports::WorktreeLease> {
+            Ok(lody_ports::WorktreeLease {
+                project_id: pid.clone(),
+                session_id: sid.clone(),
+                worktree_path: root.to_path_buf(),
+                branch_name: format!("branch-{}", sid.0),
+                base_branch: base_branch.map(ToOwned::to_owned),
+            })
+        }
+        fn release_worktree(&self, _: &lody_ports::WorktreeLease) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct InstantCompleteAcpSession {
+        sink: Arc<dyn lody_ports::AcpEventSink>,
+    }
+
+    impl lody_ports::AcpSessionPort for InstantCompleteAcpSession {
+        fn acp_session_id(&self) -> &str {
+            "acp-nonstarve-1"
+        }
+        fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+            self.sink
+                .on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+                    stop_reason: "end_turn".to_string(),
+                });
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<lody_ports::SteerVerdict> {
+            Ok(lody_ports::SteerVerdict::NotApplied)
+        }
+        fn reply_permission(&self, _: &lody_ports::PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct InstantCompleteAcpLauncher;
+    impl lody_ports::AcpLauncherPort for InstantCompleteAcpLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            2
+        }
+        fn launch_session(
+            &self,
+            _: &lody_ports::AcpSpawnSpec,
+            sink: Arc<dyn lody_ports::AcpEventSink>,
+        ) -> PortResult<Box<dyn lody_ports::AcpSessionPort>> {
+            Ok(Box::new(InstantCompleteAcpSession { sink }))
+        }
+    }
+
+    struct GatedInboxStore {
+        admit_gate: Option<Arc<BlockingGate>>,
+        claim_gate: Option<Arc<BlockingGate>>,
+        queue: Mutex<std::collections::VecDeque<lody_ports::AdmittedTurnInput>>,
+        events: Mutex<Vec<String>>,
+        admitted_tx: tokio::sync::watch::Sender<usize>,
+        settled_tx: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl GatedInboxStore {
+        fn new(
+            admit_gate: Option<Arc<BlockingGate>>,
+            claim_gate: Option<Arc<BlockingGate>>,
+        ) -> (
+            Arc<Self>,
+            tokio::sync::watch::Receiver<usize>,
+            tokio::sync::watch::Receiver<usize>,
+        ) {
+            let (admitted_tx, admitted_rx) = tokio::sync::watch::channel(0);
+            let (settled_tx, settled_rx) = tokio::sync::watch::channel(0);
+            (
+                Arc::new(Self {
+                    admit_gate,
+                    claim_gate,
+                    queue: Mutex::new(std::collections::VecDeque::new()),
+                    events: Mutex::new(Vec::new()),
+                    admitted_tx,
+                    settled_tx,
+                }),
+                admitted_rx,
+                settled_rx,
+            )
+        }
+    }
+
+    impl lody_ports::InboxStorePort for GatedInboxStore {
+        fn store_name(&self) -> &'static str {
+            "gated-inbox"
+        }
+        fn admit_turn(
+            &self,
+            input: &lody_ports::AdmittedTurnInput,
+        ) -> PortResult<lody_ports::AdmissionVerdict> {
+            if let Some(gate) = &self.admit_gate {
+                gate.hit_once();
+            }
+            self.queue.lock().push_back(input.clone());
+            self.events
+                .lock()
+                .push(format!("admit:{}", input.turn_id.0));
+            let next = *self.admitted_tx.borrow() + 1;
+            self.admitted_tx.send_replace(next);
+            Ok(lody_ports::AdmissionVerdict::Admitted)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            turn_id: &TurnId,
+            stage: lody_ports::SubmissionStage,
+        ) -> PortResult<()> {
+            self.events
+                .lock()
+                .push(format!("stage:{}:{stage:?}", turn_id.0));
+            if stage == lody_ports::SubmissionStage::Settled {
+                let next = *self.settled_tx.borrow() + 1;
+                self.settled_tx.send_replace(next);
+            }
+            Ok(())
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<lody_ports::AdmittedTurnInput>> {
+            if let Some(gate) = &self.claim_gate {
+                gate.hit_once();
+            }
+            let next = self.queue.lock().pop_front();
+            if let Some(ref item) = next {
+                self.events.lock().push(format!("claim:{}", item.turn_id.0));
+            }
+            Ok(next)
+        }
+        fn record_delegated_result(
+            &self,
+            _: &lody_ports::DelegatedResultRecord,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct GatedScheduleLedgerStore {
+        gate: Arc<BlockingGate>,
+        inner: lody_ports::UnavailableScheduleLedger,
+    }
+
+    impl lody_ports::ScheduleLedgerPort for GatedScheduleLedgerStore {
+        fn read_planning_cursor(
+            &self,
+            ws: &WorkspaceId,
+            sid: &str,
+            aid: &str,
+        ) -> PortResult<Option<lody_ports::ScheduleCursorRecord>> {
+            self.inner.read_planning_cursor(ws, sid, aid)
+        }
+        fn commit_planned_slot(
+            &self,
+            cursor: &lody_ports::ScheduleCursorRecord,
+            run: Option<&lody_ports::ScheduleLedgerRunRecord>,
+        ) -> PortResult<()> {
+            self.inner.commit_planned_slot(cursor, run)
+        }
+        fn get_run(
+            &self,
+            run_key: &str,
+        ) -> PortResult<Option<lody_ports::ScheduleLedgerRunRecord>> {
+            self.inner.get_run(run_key)
+        }
+        fn unfinished_runs(
+            &self,
+            _ws: &WorkspaceId,
+        ) -> PortResult<Vec<lody_ports::ScheduleLedgerRunRecord>> {
+            self.gate.hit_once();
+            Ok(Vec::new())
+        }
+        fn transition_run(
+            &self,
+            run_key: &str,
+            allowed_from: &[lody_ports::ScheduleRunState],
+            next_state: lody_ports::ScheduleRunState,
+            updated_payload_json: &str,
+        ) -> PortResult<()> {
+            self.inner
+                .transition_run(run_key, allowed_from, next_state, updated_payload_json)
+        }
+        fn has_consumed_complete_message(&self, ws: &WorkspaceId, sid: &str) -> PortResult<bool> {
+            self.inner.has_consumed_complete_message(ws, sid)
+        }
+    }
+
+    struct GatedAutomationStore {
+        gate: Arc<BlockingGate>,
+        inner: lody_ports::UnavailableAutomationStore,
+    }
+
+    impl lody_ports::AutomationStorePort for GatedAutomationStore {
+        fn workspace_run_logs_dir(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+        ) -> std::path::PathBuf {
+            self.inner.workspace_run_logs_dir(scope)
+        }
+        fn register_wait(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            sid: &SessionId,
+            uid: &UserId,
+            input: &lody_ports::AutomationRegistrationInput,
+            now_ms: i64,
+        ) -> PortResult<lody_ports::AutomationWaitRecord> {
+            self.inner.register_wait(scope, sid, uid, input, now_ms)
+        }
+        fn register_run(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            sid: &SessionId,
+            uid: &UserId,
+            input: &lody_ports::AutomationRunInput,
+            now_ms: i64,
+        ) -> PortResult<lody_ports::AutomationWaitRecord> {
+            self.inner.register_run(scope, sid, uid, input, now_ms)
+        }
+        fn get_wait(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+        ) -> PortResult<Option<lody_ports::AutomationWaitRecord>> {
+            self.inner.get_wait(scope, wait_id)
+        }
+        fn list_waits(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            owner_user_id: Option<&UserId>,
+            sid: Option<&SessionId>,
+        ) -> PortResult<Vec<lody_ports::AutomationWaitRecord>> {
+            self.inner.list_waits(scope, owner_user_id, sid)
+        }
+        fn due_waits(
+            &self,
+            _scope: &lody_ports::AutomationWorkspaceScope,
+            _now_ms: i64,
+            _limit: usize,
+        ) -> PortResult<Vec<lody_ports::AutomationWaitRecord>> {
+            self.gate.hit_once();
+            Ok(Vec::new())
+        }
+        fn claim_wait(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+            now_ms: i64,
+        ) -> PortResult<Option<lody_ports::AutomationWaitRecord>> {
+            self.inner.claim_wait(scope, wait_id, now_ms)
+        }
+        fn claim_run_start(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+            now_ms: i64,
+        ) -> PortResult<bool> {
+            self.inner.claim_run_start(scope, wait_id, now_ms)
+        }
+        fn record_run_pid(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+            pid: u32,
+            now_ms: i64,
+        ) -> PortResult<()> {
+            self.inner.record_run_pid(scope, wait_id, pid, now_ms)
+        }
+        fn record_run_exit(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+            exit: &lody_ports::AutomationRunExit,
+            now_ms: i64,
+        ) -> PortResult<Option<lody_ports::AutomationWaitRecord>> {
+            self.inner.record_run_exit(scope, wait_id, exit, now_ms)
+        }
+        fn orphan_started_runs(
+            &self,
+            _scope: &lody_ports::AutomationWorkspaceScope,
+            _now_ms: i64,
+        ) -> PortResult<usize> {
+            Ok(0)
+        }
+        fn finish_wait_not_ready(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            completion: &lody_ports::AutomationWaitCompletion,
+            next_check_at: i64,
+        ) -> PortResult<()> {
+            self.inner
+                .finish_wait_not_ready(scope, completion, next_check_at)
+        }
+        fn finish_wait_matched(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            completion: &lody_ports::AutomationWaitCompletion,
+            result: &lody_ports::AutomationMatchResult,
+        ) -> PortResult<Option<lody_ports::AutomationReceiptRecord>> {
+            self.inner.finish_wait_matched(scope, completion, result)
+        }
+        fn finish_wait_error(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+            error_msg: &str,
+            failed: bool,
+            next_check_at: i64,
+            now_ms: i64,
+        ) -> PortResult<()> {
+            self.inner
+                .finish_wait_error(scope, wait_id, error_msg, failed, next_check_at, now_ms)
+        }
+        fn expire_wait(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            wait_id: &str,
+            now_ms: i64,
+        ) -> PortResult<()> {
+            self.inner.expire_wait(scope, wait_id, now_ms)
+        }
+        fn cancel_item(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            id: &str,
+            now_ms: i64,
+        ) -> PortResult<Option<Value>> {
+            self.inner.cancel_item(scope, id, now_ms)
+        }
+        fn get_receipt(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            receipt_id: &str,
+        ) -> PortResult<Option<lody_ports::AutomationReceiptRecord>> {
+            self.inner.get_receipt(scope, receipt_id)
+        }
+        fn actionable_receipts(
+            &self,
+            _scope: &lody_ports::AutomationWorkspaceScope,
+            _now_ms: i64,
+            _limit: usize,
+        ) -> PortResult<Vec<lody_ports::AutomationReceiptRecord>> {
+            Ok(Vec::new())
+        }
+        fn update_receipt(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            receipt_id: &str,
+            patch: &lody_ports::AutomationReceiptPatch,
+        ) -> PortResult<()> {
+            self.inner.update_receipt(scope, receipt_id, patch)
+        }
+        fn read_session_settings(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            sid: &SessionId,
+        ) -> PortResult<Value> {
+            self.inner.read_session_settings(scope, sid)
+        }
+        fn configure_session_settings(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            sid: &SessionId,
+            uid: &UserId,
+            settings: &Value,
+            now_ms: i64,
+        ) -> PortResult<Value> {
+            self.inner
+                .configure_session_settings(scope, sid, uid, settings, now_ms)
+        }
+        fn list_activities(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+            owner_user_id: Option<&UserId>,
+            sid: Option<&SessionId>,
+            limit: usize,
+            before: Option<&lody_ports::AutomationActivityCursor>,
+        ) -> PortResult<lody_ports::AutomationActivityPage> {
+            self.inner
+                .list_activities(scope, owner_user_id, sid, limit, before)
+        }
+        fn next_due_at(
+            &self,
+            _scope: &lody_ports::AutomationWorkspaceScope,
+        ) -> PortResult<Option<i64>> {
+            Ok(None)
+        }
+        fn erase_workspace_store(
+            &self,
+            scope: &lody_ports::AutomationWorkspaceScope,
+        ) -> PortResult<()> {
+            self.inner.erase_workspace_store(scope)
+        }
+    }
+
+    fn build_non_starve_runtime(
+        inbox: Arc<dyn lody_ports::InboxStorePort>,
+        schedule_ledger: Arc<dyn lody_ports::ScheduleLedgerPort>,
+        automation_store: Arc<dyn lody_ports::AutomationStorePort>,
+    ) -> crate::DaemonRuntime {
+        let mid = lody_ports::MachineId("m_nonstarve".to_string());
+        let deps = crate::DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+            default_cwd: std::path::PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(TestStubEngine),
+            history: Arc::new(TestStubHistory),
+            inbox,
+            projects: Arc::new(TestStubProjects),
+            schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+            schedule_ledger,
+            automation_store,
+            automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(TestStubDiff),
+            artifacts: Arc::new(TestStubArtifacts(
+                lody_ports::ManagedArtifactSource::Disabled,
+            )),
+            acp: Arc::new(InstantCompleteAcpLauncher),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(TestStubWorktree),
+            backend: None,
+            clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+            ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+        };
+        crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+    }
+
+    async fn assert_concurrent_heartbeat_and_status_progress(
+        runtime: &crate::DaemonRuntime,
+        caller: &VerifiedPrincipal,
+    ) {
+        let (hb_tx, mut hb_rx) = tokio::sync::mpsc::channel::<usize>(16);
+        let hb_task = tokio::spawn(async move {
+            for idx in 0..10 {
+                tokio::task::yield_now().await;
+                hb_tx.send(idx).await.expect("send heartbeat");
+            }
+        });
+        let mut seen = Vec::new();
+        while let Some(idx) = tokio::time::timeout(Duration::from_secs(5), hb_rx.recv())
+            .await
+            .expect("heartbeat must not starve on 1-worker Tokio runtime")
+        {
+            seen.push(idx);
+        }
+        assert_eq!(seen, (0..10).collect::<Vec<_>>());
+        hb_task.await.expect("heartbeat join");
+
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.query_async(caller, lody_app::AppQuery::DaemonStatus),
+        )
+        .await
+        .expect("DaemonStatus must not starve on 1-worker Tokio runtime")
+        .expect("DaemonStatus ok");
+        assert!(matches!(status, lody_app::AppResponse::DaemonStatus(_)));
+    }
+
+    #[test]
+    fn single_worker_tokio_runtime_does_not_starve_while_gated_inbox_and_session_actor_block() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("1-worker tokio runtime");
+
+        rt.block_on(async {
+            let admit_gate = BlockingGate::new();
+            let claim_gate = BlockingGate::new();
+            let (inbox, mut admitted_rx, mut settled_rx) =
+                GatedInboxStore::new(Some(Arc::clone(&admit_gate)), Some(Arc::clone(&claim_gate)));
+            let runtime = build_non_starve_runtime(
+                Arc::clone(&inbox) as Arc<dyn lody_ports::InboxStorePort>,
+                Arc::new(lody_ports::UnavailableScheduleLedger),
+                Arc::new(lody_ports::UnavailableAutomationStore),
+            );
+            let caller = VerifiedPrincipal::LocalHost {
+                caller_pid: Some(100),
+                account_id: None,
+            };
+            let ws = WorkspaceId("local".to_string());
+            let sid = SessionId("00000000-0000-4000-8000-000000000333".to_string());
+
+            let rt_send = runtime.clone();
+            let caller_send = caller.clone();
+            let ws_send = ws.clone();
+            let sid_send = sid.clone();
+            let send_task = tokio::spawn(async move {
+                rt_send
+                    .execute_async(
+                        &caller_send,
+                        lody_app::AppCommand::SendChat {
+                            workspace_id: ws_send,
+                            session_id: sid_send,
+                            turn_id: TurnId("t_nonstarve_1".to_string()),
+                            custom_acp: None,
+                            mcp_server_ids: Vec::new(),
+                            prompt: "first".to_string(),
+                        },
+                    )
+                    .await
+            });
+
+            // 1. While execute_async is blocked inside InboxStorePort::admit_turn, the 1-worker
+            //    Tokio runtime continues advancing heartbeats and control queries.
+            admit_gate.wait_entered();
+            assert_concurrent_heartbeat_and_status_progress(&runtime, &caller).await;
+            admit_gate.release();
+
+            let resp1 = send_task
+                .await
+                .expect("send_task join")
+                .expect("send_task ok");
+            assert!(matches!(
+                resp1,
+                lody_app::AppResponse::SessionAccepted { .. }
+            ));
+
+            // 2. While SessionActor is blocked inside InboxStorePort::claim_next_runnable, the
+            //    1-worker Tokio runtime still advances heartbeats and control queries.
+            claim_gate.wait_entered();
+            assert_concurrent_heartbeat_and_status_progress(&runtime, &caller).await;
+
+            // Enqueue a second turn while the first is being claimed (spawned so
+            // `inspect_phase` waits for the actor after claim_gate releases); FIFO order inside
+            // the actor must be preserved.
+            let rt_send2 = runtime.clone();
+            let caller_send2 = caller.clone();
+            let ws_send2 = ws.clone();
+            let sid_send2 = sid.clone();
+            let send2_task = tokio::spawn(async move {
+                rt_send2
+                    .execute_async(
+                        &caller_send2,
+                        lody_app::AppCommand::SendChat {
+                            workspace_id: ws_send2,
+                            session_id: sid_send2,
+                            turn_id: TurnId("t_nonstarve_2".to_string()),
+                            custom_acp: None,
+                            mcp_server_ids: Vec::new(),
+                            prompt: "second".to_string(),
+                        },
+                    )
+                    .await
+            });
+            claim_gate.release();
+
+            let resp2 = send2_task
+                .await
+                .expect("send2_task join")
+                .expect("second SendChat ok");
+            assert!(matches!(
+                resp2,
+                lody_app::AppResponse::SessionAccepted { .. }
+            ));
+            tokio::time::timeout(Duration::from_secs(5), admitted_rx.wait_for(|&c| c >= 2))
+                .await
+                .expect("both turns admitted")
+                .expect("admitted watch open");
+
+            tokio::time::timeout(Duration::from_secs(10), settled_rx.wait_for(|&c| c >= 2))
+                .await
+                .expect("both turns must settle")
+                .expect("settled watch open");
+
+            let events = inbox.events.lock().clone();
+            let claim_1 = events
+                .iter()
+                .position(|e| e == "claim:t_nonstarve_1")
+                .expect("claim t_nonstarve_1");
+            let settle_1 = events
+                .iter()
+                .position(|e| e == "stage:t_nonstarve_1:Settled")
+                .expect("settle t_nonstarve_1");
+            let claim_2 = events
+                .iter()
+                .position(|e| e == "claim:t_nonstarve_2")
+                .expect("claim t_nonstarve_2");
+            let settle_2 = events
+                .iter()
+                .position(|e| e == "stage:t_nonstarve_2:Settled")
+                .expect("settle t_nonstarve_2");
+            assert!(
+                claim_1 < settle_1 && settle_1 < claim_2 && claim_2 < settle_2,
+                "FIFO order violated: {events:?}"
+            );
+
+            runtime
+                .shutdown_with_budget(Duration::from_millis(250))
+                .await;
+        });
+    }
+
+    #[test]
+    fn single_worker_tokio_runtime_does_not_starve_while_gated_schedule_and_automation_stores_block()
+     {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("1-worker tokio runtime");
+
+        rt.block_on(async {
+            let sched_gate = BlockingGate::new();
+            let auto_gate = BlockingGate::new();
+            let (inbox, _, _) = GatedInboxStore::new(None, None);
+            let sched = Arc::new(GatedScheduleLedgerStore {
+                gate: Arc::clone(&sched_gate),
+                inner: lody_ports::UnavailableScheduleLedger,
+            });
+            let auto = Arc::new(GatedAutomationStore {
+                gate: Arc::clone(&auto_gate),
+                inner: lody_ports::UnavailableAutomationStore,
+            });
+            let runtime = build_non_starve_runtime(inbox, sched, auto);
+            let caller = VerifiedPrincipal::LocalHost {
+                caller_pid: Some(101),
+                account_id: None,
+            };
+            let ws = WorkspaceId("local".to_string());
+
+            let rt_sched = runtime.clone();
+            let ws_sched = ws.clone();
+            let sched_task = tokio::spawn(async move {
+                crate::schedule_runner::tick_workspace_schedules(&rt_sched, &ws_sched, 1_000).await
+            });
+            sched_gate.wait_entered();
+            assert_concurrent_heartbeat_and_status_progress(&runtime, &caller).await;
+            sched_gate.release();
+            assert!(sched_task.await.expect("sched join").is_ok());
+
+            let scope = TaskScope::root("auto_nonstarve");
+            let spawner = scope.spawner();
+            let managed_runs = Arc::new(crate::automation_runner::ManagedRunRegistry::default());
+            let active_checks = Arc::new(Mutex::new(HashSet::new()));
+            let wake_notify = Arc::new(Notify::new());
+            let rt_auto = runtime.clone();
+            let ws_auto = ws.clone();
+            let auto_task = tokio::spawn(async move {
+                let mut reconciled = false;
+                crate::automation_runner::tick_workspace_automations(
+                    &rt_auto,
+                    &ws_auto,
+                    &spawner,
+                    &managed_runs,
+                    &active_checks,
+                    &wake_notify,
+                    &mut reconciled,
+                    1_000,
+                )
+                .await
+            });
+            auto_gate.wait_entered();
+            assert_concurrent_heartbeat_and_status_progress(&runtime, &caller).await;
+            auto_gate.release();
+            assert!(auto_task.await.expect("auto join").is_ok());
+
+            scope.shutdown(Duration::from_millis(100)).await;
+            runtime
+                .shutdown_with_budget(Duration::from_millis(250))
+                .await;
+        });
     }
 }
