@@ -82,7 +82,7 @@ export function summarizeTurnShallow(turnMap: LoroMap): TurnSummary {
                 : '';
           if (head.trim()) headText = head;
         }
-      } else if (type === 'coordinator_message') {
+      } else if (type === 'bot_message') {
         const body = map.get('body');
         textChars += textLength(body);
         if (!coordinatorHeadText && typeof body === 'string') {

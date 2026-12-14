@@ -67,15 +67,15 @@ export class OperationRepository extends Context.Service<
       index: number,
       token?: string
     ): Effect.Effect<StoredLodyOperation, unknown>;
-    readCoordinatorChildWatermarks(
+    readBotChildWatermarks(
       coordinatorSessionId: SessionId
     ): Effect.Effect<Map<string, string>, unknown>;
-    inspectCoordinatorTarget(
+    inspectBotTarget(
       coordinatorSessionId: SessionId,
       targetSessionId: SessionId,
       settledTurnId: string
     ): Effect.Effect<CoordinatorTargetInspection, unknown>;
-    recordCoordinatorDirectChildCompletion(args: {
+    recordBotDirectChildCompletion(args: {
       workspaceId: WorkspaceId;
       coordinatorSessionId: SessionId;
       userId: string;

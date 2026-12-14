@@ -7,8 +7,8 @@ import {
   toBotProfile,
   type BotId,
   type BotProfile,
-  type CoordinatorTriggerDoc,
-  type CoordinatorWorkItemDoc,
+  type BotTriggerDoc,
+  type BotWorkItemDoc,
   type SessionId,
   type SessionMeta,
   type WorkspaceBot,
@@ -56,7 +56,7 @@ export function useWorkspaceBotsCatalog(): WorkspaceBotsCatalogSnapshot {
 /** Resolves the `WorkspaceBot` owning `session` (by `botId` pointer or `activeSessionId`). */
 export function resolveWorkspaceBotForSession(
   bots: readonly WorkspaceBot[],
-  session: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined,
+  session: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
   sessionId?: SessionId | string | null
 ): WorkspaceBot | null {
   const botId = readSessionBotId(session);
@@ -70,7 +70,7 @@ export function resolveWorkspaceBotForSession(
 
 /** Reactive lookup of the `BotProfile` for a given session (or null for non-Bot sessions). */
 export function useBotProfileForSession(
-  session: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined,
+  session: Pick<SessionMeta, 'id' | 'bot'> | null | undefined,
   sessionId?: SessionId | string | null
 ): BotProfile | null {
   const { allBots } = useWorkspaceBotsCatalog();
@@ -115,13 +115,13 @@ export function useWorkspaceBotActions(): {
   return { upsert, remove };
 }
 
-const EMPTY_BOT_WORK_ITEMS: Readonly<Record<string, CoordinatorWorkItemDoc>> = Object.freeze({});
-const EMPTY_BOT_TRIGGERS: Readonly<Record<string, CoordinatorTriggerDoc>> = Object.freeze({});
+const EMPTY_BOT_WORK_ITEMS: Readonly<Record<string, BotWorkItemDoc>> = Object.freeze({});
+const EMPTY_BOT_TRIGGERS: Readonly<Record<string, BotTriggerDoc>> = Object.freeze({});
 
 /** Reactive WorkItems owned by `botId` in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
 export function useWorkspaceBotWorkItems(
   botId: BotId | string | null | undefined
-): Readonly<Record<string, CoordinatorWorkItemDoc>> {
+): Readonly<Record<string, BotWorkItemDoc>> {
   const { botWorkItemsByBotId } = useWorkspaceCatalog();
   return (botId ? botWorkItemsByBotId[botId] : undefined) ?? EMPTY_BOT_WORK_ITEMS;
 }
@@ -129,18 +129,18 @@ export function useWorkspaceBotWorkItems(
 /** Reactive trigger projections owned by `botId` in Workspace Flock (`['botTrigger', botId, triggerId]`). */
 export function useWorkspaceBotTriggers(
   botId: BotId | string | null | undefined
-): Readonly<Record<string, CoordinatorTriggerDoc>> {
+): Readonly<Record<string, BotTriggerDoc>> {
   const { botTriggersByBotId } = useWorkspaceCatalog();
   return (botId ? botTriggersByBotId[botId] : undefined) ?? EMPTY_BOT_TRIGGERS;
 }
 
 export function useWorkspaceBotWorkItemActions(): {
-  upsert: (botId: BotId, workItem: CoordinatorWorkItemDoc) => Promise<void>;
+  upsert: (botId: BotId, workItem: BotWorkItemDoc) => Promise<void>;
   remove: (botId: BotId, workItemId: string) => Promise<void>;
 } {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const upsert = useCallback(
-    async (botId: BotId, workItem: CoordinatorWorkItemDoc) => {
+    async (botId: BotId, workItem: BotWorkItemDoc) => {
       if (!runtime) throw new Error('Workspace runtime is unavailable');
       await writeWorkspaceBotWorkItem(runtime, botId, workItem);
     },

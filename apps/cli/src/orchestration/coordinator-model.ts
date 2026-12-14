@@ -61,7 +61,7 @@ const assistantOutputAttachments = (
         mimeType: item.mimeType,
         ...(typeof item.sizeBytes === 'number' ? { sizeBytes: item.sizeBytes } : {}),
       });
-    } else if (item.type === 'coordinator_message') {
+    } else if (item.type === 'bot_message') {
       for (const image of item.images ?? []) {
         push(toOutputImageAttachment(image));
       }
@@ -98,7 +98,7 @@ export const assistantOutputText = (assistant: {
     };
     if (record.type === 'text' && typeof record.text === 'string' && record.text.length > 0) {
       parts.push(record.text);
-    } else if (record.type === 'coordinator_message') {
+    } else if (record.type === 'bot_message') {
       if (typeof record.body === 'string' && record.body.length > 0) {
         parts.push(record.body);
       } else if (record.card) {

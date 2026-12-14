@@ -43,7 +43,7 @@ import { useAtom, useAtomValue, useSetAtom } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
-  isCoordinatorSession,
+  isBotSession,
   machineSupportsLocalProjectRemovalProtocol,
   resolveProjectGitHubRepo,
   resolveSessionHistoryBackendKind,
@@ -407,9 +407,9 @@ import {
   setWorkspaceContextAtom,
 } from '@/atoms';
 import { docMetaCacheScopeAtom } from '@/atoms/doc-meta';
-import { SidebarSpecialistBotsSection } from '@/components/project-mode/sidebar-specialist-bots-section';
-import { SpecialistBotDialog } from '@/components/project-mode/specialist-bot-dialog';
-import { useWorkspaceBots } from '@/components/project-mode/use-workspace-bots';
+import { SidebarSpecialistBotsSection } from '@/components/bot/sidebar-specialist-bots-section';
+import { SpecialistBotDialog } from '@/components/bot/specialist-bot-dialog';
+import { useWorkspaceBots } from '@/components/bot/use-workspace-bots';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
 import { useWorkspaceRouteTargetSlug } from '../providers/workspace-route-target';
 import { resolveWorkspaceDataScope } from '@/lib/workspace-data-scope';
@@ -2791,7 +2791,7 @@ export function LoroAppSidebar({
     const sourceSessions = sessionsListLoading ? [] : sessions;
 
     for (const session of sourceSessions) {
-      if (isCoordinatorSession(session)) continue;
+      if (isBotSession(session)) continue;
       const project = session.project;
       if (!project || project.kind !== 'local') continue;
       // A multi-repository Session belongs to its Project group, even though

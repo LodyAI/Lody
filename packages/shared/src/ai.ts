@@ -2,12 +2,8 @@ import { decodeSessionFilePath } from './project-path';
 import type { AgentRoleProposalMeta } from './agent-role-proposal';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import type { MemoryBinding } from './memory-provider';
-import type { CoordinatorReplyRef } from './coordinator-threads';
-import type {
-  CoordinatorActionResolution,
-  CoordinatorActionSpec,
-  CoordinatorProactiveCardSpec,
-} from './coordinator-actions';
+import type { BotReplyRef } from './bot-threads';
+import type { BotActionResolution, BotActionSpec, BotProactiveCardSpec } from './bot-actions';
 import type { AcpModelControls } from './acp-model-capabilities';
 import {
   AvailableCommand,
@@ -2119,25 +2115,25 @@ export type MessageContent =
       type: 'visual_annotation_reference';
     } & VisualAnnotationReferencePayload)
   | {
-      type: 'coordinator_message';
+      type: 'bot_message';
       id: string;
       body: string;
       images?: SessionImagePayload[];
       files?: SessionFilePayload[];
-      replyTo?: CoordinatorReplyRef;
+      replyTo?: BotReplyRef;
       linkedSessionIds?: SessionId[];
-      card?: CoordinatorProactiveCardSpec;
-      actions?: CoordinatorActionSpec[];
-      actionResolutions?: Record<string, CoordinatorActionResolution>;
+      card?: BotProactiveCardSpec;
+      actions?: BotActionSpec[];
+      actionResolutions?: Record<string, BotActionResolution>;
       createdAt?: number;
     }
   | {
-      type: 'coordinator_status';
+      type: 'bot_status';
       status: string;
       updatedAt?: number;
     }
   | {
-      type: 'coordinator_reaction';
+      type: 'bot_reaction';
       emoji: string;
       targetTurnId?: string;
       createdAt?: number;
@@ -2226,7 +2222,7 @@ export type ACPTurnConfig = {
   agentRoleSnapshot?: import('./message-author').AgentRoleSnapshot;
   issuePRMentions?: IssuePRMention[];
   /** Coordinator bubble/message reply reference chosen in the composer. */
-  replyTo?: CoordinatorReplyRef;
+  replyTo?: BotReplyRef;
   // continue to chat
   resume?: ACPSessionId;
   /** Lody-originated execution-chain depth. Human input omits this or uses zero. */

@@ -2,25 +2,25 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
   ConnectorTriggerConfigSchema,
-  CoordinatorTriggerPolicySchema,
+  BotTriggerPolicySchema,
   formatConnectorTriggerSummary,
-  formatCoordinatorTriggerWakePrompt,
+  formatBotTriggerWakePrompt,
   getServerNow,
   getSessionRoomId,
-  isCoordinatorSession,
+  isBotSession,
   isLoroRepoDocDeleted,
   normalizeSessionTurnInputConfig,
   schedulePolicyTriggerId,
   type BotId,
   type ConnectorPluginId,
   type ConnectorTriggerConfig,
-  type CoordinatorConnectorStatusSummary,
-  type CoordinatorTriggerAction,
-  type CoordinatorTriggerDoc,
-  type CoordinatorTriggerPolicy,
+  type BotConnectorStatusSummary,
+  type BotTriggerAction,
+  type BotTriggerDoc,
+  type BotTriggerPolicy,
   type MachineId,
   type NormalizedTriggerEvent,
-  type SessionCoordinatorTriggersResponse,
+  type SessionBotTriggersResponse,
   type SessionId,
   type SessionMeta,
   type WorkspaceId,
@@ -50,7 +50,7 @@ const MAX_PENDING_EVENTS_PER_BATCH = 25;
 type StoredTriggerRow = {
   id: string;
   bot_id: string | null;
-  coordinator_session_id: string;
+  bot_session_id: string;
   owner_user_id: string;
   plugin_id: string;
   schedule_id: string | null;
@@ -72,7 +72,7 @@ type StoredTriggerRow = {
 
 type StoredTurnPolicyRow = {
   user_turn_id: string;
-  coordinator_session_id: string;
+  bot_session_id: string;
   trigger_id: string;
   policy_json: string;
   dispatched_children: number;
@@ -88,10 +88,10 @@ const CONNECTOR_RUNTIMES: Partial<
   >,
 };
 
-function parsePolicy(raw: string | null | undefined): CoordinatorTriggerPolicy {
+function parsePolicy(raw: string | null | undefined): BotTriggerPolicy {
   if (!raw) return { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
   try {
-    const parsed = CoordinatorTriggerPolicySchema.safeParse(JSON.parse(raw));
+    const parsed = BotTriggerPolicySchema.safeParse(JSON.parse(raw));
     return parsed.success ? parsed.data : { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
   } catch {
     return { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
@@ -108,7 +108,7 @@ function parsePendingEvents(raw: string | null | undefined): NormalizedTriggerEv
   }
 }
 
-function toTriggerDoc(row: StoredTriggerRow): CoordinatorTriggerDoc {
+function toTriggerDoc(row: StoredTriggerRow): BotTriggerDoc {
   const config = row.config_json
     ? ConnectorTriggerConfigSchema.safeParse(JSON.parse(row.config_json))
     : null;
@@ -135,7 +135,7 @@ function toTriggerDoc(row: StoredTriggerRow): CoordinatorTriggerDoc {
   };
 }
 
-export interface CoordinatorTriggerServiceDeps {
+export interface BotTriggerServiceDeps {
   workspaceId: WorkspaceId;
   machineId: MachineId;
   userId: string;
@@ -148,7 +148,7 @@ export interface CoordinatorTriggerServiceDeps {
   invalidateGitHubCredential(repoFullName: string, credential: ResolvedGitHubCredential): void;
 }
 
-export class CoordinatorTriggerService {
+export class BotTriggerService {
   private readonly connection: OrchestrationConnection;
   private readonly now: () => number;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -156,7 +156,7 @@ export class CoordinatorTriggerService {
   private started = false;
   private disposed = false;
 
-  constructor(private readonly deps: CoordinatorTriggerServiceDeps) {
+  constructor(private readonly deps: BotTriggerServiceDeps) {
     this.now = deps.nowMs ?? getServerNow;
     const hash = createHash('sha256')
       .update(JSON.stringify([deps.machineId, deps.workspaceId]))
@@ -164,14 +164,14 @@ export class CoordinatorTriggerService {
       .slice(0, 24);
     const location: DatabaseLocation = deps.location ?? {
       kind: 'disk',
-      path: path.join(getLodyDataDir(), 'automations', `coordinator-triggers-${hash}.sqlite`),
+      path: path.join(getLodyDataDir(), 'automations', `bot-triggers-${hash}.sqlite`),
     };
     this.connection = new OrchestrationConnection(location);
     this.connection.raw.exec(`
-      CREATE TABLE IF NOT EXISTS coordinator_triggers (
+      CREATE TABLE IF NOT EXISTS bot_triggers (
         id TEXT PRIMARY KEY,
         bot_id TEXT,
-        coordinator_session_id TEXT NOT NULL,
+        bot_session_id TEXT NOT NULL,
         owner_user_id TEXT NOT NULL,
         plugin_id TEXT NOT NULL,
         schedule_id TEXT,
@@ -190,16 +190,16 @@ export class CoordinatorTriggerService {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS coordinator_triggers_session
-        ON coordinator_triggers(coordinator_session_id);
-      CREATE INDEX IF NOT EXISTS coordinator_triggers_due
-        ON coordinator_triggers(enabled, next_poll_at);
-      CREATE INDEX IF NOT EXISTS coordinator_triggers_coalesce
-        ON coordinator_triggers(enabled, coalesce_due_at);
+      CREATE INDEX IF NOT EXISTS bot_triggers_session
+        ON bot_triggers(bot_session_id);
+      CREATE INDEX IF NOT EXISTS bot_triggers_due
+        ON bot_triggers(enabled, next_poll_at);
+      CREATE INDEX IF NOT EXISTS bot_triggers_coalesce
+        ON bot_triggers(enabled, coalesce_due_at);
 
-      CREATE TABLE IF NOT EXISTS coordinator_trigger_turns (
+      CREATE TABLE IF NOT EXISTS bot_trigger_turns (
         user_turn_id TEXT PRIMARY KEY,
-        coordinator_session_id TEXT NOT NULL,
+        bot_session_id TEXT NOT NULL,
         trigger_id TEXT NOT NULL,
         policy_json TEXT NOT NULL,
         dispatched_children INTEGER NOT NULL DEFAULT 0,
@@ -207,14 +207,14 @@ export class CoordinatorTriggerService {
       );
     `);
     const triggerColumns = this.connection.raw
-      .prepare(`PRAGMA table_info(coordinator_triggers)`)
+      .prepare(`PRAGMA table_info(bot_triggers)`)
       .all() as Array<{ name: string }>;
     if (!triggerColumns.some((col) => col.name === 'bot_id')) {
-      this.connection.raw.exec(`ALTER TABLE coordinator_triggers ADD COLUMN bot_id TEXT;`);
+      this.connection.raw.exec(`ALTER TABLE bot_triggers ADD COLUMN bot_id TEXT;`);
     }
     this.connection.raw.exec(`
-      CREATE INDEX IF NOT EXISTS coordinator_triggers_bot
-        ON coordinator_triggers(bot_id);
+      CREATE INDEX IF NOT EXISTS bot_triggers_bot
+        ON bot_triggers(bot_id);
     `);
   }
 
@@ -266,38 +266,36 @@ export class CoordinatorTriggerService {
     if (botId && row.bot_id) {
       return row.bot_id === botId;
     }
-    return row.coordinator_session_id === coordinatorSessionId;
+    return row.bot_session_id === coordinatorSessionId;
   }
 
-  listForBot(botId: BotId, fallbackSessionId?: string): CoordinatorTriggerDoc[] {
+  listForBot(botId: BotId, fallbackSessionId?: string): BotTriggerDoc[] {
     const rows = fallbackSessionId
       ? (this.connection.raw
           .prepare(
-            `SELECT * FROM coordinator_triggers WHERE bot_id = ? OR (bot_id IS NULL AND coordinator_session_id = ?) ORDER BY created_at ASC`
+            `SELECT * FROM bot_triggers WHERE bot_id = ? OR (bot_id IS NULL AND bot_session_id = ?) ORDER BY created_at ASC`
           )
           .all(botId, fallbackSessionId) as StoredTriggerRow[])
       : (this.connection.raw
-          .prepare(`SELECT * FROM coordinator_triggers WHERE bot_id = ? ORDER BY created_at ASC`)
+          .prepare(`SELECT * FROM bot_triggers WHERE bot_id = ? ORDER BY created_at ASC`)
           .all(botId) as StoredTriggerRow[]);
     return rows.map(toTriggerDoc);
   }
 
-  listForSession(coordinatorSessionId: string, botId?: BotId | null): CoordinatorTriggerDoc[] {
+  listForSession(coordinatorSessionId: string, botId?: BotId | null): BotTriggerDoc[] {
     if (botId) {
       return this.listForBot(botId, coordinatorSessionId);
     }
     const rows = this.connection.raw
-      .prepare(
-        `SELECT * FROM coordinator_triggers WHERE coordinator_session_id = ? ORDER BY created_at ASC`
-      )
+      .prepare(`SELECT * FROM bot_triggers WHERE bot_session_id = ? ORDER BY created_at ASC`)
       .all(coordinatorSessionId) as StoredTriggerRow[];
     return rows.map(toTriggerDoc);
   }
 
   private getRow(triggerId: string): StoredTriggerRow | undefined {
-    return this.connection.raw
-      .prepare(`SELECT * FROM coordinator_triggers WHERE id = ?`)
-      .get(triggerId) as StoredTriggerRow | undefined;
+    return this.connection.raw.prepare(`SELECT * FROM bot_triggers WHERE id = ?`).get(triggerId) as
+      | StoredTriggerRow
+      | undefined;
   }
 
   private async syncTriggerDoc(row: StoredTriggerRow): Promise<void> {
@@ -312,13 +310,11 @@ export class CoordinatorTriggerService {
         );
         return;
       }
-      const doc = await this.deps.manager.getOrCreateSessionDoc(
-        row.coordinator_session_id as SessionId
-      );
-      doc.upsertCoordinatorTrigger(row.id, triggerDoc);
+      const doc = await this.deps.manager.getOrCreateSessionDoc(row.bot_session_id as SessionId);
+      doc.upsertBotTrigger(row.id, triggerDoc);
     } catch (error) {
       this.deps.logger.debug(
-        `[coordinator-triggers] Failed to project trigger ${row.id}: ${error instanceof Error ? error.message : String(error)}`
+        `[bot-triggers] Failed to project trigger ${row.id}: ${error instanceof Error ? error.message : String(error)}`
       );
     }
   }
@@ -338,7 +334,7 @@ export class CoordinatorTriggerService {
         );
       }
       const doc = await this.deps.manager.getOrCreateSessionDoc(coordinatorSessionId as SessionId);
-      doc.deleteCoordinatorTrigger(triggerId);
+      doc.deleteBotTrigger(triggerId);
     } catch {
       return;
     }
@@ -346,15 +342,15 @@ export class CoordinatorTriggerService {
 
   async handleAction(
     coordinatorSessionId: SessionId,
-    action: CoordinatorTriggerAction
-  ): Promise<SessionCoordinatorTriggersResponse> {
+    action: BotTriggerAction
+  ): Promise<SessionBotTriggersResponse> {
     try {
       const botId = await this.resolveBotIdForSession(coordinatorSessionId);
       switch (action.kind) {
         case 'status': {
           const connectors = await this.readConnectorStatuses(coordinatorSessionId);
           return {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: coordinatorSessionId,
             ok: true,
             connectors,
@@ -385,7 +381,7 @@ export class CoordinatorTriggerService {
           const row: StoredTriggerRow = {
             id: triggerId,
             bot_id: botId ?? existing?.bot_id ?? null,
-            coordinator_session_id: coordinatorSessionId,
+            bot_session_id: coordinatorSessionId,
             owner_user_id: this.deps.userId,
             plugin_id: payload.config.pluginId,
             schedule_id: null,
@@ -408,20 +404,20 @@ export class CoordinatorTriggerService {
           this.connection.withImmediate(() => {
             this.connection.raw
               .prepare(
-                `INSERT INTO coordinator_triggers (
-                  id, bot_id, coordinator_session_id, owner_user_id, plugin_id, schedule_id, title,
+                `INSERT INTO bot_triggers (
+                  id, bot_id, bot_session_id, owner_user_id, plugin_id, schedule_id, title,
                   enabled, config_json, instruction, policy_json, cursor_json,
                   pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
                   last_triggered_at, last_error, created_at, updated_at
                 ) VALUES (
-                  @id, @bot_id, @coordinator_session_id, @owner_user_id, @plugin_id, @schedule_id, @title,
+                  @id, @bot_id, @bot_session_id, @owner_user_id, @plugin_id, @schedule_id, @title,
                   @enabled, @config_json, @instruction, @policy_json, @cursor_json,
                   @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
                   @last_triggered_at, @last_error, @created_at, @updated_at
                 )
                 ON CONFLICT(id) DO UPDATE SET
-                  bot_id = COALESCE(excluded.bot_id, coordinator_triggers.bot_id),
-                  coordinator_session_id = excluded.coordinator_session_id,
+                  bot_id = COALESCE(excluded.bot_id, bot_triggers.bot_id),
+                  bot_session_id = excluded.bot_session_id,
                   title = excluded.title,
                   enabled = excluded.enabled,
                   config_json = excluded.config_json,
@@ -440,7 +436,7 @@ export class CoordinatorTriggerService {
           await this.syncTriggerDoc(row);
           this.scheduleNextTick(TICK_MIN_SLEEP_MS);
           return {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: coordinatorSessionId,
             ok: true,
             triggerId,
@@ -464,8 +460,8 @@ export class CoordinatorTriggerService {
           this.connection.withImmediate(() => {
             this.connection.raw
               .prepare(
-                `UPDATE coordinator_triggers
-                 SET bot_id = COALESCE(?, bot_id), coordinator_session_id = ?, enabled = ?, cursor_json = ?, next_poll_at = ?, coalesce_due_at = 0, pending_events_json = '[]', updated_at = ?
+                `UPDATE bot_triggers
+                 SET bot_id = COALESCE(?, bot_id), bot_session_id = ?, enabled = ?, cursor_json = ?, next_poll_at = ?, coalesce_due_at = 0, pending_events_json = '[]', updated_at = ?
                  WHERE id = ?`
               )
               .run(
@@ -482,7 +478,7 @@ export class CoordinatorTriggerService {
           await this.syncTriggerDoc(updated);
           if (action.enabled) this.scheduleNextTick(TICK_MIN_SLEEP_MS);
           return {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: coordinatorSessionId,
             ok: true,
             triggerId: existing.id,
@@ -496,16 +492,16 @@ export class CoordinatorTriggerService {
           }
           this.connection.withImmediate(() => {
             this.connection.raw
-              .prepare(`DELETE FROM coordinator_triggers WHERE id = ?`)
+              .prepare(`DELETE FROM bot_triggers WHERE id = ?`)
               .run(action.triggerId);
           });
           await this.removeTriggerDoc(
-            existing?.coordinator_session_id ?? coordinatorSessionId,
+            existing?.bot_session_id ?? coordinatorSessionId,
             action.triggerId,
             (existing?.bot_id as BotId | null) ?? botId
           );
           return {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: coordinatorSessionId,
             ok: true,
             triggerId: action.triggerId,
@@ -525,8 +521,8 @@ export class CoordinatorTriggerService {
             this.connection.withImmediate(() => {
               this.connection.raw
                 .prepare(
-                  `UPDATE coordinator_triggers
-                   SET bot_id = COALESCE(?, bot_id), coordinator_session_id = ?, policy_json = ?, updated_at = ?
+                  `UPDATE bot_triggers
+                   SET bot_id = COALESCE(?, bot_id), bot_session_id = ?, policy_json = ?, updated_at = ?
                    WHERE id = ?`
                 )
                 .run(botId, coordinatorSessionId, JSON.stringify(action.policy), now, id);
@@ -535,7 +531,7 @@ export class CoordinatorTriggerService {
             const schedRow: StoredTriggerRow = {
               id,
               bot_id: botId,
-              coordinator_session_id: coordinatorSessionId,
+              bot_session_id: coordinatorSessionId,
               owner_user_id: this.deps.userId,
               plugin_id: 'schedule',
               schedule_id: action.scheduleId,
@@ -557,13 +553,13 @@ export class CoordinatorTriggerService {
             this.connection.withImmediate(() => {
               this.connection.raw
                 .prepare(
-                  `INSERT INTO coordinator_triggers (
-                    id, bot_id, coordinator_session_id, owner_user_id, plugin_id, schedule_id, title,
+                  `INSERT INTO bot_triggers (
+                    id, bot_id, bot_session_id, owner_user_id, plugin_id, schedule_id, title,
                     enabled, config_json, instruction, policy_json, cursor_json,
                     pending_events_json, coalesce_due_at, next_poll_at, last_check_at,
                     last_triggered_at, last_error, created_at, updated_at
                   ) VALUES (
-                    @id, @bot_id, @coordinator_session_id, @owner_user_id, @plugin_id, @schedule_id, @title,
+                    @id, @bot_id, @bot_session_id, @owner_user_id, @plugin_id, @schedule_id, @title,
                     @enabled, @config_json, @instruction, @policy_json, @cursor_json,
                     @pending_events_json, @coalesce_due_at, @next_poll_at, @last_check_at,
                     @last_triggered_at, @last_error, @created_at, @updated_at
@@ -577,7 +573,7 @@ export class CoordinatorTriggerService {
           const updated = this.getRow(id)!;
           await this.syncTriggerDoc(updated);
           return {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: coordinatorSessionId,
             ok: true,
             triggerId: id,
@@ -591,7 +587,7 @@ export class CoordinatorTriggerService {
           }
           const matchedCount = await this.evaluateTriggerRow(existing, { immediateFlush: true });
           return {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: coordinatorSessionId,
             ok: true,
             triggerId: existing.id,
@@ -601,7 +597,7 @@ export class CoordinatorTriggerService {
       }
     } catch (error) {
       return {
-        type: 'session/coordinator-triggers_response',
+        type: 'session/bot-triggers_response',
         sessionId: coordinatorSessionId,
         ok: false,
         error: error instanceof Error ? error.message : String(error),
@@ -611,7 +607,7 @@ export class CoordinatorTriggerService {
 
   private async readConnectorStatuses(
     coordinatorSessionId: SessionId
-  ): Promise<CoordinatorConnectorStatusSummary> {
+  ): Promise<BotConnectorStatusSummary> {
     const alive = await listAliveSessionMetas(this.deps.manager);
     const repos = new Set<string>();
     const coordRecord = await this.deps.manager.repo.getDocMeta(
@@ -656,12 +652,12 @@ export class CoordinatorTriggerService {
     if (computedDelay === undefined) {
       const nextPoll = this.connection.raw
         .prepare(
-          `SELECT MIN(next_poll_at) AS due FROM coordinator_triggers WHERE enabled = 1 AND next_poll_at > 0`
+          `SELECT MIN(next_poll_at) AS due FROM bot_triggers WHERE enabled = 1 AND next_poll_at > 0`
         )
         .get() as { due: number | null } | undefined;
       const nextCoalesce = this.connection.raw
         .prepare(
-          `SELECT MIN(coalesce_due_at) AS due FROM coordinator_triggers WHERE enabled = 1 AND coalesce_due_at > 0`
+          `SELECT MIN(coalesce_due_at) AS due FROM bot_triggers WHERE enabled = 1 AND coalesce_due_at > 0`
         )
         .get() as { due: number | null } | undefined;
       const candidates = [nextPoll?.due, nextCoalesce?.due].filter(
@@ -688,7 +684,7 @@ export class CoordinatorTriggerService {
       const now = this.now();
       const duePolls = this.connection.raw
         .prepare(
-          `SELECT * FROM coordinator_triggers WHERE enabled = 1 AND next_poll_at > 0 AND next_poll_at <= ? ORDER BY next_poll_at ASC LIMIT 16`
+          `SELECT * FROM bot_triggers WHERE enabled = 1 AND next_poll_at > 0 AND next_poll_at <= ? ORDER BY next_poll_at ASC LIMIT 16`
         )
         .all(now) as StoredTriggerRow[];
 
@@ -698,7 +694,7 @@ export class CoordinatorTriggerService {
           await this.evaluateTriggerRow(row, { immediateFlush: false });
         } catch (error) {
           this.deps.logger.debug(
-            `[coordinator-triggers] Poll pass failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`
+            `[bot-triggers] Poll pass failed for ${row.id}: ${error instanceof Error ? error.message : String(error)}`
           );
         }
       }
@@ -706,7 +702,7 @@ export class CoordinatorTriggerService {
       const flushTime = this.now();
       const dueBatches = this.connection.raw
         .prepare(
-          `SELECT * FROM coordinator_triggers WHERE enabled = 1 AND coalesce_due_at > 0 AND coalesce_due_at <= ? ORDER BY coalesce_due_at ASC LIMIT 16`
+          `SELECT * FROM bot_triggers WHERE enabled = 1 AND coalesce_due_at > 0 AND coalesce_due_at <= ? ORDER BY coalesce_due_at ASC LIMIT 16`
         )
         .all(flushTime) as StoredTriggerRow[];
 
@@ -767,7 +763,7 @@ export class CoordinatorTriggerService {
       this.connection.withImmediate(() => {
         this.connection.raw
           .prepare(
-            `UPDATE coordinator_triggers
+            `UPDATE bot_triggers
              SET cursor_json = ?, pending_events_json = ?, coalesce_due_at = ?, next_poll_at = ?, last_check_at = ?, last_error = NULL, updated_at = ?
              WHERE id = ?`
           )
@@ -795,7 +791,7 @@ export class CoordinatorTriggerService {
       this.connection.withImmediate(() => {
         this.connection.raw
           .prepare(
-            `UPDATE coordinator_triggers
+            `UPDATE bot_triggers
              SET next_poll_at = ?, last_check_at = ?, last_error = ?, updated_at = ?
              WHERE id = ?`
           )
@@ -812,13 +808,13 @@ export class CoordinatorTriggerService {
     if (pending.length === 0) {
       this.connection.withImmediate(() => {
         this.connection.raw
-          .prepare(`UPDATE coordinator_triggers SET coalesce_due_at = 0 WHERE id = ?`)
+          .prepare(`UPDATE bot_triggers SET coalesce_due_at = 0 WHERE id = ?`)
           .run(row.id);
       });
       return;
     }
 
-    let sessionId = row.coordinator_session_id as SessionId;
+    let sessionId = row.bot_session_id as SessionId;
     if (row.bot_id) {
       const bot = await readWorkspaceBotByIdFromRepo(
         this.deps.manager.repo,
@@ -830,7 +826,7 @@ export class CoordinatorTriggerService {
         this.connection.withImmediate(() => {
           this.connection.raw
             .prepare(
-              `UPDATE coordinator_triggers
+              `UPDATE bot_triggers
                SET enabled = 0, next_poll_at = 0, coalesce_due_at = 0, last_error = 'Bot archived or unavailable', updated_at = ?
                WHERE id = ?`
             )
@@ -841,10 +837,10 @@ export class CoordinatorTriggerService {
         return;
       }
       sessionId = bot.activeSessionId;
-      if (sessionId !== row.coordinator_session_id) {
+      if (sessionId !== row.bot_session_id) {
         this.connection.withImmediate(() => {
           this.connection.raw
-            .prepare(`UPDATE coordinator_triggers SET coordinator_session_id = ? WHERE id = ?`)
+            .prepare(`UPDATE bot_triggers SET bot_session_id = ? WHERE id = ?`)
             .run(sessionId, row.id);
         });
       }
@@ -858,7 +854,7 @@ export class CoordinatorTriggerService {
       this.connection.withImmediate(() => {
         this.connection.raw
           .prepare(
-            `UPDATE coordinator_triggers
+            `UPDATE bot_triggers
              SET enabled = 0, next_poll_at = 0, coalesce_due_at = 0, last_error = 'Coordinator session archived or unavailable', updated_at = ?
              WHERE id = ?`
           )
@@ -872,7 +868,7 @@ export class CoordinatorTriggerService {
     if (meta.collaborationStopped) {
       this.connection.withImmediate(() => {
         this.connection.raw
-          .prepare(`UPDATE coordinator_triggers SET coalesce_due_at = ? WHERE id = ?`)
+          .prepare(`UPDATE bot_triggers SET coalesce_due_at = ? WHERE id = ?`)
           .run(this.now() + 15_000, row.id);
       });
       return;
@@ -883,7 +879,7 @@ export class CoordinatorTriggerService {
       ? ConnectorTriggerConfigSchema.safeParse(JSON.parse(row.config_json))
       : null;
     const summary = config?.success ? formatConnectorTriggerSummary(config.data) : undefined;
-    const prompt = formatCoordinatorTriggerWakePrompt({
+    const prompt = formatBotTriggerWakePrompt({
       triggerId: row.id,
       pluginId: row.plugin_id as ConnectorPluginId,
       title: row.title,
@@ -941,14 +937,14 @@ export class CoordinatorTriggerService {
     this.connection.withImmediate(() => {
       this.connection.raw
         .prepare(
-          `INSERT OR REPLACE INTO coordinator_trigger_turns (
-            user_turn_id, coordinator_session_id, trigger_id, policy_json, dispatched_children, created_at
+          `INSERT OR REPLACE INTO bot_trigger_turns (
+            user_turn_id, bot_session_id, trigger_id, policy_json, dispatched_children, created_at
           ) VALUES (?, ?, ?, ?, 0, ?)`
         )
         .run(userTurnId, sessionId, row.id, JSON.stringify(policy), now);
       this.connection.raw
         .prepare(
-          `UPDATE coordinator_triggers
+          `UPDATE bot_triggers
            SET pending_events_json = '[]', coalesce_due_at = 0, last_triggered_at = ?, last_error = NULL, updated_at = ?
            WHERE id = ?`
         )
@@ -1006,12 +1002,12 @@ export class CoordinatorTriggerService {
 
     const record = await this.deps.manager.repo.getDocMeta(getSessionRoomId(sessionId));
     const meta = record?.meta as SessionMeta | undefined;
-    if (!meta || !isCoordinatorSession(meta)) return;
+    if (!meta || !isBotSession(meta)) return;
 
-    let policy: CoordinatorTriggerPolicy | null = null;
+    let policy: BotTriggerPolicy | null = null;
     let triggerIdForPrompt: string | undefined;
     let turnPolicyRow = this.connection.raw
-      .prepare(`SELECT * FROM coordinator_trigger_turns WHERE user_turn_id = ?`)
+      .prepare(`SELECT * FROM bot_trigger_turns WHERE user_turn_id = ?`)
       .get(sourceTurnId) as StoredTurnPolicyRow | undefined;
 
     if (turnPolicyRow) {
@@ -1039,10 +1035,10 @@ export class CoordinatorTriggerService {
 
     if (policy.mode === 'summarize_and_notify') {
       const upgradeHint = triggerIdForPrompt
-        ? ` Attach a card with { kind: "coordinator_prompt", prompt: "..." } to handle once, or { kind: "client_command", command: "trigger.grant_delegate", params: { triggerId: "${triggerIdForPrompt}", prompt: "..." } } so the user can allow automatic child creation next time.`
+        ? ` Attach a card with { kind: "bot_prompt", prompt: "..." } to handle once, or { kind: "client_command", command: "trigger.grant_delegate", params: { triggerId: "${triggerIdForPrompt}", prompt: "..." } } so the user can allow automatic child creation next time.`
         : '';
       throw new Error(
-        `TRIGGER_NOTIFY_ONLY: This trigger is configured for Notify-Only (summarize_and_notify) and cannot create or message child conversations automatically. Send a concise summary to the user via lody_coordinator_send_message instead.${upgradeHint}`
+        `TRIGGER_NOTIFY_ONLY: This trigger is configured for Notify-Only (summarize_and_notify) and cannot create or message child conversations automatically. Send a concise summary to the user via lody_bot_send_message instead.${upgradeHint}`
       );
     }
 
@@ -1075,14 +1071,14 @@ export class CoordinatorTriggerService {
       if (turnPolicyRow) {
         this.connection.raw
           .prepare(
-            `UPDATE coordinator_trigger_turns SET dispatched_children = dispatched_children + ? WHERE user_turn_id = ?`
+            `UPDATE bot_trigger_turns SET dispatched_children = dispatched_children + ? WHERE user_turn_id = ?`
           )
           .run(requestedCount, sourceTurnId);
       } else {
         this.connection.raw
           .prepare(
-            `INSERT INTO coordinator_trigger_turns (
-              user_turn_id, coordinator_session_id, trigger_id, policy_json, dispatched_children, created_at
+            `INSERT INTO bot_trigger_turns (
+              user_turn_id, bot_session_id, trigger_id, policy_json, dispatched_children, created_at
             ) VALUES (?, ?, ?, ?, ?, ?)`
           )
           .run(

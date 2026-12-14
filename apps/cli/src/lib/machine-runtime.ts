@@ -526,16 +526,16 @@ export class MachineRuntime {
     return await handler.handleLocalMachineRpc(message, signal);
   }
 
-  setCoordinatorTriggers(
-    service: import('@/automations/connectors/service').CoordinatorTriggerService | undefined
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
   ): void {
-    this.handler?.setCoordinatorTriggers(service);
+    this.handler?.setBotTriggers(service);
   }
 
-  readCoordinatorStoreDiagnostics(sessionId: SessionId) {
+  readBotStoreDiagnostics(sessionId: SessionId) {
     const handler = this.handler;
     if (!handler) return { cursors: [], operations: [] };
-    return handler.readCoordinatorStoreDiagnostics(sessionId);
+    return handler.readBotStoreDiagnostics(sessionId);
   }
 
   async dispatchRemoteMachineRpcProxy(

@@ -81,7 +81,7 @@ const collectTurnAttachmentBlocks = (
       }
     } else if (item.type === 'file') {
       blocks.push(toReusedFileBlock(item, ownerSessionId));
-    } else if (item.type === 'coordinator_message') {
+    } else if (item.type === 'bot_message') {
       for (const image of item.images ?? []) {
         blocks.push(toReusedImageBlock(image, ownerSessionId));
       }

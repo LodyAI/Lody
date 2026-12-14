@@ -568,7 +568,7 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
-  if (value.type === 'session/coordinator-diagnostics') {
+  if (value.type === 'session/bot-diagnostics') {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.machineId === 'string' &&
@@ -576,7 +576,7 @@ export function isLocalSessionControlRequest(value: unknown): value is LocalSess
     );
   }
 
-  if (value.type === 'session/coordinator-triggers') {
+  if (value.type === 'session/bot-triggers') {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.machineId === 'string' &&
@@ -946,7 +946,7 @@ export function isLocalSessionControlResponse(
     );
   }
 
-  if (value.type === 'session/coordinator-diagnostics_response') {
+  if (value.type === 'session/bot-diagnostics_response') {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.observedAt === 'number' &&
@@ -956,7 +956,7 @@ export function isLocalSessionControlResponse(
     );
   }
 
-  if (value.type === 'session/coordinator-triggers_response') {
+  if (value.type === 'session/bot-triggers_response') {
     return (
       typeof value.sessionId === 'string' &&
       typeof value.ok === 'boolean' &&
@@ -1326,7 +1326,8 @@ export function isLocalSessionControlResponse(
       isOptionalNonnegativeInteger(value.historyCount) &&
       (typeof value.historyChange === 'undefined' || isSessionHistoryChange(value.historyChange)) &&
       (!value.success ||
-        (typeof value.historyRevision === 'number' && typeof value.historyChange !== 'undefined')) &&
+        (typeof value.historyRevision === 'number' &&
+          typeof value.historyChange !== 'undefined')) &&
       isOptionalString(value.error)
     );
   }

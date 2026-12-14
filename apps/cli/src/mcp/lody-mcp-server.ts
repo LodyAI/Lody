@@ -9,28 +9,28 @@ import {
 import { canReadSessionForCliRequester } from '@/lib/cloud-cli-port';
 import { LODY_AUTH_URL } from '@/utils/const';
 import {
-  COORDINATOR_ACTION_DEDUP_KEY_MAX_CHARS,
-  COORDINATOR_ACTION_DESCRIPTION_MAX_CHARS,
-  COORDINATOR_ACTION_ID_MAX_CHARS,
-  COORDINATOR_ACTION_LABEL_MAX_CHARS,
-  COORDINATOR_ACTIONS_MAX_COUNT,
-  COORDINATOR_ANCHOR_ID_MAX_CHARS,
-  COORDINATOR_CARD_SUMMARY_MAX_CHARS,
-  COORDINATOR_CARD_TITLE_MAX_CHARS,
-  COORDINATOR_LINKED_SESSIONS_MAX_COUNT,
-  CoordinatorActionIntentSchema,
-  CoordinatorActionToneSchema,
-  CoordinatorCardKindSchema,
-  createSessionCoordinatorMarker,
+  BOT_ACTION_DEDUP_KEY_MAX_CHARS,
+  BOT_ACTION_DESCRIPTION_MAX_CHARS,
+  BOT_ACTION_ID_MAX_CHARS,
+  BOT_ACTION_LABEL_MAX_CHARS,
+  BOT_ACTIONS_MAX_COUNT,
+  BOT_ANCHOR_ID_MAX_CHARS,
+  BOT_CARD_SUMMARY_MAX_CHARS,
+  BOT_CARD_TITLE_MAX_CHARS,
+  BOT_LINKED_SESSIONS_MAX_COUNT,
+  BotActionIntentSchema,
+  BotActionToneSchema,
+  BotCardKindSchema,
+  createSessionBotMarker,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   isContainedSession,
-  isCoordinatorSession,
-  normalizeCoordinatorActionSpecs,
-  normalizeCoordinatorProactiveCard,
+  isBotSession,
+  normalizeBotActionSpecs,
+  normalizeBotProactiveCard,
   readSessionBotId,
-  type CoordinatorActionSpec,
-  type CoordinatorProactiveCardSpec,
+  type BotActionSpec,
+  type BotProactiveCardSpec,
   type ScheduleCommand,
 } from '@lody/shared';
 import {
@@ -40,9 +40,9 @@ import {
   upsertBotWorkItemInRepo,
 } from '@/bot/bot-catalog';
 import {
-  resolveCoordinatorOperationOriginThreadId,
-  resolveCoordinatorOutboundReplyRef,
-} from '@/lib/coordinator-reply-context';
+  resolveBotOperationOriginThreadId,
+  resolveBotOutboundReplyRef,
+} from '@/bot/bot-reply-context';
 import {
   createSessionPullRequestLinks,
   type SessionPullRequestLinkResult,
@@ -79,11 +79,11 @@ import {
   machineSupportsProtocolCapability,
   MACHINE_PROTOCOL_CAPABILITIES,
   parseGitHubPullRequestUrl,
-  COORDINATOR_CLIENT_COMMANDS,
-  CoordinatorTriggerPolicyModeSchema,
+  BOT_CLIENT_COMMANDS,
+  BotTriggerPolicyModeSchema,
   formatConnectorTriggerSummary,
   GitHubTriggerEventKindSchema,
-  type CoordinatorTriggerUpsertPayload,
+  type BotTriggerUpsertPayload,
 } from '@lody/shared';
 import {
   resolveOrPrepareSessionAttachments,
@@ -177,11 +177,11 @@ import {
   describeChatFailure,
   readChatFailureNotice,
   type LodyTurnFailure,
-  COORDINATOR_WORK_ITEMS_MAX_COUNT,
-  CoordinatorCollaborationModeSchema,
-  CoordinatorExternalRefSchema,
-  CoordinatorWorkItemStageSchema,
-  normalizeCoordinatorExternalRefs,
+  BOT_WORK_ITEMS_MAX_COUNT,
+  BotCollaborationModeSchema,
+  BotExternalRefSchema,
+  BotWorkItemStageSchema,
+  normalizeBotExternalRefs,
   normalizeWorkItemId,
   normalizeWorkItemRole,
   WORK_ITEM_EXTERNAL_REFS_MAX_COUNT,
@@ -358,38 +358,38 @@ const TODAY_TOOL_NAME = 'lody_today';
 const TODAY_EDIT_TOOL_NAME = 'lody_today_edit';
 const SESSION_MANAGE_TOOL_NAME = 'lody_session_manage';
 const OPERATION_CANCEL_TOOL_NAME = 'lody_operation_cancel';
-const COORDINATOR_SEND_MESSAGE_TOOL_NAME = 'lody_coordinator_send_message';
-const COORDINATOR_SET_STATUS_TOOL_NAME = 'lody_coordinator_set_status';
-const COORDINATOR_REACT_TOOL_NAME = 'lody_coordinator_react';
-const COORDINATOR_WORK_ITEM_TOOL_NAME = 'lody_coordinator_work_item';
-const COORDINATOR_TRIGGER_TOOL_NAME = 'lody_coordinator_trigger';
-const MAX_COORDINATOR_MESSAGE_CHARS = 64 * 1024;
-const MAX_COORDINATOR_STATUS_CHARS = 240;
-const MAX_COORDINATOR_REACTION_CHARS = 16;
-const DEFAULT_COORDINATOR_REACTION_EMOJI = '🫡';
+const BOT_SEND_MESSAGE_TOOL_NAME = 'lody_bot_send_message';
+const BOT_SET_STATUS_TOOL_NAME = 'lody_bot_set_status';
+const BOT_REACT_TOOL_NAME = 'lody_bot_react';
+const BOT_WORK_ITEM_TOOL_NAME = 'lody_bot_work_item';
+const BOT_TRIGGER_TOOL_NAME = 'lody_bot_trigger';
+const MAX_BOT_MESSAGE_CHARS = 64 * 1024;
+const MAX_BOT_STATUS_CHARS = 240;
+const MAX_BOT_REACTION_CHARS = 16;
+const DEFAULT_BOT_REACTION_EMOJI = '🫡';
 
-const CoordinatorSendMessageActionInputSchema = z
+const BotSendMessageActionInputSchema = z
   .object({
     id: z
       .string()
       .trim()
       .min(1)
-      .max(COORDINATOR_ACTION_ID_MAX_CHARS)
+      .max(BOT_ACTION_ID_MAX_CHARS)
       .optional()
       .describe('Optional stable button identifier within this bubble.'),
     label: z
       .string()
       .trim()
       .min(1)
-      .max(COORDINATOR_ACTION_LABEL_MAX_CHARS)
+      .max(BOT_ACTION_LABEL_MAX_CHARS)
       .describe('Short button label in the user language.'),
     description: z
       .string()
       .trim()
-      .max(COORDINATOR_ACTION_DESCRIPTION_MAX_CHARS)
+      .max(BOT_ACTION_DESCRIPTION_MAX_CHARS)
       .optional()
       .describe('Optional tooltip or subtitle explaining what clicking the button does.'),
-    tone: CoordinatorActionToneSchema.optional().describe(
+    tone: BotActionToneSchema.optional().describe(
       'Optional visual emphasis: "primary", "default", or "danger".'
     ),
     icon: z.string().trim().min(1).max(64).optional(),
@@ -397,32 +397,32 @@ const CoordinatorSendMessageActionInputSchema = z
       .string()
       .trim()
       .min(1)
-      .max(COORDINATOR_ACTION_DEDUP_KEY_MAX_CHARS)
+      .max(BOT_ACTION_DEDUP_KEY_MAX_CHARS)
       .optional()
       .describe(
         'Optional semantic key (such as "pr.merge:<sessionId>" or "pr.create:<sessionId>") to override the matching built-in rule button.'
       ),
-    intent: CoordinatorActionIntentSchema.describe(
-      'Execution primitive: client_command (native zero-token UI action such as task.accept, panel.open, github.pr_merge, github.pr_ready, github.pr_close), session_dispatch (send or prefill a prompt directly in a child sessionId), or coordinator_prompt (send or prefill a follow-up prompt to this coordinator).'
+    intent: BotActionIntentSchema.describe(
+      'Execution primitive: client_command (native zero-token UI action such as task.accept, panel.open, github.pr_merge, github.pr_ready, github.pr_close), session_dispatch (send or prefill a prompt directly in a child sessionId), or bot_prompt (send or prefill a follow-up prompt to this coordinator).'
     ),
   })
   .strict();
 
-const CoordinatorSendMessageCardInputSchema = z
+const BotSendMessageCardInputSchema = z
   .object({
-    kind: CoordinatorCardKindSchema.optional().describe(
+    kind: BotCardKindSchema.optional().describe(
       'Card category: "next_step" (predicted follow-up options after child results), "decision" (answering a child question or choosing between approaches), "review_ready" (code changes or PR ready for review/merge), or "handoff" (recommending direct collaboration in a child conversation for open-ended design, UI polish, or multi-round co-work).'
     ),
     title: z
       .string()
       .trim()
       .min(1)
-      .max(COORDINATOR_CARD_TITLE_MAX_CHARS)
+      .max(BOT_CARD_TITLE_MAX_CHARS)
       .describe('Clear, self-contained card headline in the user language.'),
     summary: z
       .string()
       .trim()
-      .max(COORDINATOR_CARD_SUMMARY_MAX_CHARS)
+      .max(BOT_CARD_SUMMARY_MAX_CHARS)
       .optional()
       .describe(
         'Concise context summary (findings, affected files, verification status, or trade-offs) so the user can decide directly on the card without opening child conversations.'
@@ -437,21 +437,21 @@ const CoordinatorSendMessageCardInputSchema = z
         'Optional WorkItem identifier when this card applies to a multi-session task group.'
       ),
     actions: z
-      .array(CoordinatorSendMessageActionInputSchema)
+      .array(BotSendMessageActionInputSchema)
       .min(1)
-      .max(COORDINATOR_ACTIONS_MAX_COUNT)
+      .max(BOT_ACTIONS_MAX_COUNT)
       .describe(
         '1-4 predicted next-step or decision options in the user language. Put the recommended choice first with tone: "primary" and include a 1-sentence description on each option; the user can type directly in the chat input for any other instructions.'
       ),
   })
   .strict();
 
-const CoordinatorSendMessageInputSchema = z
+const BotSendMessageInputSchema = z
   .object({
     markdown: z
       .string()
       .trim()
-      .max(MAX_COORDINATOR_MESSAGE_CHARS)
+      .max(MAX_BOT_MESSAGE_CHARS)
       .optional()
       .describe('Markdown content to display to the user as a single chat bubble.'),
     attachments: z
@@ -465,17 +465,17 @@ const CoordinatorSendMessageInputSchema = z
       .string()
       .trim()
       .min(1)
-      .max(COORDINATOR_ANCHOR_ID_MAX_CHARS)
+      .max(BOT_ANCHOR_ID_MAX_CHARS)
       .optional()
       .describe(
         "Optional thread root identifier (e.g. from a delegated completion item's originThreadId) when routing bubbles to distinct threads. Omitted calls automatically inherit the active turn's thread."
       ),
-    card: CoordinatorSendMessageCardInputSchema.optional().describe(
+    card: BotSendMessageCardInputSchema.optional().describe(
       'Optional standalone interactive card rendered below the bubble when delegated results arrive or a user decision is needed, letting the user pick predicted next steps or send custom feedback without opening child conversations.'
     ),
     actions: z
-      .array(CoordinatorSendMessageActionInputSchema)
-      .max(COORDINATOR_ACTIONS_MAX_COUNT)
+      .array(BotSendMessageActionInputSchema)
+      .max(BOT_ACTIONS_MAX_COUNT)
       .optional()
       .describe(
         'Optional legacy action list; prefer `card` for standalone next-step or decision cards.'
@@ -490,25 +490,25 @@ const CoordinatorSendMessageInputSchema = z
     }
   );
 
-const CoordinatorSetStatusInputSchema = z
+const BotSetStatusInputSchema = z
   .object({
     status: z
       .string()
       .trim()
-      .max(MAX_COORDINATOR_STATUS_CHARS)
+      .max(MAX_BOT_STATUS_CHARS)
       .describe(
         'Short single-line working status shown in the coordinator conversation while working.'
       ),
   })
   .strict();
 
-const CoordinatorReactInputSchema = z
+const BotReactInputSchema = z
   .object({
     emoji: z
       .string()
       .trim()
       .min(1)
-      .max(MAX_COORDINATOR_REACTION_CHARS)
+      .max(MAX_BOT_REACTION_CHARS)
       .optional()
       .describe(
         'Short acknowledgement emoji shown on the user message bubble (such as "🫡", "👌", or "👍"). Defaults to "🫡".'
@@ -525,7 +525,7 @@ const CoordinatorReactInputSchema = z
   })
   .strict();
 
-const CoordinatorWorkItemMemberInputSchema = z
+const BotWorkItemMemberInputSchema = z
   .object({
     sessionId: z
       .string()
@@ -546,7 +546,7 @@ const CoordinatorWorkItemMemberInputSchema = z
   })
   .strict();
 
-const CoordinatorWorkItemInputSchema = z
+const BotWorkItemInputSchema = z
   .object({
     workItemId: z
       .string()
@@ -563,7 +563,7 @@ const CoordinatorWorkItemInputSchema = z
       .max(WORK_ITEM_TITLE_MAX_CHARS)
       .optional()
       .describe('Shared task-card title in the user language.'),
-    stage: CoordinatorWorkItemStageSchema.optional().describe(
+    stage: BotWorkItemStageSchema.optional().describe(
       'Task card stage: "proposed" (awaiting user confirmation before spawning child conversations), "working", "blocked" (needs user decision/input), "review" (ready for review/acceptance), or "done".'
     ),
     summary: z
@@ -588,18 +588,18 @@ const CoordinatorWorkItemInputSchema = z
       .describe(
         'Concise confirmation or decision prompt highlighted on the Task Card when stage is "proposed" or "blocked" (pass "" to clear).'
       ),
-    mode: CoordinatorCollaborationModeSchema.optional().describe(
+    mode: BotCollaborationModeSchema.optional().describe(
       'Collaboration mode: "delegated" (coordinator relays outcomes) or "direct" (user works directly in child conversation while coordinator watches milestones).'
     ),
     externalRefs: z
-      .array(CoordinatorExternalRefSchema)
+      .array(BotExternalRefSchema)
       .max(WORK_ITEM_EXTERNAL_REFS_MAX_COUNT)
       .optional()
       .describe(
         'Optional external resource links associated with this WorkItem (for example { kind: "github_issue", uri: "...", label: "#3300" } or Linear/preview links).'
       ),
     members: z
-      .array(CoordinatorWorkItemMemberInputSchema)
+      .array(BotWorkItemMemberInputSchema)
       .max(WORK_ITEM_MEMBERS_MAX_COUNT)
       .optional()
       .describe(
@@ -623,7 +623,7 @@ const CoordinatorWorkItemInputSchema = z
     }
   );
 
-const CoordinatorTriggerToolInputSchema = z
+const BotTriggerToolInputSchema = z
   .object({
     action: z
       .enum(['list', 'propose', 'pause'])
@@ -689,7 +689,7 @@ const CoordinatorTriggerToolInputSchema = z
       .describe(
         'Clear instruction for what you (the coordinator) should summarize or do when matching events arrive (required for "propose").'
       ),
-    policyMode: CoordinatorTriggerPolicyModeSchema.optional().describe(
+    policyMode: BotTriggerPolicyModeSchema.optional().describe(
       'Recommended permission mode: default to "summarize_and_notify" (Notify Only) unless the user explicitly asked to automatically create child conversations ("auto_delegate").'
     ),
     allowedRoleIds: z
@@ -700,7 +700,7 @@ const CoordinatorTriggerToolInputSchema = z
     markdown: z
       .string()
       .trim()
-      .max(MAX_COORDINATOR_MESSAGE_CHARS)
+      .max(MAX_BOT_MESSAGE_CHARS)
       .optional()
       .describe(
         'Optional accompanying chat bubble message shown above the trigger confirmation card.'
@@ -2424,7 +2424,7 @@ type ResolvedMcpSessionCreate = {
 const resolveMcpSessionCreate = (
   input: SessionCreateCommandInput,
   invoking: InvokingTurnContext | undefined,
-  requester: Pick<SessionMeta, 'machineId' | 'project' | 'coordinator'>,
+  requester: Pick<SessionMeta, 'machineId' | 'project' | 'bot'>,
   catalogRole: AgentRole | undefined,
   /**
    * The requester Local Project's linked GitHub repository, present only when
@@ -2432,7 +2432,7 @@ const resolveMcpSessionCreate = (
    */
   cloneableRepo?: string
 ): ResolvedMcpSessionCreate => {
-  const isBotRequester = isCoordinatorSession(requester);
+  const isBotRequester = isBotSession(requester);
   if (!input.agentRoleId) {
     const normalizedInput =
       isBotRequester && input.useCurrentSessionAsParent === undefined
@@ -4141,10 +4141,10 @@ const resolveInvokingTurnContext = async (
     );
   }
   let originThreadId = source.inputConfig.replyTo?.threadRootId?.trim();
-  if (!originThreadId && isCoordinatorSession(session)) {
+  if (!originThreadId && isBotSession(session)) {
     const doc = await manager.getOrCreateSessionDoc(session.id);
     const backend = await createSessionBackend(doc, session);
-    originThreadId = await resolveCoordinatorOperationOriginThreadId({
+    originThreadId = await resolveBotOperationOriginThreadId({
       history: backend.history,
       sourceTurnId: source.id,
       sourceReplyTo: source.inputConfig.replyTo,
@@ -4929,7 +4929,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
         });
       }
     } else if (
-      await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, currentSession)
+      await canInheritBotAttachments(manager, ctx.machineId as MachineId, currentSession)
     ) {
       const sourceTurn = await readCallerSourceTurn(
         manager,
@@ -5332,7 +5332,7 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
         });
       }
     } else if (
-      await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, currentSession)
+      await canInheritBotAttachments(manager, ctx.machineId as MachineId, currentSession)
     ) {
       const sourceTurn = await readCallerSourceTurn(
         manager,
@@ -5353,10 +5353,10 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
     }
     await freezeInvokingAuthor(manager, currentSession, invoking);
     let chatOriginThreadId = invoking.originThreadId;
-    if (!chatOriginThreadId && isCoordinatorSession(currentSession)) {
+    if (!chatOriginThreadId && isBotSession(currentSession)) {
       const callerDoc = await manager.getOrCreateSessionDoc(currentSession.id);
       const callerBackend = await createSessionBackend(callerDoc, currentSession);
-      chatOriginThreadId = await resolveCoordinatorOperationOriginThreadId({
+      chatOriginThreadId = await resolveBotOperationOriginThreadId({
         history: callerBackend.history,
         sourceTurnId: invoking.identity.sourceTurnId,
         targetSessionId: args.sessionId as SessionId,
@@ -5590,12 +5590,12 @@ const tryCreateCommandAttachmentTransfer = (token: string) => {
   }
 };
 
-const canInheritCoordinatorAttachments = async (
+const canInheritBotAttachments = async (
   manager: LoroDocumentManager,
   sourceMachineId: MachineId,
   requester: SessionMeta | undefined
 ): Promise<boolean> => {
-  if (!isCoordinatorSession(requester)) return false;
+  if (!isBotSession(requester)) return false;
   const sourceMachine = await manager.repo.getDocMeta(getMachineRoomId(sourceMachineId));
   return machineSupportsProtocolCapability(
     sourceMachine?.meta as MachineMeta | undefined,
@@ -6123,7 +6123,7 @@ const startSessionCreateManyOperation = async (
     const initialItems = validatedItems.map((item) => item.operationItem);
     const targetDispatchConfigs = validatedItems.map((item) => item.dispatchConfig);
     let batchTargetInputAttachments: SessionInputAttachment[][] | undefined;
-    if (await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, requester)) {
+    if (await canInheritBotAttachments(manager, ctx.machineId as MachineId, requester)) {
       const sourceTurn = await readCallerSourceTurn(
         manager,
         ctx.sessionId,
@@ -6494,7 +6494,7 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
       )
     );
     let batchTargetInputAttachments: SessionInputAttachment[][] | undefined;
-    if (await canInheritCoordinatorAttachments(manager, ctx.machineId as MachineId, requester)) {
+    if (await canInheritBotAttachments(manager, ctx.machineId as MachineId, requester)) {
       const sourceTurn = await readCallerSourceTurn(
         manager,
         ctx.sessionId,
@@ -6726,7 +6726,7 @@ const OPERATION_SNAPSHOT_GUIDANCE = [
 ].join('\n\n');
 
 export interface LodyMcpServerOptions {
-  coordinator?: boolean;
+  botTools?: boolean;
 }
 
 /**
@@ -6896,16 +6896,16 @@ export function buildSessionToolServer(
     }
   );
 
-  if (options?.coordinator === true) {
-    const applyCoordinatorTurnOutput = async (
+  if (options?.botTools === true) {
+    const applyBotTurnOutput = async (
       output:
         | {
             kind: 'message';
             markdown?: string;
             attachments?: string[];
             threadId?: string;
-            card?: z.infer<typeof CoordinatorSendMessageCardInputSchema>;
-            actions?: z.infer<typeof CoordinatorSendMessageActionInputSchema>[];
+            card?: z.infer<typeof BotSendMessageCardInputSchema>;
+            actions?: z.infer<typeof BotSendMessageActionInputSchema>[];
           }
         | { kind: 'status'; status: string }
         | { kind: 'reaction'; emoji?: string; targetTurnId?: string }
@@ -6915,7 +6915,7 @@ export function buildSessionToolServer(
       if (!daemon) throw new Error('Coordinator tools require an active daemon session');
       const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(ctx.sessionId));
       const meta = row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
-      if (!isCoordinatorSession(meta)) {
+      if (!isBotSession(meta)) {
         throw new Error('Coordinator tools are available only inside a coordinator conversation');
       }
       const sessionDoc = await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
@@ -6926,9 +6926,7 @@ export function buildSessionToolServer(
       const normalizedStatus =
         output.kind === 'status' ? output.status.replace(/\s+/g, ' ').trim() : '';
       const normalizedEmoji =
-        output.kind === 'reaction'
-          ? output.emoji?.trim() || DEFAULT_COORDINATOR_REACTION_EMOJI
-          : '';
+        output.kind === 'reaction' ? output.emoji?.trim() || DEFAULT_BOT_REACTION_EMOJI : '';
       const normalizedTargetTurnId =
         output.kind === 'reaction' ? output.targetTurnId?.trim() || undefined : undefined;
 
@@ -6979,15 +6977,15 @@ export function buildSessionToolServer(
 
       const replyTo =
         output.kind === 'message'
-          ? await resolveCoordinatorOutboundReplyRef({
+          ? await resolveBotOutboundReplyRef({
               history: backend.history,
               activeAssistantTurnId: turnId,
               explicitThreadId: output.threadId,
             })
           : undefined;
-      let normalizedCard: CoordinatorProactiveCardSpec | undefined =
+      let normalizedCard: BotProactiveCardSpec | undefined =
         output.kind === 'message' && output.card
-          ? normalizeCoordinatorProactiveCard({
+          ? normalizeBotProactiveCard({
               ...output.card,
               actions: output.card.actions.map((item, idx) => ({
                 ...item,
@@ -6996,9 +6994,9 @@ export function buildSessionToolServer(
               })),
             })
           : undefined;
-      const normalizedActions: CoordinatorActionSpec[] | undefined =
+      const normalizedActions: BotActionSpec[] | undefined =
         output.kind === 'message' && output.actions?.length
-          ? normalizeCoordinatorActionSpecs(
+          ? normalizeBotActionSpecs(
               output.actions.map((item, idx) => ({
                 ...item,
                 id: item.id?.trim() || `act-${idx + 1}`,
@@ -7019,7 +7017,7 @@ export function buildSessionToolServer(
                 ...extractActionLinkedSessionIds(normalizedCard?.actions),
                 ...extractActionLinkedSessionIds(normalizedActions),
               ]) {
-                if (!seen.has(id) && merged.length < COORDINATOR_LINKED_SESSIONS_MAX_COUNT) {
+                if (!seen.has(id) && merged.length < BOT_LINKED_SESSIONS_MAX_COUNT) {
                   seen.add(id);
                   merged.push(id);
                 }
@@ -7065,7 +7063,7 @@ export function buildSessionToolServer(
       }
 
       const result = await backend.applyHistoryAction({
-        kind: 'coordinator-output',
+        kind: 'bot-output',
         ...(turnId ? { turnId } : {}),
         output:
           output.kind === 'message'
@@ -7097,7 +7095,7 @@ export function buildSessionToolServer(
         await sessionDoc.setLastMessageAt(now);
         const totalActionCount =
           (normalizedCard?.actions.length ?? 0) + (normalizedActions?.length ?? 0);
-        if (totalActionCount > 0 && meta?.coordinator) {
+        if (totalActionCount > 0 && meta?.bot) {
           const decisionRawTitle =
             normalizedCard?.title?.trim() ||
             (output.markdown ?? '')
@@ -7108,7 +7106,7 @@ export function buildSessionToolServer(
           const decisionTitle = decisionRawTitle.slice(0, 80).trim();
           await daemon.manager.repo
             .upsertDocMeta(getSessionRoomId(ctx.sessionId), {
-              coordinator: createSessionCoordinatorMarker({
+              bot: createSessionBotMarker({
                 botId: readSessionBotId(meta) ?? undefined,
                 pendingDecisionAt: now,
                 ...(decisionTitle ? { pendingDecisionTitle: decisionTitle } : {}),
@@ -7137,19 +7135,19 @@ export function buildSessionToolServer(
     };
 
     registerSessionTool(
-      COORDINATOR_SEND_MESSAGE_TOOL_NAME,
+      BOT_SEND_MESSAGE_TOOL_NAME,
       {
         summary:
           'Send one Markdown chat bubble (and optional standalone next-step/decision card or attachments) to the user.',
         title: 'Send message to user',
         description:
           'Send one Markdown chat bubble to the user in this coordinator conversation, optionally attaching images, videos, or documents via zero-copy references ("image:<id>", "file:<id>") or workspace file paths, and optionally attaching a standalone interactive `card` (`title`, `summary`, `actions`) for predicted next steps or decisions. Plain assistant text and thoughts are hidden from the user; every message you want the user to read must be sent with this tool. Ready to call directly without lody_help.',
-        inputSchema: CoordinatorSendMessageInputSchema,
+        inputSchema: BotSendMessageInputSchema,
         exemptFromHelp: true,
       },
       async (args) => {
         try {
-          return await applyCoordinatorTurnOutput({
+          return await applyBotTurnOutput({
             kind: 'message',
             markdown: args.markdown,
             attachments: args.attachments,
@@ -7164,18 +7162,18 @@ export function buildSessionToolServer(
     );
 
     registerSessionTool(
-      COORDINATOR_SET_STATUS_TOOL_NAME,
+      BOT_SET_STATUS_TOOL_NAME,
       {
         summary: 'Show a live working status indicator in a coordinator conversation.',
         title: 'Set coordinator working status',
         description:
           'Update the live working status shown in this coordinator conversation while you look up information, inspect tasks, or prepare and dispatch conversations. Pass a short single-line status phrase in the user language (or an empty string to clear). Replaced by newer calls and automatically hidden once your turn finishes. Ready to call directly without lody_help.',
-        inputSchema: CoordinatorSetStatusInputSchema,
+        inputSchema: BotSetStatusInputSchema,
         exemptFromHelp: true,
       },
       async (args) => {
         try {
-          return await applyCoordinatorTurnOutput({ kind: 'status', status: args.status });
+          return await applyBotTurnOutput({ kind: 'status', status: args.status });
         } catch (error) {
           return mcpErrorResult(error);
         }
@@ -7183,18 +7181,18 @@ export function buildSessionToolServer(
     );
 
     registerSessionTool(
-      COORDINATOR_REACT_TOOL_NAME,
+      BOT_REACT_TOOL_NAME,
       {
         summary: 'Add a lightweight emoji reaction (e.g. 🫡 or 👌) onto the user message bubble.',
         title: 'React to user message',
         description:
           'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation. Use this for lightweight acknowledgements instead of sending a redundant confirmation chat bubble. Ready to call directly without lody_help.',
-        inputSchema: CoordinatorReactInputSchema,
+        inputSchema: BotReactInputSchema,
         exemptFromHelp: true,
       },
       async (args) => {
         try {
-          return await applyCoordinatorTurnOutput({
+          return await applyBotTurnOutput({
             kind: 'reaction',
             emoji: args.emoji,
             targetTurnId: args.targetTurnId,
@@ -7206,14 +7204,14 @@ export function buildSessionToolServer(
     );
 
     registerSessionTool(
-      COORDINATOR_WORK_ITEM_TOOL_NAME,
+      BOT_WORK_ITEM_TOOL_NAME,
       {
         summary:
           'Create or update a multi-session task group (WorkItem) and bind collaborating child conversations, collaboration mode, or external links.',
         title: 'Manage coordinator work item',
         description:
           'Create or update a coordinator WorkItem (task group `T<n>`) in this project. Use this when multiple child conversations collaborate on one goal (such as an implementer conversation plus a reviewer conversation, or conversations across multiple repositories/submodules), when setting `mode: "direct"` vs `"delegated"`, or when attaching external issue/preview links. Pass an existing lead child `sessionId` as `workItemId` when promoting an existing single-conversation task into a group so its `T<n>` number stays unchanged. Ready to call directly without lody_help.',
-        inputSchema: CoordinatorWorkItemInputSchema,
+        inputSchema: BotWorkItemInputSchema,
         exemptFromHelp: true,
       },
       async (args) => {
@@ -7224,7 +7222,7 @@ export function buildSessionToolServer(
           const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(ctx.sessionId));
           const meta =
             row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
-          if (!isCoordinatorSession(meta)) {
+          if (!isBotSession(meta)) {
             throw new Error(
               'Coordinator tools are available only inside a coordinator conversation'
             );
@@ -7284,11 +7282,9 @@ export function buildSessionToolServer(
             : ((await sessionDoc!.getDocState())?.workItems ?? {});
           if (
             !currentMap[workItemId] &&
-            Object.keys(currentMap).length >= COORDINATOR_WORK_ITEMS_MAX_COUNT
+            Object.keys(currentMap).length >= BOT_WORK_ITEMS_MAX_COUNT
           ) {
-            throw new Error(
-              `Coordinator WorkItem limit (${COORDINATOR_WORK_ITEMS_MAX_COUNT}) reached`
-            );
+            throw new Error(`Coordinator WorkItem limit (${BOT_WORK_ITEMS_MAX_COUNT}) reached`);
           }
 
           const now = getServerNow();
@@ -7320,11 +7316,11 @@ export function buildSessionToolServer(
               : undefined;
           const normalizedRefs =
             args.externalRefs !== undefined
-              ? normalizeCoordinatorExternalRefs(args.externalRefs)
+              ? normalizeBotExternalRefs(args.externalRefs)
               : undefined;
 
           const buildUpdatedWorkItem = (
-            existing: import('@lody/shared').CoordinatorWorkItemDoc | undefined
+            existing: import('@lody/shared').BotWorkItemDoc | undefined
           ) => {
             const nextStage = args.stage ?? existing?.stage;
             const nextSummary =
@@ -7385,7 +7381,7 @@ export function buildSessionToolServer(
                 workItemId,
                 buildUpdatedWorkItem
               )
-            : sessionDoc!.upsertCoordinatorWorkItem(workItemId, buildUpdatedWorkItem);
+            : sessionDoc!.upsertBotWorkItem(workItemId, buildUpdatedWorkItem);
 
           for (const member of resolvedMembers) {
             await daemon.manager.repo.upsertDocMeta(getSessionRoomId(member.sessionId), {
@@ -7407,14 +7403,14 @@ export function buildSessionToolServer(
     );
 
     registerSessionTool(
-      COORDINATOR_TRIGGER_TOOL_NAME,
+      BOT_TRIGGER_TOOL_NAME,
       {
         summary:
           'List mounted coordinator triggers, propose a GitHub monitor trigger for user confirmation, or pause a trigger.',
         title: 'Manage coordinator triggers',
         description:
           'Manage standing event triggers on this coordinator conversation. Actions: "list" (inspect active triggers and GitHub connection status), "propose" (send an interactive confirmation card to enable a GitHub trigger; nothing runs until the user confirms), and "pause" (pause an existing trigger). For time-based recurring triggers, use lody_schedule propose with destination { kind: "existing_session", sessionId } targeting this coordinator. Ready to call directly without lody_help.',
-        inputSchema: CoordinatorTriggerToolInputSchema,
+        inputSchema: BotTriggerToolInputSchema,
         exemptFromHelp: true,
       },
       async (args) => {
@@ -7426,17 +7422,17 @@ export function buildSessionToolServer(
             ctx.workspaceId !== daemon.workspaceId ||
             ctx.machineId !== daemon.machineId
           ) {
-            throw new Error(`${COORDINATOR_TRIGGER_TOOL_NAME} requires the local daemon workspace`);
+            throw new Error(`${BOT_TRIGGER_TOOL_NAME} requires the local daemon workspace`);
           }
           const sessionId = ctx.sessionId as SessionId;
           const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
           const meta = row?.meta as SessionMeta | undefined;
-          if (!row || !meta || isLoroRepoDocDeleted(row) || !isCoordinatorSession(meta)) {
+          if (!row || !meta || isLoroRepoDocDeleted(row) || !isBotSession(meta)) {
             throw new Error(
-              `${COORDINATOR_TRIGGER_TOOL_NAME} is only available in coordinator conversations`
+              `${BOT_TRIGGER_TOOL_NAME} is only available in coordinator conversations`
             );
           }
-          const triggerService = daemon.coordinatorTriggers;
+          const triggerService = daemon.botTriggers;
           if (!triggerService) {
             throw new Error('Coordinator trigger service unavailable on this daemon');
           }
@@ -7483,7 +7479,7 @@ export function buildSessionToolServer(
             pollIntervalSec: args.pollIntervalSec ?? 60,
           };
           const recommendedMode = args.policyMode ?? 'summarize_and_notify';
-          const basePayload: CoordinatorTriggerUpsertPayload = {
+          const basePayload: BotTriggerUpsertPayload = {
             triggerId,
             title: args.title,
             enabled: true,
@@ -7494,7 +7490,7 @@ export function buildSessionToolServer(
               maxChildrenPerRun: 2,
             },
           };
-          const delegatePayload: CoordinatorTriggerUpsertPayload = {
+          const delegatePayload: BotTriggerUpsertPayload = {
             ...basePayload,
             policy: {
               mode: 'auto_delegate',
@@ -7513,7 +7509,7 @@ export function buildSessionToolServer(
                     tone: 'primary' as const,
                     intent: {
                       kind: 'client_command' as const,
-                      command: COORDINATOR_CLIENT_COMMANDS.triggerEnable,
+                      command: BOT_CLIENT_COMMANDS.triggerEnable,
                       params: { payload: delegatePayload },
                     },
                   },
@@ -7524,7 +7520,7 @@ export function buildSessionToolServer(
                     tone: 'default' as const,
                     intent: {
                       kind: 'client_command' as const,
-                      command: COORDINATOR_CLIENT_COMMANDS.triggerEnable,
+                      command: BOT_CLIENT_COMMANDS.triggerEnable,
                       params: { payload: basePayload },
                     },
                   },
@@ -7537,7 +7533,7 @@ export function buildSessionToolServer(
                     tone: 'primary' as const,
                     intent: {
                       kind: 'client_command' as const,
-                      command: COORDINATOR_CLIENT_COMMANDS.triggerEnable,
+                      command: BOT_CLIENT_COMMANDS.triggerEnable,
                       params: { payload: basePayload },
                     },
                   },
@@ -7548,13 +7544,13 @@ export function buildSessionToolServer(
                     tone: 'default' as const,
                     intent: {
                       kind: 'client_command' as const,
-                      command: COORDINATOR_CLIENT_COMMANDS.triggerEnable,
+                      command: BOT_CLIENT_COMMANDS.triggerEnable,
                       params: { payload: delegatePayload },
                     },
                   },
                 ];
 
-          await applyCoordinatorTurnOutput({
+          await applyBotTurnOutput({
             kind: 'message',
             markdown: args.markdown ?? '',
             card: {
@@ -8149,11 +8145,11 @@ export function buildSessionToolServer(
     requireRoleWhenAllowlisted?: boolean;
   }): Promise<void> => {
     const daemon = getDaemonWorkspace();
-    if (!daemon?.coordinatorTriggers) return;
+    if (!daemon?.botTriggers) return;
     const ctx = getSessionContext();
     const sessionId = ctx.sessionId as SessionId;
     const invocation = daemon.readInvocation(sessionId);
-    await daemon.coordinatorTriggers.assertDelegationAllowed({
+    await daemon.botTriggers.assertDelegationAllowed({
       sessionId,
       sourceTurnId: invocation.active ? invocation.sourceTurnId : undefined,
       requestedCount: args.requestedCount,

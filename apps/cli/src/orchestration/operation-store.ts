@@ -318,7 +318,7 @@ export type AcceptOperationOptions = {
   fingerprintCommand?: unknown;
 };
 
-export type CoordinatorReadCursorRow = {
+export type BotReadCursorRow = {
   targetSessionId: string;
   latestUserMsgId?: string;
   lastMessageAt: number;
@@ -327,7 +327,7 @@ export type CoordinatorReadCursorRow = {
   updatedAt: number;
 };
 
-export type CoordinatorReadCursorInput = {
+export type BotReadCursorInput = {
   targetSessionId: string;
   latestUserMsgId?: string;
   lastMessageAt: number;
@@ -335,14 +335,14 @@ export type CoordinatorReadCursorInput = {
   prSignature: string;
 };
 
-export type CoordinatorCursorStorePort = {
-  readCoordinatorTurnDelta(coordinatorSessionId: SessionId, userTurnId: string): string | undefined;
-  readCoordinatorCursors(coordinatorSessionId: SessionId): Map<string, CoordinatorReadCursorRow>;
-  commitCoordinatorTurnDelta(args: {
+export type BotCursorStorePort = {
+  readBotTurnDelta(coordinatorSessionId: SessionId, userTurnId: string): string | undefined;
+  readBotCursors(coordinatorSessionId: SessionId): Map<string, BotReadCursorRow>;
+  commitBotTurnDelta(args: {
     coordinatorSessionId: SessionId;
     userTurnId: string;
     deltaText: string;
-    cursors: readonly CoordinatorReadCursorInput[];
+    cursors: readonly BotReadCursorInput[];
     removedTargetIds?: readonly string[];
   }): void;
 };
@@ -954,27 +954,25 @@ export class LodyOperationStore {
         .prepare('DELETE FROM operations WHERE requester_session_id = ?')
         .run(requesterSessionId);
       this.db
-        .prepare(
-          'DELETE FROM coordinator_read_cursors WHERE coordinator_session_id = ? OR target_session_id = ?'
-        )
+        .prepare('DELETE FROM bot_read_cursors WHERE bot_session_id = ? OR target_session_id = ?')
         .run(requesterSessionId, requesterSessionId);
       this.db
         .prepare(
-          'DELETE FROM coordinator_child_watermarks WHERE coordinator_session_id = ? OR target_session_id = ?'
+          'DELETE FROM bot_child_watermarks WHERE bot_session_id = ? OR target_session_id = ?'
         )
         .run(requesterSessionId, requesterSessionId);
       this.db
-        .prepare('DELETE FROM coordinator_turn_deltas WHERE coordinator_session_id = ?')
+        .prepare('DELETE FROM bot_turn_deltas WHERE bot_session_id = ?')
         .run(requesterSessionId);
     }).immediate();
   }
 
-  readCoordinatorChildWatermarks(coordinatorSessionId: SessionId): Map<string, string> {
+  readBotChildWatermarks(coordinatorSessionId: SessionId): Map<string, string> {
     const rows = this.db
       .prepare(
         `SELECT target_session_id, settled_turn_id
-         FROM coordinator_child_watermarks
-         WHERE coordinator_session_id = ?`
+         FROM bot_child_watermarks
+         WHERE bot_session_id = ?`
       )
       .all(coordinatorSessionId) as Array<{
       target_session_id: string;
@@ -987,7 +985,7 @@ export class LodyOperationStore {
     return out;
   }
 
-  inspectCoordinatorTarget(
+  inspectBotTarget(
     coordinatorSessionId: SessionId,
     targetSessionId: SessionId,
     settledTurnId: string
@@ -1061,7 +1059,7 @@ export class LodyOperationStore {
     };
   }
 
-  recordCoordinatorDirectChildCompletion(args: {
+  recordBotDirectChildCompletion(args: {
     workspaceId: WorkspaceId;
     coordinatorSessionId: SessionId;
     userId: string;
@@ -1079,13 +1077,13 @@ export class LodyOperationStore {
     this.transaction(() => {
       this.db
         .prepare(
-          `INSERT INTO coordinator_child_watermarks (
-             coordinator_session_id,
+          `INSERT INTO bot_child_watermarks (
+             bot_session_id,
              target_session_id,
              settled_turn_id,
              updated_at
            ) VALUES (?, ?, ?, ?)
-           ON CONFLICT(coordinator_session_id, target_session_id) DO UPDATE SET
+           ON CONFLICT(bot_session_id, target_session_id) DO UPDATE SET
              settled_turn_id = excluded.settled_turn_id,
              updated_at = excluded.updated_at`
         )
@@ -1110,24 +1108,21 @@ export class LodyOperationStore {
     return inserted;
   }
 
-  readCoordinatorTurnDelta(
-    coordinatorSessionId: SessionId,
-    userTurnId: string
-  ): string | undefined {
+  readBotTurnDelta(coordinatorSessionId: SessionId, userTurnId: string): string | undefined {
     const row = this.db
       .prepare(
-        'SELECT delta_text FROM coordinator_turn_deltas WHERE coordinator_session_id = ? AND user_turn_id = ?'
+        'SELECT delta_text FROM bot_turn_deltas WHERE bot_session_id = ? AND user_turn_id = ?'
       )
       .get(coordinatorSessionId, userTurnId) as { delta_text: string } | undefined;
     return row?.delta_text;
   }
 
-  readCoordinatorCursors(coordinatorSessionId: SessionId): Map<string, CoordinatorReadCursorRow> {
+  readBotCursors(coordinatorSessionId: SessionId): Map<string, BotReadCursorRow> {
     const rows = this.db
       .prepare(
         `SELECT target_session_id, latest_user_msg_id, last_message_at, status_signature, pr_signature, updated_at
-         FROM coordinator_read_cursors
-         WHERE coordinator_session_id = ?`
+         FROM bot_read_cursors
+         WHERE bot_session_id = ?`
       )
       .all(coordinatorSessionId) as Array<{
       target_session_id: string;
@@ -1137,7 +1132,7 @@ export class LodyOperationStore {
       pr_signature: string;
       updated_at: number;
     }>;
-    const out = new Map<string, CoordinatorReadCursorRow>();
+    const out = new Map<string, BotReadCursorRow>();
     for (const row of rows) {
       out.set(row.target_session_id, {
         targetSessionId: row.target_session_id,
@@ -1151,18 +1146,18 @@ export class LodyOperationStore {
     return out;
   }
 
-  commitCoordinatorTurnDelta(args: {
+  commitBotTurnDelta(args: {
     coordinatorSessionId: SessionId;
     userTurnId: string;
     deltaText: string;
-    cursors: readonly CoordinatorReadCursorInput[];
+    cursors: readonly BotReadCursorInput[];
     removedTargetIds?: readonly string[];
   }): void {
     const nowMs = this.now();
     this.transaction(() => {
       if (args.removedTargetIds && args.removedTargetIds.length > 0) {
         const deleteStmt = this.db.prepare(
-          'DELETE FROM coordinator_read_cursors WHERE coordinator_session_id = ? AND target_session_id = ?'
+          'DELETE FROM bot_read_cursors WHERE bot_session_id = ? AND target_session_id = ?'
         );
         for (const targetId of args.removedTargetIds) {
           deleteStmt.run(args.coordinatorSessionId, targetId);
@@ -1170,8 +1165,8 @@ export class LodyOperationStore {
       }
       if (args.cursors.length > 0) {
         const upsertStmt = this.db.prepare(
-          `INSERT INTO coordinator_read_cursors (
-             coordinator_session_id,
+          `INSERT INTO bot_read_cursors (
+             bot_session_id,
              target_session_id,
              latest_user_msg_id,
              last_message_at,
@@ -1179,7 +1174,7 @@ export class LodyOperationStore {
              pr_signature,
              updated_at
            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(coordinator_session_id, target_session_id) DO UPDATE SET
+           ON CONFLICT(bot_session_id, target_session_id) DO UPDATE SET
              latest_user_msg_id = excluded.latest_user_msg_id,
              last_message_at = excluded.last_message_at,
              status_signature = excluded.status_signature,
@@ -1200,13 +1195,13 @@ export class LodyOperationStore {
       }
       this.db
         .prepare(
-          `INSERT INTO coordinator_turn_deltas (
-             coordinator_session_id,
+          `INSERT INTO bot_turn_deltas (
+             bot_session_id,
              user_turn_id,
              delta_text,
              updated_at
            ) VALUES (?, ?, ?, ?)
-           ON CONFLICT(coordinator_session_id) DO UPDATE SET
+           ON CONFLICT(bot_session_id) DO UPDATE SET
              user_turn_id = excluded.user_turn_id,
              delta_text = excluded.delta_text,
              updated_at = excluded.updated_at`
@@ -1215,8 +1210,8 @@ export class LodyOperationStore {
     }).immediate();
   }
 
-  readCoordinatorStoreDiagnostics(coordinatorSessionId: SessionId): {
-    cursors: CoordinatorReadCursorRow[];
+  readBotStoreDiagnostics(coordinatorSessionId: SessionId): {
+    cursors: BotReadCursorRow[];
     lastTurnDelta?: { userTurnId: string; deltaText: string; updatedAt: number };
     operations: Array<{
       operationId: string;
@@ -1227,13 +1222,13 @@ export class LodyOperationStore {
       targets: Array<{ sessionId?: string; status: string }>;
     }>;
   } {
-    const cursors = [...this.readCoordinatorCursors(coordinatorSessionId).values()].sort(
+    const cursors = [...this.readBotCursors(coordinatorSessionId).values()].sort(
       (a, b) =>
         b.lastMessageAt - a.lastMessageAt || a.targetSessionId.localeCompare(b.targetSessionId)
     );
     const deltaRow = this.db
       .prepare(
-        'SELECT user_turn_id, delta_text, updated_at FROM coordinator_turn_deltas WHERE coordinator_session_id = ?'
+        'SELECT user_turn_id, delta_text, updated_at FROM bot_turn_deltas WHERE bot_session_id = ?'
       )
       .get(coordinatorSessionId) as
       | { user_turn_id: string; delta_text: string; updated_at: number }
@@ -1679,28 +1674,28 @@ export class LodyOperationStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS coordinator_read_cursors (
-        coordinator_session_id TEXT NOT NULL,
+      CREATE TABLE IF NOT EXISTS bot_read_cursors (
+        bot_session_id TEXT NOT NULL,
         target_session_id TEXT NOT NULL,
         latest_user_msg_id TEXT,
         last_message_at INTEGER NOT NULL DEFAULT 0,
         status_signature TEXT NOT NULL DEFAULT '',
         pr_signature TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL,
-        PRIMARY KEY (coordinator_session_id, target_session_id)
+        PRIMARY KEY (bot_session_id, target_session_id)
       );
-      CREATE TABLE IF NOT EXISTS coordinator_turn_deltas (
-        coordinator_session_id TEXT PRIMARY KEY,
+      CREATE TABLE IF NOT EXISTS bot_turn_deltas (
+        bot_session_id TEXT PRIMARY KEY,
         user_turn_id TEXT NOT NULL,
         delta_text TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS coordinator_child_watermarks (
-        coordinator_session_id TEXT NOT NULL,
+      CREATE TABLE IF NOT EXISTS bot_child_watermarks (
+        bot_session_id TEXT NOT NULL,
         target_session_id TEXT NOT NULL,
         settled_turn_id TEXT NOT NULL,
         updated_at INTEGER NOT NULL,
-        PRIMARY KEY (coordinator_session_id, target_session_id)
+        PRIMARY KEY (bot_session_id, target_session_id)
       );
     `);
       if (hasInbox) {
@@ -1762,9 +1757,9 @@ export class LodyOperationStore {
       'table:orchestration_meta',
       'table:operation_authors',
       'table:operation_inputs',
-      'table:coordinator_read_cursors',
-      'table:coordinator_turn_deltas',
-      'table:coordinator_child_watermarks',
+      'table:bot_read_cursors',
+      'table:bot_turn_deltas',
+      'table:bot_child_watermarks',
     ]);
     const existingObjects = this.db
       .prepare(

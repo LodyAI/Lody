@@ -612,7 +612,7 @@ function SessionFileContentViewImpl({
     [effectiveWorkspaceId, localMachineId, localProjectRootPath, session]
   );
   const localFileSourceKind = localFileSource?.kind ?? null;
-  const localProjectWorkspaceId =
+  const localBotWorkspaceId =
     localFileSource?.kind === 'local-project' ? localFileSource.workspaceId : null;
   const localProjectMachineId =
     localFileSource?.kind === 'local-project' ? session.machineId : null;
@@ -709,7 +709,7 @@ function SessionFileContentViewImpl({
   const contentTargetKey = [
     fileContentSource,
     localFileSourceKind ?? '',
-    localProjectWorkspaceId ?? '',
+    localBotWorkspaceId ?? '',
     localProjectId ?? '',
     localWorktreeRepoKey ?? '',
     localWorktreeSessionId ?? '',
@@ -727,7 +727,7 @@ function SessionFileContentViewImpl({
     setIsRefreshing(false);
   }, [
     localFileSourceKind,
-    localProjectWorkspaceId,
+    localBotWorkspaceId,
     localProjectId,
     localWorktreeRepoKey,
     localWorktreeSessionId,
@@ -796,14 +796,14 @@ function SessionFileContentViewImpl({
           }
 
           const readResult =
-            localFileSourceKind === 'local-project' && localProjectWorkspaceId && localProjectId
+            localFileSourceKind === 'local-project' && localBotWorkspaceId && localProjectId
               ? (() => {
                   const canUseIpc =
                     Boolean(getIpcServices()) &&
                     (!localProjectMachineId || localProjectMachineId === localMachineId);
                   if (canUseIpc) {
                     return createLocalProjectIpcFileTransport({
-                      workspaceId: localProjectWorkspaceId,
+                      workspaceId: localBotWorkspaceId,
                       localProjectId,
                     }).readFile({
                       relativePath: normalizedPath,
@@ -819,7 +819,7 @@ function SessionFileContentViewImpl({
                     );
                   }
                   return createLocalProjectRpcFileTransport({
-                    workspaceId: localProjectWorkspaceId,
+                    workspaceId: localBotWorkspaceId,
                     machineId: localProjectMachineId,
                     localProjectId,
                     requestedByUserId: currentUserId,
@@ -954,7 +954,7 @@ function SessionFileContentViewImpl({
     localFileSourceKind,
     localMachineId,
     localProjectMachineId,
-    localProjectWorkspaceId,
+    localBotWorkspaceId,
     localProjectId,
     localWorktreeRepoKey,
     localWorktreeSessionId,

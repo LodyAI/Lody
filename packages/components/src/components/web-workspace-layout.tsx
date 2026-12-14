@@ -24,7 +24,7 @@ import {
   getNavigationSidebarMinWidth,
 } from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
-import { GlobalNeedsYouToastHost } from './project-mode/global-needs-you-toast';
+import { GlobalNeedsYouToastHost } from './bot/global-needs-you-toast';
 import { WorkspaceCard } from './workspace-frame';
 import { todayPinnedAtom } from '@/atoms/sidebar-state';
 

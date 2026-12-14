@@ -587,9 +587,9 @@ be a security boundary. Naming refs after user text needs a source provably isol
 prompt, and no such source exists at session-ready: the ACP title has not arrived yet, and the
 isolated generator's own fallback is the raw prompt.
 
-### Client system prompts (coordinator conversations)
+### Client system prompts (Bot conversations)
 
-A coordinator conversation (`SessionMeta.coordinator: { version: 1 }`) is the only
+A Bot conversation (`SessionMeta.bot: { version: 1 }`) is the only
 conversation that sends a client system prompt. `AgentClient` receives it as the
 `systemPrompt` option and puts the unstable ACP field
 `systemPrompt: { mode: 'append', content: [{ type: 'text', text }] }` on every
@@ -605,10 +605,10 @@ Without it, startup fails with `[ACP_SYSTEM_PROMPT_UNSUPPORTED]` before any sess
 exists; the prompt is never moved into a user message the way a Role's `promptPrefix`
 is. Probes and real session starts record the result as `systemPrompt` on the
 capability entry, and the renderer offers only configurations whose entry says `true`
-on a machine advertising the `coordinatorSessions` protocol capability. Entries written
+on a machine advertising the `botSessions` protocol capability. Entries written
 before this field have no value and count as unsupported until the configuration starts
 a conversation or is refreshed. A marker version this build does not know fails with
-`[COORDINATOR_UNSUPPORTED]` instead of running without the prompt.
+`[BOT_SESSION_UNSUPPORTED]` instead of running without the prompt.
 
 Adapter source at the pinned submodule commits (2026-11-12) advertises the capability
 for Claude (append and override), Codex (append only), DeepSeek Harness, Pi, and Kimi

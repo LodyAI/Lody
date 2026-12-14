@@ -612,11 +612,11 @@ describe('MCP session_history by turnId', () => {
     expect(typeof tokenCapped.nextCursor).toBe('string');
   });
 
-  it('extracts coordinator_message bodies, card fallback, and attachments for Operation completion previews', () => {
+  it('extracts bot_message bodies, card fallback, and attachments for Operation completion previews', () => {
     const turn = {
       items: [
         {
-          type: 'coordinator_message' as const,
+          type: 'bot_message' as const,
           id: 'bubble-1',
           body: 'Release v2.4.0 tagged and verified.',
           images: [
@@ -637,7 +637,7 @@ describe('MCP session_history by turnId', () => {
           ],
         },
         {
-          type: 'coordinator_message' as const,
+          type: 'bot_message' as const,
           id: 'bubble-card',
           body: '',
           card: {

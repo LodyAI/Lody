@@ -107,10 +107,10 @@ export const coordinatorSessionsLayer = (
     ...(options.listSessionMetas
       ? { listSessionMetas: io(() => options.listSessionMetas!()) }
       : {}),
-    readCoordinatorWorkItems: (id) =>
+    readBotWorkItems: (id) =>
       io(async () => {
-        if (options.readCoordinatorWorkItems) {
-          return await options.readCoordinatorWorkItems(id);
+        if (options.readBotWorkItems) {
+          return await options.readBotWorkItems(id);
         }
         const doc = await options.workspaceDocument.getOrCreateSessionDoc(id);
         const state = await (doc as { getDocState?: () => Promise<{ workItems?: unknown }> })

@@ -367,14 +367,14 @@ it('validates coordinator triggers requests and responses across both IPC guards
     expect(
       validate({
         ...scope,
-        type: 'session/coordinator-triggers',
+        type: 'session/bot-triggers',
         action: { kind: 'status' },
       })
     ).toBe(true);
     expect(
       validate({
         ...scope,
-        type: 'session/coordinator-triggers',
+        type: 'session/bot-triggers',
         action: {},
       })
     ).toBe(false);
@@ -382,7 +382,7 @@ it('validates coordinator triggers requests and responses across both IPC guards
   for (const validate of [isLocalSessionControlResponse, isLocalSessionControlResponseCjs]) {
     expect(
       validate({
-        type: 'session/coordinator-triggers_response',
+        type: 'session/bot-triggers_response',
         sessionId: 'coord-1',
         ok: true,
         triggerId: 'trg_1',
@@ -390,7 +390,7 @@ it('validates coordinator triggers requests and responses across both IPC guards
     ).toBe(true);
     expect(
       validate({
-        type: 'session/coordinator-triggers_response',
+        type: 'session/bot-triggers_response',
         sessionId: 'coord-1',
       })
     ).toBe(false);

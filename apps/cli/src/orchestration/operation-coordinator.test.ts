@@ -2502,7 +2502,7 @@ it('wakes coordinator on child turn completion even while child is viewed or aft
 
   h.metas.set(h.requesterSessionId, {
     ...h.metas.get(h.requesterSessionId)!,
-    coordinator: { version: 1 },
+    bot: { version: 1 },
     latestUserMsgId: 'coord-root-turn',
     lastHandledUserMsgId: 'coord-root-turn',
   });
@@ -2528,7 +2528,7 @@ it('wakes coordinator on child turn completion even while child is viewed or aft
     },
   });
   h.coordinatorOptions.listSessionMetas = async () => [...h.metas.values()];
-  h.coordinatorOptions.readCoordinatorWorkItems = async () => ({});
+  h.coordinatorOptions.readBotWorkItems = async () => ({});
 
   h.coordinator.start();
   await h.coordinator.idle();

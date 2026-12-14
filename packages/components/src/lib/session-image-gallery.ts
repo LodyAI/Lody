@@ -96,7 +96,7 @@ export const collectSessionImageGalleryEntries = (
         return;
       }
 
-      if (item.type === 'coordinator_message') {
+      if (item.type === 'bot_message') {
         item.images?.forEach((image, imageIndex) => {
           entries.push(
             createSessionImageGalleryEntry({

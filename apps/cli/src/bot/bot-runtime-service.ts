@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import {
   getServerNow,
   getSessionRoomId,
-  isCoordinatorSession,
+  isBotSession,
   isFreshLodyPresenceState,
   isLoroRepoDocDeleted,
   normalizeSessionTurnInputConfig,
@@ -11,27 +11,24 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import type { CoordinatorTriggerService } from '@/automations/connectors/service';
+import type { BotTriggerService } from '@/automations/connectors/service';
 import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
 import { classifyMachinePresence } from '@/commands/session-machine-presence';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import {
   extractChildDirectTailSummary,
-  resolveCoordinatorProjectFactsDelta,
-} from '@/lib/coordinator-project-delta';
-import { resolveCoordinatorPromptReplyHeader } from '@/lib/coordinator-reply-context';
+  resolveBotProjectFactsDelta,
+} from '@/bot/bot-project-delta';
+import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { reportIfWasmFault } from '@/lib/loro/wasm-runtime-health';
-import {
-  buildChildTurnWatchdogSnapshot,
-  CoordinatorChildWatchdog,
-} from '@/orchestration/coordinator-child-watchdog';
+import { buildChildTurnWatchdogSnapshot, BotChildWatchdog } from '@/bot/bot-child-watchdog';
 import type { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import {
-  readMergedCoordinatorWorkItems,
+  readMergedBotWorkItems,
   resolveBotSessionBootstrap,
   resolveSessionBotIdFromRepo,
   type BotSessionBootstrap,
@@ -61,12 +58,12 @@ export interface BotRuntimeServiceDeps {
  */
 export class BotRuntimeService {
   private readonly deps: BotRuntimeServiceDeps;
-  private readonly childWatchdog: CoordinatorChildWatchdog;
-  private triggerService?: CoordinatorTriggerService;
+  private readonly childWatchdog: BotChildWatchdog;
+  private triggerService?: BotTriggerService;
 
   constructor(deps: BotRuntimeServiceDeps) {
     this.deps = deps;
-    this.childWatchdog = new CoordinatorChildWatchdog({
+    this.childWatchdog = new BotChildWatchdog({
       machineId: deps.machineId,
       logger: deps.logger,
       now: getServerNow,
@@ -76,7 +73,7 @@ export class BotRuntimeService {
         const row = await deps.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
         return row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
       },
-      readCoordinatorWorkItems: async (coordinatorSessionId) => {
+      readBotWorkItems: async (coordinatorSessionId) => {
         const [metaRow, doc] = await Promise.all([
           deps.workspaceDocument.repo
             .getDocMeta(getSessionRoomId(coordinatorSessionId))
@@ -84,7 +81,7 @@ export class BotRuntimeService {
           deps.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId),
         ]);
         const state = await doc.getDocState();
-        return await readMergedCoordinatorWorkItems({
+        return await readMergedBotWorkItems({
           repo: deps.workspaceDocument.repo,
           workspaceId: deps.workspaceId,
           meta: metaRow?.meta as SessionMeta | undefined,
@@ -200,20 +197,20 @@ export class BotRuntimeService {
     await this.childWatchdog.stop();
   }
 
-  setTriggers(service: CoordinatorTriggerService | undefined): void {
+  setTriggers(service: BotTriggerService | undefined): void {
     this.triggerService = service;
   }
 
-  getTriggers(): CoordinatorTriggerService | undefined {
+  getTriggers(): BotTriggerService | undefined {
     return this.triggerService;
   }
 
   readDiagnostics(sessionId: SessionId) {
-    return this.deps.operationCoordinator.readCoordinatorStoreDiagnostics(sessionId);
+    return this.deps.operationCoordinator.readBotStoreDiagnostics(sessionId);
   }
 
   async resolveSessionBootstrap(
-    meta: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined
+    meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
   ): Promise<BotSessionBootstrap> {
     return await resolveBotSessionBootstrap(
       this.deps.workspaceDocument.repo,
@@ -252,13 +249,13 @@ export class BotRuntimeService {
       const ownMetaRow = await this.deps.workspaceDocument.repo
         .getDocMeta(getSessionRoomId(sessionId))
         .catch(() => undefined);
-      const isCoordinator = isCoordinatorSession(ownMetaRow?.meta as SessionMeta | undefined);
+      const isCoordinator = isBotSession(ownMetaRow?.meta as SessionMeta | undefined);
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const backend = await createSessionBackend(
         sessionDoc,
         ownMetaRow?.meta as SessionMeta | undefined
       );
-      return await resolveCoordinatorPromptReplyHeader({
+      return await resolveBotPromptReplyHeader({
         history: backend.history,
         workspaceId,
         userTurnId,
@@ -294,8 +291,8 @@ export class BotRuntimeService {
         .getDocMeta(getSessionRoomId(sessionId))
         .catch(() => undefined);
       const ownMeta = ownMetaRow?.meta as SessionMeta | undefined;
-      if (!isCoordinatorSession(ownMeta) || !ownMeta?.userId) return undefined;
-      const cursorStore = this.deps.operationCoordinator.getCoordinatorCursorStore();
+      if (!isBotSession(ownMeta) || !ownMeta?.userId) return undefined;
+      const cursorStore = this.deps.operationCoordinator.getBotCursorStore();
       if (!cursorStore) return undefined;
       const [sessionDoc, aliveSessions, coordinatorBotId] = await Promise.all([
         this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId),
@@ -303,13 +300,13 @@ export class BotRuntimeService {
         resolveSessionBotIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, ownMeta),
       ]);
       const docState = await sessionDoc.getDocState();
-      const mergedWorkItems = await readMergedCoordinatorWorkItems({
+      const mergedWorkItems = await readMergedBotWorkItems({
         repo: this.deps.workspaceDocument.repo,
         workspaceId,
         meta: ownMeta,
         sessionWorkItems: docState?.workItems,
       });
-      return await resolveCoordinatorProjectFactsDelta({
+      return await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: sessionId,
         coordinatorBotId,

@@ -460,7 +460,7 @@ import {
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
-import { readMergedCoordinatorWorkItems } from '@/bot/bot-catalog';
+import { readMergedBotWorkItems } from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -2981,13 +2981,13 @@ export class MessageHandler {
     }
   }
 
-  setCoordinatorTriggers(
-    service: import('@/automations/connectors/service').CoordinatorTriggerService | undefined
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
   ): void {
     this.botRuntime.setTriggers(service);
   }
 
-  readCoordinatorStoreDiagnostics(sessionId: SessionId) {
+  readBotStoreDiagnostics(sessionId: SessionId) {
     return this.botRuntime.readDiagnostics(sessionId);
   }
 
@@ -5243,7 +5243,7 @@ export class MessageHandler {
         ),
       listSessionMetas: async () =>
         (await listAliveSessionMetas(this.workspaceDocument)).map((row) => row.meta),
-      readCoordinatorWorkItems: async (coordinatorSessionId) => {
+      readBotWorkItems: async (coordinatorSessionId) => {
         const [metaRow, doc] = await Promise.all([
           this.workspaceDocument.repo
             .getDocMeta(getSessionRoomId(coordinatorSessionId))
@@ -5251,7 +5251,7 @@ export class MessageHandler {
           this.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId),
         ]);
         const state = await doc.getDocState();
-        return await readMergedCoordinatorWorkItems({
+        return await readMergedBotWorkItems({
           repo: this.workspaceDocument.repo,
           workspaceId: this.workspaceId,
           meta: metaRow?.meta as SessionMeta | undefined,
@@ -8989,9 +8989,7 @@ export class MessageHandler {
           manager: this.workspaceDocument,
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
-          ...(this.botRuntime.getTriggers()
-            ? { coordinatorTriggers: this.botRuntime.getTriggers() }
-            : {}),
+          ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
           host: localSessionHost,
           wakeOperations: () => {
             void this.operationCoordinator.wake('mcp-handoff');
@@ -9048,9 +9046,7 @@ export class MessageHandler {
             );
           },
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
-          ...(this.botRuntime.getTriggers()
-            ? { coordinatorTriggers: this.botRuntime.getTriggers() }
-            : {}),
+          ...(this.botRuntime.getTriggers() ? { botTriggers: this.botRuntime.getTriggers() } : {}),
           withdrawQueuedInput: async (args) => await this.withdrawQueuedInput(args),
           ...localSessionHost,
         },

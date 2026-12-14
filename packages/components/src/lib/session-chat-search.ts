@@ -124,8 +124,8 @@ export const getThoughtSearchBlockId = (messageId: string, itemIndex: number) =>
 export const getProposedPlanSearchBlockId = (messageId: string, itemIndex: number) =>
   `${getMessageItemPrefix(messageId, itemIndex)}:proposed-plan`;
 
-export const getCoordinatorMessageSearchBlockId = (messageId: string, itemIndex: number) =>
-  `${getMessageItemPrefix(messageId, itemIndex)}:coordinator-message`;
+export const getBotMessageSearchBlockId = (messageId: string, itemIndex: number) =>
+  `${getMessageItemPrefix(messageId, itemIndex)}:bot-message`;
 
 /**
  * Extract search blocks from a single message at a given index.
@@ -134,11 +134,11 @@ export const getCoordinatorMessageSearchBlockId = (messageId: string, itemIndex:
 export const extractSearchBlocksForMessage = (
   message: SessionHistory,
   messageIndex: number,
-  options?: { coordinator?: boolean }
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] => {
   const blocks: SessionSearchBlock[] = [];
   const rawItems = Array.isArray(message.items) ? message.items : [];
-  const hideInternalAssistantText = options?.coordinator === true && message.role === 'assistant';
+  const hideInternalAssistantText = options?.bot === true && message.role === 'assistant';
   rawItems.forEach((item, itemIndex) => {
     if (!isRecord(item) || typeof item.type !== 'string') {
       return;
@@ -181,9 +181,9 @@ export const extractSearchBlocksForMessage = (
           text: getSearchableMarkdownText(getString(item.markdown) ?? ''),
         });
         return;
-      case 'coordinator_message':
+      case 'bot_message':
         pushBlock(blocks, {
-          blockId: getCoordinatorMessageSearchBlockId(message.id, itemIndex),
+          blockId: getBotMessageSearchBlockId(message.id, itemIndex),
           messageId: message.id,
           messageIndex,
           itemIndex,
@@ -200,7 +200,7 @@ export const extractSearchBlocksForMessage = (
 
 export const extractSessionSearchBlocks = (
   history: readonly SessionHistory[] | undefined,
-  options?: { coordinator?: boolean }
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] => {
   if (!history?.length) {
     return [];

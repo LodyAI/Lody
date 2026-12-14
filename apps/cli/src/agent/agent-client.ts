@@ -560,8 +560,8 @@ export interface AgentClientOptions {
    * text is never moved into a user message.
    */
   systemPrompt?: string;
-  /** Exposes coordinator-only MCP tools to this ACP session. */
-  coordinator?: boolean;
+  /** Exposes Bot-only MCP tools to this ACP session. */
+  botTools?: boolean;
   /**
    * Overrides terminal capability advertisement. Builtin Grok defaults to false so its
    * adapter uses the native local runner; other agents default to true.
@@ -823,7 +823,7 @@ export class AgentClient {
               workspaceId: this.options.workspaceId,
               machineId: this.options.machineId,
               workdir,
-              coordinator: this.options.coordinator === true,
+              botTools: this.options.botTools === true,
             }),
           },
         ];
@@ -839,7 +839,7 @@ export class AgentClient {
       { name: 'LODY_MCP_WORKSPACE_ID', value: this.options.workspaceId },
       { name: 'LODY_MCP_MACHINE_ID', value: this.options.machineId },
       { name: 'LODY_MCP_WORKDIR', value: workdir },
-      ...(this.options.coordinator === true ? [{ name: 'LODY_MCP_COORDINATOR', value: '1' }] : []),
+      ...(this.options.botTools === true ? [{ name: 'LODY_MCP_BOT', value: '1' }] : []),
     ];
 
     // ACP MCP config is an explicit environment allowlist. The MCP subprocess
@@ -2435,7 +2435,7 @@ export class AgentClient {
         reason: 'protocol_error',
       });
       throw new Error(
-        '[ACP_SYSTEM_PROMPT_UNSUPPORTED] This agent does not accept a system prompt, so it cannot run a coordinator conversation. Choose an agent that supports system prompts.'
+        '[ACP_SYSTEM_PROMPT_UNSUPPORTED] This agent does not accept a system prompt, so it cannot run a Bot conversation. Choose an agent that supports system prompts.'
       );
     }
 

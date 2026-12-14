@@ -18,10 +18,7 @@ import {
 
 export type OperationProgressGroupKind = 'create' | 'chat';
 
-type Card = Omit<
-  ComponentProps<typeof CreatedSessionOperationCard>,
-  'onNavigateSession' | 'kind'
->;
+type Card = Omit<ComponentProps<typeof CreatedSessionOperationCard>, 'onNavigateSession' | 'kind'>;
 
 export type OperationProgressGroup = {
   kind: OperationProgressGroupKind;
@@ -77,8 +74,8 @@ export function getOperationProgressGroup(
   return groupKind && cards.length ? { kind: groupKind, cards } : null;
 }
 
-/** Pure `operation_progress` rows for coordinator conversations (excludes completion receipts). */
-export function getCoordinatorOperationProgressGroup(
+/** Pure `operation_progress` rows for Bot conversations (excludes completion receipts). */
+export function getBotOperationProgressGroup(
   message: SessionHistoryParsed
 ): OperationProgressGroup | null {
   if (message.role !== 'system') return null;
@@ -234,7 +231,9 @@ export function CreatedSessionList({
   return (
     <div
       {...stylex.props(taskStyles.panel)}
-      {...(kind === 'chat' ? { 'data-sent-message-list': '' } : { 'data-created-session-list': '' })}
+      {...(kind === 'chat'
+        ? { 'data-sent-message-list': '' }
+        : { 'data-created-session-list': '' })}
     >
       {overflowing ? (
         <div {...stylex.props(styles.header)}>
@@ -288,8 +287,8 @@ export function CreatedSessionList({
   );
 }
 
-/** Single-line clickable child-conversation receipt row for coordinator chats. */
-function CoordinatorDispatchedSessionRow({
+/** Single-line clickable child-conversation receipt row for Bot chats. */
+function BotDispatchedSessionRow({
   card,
   kind,
   onOpenTask,
@@ -384,7 +383,7 @@ function CoordinatorDispatchedSessionRow({
   );
 }
 
-export function CoordinatorDispatchedSessionList({
+export function BotDispatchedSessionList({
   cards,
   kind = 'create',
   onOpenTask,
@@ -397,12 +396,9 @@ export function CoordinatorDispatchedSessionList({
 }) {
   if (cards.length === 0) return null;
   return (
-    <div
-      data-coordinator-dispatched-list={kind}
-      {...stylex.props(styles.coordinatorRail)}
-    >
+    <div data-bot-dispatched-list={kind} {...stylex.props(styles.coordinatorRail)}>
       {cards.map((card, index) => (
-        <CoordinatorDispatchedSessionRow
+        <BotDispatchedSessionRow
           key={`${card.sessionId}-${index}`}
           card={card}
           kind={kind}

@@ -257,7 +257,7 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
   switch (item.type) {
     case 'text':
       return item.text;
-    case 'coordinator_message': {
+    case 'bot_message': {
       const parts: string[] = [];
       if (item.body.trim()) parts.push(item.body);
       if (item.card) {

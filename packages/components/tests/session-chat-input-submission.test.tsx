@@ -157,19 +157,19 @@ import {
   type SessionChatInputAreaProps,
 } from '../src/components/sessions/session-chat-input-area';
 import {
-  coordinatorReplyDraftKey,
-  coordinatorThreadDraftKey,
-  evictCoordinatorComposerMemoryDraftsForTest,
-  readCoordinatorReplyDraft,
-  readCoordinatorThreadDraft,
-  writeCoordinatorReplyDraft,
-  writeCoordinatorThreadDraft,
-} from '../src/components/project-mode/coordinator-composer-draft';
+  botReplyDraftKey,
+  botThreadDraftKey,
+  evictBotComposerMemoryDraftsForTest,
+  readBotReplyDraft,
+  readBotThreadDraft,
+  writeBotReplyDraft,
+  writeBotThreadDraft,
+} from '../src/components/bot/bot-composer-draft';
 import { initI18n } from '../src/i18n';
 import { PASTED_TEXT_FILE_MIN_CHAR_COUNT } from '../src/lib/pasted-text-draft';
 import { queueTask } from '../src/components/sessions/message-queue/queue-task';
 import { toast } from '@/lib/toast';
-import { createCoordinatorReplyRef, formatMessageQuote, getSessionRoomId } from '@lody/shared';
+import { createBotReplyRef, formatMessageQuote, getSessionRoomId } from '@lody/shared';
 import { conversationQuoteDraftKey } from '../src/lib/conversation-quote-draft';
 import { composerIn, type ComposerTestHandle } from './composer-test-utils';
 import { createConversationViewFromHistory } from '../src/lib/conversation-view/create-conversation-view-from-history';
@@ -1072,7 +1072,9 @@ describe('SessionChatInputArea submission feedback', () => {
       getDefaultStore().set(currentWorkspaceIdAtom, workspace as never);
     });
     expect(textarea.value).toBe('等真机同步恢复后再发一版验证');
-    expect(localStorage.getItem(key)).toBe(JSON.stringify({ text: '等真机同步恢复后再发一版验证' }));
+    expect(localStorage.getItem(key)).toBe(
+      JSON.stringify({ text: '等真机同步恢复后再发一版验证' })
+    );
     localStorage.removeItem(key);
   });
 
@@ -1080,54 +1082,46 @@ describe('SessionChatInputArea submission feedback', () => {
     const workspace = 'coordinator-draft-workspace';
     const coordinatorSessionId = `coord-session-${++nextSession}` as SessionId;
     const threadRootId = 'bubble:assistant:turn-1:bubble-1';
-    const replyRef = createCoordinatorReplyRef({
+    const replyRef = createBotReplyRef({
       target: {
-        kind: 'coordinator_bubble',
+        kind: 'bot_bubble',
         turnId: 'assistant:turn-1',
         bubbleId: 'bubble-1',
       },
-      author: 'coordinator',
+      author: 'bot',
       text: '10 种 Lottie 头像可离线试玩',
     });
 
-    writeCoordinatorReplyDraft(workspace, coordinatorSessionId, replyRef);
-    writeCoordinatorThreadDraft(workspace, coordinatorSessionId, threadRootId, {
+    writeBotReplyDraft(workspace, coordinatorSessionId, replyRef);
+    writeBotThreadDraft(workspace, coordinatorSessionId, threadRootId, {
       prompt: '先按 24px 渲染水母和章鱼两个样例',
       subReplyTarget: replyRef,
     });
+    expect(localStorage.getItem(botReplyDraftKey(workspace, coordinatorSessionId))).not.toBeNull();
     expect(
-      localStorage.getItem(coordinatorReplyDraftKey(workspace, coordinatorSessionId))
-    ).not.toBeNull();
-    expect(
-      localStorage.getItem(
-        coordinatorThreadDraftKey(workspace, coordinatorSessionId, threadRootId)
-      )
+      localStorage.getItem(botThreadDraftKey(workspace, coordinatorSessionId, threadRootId))
     ).not.toBeNull();
 
-    evictCoordinatorComposerMemoryDraftsForTest();
-    expect(readCoordinatorReplyDraft(workspace, coordinatorSessionId)).toEqual(replyRef);
-    expect(readCoordinatorThreadDraft(workspace, coordinatorSessionId, threadRootId)).toEqual({
+    evictBotComposerMemoryDraftsForTest();
+    expect(readBotReplyDraft(workspace, coordinatorSessionId)).toEqual(replyRef);
+    expect(readBotThreadDraft(workspace, coordinatorSessionId, threadRootId)).toEqual({
       prompt: '先按 24px 渲染水母和章鱼两个样例',
       subReplyTarget: replyRef,
     });
 
-    writeCoordinatorReplyDraft(workspace, coordinatorSessionId, null);
-    writeCoordinatorThreadDraft(workspace, coordinatorSessionId, threadRootId, {
+    writeBotReplyDraft(workspace, coordinatorSessionId, null);
+    writeBotThreadDraft(workspace, coordinatorSessionId, threadRootId, {
       prompt: '',
       subReplyTarget: null,
     });
-    expect(readCoordinatorReplyDraft(workspace, coordinatorSessionId)).toBeNull();
-    expect(readCoordinatorThreadDraft(workspace, coordinatorSessionId, threadRootId)).toEqual({
+    expect(readBotReplyDraft(workspace, coordinatorSessionId)).toBeNull();
+    expect(readBotThreadDraft(workspace, coordinatorSessionId, threadRootId)).toEqual({
       prompt: '',
       subReplyTarget: null,
     });
+    expect(localStorage.getItem(botReplyDraftKey(workspace, coordinatorSessionId))).toBeNull();
     expect(
-      localStorage.getItem(coordinatorReplyDraftKey(workspace, coordinatorSessionId))
-    ).toBeNull();
-    expect(
-      localStorage.getItem(
-        coordinatorThreadDraftKey(workspace, coordinatorSessionId, threadRootId)
-      )
+      localStorage.getItem(botThreadDraftKey(workspace, coordinatorSessionId, threadRootId))
     ).toBeNull();
   });
 

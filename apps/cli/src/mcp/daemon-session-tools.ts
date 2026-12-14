@@ -20,7 +20,7 @@ let handlers: SessionToolHandlers | undefined;
 const getHandlers = () => {
   if (!handlers) {
     handlers = new Map();
-    void buildSessionToolServer(handlers, { coordinator: true });
+    void buildSessionToolServer(handlers, { botTools: true });
   }
   return handlers;
 };

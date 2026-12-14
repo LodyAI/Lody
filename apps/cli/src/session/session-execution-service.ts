@@ -8003,7 +8003,7 @@ export class SessionExecutionService {
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
         systemPrompt: restoreBotBootstrap.systemPrompt,
-        exposeCoordinatorTools: restoreBotBootstrap.exposeCoordinatorTools,
+        exposeBotTools: restoreBotBootstrap.exposeBotTools,
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
@@ -9078,7 +9078,7 @@ export class SessionExecutionService {
       sessionId,
       workspaceId,
       systemPrompt: createBotBootstrap.systemPrompt,
-      exposeCoordinatorTools: createBotBootstrap.exposeCoordinatorTools,
+      exposeBotTools: createBotBootstrap.exposeBotTools,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,

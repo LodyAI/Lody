@@ -124,7 +124,7 @@ export type CreateAcpClientOptions = {
   modelId?: AgentClientOptions['modelId'];
   configOptionValues?: AgentClientOptions['configOptionValues'];
   systemPrompt?: AgentClientOptions['systemPrompt'];
-  coordinator?: AgentClientOptions['coordinator'];
+  botTools?: AgentClientOptions['botTools'];
   /** Launcher family (npx/uvx/local) for ACP startup analytics; non-PII. */
   launcher?: AcpLauncher;
   resumeSessionId?: ACPSessionId;
@@ -184,7 +184,7 @@ export const createAcpClient = async (options: CreateAcpClientOptions) => {
     modelId: options.modelId,
     configOptionValues: options.configOptionValues,
     systemPrompt: options.systemPrompt,
-    coordinator: options.coordinator,
+    botTools: options.botTools,
     resolveWorktreeProject: options.resolveWorktreeProject,
     resolveAdditionalDirectories: options.resolveAdditionalDirectories,
     launcher: options.launcher,

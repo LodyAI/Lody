@@ -1,11 +1,11 @@
 import { Clock, Effect, Layer, ManagedRuntime, Queue } from 'effect';
 import { ChildProcessSpawner } from 'effect/process';
 import {
-  COORDINATOR_WAKE_DEBOUNCE_MS,
-  COORDINATOR_WORK_ITEMS_RESOURCE,
-  evaluateCoordinatorWakeGate,
-  type ObservedCoordinatorWorkItem,
-} from './context/coordinator-watch-gate';
+  BOT_WAKE_DEBOUNCE_MS,
+  BOT_WORK_ITEMS_RESOURCE,
+  evaluateBotWakeGate,
+  type ObservedBotWorkItem,
+} from './context/bot-watch-gate';
 import path from 'node:path';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
@@ -22,7 +22,7 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import { readMergedCoordinatorWorkItems } from '@/bot/bot-catalog';
+import { readMergedBotWorkItems } from '@/bot/bot-catalog';
 import { platformLayer } from '@/platform/process-options';
 import type { Lody } from '@/lib/lody';
 import type { AuthContext } from '@/lib/command-runtime';
@@ -181,7 +181,7 @@ export async function createAutomationWorkspaceLegacy(options: {
               Effect.flatMap(({ context }) =>
                 Clock.currentTimeMillis.pipe(
                   Effect.flatMap((now) => {
-                    const observedSnapshots: ObservedCoordinatorWorkItem[] = [];
+                    const observedSnapshots: ObservedBotWorkItem[] = [];
                     return evaluateAutomationProgram(
                       wait.program ?? '',
                       { ...context, now },
@@ -196,7 +196,7 @@ export async function createAutomationWorkspaceLegacy(options: {
                                 wait,
                                 input,
                                 now: readNow,
-                                onCoordinatorWorkItemsObserved: (items) => {
+                                onBotWorkItemsObserved: (items) => {
                                   observedSnapshots.push(...items);
                                 },
                               })
@@ -226,7 +226,7 @@ export async function createAutomationWorkspaceLegacy(options: {
                         )
                     ).pipe(
                       Effect.map((result) => {
-                        const verdict = evaluateCoordinatorWakeGate({
+                        const verdict = evaluateBotWakeGate({
                           result,
                           observedSnapshots,
                         });
@@ -331,7 +331,7 @@ export async function createAutomationWorkspaceLegacy(options: {
       knownMeta?: SessionMeta,
       observedAt = Date.now()
     ) => {
-      const watchers = ledger.wantsReadSessions(COORDINATOR_WORK_ITEMS_RESOURCE);
+      const watchers = ledger.wantsReadSessions(BOT_WORK_ITEMS_RESOURCE);
       if (watchers.size === 0) return;
       const record = knownMeta
         ? undefined
@@ -340,9 +340,9 @@ export async function createAutomationWorkspaceLegacy(options: {
             .catch(() => undefined);
       const meta = knownMeta ?? (record?.meta as SessionMeta | undefined);
       if (!meta) return;
-      const wakeAt = observedAt + COORDINATOR_WAKE_DEBOUNCE_MS;
+      const wakeAt = observedAt + BOT_WAKE_DEBOUNCE_MS;
       if (meta.openedBySessionId && watchers.has(meta.openedBySessionId)) {
-        ledger.invalidateReads(COORDINATOR_WORK_ITEMS_RESOURCE, meta.openedBySessionId, wakeAt);
+        ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, meta.openedBySessionId, wakeAt);
       }
       const explicitWid = meta.workItemId?.trim();
       const childBotId = meta.openedByBotId;
@@ -354,7 +354,7 @@ export async function createAutomationWorkspaceLegacy(options: {
             .catch(() => undefined);
           const coordMeta = coordMetaRow?.meta as SessionMeta | undefined;
           if (childBotId && readSessionBotId(coordMeta) === childBotId) {
-            ledger.invalidateReads(COORDINATOR_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
+            ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
             continue;
           }
           if (!explicitWid) continue;
@@ -362,14 +362,14 @@ export async function createAutomationWorkspaceLegacy(options: {
             .getOrCreateSessionDoc(coordinatorId as SessionId)
             .catch(() => undefined);
           const state = await doc?.getDocState().catch(() => undefined);
-          const mergedWorkItems = await readMergedCoordinatorWorkItems({
+          const mergedWorkItems = await readMergedBotWorkItems({
             repo: lody.documentManager.repo,
             workspaceId: ledger.workspaceId as WorkspaceId,
             meta: coordMeta,
             sessionWorkItems: state?.workItems,
           });
           if (explicitWid in mergedWorkItems) {
-            ledger.invalidateReads(COORDINATOR_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
+            ledger.invalidateReads(BOT_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
           }
         }
       }

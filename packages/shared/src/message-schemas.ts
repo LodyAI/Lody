@@ -11,16 +11,16 @@ import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
 import { isMagpieGatewayUrl } from './magpie-import';
 import { MemoryBindingSchema } from './memory-provider';
 import {
-  COORDINATOR_ANCHOR_ID_MAX_CHARS,
-  CoordinatorLinkedSessionIdsSchema,
-  CoordinatorReplyRefSchema,
-} from './coordinator-threads';
+  BOT_ANCHOR_ID_MAX_CHARS,
+  BotLinkedSessionIdsSchema,
+  BotReplyRefSchema,
+} from './bot-threads';
 import {
-  normalizeCoordinatorActionResolutions,
-  normalizeCoordinatorActionSpecs,
-  normalizeCoordinatorProactiveCard,
-} from './coordinator-actions';
-import { CoordinatorTriggerActionSchema } from './coordinator-triggers';
+  normalizeBotActionResolutions,
+  normalizeBotActionSpecs,
+  normalizeBotProactiveCard,
+} from './bot-actions';
+import { BotTriggerActionSchema } from './bot-triggers';
 import { AgentRoleSnapshotSchema } from './message-author';
 import { z } from 'zod';
 import { SessionHistoryContentPatchSchema } from './session-data/history-patches';
@@ -461,7 +461,7 @@ export const ACPTurnConfigSchema = z
     agentRoleRevision: z.number().int().nonnegative().optional(),
     agentRoleSnapshot: AgentRoleSnapshotSchema.optional(),
     issuePRMentions: z.array(IssuePRMentionSchema).optional(),
-    replyTo: CoordinatorReplyRefSchema.optional(),
+    replyTo: BotReplyRefSchema.optional(),
     resume: ACPSessionIdSchema.optional(),
     chainDepth: z.number().int().nonnegative().optional(),
   })
@@ -613,7 +613,7 @@ export const normalizeSessionTurnInputConfig = (
     normalized.issuePRMentions = issuePRMentions;
   }
 
-  const replyTo = maybeParseField(CoordinatorReplyRefSchema, record.replyTo);
+  const replyTo = maybeParseField(BotReplyRefSchema, record.replyTo);
   if (replyTo) {
     normalized.replyTo = replyTo;
   }
@@ -2605,7 +2605,7 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
   SessionPreviewStatusRequestSchema,
   z
     .object({
-      type: z.literal('session/coordinator-diagnostics'),
+      type: z.literal('session/bot-diagnostics'),
       machineId: MachineIdSchema,
       workspaceId: WorkspaceIdSchema,
       sessionId: SessionIdSchema,
@@ -2613,11 +2613,11 @@ export const LocalSessionControlRequestSchema = z.discriminatedUnion('type', [
     .strict(),
   z
     .object({
-      type: z.literal('session/coordinator-triggers'),
+      type: z.literal('session/bot-triggers'),
       machineId: MachineIdSchema,
       workspaceId: WorkspaceIdSchema,
       sessionId: SessionIdSchema,
-      action: CoordinatorTriggerActionSchema,
+      action: BotTriggerActionSchema,
     })
     .strict(),
 ]);
@@ -2662,7 +2662,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
   SessionPreviewStatusResponseSchema,
   z
     .object({
-      type: z.literal('session/coordinator-diagnostics_response'),
+      type: z.literal('session/bot-diagnostics_response'),
       sessionId: SessionIdSchema,
       observedAt: z.number(),
       cursors: z.array(
@@ -2731,7 +2731,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
     .strict(),
   z
     .object({
-      type: z.literal('session/coordinator-triggers_response'),
+      type: z.literal('session/bot-triggers_response'),
       sessionId: SessionIdSchema,
       ok: z.boolean(),
       error: z.string().optional(),
@@ -4154,7 +4154,7 @@ export const OperationCompletionContentSchema = z.object({
     'session_chat_many',
   ]),
   progressMessageId: z.string().trim().min(1).optional(),
-  originThreadId: z.string().trim().min(1).max(COORDINATOR_ANCHOR_ID_MAX_CHARS).optional(),
+  originThreadId: z.string().trim().min(1).max(BOT_ANCHOR_ID_MAX_CHARS).optional(),
   completion: LodyOperationCompletionSchema,
 });
 
@@ -4262,7 +4262,7 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
       'session_chat',
       'session_chat_many',
     ]),
-    originThreadId: z.string().trim().min(1).max(COORDINATOR_ANCHOR_ID_MAX_CHARS).optional(),
+    originThreadId: z.string().trim().min(1).max(BOT_ANCHOR_ID_MAX_CHARS).optional(),
     items: z.array(
       z
         .object({
@@ -4280,39 +4280,39 @@ export const NonSystemNoticeMessageContentSchema = z.discriminatedUnion('type', 
   }),
   z
     .object({
-      type: z.literal('coordinator_message'),
+      type: z.literal('bot_message'),
       id: SharedTrimmedNonEmptyStringSchema.max(128),
       body: SharedStringSchema.max(64 * 1024),
       images: z.array(SessionImagePayloadSchema).min(1).max(SESSION_FILE_MAX_COUNT).optional(),
       files: z.array(SessionFileBlockSchema).min(1).max(SESSION_FILE_MAX_COUNT).optional(),
-      replyTo: CoordinatorReplyRefSchema.optional(),
-      linkedSessionIds: CoordinatorLinkedSessionIdsSchema.optional(),
+      replyTo: BotReplyRefSchema.optional(),
+      linkedSessionIds: BotLinkedSessionIdsSchema.optional(),
       card: z
         .unknown()
-        .transform((raw) => normalizeCoordinatorProactiveCard(raw))
+        .transform((raw) => normalizeBotProactiveCard(raw))
         .optional(),
       actions: z
         .array(z.unknown())
         .max(32)
-        .transform((items) => normalizeCoordinatorActionSpecs(items))
+        .transform((items) => normalizeBotActionSpecs(items))
         .optional(),
       actionResolutions: z
         .record(z.string(), z.unknown())
-        .transform((entries) => normalizeCoordinatorActionResolutions(entries))
+        .transform((entries) => normalizeBotActionResolutions(entries))
         .optional(),
       createdAt: z.number().finite().optional(),
     })
     .strict(),
   z
     .object({
-      type: z.literal('coordinator_status'),
+      type: z.literal('bot_status'),
       status: SharedStringSchema.max(240),
       updatedAt: z.number().finite().optional(),
     })
     .strict(),
   z
     .object({
-      type: z.literal('coordinator_reaction'),
+      type: z.literal('bot_reaction'),
       emoji: SharedTrimmedNonEmptyStringSchema.max(16),
       targetTurnId: SharedTrimmedNonEmptyStringSchema.max(128).optional(),
       createdAt: z.number().finite().optional(),

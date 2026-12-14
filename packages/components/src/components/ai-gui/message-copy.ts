@@ -100,8 +100,8 @@ const getCopyableItemText = (content: MessageContent): string =>
 export const getTextContentFromMessageItems = (items: MessageContent[]): string => {
   const coordinatorBodies = items
     .filter(
-      (item): item is Extract<MessageContent, { type: 'coordinator_message' }> =>
-        item.type === 'coordinator_message'
+      (item): item is Extract<MessageContent, { type: 'bot_message' }> =>
+        item.type === 'bot_message'
     )
     .map((item) => item.body.trim())
     .filter((text) => text.length > 0);
@@ -232,7 +232,11 @@ export function getMessageQuoteEditDraft(
         (s) => s.kind === 'message_quote'
       );
       if (quoteSpans.length > 0) {
-        for (let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length; i < attachmentMentions.length; i += 1) {
+        for (
+          let i = attachmentMentions.length - attachmentReconstructed.attachmentMentions.length;
+          i < attachmentMentions.length;
+          i += 1
+        ) {
           const current = attachmentMentions[i]!;
           const localStart = current.start - baseOffset;
           let delta = 0;

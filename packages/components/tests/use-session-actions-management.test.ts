@@ -49,8 +49,8 @@ import {
   type SessionMeta,
   type SessionToCreate,
   type WorkspaceId,
-  readSessionCoordinatorKind,
-  SESSION_COORDINATOR_MARKER,
+  readSessionBotKind,
+  SESSION_BOT_MARKER,
 } from '@lody/shared';
 import {
   CLOUD_PLATFORM_CAPABILITIES,
@@ -762,17 +762,17 @@ describe('useSessionActions', () => {
     const ordinaryId = 'session-ordinary' as SessionId;
 
     const coordinator = await actions.startSession(
-      { ...createSessionPayload(coordinatorId), coordinator: SESSION_COORDINATOR_MARKER },
+      { ...createSessionPayload(coordinatorId), bot: SESSION_BOT_MARKER },
       userInput('plan the release')
     );
     await actions.startSession(createSessionPayload(ordinaryId), userInput('fix the bug'));
 
     expect(metaRepo.getSession(coordinatorId)).toMatchObject({
-      coordinator: { version: 1 },
+      bot: { version: 1 },
       latestUserMsgId: coordinator.historyEntry.id,
     });
-    expect(readSessionCoordinatorKind(metaRepo.getSession(coordinatorId))).toBe('v1');
-    expect(metaRepo.getSession(ordinaryId)).not.toHaveProperty('coordinator');
+    expect(readSessionBotKind(metaRepo.getSession(coordinatorId))).toBe('v1');
+    expect(metaRepo.getSession(ordinaryId)).not.toHaveProperty('bot');
   });
 
   it('writes a Focus orderKey below every existing key so a new top-level session leads 进行中', async () => {

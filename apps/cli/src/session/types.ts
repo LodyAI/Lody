@@ -44,8 +44,8 @@ export interface SessionConfig {
   projectRun?: import('@lody/shared').SessionProjectRun;
   /** Optional client system prompt appended over ACP on every session establishment. */
   systemPrompt?: string;
-  /** When true, exposes Bot/coordinator MCP tools (`lody_coordinator_*`) to the agent. */
-  exposeCoordinatorTools?: boolean;
+  /** When true, exposes Bot/coordinator MCP tools (`lody_bot_*`) to the agent. */
+  exposeBotTools?: boolean;
   /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,

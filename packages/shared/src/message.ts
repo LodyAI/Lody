@@ -1045,35 +1045,35 @@ export type LocalSessionControlRequest =
   | SessionPreviewCreateRequest
   | SessionPreviewRevokeRequest
   | SessionPreviewStatusRequest
-  | SessionCoordinatorDiagnosticsRequest
-  | SessionCoordinatorTriggersRequest;
+  | SessionBotDiagnosticsRequest
+  | SessionBotTriggersRequest;
 
-export type SessionCoordinatorTriggersRequest = {
-  type: 'session/coordinator-triggers';
+export type SessionBotTriggersRequest = {
+  type: 'session/bot-triggers';
   machineId: MachineId;
   workspaceId: WorkspaceId;
   sessionId: SessionId;
-  action: import('./coordinator-triggers').CoordinatorTriggerAction;
+  action: import('./bot-triggers').BotTriggerAction;
 };
 
-export type SessionCoordinatorTriggersResponse = {
-  type: 'session/coordinator-triggers_response';
+export type SessionBotTriggersResponse = {
+  type: 'session/bot-triggers_response';
   sessionId: SessionId;
   ok: boolean;
   error?: string;
   triggerId?: string;
   matchedCount?: number;
-  connectors?: import('./coordinator-triggers').CoordinatorConnectorStatusSummary;
+  connectors?: import('./bot-triggers').BotConnectorStatusSummary;
 };
 
-export type SessionCoordinatorDiagnosticsRequest = {
-  type: 'session/coordinator-diagnostics';
+export type SessionBotDiagnosticsRequest = {
+  type: 'session/bot-diagnostics';
   machineId: MachineId;
   workspaceId: WorkspaceId;
   sessionId: SessionId;
 };
 
-export type CoordinatorDiagnosticsCursorEntry = {
+export type BotDiagnosticsCursorEntry = {
   targetSessionId: string;
   latestUserMsgId?: string;
   lastMessageAt: number;
@@ -1082,7 +1082,7 @@ export type CoordinatorDiagnosticsCursorEntry = {
   updatedAt: number;
 };
 
-export type CoordinatorDiagnosticsOperationEntry = {
+export type BotDiagnosticsOperationEntry = {
   operationId: string;
   kind: string;
   state: 'active' | 'finished';
@@ -1094,7 +1094,7 @@ export type CoordinatorDiagnosticsOperationEntry = {
   }>;
 };
 
-export type CoordinatorDiagnosticsWaitEntry = {
+export type BotDiagnosticsWaitEntry = {
   id: string;
   reason?: string;
   program?: string;
@@ -1111,18 +1111,18 @@ export type CoordinatorDiagnosticsWaitEntry = {
   };
 };
 
-export type SessionCoordinatorDiagnosticsResponse = {
-  type: 'session/coordinator-diagnostics_response';
+export type SessionBotDiagnosticsResponse = {
+  type: 'session/bot-diagnostics_response';
   sessionId: SessionId;
   observedAt: number;
-  cursors: CoordinatorDiagnosticsCursorEntry[];
+  cursors: BotDiagnosticsCursorEntry[];
   lastTurnDelta?: {
     userTurnId: string;
     deltaText: string;
     updatedAt: number;
   };
-  operations: CoordinatorDiagnosticsOperationEntry[];
-  waits: CoordinatorDiagnosticsWaitEntry[];
+  operations: BotDiagnosticsOperationEntry[];
+  waits: BotDiagnosticsWaitEntry[];
 };
 
 export type LocalSessionControlResponse =
@@ -1158,8 +1158,8 @@ export type LocalSessionControlResponse =
   | SessionPreviewCreateResponse
   | SessionPreviewRevokeResponse
   | SessionPreviewStatusResponse
-  | SessionCoordinatorDiagnosticsResponse
-  | SessionCoordinatorTriggersResponse;
+  | SessionBotDiagnosticsResponse
+  | SessionBotTriggersResponse;
 
 export type LocalProjectFileListResult = {
   paths: string[];

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ACP_CAPABILITY_FETCH_TIME_RENEW_AFTER_MS,
-  canStartCoordinatorSession,
+  canStartBotSession,
   CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
   getAcpCapabilityCacheKey,
   getMachineFlockAcpCapabilities,
@@ -302,11 +302,11 @@ describe('MachineDocument ACP capabilities', () => {
 
     await write(true);
     expect(stored()?.systemPrompt).toBe(true);
-    expect(canStartCoordinatorSession(currentDaemon, stored())).toBe(true);
-    expect(canStartCoordinatorSession({ protocolCapabilities: {} }, stored())).toBe(false);
+    expect(canStartBotSession(currentDaemon, stored())).toBe(true);
+    expect(canStartBotSession({ protocolCapabilities: {} }, stored())).toBe(false);
 
     await write(false);
-    expect(canStartCoordinatorSession(currentDaemon, stored())).toBe(false);
+    expect(canStartBotSession(currentDaemon, stored())).toBe(false);
   });
 });
 

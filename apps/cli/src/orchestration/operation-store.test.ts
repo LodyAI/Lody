@@ -34,8 +34,8 @@ import {
 import type { SessionHistoryReader, SessionTurn } from '@lody/shared/session-data';
 import {
   extractChildDirectTailSummary,
-  resolveCoordinatorProjectFactsDelta,
-} from '@/lib/coordinator-project-delta';
+  resolveBotProjectFactsDelta,
+} from '@/bot/bot-project-delta';
 
 import {
   canonicalizeLodyCommand,
@@ -1807,7 +1807,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         });
       };
 
-      const initialDelta = await resolveCoordinatorProjectFactsDelta({
+      const initialDelta = await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
         coordinatorUserId: 'user-owner',
@@ -1818,7 +1818,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         readChildTail: readTail,
       });
       expect(initialDelta).toBeUndefined();
-      expect(store1.readCoordinatorCursors(coordinatorId).size).toBe(2);
+      expect(store1.readBotCursors(coordinatorId).size).toBe(2);
       store1.close();
 
       directTurns.push(
@@ -1860,7 +1860,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       };
 
       const store2 = new LodyOperationStore(dbPath, () => 20_000);
-      const deltaTurn2 = await resolveCoordinatorProjectFactsDelta({
+      const deltaTurn2 = await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
         coordinatorUserId: 'user-owner',
@@ -1880,7 +1880,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(deltaTurn2).not.toContain('Foreign secret session');
       expect(deltaTurn2).not.toContain('Run backend tests');
 
-      const retrySameTurn = await resolveCoordinatorProjectFactsDelta({
+      const retrySameTurn = await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
         coordinatorUserId: 'user-owner',
@@ -1891,13 +1891,13 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       });
       expect(retrySameTurn).toBe(deltaTurn2);
 
-      const storeDiagOnTurn2 = store2.readCoordinatorStoreDiagnostics(coordinatorId);
+      const storeDiagOnTurn2 = store2.readBotStoreDiagnostics(coordinatorId);
       expect(storeDiagOnTurn2.lastTurnDelta).toMatchObject({
         userTurnId: 'coord-user-turn-2',
         deltaText: deltaTurn2,
       });
 
-      const quietTurn3 = await resolveCoordinatorProjectFactsDelta({
+      const quietTurn3 = await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
         coordinatorUserId: 'user-owner',
@@ -1924,7 +1924,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         ],
       });
 
-      const storeDiag = store2.readCoordinatorStoreDiagnostics(coordinatorId);
+      const storeDiag = store2.readBotStoreDiagnostics(coordinatorId);
       expect(storeDiag.cursors.map((c) => c.targetSessionId).sort()).toEqual(
         [delegatedChildId, directChildId].sort()
       );
@@ -1942,7 +1942,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       ]);
 
       const parsedResponse = LocalSessionControlResponseSchema.safeParse({
-        type: 'session/coordinator-diagnostics_response',
+        type: 'session/bot-diagnostics_response',
         sessionId: coordinatorId,
         observedAt: 20_000,
         cursors: storeDiag.cursors,
@@ -1956,7 +1956,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
             consecutiveErrors: 0,
             nextCheckAt: 24_000,
             reason: 'Await T2 PR CI',
-            program: 'return await coordinator.workItems();',
+            program: 'return await bot.workItems();',
             continuation: { state: 'pending' },
           },
         ],
@@ -1964,7 +1964,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(parsedResponse.success).toBe(true);
       expect(
         isLocalSessionControlRequest({
-          type: 'session/coordinator-diagnostics',
+          type: 'session/bot-diagnostics',
           machineId: 'machine-1',
           workspaceId,
           sessionId: coordinatorId,
@@ -1972,7 +1972,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       ).toBe(true);
       expect(
         isLocalSessionControlResponse({
-          type: 'session/coordinator-diagnostics_response',
+          type: 'session/bot-diagnostics_response',
           sessionId: coordinatorId,
           observedAt: 20_000,
           cursors: storeDiag.cursors,
@@ -1983,8 +1983,8 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       ).toBe(true);
 
       store2.deleteRequesterSession(coordinatorId);
-      expect(store2.readCoordinatorCursors(coordinatorId).size).toBe(0);
-      expect(store2.readCoordinatorTurnDelta(coordinatorId, 'coord-user-turn-3')).toBeUndefined();
+      expect(store2.readBotCursors(coordinatorId).size).toBe(0);
+      expect(store2.readBotTurnDelta(coordinatorId, 'coord-user-turn-3')).toBeUndefined();
       store2.close();
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -2024,7 +2024,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
         coordinatorSessionId: coordinatorId,
         previousLatestUserMsgId: 'turn-16',
       });
-      expect(tail.hasNonCoordinatorUserTurn).toBe(true);
+      expect(tail.hasNonBotUserTurn).toBe(true);
       expect(tail.directExchanges[0]?.userText).toContain('Latest direct tweak on turn 18');
 
       const childMetas: SessionMeta[] = Array.from({ length: 7 }, (_, i) => ({
@@ -2052,11 +2052,11 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
 
       const store = new LodyOperationStore(dbPath, () => 30_000);
       const readTail = async (sid: SessionId) => ({
-        hasNonCoordinatorUserTurn: true,
+        hasNonBotUserTurn: true,
         directExchanges: [{ userText: `Direct edit in ${sid}`, assistantText: `Done ${sid}` }],
       });
 
-      const turn1 = await resolveCoordinatorProjectFactsDelta({
+      const turn1 = await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
         coordinatorUserId: 'user-owner',
@@ -2072,9 +2072,9 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(turn1).not.toContain('task="T2"');
       expect(turn1).toContain('child-b-7');
       expect(turn1).not.toContain('child-b-1');
-      expect(store.readCoordinatorCursors(coordinatorId).has('child-b-1')).toBe(false);
+      expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(false);
 
-      const turn2 = await resolveCoordinatorProjectFactsDelta({
+      const turn2 = await resolveBotProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: coordinatorId,
         coordinatorUserId: 'user-owner',
@@ -2086,7 +2086,7 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       });
       expect(turn2).toContain('child-b-1');
       expect(turn2).toContain('task="T2"');
-      expect(store.readCoordinatorCursors(coordinatorId).has('child-b-1')).toBe(true);
+      expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(true);
       store.close();
     } finally {
       await rm(dir, { recursive: true, force: true });

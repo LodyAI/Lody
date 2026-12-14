@@ -72,7 +72,7 @@ async function fetchGitHubJson<T>(args: {
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${args.token}`,
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'Lody-Coordinator-Connector',
+    'User-Agent': 'Lody-Bot-Connector',
   };
   if (args.etag) {
     headers['If-None-Match'] = args.etag;

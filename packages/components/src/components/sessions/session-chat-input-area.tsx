@@ -154,7 +154,7 @@ import type {
   AgentRole,
   AgentRoleId,
   CommentReferencePayload,
-  CoordinatorReplyRef,
+  BotReplyRef,
   SessionMeta,
   SessionId,
   SessionInputBlock,
@@ -863,9 +863,9 @@ export interface SessionChatInputAreaProps {
   /** Optional banner rendered above the prompt input (e.g. a reply target chip). */
   replyBanner?: ReactNode;
   /** Optional reply reference forwarded into the submitted turn options. */
-  replyTo?: CoordinatorReplyRef | null;
+  replyTo?: BotReplyRef | null;
   /** Called after an immediate send carrying `replyTo` is accepted. */
-  onReplySubmitted?: (submittedReplyTo: CoordinatorReplyRef) => void;
+  onReplySubmitted?: (submittedReplyTo: BotReplyRef) => void;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -882,7 +882,7 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
-  replyTo?: CoordinatorReplyRef;
+  replyTo?: BotReplyRef;
 };
 
 export type SessionChatInputAreaHandle = {

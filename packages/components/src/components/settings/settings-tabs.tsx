@@ -8,7 +8,7 @@ import {
   internalExtensionsFeatureEnabledAtom,
   lodyAgentFeatureEnabledAtom,
 } from '../../atoms/settings';
-import { LodyBotIcon } from '../project-mode/lody-bot-icon';
+import { LodyBotIcon } from '../bot/lody-bot-icon';
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';

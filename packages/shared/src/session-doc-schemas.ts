@@ -24,11 +24,8 @@ import type {
   SessionId,
 } from '.';
 import type { SessionHistorySendStatus, SessionHistoryStatus, SessionPlanEntry } from './schema';
-import type {
-  CoordinatorCollaborationMode,
-  CoordinatorWorkItemStage,
-} from './coordinator-work-items';
-import type { ConnectorPluginId, CoordinatorTriggerPolicyMode } from './coordinator-triggers';
+import type { BotCollaborationMode, BotWorkItemStage } from './bot-work-items';
+import type { ConnectorPluginId, BotTriggerPolicyMode } from './bot-triggers';
 
 const historyItemAnySchema = schema.Any({ defaultLoroText: false });
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -250,7 +247,7 @@ const historyMessageItemSchema = schema
               v.anchor !== null
               ? true
               : 'Missing visual annotation reference metadata';
-          case 'coordinator_message':
+          case 'bot_message':
             return typeof v.id === 'string' &&
               v.id.length > 0 &&
               typeof v.body === 'string' &&
@@ -263,19 +260,19 @@ const historyMessageItemSchema = schema
               (v.actionResolutions === undefined || isRecord(v.actionResolutions)) &&
               (v.createdAt === undefined || typeof v.createdAt === 'number')
               ? true
-              : 'Missing coordinator message metadata';
-          case 'coordinator_status':
+              : 'Missing Bot message metadata';
+          case 'bot_status':
             return typeof v.status === 'string' &&
               (v.updatedAt === undefined || typeof v.updatedAt === 'number')
               ? true
-              : 'Missing coordinator status metadata';
-          case 'coordinator_reaction':
+              : 'Missing Bot status metadata';
+          case 'bot_reaction':
             return typeof v.emoji === 'string' &&
               v.emoji.trim().length > 0 &&
               (v.targetTurnId === undefined || typeof v.targetTurnId === 'string') &&
               (v.createdAt === undefined || typeof v.createdAt === 'number')
               ? true
-              : 'Missing coordinator reaction metadata';
+              : 'Missing Bot reaction metadata';
           default:
             // Synced history may contain variants written by newer peers.
             // Rejecting one here blocks every subsequent Mirror.setState,
@@ -506,22 +503,22 @@ const sessionAcpRuntimeConfigDocSchema = schema.LoroMap(
   { required: false }
 );
 
-const coordinatorWorkItemExternalRefDocSchema = schema.LoroMap({
+const botWorkItemExternalRefDocSchema = schema.LoroMap({
   kind: schema.String(),
   uri: schema.String(),
   label: schema.String({ required: false }),
 });
 
-export const coordinatorWorkItemDocSchema = schema.LoroMap({
+export const botWorkItemDocSchema = schema.LoroMap({
   id: schema.String(),
   taskNumber: schema.Number({ required: false }),
   title: schema.String({ required: false }),
-  stage: schema.String<CoordinatorWorkItemStage>({ required: false }),
+  stage: schema.String<BotWorkItemStage>({ required: false }),
   summary: schema.String({ required: false }),
   progressNote: schema.String({ required: false }),
   pendingAction: schema.String({ required: false }),
-  mode: schema.String<CoordinatorCollaborationMode>({ required: false }),
-  externalRefs: schema.LoroList(coordinatorWorkItemExternalRefDocSchema, undefined, {
+  mode: schema.String<BotCollaborationMode>({ required: false }),
+  externalRefs: schema.LoroList(botWorkItemExternalRefDocSchema, undefined, {
     required: false,
   }),
   acceptedAt: schema.Number({ required: false }),
@@ -530,11 +527,11 @@ export const coordinatorWorkItemDocSchema = schema.LoroMap({
   updatedAt: schema.Number(),
 });
 
-export const coordinatorWorkItemsDocSchema = schema
+export const botWorkItemsDocSchema = schema
   .LoroMap({}, { required: false })
-  .catchall(coordinatorWorkItemDocSchema);
+  .catchall(botWorkItemDocSchema);
 
-export const coordinatorTriggerDocSchema = schema.LoroMap({
+export const botTriggerDocSchema = schema.LoroMap({
   id: schema.String(),
   pluginId: schema.String<ConnectorPluginId>(),
   scheduleId: schema.String({ required: false }),
@@ -543,7 +540,7 @@ export const coordinatorTriggerDocSchema = schema.LoroMap({
   summary: schema.String({ required: false }),
   configJson: schema.String({ required: false }),
   instruction: schema.String(),
-  policyMode: schema.String<CoordinatorTriggerPolicyMode>(),
+  policyMode: schema.String<BotTriggerPolicyMode>(),
   allowedRoleIds: schema.LoroList(schema.String(), undefined, { required: false }),
   maxChildrenPerRun: schema.Number({ required: false }),
   lastCheckAt: schema.Number({ required: false }),
@@ -553,9 +550,9 @@ export const coordinatorTriggerDocSchema = schema.LoroMap({
   updatedAt: schema.Number(),
 });
 
-export const coordinatorTriggersDocSchema = schema
+export const botTriggersDocSchema = schema
   .LoroMap({}, { required: false })
-  .catchall(coordinatorTriggerDocSchema);
+  .catchall(botTriggerDocSchema);
 
 /**
  * Root schema for a session doc.
@@ -615,7 +612,7 @@ export const sessionDocSchema = schema({
   externalHistoryCursor: sessionExternalHistoryCursorDocSchema,
   acpRuntimeConfig: sessionAcpRuntimeConfigDocSchema,
   /** Coordinator control-plane task-group (`WorkItem`) map; absent on ordinary sessions. */
-  workItems: coordinatorWorkItemsDocSchema,
+  workItems: botWorkItemsDocSchema,
   /** Coordinator control-plane mounted triggers & schedule policy projection; absent on ordinary sessions. */
-  triggers: coordinatorTriggersDocSchema,
+  triggers: botTriggersDocSchema,
 });

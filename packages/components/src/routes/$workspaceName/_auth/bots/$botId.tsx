@@ -2,7 +2,7 @@ import type { BotId } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { createFileRoute } from '@tanstack/react-router';
 import { AppThemeShell } from '@/components/app-theme-shell';
-import { BotDetail } from '@/components/project-mode/bot-detail';
+import { BotDetail } from '@/components/bot/bot-detail';
 
 const styles = stylex.create({
   root: { height: '100%' },

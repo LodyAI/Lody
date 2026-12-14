@@ -19,9 +19,9 @@ import {
 } from '@/hooks/use-workspace-bots-catalog';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { toast } from '@/lib/toast';
-import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
-import { useResetBotConversation } from '@/components/project-mode/bot-onboarding';
-import { LodyBotMascot, readLocalBotAvatarDataUrl } from '@/components/project-mode/lody-bot-icon';
+import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
+import { useResetBotConversation } from '@/components/bot/bot-onboarding';
+import { LodyBotMascot, readLocalBotAvatarDataUrl } from '@/components/bot/lody-bot-icon';
 import { settingContainerClass } from '.';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';

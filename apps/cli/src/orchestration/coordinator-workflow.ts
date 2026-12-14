@@ -1,9 +1,9 @@
 import {
   hasPendingUserTurnActivation,
-  isCoordinatorSession,
-  isSessionOwnedByCoordinatorWorkItems,
+  isBotSession,
+  isSessionOwnedByBotWorkItems,
   makeLodyError,
-  normalizeCoordinatorWorkItemsMap,
+  normalizeBotWorkItemsMap,
   readMessageAuthor,
   readSessionBotId,
   resolveEffectiveWorkItemId,
@@ -167,7 +167,7 @@ export class CoordinatorWorkflow {
       const allMetas = yield* this.ports.listSessionMetas;
       const coordinators = allMetas.filter(
         (meta) =>
-          isCoordinatorSession(meta) &&
+          isBotSession(meta) &&
           !meta.isArchived &&
           !meta.collaborationStopped &&
           meta.machineId === this.options.machineId &&
@@ -177,21 +177,21 @@ export class CoordinatorWorkflow {
 
       for (const coordinator of coordinators) {
         if (!this.started) return;
-        const rawWorkItems = this.ports.readCoordinatorWorkItems
+        const rawWorkItems = this.ports.readBotWorkItems
           ? yield* this.ports
-              .readCoordinatorWorkItems(coordinator.id)
+              .readBotWorkItems(coordinator.id)
               .pipe(Effect.orElseSucceed(() => undefined))
           : undefined;
-        const workItems = normalizeCoordinatorWorkItemsMap(rawWorkItems);
+        const workItems = normalizeBotWorkItemsMap(rawWorkItems);
         const coordinatorBotId = readSessionBotId(coordinator);
         const children = allMetas.filter(
           (meta) =>
             meta.userId === coordinator.userId &&
             !meta.isArchived &&
-            isSessionOwnedByCoordinatorWorkItems(meta, coordinator.id, workItems, coordinatorBotId)
+            isSessionOwnedByBotWorkItems(meta, coordinator.id, workItems, coordinatorBotId)
         );
         if (children.length === 0) continue;
-        const watermarks = yield* this.operations.readCoordinatorChildWatermarks(coordinator.id);
+        const watermarks = yield* this.operations.readBotChildWatermarks(coordinator.id);
         for (const child of children) {
           if (!this.started) return;
           yield* this.reconcileSingleDirectChild(coordinator, child, workItems, watermarks).pipe(
@@ -213,13 +213,13 @@ export class CoordinatorWorkflow {
       this: CoordinatorWorkflow,
       coordinator: SessionMeta,
       child: SessionMeta,
-      workItems: ReturnType<typeof normalizeCoordinatorWorkItemsMap>,
+      workItems: ReturnType<typeof normalizeBotWorkItemsMap>,
       watermarks: ReadonlyMap<string, string>
     ): Effect.fn.Return<void, unknown> {
       const prior = watermarks.get(child.id);
       const inFlight = Boolean(child.processingUserMsgId) || hasPendingUserTurnActivation(child);
       if (prior === undefined) {
-        yield* this.operations.recordCoordinatorDirectChildCompletion({
+        yield* this.operations.recordBotDirectChildCompletion({
           workspaceId: this.options.workspaceId,
           coordinatorSessionId: coordinator.id,
           userId: coordinator.userId!,
@@ -232,14 +232,14 @@ export class CoordinatorWorkflow {
         return;
       }
       const settledTurnId = child.lastHandledUserMsgId;
-      const opStatus = yield* this.operations.inspectCoordinatorTarget(
+      const opStatus = yield* this.operations.inspectBotTarget(
         coordinator.id,
         child.id,
         settledTurnId
       );
       if (opStatus.active) return;
       if (opStatus.covered) {
-        yield* this.operations.recordCoordinatorDirectChildCompletion({
+        yield* this.operations.recordBotDirectChildCompletion({
           workspaceId: this.options.workspaceId,
           coordinatorSessionId: coordinator.id,
           userId: coordinator.userId!,
@@ -280,7 +280,7 @@ export class CoordinatorWorkflow {
         userTurn.status === 'canceled' ||
         localCancel === 'user_stop'
       ) {
-        yield* this.operations.recordCoordinatorDirectChildCompletion({
+        yield* this.operations.recordBotDirectChildCompletion({
           workspaceId: this.options.workspaceId,
           coordinatorSessionId: coordinator.id,
           userId: coordinator.userId!,
@@ -306,7 +306,7 @@ export class CoordinatorWorkflow {
           target: { sessionId: child.id, userTurnId: settledTurnId },
           error: targetFailureError(targetOutput, failedAssistant?.id, this.now()),
         };
-        yield* this.operations.recordCoordinatorDirectChildCompletion({
+        yield* this.operations.recordBotDirectChildCompletion({
           workspaceId: this.options.workspaceId,
           coordinatorSessionId: coordinator.id,
           userId: coordinator.userId!,
@@ -331,7 +331,7 @@ export class CoordinatorWorkflow {
       const handoff = yield* this.followSteerHandoff(backend, child, assistant);
       if (handoff._tag === 'Running') return;
       if (handoff._tag === 'Cancelled') {
-        yield* this.operations.recordCoordinatorDirectChildCompletion({
+        yield* this.operations.recordBotDirectChildCompletion({
           workspaceId: this.options.workspaceId,
           coordinatorSessionId: coordinator.id,
           userId: coordinator.userId!,
@@ -347,7 +347,7 @@ export class CoordinatorWorkflow {
           target: { sessionId: child.id, userTurnId: settledTurnId },
           error: targetFailureError(targetOutput, assistant.id, this.now()),
         };
-        yield* this.operations.recordCoordinatorDirectChildCompletion({
+        yield* this.operations.recordBotDirectChildCompletion({
           workspaceId: this.options.workspaceId,
           coordinatorSessionId: coordinator.id,
           userId: coordinator.userId!,
@@ -373,7 +373,7 @@ export class CoordinatorWorkflow {
         assistantTurnId: handoff.assistant.id,
         ...(output ? { output } : {}),
       };
-      yield* this.operations.recordCoordinatorDirectChildCompletion({
+      yield* this.operations.recordBotDirectChildCompletion({
         workspaceId: this.options.workspaceId,
         coordinatorSessionId: coordinator.id,
         userId: coordinator.userId!,

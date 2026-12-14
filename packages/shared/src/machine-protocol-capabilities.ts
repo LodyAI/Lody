@@ -90,7 +90,7 @@ export const MACHINE_PROTOCOL_CAPABILITIES = {
   machineDiskStatus: 'machineDiskStatus',
   managedDaemonUpdates: 'managedDaemonUpdates',
   sessionInputWithdraw: 'sessionInputWithdraw',
-  coordinatorSessions: 'coordinatorSessions',
+  botSessions: 'botSessions',
   localProjectFileSearch: 'localProjectFileSearch',
   localProjectSkillsFingerprint: 'localProjectSkillsFingerprint',
   rpcSecretV2: 'rpcSecretV2',
@@ -215,8 +215,8 @@ export const BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION = 1;
  * Coordinator session protocol: v1 delivers the coordinator system prompt, v2 adds
  * coordinator message/status MCP tools, and v3 adds structured bubble replies and thread roots.
  */
-export const COORDINATOR_SESSIONS_MIN_PROTOCOL_VERSION = 2;
-export const COORDINATOR_SESSIONS_PROTOCOL_VERSION = 3;
+export const BOT_SESSIONS_MIN_PROTOCOL_VERSION = 2;
+export const BOT_SESSIONS_PROTOCOL_VERSION = 3;
 /**
  * `local-project/search-files` exists. An older daemon's strict request schema
  * drops the unknown type without replying, so a caller must check before sending.
@@ -439,7 +439,7 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputAcceptance]: SESSION_INPUT_ACCEPTANCE_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.sessionInputDispatch]: SESSION_INPUT_DISPATCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.bugReportClientLog]: BUG_REPORT_CLIENT_LOG_PROTOCOL_VERSION,
-  [MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions]: COORDINATOR_SESSIONS_PROTOCOL_VERSION,
+  [MACHINE_PROTOCOL_CAPABILITIES.botSessions]: BOT_SESSIONS_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectFileSearch]:
     LOCAL_PROJECT_FILE_SEARCH_PROTOCOL_VERSION,
   [MACHINE_PROTOCOL_CAPABILITIES.localProjectSkillsFingerprint]:
@@ -455,23 +455,23 @@ export const CURRENT_MACHINE_PROTOCOL_CAPABILITIES: MachineProtocolCapabilities 
  * ignores the marker and would run the conversation without its system prompt,
  * so creators must not write it there.
  */
-export function machineSupportsCoordinatorSessions(
+export function machineSupportsBotSessions(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
-    MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions,
-    COORDINATOR_SESSIONS_MIN_PROTOCOL_VERSION
+    MACHINE_PROTOCOL_CAPABILITIES.botSessions,
+    BOT_SESSIONS_MIN_PROTOCOL_VERSION
   );
 }
 
-export function machineSupportsCoordinatorThreads(
+export function machineSupportsBotThreads(
   machine: MachineProtocolCapabilityCarrier | null | undefined
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,
-    MACHINE_PROTOCOL_CAPABILITIES.coordinatorSessions,
-    COORDINATOR_SESSIONS_PROTOCOL_VERSION
+    MACHINE_PROTOCOL_CAPABILITIES.botSessions,
+    BOT_SESSIONS_PROTOCOL_VERSION
   );
 }
 

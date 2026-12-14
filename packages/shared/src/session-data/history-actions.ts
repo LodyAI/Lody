@@ -1,7 +1,7 @@
 import { Immer, enablePatches, type Patch } from 'immer';
 import type { AgentHistoryMutationPath } from '../acp/history-apply';
 import { markAssistantTurnFinished } from './assistant-finalize';
-import { mergeThreadRootsScalar } from '../coordinator-threads';
+import { mergeThreadRootsScalar } from '../bot-threads';
 import { planOperationProgress, planOperationCompletion } from './operation-progress';
 import type { StoredLodyOperation } from '../session-orchestration';
 import type { OperationProgressStatus } from '../session-orchestration';
@@ -88,7 +88,7 @@ export type HistoryAction =
       encryption?: import('../encrypted-attachment').EncryptedAttachment;
     }
   | {
-      kind: 'coordinator-output';
+      kind: 'bot-output';
       turnId?: string;
       output:
         | {
@@ -97,21 +97,21 @@ export type HistoryAction =
             body: string;
             images?: import('../ai').SessionImagePayload[];
             files?: import('../ai').SessionFilePayload[];
-            replyTo?: import('../coordinator-threads').CoordinatorReplyRef;
+            replyTo?: import('../bot-threads').BotReplyRef;
             linkedSessionIds?: import('../ids').SessionId[];
-            card?: import('../coordinator-actions').CoordinatorProactiveCardSpec;
-            actions?: import('../coordinator-actions').CoordinatorActionSpec[];
+            card?: import('../bot-actions').BotProactiveCardSpec;
+            actions?: import('../bot-actions').BotActionSpec[];
             createdAt: number;
           }
         | { kind: 'status'; status: string; updatedAt: number }
         | { kind: 'reaction'; emoji: string; targetTurnId?: string; createdAt: number };
     }
   | {
-      kind: 'coordinator-action-resolved';
+      kind: 'bot-action-resolved';
       turnId: string;
       bubbleId: string;
       actionId: string;
-      resolution: import('../coordinator-actions').CoordinatorActionResolution;
+      resolution: import('../bot-actions').BotActionResolution;
     };
 
 /** Which actions can be committed by reading exactly one body. */
@@ -122,8 +122,8 @@ export function historyActionTarget(action: HistoryAction): string | undefined {
     action.kind === 'finish-assistant' ||
     action.kind === 'assistant-file-diff' ||
     action.kind === 'assistant-token-usage' ||
-    action.kind === 'coordinator-output' ||
-    action.kind === 'coordinator-action-resolved'
+    action.kind === 'bot-output' ||
+    action.kind === 'bot-action-resolved'
     ? action.turnId
     : undefined;
 }
@@ -394,7 +394,7 @@ export function applyHistoryAction(
         }
       return { turns: history, matched };
     }
-    case 'coordinator-output': {
+    case 'bot-output': {
       const entry = action.turnId
         ? history.find(
             (t) =>
@@ -413,7 +413,7 @@ export function applyHistoryAction(
         entry.items = [
           ...(entry.items ?? []),
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: action.output.id,
             body: action.output.body,
             ...(action.output.images?.length ? { images: action.output.images } : {}),
@@ -438,14 +438,14 @@ export function applyHistoryAction(
         const targetTurnId = action.output.targetTurnId?.trim() || undefined;
         const withoutSameTarget = (entry.items ?? []).filter(
           (item) =>
-            item.type !== 'coordinator_reaction' ||
+            item.type !== 'bot_reaction' ||
             (item.targetTurnId?.trim() || undefined) !== targetTurnId
         );
         entry.items = emoji
           ? [
               ...withoutSameTarget,
               {
-                type: 'coordinator_reaction',
+                type: 'bot_reaction',
                 emoji,
                 ...(targetTurnId ? { targetTurnId } : {}),
                 createdAt: action.output.createdAt,
@@ -453,15 +453,13 @@ export function applyHistoryAction(
             ]
           : withoutSameTarget;
       } else {
-        const withoutStatus = (entry.items ?? []).filter(
-          (item) => item.type !== 'coordinator_status'
-        );
+        const withoutStatus = (entry.items ?? []).filter((item) => item.type !== 'bot_status');
         const trimmed = action.output.status.trim();
         entry.items = trimmed
           ? [
               ...withoutStatus,
               {
-                type: 'coordinator_status',
+                type: 'bot_status',
                 status: trimmed,
                 updatedAt: action.output.updatedAt,
               },
@@ -470,12 +468,12 @@ export function applyHistoryAction(
       }
       return { turns: history, matched: true };
     }
-    case 'coordinator-action-resolved': {
+    case 'bot-action-resolved': {
       const entry = history.find((t) => t.id === action.turnId && t.role === 'assistant');
       if (!entry) return { turns: history, matched: false };
       let matched = false;
       for (const item of entry.items ?? []) {
-        if (item.type === 'coordinator_message' && item.id === action.bubbleId) {
+        if (item.type === 'bot_message' && item.id === action.bubbleId) {
           const current = item.actionResolutions?.[action.actionId];
           if (
             current &&

@@ -6,7 +6,7 @@ import {
 import {
   getServerNow,
   hasUnseenFailedLatestTurn,
-  isCoordinatorSession,
+  isBotSession,
   resolveSessionPrimaryPullRequest,
 } from '@lody/shared';
 import type {
@@ -40,7 +40,7 @@ export function selectSidebarTaskSessions(
 ): SessionMeta[] {
   return sessions.filter(
     (session) =>
-      !isCoordinatorSession(session) &&
+      !isBotSession(session) &&
       (session.project?.kind !== 'local' ||
         session.projectRun !== undefined ||
         (workspaceHistoryReadable &&

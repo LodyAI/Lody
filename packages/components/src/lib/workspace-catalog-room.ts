@@ -12,8 +12,8 @@ import {
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
-  type CoordinatorTriggerDoc,
-  type CoordinatorWorkItemDoc,
+  type BotTriggerDoc,
+  type BotWorkItemDoc,
   type MemberGitIdentityPreference,
   type PinSection,
   type ProjectMcpDefault,
@@ -39,9 +39,9 @@ export type WorkspaceCatalogSnapshot = {
   /** First-class Bots in this workspace (primary and specialist). */
   bots: WorkspaceBot[];
   /** Bot-owned WorkItems keyed by `botId -> workItemId`. */
-  botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, CoordinatorWorkItemDoc>>>>;
+  botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
   /** Bot-owned trigger projections keyed by `botId -> triggerId`. */
-  botTriggersByBotId: Readonly<Record<string, Readonly<Record<string, CoordinatorTriggerDoc>>>>;
+  botTriggersByBotId: Readonly<Record<string, Readonly<Record<string, BotTriggerDoc>>>>;
   /** Multi-repository Project groups, sorted by name. */
   projects: WorkspaceProject[];
   /** User pin sections in display order. */

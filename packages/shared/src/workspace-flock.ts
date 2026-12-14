@@ -11,11 +11,11 @@ import {
   type WorkspaceBot,
 } from './workspace-bot';
 import {
-  normalizeCoordinatorWorkItemDoc,
+  normalizeBotWorkItemDoc,
   normalizeWorkItemId,
-  type CoordinatorWorkItemDoc,
-} from './coordinator-work-items';
-import { normalizeCoordinatorTriggerDoc, type CoordinatorTriggerDoc } from './coordinator-triggers';
+  type BotWorkItemDoc,
+} from './bot-work-items';
+import { normalizeBotTriggerDoc, type BotTriggerDoc } from './bot-triggers';
 import {
   isWorkspaceMcpServerMeta,
   isProjectMcpKey,
@@ -229,11 +229,11 @@ export type WorkspaceFlockBotRow = {
 };
 export type WorkspaceFlockBotWorkItemRow = {
   key: WorkspaceFlockBotWorkItemKey;
-  value: CoordinatorWorkItemDoc;
+  value: BotWorkItemDoc;
 };
 export type WorkspaceFlockBotTriggerRow = {
   key: WorkspaceFlockBotTriggerKey;
-  value: CoordinatorTriggerDoc;
+  value: BotTriggerDoc;
 };
 export type WorkspaceFlockRow =
   | WorkspaceFlockPinSectionRow
@@ -301,13 +301,13 @@ export const parseWorkspaceFlockRow = (
     return bot?.id === parsedKey.botId ? { key: parsedKey.key, value: bot } : undefined;
   }
   if (parsedKey.kind === 'botWorkItem') {
-    const workItem = normalizeCoordinatorWorkItemDoc(value, parsedKey.workItemId);
+    const workItem = normalizeBotWorkItemDoc(value, parsedKey.workItemId);
     return workItem?.id === parsedKey.workItemId
       ? { key: parsedKey.key, value: workItem }
       : undefined;
   }
   if (parsedKey.kind === 'botTrigger') {
-    const trigger = normalizeCoordinatorTriggerDoc(value, parsedKey.triggerId);
+    const trigger = normalizeBotTriggerDoc(value, parsedKey.triggerId);
     return trigger?.id === parsedKey.triggerId ? { key: parsedKey.key, value: trigger } : undefined;
   }
   // Normalized rather than merely validated: an option key an older client
@@ -620,8 +620,8 @@ export const deleteWorkspaceBotFromFlock = (
 /** All Bot WorkItems grouped by `botId`. */
 export const getAllWorkspaceBotWorkItems = (
   rows: WorkspaceFlockRowMap
-): Record<string, Record<string, CoordinatorWorkItemDoc>> => {
-  const byBot: Record<string, Record<string, CoordinatorWorkItemDoc>> = {};
+): Record<string, Record<string, BotWorkItemDoc>> => {
+  const byBot: Record<string, Record<string, BotWorkItemDoc>> = {};
   for (const row of Object.values(rows)) {
     if (!isBotWorkItemRow(row)) continue;
     const botId = row.key[1];
@@ -634,8 +634,8 @@ export const getAllWorkspaceBotWorkItems = (
 export const getWorkspaceBotWorkItems = (
   rows: WorkspaceFlockRowMap,
   botId: BotId
-): Record<string, CoordinatorWorkItemDoc> => {
-  const out: Record<string, CoordinatorWorkItemDoc> = {};
+): Record<string, BotWorkItemDoc> => {
+  const out: Record<string, BotWorkItemDoc> = {};
   for (const row of Object.values(rows)) {
     if (isBotWorkItemRow(row) && row.key[1] === botId) {
       out[row.value.id] = row.value;
@@ -648,8 +648,8 @@ export const getWorkspaceBotWorkItems = (
 export const readWorkspaceBotWorkItemsFromFlock = (
   flock: WorkspaceFlockReadableFlock,
   botId: BotId
-): Record<string, CoordinatorWorkItemDoc> => {
-  const out: Record<string, CoordinatorWorkItemDoc> = {};
+): Record<string, BotWorkItemDoc> => {
+  const out: Record<string, BotWorkItemDoc> = {};
   for (const candidate of flock.scan({ prefix: ['botWorkItem', botId] })) {
     const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
     if (row && isBotWorkItemRow(row) && row.key[1] === botId) {
@@ -662,7 +662,7 @@ export const readWorkspaceBotWorkItemsFromFlock = (
 export const writeWorkspaceBotWorkItemToFlock = (
   flock: WorkspaceFlockWritableFlock,
   botId: BotId,
-  workItem: CoordinatorWorkItemDoc
+  workItem: BotWorkItemDoc
 ): boolean =>
   writeWorkspaceFlockRow(flock, workspaceFlockKeys.botWorkItem(botId, workItem.id), workItem);
 
@@ -675,8 +675,8 @@ export const deleteWorkspaceBotWorkItemFromFlock = (
 /** All Bot trigger projections grouped by `botId`. */
 export const getAllWorkspaceBotTriggers = (
   rows: WorkspaceFlockRowMap
-): Record<string, Record<string, CoordinatorTriggerDoc>> => {
-  const byBot: Record<string, Record<string, CoordinatorTriggerDoc>> = {};
+): Record<string, Record<string, BotTriggerDoc>> => {
+  const byBot: Record<string, Record<string, BotTriggerDoc>> = {};
   for (const row of Object.values(rows)) {
     if (!isBotTriggerRow(row)) continue;
     const botId = row.key[1];
@@ -689,8 +689,8 @@ export const getAllWorkspaceBotTriggers = (
 export const getWorkspaceBotTriggers = (
   rows: WorkspaceFlockRowMap,
   botId: BotId
-): Record<string, CoordinatorTriggerDoc> => {
-  const out: Record<string, CoordinatorTriggerDoc> = {};
+): Record<string, BotTriggerDoc> => {
+  const out: Record<string, BotTriggerDoc> = {};
   for (const row of Object.values(rows)) {
     if (isBotTriggerRow(row) && row.key[1] === botId) {
       out[row.value.id] = row.value;
@@ -703,8 +703,8 @@ export const getWorkspaceBotTriggers = (
 export const readWorkspaceBotTriggersFromFlock = (
   flock: WorkspaceFlockReadableFlock,
   botId: BotId
-): Record<string, CoordinatorTriggerDoc> => {
-  const out: Record<string, CoordinatorTriggerDoc> = {};
+): Record<string, BotTriggerDoc> => {
+  const out: Record<string, BotTriggerDoc> = {};
   for (const candidate of flock.scan({ prefix: ['botTrigger', botId] })) {
     const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
     if (row && isBotTriggerRow(row) && row.key[1] === botId) {
@@ -717,7 +717,7 @@ export const readWorkspaceBotTriggersFromFlock = (
 export const writeWorkspaceBotTriggerToFlock = (
   flock: WorkspaceFlockWritableFlock,
   botId: BotId,
-  trigger: CoordinatorTriggerDoc
+  trigger: BotTriggerDoc
 ): boolean =>
   writeWorkspaceFlockRow(flock, workspaceFlockKeys.botTrigger(botId, trigger.id), trigger);
 

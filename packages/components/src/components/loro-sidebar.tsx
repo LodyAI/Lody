@@ -60,7 +60,7 @@ import { commands, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
-import { BotSidebarAvatar, LodyBotIcon } from '@/components/project-mode/lody-bot-icon';
+import { BotSidebarAvatar, LodyBotIcon } from '@/components/bot/lody-bot-icon';
 import {
   AppWindow,
   Archive,

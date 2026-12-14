@@ -18,15 +18,12 @@ const EMPTY_BLOCKS: SessionSearchBlock[] = [];
 export function useIncrementalSearchBlocks(
   view: ConversationView | null | undefined,
   isSearchOpen: boolean,
-  options?: { coordinator?: boolean }
+  options?: { bot?: boolean }
 ): SessionSearchBlock[] {
-  const coordinator = options?.coordinator === true;
+  const bot = options?.bot === true;
   const [blocks, setBlocks] = useState<SessionSearchBlock[]>(EMPTY_BLOCKS);
   const cacheRef = useRef(
-    new WeakMap<
-      SessionHistory,
-      { index: number; coordinator: boolean; blocks: SessionSearchBlock[] }
-    >()
+    new WeakMap<SessionHistory, { index: number; bot: boolean; blocks: SessionSearchBlock[] }>()
   );
 
   useEffect(() => {
@@ -47,11 +44,11 @@ export function useIncrementalSearchBlocks(
         const turn = view.turn(i);
         if (!turn) continue;
         let cached = cache.get(turn);
-        if (!cached || cached.index !== i || cached.coordinator !== coordinator) {
+        if (!cached || cached.index !== i || cached.bot !== bot) {
           cached = {
             index: i,
-            coordinator,
-            blocks: extractSearchBlocksForMessage(turn, i, { coordinator }),
+            bot,
+            blocks: extractSearchBlocksForMessage(turn, i, { bot }),
           };
           cache.set(turn, cached);
         }
@@ -93,7 +90,7 @@ export function useIncrementalSearchBlocks(
       directory?.release();
       range?.release();
     };
-  }, [coordinator, isSearchOpen, view]);
+  }, [bot, isSearchOpen, view]);
 
   return isSearchOpen ? blocks : EMPTY_BLOCKS;
 }

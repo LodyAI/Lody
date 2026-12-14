@@ -731,7 +731,7 @@ export const buildSessionTurnInputConfig = (args: {
   agentRoleRevision?: number;
   agentRoleSnapshot?: import('./message-author').AgentRoleSnapshot;
   issuePRMentions?: IssuePRMention[];
-  replyTo?: import('./coordinator-threads').CoordinatorReplyRef;
+  replyTo?: import('./bot-threads').BotReplyRef;
   resume?: ACPSessionConfig['resume'];
   prompt?: string;
 }): ACPSessionConfig => {

@@ -1309,7 +1309,7 @@ describe('session MCP input schemas', () => {
     const botSameMachine = resolveMcpSessionCreate(
       input,
       { chainDepth: 0, frozenInputConfig },
-      { ...requester, machineId: 'remote-machine', coordinator: { version: 1 } },
+      { ...requester, machineId: 'remote-machine', bot: { version: 1 } },
       agentRole(),
       'loro-dev/lody-oss'
     ).input;
@@ -1318,7 +1318,7 @@ describe('session MCP input schemas', () => {
     const botPlainDispatch = resolveMcpSessionCreate(
       { operationId: 'bot-plain', prompt: 'Inspect repo.' },
       { chainDepth: 0, frozenInputConfig },
-      { machineId: 'remote-machine', project: undefined, coordinator: { version: 1 } },
+      { machineId: 'remote-machine', project: undefined, bot: { version: 1 } },
       undefined
     ).input;
     expect(botPlainDispatch.useCurrentSessionAsParent).toBe(false);

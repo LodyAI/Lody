@@ -2,52 +2,52 @@ import { describe, expect, it } from 'vitest';
 import type { MessageContent, SessionHistory, SessionHistoryParsed, SessionId } from '@lody/shared';
 import {
   extractSessionSearchBlocks,
-  getCoordinatorMessageSearchBlockId,
+  getBotMessageSearchBlockId,
   getMessageItemPrefix,
 } from '../src/lib/session-chat-search';
 import { buildChatVirtualRows, type ChatStreamItem } from '../src/components/ai-gui/view';
 import {
   areBotAssistantVirtualRowsEqual,
   buildBotVirtualRows,
-  buildCoordinatorUserReactionsByTurnId,
-  resolveActiveCoordinatorStatus,
+  buildBotUserReactionsByTurnId,
+  resolveActiveBotStatus,
   type BotAssistantVirtualRow,
-} from '../src/components/project-mode/bot-message-stream';
+} from '../src/components/bot/bot-message-stream';
 import {
   collectStickyWorkGroups,
   resolveActiveStickyWorkGroup,
   resolveStickyCollapseTargetScreenY,
 } from '../src/components/ai-gui/sticky-work-group';
 import {
-  buildCoordinatorThreadDirectoryIndex,
+  buildBotThreadDirectoryIndex,
   collectThreadLinkedSessionIds,
   filterThreadStreamItems,
-} from '../src/components/project-mode/coordinator-thread-model';
+} from '../src/components/bot/bot-thread-model';
 import {
-  COORDINATOR_CARD_DISMISSED_ACTION_ID,
-  COORDINATOR_CUSTOM_FEEDBACK_ACTION_ID,
-  buildLatestCoordinatorBubbleByTaskId,
-  buildSupersededCoordinatorCardKeys,
-  collectPendingCoordinatorDecisions,
-  createCoordinatorActionCommandRegistry,
-  formatCoordinatorBubbleKey,
-  resolveCoordinatorBubbleActions,
-  resolveCoordinatorProactiveCard,
-  streamItemsFromCoordinatorHistory,
-} from '../src/components/project-mode/coordinator-action-engine';
+  BOT_CARD_DISMISSED_ACTION_ID,
+  BOT_CUSTOM_FEEDBACK_ACTION_ID,
+  buildLatestBotBubbleByTaskId,
+  buildSupersededBotCardKeys,
+  collectPendingBotDecisions,
+  createBotActionCommandRegistry,
+  formatBotBubbleKey,
+  resolveBotBubbleActions,
+  resolveBotProactiveCard,
+  streamItemsFromBotHistory,
+} from '../src/components/bot/bot-action-engine';
 import {
-  claimCoordinatorBubbleAvatarPlayback,
-  inferCoordinatorBubbleMood,
-  resetCoordinatorAvatarPlaybackForTest,
-  seedCoordinatorAvatarStreamSnapshot,
-} from '../src/components/project-mode/coordinator-avatar-mood';
+  claimBotBubbleAvatarPlayback,
+  inferBotBubbleMood,
+  resetBotAvatarPlaybackForTest,
+  seedBotAvatarStreamSnapshot,
+} from '../src/components/bot/bot-avatar-mood';
 import {
-  readCoordinatorReadBubbleKeys,
-  resetCoordinatorReadBubblesCacheForTest,
-  toggleCoordinatorReadBubbleKey,
-  toggleCoordinatorReadGroupExpanded,
-} from '../src/components/project-mode/coordinator-read-bubbles';
-import type { ProjectBoardRow } from '../src/components/project-mode/project-board-model';
+  readBotReadBubbleKeys,
+  resetBotReadBubblesCacheForTest,
+  toggleBotReadBubbleKey,
+  toggleBotReadGroupExpanded,
+} from '../src/components/bot/bot-read-bubbles';
+import type { BotTaskBoardRow } from '../src/components/bot/bot-task-board-model';
 import type { TurnIndexRow } from '../src/lib/conversation-view';
 
 // Guards the per-turn row cache behind view.tsx `buildChatVirtualRows`: rows for
@@ -272,7 +272,7 @@ describe('Thought visibility', () => {
 });
 
 describe('coordinator conversation bubbles and search', () => {
-  it('renders one virtual row per coordinator_message while hiding raw text, thoughts, and tool calls', () => {
+  it('renders one virtual row per bot_message while hiding raw text, thoughts, and tool calls', () => {
     const turnWithBubbles = wrap(
       makeMessage(
         'coord-turn-1',
@@ -281,12 +281,12 @@ describe('coordinator conversation bubbles and search', () => {
           { type: 'thought', text: 'Internal reasoning' },
           text('Internal plain text that must never show'),
           toolCall(),
-          { type: 'coordinator_status', status: '正在查看可用 Role…' },
-          { type: 'coordinator_message', id: 'b1', body: '我先查一下合适的 Role，马上派发。' },
+          { type: 'bot_status', status: '正在查看可用 Role…' },
+          { type: 'bot_message', id: 'b1', body: '我先查一下合适的 Role，马上派发。' },
           toolCall(),
-          { type: 'coordinator_message', id: 'b2', body: '已经交给 **天才程序员** 处理。' },
+          { type: 'bot_message', id: 'b2', body: '已经交给 **天才程序员** 处理。' },
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: 'b3',
             body: '',
             images: [
@@ -325,7 +325,7 @@ describe('coordinator conversation bubbles and search', () => {
     ]);
     expect(
       rows.map((row) =>
-        row.type === 'assistant' && row.content.kind === 'coordinator_bubble'
+        row.type === 'assistant' && row.content.kind === 'bot_bubble'
           ? row.content.entry.body
           : null
       )
@@ -336,12 +336,12 @@ describe('coordinator conversation bubbles and search', () => {
         makeMessage('user-1', 'user', [text('帮我修一下这个问题')]) as unknown as SessionHistory,
         turnWithBubbles.message as unknown as SessionHistory,
       ],
-      { coordinator: true }
+      { bot: true }
     );
     expect(searchBlocks.map((block) => block.blockId)).toEqual([
       `${getMessageItemPrefix('user-1', 0)}:text`,
-      getCoordinatorMessageSearchBlockId('coord-turn-1', 4),
-      getCoordinatorMessageSearchBlockId('coord-turn-1', 6),
+      getBotMessageSearchBlockId('coord-turn-1', 4),
+      getBotMessageSearchBlockId('coord-turn-1', 6),
     ]);
   });
 
@@ -444,7 +444,7 @@ describe('coordinator conversation bubbles and search', () => {
       makeMessage(
         'coord-turn-clean',
         'assistant',
-        [{ type: 'coordinator_message', id: 'b-clean', body: '全部检查已完成。' }],
+        [{ type: 'bot_message', id: 'b-clean', body: '全部检查已完成。' }],
         true
       )
     );
@@ -460,7 +460,7 @@ describe('coordinator conversation bubbles and search', () => {
     ]);
   });
 
-  it('derives automatic salute reactions on dispatched user turns and lets explicit coordinator_reaction override or stand alone', () => {
+  it('derives automatic salute reactions on dispatched user turns and lets explicit bot_reaction override or stand alone', () => {
     const userDispatch = wrap(
       makeMessage('u-dispatch', 'user', [{ type: 'text', text: '让 Neo 改一下按钮' }], true)
     );
@@ -493,7 +493,7 @@ describe('coordinator conversation bubbles and search', () => {
       makeMessage(
         'assistant:u-override',
         'assistant',
-        [{ type: 'coordinator_reaction', emoji: '👌', createdAt: 100 }],
+        [{ type: 'bot_reaction', emoji: '👌', createdAt: 100 }],
         true
       )
     );
@@ -538,7 +538,7 @@ describe('coordinator conversation bubbles and search', () => {
       )
     );
 
-    const reactions = buildCoordinatorUserReactionsByTurnId([
+    const reactions = buildBotUserReactionsByTurnId([
       userDispatch,
       assistantDispatch,
       progressDispatch,
@@ -561,7 +561,7 @@ describe('coordinator conversation bubbles and search', () => {
         [
           {
             type: 'text',
-            text: '<coordinator_watchdog_wake>\nchild_session_id: child-1\nuser_turn_id: cu-1\nreason: runtime_dead\nsilent_minutes: 2\n</coordinator_watchdog_wake>',
+            text: '<bot_watchdog_wake>\nchild_session_id: child-1\nuser_turn_id: cu-1\nreason: runtime_dead\nsilent_minutes: 2\n</bot_watchdog_wake>',
           },
         ],
         true
@@ -573,7 +573,7 @@ describe('coordinator conversation bubbles and search', () => {
         'assistant',
         [
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: 'b-watchdog',
             body: '子对话进程已停止，请确认是否重试。',
           },
@@ -590,8 +590,8 @@ describe('coordinator conversation bubbles and search', () => {
   });
 
   it('collects unresolved coordinator decisions including standalone non-child questions and drops resolved or superseded items', () => {
-    const standaloneQuestion: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const standaloneQuestion: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-standalone',
       body: '在派发子对话前，先确认兼容策略：保留 7 天双写还是直接切换？',
       card: {
@@ -602,18 +602,18 @@ describe('coordinator conversation bubbles and search', () => {
             id: 'opt-7d',
             label: '保留 7 天双写',
             tone: 'primary',
-            intent: { kind: 'coordinator_prompt', prompt: '按 7 天双写推进', mode: 'send' },
+            intent: { kind: 'bot_prompt', prompt: '按 7 天双写推进', mode: 'send' },
           },
           {
             id: 'opt-direct',
             label: '直接切换',
-            intent: { kind: 'coordinator_prompt', prompt: '直接切换', mode: 'send' },
+            intent: { kind: 'bot_prompt', prompt: '直接切换', mode: 'send' },
           },
         ],
       },
     };
-    const taskDecision: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const taskDecision: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-task',
       body: 'PR #219 已通过本地与 CI 检查，要现在合并吗？',
       card: {
@@ -643,13 +643,13 @@ describe('coordinator conversation bubbles and search', () => {
       ) as unknown as SessionHistory,
       makeMessage('turn-task', 'assistant', [taskDecision], true) as unknown as SessionHistory,
     ];
-    const items = streamItemsFromCoordinatorHistory('coord-s1' as SessionId, rawHistory);
-    const superseded = buildSupersededCoordinatorCardKeys({
+    const items = streamItemsFromBotHistory('coord-s1' as SessionId, rawHistory);
+    const superseded = buildSupersededBotCardKeys({
       items,
       tasksById: new Map(),
       hasPendingLocalUserMessage: false,
     });
-    const pending = collectPendingCoordinatorDecisions({
+    const pending = collectPendingBotDecisions({
       items,
       supersededCardKeys: superseded,
       tasksById: new Map(),
@@ -657,8 +657,8 @@ describe('coordinator conversation bubbles and search', () => {
     });
 
     expect(pending.map((item) => item.key)).toEqual([
-      formatCoordinatorBubbleKey('turn-standalone', 'b-standalone'),
-      formatCoordinatorBubbleKey('turn-task', 'b-task'),
+      formatBotBubbleKey('turn-standalone', 'b-standalone'),
+      formatBotBubbleKey('turn-task', 'b-task'),
     ]);
     expect(pending[0]?.bubbleBody).toContain('在派发子对话前，先确认兼容策略');
     expect(pending[0]?.card.linkedTasks).toEqual([]);
@@ -671,7 +671,7 @@ describe('coordinator conversation bubbles and search', () => {
           {
             ...standaloneQuestion,
             actionResolutions: {
-              [COORDINATOR_CUSTOM_FEEDBACK_ACTION_ID]: {
+              [BOT_CUSTOM_FEEDBACK_ACTION_ID]: {
                 status: 'executed',
                 resolvedAt: 2000,
                 summary: '先保留 3 天即可',
@@ -688,7 +688,7 @@ describe('coordinator conversation bubbles and search', () => {
           {
             ...taskDecision,
             actionResolutions: {
-              [COORDINATOR_CARD_DISMISSED_ACTION_ID]: {
+              [BOT_CARD_DISMISSED_ACTION_ID]: {
                 status: 'dismissed',
                 resolvedAt: 2100,
               },
@@ -698,9 +698,9 @@ describe('coordinator conversation bubbles and search', () => {
         true
       ) as unknown as SessionHistory,
     ];
-    const afterItems = streamItemsFromCoordinatorHistory('coord-s1' as SessionId, resolvedHistory);
+    const afterItems = streamItemsFromBotHistory('coord-s1' as SessionId, resolvedHistory);
     expect(
-      collectPendingCoordinatorDecisions({
+      collectPendingBotDecisions({
         items: afterItems,
         supersededCardKeys: new Set(),
         tasksById: new Map(),
@@ -714,7 +714,7 @@ describe('coordinator conversation bubbles and search', () => {
     const userTurn = wrap(makeMessage('u-1', 'user', [text('帮我看看 PR 状态')], true));
 
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [],
         localUserMessagesCount: 1,
         agentActivityLabel: defaultWorkingLabel,
@@ -722,7 +722,7 @@ describe('coordinator conversation bubbles and search', () => {
       })
     ).toEqual({ label: '正在看…', tone: 'primary' });
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn],
         agentActivityLabel: defaultWorkingLabel,
         defaultWorkingLabel,
@@ -733,7 +733,7 @@ describe('coordinator conversation bubbles and search', () => {
       makeMessage('a-1', 'assistant', [{ type: 'thought', text: 'Planning' }, toolCall()], false)
     );
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, thinkingTurn],
         agentActivityLabel: defaultWorkingLabel,
         defaultWorkingLabel,
@@ -745,8 +745,8 @@ describe('coordinator conversation bubbles and search', () => {
         'a-1',
         'assistant',
         [
-          { type: 'coordinator_message', id: 'b-open', body: '收到，我去查一下并派发任务。' },
-          { type: 'coordinator_status', status: '正在派发子对话…' },
+          { type: 'bot_message', id: 'b-open', body: '收到，我去查一下并派发任务。' },
+          { type: 'bot_status', status: '正在派发子对话…' },
         ],
         false
       )
@@ -772,7 +772,7 @@ describe('coordinator conversation bubbles and search', () => {
       )
     );
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, dispatchingTurn, progressSystemRow],
         agentActivityLabel: defaultWorkingLabel,
         defaultWorkingLabel,
@@ -783,12 +783,12 @@ describe('coordinator conversation bubbles and search', () => {
       makeMessage(
         'a-1',
         'assistant',
-        [{ type: 'coordinator_message', id: 'b-ans', body: '目前没有未合并的 PR。' }],
+        [{ type: 'bot_message', id: 'b-ans', body: '目前没有未合并的 PR。' }],
         false
       )
     );
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, directReplyTurn],
         agentActivityLabel: defaultWorkingLabel,
         defaultWorkingLabel,
@@ -800,14 +800,14 @@ describe('coordinator conversation bubbles and search', () => {
         'a-1',
         'assistant',
         [
-          { type: 'coordinator_status', status: '正在派发子对话…' },
-          { type: 'coordinator_message', id: 'b-done', body: '已交给天才程序员处理。' },
+          { type: 'bot_status', status: '正在派发子对话…' },
+          { type: 'bot_message', id: 'b-done', body: '已交给天才程序员处理。' },
         ],
         true
       )
     );
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, finishedTurn, progressSystemRow],
         agentActivityLabel: defaultWorkingLabel,
         defaultWorkingLabel,
@@ -831,7 +831,7 @@ describe('coordinator conversation bubbles and search', () => {
       )
     );
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, finishedTurn, progressSystemRow, completionReceiptRow],
         agentActivityLabel: defaultWorkingLabel,
         defaultWorkingLabel,
@@ -839,7 +839,7 @@ describe('coordinator conversation bubbles and search', () => {
     ).toEqual({ label: '正在看…', tone: 'primary' });
 
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, dispatchingTurn],
         agentActivityLabel: null,
         defaultWorkingLabel,
@@ -847,7 +847,7 @@ describe('coordinator conversation bubbles and search', () => {
     ).toBeNull();
 
     expect(
-      resolveActiveCoordinatorStatus({
+      resolveActiveBotStatus({
         items: [userTurn, directReplyTurn],
         agentActivityLabel: '等待授权',
         agentActivityTone: 'warning',
@@ -896,7 +896,7 @@ describe('coordinator conversation bubbles and search', () => {
       } as TurnIndexRow,
     ];
 
-    const directoryIndex = buildCoordinatorThreadDirectoryIndex(indexRows);
+    const directoryIndex = buildBotThreadDirectoryIndex(indexRows);
     expect(directoryIndex.replyCountByRootId.get(rootA)).toBe(2);
     expect(directoryIndex.replyCountByRootId.get(rootB)).toBe(1);
     expect(directoryIndex.replyCountByRootId.get(rootUser)).toBe(1);
@@ -921,13 +921,13 @@ describe('coordinator conversation bubbles and search', () => {
           'assistant',
           [
             {
-              type: 'coordinator_message',
+              type: 'bot_message',
               id: 'bubble-1',
               body: 'Root A asks about [Task 1](lody://session/child-1)',
               linkedSessionIds: ['child-1' as SessionId],
             },
             {
-              type: 'coordinator_message',
+              type: 'bot_message',
               id: 'bubble-2',
               body: 'Root B talks about [Task 2](lody://session/child-2)',
               linkedSessionIds: ['child-2' as SessionId],
@@ -944,12 +944,12 @@ describe('coordinator conversation bubbles and search', () => {
           prompt: 'Go ahead with 7 days',
           replyTo: {
             target: {
-              kind: 'coordinator_bubble',
+              kind: 'bot_bubble',
               turnId: 'assistant:user-open-1',
               bubbleId: 'bubble-1',
             },
             threadRootId: rootA,
-            author: 'coordinator',
+            author: 'bot',
             previewText: 'Root A asks',
           },
         },
@@ -1015,7 +1015,7 @@ describe('coordinator conversation bubbles and search', () => {
           'assistant',
           [
             {
-              type: 'coordinator_message',
+              type: 'bot_message',
               id: 'reply-a',
               body: 'Forwarded to Task 1',
               replyTo: {
@@ -1025,17 +1025,17 @@ describe('coordinator conversation bubbles and search', () => {
               },
             },
             {
-              type: 'coordinator_message',
+              type: 'bot_message',
               id: 'reply-b',
               body: 'Task 2 finished',
               replyTo: {
                 target: {
-                  kind: 'coordinator_bubble',
+                  kind: 'bot_bubble',
                   turnId: 'assistant:user-open-1',
                   bubbleId: 'bubble-2',
                 },
                 threadRootId: rootB,
-                author: 'coordinator',
+                author: 'bot',
               },
             },
           ],
@@ -1073,7 +1073,7 @@ describe('coordinator conversation bubbles and search', () => {
       'assistant:user-reply-a',
     ]);
     expect(projectedMessagesA[1]?.items).toEqual([
-      expect.objectContaining({ type: 'coordinator_message', id: 'bubble-1' }),
+      expect.objectContaining({ type: 'bot_message', id: 'bubble-1' }),
     ]);
     expect(projectedMessagesA[3]?.items).toEqual([
       expect.objectContaining({
@@ -1083,7 +1083,7 @@ describe('coordinator conversation bubbles and search', () => {
       }),
     ]);
     expect(projectedMessagesA[4]?.items).toEqual([
-      expect.objectContaining({ type: 'coordinator_message', id: 'reply-a' }),
+      expect.objectContaining({ type: 'bot_message', id: 'reply-a' }),
     ]);
 
     expect(collectThreadLinkedSessionIds(projectedMessagesA)).toEqual(['child-1', 'child-3']);
@@ -1103,12 +1103,12 @@ describe('coordinator conversation bubbles and search', () => {
     const translate = (_key: string, fallback: string, opts?: Record<string, unknown>) =>
       fallback.replace(/\{\{(\w+)\}\}/gu, (_, name: string) => String(opts?.[name] ?? ''));
 
-    const taskPrReady: ProjectBoardRow = {
+    const taskPrReady: BotTaskBoardRow = {
       session: {
         id: 'task-pr' as SessionId,
         title: 'Refactor auth',
         isArchived: false,
-      } as ProjectBoardRow['session'],
+      } as BotTaskBoardRow['session'],
       taskNumber: 1,
       bucket: 'review',
       latestMessageAt: 1000,
@@ -1122,33 +1122,33 @@ describe('coordinator conversation bubbles and search', () => {
         state: { m: 'c', s: 's', t: 10 },
       },
     };
-    const taskNoPrDirty: ProjectBoardRow = {
+    const taskNoPrDirty: BotTaskBoardRow = {
       session: {
         id: 'task-nopr' as SessionId,
         title: 'Add metrics',
         isArchived: false,
         repoFullName: 'LodyAI/lody',
         diffStats: { allChange: { add: 24, del: 4, files: 2 } },
-      } as ProjectBoardRow['session'],
+      } as BotTaskBoardRow['session'],
       taskNumber: 2,
       bucket: 'review',
       latestMessageAt: 1000,
       pullRequest: null,
     };
 
-    const tasksMap = new Map<string, ProjectBoardRow>([
+    const tasksMap = new Map<string, BotTaskBoardRow>([
       ['task-pr', taskPrReady],
       ['task-nopr', taskNoPrDirty],
     ]);
 
-    const earlierBubbleEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const earlierBubbleEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-earlier',
       body: 'Started [T1](lody://session/task-pr)',
       linkedSessionIds: ['task-pr' as SessionId],
     };
-    const latestBubbleEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const latestBubbleEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-latest',
       body: 'Both tasks finished!',
       linkedSessionIds: ['task-pr' as SessionId, 'task-nopr' as SessionId],
@@ -1179,7 +1179,7 @@ describe('coordinator conversation bubbles and search', () => {
           label: 'Run E2E suite',
           source: 'agent',
           intent: {
-            kind: 'coordinator_prompt',
+            kind: 'bot_prompt',
             prompt: 'Dispatch E2E role now',
             mode: 'send',
           },
@@ -1191,10 +1191,10 @@ describe('coordinator conversation bubbles and search', () => {
       wrap(makeMessage('assistant:u1', 'assistant', [earlierBubbleEntry], true)),
       wrap(makeMessage('assistant:u2', 'assistant', [latestBubbleEntry], true)),
     ];
-    const latestByTask = buildLatestCoordinatorBubbleByTaskId(items);
+    const latestByTask = buildLatestBotBubbleByTaskId(items);
 
     expect(
-      resolveCoordinatorBubbleActions({
+      resolveBotBubbleActions({
         turnId: 'assistant:u1',
         entry: earlierBubbleEntry,
         tasksById: tasksMap,
@@ -1203,7 +1203,7 @@ describe('coordinator conversation bubbles and search', () => {
       })
     ).toEqual([]);
 
-    const resolvedInitial = resolveCoordinatorBubbleActions({
+    const resolvedInitial = resolveBotBubbleActions({
       turnId: 'assistant:u2',
       entry: latestBubbleEntry,
       tasksById: tasksMap,
@@ -1222,7 +1222,7 @@ describe('coordinator conversation bubbles and search', () => {
       { id: 'rule:task-accept:task-nopr', label: 'Accept T2', state: 'ready' },
     ]);
 
-    const tasksAfterLiveWorldChanges = new Map<string, ProjectBoardRow>([
+    const tasksAfterLiveWorldChanges = new Map<string, BotTaskBoardRow>([
       [
         'task-pr',
         {
@@ -1249,7 +1249,7 @@ describe('coordinator conversation bubbles and search', () => {
       ],
     ]);
 
-    const resolvedAfterWorldUpdate = resolveCoordinatorBubbleActions({
+    const resolvedAfterWorldUpdate = resolveBotBubbleActions({
       turnId: 'assistant:u2',
       entry: {
         ...latestBubbleEntry,
@@ -1275,7 +1275,7 @@ describe('coordinator conversation bubbles and search', () => {
       }),
     ]);
 
-    const registry = createCoordinatorActionCommandRegistry();
+    const registry = createBotActionCommandRegistry();
     const calls: string[] = [];
     registry.register('preview.open_sim', async (params) => {
       calls.push(String(params?.device ?? 'ios'));
@@ -1297,8 +1297,8 @@ describe('coordinator conversation bubbles and search', () => {
     expect(calls).toEqual(['pixel-9']);
     expect(execRes).toEqual({ persistResolution: true, summary: 'Opened simulator' });
 
-    const bubblePlusCardEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const bubblePlusCardEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-with-card',
       body: '两边都定位到了同一个 iOS 配置缓存缺陷。',
       linkedSessionIds: ['task-pr' as SessionId, 'task-nopr' as SessionId],
@@ -1334,8 +1334,8 @@ describe('coordinator conversation bubbles and search', () => {
       },
     };
 
-    const cardOnlyEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const cardOnlyEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-card-only',
       body: '',
       card: {
@@ -1345,14 +1345,14 @@ describe('coordinator conversation bubbles and search', () => {
           {
             id: 'opt-7d',
             label: '保留 7 天',
-            intent: { kind: 'coordinator_prompt', prompt: '保留 7 天', mode: 'send' },
+            intent: { kind: 'bot_prompt', prompt: '保留 7 天', mode: 'send' },
           },
         ],
       },
     };
 
-    const plainBubbleEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const plainBubbleEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-plain',
       body: '收到，马上安排。',
     };
@@ -1376,14 +1376,14 @@ describe('coordinator conversation bubbles and search', () => {
     ]);
 
     expect(
-      resolveCoordinatorProactiveCard({
+      resolveBotProactiveCard({
         entry: plainBubbleEntry,
         tasksById: tasksMap,
         translate,
       })
     ).toBeNull();
 
-    const resolvedCardInitial = resolveCoordinatorProactiveCard({
+    const resolvedCardInitial = resolveBotProactiveCard({
       entry: bubblePlusCardEntry,
       tasksById: tasksMap,
       translate,
@@ -1399,14 +1399,14 @@ describe('coordinator conversation bubbles and search', () => {
       ],
     });
 
-    const chosenRunningCard = resolveCoordinatorProactiveCard({
+    const chosenRunningCard = resolveBotProactiveCard({
       entry: {
         ...bubblePlusCardEntry,
         actionResolutions: {
           'card-fix-pr': { status: 'executed', resolvedAt: 3000 },
         },
       },
-      tasksById: new Map<string, ProjectBoardRow>([
+      tasksById: new Map<string, BotTaskBoardRow>([
         ['task-pr', taskPrReady],
         ['task-nopr', { ...taskNoPrDirty, bucket: 'working' }],
       ]),
@@ -1422,17 +1422,17 @@ describe('coordinator conversation bubbles and search', () => {
       }),
     });
 
-    const updatedCardEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
+    const updatedCardEntry: Extract<MessageContent, { type: 'bot_message' }> = {
       ...bubblePlusCardEntry,
       actionResolutions: {
-        [COORDINATOR_CUSTOM_FEEDBACK_ACTION_ID]: {
+        [BOT_CUSTOM_FEEDBACK_ACTION_ID]: {
           status: 'executed',
           resolvedAt: 5000,
           summary: '让天才程序员修复并直接合并',
         },
       },
     };
-    const resolvedCardAfterFeedback = resolveCoordinatorProactiveCard({
+    const resolvedCardAfterFeedback = resolveBotProactiveCard({
       entry: updatedCardEntry,
       tasksById: tasksAfterLiveWorldChanges,
       translate,
@@ -1473,20 +1473,18 @@ describe('coordinator conversation bubbles and search', () => {
         )
       ),
     ];
-    const supersededKeys = buildSupersededCoordinatorCardKeys({
+    const supersededKeys = buildSupersededBotCardKeys({
       items: streamWithFollowupUser,
       tasksById: tasksMap,
     });
-    expect(
-      supersededKeys.has(formatCoordinatorBubbleKey('assistant:card-turn', 'b-card-only'))
-    ).toBe(true);
-    expect(
-      supersededKeys.has(formatCoordinatorBubbleKey('assistant:card-turn', 'b-with-card'))
-    ).toBe(false);
+    expect(supersededKeys.has(formatBotBubbleKey('assistant:card-turn', 'b-card-only'))).toBe(true);
+    expect(supersededKeys.has(formatBotBubbleKey('assistant:card-turn', 'b-with-card'))).toBe(
+      false
+    );
 
-    const dismissedCardResolved = resolveCoordinatorProactiveCard({
+    const dismissedCardResolved = resolveBotProactiveCard({
       entry: {
-        type: 'coordinator_message',
+        type: 'bot_message',
         id: 'b-dismissed',
         body: '可创建 PR 或安排审查',
         card: {
@@ -1495,12 +1493,12 @@ describe('coordinator conversation bubbles and search', () => {
             {
               id: 'act-1',
               label: '创建 PR',
-              intent: { kind: 'coordinator_prompt', prompt: '创建 PR', mode: 'send' },
+              intent: { kind: 'bot_prompt', prompt: '创建 PR', mode: 'send' },
             },
           ],
         },
         actionResolutions: {
-          [COORDINATOR_CARD_DISMISSED_ACTION_ID]: {
+          [BOT_CARD_DISMISSED_ACTION_ID]: {
             status: 'dismissed',
             resolvedAt: 1000,
           },
@@ -1516,13 +1514,13 @@ describe('coordinator conversation bubbles and search', () => {
       title: 'Implement submodule PR',
       isArchived: false,
       latestUserMsgId: 'u-impl-1',
-    } as ProjectBoardRow['session'];
+    } as BotTaskBoardRow['session'];
     const reviewSession = {
       id: 'wi-review' as SessionId,
       title: 'Review main repo PR',
       isArchived: false,
       latestUserMsgId: 'u-rev-1',
-    } as ProjectBoardRow['session'];
+    } as BotTaskBoardRow['session'];
     const prSubmodule = {
       pr: { url: 'https://github.com/LodyAI/acp-pi/pull/18', status: 'open' as const },
       url: 'https://github.com/LodyAI/acp-pi/pull/18',
@@ -1541,7 +1539,7 @@ describe('coordinator conversation bubbles and search', () => {
       readiness: null,
       state: null,
     };
-    const groupedRow: ProjectBoardRow = {
+    const groupedRow: BotTaskBoardRow = {
       workItemId: 'wi-impl',
       workItemTitle: 'Cross-repo ACP upgrade',
       collaborationMode: 'delegated',
@@ -1573,13 +1571,13 @@ describe('coordinator conversation bubbles and search', () => {
       pullRequest: prSubmodule,
       pullRequests: [prSubmodule, prMainRepo],
     };
-    const groupedTasks = new Map<string, ProjectBoardRow>([
+    const groupedTasks = new Map<string, BotTaskBoardRow>([
       ['wi-impl', groupedRow],
       ['wi-review', groupedRow],
     ]);
 
-    const multiMemberCardEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const multiMemberCardEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-grouped-card',
       body: '子模块与主仓 PR 都准备好了。',
       linkedSessionIds: ['wi-impl' as SessionId, 'wi-review' as SessionId],
@@ -1607,7 +1605,7 @@ describe('coordinator conversation bubbles and search', () => {
       createdAt: 2200,
     };
 
-    const groupedResolvedCard = resolveCoordinatorProactiveCard({
+    const groupedResolvedCard = resolveBotProactiveCard({
       entry: multiMemberCardEntry,
       tasksById: groupedTasks,
       translate,
@@ -1615,8 +1613,8 @@ describe('coordinator conversation bubbles and search', () => {
     expect(groupedResolvedCard?.linkedTasks).toHaveLength(1);
     expect(groupedResolvedCard?.linkedTasks[0]?.workItemId).toBe('wi-impl');
 
-    const multiPrBubble: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const multiPrBubble: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-multi-pr-rules',
       body: '请查看跨仓进展 [T4](lody://session/wi-impl)',
       linkedSessionIds: ['wi-impl' as SessionId],
@@ -1624,11 +1622,11 @@ describe('coordinator conversation bubbles and search', () => {
     const multiPrStream = [
       wrap(makeMessage('assistant:multi-pr', 'assistant', [multiPrBubble], true)),
     ];
-    const multiPrActions = resolveCoordinatorBubbleActions({
+    const multiPrActions = resolveBotBubbleActions({
       turnId: 'assistant:multi-pr',
       entry: multiPrBubble,
       tasksById: groupedTasks,
-      latestBubbleByTaskId: buildLatestCoordinatorBubbleByTaskId(multiPrStream),
+      latestBubbleByTaskId: buildLatestBotBubbleByTaskId(multiPrStream),
       translate,
       maxActions: 6,
     });
@@ -1678,12 +1676,9 @@ describe('coordinator conversation bubbles and search', () => {
     const groupedCardStream = [
       wrap(makeMessage('assistant:grouped-card-turn', 'assistant', [multiMemberCardEntry], true)),
     ];
-    const groupedCardKey = formatCoordinatorBubbleKey(
-      'assistant:grouped-card-turn',
-      'b-grouped-card'
-    );
+    const groupedCardKey = formatBotBubbleKey('assistant:grouped-card-turn', 'b-grouped-card');
     expect(
-      buildSupersededCoordinatorCardKeys({
+      buildSupersededBotCardKeys({
         items: groupedCardStream,
         tasksById: groupedTasks,
       }).has(groupedCardKey)
@@ -1693,26 +1688,26 @@ describe('coordinator conversation bubbles and search', () => {
       ...reviewSession,
       latestUserMsgId: 'u-rev-direct-2',
     };
-    const groupedRowAfterDirectChildChat: ProjectBoardRow = {
+    const groupedRowAfterDirectChildChat: BotTaskBoardRow = {
       ...groupedRow,
       members: [
         groupedRow.members[0]!,
         { ...groupedRow.members[1]!, session: advancedReviewSession },
       ],
     };
-    const groupedTasksAfterChildChat = new Map<string, ProjectBoardRow>([
+    const groupedTasksAfterChildChat = new Map<string, BotTaskBoardRow>([
       ['wi-impl', groupedRowAfterDirectChildChat],
       ['wi-review', groupedRowAfterDirectChildChat],
     ]);
     expect(
-      buildSupersededCoordinatorCardKeys({
+      buildSupersededBotCardKeys({
         items: groupedCardStream,
         tasksById: groupedTasksAfterChildChat,
       }).has(groupedCardKey)
     ).toBe(true);
 
-    const handoffCardEntry: Extract<MessageContent, { type: 'coordinator_message' }> = {
-      type: 'coordinator_message',
+    const handoffCardEntry: Extract<MessageContent, { type: 'bot_message' }> = {
+      type: 'bot_message',
       id: 'b-handoff-card',
       body: '已为原型设计会话注入上下文，建议直接在右侧与它迭代布局细节。',
       linkedSessionIds: ['wi-impl' as SessionId],
@@ -1742,7 +1737,7 @@ describe('coordinator conversation bubbles and search', () => {
         },
       },
     };
-    const resolvedHandoffCard = resolveCoordinatorProactiveCard({
+    const resolvedHandoffCard = resolveBotProactiveCard({
       entry: handoffCardEntry,
       tasksById: groupedTasks,
       translate,
@@ -1760,32 +1755,32 @@ describe('coordinator conversation bubbles and search', () => {
 
   it('selects coordinator avatar moods from message content and restricts Lottie playback to one-shot live arrivals', () => {
     expect(
-      inferCoordinatorBubbleMood({
+      inferBotBubbleMood({
         body: '我会安排排查 iOS 对话页为什么有时只显示 ACP 图标，也请审查员独立看一遍。',
       })
     ).toBe('thinking');
     expect(
-      inferCoordinatorBubbleMood({
+      inferBotBubbleMood({
         body: 'Composer 单闪电与双闪电已可预览，回归测试通过。',
       })
     ).toBe('happy');
     expect(
-      inferCoordinatorBubbleMood({
+      inferBotBubbleMood({
         body: '这里有两个分支命名不一致，不确定你希望保留哪一个？',
       })
     ).toBe('confused');
     expect(
-      inferCoordinatorBubbleMood({
+      inferBotBubbleMood({
         body: '抱歉，构建失败且单测未通过，暂时无法合并。',
       })
     ).toBe('sad');
     expect(
-      inferCoordinatorBubbleMood({
+      inferBotBubbleMood({
         body: '检测到密钥泄露风险，严禁直接推送到公开仓库！',
       })
     ).toBe('angry');
 
-    resetCoordinatorAvatarPlaybackForTest();
+    resetBotAvatarPlaybackForTest();
     const mountAt = 100_000;
     const scopeKey = 'coord-session-1:main';
     const historicalTurn = makeMessage(
@@ -1793,7 +1788,7 @@ describe('coordinator conversation bubbles and search', () => {
       'assistant',
       [
         {
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'hist-bubble',
           body: '历史已完成消息',
           createdAt: mountAt - 60_000,
@@ -1802,9 +1797,9 @@ describe('coordinator conversation bubbles and search', () => {
       true
     );
 
-    seedCoordinatorAvatarStreamSnapshot(scopeKey, [historicalTurn], true, mountAt);
+    seedBotAvatarStreamSnapshot(scopeKey, [historicalTurn], true, mountAt);
     expect(
-      claimCoordinatorBubbleAvatarPlayback(
+      claimBotBubbleAvatarPlayback(
         scopeKey,
         'assistant:hist-1:hist-bubble',
         mountAt - 60_000,
@@ -1813,7 +1808,7 @@ describe('coordinator conversation bubbles and search', () => {
     ).toBe(false);
 
     expect(
-      claimCoordinatorBubbleAvatarPlayback(
+      claimBotBubbleAvatarPlayback(
         scopeKey,
         'assistant:older-page:old-bubble',
         mountAt - 30_000,
@@ -1822,7 +1817,7 @@ describe('coordinator conversation bubbles and search', () => {
     ).toBe(false);
 
     expect(
-      claimCoordinatorBubbleAvatarPlayback(
+      claimBotBubbleAvatarPlayback(
         scopeKey,
         'assistant:live-1:new-bubble',
         mountAt + 3_000,
@@ -1830,7 +1825,7 @@ describe('coordinator conversation bubbles and search', () => {
       )
     ).toBe(true);
     expect(
-      claimCoordinatorBubbleAvatarPlayback(
+      claimBotBubbleAvatarPlayback(
         scopeKey,
         'assistant:live-1:new-bubble',
         mountAt + 3_000,
@@ -2086,7 +2081,7 @@ describe('Sticky work-group summary resolution', () => {
         'assistant',
         [
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: 'b1',
             body: '第一条处理完的同步消息',
             card: {
@@ -2096,7 +2091,7 @@ describe('Sticky work-group summary resolution', () => {
             },
           },
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: 'b2',
             body: '第二条处理完的同步消息',
           },
@@ -2110,12 +2105,12 @@ describe('Sticky work-group summary resolution', () => {
         'assistant',
         [
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: 'b3',
             body: '跨回合的第三条已读消息',
           },
           {
-            type: 'coordinator_message',
+            type: 'bot_message',
             id: 'b4',
             body: '仍然需要关注的未读消息',
           },
@@ -2128,16 +2123,16 @@ describe('Sticky work-group summary resolution', () => {
       makeMessage(
         'bot-turn-4',
         'assistant',
-        [{ type: 'coordinator_message', id: 'b5', body: '用户回复之后的另一条已读消息' }],
+        [{ type: 'bot_message', id: 'b5', body: '用户回复之后的另一条已读消息' }],
         true
       )
     );
 
     const items = [turn1, turn2, userMsg, turn4];
-    const k1 = formatCoordinatorBubbleKey('bot-turn-1', 'b1');
-    const k2 = formatCoordinatorBubbleKey('bot-turn-1', 'b2');
-    const k3 = formatCoordinatorBubbleKey('bot-turn-2', 'b3');
-    const k5 = formatCoordinatorBubbleKey('bot-turn-4', 'b5');
+    const k1 = formatBotBubbleKey('bot-turn-1', 'b1');
+    const k2 = formatBotBubbleKey('bot-turn-1', 'b2');
+    const k3 = formatBotBubbleKey('bot-turn-2', 'b3');
+    const k5 = formatBotBubbleKey('bot-turn-4', 'b5');
 
     const readKeys = new Set([k1, k2, k3, k5]);
     const collapsed = buildBotVirtualRows({
@@ -2148,16 +2143,16 @@ describe('Sticky work-group summary resolution', () => {
     expect(
       collapsed.map((row) =>
         row.type === 'assistant'
-          ? row.content.kind === 'coordinator_read_group_header'
+          ? row.content.kind === 'bot_read_group_header'
             ? `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`
-            : row.content.kind === 'coordinator_bubble'
+            : row.content.kind === 'bot_bubble'
               ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}:read=${Boolean(row.content.isRead)}`
               : row.content.kind
           : row.type
       )
     ).toEqual(['group:3:closed', 'bubble:b4:start=true:read=false', 'message', 'group:1:closed']);
 
-    const expandedKeys = toggleCoordinatorReadGroupExpanded(new Set(), [k1, k2, k3], true);
+    const expandedKeys = toggleBotReadGroupExpanded(new Set(), [k1, k2, k3], true);
     const expanded = buildBotVirtualRows({
       items,
       readCoordinatorBubbleKeys: readKeys,
@@ -2167,9 +2162,9 @@ describe('Sticky work-group summary resolution', () => {
     expect(
       expanded.map((row) =>
         row.type === 'assistant'
-          ? row.content.kind === 'coordinator_read_group_header'
+          ? row.content.kind === 'bot_read_group_header'
             ? `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`
-            : row.content.kind === 'coordinator_bubble'
+            : row.content.kind === 'bot_bubble'
               ? `bubble:${row.content.entry.id}:start=${row.content.isRunStart}:read=${Boolean(row.content.isRead)}`
               : row.content.kind
           : row.type
@@ -2177,7 +2172,7 @@ describe('Sticky work-group summary resolution', () => {
     ).toEqual([
       'group:3:open',
       'bubble:b1:start=true:read=true',
-      'coordinator_card',
+      'bot_card',
       'bubble:b2:start=false:read=true',
       'bubble:b3:start=true:read=true',
       'bubble:b4:start=true:read=false',
@@ -2194,9 +2189,9 @@ describe('Sticky work-group summary resolution', () => {
     expect(
       afterUnreadMiddle.map((row) =>
         row.type === 'assistant'
-          ? row.content.kind === 'coordinator_read_group_header'
+          ? row.content.kind === 'bot_read_group_header'
             ? `group:${row.content.count}:${row.content.expanded ? 'open' : 'closed'}`
-            : row.content.kind === 'coordinator_bubble'
+            : row.content.kind === 'bot_bubble'
               ? `bubble:${row.content.entry.id}:read=${Boolean(row.content.isRead)}`
               : row.content.kind
           : row.type
@@ -2204,7 +2199,7 @@ describe('Sticky work-group summary resolution', () => {
     ).toEqual([
       'group:1:open',
       'bubble:b1:read=true',
-      'coordinator_card',
+      'bot_card',
       'bubble:b2:read=false',
       'group:1:open',
       'bubble:b3:read=true',
@@ -2216,11 +2211,11 @@ describe('Sticky work-group summary resolution', () => {
     const openedBySearch = buildBotVirtualRows({
       items,
       readCoordinatorBubbleKeys: readKeys,
-      activeSearchBlockId: getCoordinatorMessageSearchBlockId('bot-turn-1', 1),
+      activeSearchBlockId: getBotMessageSearchBlockId('bot-turn-1', 1),
     });
     expect(
       openedBySearch[0]?.type === 'assistant' &&
-        openedBySearch[0].content.kind === 'coordinator_read_group_header' &&
+        openedBySearch[0].content.kind === 'bot_read_group_header' &&
         openedBySearch[0].content.expanded
     ).toBe(true);
 
@@ -2228,11 +2223,11 @@ describe('Sticky work-group summary resolution', () => {
     const expandedHeader = expanded[0] as BotAssistantVirtualRow;
     expect(areBotAssistantVirtualRowsEqual(collapsedHeader, expandedHeader)).toBe(false);
 
-    resetCoordinatorReadBubblesCacheForTest();
-    expect(readCoordinatorReadBubbleKeys('bot-session-1').size).toBe(0);
-    expect(toggleCoordinatorReadBubbleKey('bot-session-1', k1)).toBe(true);
-    expect(readCoordinatorReadBubbleKeys('bot-session-1').has(k1)).toBe(true);
-    expect(toggleCoordinatorReadBubbleKey('bot-session-1', k1)).toBe(false);
-    expect(readCoordinatorReadBubbleKeys('bot-session-1').has(k1)).toBe(false);
+    resetBotReadBubblesCacheForTest();
+    expect(readBotReadBubbleKeys('bot-session-1').size).toBe(0);
+    expect(toggleBotReadBubbleKey('bot-session-1', k1)).toBe(true);
+    expect(readBotReadBubbleKeys('bot-session-1').has(k1)).toBe(true);
+    expect(toggleBotReadBubbleKey('bot-session-1', k1)).toBe(false);
+    expect(readBotReadBubbleKeys('bot-session-1').has(k1)).toBe(false);
   });
 });

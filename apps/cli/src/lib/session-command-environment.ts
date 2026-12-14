@@ -30,7 +30,7 @@ export interface SessionCommandHost {
   readActiveTurnId(sessionId: SessionId): string | undefined;
   /** The open assistant history entry owned by this daemon's active turn, if any. */
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
-  coordinatorTriggers?: import('@/automations/connectors/service').CoordinatorTriggerService;
+  botTriggers?: import('@/automations/connectors/service').BotTriggerService;
   /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
   markTurnSettleOnCompletion?(sessionId: SessionId): void;
   steerSession(input: {
@@ -105,7 +105,7 @@ export interface DaemonWorkspace {
   manager: LoroDocumentManager;
   readInvocation(sessionId: SessionId): SessionActiveInvocationContextResult;
   readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
-  coordinatorTriggers?: import('@/automations/connectors/service').CoordinatorTriggerService;
+  botTriggers?: import('@/automations/connectors/service').BotTriggerService;
   readAccess?(): DaemonWorkspaceAccess;
   host?: DaemonLocalSessionHost;
   wakeOperations?(): void;
@@ -295,9 +295,7 @@ export const getDaemonWorkspace = (): DaemonWorkspace | undefined => {
             environment.host.readActiveAssistantTurnId?.(sessionId),
         }
       : {}),
-    ...(environment.host.coordinatorTriggers
-      ? { coordinatorTriggers: environment.host.coordinatorTriggers }
-      : {}),
+    ...(environment.host.botTriggers ? { botTriggers: environment.host.botTriggers } : {}),
   };
 };
 

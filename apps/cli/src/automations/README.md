@@ -101,7 +101,7 @@ catalog of business conditions.
 | ----------------------- | ----------------------------------------------------------------------------------- |
 | `session`               | Bound Session's input identifiers and stopped/archived flags                        |
 | `session.group`         | Authoritative group settlement (`yes`, `no` or `unknown`), excluding this wait      |
-| `coordinator.workItems` | Coordinator Session's managed `WorkItem`s, member `SessionMeta`, PRs and view focus |
+| `bot.workItems` | Coordinator Session's managed `WorkItem`s, member `SessionMeta`, PRs and view focus |
 | `github.pullRequests`   | Associated PR lifecycle and timestamped poll observations                           |
 | `github.workflowRuns`   | Current PR HEAD's trusted Run/Attempt observations, or `status: "unknown"`          |
 | `provider.capacity`     | Current binding's sanitized quota windows and eligibility; no active provider query |

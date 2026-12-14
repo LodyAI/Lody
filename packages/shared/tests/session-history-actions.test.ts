@@ -22,13 +22,13 @@ import {
   planOperationProgress,
 } from '../src/session-data/operation-progress';
 import { createSessionMirror } from '../src/session-mirror';
-import { formatCoordinatorAnchorId, parseCoordinatorAnchorId } from '../src/coordinator-threads';
+import { formatBotAnchorId, parseBotAnchorId } from '../src/bot-threads';
 import {
-  computeCoordinatorActionDedupKey,
-  matchUserMessageToOpenCoordinatorCards,
-  normalizeCoordinatorActionSpecs,
-  normalizeCoordinatorProactiveCard,
-} from '../src/coordinator-actions';
+  computeBotActionDedupKey,
+  matchUserMessageToOpenBotCards,
+  normalizeBotActionSpecs,
+  normalizeBotProactiveCard,
+} from '../src/bot-actions';
 const sid = 'actions' as SessionId;
 const row = (id: string, role: SessionTurn['role'] = 'assistant'): SessionEntry => ({
   id,
@@ -914,20 +914,20 @@ it('keeps update-interruption provenance on the user turn so peers can offer Con
 
 it('syncs coordinator bubble replies, originThreadId progress, and shallow directory threadRoots without extra Loro containers', async () => {
   expect(
-    parseCoordinatorAnchorId(
-      formatCoordinatorAnchorId({
-        kind: 'coordinator_bubble',
+    parseBotAnchorId(
+      formatBotAnchorId({
+        kind: 'bot_bubble',
         turnId: 'assistant:550e8400-e29b-41d4-a716-446655440000',
         bubbleId: 'b-root-uuid',
       })
     )
   ).toEqual({
-    kind: 'coordinator_bubble',
+    kind: 'bot_bubble',
     turnId: 'assistant:550e8400-e29b-41d4-a716-446655440000',
     bubbleId: 'b-root-uuid',
   });
-  expect(parseCoordinatorAnchorId('bubble:assistant:goal:resume:synthetic:b-2')).toEqual({
-    kind: 'coordinator_bubble',
+  expect(parseBotAnchorId('bubble:assistant:goal:resume:synthetic:b-2')).toEqual({
+    kind: 'bot_bubble',
     turnId: 'assistant:goal:resume:synthetic',
     bubbleId: 'b-2',
   });
@@ -936,12 +936,12 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   const data = createLoroSessionData({ sessionId: sid, doc });
   const replyToRoot = {
     target: {
-      kind: 'coordinator_bubble' as const,
+      kind: 'bot_bubble' as const,
       turnId: 'assistant:root-turn',
       bubbleId: 'b-root',
     },
     threadRootId: 'bubble:assistant:root-turn:b-root',
-    author: 'coordinator' as const,
+    author: 'bot' as const,
     previewText: '旧链接保留多久？',
   };
 
@@ -967,7 +967,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     items: [],
   });
   await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:user-reply-1',
     output: {
       kind: 'message',
@@ -984,7 +984,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     },
   });
   await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:user-reply-1',
     output: {
       kind: 'message',
@@ -992,12 +992,12 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
       body: '另一条话串的任务也已完成。',
       replyTo: {
         target: {
-          kind: 'coordinator_bubble',
+          kind: 'bot_bubble',
           turnId: 'assistant:other-turn',
           bubbleId: 'b-other',
         },
         threadRootId: 'bubble:assistant:other-turn:b-other',
-        author: 'coordinator',
+        author: 'bot',
         previewText: '另一条话串',
       },
       createdAt: 1002,
@@ -1066,13 +1066,13 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
       threadRoots: 'bubble:assistant:root-turn:b-root\nbubble:assistant:other-turn:b-other',
       items: [
         {
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'b-reply-a',
           linkedSessionIds: ['child-task-1'],
           replyTo: { threadRootId: 'bubble:assistant:root-turn:b-root' },
         },
         {
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'b-reply-b',
           replyTo: { threadRootId: 'bubble:assistant:other-turn:b-other' },
         },
@@ -1081,7 +1081,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
 
   await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:user-reply-1',
     output: {
       kind: 'message',
@@ -1116,7 +1116,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
 
   const resolvedRes = await data.commands.applyHistoryAction({
-    kind: 'coordinator-action-resolved',
+    kind: 'bot-action-resolved',
     turnId: 'assistant:user-reply-1',
     bubbleId: 'b-actions',
     actionId: 'act-create-pr',
@@ -1139,7 +1139,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
         { id: 'b-reply-a' },
         { id: 'b-reply-b' },
         {
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'b-actions',
           actions: [
             { id: 'act-merge', label: 'Rebase 合并' },
@@ -1158,7 +1158,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
 
   expect(
-    computeCoordinatorActionDedupKey({
+    computeBotActionDedupKey({
       id: 'a1',
       label: 'Rebase 合并',
       intent: {
@@ -1169,7 +1169,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     })
   ).toBe('pr.merge:child-task-1');
   expect(
-    computeCoordinatorActionDedupKey({
+    computeBotActionDedupKey({
       id: 'a2',
       label: '创建 PR',
       intent: {
@@ -1180,11 +1180,11 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     })
   ).toBe('pr.create:child-task-2');
   expect(
-    normalizeCoordinatorActionSpecs([
+    normalizeBotActionSpecs([
       {
         id: 'known',
         label: 'Keep 7 days',
-        intent: { kind: 'coordinator_prompt', prompt: 'Keep 7 days' },
+        intent: { kind: 'bot_prompt', prompt: 'Keep 7 days' },
       },
       {
         id: 'future-unknown',
@@ -1196,12 +1196,12 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     {
       id: 'known',
       label: 'Keep 7 days',
-      intent: { kind: 'coordinator_prompt', prompt: 'Keep 7 days' },
+      intent: { kind: 'bot_prompt', prompt: 'Keep 7 days' },
     },
   ]);
 
   const cardWrite = await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:user-reply-1',
     output: {
       kind: 'message',
@@ -1240,7 +1240,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     turn: {
       items: expect.arrayContaining([
         expect.objectContaining({
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'b-card-only',
           body: '',
           card: {
@@ -1260,7 +1260,7 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
   });
 
   expect(
-    normalizeCoordinatorProactiveCard({
+    normalizeBotProactiveCard({
       kind: 'review_ready',
       title: 'PR ready',
       actions: [
@@ -1310,26 +1310,26 @@ it('syncs coordinator bubble replies, originThreadId progress, and shallow direc
     },
   ];
   expect(
-    matchUserMessageToOpenCoordinatorCards({
+    matchUserMessageToOpenBotCards({
       text: '头像的效果有一些粗糙，你让它可以先生成图片给我看',
       openCards,
     })
   ).toEqual(['t4\0card-avatar']);
   expect(
-    matchUserMessageToOpenCoordinatorCards({
+    matchUserMessageToOpenBotCards({
       text: '把 T3 的 #2631 先合并了吧',
       openCards,
     })
   ).toEqual(['t3\0card-speed']);
   expect(
-    matchUserMessageToOpenCoordinatorCards({
+    matchUserMessageToOpenBotCards({
       text: '好，就按推荐的执行',
       openCards,
     })
   ).toEqual(['t4\0card-avatar']);
 });
 
-it('records and replaces coordinator_reaction items per target turn on open assistant turns', async () => {
+it('records and replaces bot_reaction items per target turn on open assistant turns', async () => {
   const doc = new LoroDoc();
   const data = createLoroSessionData({ sessionId: sid, doc });
   await data.commands.appendTurn({
@@ -1340,17 +1340,17 @@ it('records and replaces coordinator_reaction items per target turn on open assi
   });
 
   await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:u-react-1',
     output: { kind: 'reaction', emoji: '👀', createdAt: 100 },
   });
   await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:u-react-1',
     output: { kind: 'reaction', emoji: '🫡', createdAt: 200 },
   });
   await data.commands.applyHistoryAction({
-    kind: 'coordinator-output',
+    kind: 'bot-output',
     turnId: 'assistant:u-react-1',
     output: { kind: 'reaction', emoji: '👌', targetTurnId: 'u-other', createdAt: 300 },
   });
@@ -1359,8 +1359,8 @@ it('records and replaces coordinator_reaction items per target turn on open assi
   expect(stored.state).toBe('ready');
   if (stored.state !== 'ready') throw new Error('Expected ready turn');
   expect(stored.turn.items).toEqual([
-    { type: 'coordinator_reaction', emoji: '🫡', createdAt: 200 },
-    { type: 'coordinator_reaction', emoji: '👌', targetTurnId: 'u-other', createdAt: 300 },
+    { type: 'bot_reaction', emoji: '🫡', createdAt: 200 },
+    { type: 'bot_reaction', emoji: '👌', targetTurnId: 'u-other', createdAt: 300 },
   ]);
   data.dispose();
 });

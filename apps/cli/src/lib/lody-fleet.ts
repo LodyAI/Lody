@@ -1,5 +1,5 @@
 import { encryptedGithubTokenPort } from './e2ee/runtime-cloud-port';
-import { CoordinatorTriggerService } from '@/automations/connectors/service';
+import { BotTriggerService } from '@/automations/connectors/service';
 import { projectConfigStore } from '../plugins/project-config-store';
 import { makePluginApproval } from '../plugins/plugin-control-approval';
 import {
@@ -176,7 +176,7 @@ type WorkspaceRuntimeState = {
   prPollerWorkspace: PrPollerWorkspaceHandle | null;
   schedules: ScheduleWorkspaceHandle;
   automations?: AutomationWorkspaceHandle;
-  coordinatorTriggers?: CoordinatorTriggerService;
+  botTriggers?: BotTriggerService;
   automationsStart?: Promise<AutomationWorkspaceHandle>;
   automationsRetryAt?: number;
   localProjectReconciliation?: { stop: AbortController; done: Promise<void> };
@@ -1739,9 +1739,9 @@ export class LodyFleet {
               return undefined;
             });
         stopAutomations = automations?.dispose;
-        let coordinatorTriggers: CoordinatorTriggerService | undefined;
+        let botTriggers: BotTriggerService | undefined;
         try {
-          coordinatorTriggers = new CoordinatorTriggerService({
+          botTriggers = new BotTriggerService({
             workspaceId: workspace.id as WorkspaceId,
             machineId: this.machineId,
             userId: this.userId,
@@ -1753,9 +1753,9 @@ export class LodyFleet {
               prPollerWorkspace?.invalidateCredential(repoFullName, credential);
             },
           });
-          startedLody.setCoordinatorTriggers?.(coordinatorTriggers);
-          coordinatorTriggers.start();
-          stopCoordinatorTriggers = () => coordinatorTriggers?.dispose();
+          startedLody.setBotTriggers?.(botTriggers);
+          botTriggers.start();
+          stopCoordinatorTriggers = () => botTriggers?.dispose();
         } catch (triggerInitErr) {
           workspaceLogger.warn(
             `Coordinator triggers failed to initialize: ${formatErrorMessage(triggerInitErr)}`
@@ -1767,7 +1767,7 @@ export class LodyFleet {
           prPollerWorkspace,
           schedules,
           automations,
-          coordinatorTriggers,
+          botTriggers,
           automationsRetryAt:
             !automationsSupported || automations ? undefined : Date.now() + 60_000,
         };
@@ -1966,8 +1966,8 @@ export class LodyFleet {
     this.cleanupOwners.set(state.workspace.id, state);
     state.cleanupOwner ??= workspaceCleanupOwnerLegacy([
       async () => {
-        state.lody.setCoordinatorTriggers?.(undefined);
-        state.coordinatorTriggers?.dispose();
+        state.lody.setBotTriggers?.(undefined);
+        state.botTriggers?.dispose();
         await state.automationsStart?.catch(() => undefined);
         await state.automations?.dispose();
       },
@@ -2370,8 +2370,8 @@ export class LodyFleet {
       throw new Error(`workspace_runtime_unavailable:${workspaceId}`);
     }
 
-    if (message.type === 'session/coordinator-diagnostics') {
-      const storeDiag = runtime.lody.readCoordinatorStoreDiagnostics(message.sessionId);
+    if (message.type === 'session/bot-diagnostics') {
+      const storeDiag = runtime.lody.readBotStoreDiagnostics(message.sessionId);
       const ledger = runtime.automations?.ledger;
       const rawWaits = ledger ? ledger.waits(undefined, message.sessionId, 24) : [];
       const waits = rawWaits.map((wait) => {
@@ -2398,7 +2398,7 @@ export class LodyFleet {
         };
       });
       const response: LocalSessionControlResponse = {
-        type: 'session/coordinator-diagnostics_response',
+        type: 'session/bot-diagnostics_response',
         sessionId: message.sessionId,
         observedAt: Date.now(),
         cursors: storeDiag.cursors,
@@ -2410,11 +2410,11 @@ export class LodyFleet {
       return [response];
     }
 
-    if (message.type === 'session/coordinator-triggers') {
-      const response: LocalSessionControlResponse = runtime.coordinatorTriggers
-        ? await runtime.coordinatorTriggers.handleAction(message.sessionId, message.action)
+    if (message.type === 'session/bot-triggers') {
+      const response: LocalSessionControlResponse = runtime.botTriggers
+        ? await runtime.botTriggers.handleAction(message.sessionId, message.action)
         : {
-            type: 'session/coordinator-triggers_response',
+            type: 'session/bot-triggers_response',
             sessionId: message.sessionId,
             ok: false,
             error: 'Coordinator trigger service unavailable',

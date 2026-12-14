@@ -194,7 +194,7 @@ function estimateStoredMessageTokens(items: readonly MessageContent[]): number {
       case 'proposed_plan':
         count(item.markdown);
         break;
-      case 'coordinator_message':
+      case 'bot_message':
         count(item.body);
         if (item.card) {
           count(item.card.title);
@@ -680,7 +680,7 @@ function renderItem(item: MessageContent, level: LevelConfig, tally: RenderTally
       }
       return demoteMarkdownHeadings(item.markdown);
 
-    case 'coordinator_message': {
+    case 'bot_message': {
       const parts: string[] = [];
       if (item.body?.trim()) {
         parts.push(demoteMarkdownHeadings(item.body));
@@ -696,8 +696,8 @@ function renderItem(item: MessageContent, level: LevelConfig, tally: RenderTally
       return parts.length > 0 ? parts.join('\n\n') : null;
     }
 
-    case 'coordinator_status':
-    case 'coordinator_reaction':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
 
     case 'thought': {
@@ -1081,7 +1081,7 @@ export function buildConversationMarkdown(
           markdown: normalizeSessionLinksForExport(item.markdown, options.workspaceId),
         };
       }
-      if (item.type === 'coordinator_message' && typeof item.body === 'string') {
+      if (item.type === 'bot_message' && typeof item.body === 'string') {
         return {
           ...item,
           body: normalizeSessionLinksForExport(item.body, options.workspaceId),

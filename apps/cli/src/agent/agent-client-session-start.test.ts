@@ -1065,16 +1065,16 @@ describe('AgentClient session startup', () => {
     });
     const bootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-coordinator' as SessionId,
-      coordinator: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+      bot: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
     });
-    expect(bootstrap.exposeCoordinatorTools).toBe(true);
+    expect(bootstrap.exposeBotTools).toBe(true);
     expect(bootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
     expect(bootstrap.systemPrompt).toContain('Your name is "Release Bot"');
     expect(bootstrap.systemPrompt).toContain('Confirm tag versions before dispatching.');
     const ordinaryBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-plain' as SessionId,
     });
-    expect(ordinaryBootstrap.exposeCoordinatorTools).toBe(false);
+    expect(ordinaryBootstrap.exposeBotTools).toBe(false);
     expect(ordinaryBootstrap.systemPrompt).toBeUndefined();
     expect(ordinaryBootstrap.defaultMcpServerIds).toEqual([]);
     const expected = {
@@ -1129,7 +1129,7 @@ describe('AgentClient session startup', () => {
     );
     expect(connectionMocks.newSession).not.toHaveBeenCalled();
     expect(client.supportsSystemPrompt()).toBe(false);
-    expect(() => resolveBotSystemPrompt('unsupported')).toThrow('[COORDINATOR_UNSUPPORTED]');
+    expect(() => resolveBotSystemPrompt('unsupported')).toThrow('[BOT_SESSION_UNSUPPORTED]');
     expect(resolveBotSystemPrompt('none')).toBeUndefined();
   });
 

@@ -4,9 +4,9 @@ import {
   findWorkspaceBotBySessionId,
   getWorkspaceFlockDocId,
   listWorkspaceBots,
-  normalizeCoordinatorWorkItemsMap,
+  normalizeBotWorkItemsMap,
   readSessionBotId,
-  readSessionCoordinatorKind,
+  readSessionBotKind,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceFlockRowsFromFlock,
@@ -15,8 +15,8 @@ import {
   writeWorkspaceBotWorkItemToFlock,
   type BotId,
   type BotProfile,
-  type CoordinatorTriggerDoc,
-  type CoordinatorWorkItemDoc,
+  type BotTriggerDoc,
+  type BotWorkItemDoc,
   type McpServerId,
   type SessionMeta,
   type WorkspaceBot,
@@ -36,7 +36,7 @@ export type WorkspaceFlockWritableRepoLike = {
 
 export interface BotSessionBootstrap {
   readonly systemPrompt?: string;
-  readonly exposeCoordinatorTools: boolean;
+  readonly exposeBotTools: boolean;
   readonly defaultMcpServerIds: readonly McpServerId[];
   readonly bot: WorkspaceBot | null;
   readonly profile: BotProfile | null;
@@ -44,7 +44,7 @@ export interface BotSessionBootstrap {
 
 const ORDINARY_SESSION_BOOTSTRAP: BotSessionBootstrap = Object.freeze({
   systemPrompt: undefined,
-  exposeCoordinatorTools: false,
+  exposeBotTools: false,
   defaultMcpServerIds: [],
   bot: null,
   profile: null,
@@ -79,7 +79,7 @@ export async function readWorkspaceBotByIdFromRepo(
 export async function readWorkspaceBotForSession(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
 ): Promise<WorkspaceBot | null> {
   if (!meta) return null;
   const bots = await readWorkspaceBotsFromRepo(repo, workspaceId);
@@ -92,11 +92,11 @@ export async function readWorkspaceBotForSession(
   return findWorkspaceBotBySessionId(bots, meta.id);
 }
 
-/** Resolves the owning `BotId` from `SessionMeta.coordinator.botId` or Workspace Flock lookup. */
+/** Resolves the owning `BotId` from `SessionMeta.bot.botId` or Workspace Flock lookup. */
 export async function resolveSessionBotIdFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
 ): Promise<BotId | null> {
   const direct = readSessionBotId(meta);
   if (direct) return direct;
@@ -104,12 +104,12 @@ export async function resolveSessionBotIdFromRepo(
   return bot?.id ?? null;
 }
 
-/** Reads all `CoordinatorWorkItemDoc` entries owned by `botId` from Workspace Flock. */
+/** Reads all `BotWorkItemDoc` entries owned by `botId` from Workspace Flock. */
 export async function readBotWorkItemsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
   botId: BotId | null | undefined
-): Promise<Record<string, CoordinatorWorkItemDoc>> {
+): Promise<Record<string, BotWorkItemDoc>> {
   if (!workspaceId || !botId || typeof repo?.openFlockDoc !== 'function') return {};
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
@@ -120,19 +120,19 @@ export async function readBotWorkItemsFromRepo(
 }
 
 /**
- * Reads the effective WorkItem map for a coordinator / Bot session.
+ * Reads the effective WorkItem map for a Bot session.
  *
  * When `meta` is associated with a `botId`, authoritative Bot-level WorkItems
  * from Workspace Flock (`['botWorkItem', botId, workItemId]`) overlay any
  * session-local legacy entries so WorkItems survive Bot conversation resets.
  */
-export async function readMergedCoordinatorWorkItems(args: {
+export async function readMergedBotWorkItems(args: {
   repo: WorkspaceFlockRepoLike | null | undefined;
   workspaceId: WorkspaceId | null | undefined;
-  meta: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined;
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined;
   sessionWorkItems?: unknown;
-}): Promise<Record<string, CoordinatorWorkItemDoc>> {
-  const legacyMap = normalizeCoordinatorWorkItemsMap(args.sessionWorkItems);
+}): Promise<Record<string, BotWorkItemDoc>> {
+  const legacyMap = normalizeBotWorkItemsMap(args.sessionWorkItems);
   const botId = await resolveSessionBotIdFromRepo(args.repo, args.workspaceId, args.meta);
   if (!botId) return legacyMap;
   const flockMap = await readBotWorkItemsFromRepo(args.repo, args.workspaceId, botId);
@@ -146,8 +146,8 @@ export async function upsertBotWorkItemInRepo(
   workspaceId: WorkspaceId,
   botId: BotId,
   workItemId: string,
-  updater: (existing: CoordinatorWorkItemDoc | undefined) => CoordinatorWorkItemDoc
-): Promise<CoordinatorWorkItemDoc> {
+  updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc
+): Promise<BotWorkItemDoc> {
   if (typeof repo?.openFlockDoc !== 'function') {
     throw new Error('Workspace Flock repository unavailable');
   }
@@ -179,7 +179,7 @@ export async function readBotTriggersFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
   botId: BotId | null | undefined
-): Promise<Record<string, CoordinatorTriggerDoc>> {
+): Promise<Record<string, BotTriggerDoc>> {
   if (!workspaceId || !botId || typeof repo?.openFlockDoc !== 'function') return {};
   try {
     const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
@@ -194,7 +194,7 @@ export async function writeBotTriggerInRepo(
   repo: WorkspaceFlockWritableRepoLike | null | undefined,
   workspaceId: WorkspaceId,
   botId: BotId,
-  trigger: CoordinatorTriggerDoc
+  trigger: BotTriggerDoc
 ): Promise<boolean> {
   if (typeof repo?.openFlockDoc !== 'function') return false;
   const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
@@ -219,29 +219,29 @@ export async function deleteBotTriggerInRepo(
 
 /**
  * Resolves the generic ACP session bootstrap parameters (`systemPrompt`,
- * `exposeCoordinatorTools`, Bot default MCP servers) for any session.
+ * `exposeBotTools`, Bot default MCP servers) for any session.
  *
  * Ordinary sessions return immediately without touching Workspace Flock;
- * unsupported coordinator versions throw `[COORDINATOR_UNSUPPORTED]`.
+ * unsupported Bot versions throw `[BOT_SESSION_UNSUPPORTED]`.
  */
 export async function resolveBotSessionBootstrap(
   repo: WorkspaceFlockRepoLike | null | undefined,
   workspaceId: WorkspaceId | null | undefined,
-  meta: Pick<SessionMeta, 'id' | 'coordinator'> | null | undefined
+  meta: Pick<SessionMeta, 'id' | 'bot'> | null | undefined
 ): Promise<BotSessionBootstrap> {
-  const coordinatorKind = readSessionCoordinatorKind(meta);
-  if (coordinatorKind === 'none') {
+  const botKind = readSessionBotKind(meta);
+  if (botKind === 'none') {
     return ORDINARY_SESSION_BOOTSTRAP;
   }
-  if (coordinatorKind === 'unsupported') {
-    // Throws the canonical `[COORDINATOR_UNSUPPORTED]` error.
+  if (botKind === 'unsupported') {
+    // Throws the canonical `[BOT_SESSION_UNSUPPORTED]` error.
     resolveBotSystemPrompt('unsupported', null);
   }
   const bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
   const profile = bot ? toBotProfile(bot) : null;
   return {
     systemPrompt: resolveBotSystemPrompt('v1', profile),
-    exposeCoordinatorTools: true,
+    exposeBotTools: true,
     defaultMcpServerIds: profile?.mcpServerIds ? [...profile.mcpServerIds] : [],
     bot,
     profile,

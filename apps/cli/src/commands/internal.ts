@@ -15,7 +15,7 @@ export const internalCommand = new Command('__internal')
             Effect.provide(
               stdioMcpConnectionLayer({
                 createServer: () =>
-                  buildLodyMcpServer({ coordinator: process.env.LODY_MCP_COORDINATOR === '1' }),
+                  buildLodyMcpServer({ botTools: process.env.LODY_MCP_BOT === '1' }),
                 stdin: process.stdin,
                 stdout: process.stdout,
                 signals: process,

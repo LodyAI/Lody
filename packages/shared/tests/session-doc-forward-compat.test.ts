@@ -4,16 +4,16 @@ import { Loro, LoroDoc, LoroList, LoroMap, LoroText } from 'loro-crdt';
 import { Mirror, schema } from 'loro-mirror';
 
 import {
-  createSessionCoordinatorMarker,
+  createSessionBotMarker,
   derivePrimaryBotId,
-  formatCoordinatorTriggerWakePrompt,
+  formatBotTriggerWakePrompt,
   getLoroStreamIdForDocId,
   getSessionIdFromRoomId,
   isSessionDocRoomId,
-  normalizeCoordinatorTriggersMap,
-  parseCoordinatorTriggerWakePrompt,
+  normalizeBotTriggersMap,
+  parseBotTriggerWakePrompt,
   readSessionBotId,
-  readSessionCoordinatorKind,
+  readSessionBotKind,
   readSessionPendingDecision,
   type BotId,
   type WorkspaceId,
@@ -388,7 +388,7 @@ describe('createSessionControlPlaneMirror', () => {
       initialState: { session: { id: sessionId } },
     });
 
-    const triggers = normalizeCoordinatorTriggersMap(controlMirror.getState().triggers);
+    const triggers = normalizeBotTriggersMap(controlMirror.getState().triggers);
     expect(triggers.trg_gh_1).toMatchObject({
       id: 'trg_gh_1',
       pluginId: 'github',
@@ -397,7 +397,7 @@ describe('createSessionControlPlaneMirror', () => {
       policyMode: 'summarize_and_notify',
     });
 
-    const prompt = formatCoordinatorTriggerWakePrompt({
+    const prompt = formatBotTriggerWakePrompt({
       triggerId: 'trg_gh_1',
       pluginId: 'github',
       title: 'GitHub · LodyAI/Lody',
@@ -416,7 +416,7 @@ describe('createSessionControlPlaneMirror', () => {
         },
       ],
     });
-    const header = parseCoordinatorTriggerWakePrompt(prompt);
+    const header = parseBotTriggerWakePrompt(prompt);
     expect(header).toMatchObject({
       v: 1,
       triggerId: 'trg_gh_1',
@@ -478,9 +478,9 @@ describe('createSessionControlPlaneMirror', () => {
     });
   });
 
-  it('keeps SessionMeta.coordinator as a slim pointer with optional pendingDecision metadata', () => {
+  it('keeps SessionMeta.bot as a slim pointer with optional pendingDecision metadata', () => {
     const botId = derivePrimaryBotId('ws-1' as WorkspaceId, 'user-1');
-    const marker = createSessionCoordinatorMarker({
+    const marker = createSessionBotMarker({
       botId,
       pendingDecisionAt: 1234567890,
       pendingDecisionTitle: 'Confirm release tag?',
@@ -492,16 +492,16 @@ describe('createSessionControlPlaneMirror', () => {
       pendingDecisionTitle: 'Confirm release tag?',
     });
 
-    const meta = { coordinator: marker };
-    expect(readSessionCoordinatorKind(meta)).toBe('v1');
+    const meta = { bot: marker };
+    expect(readSessionBotKind(meta)).toBe('v1');
     expect(readSessionBotId(meta)).toBe(botId);
     expect(readSessionPendingDecision(meta)).toEqual({
       at: 1234567890,
       title: 'Confirm release tag?',
     });
 
-    const minimalMarker = createSessionCoordinatorMarker({ botId: 'bot:spec:u1:1' as BotId });
+    const minimalMarker = createSessionBotMarker({ botId: 'bot:spec:u1:1' as BotId });
     expect(minimalMarker).toEqual({ version: 1, botId: 'bot:spec:u1:1' });
-    expect(readSessionPendingDecision({ coordinator: minimalMarker })).toBeNull();
+    expect(readSessionPendingDecision({ bot: minimalMarker })).toBeNull();
   });
 });

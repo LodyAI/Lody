@@ -43,11 +43,11 @@ import {
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
 import {
-  isSessionOwnedByCoordinatorWorkItems,
-  resolveCoordinatorWorkItemNumbers,
-  type CoordinatorWorkItemDoc,
-} from '../src/coordinator-work-items';
-import type { CoordinatorTriggerDoc } from '../src/coordinator-triggers';
+  isSessionOwnedByBotWorkItems,
+  resolveBotWorkItemNumbers,
+  type BotWorkItemDoc,
+} from '../src/bot-work-items';
+import type { BotTriggerDoc } from '../src/bot-triggers';
 import {
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
@@ -538,7 +538,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
     const botA = 'bot:primary:ws-1:user-1' as BotId;
     const botB = 'bot:spec:user-1:release' as BotId;
 
-    const wiA: CoordinatorWorkItemDoc = {
+    const wiA: BotWorkItemDoc = {
       id: 'wi-auth',
       title: 'Ship OAuth callback fix',
       stage: 'working',
@@ -546,7 +546,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
       createdAt: 100,
       updatedAt: 120,
     };
-    const wiB: CoordinatorWorkItemDoc = {
+    const wiB: BotWorkItemDoc = {
       id: 'wi-release',
       title: 'Cut v1.4.0',
       stage: 'proposed',
@@ -554,7 +554,7 @@ describe('WorkspaceBot first-class catalog rows', () => {
       createdAt: 200,
       updatedAt: 200,
     };
-    const trigA: CoordinatorTriggerDoc = {
+    const trigA: BotTriggerDoc = {
       id: 'trg_gh_1',
       pluginId: 'github',
       title: 'PR Review Monitor',
@@ -592,13 +592,13 @@ describe('WorkspaceBot first-class catalog rows', () => {
       openedByBotId: botA,
       createdAt: '2026-12-01T00:00:00.000Z',
     };
-    expect(
-      isSessionOwnedByCoordinatorWorkItems(childFromOldSession, 'bot-sess-new', undefined, botA)
-    ).toBe(true);
-    expect(
-      isSessionOwnedByCoordinatorWorkItems(childFromOldSession, 'bot-sess-new', undefined, botB)
-    ).toBe(false);
-    const numbers = resolveCoordinatorWorkItemNumbers(
+    expect(isSessionOwnedByBotWorkItems(childFromOldSession, 'bot-sess-new', undefined, botA)).toBe(
+      true
+    );
+    expect(isSessionOwnedByBotWorkItems(childFromOldSession, 'bot-sess-new', undefined, botB)).toBe(
+      false
+    );
+    const numbers = resolveBotWorkItemNumbers(
       [childFromOldSession],
       'bot-sess-new',
       { 'wi-auth': wiA },

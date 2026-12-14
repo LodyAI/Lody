@@ -8,11 +8,23 @@ import { PlatformContext } from '@lody/platform/react';
 
 import {
   getSessionRoomId,
+  type BotId,
   type SessionHistory,
   type SessionHistoryParsed,
   type SessionId,
+  type WorkspaceBot,
   type WorkspaceId,
 } from '@lody/shared';
+import { EMPTY_WORKSPACE_CATALOG } from '../src/lib/workspace-catalog-room';
+
+let testWorkspaceBots: WorkspaceBot[] = [];
+vi.mock('../src/hooks/use-workspace-catalog', () => ({
+  useWorkspaceCatalog: () => ({
+    ...EMPTY_WORKSPACE_CATALOG,
+    bots: testWorkspaceBots,
+    loaded: true,
+  }),
+}));
 
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom, userAtom } from '../src/atoms';
 import { setDocMetaByRoomIdAtom } from '../src/atoms/doc-meta';
@@ -60,6 +72,7 @@ describe('user message sender identity', () => {
   let container: HTMLDivElement | undefined;
 
   beforeEach(async () => {
+    testWorkspaceBots = [];
     await initI18n('en');
     container = document.createElement('div');
     document.body.appendChild(container);
@@ -367,15 +380,29 @@ describe('user message sender identity', () => {
     const onNavigateSession = vi.fn();
     const store = createStore();
     const botSessionId = 'bot-source-session' as SessionId;
+    const botId = 'bot:primary:ws-1:user-maya' as BotId;
     const customAvatarUrl = 'data:image/jpeg;base64,ZmFrZS1ib3QtYXZhdGFy';
+    testWorkspaceBots = [
+      {
+        version: 1,
+        id: botId,
+        workspaceId: 'ws-1' as WorkspaceId,
+        ownerUserId: 'user-maya',
+        kind: 'primary',
+        visibility: 'private',
+        name: '塞尔达',
+        avatarUrl: customAvatarUrl,
+        activeSessionId: botSessionId,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
     store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
       id: botSessionId,
       title: '塞尔达',
-      coordinator: {
+      bot: {
         version: 1,
-        mode: 'bot',
-        name: '塞尔达',
-        avatarUrl: customAvatarUrl,
+        botId,
       },
     });
     const author = {
@@ -448,13 +475,27 @@ describe('user message sender identity', () => {
   it('falls back to the default Bot avatar when the Bot session has no custom avatarUrl', async () => {
     const store = createStore();
     const botSessionId = 'bot-default-avatar-session' as SessionId;
+    const botId = 'bot:primary:ws-1:user-maya-default' as BotId;
+    testWorkspaceBots = [
+      {
+        version: 1,
+        id: botId,
+        workspaceId: 'ws-1' as WorkspaceId,
+        ownerUserId: 'user-maya',
+        kind: 'primary',
+        visibility: 'private',
+        name: 'Lody',
+        activeSessionId: botSessionId,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
     store.set(setDocMetaByRoomIdAtom, getSessionRoomId(botSessionId), {
       id: botSessionId,
       title: 'Lody',
-      coordinator: {
+      bot: {
         version: 1,
-        mode: 'bot',
-        name: 'Lody',
+        botId,
       },
     });
     const author = {

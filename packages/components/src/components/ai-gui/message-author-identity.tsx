@@ -17,7 +17,7 @@ import { MessageSquare } from 'lucide-react';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
 import { Popover } from '@/ui/armed-overlays';
 import { AgentIcon, AGENT_BRAND_ICONS } from '@/components/icons/agent-icon';
-import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
+import coordinatorIdleAvatarUrl from '../../assets/bot-avatar/idle.png';
 import { useSessionLinkNavigator } from './session-link-context';
 
 const styles = stylex.create({

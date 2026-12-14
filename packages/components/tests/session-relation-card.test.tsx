@@ -14,10 +14,10 @@ import {
 import {
   BotSystemMessageRow,
   BotUserMessageRow,
-  CoordinatorUserReactionsContext,
-  type CoordinatorUserReaction,
-} from '../src/components/project-mode/bot-message-stream';
-import { CoordinatorConversationPreviewProvider } from '../src/components/project-mode/coordinator-conversation';
+  BotUserReactionsContext,
+  type BotUserReaction,
+} from '../src/components/bot/bot-message-stream';
+import { BotConversationPreviewProvider } from '../src/components/bot/bot-conversation';
 
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
 import { CurrentSessionRelationsChip } from '../src/components/sessions/session-relations-chip';
@@ -679,14 +679,14 @@ describe('Session relation cards', () => {
     });
     const openTask = vi.fn();
     const botAvatarUrl = 'data:image/png;base64,ZmFrZS1hdmF0YXI=';
-    const reactions = new Map<string, CoordinatorUserReaction>([
+    const reactions = new Map<string, BotUserReaction>([
       ['u-coord-1', { emoji: '🫡', source: 'dispatch' }],
     ]);
 
     await act(async () =>
       root.render(
         <Provider store={store}>
-          <CoordinatorConversationPreviewProvider
+          <BotConversationPreviewProvider
             value={{
               tasks: new Map(),
               botName: '塞尔达',
@@ -694,7 +694,7 @@ describe('Session relation cards', () => {
               openTask,
             }}
           >
-            <CoordinatorUserReactionsContext.Provider value={reactions}>
+            <BotUserReactionsContext.Provider value={reactions}>
               <BotUserMessageRow
                 sessionId={openerSessionId}
                 message={{
@@ -728,8 +728,8 @@ describe('Session relation cards', () => {
                   ],
                 }}
               />
-            </CoordinatorUserReactionsContext.Provider>
-          </CoordinatorConversationPreviewProvider>
+            </BotUserReactionsContext.Provider>
+          </BotConversationPreviewProvider>
         </Provider>
       )
     );

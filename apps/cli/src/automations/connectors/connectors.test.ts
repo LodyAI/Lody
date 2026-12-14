@@ -5,8 +5,8 @@ import {
   derivePrimaryBotId,
   getSessionRoomId,
   getWorkspaceFlockDocId,
-  normalizeCoordinatorTriggersMap,
-  parseCoordinatorTriggerWakePrompt,
+  normalizeBotTriggersMap,
+  parseBotTriggerWakePrompt,
   readWorkspaceBotTriggersFromFlock,
   schedulePolicyTriggerId,
   SessionStatusFactory,
@@ -20,7 +20,7 @@ import {
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../../tests/session-doc-fixture';
-import { CoordinatorTriggerService } from './service';
+import { BotTriggerService } from './service';
 
 function createTriggerHarness() {
   const coordinatorId = 'coord-1' as SessionId;
@@ -49,7 +49,7 @@ function createTriggerHarness() {
         id: coordinatorId,
         machineId,
         userId: 'user-owner',
-        coordinator: { version: 1 },
+        bot: { version: 1 },
         cliType: 'builtin',
         agentType: 'claude',
         project: {
@@ -107,7 +107,7 @@ function createTriggerHarness() {
     return handler(req);
   };
 
-  const service = new CoordinatorTriggerService({
+  const service = new BotTriggerService({
     workspaceId,
     machineId,
     userId: 'user-owner',
@@ -138,7 +138,7 @@ function createTriggerHarness() {
   };
 }
 
-describe('CoordinatorTriggerService & GitHub connector', () => {
+describe('BotTriggerService & GitHub connector', () => {
   it('seeds initial watermark without backlog flood, filters bots/labels, handles 304 ETag, and wakes coordinator', async () => {
     const h = createTriggerHarness();
     let etagCalls = 0;
@@ -213,7 +213,7 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
     expect(upsertRes.ok).toBe(true);
 
     const coordDoc = await h.manager.getOrCreateSessionDoc(h.coordinatorId);
-    const syncedTriggers = normalizeCoordinatorTriggersMap((await coordDoc.getDocState()).triggers);
+    const syncedTriggers = normalizeBotTriggersMap((await coordDoc.getDocState()).triggers);
     expect(syncedTriggers.trg_gh_bugs).toMatchObject({
       id: 'trg_gh_bugs',
       pluginId: 'github',
@@ -232,7 +232,7 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
     const mq = (await coordDoc.getDocState()).mq;
     expect(mq).toHaveLength(1);
     const wakeItem = mq[0]!;
-    const header = parseCoordinatorTriggerWakePrompt(wakeItem.acpSessionConfig.prompt);
+    const header = parseBotTriggerWakePrompt(wakeItem.acpSessionConfig.prompt);
     expect(header).toMatchObject({
       triggerId: 'trg_gh_bugs',
       pluginId: 'github',
@@ -458,7 +458,7 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
           id: oldSessionId,
           machineId,
           userId: 'user-owner',
-          coordinator: { version: 1, botId },
+          bot: { version: 1, botId },
           cliType: 'builtin',
           agentType: 'claude',
           status: SessionStatusFactory.idle(),
@@ -514,7 +514,7 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
         { status: 200 }
       );
 
-    const service = new CoordinatorTriggerService({
+    const service = new BotTriggerService({
       workspaceId,
       machineId,
       userId: 'user-owner',
@@ -561,7 +561,7 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
       id: newSessionId,
       machineId,
       userId: 'user-owner',
-      coordinator: { version: 1, botId },
+      bot: { version: 1, botId },
       cliType: 'builtin',
       agentType: 'claude',
       status: SessionStatusFactory.idle(),
@@ -595,7 +595,7 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
     const newDoc = await manager.getOrCreateSessionDoc(newSessionId);
     expect((await oldDoc.getDocState()).mq).toHaveLength(0);
     expect((await newDoc.getDocState()).mq).toHaveLength(1);
-    const wakeHeader = parseCoordinatorTriggerWakePrompt(
+    const wakeHeader = parseBotTriggerWakePrompt(
       (await newDoc.getDocState()).mq[0]!.acpSessionConfig.prompt
     );
     expect(wakeHeader?.triggerId).toBe('trg_bot_survives_reset');

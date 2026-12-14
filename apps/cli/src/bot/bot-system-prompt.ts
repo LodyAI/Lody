@@ -2,11 +2,11 @@ import {
   DEFAULT_BOT_NAME,
   DEFAULT_BOT_TONE,
   type BotProfile,
-  type SessionCoordinatorKind,
+  type SessionBotKind,
 } from '@lody/shared';
 import botSystemPrompt from './bot-system-prompt.md?raw';
 
-/** Internal operational protocol for a Bot / coordinator conversation (`SessionMeta.coordinator` v1). */
+/** Internal operational protocol for a Bot conversation (`SessionMeta.bot` v1). */
 export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
 
 /**
@@ -17,13 +17,13 @@ export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
  * instructions never fight hidden runtime rules:
  * 1. Identity & Voice (user `tone` replaces `DEFAULT_BOT_TONE` cleanly)
  * 2. Scope, Skills & Working Instructions (user `instructions`)
- * 3. Internal Coordinator Runtime Protocol + closing voice precedence anchor
+ * 3. Internal Bot Runtime Protocol + closing voice precedence anchor
  */
 export function resolveBotSystemPrompt(
-  coordinator: SessionCoordinatorKind | undefined,
+  botKind: SessionBotKind | undefined,
   profile?: BotProfile | null
 ): string | undefined {
-  switch (coordinator) {
+  switch (botKind) {
     case undefined:
     case 'none':
       return undefined;
@@ -62,13 +62,13 @@ export function resolveBotSystemPrompt(
 
       sections.push(BOT_SYSTEM_PROMPT);
       sections.push(
-        'Voice reminder: every user-facing message sent via `lody_coordinator_send_message` or card text must strictly follow the Identity & Voice section above.'
+        'Voice reminder: every user-facing message sent via `lody_bot_send_message` or card text must strictly follow the Identity & Voice section above.'
       );
       return sections.join('\n\n');
     }
     case 'unsupported':
       throw new Error(
-        '[COORDINATOR_UNSUPPORTED] This conversation is a coordinator of a newer version than this machine supports. Update Lody on this machine.'
+        '[BOT_SESSION_UNSUPPORTED] This conversation is a Bot of a newer version than this machine supports. Update Lody on this machine.'
       );
   }
 }

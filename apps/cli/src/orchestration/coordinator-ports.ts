@@ -54,7 +54,7 @@ export class CoordinatorPorts extends Context.Service<
       index: number
     ): Effect.Effect<void, unknown>;
     listSessionMetas?: Effect.Effect<readonly SessionMeta[], unknown>;
-    readCoordinatorWorkItems?(id: SessionId): Effect.Effect<unknown, unknown>;
+    readBotWorkItems?(id: SessionId): Effect.Effect<unknown, unknown>;
     warn(message: string, cause?: unknown): Effect.Effect<void>;
   }
 >()('lody/orchestration/CoordinatorPorts') {}

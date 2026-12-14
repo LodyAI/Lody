@@ -8,8 +8,8 @@ import {
   type SessionExternalHistoryCursorDocState,
   type SessionAcpRuntimeConfigSnapshot,
 } from './schema';
-import type { CoordinatorWorkItemDoc } from './coordinator-work-items';
-import type { CoordinatorTriggerDoc } from './coordinator-triggers';
+import type { BotWorkItemDoc } from './bot-work-items';
+import type { BotTriggerDoc } from './bot-triggers';
 import { sessionDocSchema } from './session-doc-schemas';
 import { createHistoryWriter, historyValuesEqual, type HistoryWriter } from './history-writer';
 import { HistoryEntryWriteSchema, parseHistoryWrite } from './history-write-schema';
@@ -29,8 +29,8 @@ export type SessionWriteState = Omit<
   preview?: SessionPreviewDocState;
   externalHistoryCursor?: SessionExternalHistoryCursorDocState;
   acpRuntimeConfig?: SessionAcpRuntimeConfigSnapshot;
-  workItems?: Record<string, CoordinatorWorkItemDoc>;
-  triggers?: Record<string, CoordinatorTriggerDoc>;
+  workItems?: Record<string, BotWorkItemDoc>;
+  triggers?: Record<string, BotTriggerDoc>;
 };
 export type SessionWriteUpdater =
   | Partial<SessionWriteState>

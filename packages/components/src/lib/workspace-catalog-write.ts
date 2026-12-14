@@ -5,7 +5,7 @@ import {
   machineFlockKeys,
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
-  normalizeCoordinatorWorkItemDoc,
+  normalizeBotWorkItemDoc,
   normalizePinSection,
   serializeAgentRoleRow,
   serializeMemberGitIdentityRow,
@@ -15,7 +15,7 @@ import {
   type AgentRole,
   type AgentRoleId,
   type BotId,
-  type CoordinatorWorkItemDoc,
+  type BotWorkItemDoc,
   type MachineId,
   type McpServerId,
   type MemberGitIdentityPreference,
@@ -149,9 +149,9 @@ export const deleteWorkspaceBot = (deps: WorkspaceCatalogWriteDeps, id: BotId): 
 export const writeWorkspaceBotWorkItem = (
   deps: WorkspaceCatalogWriteDeps,
   botId: BotId,
-  workItem: CoordinatorWorkItemDoc
+  workItem: BotWorkItemDoc
 ): Promise<void> => {
-  const normalized = normalizeCoordinatorWorkItemDoc(workItem, workItem.id);
+  const normalized = normalizeBotWorkItemDoc(workItem, workItem.id);
   if (!normalized) throw new Error('Invalid Bot WorkItem');
   return putRow(deps, workspaceFlockKeys.botWorkItem(botId, normalized.id), normalized);
 };

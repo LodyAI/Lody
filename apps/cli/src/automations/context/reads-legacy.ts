@@ -2,14 +2,14 @@ import { providerBindingFingerprint } from '@/session/automation-observations';
 import { evaluateCapacity } from '../runtime/capacity';
 import {
   getSessionRoomId,
-  isCoordinatorSession,
+  isBotSession,
   isLoroRepoDocDeleted,
   resolveSessionPullRequests,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
 import {
-  automationCoordinatorWorkItemsReadParametersSchema,
+  automationBotWorkItemsReadParametersSchema,
   automationReadRequestSchema,
   automationReadResponseSchema,
   automationEmptyReadParametersSchema,
@@ -24,10 +24,10 @@ import type { AutomationLedger } from '../storage/ledger';
 import { readWorkflowRuns } from '../sources/workflows';
 import { pullRequestCheckpointId } from '../sources/pull-requests';
 import {
-  COORDINATOR_WORK_ITEMS_RESOURCE,
-  readCoordinatorWorkItemsSnapshot,
-  type ObservedCoordinatorWorkItem,
-} from './coordinator-watch-gate';
+  BOT_WORK_ITEMS_RESOURCE,
+  readBotWorkItemsSnapshot,
+  type ObservedBotWorkItem,
+} from './bot-watch-gate';
 
 /** Read adapters expose owner snapshots, never condition names or ambient process capabilities. */
 export async function readAutomationContext(options: {
@@ -37,9 +37,9 @@ export async function readAutomationContext(options: {
   wait: AutomationWait;
   input: AutomationReadRequest;
   now: number;
-  onCoordinatorWorkItemsObserved?: (items: readonly ObservedCoordinatorWorkItem[]) => void;
+  onBotWorkItemsObserved?: (items: readonly ObservedBotWorkItem[]) => void;
 }): Promise<AutomationReadResponse> {
-  const { ledger, manager, authority, wait, now, onCoordinatorWorkItemsObserved } = options;
+  const { ledger, manager, authority, wait, now, onBotWorkItemsObserved } = options;
   const input = automationReadRequestSchema.parse(options.input);
   const current = ledger.wait(wait.id);
   if (
@@ -64,7 +64,7 @@ export async function readAutomationContext(options: {
   const access = await authority.canEdit(meta.id, wait.ownerUserId);
   if (access === 'no') throw new Error('AUTOMATION_PERMISSION_DENIED');
   if (access === 'unknown') throw new Error('AUTOMATION_PERMISSION_UNCONFIRMED');
-  if (input.resource !== 'events' && input.resource !== COORDINATOR_WORK_ITEMS_RESOURCE)
+  if (input.resource !== 'events' && input.resource !== BOT_WORK_ITEMS_RESOURCE)
     automationEmptyReadParametersSchema.parse(input.parameters);
   // Record demand even when the first read has no snapshot yet.
   if (current.state === 'checking') ledger.recordRead(wait.id, input.resource, [], now);
@@ -134,10 +134,10 @@ export async function readAutomationContext(options: {
       value = ledger.sessionEvents(meta.id, parameters.since, parameters.limit);
       break;
     }
-    case COORDINATOR_WORK_ITEMS_RESOURCE: {
-      if (!isCoordinatorSession(meta)) throw new Error('AUTOMATION_READ_UNAVAILABLE');
-      const parameters = automationCoordinatorWorkItemsReadParametersSchema.parse(input.parameters);
-      const snapshot = await readCoordinatorWorkItemsSnapshot({
+    case BOT_WORK_ITEMS_RESOURCE: {
+      if (!isBotSession(meta)) throw new Error('AUTOMATION_READ_UNAVAILABLE');
+      const parameters = automationBotWorkItemsReadParametersSchema.parse(input.parameters);
+      const snapshot = await readBotWorkItemsSnapshot({
         ledger,
         manager,
         coordinatorMeta: meta,
@@ -145,7 +145,7 @@ export async function readAutomationContext(options: {
         parameters,
         now,
       });
-      onCoordinatorWorkItemsObserved?.(snapshot);
+      onBotWorkItemsObserved?.(snapshot);
       value = snapshot;
       break;
     }

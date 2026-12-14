@@ -3269,10 +3269,9 @@ describe('Engine scheduling', () => {
     vi.useRealTimers();
   });
 
-  it('exposes coordinator.workItems only to coordinator sessions and suppresses wakes during active child viewing or debounce bursts', async () => {
+  it('exposes bot.workItems only to coordinator sessions and suppresses wakes during active child viewing or debounce bursts', async () => {
     const { readAutomationContext } = await import('./context/reads-legacy');
-    const { evaluateCoordinatorWakeGate, COORDINATOR_WAKE_DEBOUNCE_MS } =
-      await import('./context/coordinator-watch-gate');
+    const { evaluateBotWakeGate, BOT_WAKE_DEBOUNCE_MS } = await import('./context/bot-watch-gate');
     const { getSessionRoomId } = await import('@lody/shared');
     const { ledger } = fixture();
 
@@ -3303,7 +3302,7 @@ describe('Engine scheduling', () => {
       ],
       [
         getSessionRoomId(coordinatorId as never),
-        { meta: { ...baseMeta, id: coordinatorId, userId: 'user', coordinator: { version: 1 } } },
+        { meta: { ...baseMeta, id: coordinatorId, userId: 'user', bot: { version: 1 } } },
       ],
       [
         getSessionRoomId(childImplId as never),
@@ -3386,7 +3385,7 @@ describe('Engine scheduling', () => {
         manager: mockManager,
         authority,
         wait: ordinaryWait,
-        input: { resource: 'coordinator.workItems', parameters: {} },
+        input: { resource: 'bot.workItems', parameters: {} },
         now: 10_000,
       })
     ).rejects.toThrow('AUTOMATION_READ_UNAVAILABLE');
@@ -3399,19 +3398,18 @@ describe('Engine scheduling', () => {
     );
     ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 10_000);
 
-    const observedWhileViewing: import('./context/coordinator-watch-gate').ObservedCoordinatorWorkItem[] =
-      [];
+    const observedWhileViewing: import('./context/bot-watch-gate').ObservedBotWorkItem[] = [];
     const response1 = await readAutomationContext({
       ledger,
       manager: mockManager,
       authority,
       wait: coordWait,
-      input: { resource: 'coordinator.workItems', parameters: { workItemId: childImplId } },
+      input: { resource: 'bot.workItems', parameters: { workItemId: childImplId } },
       now: 10_000,
-      onCoordinatorWorkItemsObserved: (items) => observedWhileViewing.push(...items),
+      onBotWorkItemsObserved: (items) => observedWhileViewing.push(...items),
     });
 
-    expect(ledger.wantsRead('coordinator.workItems', coordinatorId)).toBe(true);
+    expect(ledger.wantsRead('bot.workItems', coordinatorId)).toBe(true);
     expect(response1.value).toMatchObject([
       {
         workItemId: childImplId,
@@ -3435,7 +3433,7 @@ describe('Engine scheduling', () => {
       payload: { workItemId: childImplId },
     };
 
-    const debouncedWhileViewing = evaluateCoordinatorWakeGate({
+    const debouncedWhileViewing = evaluateBotWakeGate({
       result: matchCandidate,
       observedSnapshots: observedWhileViewing,
     });
@@ -3452,18 +3450,17 @@ describe('Engine scheduling', () => {
     });
 
     ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 10_500);
-    const observedDuringBurst: import('./context/coordinator-watch-gate').ObservedCoordinatorWorkItem[] =
-      [];
+    const observedDuringBurst: import('./context/bot-watch-gate').ObservedBotWorkItem[] = [];
     await readAutomationContext({
       ledger,
       manager: mockManager,
       authority,
       wait: coordWait,
-      input: { resource: 'coordinator.workItems', parameters: { workItemId: childImplId } },
+      input: { resource: 'bot.workItems', parameters: { workItemId: childImplId } },
       now: 10_500,
-      onCoordinatorWorkItemsObserved: (items) => observedDuringBurst.push(...items),
+      onBotWorkItemsObserved: (items) => observedDuringBurst.push(...items),
     });
-    const suppressedByDebounce = evaluateCoordinatorWakeGate({
+    const suppressedByDebounce = evaluateBotWakeGate({
       result: matchCandidate,
       observedSnapshots: observedDuringBurst,
     });
@@ -3477,19 +3474,19 @@ describe('Engine scheduling', () => {
 
     childLastMessageAt = 8_500;
     ledger.updateWait(coordWait.id, 'waiting', { state: 'checking' }, 13_000);
-    const observedAfterQuietWhileStillViewing: import('./context/coordinator-watch-gate').ObservedCoordinatorWorkItem[] =
+    const observedAfterQuietWhileStillViewing: import('./context/bot-watch-gate').ObservedBotWorkItem[] =
       [];
     await readAutomationContext({
       ledger,
       manager: mockManager,
       authority,
       wait: coordWait,
-      input: { resource: 'coordinator.workItems', parameters: { workItemId: childImplId } },
+      input: { resource: 'bot.workItems', parameters: { workItemId: childImplId } },
       now: 13_000,
-      onCoordinatorWorkItemsObserved: (items) => observedAfterQuietWhileStillViewing.push(...items),
+      onBotWorkItemsObserved: (items) => observedAfterQuietWhileStillViewing.push(...items),
     });
     expect(observedAfterQuietWhileStillViewing[0]?.userViewingAnyMember).toBe(true);
-    const passedGate = evaluateCoordinatorWakeGate({
+    const passedGate = evaluateBotWakeGate({
       result: matchCandidate,
       observedSnapshots: observedAfterQuietWhileStillViewing,
     });

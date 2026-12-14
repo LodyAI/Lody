@@ -27,7 +27,7 @@ observation timestamp, not a promise of freshness for every nested field.
 | ----------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `session`               | None                              | [Session state](skill://lody-automations/references/session.md): compare input identifiers         |
 | `session.group`         | None                              | [Session state](skill://lody-automations/references/session.md): wait for related work to settle   |
-| `coordinator.workItems` | `workItemId?`, `includeAccepted?` | Coordinator sessions only: inspect managed `WorkItem`s, member sessions, PR state, and view focus  |
+| `bot.workItems` | `workItemId?`, `includeAccepted?` | Bot sessions only: inspect managed `WorkItem`s, member sessions, PR state, and view focus |
 | `github.pullRequests`   | None                              | [GitHub](skill://lody-automations/references/github.md): inspect associated PRs                    |
 | `github.workflowRuns`   | None                              | [GitHub](skill://lody-automations/references/github.md): evaluate CI results for current PR HEAD   |
 | `provider.capacity`     | None                              | [Capacity](skill://lody-automations/references/capacity.md): inspect an existing quota observation |

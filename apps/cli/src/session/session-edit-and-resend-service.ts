@@ -645,7 +645,7 @@ export class SessionEditAndResendService {
         agentCliType: meta.cliType,
         agentType: meta.agentType,
         systemPrompt: botBootstrap.systemPrompt,
-        exposeCoordinatorTools: botBootstrap.exposeCoordinatorTools,
+        exposeBotTools: botBootstrap.exposeBotTools,
         memory,
         mcpServerIds,
         customAcp: agentConfig.customAcp,

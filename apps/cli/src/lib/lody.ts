@@ -994,14 +994,14 @@ export class Lody {
     return responses as LocalSessionControlResponse[];
   }
 
-  setCoordinatorTriggers(
-    service: import('@/automations/connectors/service').CoordinatorTriggerService | undefined
+  setBotTriggers(
+    service: import('@/automations/connectors/service').BotTriggerService | undefined
   ): void {
-    this.runtime.setCoordinatorTriggers(service);
+    this.runtime.setBotTriggers(service);
   }
 
-  readCoordinatorStoreDiagnostics(sessionId: SessionId) {
-    return this.runtime.readCoordinatorStoreDiagnostics(sessionId);
+  readBotStoreDiagnostics(sessionId: SessionId) {
+    return this.runtime.readBotStoreDiagnostics(sessionId);
   }
 
   async dispatchLocalMachineRpc(

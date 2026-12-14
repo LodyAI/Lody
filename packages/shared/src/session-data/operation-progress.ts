@@ -1,5 +1,5 @@
 import { historyValuesEqual } from '../history-values-equal';
-import { mergeThreadRootsScalar } from '../coordinator-threads';
+import { mergeThreadRootsScalar } from '../bot-threads';
 import type { LodyOperationItemResult, StoredLodyOperation } from '../session-orchestration';
 import type {
   OperationProgressContent,

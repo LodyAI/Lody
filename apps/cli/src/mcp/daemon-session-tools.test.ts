@@ -13,7 +13,7 @@ import { LoroRepo } from 'loro-repo';
 import { makePromiseRepoNetwork } from '@/lib/loro/promise-repo-network.test-support';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  COORDINATOR_CARD_DISMISSED_ACTION_ID,
+  BOT_CARD_DISMISSED_ACTION_ID,
   getSessionRoomId,
   getMachineFlockDocId,
   getMachineRoomId,
@@ -52,7 +52,7 @@ import { createResourceDiscovery } from '@/lib/resource-discovery-runtime';
 import { waitForMcpCatalogBaseline } from '@/lib/workspace-mcp-store';
 import { loadSessionMcpCatalog } from '@/agent/session-mcp-resolver';
 import { LodyOperationStore, getLodyOperationStorePath } from '@/orchestration/operation-store';
-import { resolveCoordinatorPromptReplyHeader } from '@/lib/coordinator-reply-context';
+import { resolveBotPromptReplyHeader } from '@/bot/bot-reply-context';
 import { createSessionBackend } from '@/session/session-backend';
 import { LocalControlHandler } from '@/lib/local-control-handler';
 import { LoroDocumentManager, SessionDocument, TRANSIENT_DOC_ROOM_RETAIN_MS } from '@/lib/loro/doc';
@@ -2676,7 +2676,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
   it('publishes coordinator message bubbles and live status only inside an active coordinator turn', async () => {
     const ordinaryServer = buildLodyMcpServer();
-    const coordinatorServer = buildLodyMcpServer({ coordinator: true });
+    const coordinatorServer = buildLodyMcpServer({ botTools: true });
     const ordinaryClient = new Client({ name: 'ordinary-mcp-test', version: '1' });
     const coordinatorClient = new Client({ name: 'coordinator-mcp-test', version: '1' });
     const [ordinaryClientTransport, ordinaryServerTransport] = InMemoryTransport.createLinkedPair();
@@ -2688,22 +2688,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       await coordinatorClient.connect(coordClientTransport);
 
       const ordinaryTools = (await ordinaryClient.listTools()).tools.map((tool) => tool.name);
-      expect(ordinaryTools).not.toContain('lody_coordinator_send_message');
-      expect(ordinaryTools).not.toContain('lody_coordinator_set_status');
-      expect(ordinaryTools).not.toContain('lody_coordinator_react');
-      expect(ordinaryTools).not.toContain('lody_coordinator_work_item');
+      expect(ordinaryTools).not.toContain('lody_bot_send_message');
+      expect(ordinaryTools).not.toContain('lody_bot_set_status');
+      expect(ordinaryTools).not.toContain('lody_bot_react');
+      expect(ordinaryTools).not.toContain('lody_bot_work_item');
 
       const coordinatorTools = (await coordinatorClient.listTools()).tools;
-      const sendTool = coordinatorTools.find(
-        (tool) => tool.name === 'lody_coordinator_send_message'
-      );
-      const statusTool = coordinatorTools.find(
-        (tool) => tool.name === 'lody_coordinator_set_status'
-      );
-      const reactTool = coordinatorTools.find((tool) => tool.name === 'lody_coordinator_react');
-      const workItemTool = coordinatorTools.find(
-        (tool) => tool.name === 'lody_coordinator_work_item'
-      );
+      const sendTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_send_message');
+      const statusTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_set_status');
+      const reactTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_react');
+      const workItemTool = coordinatorTools.find((tool) => tool.name === 'lody_bot_work_item');
       expect(sendTool?.description).not.toContain('Before execution, read lody_help');
       expect(statusTool?.description).not.toContain('Before execution, read lody_help');
       expect(reactTool?.description).not.toContain('Before execution, read lody_help');
@@ -2716,7 +2710,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     }
 
     const nonCoordinatorCall = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: 'Should not publish',
       })
     );
@@ -2726,13 +2720,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     );
 
     await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
-      coordinator: { version: 1 },
+      bot: { version: 1 },
     });
     const sessionDoc = await manager.getOrCreateSessionDoc(sessionId);
     const backend = await createSessionBackend(sessionDoc);
 
     const withoutTurn = await runWithDaemonWorkspace(daemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: 'Before assistant opens',
       })
     );
@@ -2751,28 +2745,28 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     };
 
     const status1 = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_set_status', {
+      executeDaemonSessionTool(context(), 'lody_bot_set_status', {
         status: '正在查找合适的 Role…',
       })
     );
     expect(status1.isError).not.toBe(true);
 
     const bubble1 = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: '我先查看一下可用的 Role，马上把任务派出去。',
       })
     );
     expect(bubble1.isError).not.toBe(true);
 
     const status2 = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_set_status', {
+      executeDaemonSessionTool(context(), 'lody_bot_set_status', {
         status: '正在创建子会话…',
       })
     );
     expect(status2.isError).not.toBe(true);
 
     const bubble2 = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: '已交给 **天才程序员** 处理。',
       })
     );
@@ -2783,18 +2777,18 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     if (storedTurn.state !== 'ready') throw new Error('Expected ready turn');
     expect(storedTurn.turn.items).toEqual([
       {
-        type: 'coordinator_message',
+        type: 'bot_message',
         id: expect.any(String),
         body: '我先查看一下可用的 Role，马上把任务派出去。',
         createdAt: expect.any(Number),
       },
       {
-        type: 'coordinator_status',
+        type: 'bot_status',
         status: '正在创建子会话…',
         updatedAt: expect.any(Number),
       },
       {
-        type: 'coordinator_message',
+        type: 'bot_message',
         id: expect.any(String),
         body: '已交给 **天才程序员** 处理。',
         createdAt: expect.any(Number),
@@ -2802,25 +2796,25 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     ]);
 
     await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_set_status', { status: '' })
+      executeDaemonSessionTool(context(), 'lody_bot_set_status', { status: '' })
     );
     const afterClear = await backend.readTurn('coord-turn-1');
     expect(afterClear.state === 'ready' ? afterClear.turn.items : []).toHaveLength(2);
 
     const reactDefault = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_react', {})
+      executeDaemonSessionTool(context(), 'lody_bot_react', {})
     );
     expect(reactDefault.isError).not.toBe(true);
     const reactCustom = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_react', { emoji: '👌' })
+      executeDaemonSessionTool(context(), 'lody_bot_react', { emoji: '👌' })
     );
     expect(reactCustom.isError).not.toBe(true);
     const afterReact = await backend.readTurn('coord-turn-1');
     expect(afterReact.state).toBe('ready');
     if (afterReact.state !== 'ready') throw new Error('Expected ready turn after react');
-    expect(afterReact.turn.items.filter((item) => item.type === 'coordinator_reaction')).toEqual([
+    expect(afterReact.turn.items.filter((item) => item.type === 'bot_reaction')).toEqual([
       {
-        type: 'coordinator_reaction',
+        type: 'bot_reaction',
         emoji: '👌',
         createdAt: expect.any(Number),
       },
@@ -2904,7 +2898,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
 
     const bubbleWithAttachments = await runWithDaemonWorkspace(coordinatorDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: '子任务已完成，附上截图和录屏：',
         attachments: ['image:img-child-9', 'file:file-child-9'],
       })
@@ -2916,7 +2910,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(afterAttachments.state).toBe('ready');
     if (afterAttachments.state !== 'ready') throw new Error('Expected ready turn');
     expect(afterAttachments.turn.items?.at(-1)).toEqual({
-      type: 'coordinator_message',
+      type: 'bot_message',
       id: expect.any(String),
       body: '子任务已完成，附上截图和录屏：',
       images: [{ ...childImage, storageSessionId: childSessionId }],
@@ -2932,13 +2926,13 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       finished: true,
       items: [
         {
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'bubble-ask',
           body: '需要你决定：[迁移任务](lody://session/child-e2ee-share) 的旧链接保留多久？',
           linkedSessionIds: ['child-e2ee-share' as SessionId],
         },
         {
-          type: 'coordinator_message',
+          type: 'bot_message',
           id: 'bubble-other',
           body: '另一项[分页测试](lody://session/child-pagination)也在跑。',
         },
@@ -2957,19 +2951,19 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         agentType: 'claude',
         replyTo: {
           target: {
-            kind: 'coordinator_bubble',
+            kind: 'bot_bubble',
             turnId: 'assistant:user-open-turn',
             bubbleId: 'bubble-ask',
           },
           threadRootId: 'bubble:assistant:user-open-turn:bubble-ask',
-          author: 'coordinator',
+          author: 'bot',
           previewText: '需要你决定：迁移任务 的旧链接保留多久？',
         },
       },
       items: [{ type: 'text', text: '保留 7 天即可' }],
     });
 
-    const replyHeader = await resolveCoordinatorPromptReplyHeader({
+    const replyHeader = await resolveBotPromptReplyHeader({
       history: backend.history,
       workspaceId,
       userTurnId: 'user-reply-turn',
@@ -2993,14 +2987,14 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     };
 
     const inheritedBubble = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: '好，这就转告 [迁移任务](lody://session/child-e2ee-share) 按 7 天实现。',
       })
     );
     expect(inheritedBubble.isError).not.toBe(true);
 
     const explicitOtherThreadBubble = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         markdown: '顺便汇报：分页测试已经全绿了。',
         threadId: 'bubble:assistant:user-open-turn:bubble-other',
         actions: [
@@ -3018,7 +3012,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             id: 'custom-followup',
             label: '再补一组压测',
             intent: {
-              kind: 'coordinator_prompt',
+              kind: 'bot_prompt',
               prompt: '顺便派一个压测 Role 验证分页性能',
               mode: 'send',
             },
@@ -3036,7 +3030,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     );
     expect(storedReplyTurn.turn.items).toEqual([
       {
-        type: 'coordinator_message',
+        type: 'bot_message',
         id: expect.any(String),
         body: '好，这就转告 [迁移任务](lody://session/child-e2ee-share) 按 7 天实现。',
         replyTo: {
@@ -3049,17 +3043,17 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         createdAt: expect.any(Number),
       },
       {
-        type: 'coordinator_message',
+        type: 'bot_message',
         id: expect.any(String),
         body: '顺便汇报：分页测试已经全绿了。',
         replyTo: {
           target: {
-            kind: 'coordinator_bubble',
+            kind: 'bot_bubble',
             turnId: 'assistant:user-open-turn',
             bubbleId: 'bubble-other',
           },
           threadRootId: 'bubble:assistant:user-open-turn:bubble-other',
-          author: 'coordinator',
+          author: 'bot',
           previewText: '另一项分页测试也在跑。',
         },
         linkedSessionIds: ['child-pagination'],
@@ -3081,7 +3075,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
             label: '再补一组压测',
             source: 'agent',
             intent: {
-              kind: 'coordinator_prompt',
+              kind: 'bot_prompt',
               prompt: '顺便派一个压测 Role 验证分页性能',
               mode: 'send',
             },
@@ -3091,7 +3085,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       },
     ]);
     const standaloneCardResult = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         card: {
           kind: 'next_step',
           title: '排查已完成，下一步如何推进？',
@@ -3124,7 +3118,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(storedAfterCard.state).toBe('ready');
     if (storedAfterCard.state !== 'ready') throw new Error('Expected ready reply turn');
     expect(storedAfterCard.turn.items[2]).toEqual({
-      type: 'coordinator_message',
+      type: 'bot_message',
       id: expect.any(String),
       body: '',
       replyTo: {
@@ -3174,7 +3168,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       ],
     });
 
-    const implicitCardHeader = await resolveCoordinatorPromptReplyHeader({
+    const implicitCardHeader = await resolveBotPromptReplyHeader({
       history: backend.history,
       workspaceId,
       userTurnId: 'user-plain-followup',
@@ -3186,10 +3180,10 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
 
     const cardItem = storedAfterCard.turn.items[2] as { id: string };
     const dismissRes = await backend.applyHistoryAction({
-      kind: 'coordinator-action-resolved',
+      kind: 'bot-action-resolved',
       turnId: 'assistant:user-reply-turn',
       bubbleId: cardItem.id,
-      actionId: COORDINATOR_CARD_DISMISSED_ACTION_ID,
+      actionId: BOT_CARD_DISMISSED_ACTION_ID,
       resolution: {
         status: 'dismissed',
         resolvedAt: 1_700_000_007_000,
@@ -3210,7 +3204,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       items: [{ type: 'text', text: '另外帮忙开一个新任务整理发布说明' }],
     });
 
-    const headerAfterDismiss = await resolveCoordinatorPromptReplyHeader({
+    const headerAfterDismiss = await resolveBotPromptReplyHeader({
       history: backend.history,
       workspaceId,
       userTurnId: 'user-after-card-dismiss',
@@ -3251,7 +3245,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
 
     const rejectedForeign = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_work_item', {
+      executeDaemonSessionTool(context(), 'lody_bot_work_item', {
         workItemId: implSessionId,
         members: [{ sessionId: foreignSessionId, role: 'review' }],
       })
@@ -3262,7 +3256,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     );
 
     const groupResult = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_work_item', {
+      executeDaemonSessionTool(context(), 'lody_bot_work_item', {
         workItemId: `lody://session/${implSessionId}?workspace=${workspaceId}`,
         title: 'ACP submodule token refresh',
         mode: 'direct',
@@ -3299,7 +3293,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
 
     const proposedCardRes = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_work_item', {
+      executeDaemonSessionTool(context(), 'lody_bot_work_item', {
         workItemId: 'wi-proposed-card',
         title: 'Confirm cache migration plan',
         stage: 'proposed',
@@ -3318,7 +3312,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
 
     const startedCardRes = await runWithDaemonWorkspace(replyDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_work_item', {
+      executeDaemonSessionTool(context(), 'lody_bot_work_item', {
         workItemId: 'wi-proposed-card',
         stage: 'working',
         progressNote: 'Dispatched implementation worker for cache index migration.',
@@ -3352,7 +3346,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     };
 
     const groupedCardResult = await runWithDaemonWorkspace(groupedDaemon, () =>
-      executeDaemonSessionTool(context(), 'lody_coordinator_send_message', {
+      executeDaemonSessionTool(context(), 'lody_bot_send_message', {
         card: {
           kind: 'next_step',
           title: '实现与独立审查均已完成',
@@ -3378,7 +3372,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(turnWithGroupedCard.state).toBe('ready');
     if (turnWithGroupedCard.state !== 'ready') throw new Error('Expected ready reply turn');
     expect(turnWithGroupedCard.turn.items.at(-1)).toMatchObject({
-      type: 'coordinator_message',
+      type: 'bot_message',
       card: {
         title: '实现与独立审查均已完成',
         workItemId: implSessionId,
@@ -3406,7 +3400,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       ((await manager.repo.getDocMeta(getSessionRoomId(sid)))?.meta as SessionMeta | undefined)
         ?.latestUserMsgId;
 
-    const freshSnapshotHeader = await resolveCoordinatorPromptReplyHeader({
+    const freshSnapshotHeader = await resolveBotPromptReplyHeader({
       history: backend.history,
       workspaceId,
       userTurnId: 'user-followup-grouped-fresh',
@@ -3419,7 +3413,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       latestUserMsgId: 'u-review-direct-2',
     });
 
-    const staleSnapshotHeader = await resolveCoordinatorPromptReplyHeader({
+    const staleSnapshotHeader = await resolveBotPromptReplyHeader({
       history: backend.history,
       workspaceId,
       userTurnId: 'user-followup-grouped-fresh',
@@ -4312,7 +4306,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         machineId,
         userId: ownerUserId,
         title: '塞尔达',
-        coordinator: { version: 1, mode: 'bot', name: '塞尔达' },
+        bot: { version: 1 },
         isArchived: false,
         createdAt: '2026-12-07T00:00:00.000Z',
       },
@@ -4550,7 +4544,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       machineId,
       userId: ownerUserId,
       title: '小水母',
-      coordinator: { version: 1, botId: primaryBotId },
+      bot: { version: 1, botId: primaryBotId },
     } as never);
     for (const bot of [
       {

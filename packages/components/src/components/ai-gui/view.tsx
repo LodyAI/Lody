@@ -404,7 +404,7 @@ import {
   type SessionImageGalleryEntry,
 } from '@/lib/session-image-gallery';
 import {
-  getCoordinatorMessageSearchBlockId,
+  getBotMessageSearchBlockId,
   getMessageItemPrefix,
   getProposedPlanSearchBlockId,
   getTextSearchBlockId,
@@ -9258,10 +9258,10 @@ const renderAssistantContent = (
         </PluginTool>
       );
     case 'available_commands':
-    case 'coordinator_status':
-    case 'coordinator_reaction':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
-    case 'coordinator_message':
+    case 'bot_message':
       return (
         <div className="flex flex-col gap-2.5">
           {content.body.trim().length > 0 ? (
@@ -9270,7 +9270,7 @@ const renderAssistantContent = (
               size={conversationFontSize}
               isStreaming={false}
               onFilePathClick={options?.onFilePathClick}
-              searchBlockId={getCoordinatorMessageSearchBlockId(messageId, itemIndex)}
+              searchBlockId={getBotMessageSearchBlockId(messageId, itemIndex)}
             />
           ) : null}
           {content.images?.length ? (
@@ -10274,20 +10274,17 @@ const renderUserContent = (
         </div>
       );
     case 'available_commands':
-    case 'coordinator_status':
-    case 'coordinator_reaction':
+    case 'bot_status':
+    case 'bot_reaction':
       return null;
-    case 'coordinator_message':
+    case 'bot_message':
       return (
         <div className="flex flex-col gap-2.5">
           {content.body.trim().length > 0 ? (
             <MarkdownBlock
               text={content.body}
               size={options.conversationFontSize}
-              searchBlockId={getCoordinatorMessageSearchBlockId(
-                options.messageId,
-                options.itemIndex
-              )}
+              searchBlockId={getBotMessageSearchBlockId(options.messageId, options.itemIndex)}
             />
           ) : null}
           {content.images?.length ? (

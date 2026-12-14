@@ -570,11 +570,11 @@ export type PendingScheduledTask = {
 export type SessionHistoryBackendKind = 'loro' | 'roost';
 
 /**
- * Ultra-slim link stored in Workspace Meta (`SessionMeta.coordinator`) tying an
+ * Ultra-slim link stored in Workspace Meta (`SessionMeta.bot`) tying an
  * underlying conversation session to its first-class `WorkspaceBot` entity in
  * Workspace Flock (`['bot', botId]`).
  */
-export type SessionCoordinatorMarker = {
+export type SessionBotMarker = {
   version: 1;
   /** First-class Bot entity ID in Workspace Flock (`['bot', botId]`). */
   botId?: BotId;
@@ -793,17 +793,17 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   /** Project binding for this session (GitHub repo or local project). */
   project?: ProjectRef;
   /**
-   * Coordinator conversation marker, written once at creation. The owning daemon
-   * delivers the coordinator system prompt over ACP on every session establishment;
-   * creators require `coordinatorSessions` on the machine and an agent config whose
-   * capability advertises `systemPrompt` (`session-coordinator.ts`).
+   * Bot conversation marker, written once at creation. The owning daemon
+   * delivers the Bot system prompt over ACP on every session establishment;
+   * creators require `botSessions` on the machine and an agent config whose
+   * capability advertises `systemPrompt` (`bot-session.ts`).
    */
-  coordinator?: SessionCoordinatorMarker;
+  bot?: SessionBotMarker;
   /**
-   * Project mode: when the owner accepted this conversation's result as a
-   * coordinator task. Activity after this time sends the task back to review.
+   * When the owner accepted this conversation's result as a Bot task.
+   * Activity after this time sends the task back to review.
    */
-  coordinatorTaskAcceptedAt?: number;
+  botTaskAcceptedAt?: number;
   /**
    * Project mode: optional task-group (`WorkItem`) identifier joining one or more
    * collaborating child conversations under a single `T<n>` work item. When absent,

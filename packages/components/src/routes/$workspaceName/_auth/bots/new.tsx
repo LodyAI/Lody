@@ -1,6 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { createFileRoute } from '@tanstack/react-router';
-import { BotOnboarding } from '@/components/project-mode/bot-onboarding';
+import { BotOnboarding } from '@/components/bot/bot-onboarding';
 
 const styles = stylex.create({
   root: { height: '100%' },

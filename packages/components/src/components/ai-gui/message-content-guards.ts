@@ -253,7 +253,7 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         typeof value.body === 'string' &&
         isRecord(value.anchor)
       );
-    case 'coordinator_message':
+    case 'bot_message':
       return (
         typeof value.id === 'string' &&
         value.id.length > 0 &&
@@ -267,12 +267,12 @@ export const isMessageContent = (value: unknown): value is MessageContent => {
         (value.actionResolutions === undefined || isRecord(value.actionResolutions)) &&
         (value.createdAt === undefined || typeof value.createdAt === 'number')
       );
-    case 'coordinator_status':
+    case 'bot_status':
       return (
         typeof value.status === 'string' &&
         (value.updatedAt === undefined || typeof value.updatedAt === 'number')
       );
-    case 'coordinator_reaction':
+    case 'bot_reaction':
       return (
         typeof value.emoji === 'string' &&
         value.emoji.trim().length > 0 &&

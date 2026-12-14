@@ -5988,15 +5988,15 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     };
   }
 
-  upsertCoordinatorWorkItem(
+  upsertBotWorkItem(
     workItemId: string,
     updater: (
-      existing: import('@lody/shared').CoordinatorWorkItemDoc | undefined
-    ) => import('@lody/shared').CoordinatorWorkItemDoc
-  ): import('@lody/shared').CoordinatorWorkItemDoc {
+      existing: import('@lody/shared').BotWorkItemDoc | undefined
+    ) => import('@lody/shared').BotWorkItemDoc
+  ): import('@lody/shared').BotWorkItemDoc {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
     const existing = this.mirror.getState().workItems?.[workItemId] as
-      | import('@lody/shared').CoordinatorWorkItemDoc
+      | import('@lody/shared').BotWorkItemDoc
       | undefined;
     const next = updater(existing);
     this.mirror.setState((draft) => {
@@ -6006,10 +6006,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return next;
   }
 
-  upsertCoordinatorTrigger(
-    triggerId: string,
-    doc: import('@lody/shared').CoordinatorTriggerDoc
-  ): void {
+  upsertBotTrigger(triggerId: string, doc: import('@lody/shared').BotTriggerDoc): void {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
     this.mirror.setState((draft) => {
       draft.triggers ??= {};
@@ -6017,7 +6014,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
-  deleteCoordinatorTrigger(triggerId: string): void {
+  deleteBotTrigger(triggerId: string): void {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
     if (!this.mirror.getState().triggers?.[triggerId]) return;
     this.mirror.setState((draft) => {

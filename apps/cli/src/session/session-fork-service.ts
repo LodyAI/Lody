@@ -789,7 +789,7 @@ export class SessionForkService {
       agentCliType: source.cliType,
       agentType: source.agentType,
       systemPrompt: botBootstrap.systemPrompt,
-      exposeCoordinatorTools: botBootstrap.exposeCoordinatorTools,
+      exposeBotTools: botBootstrap.exposeBotTools,
       memory: resolveSessionConversationConfig(history).memory,
       mcpServerIds: resolveSessionMcpSelection(history),
       customAcp: agentConfig.customAcp,
@@ -986,7 +986,7 @@ export class SessionForkService {
       repoFullName: targetRepoFullName,
       baseBranch: branch,
       isWorktree: true,
-      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
+      ...(source.bot ? { bot: source.bot } : {}),
     };
     const marker: SessionForkOperationMarker = {
       version: 1,
@@ -1117,7 +1117,7 @@ export class SessionForkService {
         historyBackend: source.historyBackend,
         agentConfigId: source.agentConfigId!,
       }),
-      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
+      ...(source.bot ? { bot: source.bot } : {}),
       project: source.project,
       repoFullName: source.repoFullName,
       baseBranch: source.baseBranch,
@@ -1128,7 +1128,7 @@ export class SessionForkService {
         ? { agentRoleId: source.agentRoleId, agentRoleRevision: source.agentRoleRevision }
         : {}),
       ...(spec.targetPlacement ? { childSessionPlacement: spec.targetPlacement } : {}),
-      ...(source.coordinator ? { coordinator: source.coordinator } : {}),
+      ...(source.bot ? { bot: source.bot } : {}),
     };
 
     if (spec.authorizeWorkflow) await spec.authorizeWorkflow();

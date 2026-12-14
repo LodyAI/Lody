@@ -3988,7 +3988,7 @@ export function resolveCreateCurrentSessionId(
 }
 
 export function resolveOpenedBySessionRelation(
-  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId' | 'coordinator'> | undefined
+  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId' | 'bot'> | undefined
 ): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId; openedByBotId?: BotId } {
   if (!currentSession) return {};
   const openedByBotId = readSessionBotId(currentSession) ?? undefined;

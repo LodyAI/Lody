@@ -65,9 +65,9 @@ describe('encrypted execution intent', () => {
       {
         ...config,
         replyTo: {
-          target: { kind: 'coordinator_bubble' as const, turnId: 't-1', bubbleId: 'b-1' },
+          target: { kind: 'bot_bubble' as const, turnId: 't-1', bubbleId: 'b-1' },
           threadRootId: 't-1:b-1',
-          author: 'coordinator' as const,
+          author: 'bot' as const,
           previewText: 'Need your decision',
         },
       },
