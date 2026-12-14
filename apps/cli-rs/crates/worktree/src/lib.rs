@@ -12,9 +12,9 @@ pub use git_meta::{
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
-    CheckoutBranchOutcome, CodeCollabFileIndexSnapshot, CodeCollabListDirOk, CodeCollabOpenTextOk,
-    CodeCollabRpcResult, CodeCollabSearchFilesOk, DirectoryListPage, FileSearchResult,
-    LocalProjectGitSummary, LocalProjectId, PortError, PortErrorKind, PortResult,
+    CheckoutBranchOutcome, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
+    CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk, DirectoryListPage,
+    FileSearchResult, LocalProjectGitSummary, LocalProjectId, PortError, PortErrorKind, PortResult,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillsListing, ScannedFileIndex,
     SessionId, WorktreeLease, WorktreePort,
 };
@@ -622,5 +622,9 @@ impl WorktreePort for GitWorktreeManager {
         requested_path: &str,
     ) -> CodeCollabRpcResult<CodeCollabOpenTextOk> {
         code_collab::code_collab_open_text(root, requested_path)
+    }
+
+    fn code_collab_files(&self) -> Option<&dyn CodeCollabFilesPort> {
+        Some(&code_collab::LocalCodeCollabFiles)
     }
 }

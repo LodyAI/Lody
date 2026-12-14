@@ -7,7 +7,8 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use lody_ports::{
     DiffCaptureScope, DiffFileEntry, DiffStorePort, PortError, PortErrorKind, PortResult,
-    SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnId, WorkspaceId,
+    SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnFileTexts, TurnId,
+    WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -1652,7 +1653,10 @@ pub fn git_diff_base_ref_candidates(preferred_base_branch: Option<&str>) -> Vec<
     out
 }
 
-fn resolve_worktree_merge_base(workdir: &Path, explicit_base: Option<&str>) -> Option<String> {
+pub(crate) fn resolve_worktree_merge_base(
+    workdir: &Path,
+    explicit_base: Option<&str>,
+) -> Option<String> {
     let candidates = git_diff_base_ref_candidates(explicit_base);
     for base in &candidates {
         let Ok(out) = Command::new("git")
@@ -1792,6 +1796,36 @@ impl Default for LocalTurnDiffStore {
 }
 
 impl DiffStorePort for LocalTurnDiffStore {
+    fn read_turn_file_texts(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        path: &str,
+        now_ms: i64,
+        max_raw_bytes: usize,
+    ) -> PortResult<TurnFileTexts> {
+        if !workspace_diff_db_path(&self.data_dir, &workspace_id.0).exists() {
+            return Ok(TurnFileTexts::Unavailable);
+        }
+        let store = self.get_or_open_workspace_store(&workspace_id.0)?;
+        Ok(
+            match store.get_turn_snapshot(
+                &session_id.0,
+                &turn_id.0,
+                path,
+                now_ms,
+                Some(max_raw_bytes),
+            )? {
+                ReconstructedSnapshotPair::Ready { old_text, new_text } => {
+                    TurnFileTexts::Ready { old_text, new_text }
+                }
+                ReconstructedSnapshotPair::TooLarge { .. } => TurnFileTexts::TooLarge,
+                ReconstructedSnapshotPair::Unavailable => TurnFileTexts::Unavailable,
+            },
+        )
+    }
+
     fn capture_turn_snapshot(
         &self,
         workspace_id: &WorkspaceId,

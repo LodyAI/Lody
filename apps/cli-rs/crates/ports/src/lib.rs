@@ -35,10 +35,19 @@ pub use backend::{
     WellKnownDiscoveryDocument, derive_recovery_service_locator,
 };
 pub use code_collab::{
-    CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
-    CodeCollabFileIndexSnapshot, CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenTextOk,
-    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
-    CodeCollabTextFormat,
+    CODE_COLLAB_DIFF_MANIFEST_PATHS, CODE_COLLAB_DIFF_MAX_RAW_BYTES, CODE_COLLAB_DIFF_PAGE_BYTES,
+    CODE_COLLAB_MAX_CHECK_PATHS, CodeCollabAllChangesScope, CodeCollabCallContext,
+    CodeCollabChangeSet, CodeCollabChangedPath, CodeCollabCheckPathsOk,
+    CodeCollabCheckPathsRequest, CodeCollabDiffBlob, CodeCollabDiffEntryStatus,
+    CodeCollabDiffManifestEntry, CodeCollabDiffUnavailableReason, CodeCollabDirEntryKind,
+    CodeCollabEncodedTextPayload, CodeCollabErrorCode, CodeCollabFileIndexSnapshot,
+    CodeCollabFileRead, CodeCollabFilesPort, CodeCollabInitDirectoryOk,
+    CodeCollabInitDirectoryRequest, CodeCollabListDirEntry, CodeCollabListDirOk,
+    CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk,
+    CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
+    CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
+    CodeCollabSaveConflictReason, CodeCollabSaveTextRequest, CodeCollabSaveTextResponse,
+    CodeCollabSearchFilesOk, CodeCollabTextFormat,
 };
 pub use data_plane::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
@@ -128,8 +137,8 @@ pub use storage::{
     LocalProjectRecord, PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket,
     PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort,
     ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage,
-    TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, UnavailableAutomationStore,
-    UnavailablePrPollerStore, UnavailableScheduleLedger,
+    TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnFileTexts,
+    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
 };
 pub use workspace_bundle::{
     BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,

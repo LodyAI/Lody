@@ -8,6 +8,9 @@ use serde_json::Value;
 pub struct ProtocolCapabilitiesWire {
     pub local_project_file_search: bool,
     pub local_project_branch_pagination: bool,
+    /// Advertises `code-collab/open-diff-manifest` and `code-collab/read-blob`.
+    #[serde(default)]
+    pub code_collab_diff_blobs: u32,
 }
 
 impl Default for ProtocolCapabilitiesWire {
@@ -15,6 +18,7 @@ impl Default for ProtocolCapabilitiesWire {
         Self {
             local_project_file_search: true,
             local_project_branch_pagination: true,
+            code_collab_diff_blobs: 1,
         }
     }
 }
@@ -51,4 +55,15 @@ pub struct DaemonStateResponse {
 #[serde(rename_all = "camelCase")]
 pub struct DaemonShutdownResponse {
     pub ok: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_advertises_code_collab_diff_blobs_v1() {
+        let caps = serde_json::to_value(ProtocolCapabilitiesWire::default()).unwrap();
+        assert_eq!(caps["codeCollabDiffBlobs"], 1);
+    }
 }

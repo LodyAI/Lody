@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::code_collab::{
-    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabListDirOk, CodeCollabOpenTextOk,
-    CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
+    CodeCollabOpenTextOk, CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
 };
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
@@ -1021,6 +1021,10 @@ pub trait WorktreePort: Send + Sync {
             CodeCollabErrorCode::WorkspaceRootUnavailable,
             "Code Collab text open is unavailable.",
         ))
+    }
+    /// Filesystem and Git operations for write-capable and diff Code Collab methods.
+    fn code_collab_files(&self) -> Option<&dyn CodeCollabFilesPort> {
+        None
     }
 }
 

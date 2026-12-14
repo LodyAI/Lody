@@ -393,7 +393,13 @@ pub(crate) async fn handle_machine_rpc(
         "code-collab/get-file-index"
         | "code-collab/list-dir"
         | "code-collab/search-files"
-        | "code-collab/open-text" => {
+        | "code-collab/open-text"
+        | "code-collab/refresh-text"
+        | "code-collab/save-text"
+        | "code-collab/init-directory"
+        | "code-collab/check-paths"
+        | "code-collab/open-diff-manifest"
+        | "code-collab/read-blob" => {
             crate::code_collab_ipc::handle_code_collab_machine_rpc(
                 &st,
                 caller,
