@@ -31,6 +31,8 @@ const IN_LANGUAGE_BY_LOCALE: Record<LandingSeoLocale, string> = {
   ru: 'ru',
 };
 
+const AGENT_KEYWORDS = ['Codex', 'Claude Code', 'Antigravity', 'DeepSeek Harness'] as const;
+
 const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
   en: {
     primary: 'AI Coding Agents',
@@ -38,8 +40,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
       'Team Workspace',
       'Parallel AI Coding Agents',
       'Git Worktrees',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Live Diff Review',
       'Mobile Access',
     ],
@@ -48,8 +49,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     primary: 'AI 编程 Agent 团队工作区',
     secondary: [
       '并行多开',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Git Worktree 隔离',
       '实时 Diff 审查',
       '团队会话交接',
@@ -60,8 +60,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     primary: 'AI 程式設計 Agent 團隊工作區',
     secondary: [
       '並行開發',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Git Worktree 隔離',
       '即時 Diff 審查',
       '團隊工作階段交接',
@@ -73,8 +72,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     secondary: [
       '並列実行',
       'チームワークスペース',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Git worktree',
       'リアルタイム差分レビュー',
       'スマホ操作・承認',
@@ -85,8 +83,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     secondary: [
       '병렬 실행',
       '팀 워크스페이스',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Git 워크트리',
       '실시간 Diff 리뷰',
       '모바일 원격 제어',
@@ -97,8 +94,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     secondary: [
       'Espacio de trabajo en equipo',
       'En paralelo',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Git worktrees aislados',
       'Diffs en vivo',
       'Control móvil',
@@ -109,8 +105,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     secondary: [
       'Espace d’équipe',
       'En parallèle',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Worktrees Git isolés',
       'Revue de diff en direct',
       'Contrôle mobile',
@@ -121,8 +116,7 @@ const KEYWORDS_BY_LOCALE: Record<LandingSeoLocale, LandingKeywordMap> = {
     secondary: [
       'Командное пространство',
       'Параллельный запуск',
-      'Claude Code',
-      'Codex',
+      ...AGENT_KEYWORDS,
       'Изолированные Git worktree',
       'Живой diff',
       'Контроль с телефона',
@@ -173,7 +167,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Bring your own subscriptions (ACP)',
       description:
-        'Use Claude Code, Codex, Grok, Kimi, and other ACP-compatible agents on your machines.',
+        'Use Codex, Claude Code, Antigravity, DeepSeek Harness, and other ACP-compatible agents on your machines.',
     },
     {
       name: 'Mobile control and Dynamic Island',
@@ -187,7 +181,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
   zh: [
     {
       name: '并行多开 AI 编程 Agent',
-      description: '同时运行多个 Claude Code、Codex 等 Agent，每个任务独立会话互不干扰。',
+      description: '同时运行多个 Codex、Claude Code 等 Agent，每个任务独立会话互不干扰。',
     },
     {
       name: 'Git Worktree 隔离开发',
@@ -223,7 +217,8 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: '自带订阅与 ACP 生态',
-      description: '在自有机器上直接沿用 Claude Code、Codex、Grok、Kimi 等订阅与 ACP Agent。',
+      description:
+        '在自有机器上直接沿用 Codex、Claude Code、Antigravity、DeepSeek Harness 等订阅与 ACP Agent。',
     },
     {
       name: '手机远程控制与灵动岛',
@@ -237,7 +232,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
   'zh-hant': [
     {
       name: '並行多開 AI 程式設計 Agent',
-      description: '同時執行多個 Claude Code、Codex 等 Agent，各自擁有獨立工作階段。',
+      description: '同時執行多個 Codex、Claude Code 等 Agent，各自擁有獨立工作階段。',
     },
     {
       name: 'Git Worktree 隔離開發',
@@ -273,7 +268,8 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: '自帶訂閱 / ACP 生態',
-      description: '在自己的機器上沿用 Claude Code、Codex、Grok、Kimi 等相容 ACP 的 Agent。',
+      description:
+        '在自己的機器上沿用 Codex、Claude Code、Antigravity、DeepSeek Harness 等相容 ACP 的 Agent。',
     },
     {
       name: '手機遠端操作與動態島',
@@ -287,7 +283,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
   ja: [
     {
       name: 'AI コーディングエージェントの並列実行',
-      description: '複数の Claude Code や Codex などのエージェントを独立したセッションで同時実行。',
+      description: '複数の Codex や Claude Code などのエージェントを独立したセッションで同時実行。',
     },
     {
       name: 'Git worktree による作業分離',
@@ -324,7 +320,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: '既存サブスクリプション・ACP 対応',
       description:
-        'Claude Code、Codex、Grok、Kimi などの ACP 対応エージェントを自分のマシンで実行。',
+        'Codex、Claude Code、Antigravity、DeepSeek Harness などの ACP 対応エージェントを自分のマシンで実行。',
     },
     {
       name: 'スマホ操作と Dynamic Island',
@@ -338,7 +334,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
   ko: [
     {
       name: 'AI 코딩 에이전트 병렬 실행',
-      description: 'Claude Code, Codex 등 여러 에이전트를 독립 세션에서 동시에 실행합니다.',
+      description: 'Codex, Claude Code 등 여러 에이전트를 독립 세션에서 동시에 실행합니다.',
     },
     {
       name: '격리된 Git 워크트리',
@@ -376,7 +372,8 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     },
     {
       name: '기존 구독 연동 / ACP 지원',
-      description: '내 머신에서 Claude Code, Codex, Grok, Kimi 등 ACP 호환 에이전트를 실행합니다.',
+      description:
+        '내 머신에서 Codex, Claude Code, Antigravity, DeepSeek Harness 등 ACP 호환 에이전트를 실행합니다.',
     },
     {
       name: '모바일 원격 제어 및 Dynamic Island',
@@ -391,7 +388,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Agentes de código IA en paralelo',
       description:
-        'Ejecuta Claude Code, Codex y múltiples agentes a la vez, cada uno en su propia sesión.',
+        'Ejecuta Codex, Claude Code y múltiples agentes a la vez, cada uno en su propia sesión.',
     },
     {
       name: 'Git worktrees aislados',
@@ -432,7 +429,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Usa tus propias suscripciones (ACP)',
       description:
-        'Usa Claude Code, Codex, Grok, Kimi y otros agentes compatibles con ACP en tus máquinas.',
+        'Usa Codex, Claude Code, Antigravity, DeepSeek Harness y otros agentes compatibles con ACP en tus máquinas.',
     },
     {
       name: 'Control móvil y Dynamic Island',
@@ -448,7 +445,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Agents de code IA en parallèle',
       description:
-        'Exécutez Claude Code, Codex et plusieurs agents simultanément, chacun dans sa session.',
+        'Exécutez Codex, Claude Code et plusieurs agents simultanément, chacun dans sa session.',
     },
     {
       name: 'Worktrees Git isolés',
@@ -491,7 +488,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Vos propres abonnements (ACP)',
       description:
-        'Utilisez Claude Code, Codex, Grok, Kimi et d’autres agents compatibles ACP sur vos machines.',
+        'Utilisez Codex, Claude Code, Antigravity, DeepSeek Harness et d’autres agents compatibles ACP sur vos machines.',
     },
     {
       name: 'Contrôle mobile et Dynamic Island',
@@ -507,7 +504,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Параллельный запуск ИИ-агентов для кода',
       description:
-        'Запускайте Claude Code, Codex и несколько агентов одновременно, каждого в своей сессии.',
+        'Запускайте Codex, Claude Code и несколько агентов одновременно, каждого в своей сессии.',
     },
     {
       name: 'Изолированные Git worktree',
@@ -549,7 +546,7 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
     {
       name: 'Собственные подписки и ACP',
       description:
-        'Используйте Claude Code, Codex, Grok, Kimi и других ACP-совместимых агентов на своих машинах.',
+        'Используйте Codex, Claude Code, Antigravity, DeepSeek Harness и других ACP-совместимых агентов на своих машинах.',
     },
     {
       name: 'Контроль с телефона и Dynamic Island',
@@ -563,15 +560,15 @@ const FEATURES_BY_LOCALE: Record<LandingSeoLocale, readonly LandingFeatureItem[]
 };
 
 const META_DESCRIPTION_BY_LOCALE: Record<LandingSeoLocale, string> = {
-  en: 'Run Claude Code, Codex, and ACP AI coding agents in parallel with isolated Git worktrees, live diff review, team session handoff, and mobile control.',
-  zh: 'Lody 是面向开发团队的 AI 编程 Agent 工作区：支持 Claude Code、Codex 与 ACP 并行多开、Git Worktree 隔离、实时 Diff 审查、团队会话交接与手机远程控制。',
+  en: 'Run Codex, Claude Code, and ACP AI coding agents in parallel with isolated Git worktrees, live diff review, team session handoff, and mobile control.',
+  zh: 'Lody 是面向开发团队的 AI 编程 Agent 工作区：支持 Codex、Claude Code 与 ACP 并行多开、Git Worktree 隔离、实时 Diff 审查、团队会话交接与手机远程控制。',
   'zh-hant':
-    'Lody 是面向開發團隊的 AI 程式設計 Agent 工作區：支援 Claude Code、Codex 與 ACP 並行開發、Git Worktree 隔離、即時 Diff 審查、團隊工作階段交接與手機遠端操作。',
-  ja: 'Claude Code・Codex など ACP 対応 AI コーディングエージェントを Git worktree で安全に並列実行。リアルタイム差分レビュー、チームでのセッション引き継ぎ、スマホからの進捗確認・承認までひとつのワークスペースで。',
-  ko: 'Claude Code, Codex 등 ACP 호환 AI 코딩 에이전트를 격리된 Git 워크트리로 병렬 실행하세요. 실시간 Diff 리뷰, 팀 세션 인수인계, 모바일 원격 제어까지 하나의 팀 워크스페이스에서 지원합니다.',
-  es: 'Ejecuta Claude Code, Codex y agentes de código IA (ACP) en paralelo con Git worktrees aislados, diffs en vivo, sesiones en equipo y control móvil.',
-  fr: 'Exécutez Claude Code, Codex et vos agents de code IA (ACP) en parallèle : worktrees Git isolés, diff en direct, relais d’équipe et contrôle mobile.',
-  ru: 'Запускайте Claude Code, Codex и ACP ИИ-агентов для кода параллельно в изолированных Git worktree: живой diff, общие сессии команды и контроль с телефона.',
+    'Lody 是面向開發團隊的 AI 程式設計 Agent 工作區：支援 Codex、Claude Code 與 ACP 並行開發、Git Worktree 隔離、即時 Diff 審查、團隊工作階段交接與手機遠端操作。',
+  ja: 'Codex・Claude Code など ACP 対応 AI コーディングエージェントを Git worktree で安全に並列実行。リアルタイム差分レビュー、チームでのセッション引き継ぎ、スマホからの進捗確認・承認までひとつのワークスペースで。',
+  ko: 'Codex, Claude Code 등 ACP 호환 AI 코딩 에이전트를 격리된 Git 워크트리로 병렬 실행하세요. 실시간 Diff 리뷰, 팀 세션 인수인계, 모바일 원격 제어까지 하나의 팀 워크스페이스에서 지원합니다.',
+  es: 'Ejecuta Codex, Claude Code y agentes de código IA (ACP) en paralelo con Git worktrees aislados, diffs en vivo, sesiones en equipo y control móvil.',
+  fr: 'Exécutez Codex, Claude Code et vos agents de code IA (ACP) en parallèle : worktrees Git isolés, diff en direct, relais d’équipe et contrôle mobile.',
+  ru: 'Запускайте Codex, Claude Code и ACP ИИ-агентов для кода параллельно в изолированных Git worktree: живой diff, общие сессии команды и контроль с телефона.',
 };
 
 const PAGE_TITLE_BY_LOCALE: Record<LandingSeoLocale, string> = {

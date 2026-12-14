@@ -30,7 +30,7 @@ export function stripNonCriticalModulePreload(html) {
 }
 
 export function isLandingDocument(html) {
-  return html.includes('underwater-hero__title');
+  return html.includes('landing-hero__title');
 }
 
 export function isPricingDocument(html) {
@@ -109,7 +109,7 @@ function minifyCss(css) {
   return css
     .replace(/\/\*[\s\S]*?\*\//gu, '')
     .replace(/\s+/gu, ' ')
-    .replace(/\s*([{}:;,])\s*/gu, '$1')
+    .replace(/\s*([{};,])\s*/gu, '$1')
     .trim();
 }
 
@@ -118,7 +118,9 @@ export function injectLandingFirstPaintStyle(html, css) {
   const compact = minifyCss(css);
   if (!compact) return html;
   const style = `<style data-landing-first-paint>${compact}</style>`;
-  return html.replace(/<head([^>]*)>/iu, `<head$1>${style}`);
+  // Keep the encoding declaration within the first 1024 bytes and let mobile
+  // browsers resolve the viewport before parsing the responsive styles.
+  return html.replace(/<head\b[^>]*>(?:\s*<meta\b[^>]*>)*/iu, (head) => head + style);
 }
 
 export function finalizePrerenderHtml(html, landingCss = '') {
@@ -146,7 +148,9 @@ function walkHtmlFiles(dir, files = []) {
 }
 
 export function finalizePrerenderHtmlTree(clientRoot) {
-  const landingCss = readFileSync(path.join(packageRoot, 'app/landing-first-paint.css'), 'utf8');
+  const landingCss = ['site-nav.css', 'landing-first-paint.css', 'landing-home.css']
+    .map((file) => readFileSync(path.join(packageRoot, 'app', file), 'utf8'))
+    .join('\n');
   const files = walkHtmlFiles(clientRoot);
   for (const file of files) {
     const html = readFileSync(file, 'utf8');

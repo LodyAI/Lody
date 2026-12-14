@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { NodeRequest, sendNodeResponse } from 'srvx/node';
 import type { DevEnvironment, Plugin, RunnableDevEnvironment } from 'vite';
 import { defineConfig } from 'vite';
+import { DEFAULT_RUNTIME_ARTIFACTS_BASE_URL } from '../packages/platform/src/runtime-artifacts';
 import { resolveModulePreloadDependencies } from './lib/module-preload';
 import { collectSitePaths } from './scripts/site-paths.mjs';
 
@@ -66,6 +67,11 @@ const alias = [
 ];
 
 export default defineConfig({
+  define: {
+    'import.meta.env.LODY_INSTALL_URL': JSON.stringify(
+      new URL('/install.sh', DEFAULT_RUNTIME_ARTIFACTS_BASE_URL).href
+    ),
+  },
   server: {
     host: '127.0.0.1',
     port: 3002,
@@ -80,6 +86,17 @@ export default defineConfig({
   },
   plugins: [
     tanstackStart({
+      // Article loaders import the MDX collection. Only bring them in on a matching route.
+      router: {
+        codeSplittingOptions: {
+          defaultBehavior: [
+            ['loader', 'component'],
+            ['pendingComponent'],
+            ['errorComponent'],
+            ['notFoundComponent'],
+          ],
+        },
+      },
       prerender: {
         enabled: true,
         autoStaticPathsDiscovery: false,

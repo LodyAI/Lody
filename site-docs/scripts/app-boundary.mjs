@@ -3,8 +3,8 @@ import path from 'node:path';
 
 /**
  * The public site must not render the app's own components: every app refactor
- * used to be able to blank the landing. The product demo is a site-owned replica
- * (`components/landing-replica/`), so no site source may reach into the app.
+ * used to be able to blank the landing. The homepage uses screenshots and the
+ * documentation uses site-owned replicas. Neither imports the product runtime.
  */
 const SOURCE_DIRS = ['components', 'app', 'src', 'lib'];
 const ROOT_FILES = ['vite.config.ts', 'source.config.ts'];

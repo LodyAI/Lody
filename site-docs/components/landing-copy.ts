@@ -1,1135 +1,809 @@
-import { founderCallUrl } from '@site/lib/founder-call';
-import { GITHUB_REPO_URL } from '@site/lib/github';
-import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
-import type { CliSectionCopy } from './landing-cli-section';
-import type { LandingCtaCopy } from './landing-cta-section';
-import type { MobileDeepSectionCopy } from './landing-mobile-deep-section';
-import type { OrchestrationSectionCopy } from './landing-orchestration-section';
-import type { PowerSectionCopy } from './landing-power-section';
-import type { SubscriptionsSectionCopy } from './landing-subscriptions-section';
+import type { SiteLocale } from '@site/src/site-pages/shared';
+import type { PlatformDownloadLabels } from './landing-platform-download';
+
+export type FeatureCopy = {
+  title: string;
+  body: string;
+  link: string;
+  example?: string;
+};
 
 export type LandingCopy = {
   skipToContent: string;
-  subscriptions: SubscriptionsSectionCopy;
-  /** One agent runs other agents — short claim only. */
-  orchestration: OrchestrationSectionCopy;
-  /** Terminal / scripts / external systems — separate section. */
-  cli: CliSectionCopy;
-  power: PowerSectionCopy;
-  mobileDeep: MobileDeepSectionCopy;
-  cta: LandingCtaCopy;
-  hero: {
-    eyebrow: string;
-    prefix: string;
-    words: string[];
-    suffix: string;
-    lead: string;
-    /** Ghost secondary (source repository). */
-    secondary: string;
-    secondaryHref: string;
-    secondaryExternal?: boolean;
-    webAppHref: string;
-    /** Shared with closing CTA for platform-aware primary download. */
-    labels: LandingCtaCopy['labels'];
-    /** Text link → full multi-platform download page. */
-    otherDownloads: string;
-    otherDownloadsHref: string;
+  title: [string, string];
+  lead: string;
+  source: string;
+  acp: string;
+  workspace: string;
+  agents: string;
+  billing: string;
+  connect: string;
+  devices: FeatureCopy & { alt: string };
+  delegation: FeatureCopy & {
+    related: string;
+    task: string;
+    plan: string;
+    testing: string;
+    summary: string;
+    settled: string;
+    regression: string;
+    skip: string;
+    replay: string;
   };
+  team: FeatureCopy & {
+    session: string;
+    diff: string;
+    preview: FeatureCopy;
+    annotation: string;
+    permissions: FeatureCopy;
+  };
+  workflow: {
+    title: string;
+    previous: string;
+    next: string;
+    inspect: string;
+    dismiss: string;
+    worktrees: [string, string];
+    roles: [string, string];
+    github: [string, string];
+    inbox: [string, string];
+    genui: [string, string];
+    automation: [string, string];
+    mobile: [string, string];
+    schedule: [string, string];
+    today: [string, string];
+    mcp: [string, string];
+    repositories: [string, string];
+    switching: [string, string];
+    usage: [string, string];
+  };
+  encryption: string;
+  pricing: string;
+  copyCommand: string;
+  copied: string;
+  close: string;
+  download: string;
+  allPlatforms: string;
+  labels: PlatformDownloadLabels;
 };
 
 export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
   en: {
     skipToContent: 'Skip to content',
-    subscriptions: {
-      title: 'Use subscriptions you already have',
-      body: 'Run on your machines with the plan you already pay for',
-      note: 'API keys work too',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: 'Your subscription' },
-        { id: 'codex', label: 'Codex', hint: 'Your login' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…and any coding agent that speaks ACP',
-        body: 'Cursor, Gemini CLI, Cline, Goose, OpenCode, Qwen and more. If it adapts the Agent Client Protocol, it plugs into Lody',
-        label: 'Coding agents supported through the Agent Client Protocol',
+    title: ['One workspace', 'for your coding agents'],
+    lead: 'Run agents on your own machines and hand\u00a0off a live session to a teammate on any device',
+    source: 'Open-source client on GitHub',
+    acp: 'ACP agents',
+    workspace:
+      'A teammate asks for a save indicator after a Lody agent adds autosave and tests draft recovery.',
+    agents: 'Bring your own subscription or API key',
+    billing: 'Lody adds no markup to token costs',
+    connect: 'Connect a machine',
+    devices: {
+      alt: 'Four connected machines with CPU, memory and free disk space. Mac mini is selected at 6% CPU',
+      title: 'Put idle machines to work',
+      body: 'Compare CPU, memory and free disk space. Use Lody CLI from your terminal or CI to direct agents on any connected machine',
+      link: 'How end-to-end encryption works',
+    },
+    delegation: {
+      title: 'Let one agent coordinate the rest',
+      body: 'With Lody MCP, one agent can delegate across machines, summarize results in the parent chat and settle or archive the sub-conversations',
+      related: 'Related sessions',
+      task: 'App launch time',
+      plan: 'I’ll start one sub-conversation per machine',
+      testing: 'Timing app launch…',
+      summary: 'Launch time quadrupled on Windows',
+      settled: '3 sub-conversations settled',
+      regression: '1 regression',
+      skip: 'Skip to the report',
+      replay: 'Replay the launch test',
+      example:
+        '“Before we ship, compare app launch times with the last release on Windows, macOS and Linux”',
+      link: 'See how agents collaborate',
+    },
+    team: {
+      link: 'Share a session with your team',
+      title: 'Pick up where a teammate left off',
+      body: 'Join a live session with the full chat and uncommitted changes in the same worktree',
+      session: 'Continue from your phone',
+      diff: 'Review each turn’s diff and comment on any line',
+      preview: {
+        title: 'Point out a change',
+        body: 'Click any element in the live preview to leave a note for the agent',
+        link: 'Annotate a preview',
+      },
+      annotation: 'Show last week as a dashed line for comparison',
+      permissions: {
+        title: 'Private by default',
+        body: 'Choose read-only or edit access. Other sessions on the same machine may also be visible',
+        link: 'Team permissions',
       },
     },
-    orchestration: {
-      title: 'One agent can run the others',
-      body: 'Manage many sessions from a single chat — across machines, agents, and repos.',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'en'),
-        label: 'How one agent runs the others',
-      },
-      hubLabel: 'Your agent',
-      useCases: [
-        {
-          title: 'Multi-platform sub-agents',
-          body: 'Spin sub-agents to test macOS, Linux, and Windows in parallel.',
-        },
-        {
-          title: 'Review → fix loop',
-          body: 'One agent reviews; another fixes; iterate without leaving the chat.',
-        },
-        {
-          title: 'Cross-repo fixes',
-          body: 'A dependency is broken? Fix it in a sub-session, watch it land, pull it back — stay in this chat.',
-        },
+    workflow: {
+      title: 'While your agents work',
+      previous: 'Previous features',
+      next: 'Next features',
+      inspect: 'Enlarge screenshot',
+      dismiss: 'Close preview',
+      worktrees: ['Parallel worktrees', 'Isolate tasks or share a worktree for review'],
+      roles: ['Call in a reviewer', 'Use @reviewer to apply your team’s checklist'],
+      github: ['GitHub checks', 'Ask an agent to fix a failing PR check'],
+      inbox: ['Inbox', 'See what’s running and what needs your approval'],
+      genui: ['GenUI', 'Adjust the autosave interval with a slider the agent builds in chat'],
+      automation: [
+        'Lody Automation',
+        'Let an agent fix failing checks and resolve merge conflicts',
       ],
-      sessions: [
-        { task: 'Test on macOS', agentId: 'codex' },
-        { task: 'Fix the dependency', agentId: 'claude-code' },
-        { task: 'Land upstream', agentId: 'gemini' },
-      ],
+      mobile: ['Test on iOS and Android', 'Try the app in a simulator beside the chat'],
+      schedule: ['Schedule reviews', 'Have an agent review commits every morning'],
+      today: ['Turn notes into tasks', 'Send a checklist item from Today to an agent'],
+      mcp: ['Connect your tools', 'Link Linear and Sentry through MCP'],
+      repositories: ['Work across repositories', 'Update the frontend and API in one session'],
+      switching: ['Try another agent', 'Switch mid-chat or fork from an earlier turn'],
+      usage: ['Track team usage', 'Compare token usage by member and model'],
     },
-    cli: {
-      title: 'Connect any machine from the terminal',
-      body: 'Run the one-line installer on a server, cloud VM, or the desktop at home. It brings its own Node.js, signs the machine in, and keeps it connected and up to date — so you can hand it work from your phone, the web app, a script, or CI.',
-      prompt: '$',
-      lines: [
-        {
-          caption: 'On the remote machine — sign in once, stays connected',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: 'From your laptop, a script, or CI',
-          cmd: 'lody session create --agent codex "Fix the auth 500s"',
-        },
-        { cmd: 'lody session chat <id> "Also check rate limits"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: 'Ship together in one workspace',
-      body: 'Sessions are shared, so decisions stay in the team workspace — hand off and steer from the same context',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'en'),
-        label: 'How to hand off a session',
-      },
-      points: [
-        'Open any teammate’s session and keep chatting',
-        'Machines stay private until you share',
-      ],
-      features: [
-        {
-          id: 'usage',
-          title: 'Usage by member',
-          body: 'Token and cost breakdown by model and teammate for the workspace.',
-        },
-        {
-          id: 'pr',
-          title: 'PR, CI, merge',
-          body: 'Pull request status, checks, conversation, and merge actions in-session.',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: 'Live on mobile and Dynamic Island',
-      body: 'Agent progress and permission prompts without reopening the app',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt: 'Lody on iPhone Dynamic Island: agent permission prompt with Deny and Allow',
-    },
-    cta: {
-      slogan: 'Your agents. Everywhere',
-      lead: 'Desktop, phone, browser. Same workspace',
-      allPlatforms: 'All platforms',
-      allPlatformsHref: localizeSitePath('/download', 'en'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: 'Book a founder call',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'Download for macOS',
-        macIntel: 'Intel Mac',
-        win: 'Download for Windows',
-        linux: 'Download for Linux',
-        ios: 'Get on the App Store',
-        android: 'Download Android APK',
-        browser: 'Open Web App',
-      },
-    },
-    hero: {
-      eyebrow: 'Team AI coding agent workspace',
-      prefix: 'Share AI coding agents with your team on phone and desktop',
-      words: [],
-      suffix: '',
-      lead: 'Parallel Git worktrees, shared sessions, live diffs, and one control plane — so your team and agents stay in sync',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: 'Other download options',
-      otherDownloadsHref: localizeSitePath('/download', 'en'),
-      labels: {
-        macArm: 'Download for macOS',
-        macIntel: 'Intel Mac',
-        win: 'Download for Windows',
-        linux: 'Download for Linux',
-        ios: 'Get on the App Store',
-        android: 'Download Android APK',
-        browser: 'Open Web App',
-      },
+    pricing: 'Compare plans',
+    encryption:
+      'Only approved devices can read chats and files in an end-to-end encrypted workspace',
+    copyCommand: 'Copy command',
+    copied: 'Command copied',
+    close: 'Get started for free',
+    download: 'Download',
+    allPlatforms: 'All platforms',
+    labels: {
+      macArm: 'Download for macOS',
+      macIntel: 'Intel Mac',
+      win: 'Download for Windows',
+      linux: 'Download for Linux',
+      ios: 'App Store',
+      android: 'Android APK',
+      browser: 'Open Web App',
     },
   },
   zh: {
     skipToContent: '跳到正文',
-    subscriptions: {
-      title: '用已有的订阅就行',
-      body: '用你已经在付的套餐，跑在你自己的机器上',
-      note: '也支持 API key',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: '你的订阅' },
-        { id: 'codex', label: 'Codex', hint: '你的登录' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '……以及任何支持 ACP 的编程 Agent',
-        body: 'Cursor、Gemini CLI、Cline、Goose、OpenCode、Qwen 等等。只要适配了 Agent Client Protocol（ACP），就能接入 Lody',
-        label: '通过 Agent Client Protocol 支持的编程 Agent',
+    title: ['在一个工作区', '管理多个编程 Agent'],
+    lead: 'Agent 在你的电脑或服务器上运行，\n队友用手机也能接手正在进行的会话',
+    source: '在 GitHub 查看开源客户端',
+    acp: 'ACP Agent',
+    workspace:
+      'Lody 中，Agent 实现了草稿自动保存，测试了断网和刷新后的恢复，队友接着建议加上保存提示。',
+    agents: '沿用你的订阅或 API Key',
+    billing: 'Lody 不对 Token 加价',
+    connect: '连接远程机器',
+    devices: {
+      alt: '四台已连接机器的 CPU、内存使用率和剩余磁盘空间，已选择 CPU 使用率为 6% 的 Mac mini',
+      title: '用上团队的闲置算力',
+      body: '查看 CPU、内存和剩余磁盘空间，选台空闲机器。用 Lody CLI 从终端或 CI 脚本调度各台机器上的 Agent',
+      link: '了解端到端加密',
+    },
+    delegation: {
+      title: '让 Agent 跨设备协作',
+      body: '主 Agent 用 Lody MCP 跨设备分派任务，在父对话汇总结果，再将子对话标为完成或归档',
+      related: '关联对话',
+      task: '应用启动耗时',
+      plan: '我会在每台机器上开一个子对话，分别测试',
+      testing: '正在测量启动耗时…',
+      summary: 'Windows 上启动耗时变为原来的 4 倍',
+      settled: '已将 3 个子对话标为完成',
+      regression: '1 项异常',
+      skip: '直接查看报告',
+      replay: '重播启动测试',
+      example: '「发版前，帮我对比新旧版本在 Windows、macOS 和 Linux 上的启动耗时」',
+      link: '了解 Agent 如何协作',
+    },
+    team: {
+      link: '了解会话分享',
+      title: '把会话交给队友',
+      body: '队友能看到完整对话，在同一工作树里接手未提交的改动',
+      session: '在手机上接着聊',
+      diff: '逐轮查看改动，直接在代码行上留言',
+      preview: {
+        title: '一起看运行中的页面',
+        body: '点选页面元素，把批注发给 Agent',
+        link: '了解网页批注',
+      },
+      annotation: '用虚线标出上周同期的数据',
+      permissions: {
+        title: '设备默认私有',
+        body: '可设为只读或可编辑，同一设备上的其他会话也可能对团队可见',
+        link: '了解团队权限',
       },
     },
-    orchestration: {
-      title: '一个 Agent 调度其他 Agent',
-      body: '在一个对话里管理多个 session——跨机器、跨 Agent、跨仓库。',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'zh'),
-        label: '一个 Agent 如何调度其他会话',
-      },
-      hubLabel: '你的 Agent',
-      useCases: [
-        {
-          title: '多平台 sub-agent',
-          body: '让 sub-agent 并行在 macOS / Linux / Windows 上跑测试。',
-        },
-        {
-          title: 'Review → fix 循环',
-          body: '一个 agent review，另一个改；不用离开当前对话。',
-        },
-        {
-          title: '跨仓库修复',
-          body: '依赖的包出问题？在当前对话开 sub-session 去修、盯完，再合回来。',
-        },
-      ],
-      sessions: [
-        { task: '在 macOS 上测', agentId: 'codex' },
-        { task: '修依赖包', agentId: 'claude-code' },
-        { task: '合回上游', agentId: 'gemini' },
-      ],
+    workflow: {
+      title: '任务跑起来之后',
+      previous: '上一组功能',
+      next: '下一组功能',
+      inspect: '放大截图',
+      dismiss: '关闭预览',
+      worktrees: ['并行开发', '每个任务独享工作树，审查时可共享'],
+      roles: ['随时叫来审查员', '提及 @reviewer，按团队规范审查代码'],
+      github: ['GitHub 检查', 'PR 检查失败时，让 Agent 修复'],
+      inbox: ['Inbox', '集中查看进行中的任务和等你批准的请求'],
+      genui: ['GenUI', '让 Agent 在对话里生成滑块，直接调整自动保存间隔'],
+      automation: ['Lody Automation', '让 Agent 自动修复失败的 CI 检查，解决合并冲突'],
+      mobile: ['测试移动应用', '在对话旁操作 iOS 或 Android 模拟器'],
+      schedule: ['定时审查', '让 Agent 每天早上检查新提交'],
+      today: ['把笔记变成任务', '从每日笔记里选一条待办交给 Agent'],
+      mcp: ['接入常用工具', '通过 MCP 连接 Linear 和 Sentry'],
+      repositories: ['跨仓库开发', '在同一会话里改前端和 API'],
+      switching: ['换个 Agent 试试', '在对话中切换，或从之前某一轮分叉'],
+      usage: ['查看团队用量', '按成员和模型查看 Token 消耗'],
     },
-    cli: {
-      title: '一行命令接入任意机器',
-      body: '在服务器、云主机或家里的台式机上跑一行安装命令：自带 Node.js，登录完这台机器就一直在线、自动保持更新——之后用手机、Web、脚本或 CI 都能给它派活。',
-      prompt: '$',
-      lines: [
-        {
-          caption: '在远端机器上——登录一次，之后保持在线',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: '在你自己的电脑、脚本或 CI 里',
-          cmd: 'lody session create --agent codex "修 auth 500"',
-        },
-        { cmd: 'lody session chat <id> "顺便检查限流"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: '在同一工作区一起交付',
-      body: '会话可共享，AI 对话里的决策留在团队 workspace 里，方便 hand off 和接着 steer',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'zh'),
-        label: '如何交接会话',
-      },
-      points: ['打开同事的会话，接着聊下去', '机器默认私有，你打开才共享'],
-      features: [
-        {
-          id: 'usage',
-          title: '按成员用量',
-          body: '按模型与成员查看 workspace 的 token 与费用。',
-        },
-        {
-          id: 'pr',
-          title: 'PR · CI · 合入',
-          body: '在会话里查看 PR 状态、检查项、讨论与 merge。',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: '手机与灵动岛实时看进度',
-      body: '离开工位也能随时查看进度、审批权限并继续发指令',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt: 'iPhone 灵动岛上的 Lody：Agent 权限请求，可 Deny / Allow',
-    },
-    cta: {
-      slogan: '你的 Agents，处处可用',
-      lead: '桌面、手机、浏览器。同一工作区',
-      allPlatforms: '全部平台',
-      allPlatformsHref: localizeSitePath('/download', 'zh'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: '和创始人聊聊',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: '下载 macOS 版',
-        macIntel: 'Intel Mac',
-        win: '下载 Windows 版',
-        linux: '下载 Linux 版',
-        ios: '前往 App Store',
-        android: '下载 Android APK',
-        browser: '打开 Web App',
-      },
-    },
-    hero: {
-      eyebrow: 'AI 编程 Agent 团队工作区',
-      prefix: '在电脑和手机上',
-      words: [],
-      suffix: '并行多开并共享 AI 编程 Agent',
-      lead: 'Git Worktree 隔离并行、共享会话、实时 Diff 审查与统一控制面 — 让团队与 Claude Code、Codex 始终同步',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: '其他下载方式',
-      otherDownloadsHref: localizeSitePath('/download', 'zh'),
-      labels: {
-        macArm: '下载 macOS 版',
-        macIntel: 'Intel Mac',
-        win: '下载 Windows 版',
-        linux: '下载 Linux 版',
-        ios: '前往 App Store',
-        android: '下载 Android APK',
-        browser: '打开 Web App',
-      },
+    pricing: '查看价格',
+    encryption: '启用端到端加密后，只有授权设备能读取会话和文件',
+    copyCommand: '复制命令',
+    copied: '命令已复制',
+    close: '立即免费开始',
+    download: '下载 Lody',
+    allPlatforms: '全部平台',
+    labels: {
+      macArm: '下载 macOS 版',
+      macIntel: 'Intel Mac',
+      win: '下载 Windows 版',
+      linux: '下载 Linux 版',
+      ios: '前往 App Store',
+      android: 'Android APK',
+      browser: '打开网页版',
     },
   },
   'zh-hant': {
     skipToContent: '跳至主要內容',
-    subscriptions: {
-      title: '直接沿用你已有的訂閱',
-      body: '用你原本就在付費的方案，直接在自己的機器上執行',
-      note: '同時支援 API key',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: '你的訂閱' },
-        { id: 'codex', label: 'Codex', hint: '你的登入帳號' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '……以及任何支援 ACP 的程式設計 Agent',
-        body: 'Cursor、Gemini CLI、Cline、Goose、OpenCode、Qwen 等等。只要支援 Agent Client Protocol（ACP），就能無縫接入 Lody',
-        label: '透過 Agent Client Protocol 支援的程式設計 Agent',
+    title: ['在一個工作區', '管理多個程式 Agent'],
+    lead: 'Agent 在你的電腦或伺服器上執行，\n隊友用手機也能接手進行中的對話',
+    source: '在 GitHub 查看開源用戶端',
+    acp: 'ACP Agent',
+    workspace:
+      '在 Lody 中，Agent 完成草稿自動儲存並測試離線與重新整理後的還原，隊友接著建議加上儲存提示。',
+    agents: '沿用你的訂閱或 API 金鑰',
+    billing: 'Lody 不加收 Token 費用',
+    connect: '連接遠端機器',
+    devices: {
+      alt: '四台已連線電腦的 CPU、記憶體使用率和剩餘磁碟空間，已選取 CPU 使用率為 6% 的 Mac mini',
+      title: '用上團隊的閒置算力',
+      body: '查看 CPU、記憶體和剩餘磁碟空間，挑一台空閒的電腦。在終端機或 CI 指令碼中用 Lody CLI 調度各台電腦上的 Agent',
+      link: '瞭解端對端加密',
+    },
+    delegation: {
+      title: '讓 Agent 跨裝置協作',
+      body: '主 Agent 用 Lody MCP 跨裝置分派任務，在父對話彙整結果，再將子對話標為完成或封存',
+      related: '關聯工作階段',
+      task: '應用程式啟動時間',
+      plan: '我會在每台電腦上開一個子對話，分別測試',
+      testing: '正在測量啟動時間…',
+      summary: 'Windows 上的啟動時間增為 4 倍',
+      settled: '已將 3 個子對話標為完成',
+      regression: '1 項異常',
+      skip: '直接查看報告',
+      replay: '重播啟動測試',
+      example: '「發版前，幫我比較新舊版本在 Windows、macOS 和 Linux 上的啟動時間」',
+      link: '瞭解 Agent 如何協作',
+    },
+    team: {
+      link: '瞭解如何分享對話',
+      title: '讓隊友接手同一段對話',
+      body: '共用對話和工作樹，隊友能接手尚未提交的變更',
+      session: '在手機上接著聊',
+      diff: '逐輪檢視變更，直接在程式碼行上留言',
+      preview: {
+        title: '一起看執行中的網頁',
+        body: '點選網頁元素，將註解傳給 Agent',
+        link: '瞭解網頁註解',
+      },
+      annotation: '用虛線標出上週同期的數據',
+      permissions: {
+        title: '預設僅自己可見',
+        body: '可設為唯讀或可編輯，同一裝置上的其他對話也可能對團隊可見',
+        link: '瞭解團隊權限',
       },
     },
-    orchestration: {
-      title: '讓一個 Agent 調度其他 Agent',
-      body: '在單一對話中管理多個工作階段——跨機器、跨 Agent、跨儲存庫。',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'zh-hant'),
-        label: '一個 Agent 如何調度其他工作階段',
-      },
-      hubLabel: '你的 Agent',
-      useCases: [
-        {
-          title: '多平台 sub-agent',
-          body: '同時派出 sub-agent 在 macOS、Linux 與 Windows 上平行測試。',
-        },
-        {
-          title: 'Review → 修正循環',
-          body: '一個 Agent 負責審查，另一個負責修改；全程不需離開目前對話。',
-        },
-        {
-          title: '跨儲存庫修復',
-          body: '相依套件出錯了？在目前對話開啟子工作階段修復、追蹤合入，再拉回主線。',
-        },
-      ],
-      sessions: [
-        { task: '在 macOS 測試', agentId: 'codex' },
-        { task: '修復相依套件', agentId: 'claude-code' },
-        { task: '合併回上游', agentId: 'gemini' },
-      ],
+    workflow: {
+      title: '任務開始後',
+      previous: '上一組功能',
+      next: '下一組功能',
+      inspect: '放大截圖',
+      dismiss: '關閉預覽',
+      worktrees: ['平行開發', '各項任務使用獨立工作樹，審查時也能共用'],
+      roles: ['叫來審查員', '提及 @reviewer，依團隊規範審查程式碼'],
+      github: ['GitHub 檢查', 'PR 檢查失敗時，交給 Agent 修復'],
+      inbox: ['Inbox', '集中查看進行中的任務和等你核准的請求'],
+      genui: ['GenUI', '讓 Agent 在對話中產生滑桿，直接調整自動儲存間隔'],
+      automation: ['Lody Automation', '讓 Agent 自動修復失敗的 CI 檢查並解決合併衝突'],
+      mobile: ['測試行動應用程式', '在對話旁操作 iOS 或 Android 模擬器'],
+      schedule: ['排程審查', '讓 Agent 每天早上檢查新提交'],
+      today: ['將筆記轉成任務', '從每日筆記選一項待辦交給 Agent'],
+      mcp: ['連接常用工具', '透過 MCP 連接 Linear 和 Sentry'],
+      repositories: ['跨儲存庫開發', '在同一對話中修改前端和 API'],
+      switching: ['換個 Agent 試試', '在對話中切換，或從先前的回合分支'],
+      usage: ['查看團隊用量', '依成員和模型查看 Token 用量'],
     },
-    cli: {
-      title: '從終端機一行指令連接任何機器',
-      body: '在伺服器、雲端主機或家裡的桌機執行一行安裝指令。它自帶 Node.js，登入後便保持連線並自動更新——之後無論用手機、Web 應用、腳本或 CI 都能派發任務。',
-      prompt: '$',
-      lines: [
-        {
-          caption: '在遠端機器上——登入一次即保持連線',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: '從你的筆電、腳本或 CI 發起',
-          cmd: 'lody session create --agent codex "修復 auth 500 錯誤"',
-        },
-        { cmd: 'lody session chat <id> "順便檢查速率限制"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: '在同一個工作區並肩交付',
-      body: '工作階段皆可共享，讓討論與決策留在團隊工作區內——隨時從同一脈絡接手並引導',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'zh-hant'),
-        label: '如何交接工作階段',
-      },
-      points: ['開啟同事的工作階段並繼續對話', '機器預設私有，僅在你分享時才開放'],
-      features: [
-        {
-          id: 'usage',
-          title: '依成員查看用量',
-          body: '依模型與團隊成員檢視工作區的 Token 與費用明細。',
-        },
-        {
-          id: 'pr',
-          title: 'PR · CI · 合併',
-          body: '在工作階段內直接檢視 PR 狀態、檢查結果、討論與合併操作。',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: '手機與動態島即時掌握進度',
-      body: '不必重新開啟 App，也能遠端檢視 Agent 進度並處理權限請求',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt: 'iPhone 動態島上的 Lody：Agent 權限請求提示，附帶拒絕與允許按鈕',
-    },
-    cta: {
-      slogan: '你的 Agents，無處不在',
-      lead: '桌面、手機、瀏覽器，同一個工作區',
-      allPlatforms: '所有平台',
-      allPlatformsHref: localizeSitePath('/download', 'zh-hant'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: '與創辦人聊聊',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: '下載 macOS 版',
-        macIntel: 'Intel Mac',
-        win: '下載 Windows 版',
-        linux: '下載 Linux 版',
-        ios: '前往 App Store',
-        android: '下載 Android APK',
-        browser: '開啟 Web 應用',
-      },
-    },
-    hero: {
-      eyebrow: 'AI 程式設計 Agent 團隊工作區',
-      prefix: '在手機與電腦上',
-      words: [],
-      suffix: '與團隊並行共享 AI 程式設計 Agent',
-      lead: 'Git Worktree 隔離並行、共享工作階段、即時 Diff 審查與統一控制面 — 讓團隊與 Claude Code、Codex 始終同步',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: '其他下載選項',
-      otherDownloadsHref: localizeSitePath('/download', 'zh-hant'),
-      labels: {
-        macArm: '下載 macOS 版',
-        macIntel: 'Intel Mac',
-        win: '下載 Windows 版',
-        linux: '下載 Linux 版',
-        ios: '前往 App Store',
-        android: '下載 Android APK',
-        browser: '開啟 Web 應用',
-      },
+    pricing: '查看價格',
+    encryption: '啟用端對端加密後，只有授權裝置能讀取對話和檔案',
+    copyCommand: '複製指令',
+    copied: '指令已複製',
+    close: '立即免費開始',
+    download: '下載 Lody',
+    allPlatforms: '所有平台',
+    labels: {
+      macArm: '下載 macOS 版',
+      macIntel: 'Intel Mac',
+      win: '下載 Windows 版',
+      linux: '下載 Linux 版',
+      ios: '前往 App Store',
+      android: 'Android APK',
+      browser: '開啟網頁版',
     },
   },
   ja: {
     skipToContent: 'メインコンテンツへスキップ',
-    subscriptions: {
-      title: 'すでにお持ちのサブスクリプションをそのまま活用',
-      body: '支払い済みのプランを使って、ご自身のマシン上でそのまま実行できます',
-      note: 'API キーにも対応しています',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: 'ご自身のサブスクリプション' },
-        { id: 'codex', label: 'Codex', hint: 'ご自身のログイン' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…さらに ACP 対応のあらゆるコーディングエージェントも',
-        body: 'Cursor、Gemini CLI、Cline、Goose、OpenCode、Qwen など。Agent Client Protocol（ACP）に対応していれば Lody にそのまま接続できます',
-        label: 'Agent Client Protocol 経由で対応するコーディングエージェント',
+    title: ['コーディングエージェントを', 'ひとつの場所で'],
+    lead: '自分のマシンでエージェントを実行。チームメイトはスマホからでも進行中のセッションを引き継げます',
+    source: 'GitHub でクライアントのソースを表示',
+    acp: 'ACP 対応',
+    workspace:
+      'Lody でエージェントが下書きの自動保存を実装し、復元を検証。チームメイトが保存済みの表示を提案しています。',
+    agents: 'お使いのサブスクリプションや API キーをそのまま利用',
+    billing: 'Lody はトークン料金に上乗せしません',
+    connect: 'マシンを接続',
+    devices: {
+      alt: '接続済みの 4 台から CPU 使用率 6% の Mac mini を選択',
+      title: 'チームの空きマシンを活用',
+      body: 'CPU、メモリ、ディスクの空き容量を確認し、ターミナルや CI から Lody CLI で各マシンのエージェントを操作できます',
+      link: 'エンドツーエンド暗号化の仕組み',
+    },
+    delegation: {
+      title: 'エージェントに分担を任せる',
+      body: 'Lody MCP で各マシンに子セッションを作成し、親セッションに結果をまとめます。作業を終えた子セッションは完了にするか、アーカイブできます',
+      related: '関連セッション',
+      task: 'アプリの起動時間',
+      plan: '各マシンに子セッションを作ってテストします',
+      testing: '起動時間を計測中…',
+      summary: 'Windows での起動時間が4倍に',
+      settled: '子セッション3件を完了にしました',
+      regression: '異常 1 件',
+      skip: '結果を表示',
+      replay: '起動テストを再生',
+      example:
+        '「リリース前に、Windows、macOS、Linux でアプリの起動時間を前のバージョンと比較して」',
+      link: 'エージェントの連携を見る',
+    },
+    team: {
+      link: 'セッションの共有方法',
+      title: '作業の続きはチームメンバーに',
+      body: '会話と作業ツリーを共有して、未コミットの変更も引き継げます',
+      session: 'スマホで会話を続ける',
+      diff: 'ターンごとの差分を確認し、行ごとにコメント',
+      preview: {
+        title: 'プレビューを一緒に確認',
+        body: '画面の要素を選び、コメントをエージェントに送信',
+        link: 'プレビューに注釈を付ける',
+      },
+      annotation: '先週の同じ期間を破線で重ねて',
+      permissions: {
+        title: '初期設定は非公開',
+        body: '閲覧か編集を選べます。同じ端末の他の会話も見える場合があります',
+        link: 'チームの権限',
       },
     },
-    orchestration: {
-      title: 'ひとつのエージェントが他のエージェントを動かす',
-      body: 'ひとつのチャットから複数のセッションを管理 — マシン、エージェント、リポジトリを横断して。',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'ja'),
-        label: 'エージェントから他セッションを操作する方法',
-      },
-      hubLabel: 'あなたのエージェント',
-      useCases: [
-        {
-          title: 'マルチプラットフォームのサブエージェント',
-          body: 'macOS・Linux・Windows 向けの並列テストをサブエージェントに実行させます。',
-        },
-        {
-          title: 'レビュー → 修正ループ',
-          body: 'あるエージェントがレビューし、別のエージェントが修正。チャットを離れずに反復できます。',
-        },
-        {
-          title: 'リポジトリ横断の修正',
-          body: '依存ライブラリに不具合があるときはサブセッションで修正し、マージを見届けて取り込めます。',
-        },
-      ],
-      sessions: [
-        { task: 'macOS でテスト', agentId: 'codex' },
-        { task: '依存関係を修正', agentId: 'claude-code' },
-        { task: '上流へ反映', agentId: 'gemini' },
-      ],
+    workflow: {
+      title: '作業が進んでいる間に',
+      previous: '前の機能',
+      next: '次の機能',
+      inspect: '画像を拡大',
+      dismiss: 'プレビューを閉じる',
+      worktrees: ['並行開発', 'タスクごとに作業ツリーを分け、レビュー時は共有'],
+      roles: ['レビュー担当を呼ぶ', '@reviewer でチームの基準に沿って確認'],
+      github: ['GitHub チェック', 'PR のチェックが失敗したら修正を依頼'],
+      inbox: ['Inbox', '進行中の作業と承認待ちの依頼をまとめて確認'],
+      genui: ['GenUI', 'エージェントが会話内に作ったスライダーで自動保存の間隔を調整'],
+      automation: ['Lody Automation', 'CI の失敗やマージの競合をエージェントが自動で修正'],
+      mobile: ['モバイルの動作確認', '会話の横で iOS や Android をシミュレート'],
+      schedule: ['レビューを予約', '毎朝、新しいコミットの確認を依頼'],
+      today: ['メモをタスクに', 'Today の項目をエージェントに依頼'],
+      mcp: ['ツール連携', 'MCP 経由で Linear と Sentry に接続'],
+      repositories: ['複数リポジトリの開発', 'ひとつの会話でフロントエンドと API を変更'],
+      switching: ['別のエージェントを試す', '会話の途中で切り替えたり、過去の発言から分岐'],
+      usage: ['チームの使用量', 'メンバー別、モデル別にトークン数を比較'],
     },
-    cli: {
-      title: 'ターミナルからあらゆるマシンを接続',
-      body: 'サーバー、クラウド VM、自宅のデスクトップで 1 行のインストーラーを実行するだけ。Node.js も同梱され、サインインすれば常時接続・自動更新され、スマホ・Web アプリ・スクリプト・CI からいつでも作業を依頼できます。',
-      prompt: '$',
-      lines: [
-        {
-          caption: 'リモートマシンで実行 — 一度サインインすれば常時接続',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: '手元の PC、スクリプト、または CI から',
-          cmd: 'lody session create --agent codex "auth の 500 エラーを修正"',
-        },
-        { cmd: 'lody session chat <id> "レート制限も確認して"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: 'ひとつのワークスペースで一緒にリリース',
-      body: 'セッションを共有できるため、意思決定がチームワークスペースに蓄積 — 同じ文脈のまま引き継いで指示を出せます',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'ja'),
-        label: 'セッションを引き継ぐ方法',
-      },
-      points: [
-        'チームメンバーのセッションを開いてそのまま会話を続けられます',
-        'マシンは共有をオンにするまで非公開のままです',
-      ],
-      features: [
-        {
-          id: 'usage',
-          title: 'メンバー別の利用量',
-          body: 'ワークスペース内のトークン数とコストをモデル別・メンバー別に可視化。',
-        },
-        {
-          id: 'pr',
-          title: 'PR・CI・マージ',
-          body: 'Pull Request の状態、チェック結果、議論、マージ操作をセッション内で完結。',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: 'スマホと Dynamic Island でリアルタイム確認',
-      body: 'アプリを開き直さずにエージェントの進捗確認と権限承認ができます',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt:
-        'iPhone の Dynamic Island 上の Lody：拒否・許可ボタン付きのエージェント権限プロンプト',
-    },
-    cta: {
-      slogan: 'あなたのエージェントを、どこからでも',
-      lead: 'デスクトップ、スマホ、ブラウザー。すべて同じワークスペース',
-      allPlatforms: 'すべてのプラットフォーム',
-      allPlatformsHref: localizeSitePath('/download', 'ja'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: '創業者と話す',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'macOS 版をダウンロード',
-        macIntel: 'Intel Mac',
-        win: 'Windows 版をダウンロード',
-        linux: 'Linux 版をダウンロード',
-        ios: 'App Store で入手',
-        android: 'Android APK をダウンロード',
-        browser: 'Web アプリを開く',
-      },
-    },
-    hero: {
-      eyebrow: 'チーム向け AI コーディングエージェントワークスペース',
-      prefix: 'スマホでもデスクトップでも、',
-      words: [],
-      suffix: 'AI コーディングエージェントをチームで並列実行',
-      lead: 'Git worktree 分離、共有セッション、リアルタイム差分レビュー、統一コントロールプレーン — Claude Code や Codex とチームが常に同期',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: 'その他のダウンロード',
-      otherDownloadsHref: localizeSitePath('/download', 'ja'),
-      labels: {
-        macArm: 'macOS 版をダウンロード',
-        macIntel: 'Intel Mac',
-        win: 'Windows 版をダウンロード',
-        linux: 'Linux 版をダウンロード',
-        ios: 'App Store で入手',
-        android: 'Android APK をダウンロード',
-        browser: 'Web アプリを開く',
-      },
+    pricing: 'プランを比較',
+    encryption:
+      'エンドツーエンド暗号化を有効にすると、承認済みの端末だけが会話とファイルを読み取れます',
+    copyCommand: 'コマンドをコピー',
+    copied: 'コマンドをコピーしました',
+    close: '今すぐ無料で始める',
+    download: 'ダウンロード',
+    allPlatforms: 'すべてのプラットフォーム',
+    labels: {
+      macArm: 'macOS 版をダウンロード',
+      macIntel: 'Intel Mac',
+      win: 'Windows 版をダウンロード',
+      linux: 'Linux 版をダウンロード',
+      ios: 'App Store',
+      android: 'Android APK',
+      browser: 'Web アプリを開く',
     },
   },
   ko: {
     skipToContent: '본문으로 건너뛰기',
-    subscriptions: {
-      title: '이미 보유한 구독을 그대로 사용하세요',
-      body: '이미 결제 중인 요금제로 내 머신에서 바로 실행할 수 있습니다',
-      note: 'API 키도 지원합니다',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: '내 구독' },
-        { id: 'codex', label: 'Codex', hint: '내 로그인' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…그리고 ACP를 지원하는 모든 코딩 에이전트',
-        body: 'Cursor, Gemini CLI, Cline, Goose, OpenCode, Qwen 등 Agent Client Protocol(ACP)을 지원한다면 무엇이든 Lody에 연결됩니다',
-        label: 'Agent Client Protocol을 통해 지원되는 코딩 에이전트',
+    title: ['코딩 에이전트를', '한 작업 공간에서'],
+    lead: '내 컴퓨터에서 에이전트를 실행하세요. 팀원이 어떤 기기에서든 진행 중인 세션을 이어받을 수 있어요',
+    source: 'GitHub에서 오픈 소스 클라이언트 보기',
+    acp: 'ACP 에이전트',
+    workspace:
+      'Lody에서 에이전트가 초안 자동 저장과 복원 테스트를 마치자 팀원이 저장 상태 표시를 제안합니다.',
+    agents: '기존 구독이나 API 키를 그대로 사용하세요',
+    billing: 'Lody는 토큰 요금에 수수료를 더하지 않습니다',
+    connect: '머신 연결',
+    devices: {
+      alt: '연결된 기기 4대 중 CPU 사용률이 6%인 Mac mini 선택',
+      title: '팀의 유휴 컴퓨터를 활용하세요',
+      body: 'CPU와 메모리 사용량, 남은 디스크 공간을 확인하고 터미널이나 CI에서 Lody CLI로 각 기기의 에이전트를 제어하세요',
+      link: '종단 간 암호화 알아보기',
+    },
+    delegation: {
+      title: '한 에이전트에게 작업 분배 맡기기',
+      body: 'Lody MCP로 각 기기에 하위 세션을 만들고 상위 세션에서 결과를 모아 보세요. 에이전트가 하위 세션을 완료 처리하거나 보관할 수 있어요',
+      related: '관련 세션',
+      task: '앱 실행 시간',
+      plan: '각 기기에 하위 세션을 하나씩 열어 테스트할게요',
+      testing: '실행 시간 측정 중…',
+      summary: 'Windows에서 실행 시간이 4배로 증가',
+      settled: '하위 세션 3개 완료 처리',
+      regression: '이상 1건',
+      skip: '보고서 보기',
+      replay: '실행 테스트 다시 보기',
+      example: '“출시 전에 Windows, macOS, Linux에서 앱 실행 시간을 이전 버전과 비교해 줘”',
+      link: '에이전트 협업 방식 보기',
+    },
+    team: {
+      link: '세션 공유 방법 보기',
+      title: '팀원이 하던 작업을 그대로 이어 가세요',
+      body: '대화와 작업 트리를 공유해 커밋 전 변경 사항까지 이어받으세요',
+      session: '휴대폰에서 대화 이어 가기',
+      diff: '턴마다 변경 사항을 보고 코드 줄에 댓글을 남기세요',
+      preview: {
+        title: '실시간 미리보기 함께 확인하기',
+        body: '화면 요소를 선택해 에이전트에게 의견을 보내세요',
+        link: '미리보기에 주석 달기',
+      },
+      annotation: '지난주 같은 기간을 점선으로 표시해 줘',
+      permissions: {
+        title: '기본은 비공개',
+        body: '읽기 전용 또는 편집 권한을 선택하세요. 같은 기기의 다른 세션도 보일 수 있습니다',
+        link: '팀 권한 알아보기',
       },
     },
-    orchestration: {
-      title: '하나의 에이전트가 다른 에이전트를 지휘합니다',
-      body: '하나의 채팅에서 여러 세션을 관리하세요 — 머신, 에이전트, 리포지토리를 넘나들며.',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'ko'),
-        label: '하나의 에이전트가 다른 세션을 실행하는 방법',
-      },
-      hubLabel: '내 에이전트',
-      useCases: [
-        {
-          title: '멀티 플랫폼 서브 에이전트',
-          body: '서브 에이전트를 띄워 macOS, Linux, Windows에서 병렬로 테스트합니다.',
-        },
-        {
-          title: '리뷰 → 수정 루프',
-          body: '한 에이전트가 리뷰하고 다른 에이전트가 수정합니다. 채팅을 떠나지 않고 반복하세요.',
-        },
-        {
-          title: '크로스 리포지토리 수정',
-          body: '의존성 패키지가 깨졌나요? 서브 세션에서 고치고 반영을 확인한 뒤 다시 가져오세요.',
-        },
-      ],
-      sessions: [
-        { task: 'macOS에서 테스트', agentId: 'codex' },
-        { task: '의존성 수정', agentId: 'claude-code' },
-        { task: '업스트림 반영', agentId: 'gemini' },
-      ],
+    workflow: {
+      title: '에이전트가 일하는 동안',
+      previous: '이전 기능',
+      next: '다음 기능',
+      inspect: '스크린샷 확대',
+      dismiss: '미리보기 닫기',
+      worktrees: ['병렬 개발', '작업별로 트리를 나누고 검토할 때는 공유하세요'],
+      roles: ['리뷰어 호출', '@reviewer로 팀 기준에 따라 코드를 검토하세요'],
+      github: ['GitHub 검사', 'PR 검사가 실패하면 에이전트에게 수정을 맡기세요'],
+      inbox: ['Inbox', '진행 중인 작업과 승인이 필요한 요청을 한눈에 확인하세요'],
+      genui: ['GenUI', '에이전트가 대화에 만든 슬라이더로 자동 저장 간격을 조정하세요'],
+      automation: ['Lody Automation', 'CI 검사 실패와 병합 충돌을 에이전트가 자동으로 해결합니다'],
+      mobile: ['모바일 테스트', '대화 옆에서 iOS와 Android 앱을 테스트하세요'],
+      schedule: ['검토 예약', '매일 아침 새 커밋 검토를 맡기세요'],
+      today: ['메모를 작업으로', 'Today에서 할 일을 골라 에이전트에게 맡기세요'],
+      mcp: ['도구 연결', 'MCP로 Linear와 Sentry를 연결하세요'],
+      repositories: ['여러 저장소에서 개발', '한 세션에서 프런트엔드와 API를 수정하세요'],
+      switching: ['다른 에이전트 사용', '대화 도중 전환하거나 이전 턴에서 분기하세요'],
+      usage: ['팀 사용량', '멤버와 모델별 토큰 사용량을 비교하세요'],
     },
-    cli: {
-      title: '터미널에서 어떤 머신이든 연결하세요',
-      body: '서버, 클라우드 VM 또는 집 데스크톱에서 한 줄 설치 명령을 실행하세요. Node.js가 함께 설치되고, 한 번 로그인하면 연결과 업데이트가 유지되어 휴대폰, 웹 앱, 스크립트, CI에서 작업을 맡길 수 있습니다.',
-      prompt: '$',
-      lines: [
-        {
-          caption: '원격 머신에서 실행 — 한 번 로그인하면 연결 유지',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: '노트북, 스크립트 또는 CI에서',
-          cmd: 'lody session create --agent codex "auth 500 오류 수정"',
-        },
-        { cmd: 'lody session chat <id> "요청 제한도 함께 확인해 줘"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
-      ],
-    },
-    power: {
-      title: '하나의 워크스페이스에서 함께 배포하세요',
-      body: '세션이 공유되므로 모든 의사결정이 팀 워크스페이스에 남습니다 — 같은 맥락에서 바로 인수인계하고 방향을 조정하세요',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'ko'),
-        label: '세션 인수인계 방법',
-      },
-      points: [
-        '동료의 세션을 열어 바로 대화를 이어가세요',
-        '머신은 직접 공유하기 전까지 비공개로 유지됩니다',
-      ],
-      features: [
-        {
-          id: 'usage',
-          title: '멤버별 사용량',
-          body: '워크스페이스의 모델별·멤버별 토큰 및 비용 분석.',
-        },
-        {
-          id: 'pr',
-          title: 'PR · CI · 병합',
-          body: '세션 안에서 Pull Request 상태, 체크, 대화 및 병합을 바로 처리합니다.',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: '모바일과 Dynamic Island에서 실시간 확인',
-      body: '앱을 다시 열지 않고도 에이전트 진행 상황과 권한 요청을 처리하세요',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt: 'iPhone Dynamic Island의 Lody: 거부 및 허용 버튼이 있는 에이전트 권한 프롬프트',
-    },
-    cta: {
-      slogan: '내 에이전트, 어디서나',
-      lead: '데스크톱, 모바일, 브라우저. 모두 하나의 워크스페이스',
-      allPlatforms: '모든 플랫폼',
-      allPlatformsHref: localizeSitePath('/download', 'ko'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: '창업자와 통화 예약',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'macOS용 다운로드',
-        macIntel: 'Intel Mac',
-        win: 'Windows용 다운로드',
-        linux: 'Linux용 다운로드',
-        ios: 'App Store에서 받기',
-        android: 'Android APK 다운로드',
-        browser: '웹 앱 열기',
-      },
-    },
-    hero: {
-      eyebrow: '팀용 AI 코딩 에이전트 워크스페이스',
-      prefix: '모바일과 데스크톱에서',
-      words: [],
-      suffix: '팀과 함께 AI 코딩 에이전트를 병렬 실행하세요',
-      lead: '격리된 Git 워크트리, 공유 세션, 실시간 Diff 리뷰, 하나의 컨트롤 플레인 — Claude Code·Codex와 팀이 늘 동기화됩니다',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: '다른 다운로드 옵션',
-      otherDownloadsHref: localizeSitePath('/download', 'ko'),
-      labels: {
-        macArm: 'macOS용 다운로드',
-        macIntel: 'Intel Mac',
-        win: 'Windows용 다운로드',
-        linux: 'Linux용 다운로드',
-        ios: 'App Store에서 받기',
-        android: 'Android APK 다운로드',
-        browser: '웹 앱 열기',
-      },
+    pricing: '요금제 비교',
+    encryption: '종단 간 암호화를 켜면 승인한 기기에서만 대화와 파일을 읽을 수 있습니다',
+    copyCommand: '명령 복사',
+    copied: '명령을 복사했습니다',
+    close: '지금 무료로 시작하세요',
+    download: 'Lody 다운로드',
+    allPlatforms: '모든 플랫폼',
+    labels: {
+      macArm: 'macOS용 다운로드',
+      macIntel: 'Intel Mac',
+      win: 'Windows용 다운로드',
+      linux: 'Linux용 다운로드',
+      ios: 'App Store에서 받기',
+      android: 'Android APK',
+      browser: '웹 앱 열기',
     },
   },
   es: {
     skipToContent: 'Ir al contenido principal',
-    subscriptions: {
-      title: 'Usa las suscripciones que ya tienes',
-      body: 'Ejecútalos en tus propias máquinas con el plan que ya pagas',
-      note: 'También funcionan claves API',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: 'Tu suscripción' },
-        { id: 'codex', label: 'Codex', hint: 'Tu inicio de sesión' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…y cualquier agente de programación compatible con ACP',
-        body: 'Cursor, Gemini CLI, Cline, Goose, OpenCode, Qwen y más. Si implementa el Agent Client Protocol, se conecta con Lody',
-        label: 'Agentes de programación compatibles mediante el Agent Client Protocol',
+    title: ['Un solo espacio', 'para tus agentes de código'],
+    lead: 'Ejecuta agentes en tus equipos y pasa la sesión en curso a un compañero para que la continúe desde cualquier dispositivo',
+    source: 'Cliente de código abierto en GitHub',
+    acp: 'agentes ACP',
+    workspace:
+      'En Lody, un agente añade el guardado automático y prueba la recuperación de borradores. Una compañera pide un indicador de guardado.',
+    agents: 'Usa tu suscripción o tu clave de API',
+    billing: 'Lody no añade recargos al precio de los tokens',
+    connect: 'Conectar equipo',
+    devices: {
+      alt: 'Cuatro equipos conectados. Se ha elegido el Mac mini con un uso de CPU del 6 %',
+      title: 'Aprovecha los equipos libres',
+      body: 'Consulta el uso de CPU y memoria y el espacio libre en disco. Con Lody CLI puedes dirigir agentes en cada equipo desde la terminal o tu CI',
+      link: 'Cómo funciona el cifrado de extremo a extremo',
+    },
+    delegation: {
+      title: 'Delega la coordinación en un agente',
+      body: 'Con Lody MCP, tu agente abre conversaciones secundarias en otros equipos, reúne los resultados en la principal y puede cerrar o archivar las tareas',
+      related: 'Sesiones relacionadas',
+      task: 'Tiempo de arranque',
+      plan: 'Abriré una conversación secundaria en cada equipo',
+      testing: 'Midiendo el arranque…',
+      summary: 'En Windows tarda 4 veces más',
+      settled: '3 conversaciones completadas',
+      regression: '1 regresión',
+      skip: 'Ver el informe',
+      replay: 'Repetir la prueba de arranque',
+      example:
+        '«Compara el tiempo de arranque de la app con la versión anterior en Windows, macOS y Linux»',
+      link: 'Ver cómo colaboran los agentes',
+    },
+    team: {
+      link: 'Cómo compartir una sesión',
+      title: 'Retoma el trabajo de un compañero',
+      body: 'Retoma la sesión con el chat y los cambios sin confirmar en el mismo árbol de trabajo',
+      session: 'Sigue desde el móvil',
+      diff: 'Revisa los cambios de cada turno y comenta cualquier línea',
+      preview: {
+        title: 'Revisad juntos la vista previa',
+        body: 'Selecciona un elemento y envía tu comentario al agente',
+        link: 'Anotar la vista previa',
+      },
+      annotation: 'Añade la semana pasada con una línea discontinua',
+      permissions: {
+        title: 'Privado por defecto',
+        body: 'Elige lectura o edición. También podrían verse otras sesiones del mismo equipo',
+        link: 'Permisos del equipo',
       },
     },
-    orchestration: {
-      title: 'Un agente puede dirigir a los demás',
-      body: 'Gestiona varias sesiones desde un solo chat: entre máquinas, agentes y repositorios.',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'es'),
-        label: 'Cómo un agente coordina a los demás',
-      },
-      hubLabel: 'Tu agente',
-      useCases: [
-        {
-          title: 'Subagentes multiplataforma',
-          body: 'Lanza subagentes para probar en macOS, Linux y Windows en paralelo.',
-        },
-        {
-          title: 'Ciclo revisión → corrección',
-          body: 'Un agente revisa y otro corrige; itera sin salir del chat.',
-        },
-        {
-          title: 'Correcciones entre repositorios',
-          body: '¿Falló una dependencia? Corrígela en una subsesión, comprueba que se integre y vuelve a tu flujo sin salir de este chat.',
-        },
+    workflow: {
+      title: 'Mientras trabajan tus agentes',
+      previous: 'Funciones anteriores',
+      next: 'Funciones siguientes',
+      inspect: 'Ampliar captura',
+      dismiss: 'Cerrar vista previa',
+      worktrees: [
+        'Trabajo en paralelo',
+        'Separa los árboles de trabajo o comparte uno para revisar',
       ],
-      sessions: [
-        { task: 'Probar en macOS', agentId: 'codex' },
-        { task: 'Corregir la dependencia', agentId: 'claude-code' },
-        { task: 'Integrar en upstream', agentId: 'gemini' },
+      roles: ['Llama a un revisor', 'Usa @reviewer para aplicar las reglas del equipo'],
+      github: ['Controles de GitHub', 'Pide al agente que corrija los fallos del PR'],
+      inbox: ['Inbox', 'Consulta las tareas en curso y las solicitudes de aprobación'],
+      genui: [
+        'GenUI',
+        'Ajusta el intervalo de guardado con un control que el agente crea en el chat',
       ],
-    },
-    cli: {
-      title: 'Conecta cualquier máquina desde la terminal',
-      body: 'Ejecuta el instalador de una línea en un servidor, una VM en la nube o tu equipo de casa. Incluye su propio Node.js, inicia sesión en la máquina y la mantiene conectada y actualizada para recibir tareas desde tu teléfono, la app web, un script o CI.',
-      prompt: '$',
-      lines: [
-        {
-          caption: 'En la máquina remota: inicia sesión una vez y queda conectada',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: 'Desde tu portátil, un script o CI',
-          cmd: 'lody session create --agent codex "Corrige los errores 500 de auth"',
-        },
-        { cmd: 'lody session chat <id> "Revisa también los límites de tasa"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
+      automation: [
+        'Lody Automation',
+        'Deja que el agente corrija fallos de CI y resuelva conflictos de fusión',
       ],
-    },
-    power: {
-      title: 'Publica en equipo desde un solo espacio',
-      body: 'Las sesiones se comparten para que las decisiones permanezcan en el espacio del equipo: cede el control y continúa desde el mismo contexto',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'es'),
-        label: 'Cómo traspasar una sesión',
-      },
-      points: [
-        'Abre la sesión de cualquier compañero y sigue conversando',
-        'Tus máquinas son privadas hasta que decidas compartirlas',
+      mobile: ['Pruebas móviles', 'Prueba iOS o Android junto al chat'],
+      schedule: ['Revisiones programadas', 'Encarga la revisión de cambios cada mañana'],
+      today: ['De notas a tareas', 'Asigna al agente una tarea de Today'],
+      mcp: ['Conecta tus herramientas', 'Conecta Linear y Sentry por MCP'],
+      repositories: ['Varios repositorios', 'Edita el frontend y la API en una sesión'],
+      switching: [
+        'Prueba otro agente',
+        'Cambia de agente o bifurca el chat desde un turno anterior',
       ],
-      features: [
-        {
-          id: 'usage',
-          title: 'Uso por miembro',
-          body: 'Desglose de tokens y costes por modelo y miembro dentro del espacio de trabajo.',
-        },
-        {
-          id: 'pr',
-          title: 'PR, CI y fusión',
-          body: 'Estado del pull request, comprobaciones, conversación y fusión dentro de la sesión.',
-        },
-      ],
+      usage: ['Consumo del equipo', 'Compara los tokens por persona y modelo'],
     },
-    mobileDeep: {
-      title: 'Control en vivo desde móvil y Dynamic Island',
-      body: 'Sigue el progreso del agente y aprueba permisos sin volver a abrir la app',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt:
-        'Lody en la Dynamic Island del iPhone: solicitud de permiso del agente con Denegar y Permitir',
-    },
-    cta: {
-      slogan: 'Tus agentes. En todas partes',
-      lead: 'Escritorio, móvil y navegador. El mismo espacio de trabajo',
-      allPlatforms: 'Todas las plataformas',
-      allPlatformsHref: localizeSitePath('/download', 'es'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: 'Hablar con un fundador',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'Descargar para macOS',
-        macIntel: 'Mac Intel',
-        win: 'Descargar para Windows',
-        linux: 'Descargar para Linux',
-        ios: 'Descargar en el App Store',
-        android: 'Descargar APK de Android',
-        browser: 'Abrir app web',
-      },
-    },
-    hero: {
-      eyebrow: 'Espacio de trabajo para agentes de código IA',
-      prefix: 'Ejecuta y comparte agentes de código IA en paralelo en móvil y escritorio',
-      words: [],
-      suffix: '',
-      lead: 'Git worktrees aislados, sesiones compartidas, diffs en vivo y un único plano de control para sincronizar a tu equipo con Claude Code y Codex',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: 'Otras opciones de descarga',
-      otherDownloadsHref: localizeSitePath('/download', 'es'),
-      labels: {
-        macArm: 'Descargar para macOS',
-        macIntel: 'Mac Intel',
-        win: 'Descargar para Windows',
-        linux: 'Descargar para Linux',
-        ios: 'Descargar en el App Store',
-        android: 'Descargar APK de Android',
-        browser: 'Abrir app web',
-      },
+    pricing: 'Comparar planes',
+    encryption:
+      'Con el cifrado de extremo a extremo, solo los dispositivos autorizados pueden leer chats y archivos',
+    copyCommand: 'Copiar comando',
+    copied: 'Comando copiado',
+    close: 'Empieza gratis',
+    download: 'Descargar Lody',
+    allPlatforms: 'Todas las plataformas',
+    labels: {
+      macArm: 'Descargar para macOS',
+      macIntel: 'Mac Intel',
+      win: 'Descargar para Windows',
+      linux: 'Descargar para Linux',
+      ios: 'App Store',
+      android: 'Android APK',
+      browser: 'Abrir app web',
     },
   },
   fr: {
     skipToContent: 'Aller au contenu principal',
-    subscriptions: {
-      title: 'Utilisez vos abonnements existants',
-      body: 'Exécutez-les sur vos machines avec les offres que vous payez déjà',
-      note: 'Les clés API fonctionnent aussi',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: 'Votre abonnement' },
-        { id: 'codex', label: 'Codex', hint: 'Votre connexion' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…et tout agent de code compatible ACP',
-        body: 'Cursor, Gemini CLI, Cline, Goose, OpenCode, Qwen et bien plus. Tout outil qui parle Agent Client Protocol se branche à Lody',
-        label: 'Agents de code pris en charge via le protocole Agent Client Protocol',
+    title: ['Un seul espace', 'pour vos agents de code'],
+    lead: 'Lancez vos agents sur vos machines et passez le relais à un collègue en pleine session, sur n’importe quel appareil',
+    source: 'Client open source sur GitHub',
+    acp: 'agents ACP',
+    workspace:
+      'Dans Lody, l’agent ajoute la sauvegarde automatique des brouillons et teste leur restauration. Une collègue propose un indicateur de sauvegarde.',
+    agents: 'Utilisez votre abonnement ou votre clé API',
+    billing: 'Lody ne majore pas le prix des tokens',
+    connect: 'Connecter une machine',
+    devices: {
+      alt: 'Quatre machines connectées. Le Mac mini sélectionné utilise 6 % de son processeur',
+      title: 'Profitez des machines disponibles',
+      body: 'Vérifiez la charge CPU, la mémoire et l’espace disque libre. Pilotez les agents de chaque machine via Lody CLI depuis le terminal ou votre CI',
+      link: 'Le chiffrement de bout en bout',
+    },
+    delegation: {
+      title: 'Confiez la coordination à un agent',
+      body: 'Avec Lody MCP, votre agent ouvre des sessions sur plusieurs machines, réunit les résultats dans la session parente, puis clôture ou archive les sessions filles',
+      related: 'Sessions associées',
+      task: 'Temps de démarrage',
+      plan: 'Je vais ouvrir une session fille sur chaque machine',
+      testing: 'Mesure du démarrage…',
+      summary: 'Temps de démarrage ×4 sur Windows',
+      settled: '3 sessions filles terminées',
+      regression: '1 régression',
+      skip: 'Voir le rapport',
+      replay: 'Revoir le test de démarrage',
+      example:
+        '« Compare le temps de démarrage de l’appli avec la version précédente sous Windows, macOS et Linux »',
+      link: 'Découvrir la collaboration entre agents',
+    },
+    team: {
+      link: 'Partager une session en équipe',
+      title: 'Passez le relais à votre équipe',
+      body: 'Reprenez la session avec la conversation et les changements non commités dans le même arbre de travail',
+      session: 'Continuez sur votre téléphone',
+      diff: 'Vérifiez chaque diff et commentez une ligne de code',
+      preview: {
+        title: 'Vérifiez ensemble l’aperçu en direct',
+        body: 'Sélectionnez un élément et envoyez votre remarque à l’agent',
+        link: 'Annoter un aperçu',
+      },
+      annotation: 'Ajoute la semaine dernière en pointillés',
+      permissions: {
+        title: 'Privé par défaut',
+        body: 'Choisissez la lecture ou la modification. D’autres sessions de la machine peuvent aussi être visibles',
+        link: 'Droits de l’équipe',
       },
     },
-    orchestration: {
-      title: 'Un agent peut piloter les autres',
-      body: 'Gérez plusieurs sessions depuis un seul fil — sur plusieurs machines, agents et dépôts.',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'fr'),
-        label: 'Comment un agent orchestre les autres',
-      },
-      hubLabel: 'Votre agent',
-      useCases: [
-        {
-          title: 'Sous-agents multiplateformes',
-          body: 'Lancez des sous-agents pour tester en parallèle sur macOS, Linux et Windows.',
-        },
-        {
-          title: 'Boucle revue → correction',
-          body: 'Un agent relit, un autre corrige ; itérez sans quitter la conversation.',
-        },
-        {
-          title: 'Correctifs multi-dépôts',
-          body: 'Une dépendance casse ? Corrigez-la dans une sous-session, suivez son intégration et rapatriez-la sans quitter ce fil.',
-        },
+    workflow: {
+      title: 'Pendant que vos agents travaillent',
+      previous: 'Fonctions précédentes',
+      next: 'Fonctions suivantes',
+      inspect: 'Agrandir la capture',
+      dismiss: 'Fermer l’aperçu',
+      worktrees: [
+        'Travail en parallèle',
+        'Isolez les tâches ou partagez un arbre de travail pour la revue',
       ],
-      sessions: [
-        { task: 'Tester sur macOS', agentId: 'codex' },
-        { task: 'Corriger la dépendance', agentId: 'claude-code' },
-        { task: 'Fusionner en amont', agentId: 'gemini' },
+      roles: ['Appelez un relecteur', 'Avec @reviewer, appliquez les critères de l’équipe'],
+      github: ['Vérifications GitHub', 'Demandez à l’agent de corriger les échecs de CI'],
+      inbox: ['Inbox', 'Retrouvez les tâches en cours et les demandes à approuver'],
+      genui: [
+        'GenUI',
+        'Réglez la fréquence des sauvegardes avec un curseur créé par l’agent dans le chat',
       ],
-    },
-    cli: {
-      title: 'Connectez toute machine depuis le terminal',
-      body: "Lancez l'installateur en une ligne sur un serveur, une VM cloud ou votre poste à la maison. Il embarque son propre Node.js, connecte la machine à votre compte et la garde connectée et à jour pour recevoir des tâches depuis votre téléphone, l'app web, un script ou la CI.",
-      prompt: '$',
-      lines: [
-        {
-          caption: 'Sur la machine distante — connectez-vous une fois, elle reste en ligne',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: 'Depuis votre portable, un script ou la CI',
-          cmd: 'lody session create --agent codex "Corriger les erreurs 500 d\'auth"',
-        },
-        { cmd: 'lody session chat <id> "Vérifie aussi les limites de débit"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
+      automation: [
+        'Lody Automation',
+        'Laissez l’agent corriger les échecs de CI et résoudre les conflits de fusion',
       ],
+      mobile: ['Tests mobiles', 'Testez iOS ou Android à côté du chat'],
+      schedule: ['Revues planifiées', 'Faites relire les commits chaque matin'],
+      today: ['Des notes aux tâches', 'Confiez une tâche de Today à un agent'],
+      mcp: ['Connectez vos outils', 'Reliez Linear et Sentry via MCP'],
+      repositories: ['Plusieurs dépôts', 'Modifiez le frontend et l’API dans une session'],
+      switching: ['Essayez un autre agent', 'Changez d’agent ou repartez d’un échange précédent'],
+      usage: ['Consommation de l’équipe', 'Comparez les tokens par membre et par modèle'],
     },
-    power: {
-      title: 'Livrez ensemble dans un seul espace',
-      body: "Les sessions sont partagées afin que les décisions restent dans l'espace d'équipe — passez le relais et reprenez le guidage avec le même contexte",
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'fr'),
-        label: 'Comment passer le relais sur une session',
-      },
-      points: [
-        "Ouvrez la session d'un coéquipier et poursuivez la discussion",
-        'Vos machines restent privées tant que vous ne les partagez pas',
-      ],
-      features: [
-        {
-          id: 'usage',
-          title: 'Consommation par membre',
-          body: "Répartition des tokens et des coûts par modèle et par membre sur l'espace.",
-        },
-        {
-          id: 'pr',
-          title: 'PR, CI et fusion',
-          body: 'Statut de pull request, vérifications, discussion et fusion directement dans la session.',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: 'Suivi en direct sur mobile et Dynamic Island',
-      body: "Suivez l'avancement des agents et validez les autorisations sans rouvrir l'app",
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt:
-        "Lody sur la Dynamic Island d'iPhone : demande d'autorisation d'agent avec Refuser et Autoriser",
-    },
-    cta: {
-      slogan: 'Vos agents. Partout',
-      lead: 'Ordinateur, téléphone, navigateur. Un seul espace de travail',
-      allPlatforms: 'Toutes les plateformes',
-      allPlatformsHref: localizeSitePath('/download', 'fr'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: 'Échanger avec un fondateur',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'Télécharger pour macOS',
-        macIntel: 'Mac Intel',
-        win: 'Télécharger pour Windows',
-        linux: 'Télécharger pour Linux',
-        ios: "Télécharger sur l'App Store",
-        android: "Télécharger l'APK Android",
-        browser: "Ouvrir l'app web",
-      },
-    },
-    hero: {
-      eyebrow: 'Espace d’équipe pour agents de code IA',
-      prefix: 'Exécutez et partagez vos agents de code IA en parallèle sur mobile et ordinateur',
-      words: [],
-      suffix: '',
-      lead: 'Worktrees Git isolés, sessions partagées, revue de diff en direct et plan de contrôle unique — synchronisez votre équipe avec Claude Code et Codex',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: 'Autres options de téléchargement',
-      otherDownloadsHref: localizeSitePath('/download', 'fr'),
-      labels: {
-        macArm: 'Télécharger pour macOS',
-        macIntel: 'Mac Intel',
-        win: 'Télécharger pour Windows',
-        linux: 'Télécharger pour Linux',
-        ios: "Télécharger sur l'App Store",
-        android: "Télécharger l'APK Android",
-        browser: "Ouvrir l'app web",
-      },
+    pricing: 'Comparer les offres',
+    encryption:
+      'Avec le chiffrement de bout en bout, seuls les appareils autorisés peuvent lire les conversations et les fichiers',
+    copyCommand: 'Copier la commande',
+    copied: 'Commande copiée',
+    close: 'Commencez gratuitement',
+    download: 'Télécharger',
+    allPlatforms: 'Toutes les plateformes',
+    labels: {
+      macArm: 'Télécharger pour macOS',
+      macIntel: 'Mac Intel',
+      win: 'Télécharger pour Windows',
+      linux: 'Télécharger pour Linux',
+      ios: 'App Store',
+      android: 'Android APK',
+      browser: "Ouvrir l'app web",
     },
   },
   ru: {
     skipToContent: 'Перейти к основному содержимому',
-    subscriptions: {
-      title: 'Используйте подписки, которые у вас уже есть',
-      body: 'Запускайте агентов на своих машинах по уже оплаченному тарифу',
-      note: 'API-ключи тоже поддерживаются',
-      providers: [
-        { id: 'claude-code', label: 'Claude Code', hint: 'Ваша подписка' },
-        { id: 'codex', label: 'Codex', hint: 'Ваш аккаунт' },
-        { id: 'grok', label: 'Grok', hint: 'Grok Build' },
-        { id: 'kimi', label: 'Kimi', hint: 'Kimi Code' },
-      ],
-      wall: {
-        title: '…и любой агент разработки с поддержкой ACP',
-        body: 'Cursor, Gemini CLI, Cline, Goose, OpenCode, Qwen и другие. Всё, что поддерживает Agent Client Protocol, подключается к Lody',
-        label: 'Агенты разработки, поддерживаемые через Agent Client Protocol',
+    title: ['Ваши ИИ-агенты', 'в одном пространстве'],
+    lead: 'Запускайте агентов на своих компьютерах и передавайте сеанс коллеге, даже если у него под рукой только телефон',
+    source: 'Открытый код клиента на GitHub',
+    acp: 'агенты ACP',
+    workspace:
+      'В Lody агент добавил автосохранение и проверил восстановление черновика. Коллега предлагает показывать статус сохранения.',
+    agents: 'Используйте свою подписку или API-ключ',
+    billing: 'Lody не делает наценку на токены',
+    connect: 'Подключить машину',
+    devices: {
+      alt: 'Из четырёх подключённых машин выбран Mac mini с загрузкой процессора 6 %',
+      title: 'Задействуйте свободные машины',
+      body: 'Проверьте загрузку процессора, память и место на диске. Управляйте агентами на подключённых машинах через Lody CLI из терминала или CI',
+      link: 'Как устроено сквозное шифрование',
+    },
+    delegation: {
+      title: 'Поручите координацию одному агенту',
+      body: 'С помощью Lody MCP агент создаёт дочерние чаты на разных машинах, собирает результаты в родительском чате и может завершить или архивировать дочерние чаты',
+      related: 'Связанные сессии',
+      task: 'Время запуска',
+      plan: 'Открою по дочернему чату на каждой машине',
+      testing: 'Замеряю время запуска…',
+      summary: 'В Windows запуск в 4 раза дольше',
+      settled: 'Завершены 3 дочерних чата',
+      regression: '1 регрессия',
+      skip: 'Перейти к отчёту',
+      replay: 'Повторить тест запуска',
+      example: '«Сравни время запуска приложения с прошлой версией в Windows, macOS и Linux»',
+      link: 'Как агенты работают вместе',
+    },
+    team: {
+      link: 'Как поделиться сессией',
+      title: 'Передайте работу коллеге',
+      body: 'Продолжайте сеанс с историей диалога и всеми изменениями в том же рабочем дереве',
+      session: 'Продолжайте с телефона',
+      diff: 'Проверяйте изменения за каждый ход и комментируйте строки',
+      preview: {
+        title: 'Проверьте страницу вместе',
+        body: 'Выберите элемент страницы и отправьте замечание агенту',
+        link: 'Как отметить элемент',
+      },
+      annotation: 'Покажи прошлую неделю пунктиром',
+      permissions: {
+        title: 'По умолчанию доступ только у вас',
+        body: 'Выберите чтение или правку. Другие сеансы на этой машине тоже могут стать видны команде',
+        link: 'Права команды',
       },
     },
-    orchestration: {
-      title: 'Один агент управляет остальными',
-      body: 'Управляйте множеством сессий из одного чата — на разных машинах, агентах и репозиториях.',
-      docsLink: {
-        href: localizeSitePath('/docs/session-orchestration', 'ru'),
-        label: 'Как один агент запускает другие сессии',
-      },
-      hubLabel: 'Ваш агент',
-      useCases: [
-        {
-          title: 'Мультиплатформенные субагенты',
-          body: 'Запускайте субагентов для параллельного тестирования на macOS, Linux и Windows.',
-        },
-        {
-          title: 'Цикл ревью → исправление',
-          body: 'Один агент проверяет, другой исправляет — итерируйте, не выходя из чата.',
-        },
-        {
-          title: 'Исправления в соседних репозиториях',
-          body: 'Сломалась зависимость? Исправьте её в подсессии, дождитесь слияния и подтяните изменения, оставаясь в этом чате.',
-        },
+    workflow: {
+      title: 'Пока агенты работают',
+      previous: 'Предыдущие функции',
+      next: 'Следующие функции',
+      inspect: 'Увеличить снимок',
+      dismiss: 'Закрыть просмотр',
+      worktrees: [
+        'Параллельная работа',
+        'У каждой задачи своё дерево, для ревью можно взять общее',
       ],
-      sessions: [
-        { task: 'Проверить на macOS', agentId: 'codex' },
-        { task: 'Починить зависимость', agentId: 'claude-code' },
-        { task: 'Слить в upstream', agentId: 'gemini' },
+      roles: ['Вызов ревьюера', 'Упомяните @reviewer для проверки по правилам команды'],
+      github: ['Проверки GitHub', 'Поручите агенту исправить ошибки CI в PR'],
+      inbox: ['Inbox', 'Следите за активными задачами и запросами на одобрение'],
+      genui: [
+        'GenUI',
+        'Настройте интервал автосохранения с помощью ползунка, который агент создаст в чате',
       ],
-    },
-    cli: {
-      title: 'Подключите любую машину из терминала',
-      body: 'Запустите установщик одной командой на сервере, в облачной ВМ или на домашнем ПК. Он приносит свой Node.js, выполняет вход и держит машину на связи и в актуальной версии — после этого ей можно ставить задачи с телефона, из веб-приложения, скрипта или CI.',
-      prompt: '$',
-      lines: [
-        {
-          caption: 'На удалённой машине — войдите один раз, связь сохраняется',
-          cmd: "curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable'",
-        },
-        {
-          caption: 'С ноутбука, из скрипта или CI',
-          cmd: 'lody session create --agent codex "Исправить ошибки 500 в auth"',
-        },
-        { cmd: 'lody session chat <id> "Проверь также лимиты запросов"' },
-        { cmd: 'lody session list' },
-        { cmd: 'lody session status <id>' },
+      automation: [
+        'Lody Automation',
+        'Доверьте агенту исправление ошибок CI и разрешение конфликтов слияния',
       ],
+      mobile: ['Мобильные тесты', 'Проверяйте iOS и Android рядом с чатом'],
+      schedule: ['Ревью по расписанию', 'Поручите агенту проверять коммиты каждое утро'],
+      today: ['От заметок к задачам', 'Передайте агенту задачу из Today'],
+      mcp: ['Подключение сервисов', 'Подключите Linear и Sentry через MCP'],
+      repositories: ['Несколько репозиториев', 'Меняйте интерфейс и API в одном сеансе'],
+      switching: ['Другой агент', 'Смените агента или создайте ветку с прошлого хода'],
+      usage: ['Расход токенов', 'Сравните расход по участникам и моделям'],
     },
-    power: {
-      title: 'Выпускайте релизы вместе в одном пространстве',
-      body: 'Сессии общие, поэтому все решения остаются в рабочем пространстве команды — передавайте задачи и направляйте агентов в едином контексте',
-      docsLink: {
-        href: localizeSitePath('/docs/session-handoff', 'ru'),
-        label: 'Как передать сессию коллеге',
-      },
-      points: [
-        'Откройте сессию любого коллеги и продолжите диалог',
-        'Машины остаются приватными, пока вы сами их не откроете команде',
-      ],
-      features: [
-        {
-          id: 'usage',
-          title: 'Расход по участникам',
-          body: 'Детализация токенов и затрат по моделям и участникам рабочего пространства.',
-        },
-        {
-          id: 'pr',
-          title: 'PR, CI и слияние',
-          body: 'Статус pull request, проверки, обсуждение и слияние прямо внутри сессии.',
-        },
-      ],
-    },
-    mobileDeep: {
-      title: 'Контроль с телефона и на Dynamic Island',
-      body: 'Прогресс агента и запросы разрешений без повторного открытия приложения',
-      mediaImage: '/landing/dynamic-island.png',
-      mediaAlt:
-        'Lody на Dynamic Island iPhone: запрос разрешения агента с кнопками «Запретить» и «Разрешить»',
-    },
-    cta: {
-      slogan: 'Ваши агенты. Повсюду',
-      lead: 'Компьютер, телефон, браузер. Одно рабочее пространство',
-      allPlatforms: 'Все платформы',
-      allPlatformsHref: localizeSitePath('/download', 'ru'),
-      github: 'GitHub',
-      githubHref: GITHUB_REPO_URL,
-      webAppHref: '/login',
-      bookCall: 'Созвониться с основателем',
-      bookCallHref: founderCallUrl('landing'),
-      labels: {
-        macArm: 'Скачать для macOS',
-        macIntel: 'Intel Mac',
-        win: 'Скачать для Windows',
-        linux: 'Скачать для Linux',
-        ios: 'Открыть в App Store',
-        android: 'Скачать Android APK',
-        browser: 'Открыть веб-приложение',
-      },
-    },
-    hero: {
-      eyebrow: 'Командное пространство для ИИ-агентов разработки',
-      prefix: 'Запускайте и делитесь ИИ-агентами для кода параллельно на телефоне и компьютере',
-      words: [],
-      suffix: '',
-      lead: 'Изолированные Git worktree, общие сессии, живой diff и единая панель управления — синхронизируйте команду с Claude Code и Codex',
-      secondary: 'GitHub',
-      secondaryHref: GITHUB_REPO_URL,
-      secondaryExternal: true,
-      webAppHref: '/login',
-      otherDownloads: 'Другие варианты загрузки',
-      otherDownloadsHref: localizeSitePath('/download', 'ru'),
-      labels: {
-        macArm: 'Скачать для macOS',
-        macIntel: 'Intel Mac',
-        win: 'Скачать для Windows',
-        linux: 'Скачать для Linux',
-        ios: 'Открыть в App Store',
-        android: 'Скачать Android APK',
-        browser: 'Открыть веб-приложение',
-      },
+    pricing: 'Сравнить тарифы',
+    encryption:
+      'При сквозном шифровании только одобренные устройства могут читать переписку и файлы',
+    copyCommand: 'Скопировать команду',
+    copied: 'Команда скопирована',
+    close: 'Начните бесплатно',
+    download: 'Скачать Lody',
+    allPlatforms: 'Все платформы',
+    labels: {
+      macArm: 'Скачать для macOS',
+      macIntel: 'Intel Mac',
+      win: 'Скачать для Windows',
+      linux: 'Скачать для Linux',
+      ios: 'App Store',
+      android: 'Android APK',
+      browser: 'В браузере',
     },
   },
 };

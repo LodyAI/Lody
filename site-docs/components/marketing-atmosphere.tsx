@@ -6,7 +6,7 @@
  * Fixed full-viewport fragment shader for price / download / changelog.
  * Math-driven “ordered chaos”: domain-warped FBM, caustic ridges, soft depth
  * bands. Follows site light/dark (`html.dark`) with the same deep/shallow water
- * split as the landing WebGL backdrop (no three.js).
+ * split. The landing page owns a separate, hero-only light effect.
  *
  * Cost: one full-screen triangle, dpr ≤ 1.5, low-power preference; pauses when
  * the tab is hidden; reduced-motion freezes time. CSS gradient fallback if

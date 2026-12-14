@@ -349,17 +349,6 @@ function PricingCard({
         <ArrowIcon />
       </SiteAnchor>
 
-      {plan.secondaryCta ? (
-        <SiteAnchor
-          className="pricing-card-secondary-cta"
-          href={plan.secondaryCta.href}
-          rel="noreferrer"
-          target="_blank"
-        >
-          {plan.secondaryCta.label}
-        </SiteAnchor>
-      ) : null}
-
       <ul className="pricing-card-features">
         {plan.features.map((feature) => {
           const key = typeof feature === 'string' ? feature : feature.label;

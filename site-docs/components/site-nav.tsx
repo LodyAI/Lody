@@ -1,5 +1,6 @@
 'use client';
 
+import { X_HANDLE, X_HREF, XIcon } from './x-mark';
 import { SiteAnchor } from '@site/components/site-anchor';
 import {
   localizeSitePath,
@@ -405,11 +406,11 @@ export function SiteNav({ locale }: SiteNavProps) {
         <div className="site-nav__inner">
           <SiteAnchor className="site-nav__brand" href={homeHref} onClick={routeLink(homeHref)}>
             <img
-              alt="Lody"
+              alt=""
               decoding="async"
               fetchPriority="high"
               height={24}
-              src="/_docs-assets/logo-96.png"
+              src="/landing/icon-transparent.png"
               width={24}
             />
             <span>Lody</span>
@@ -471,6 +472,15 @@ export function SiteNav({ locale }: SiteNavProps) {
               </details>
               <span aria-hidden="true" className="site-nav__divider site-nav__desktop" />
               <SiteAnchor
+                aria-label={`X @${X_HANDLE}`}
+                className="site-nav__link site-nav__social site-nav__desktop"
+                href={X_HREF}
+                rel="noreferrer"
+                target="_blank"
+              >
+                <XIcon />
+              </SiteAnchor>
+              <SiteAnchor
                 aria-label="Discord"
                 className="site-nav__link site-nav__social site-nav__desktop"
                 href={DISCORD_HREF}
@@ -508,6 +518,15 @@ export function SiteNav({ locale }: SiteNavProps) {
                           <GlobeIcon />
                           <span>{t.language}</span>
                         </span>
+                        <SiteAnchor
+                          aria-label={`X @${X_HANDLE}`}
+                          className="site-nav__menu-secondary site-nav__menu-social"
+                          href={X_HREF}
+                          rel="noreferrer"
+                          target="_blank"
+                        >
+                          <XIcon />
+                        </SiteAnchor>
                         <SiteAnchor
                           aria-label="Discord"
                           className="site-nav__menu-secondary site-nav__menu-social"

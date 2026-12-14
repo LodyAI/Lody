@@ -1,6 +1,6 @@
 import { Link as RouterLink, useLocation, useNavigate, useRouter } from '@tanstack/react-router';
 import { RootProvider } from 'fumadocs-ui/provider/tanstack';
-import { useEffect, type ComponentProps, type ReactNode } from 'react';
+import { lazy, useEffect, type ComponentProps, type ReactNode } from 'react';
 import { installSiteAnalyticsListeners } from '@site/lib/site-analytics';
 import {
   detectSiteLocaleFromPath,
@@ -20,8 +20,11 @@ import {
 } from '../lib/site-url.mjs';
 import { OptionalEnhancement } from './optional-enhancement';
 import { CookieConsentBanner } from './cookie-consent-banner';
-import { DocsSearchDialog } from './docs-search-dialog';
 import { MarketingAtmosphereHost } from './marketing-atmosphere';
+
+const DocsSearchDialog = lazy(() =>
+  import('./docs-search-dialog').then(({ DocsSearchDialog }) => ({ default: DocsSearchDialog }))
+);
 
 const locales = SITE_LOCALES.map((locale) => ({
   locale,
@@ -191,7 +194,7 @@ export function SiteRootProvider({ children }: { children: ReactNode }) {
     <RootProvider
       components={frameworkComponents}
       theme={{ defaultTheme: 'dark', disableTransitionOnChange: false }}
-      search={{ SearchDialog: DocsSearchDialog }}
+      search={{ SearchDialog: DocsSearchDialog, preload: false }}
       i18n={{
         locale,
         locales,

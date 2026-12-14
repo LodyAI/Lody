@@ -129,7 +129,7 @@
   color: hsl(var(--landing-ink, 0 0% 10%));
 }
 
-/* Icon-only social link (Discord). The svg fills with currentColor and inherits
+/* Icon-only social links. The svg fills with currentColor and inherits
    the muted/hover link colors above. */
 .site-nav__social svg {
   width: 1.3rem;
@@ -170,6 +170,12 @@
   transition:
     background 0.2s ease,
     color 0.2s ease;
+}
+
+@media (max-width: 880px) {
+  .site-nav__lang-trigger > span {
+    display: none;
+  }
 }
 
 .site-nav__lang-trigger:hover,
@@ -266,6 +272,7 @@
 }
 
 .site-nav__menu-langs-label {
+  margin-right: auto;
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;

@@ -1,15 +1,16 @@
-import { cn } from '@/lib/utils';
+import { useId, type CSSProperties } from 'react';
+import { ArrowUp, SquareDashedMousePointer, X } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { popup } from '@lody/ui/popup/popup.tokens.stylex';
-import { corner, text } from '@lody/ui/tokens/scales.stylex';
-import { themeFontWeight, themeSpace } from '../../style/theme-scale.stylex';
-import type { CSSProperties } from 'react';
-import { Send, X } from 'lucide-react';
-import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
-
 import { Button } from '@lody/ui/button';
+import { field } from '@lody/ui/field/field.tokens.stylex';
+import { popup } from '@lody/ui/popup/popup.tokens.stylex';
+import { Spinner } from '@lody/ui/spinner';
 import { Textarea } from '@lody/ui/textarea';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { corner, text } from '@lody/ui/tokens/scales.stylex';
+import { cn } from '@/lib/utils';
+import { themeSpace } from '../../style/theme-scale.stylex';
 
 export type VisualAnnotationDraftComposerProps = {
   targetLabel: string;
@@ -35,6 +36,9 @@ export function VisualAnnotationDraftComposer({
   style,
 }: VisualAnnotationDraftComposerProps) {
   const { t } = useTranslation();
+  const targetId = useId();
+  const commentLabel = t('sessions.preview.annotation.addComment', 'Add comment');
+  const sendLabel = t('sessions.preview.annotation.send', 'Send');
 
   return (
     <div
@@ -43,45 +47,47 @@ export function VisualAnnotationDraftComposer({
       style={style}
     >
       <div {...stylex.props(styles.header)}>
-        <div {...stylex.props(styles.headerText)}>
-          <div {...stylex.props(styles.title)}>
-            {t('sessions.preview.annotation.addComment', 'Add comment')}
-          </div>
-          <div {...stylex.props(styles.target)}>{targetLabel}</div>
-        </div>
+        <SquareDashedMousePointer size={14} aria-hidden />
+        <span id={targetId} title={targetLabel} {...stylex.props(styles.target)}>
+          {targetLabel}
+        </span>
         <Button
           type="button"
           variant="ghost"
           icon
-          height="calc(var(--spacing) * 6)"
-          width="calc(var(--spacing) * 6)"
+          size="mini"
           aria-label={t('common.cancel', 'Cancel')}
           onClick={onCancel}
         >
-          <X {...stylex.props(styles.icon)} />
+          <X size={14} aria-hidden />
         </Button>
       </div>
-      <Textarea
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder={t('sessions.preview.annotation.placeholder', 'Describe the change...')}
-        xstyle={styles.annotationTextarea}
-        resize="none"
-        autoFocus={autoFocus}
-      />
-      <div {...stylex.props(styles.footer)}>
+      <div {...stylex.props(styles.composer)}>
+        <Textarea
+          appearance="bare"
+          aria-label={commentLabel}
+          aria-describedby={targetId}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={commentLabel}
+          xstyle={styles.textarea}
+          resize="none"
+          rows={2}
+          autoFocus={autoFocus}
+        />
         <Button
           type="button"
+          shape="pill"
+          xstyle={styles.send}
+          variant="solid"
           size="small"
+          icon
+          aria-label={sendLabel}
+          title={sendLabel}
           disabled={!value.trim() || submitting}
           onClick={onSubmit}
         >
-          {submitting ? (
-            <Spinner {...stylex.props(styles.icon)} />
-          ) : (
-            <Send {...stylex.props(styles.icon)} />
-          )}
-          {t('sessions.preview.annotation.send', 'Send')}
+          {submitting ? <Spinner size="small" /> : <ArrowUp size={16} aria-hidden />}
         </Button>
       </div>
     </div>
@@ -89,42 +95,58 @@ export function VisualAnnotationDraftComposer({
 }
 
 const styles = stylex.create({
-  annotationTextarea: {
-    minHeight: 'calc(var(--spacing) * 20)',
-  },
   root: {
     pointerEvents: 'auto',
-    width: '280px',
+    display: 'flex',
+    flexDirection: 'column',
+    width: 280,
     maxWidth: 'calc(100% - 24px)',
+    maxHeight: 'calc(100% - 24px)',
+    overflowY: 'auto',
     borderRadius: popup.radius,
     cornerShape: corner.shape,
     backgroundColor: popup.background,
-    padding: themeSpace[3],
+    paddingBlock: themeSpace[2.5],
+    paddingInlineStart: themeSpace[3.5],
+    paddingInlineEnd: themeSpace[2.5],
     color: popup.label,
-    boxShadow: popup.shadow,
+    boxShadow: {
+      default: popup.shadow,
+      ':focus-within': `0 0 0 ${field.ringWidth} ${field.ring}, ${popup.shadow}`,
+    },
   },
   header: {
-    marginBottom: themeSpace[2],
     display: 'flex',
-    alignItems: 'flex-start',
-    gap: themeSpace[2],
-  },
-  headerText: { minWidth: 0, flex: '1 1 0%' },
-  title: {
-    fontSize: text.subheadlineSize,
-    lineHeight: text.subheadlineLeading,
-    fontWeight: themeFontWeight.semibold,
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: themeSpace[1.5],
+    color: colors.secondaryLabel,
   },
   target: {
+    flex: '1 1 0%',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
-    fontSize: text.captionSize,
-    lineHeight: text.captionLeading,
-    color: popup.hint,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
   },
-  icon: { width: themeSpace[3.5], height: themeSpace[3.5] },
-  footer: { marginTop: themeSpace[2], display: 'flex', justifyContent: 'flex-end' },
+  composer: {
+    marginTop: themeSpace[1.5],
+    display: 'flex',
+    minHeight: 28,
+    maxHeight: `calc(${text.bodyLeading} * 5 + 8px)`,
+    gap: themeSpace[2],
+  },
+  send: { alignSelf: 'flex-end' },
+  textarea: {
+    // The native two-row textarea still scrolls on browsers without field-sizing.
+    fieldSizing: 'content',
+    minHeight: `calc(${text.bodyLeading} + 8px)`,
+    paddingBlock: themeSpace[1],
+    fontSize: text.bodySize,
+    lineHeight: text.bodyLeading,
+    fontWeight: 400,
+  },
 });

@@ -1,6 +1,7 @@
 import { localizeSitePath, type DocsRouteData, type SiteLocale } from '@site/src/site-pages/shared';
 import { notFound } from '@tanstack/react-router';
 import { renderToString } from 'react-dom/server.edge';
+import { docsFaqForPath, faqJsonLd } from './docs-faq';
 import { docsSources } from './source';
 
 function slugFromSplat(splat: string | undefined): string[] | undefined {
@@ -22,10 +23,12 @@ export async function loadDocsRouteData(
   const page = source.getPage(slug);
   if (!page) throw notFound();
 
+  const path = docsPath(locale, slug);
   return {
     title: page.data.title,
     description: page.data.description,
-    path: docsPath(locale, slug),
+    path,
+    faqJsonLd: faqJsonLd(docsFaqForPath(path)),
     docPath: page.path,
     pageTree: await source.serializePageTree(source.getPageTree()),
     toc: page.data.toc.map((item) => ({

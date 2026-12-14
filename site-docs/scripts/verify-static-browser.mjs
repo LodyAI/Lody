@@ -391,18 +391,6 @@ async function faults() {
           'Healthy hydration must not replace mismatched server HTML'
         );
       });
-      if (urlPath === '/' || urlPath === '/zh') {
-        // The app preview renders real workspace components inside an
-        // OptionalEnhancement boundary, so an app-only hook it newly reaches
-        // blanks the stage without failing anything else on the page.
-        await run(`landing app preview mounts ${urlPath}`, async () => {
-          await page.locator('section.underwater-reveal').scrollIntoViewIfNeeded();
-          await page
-            .locator('.underwater-reveal__frame textarea')
-            .first()
-            .waitFor({ state: 'visible' });
-        });
-      }
     } finally {
       await context.close();
     }
@@ -631,6 +619,25 @@ async function navigation() {
           async () => {
             const page = await context.newPage();
             await page.goto(origin + (prefix || '/'));
+            await run(
+              'App screenshot is visible before scrolling without JS ' +
+                `${prefix || '/'} ${mobile ? 'mobile' : 'desktop'}`,
+              async () => {
+                const screenshot = page.locator('main section').first().getByRole('img');
+                await screenshot.waitFor({ state: 'visible' });
+                const visible = await screenshot.evaluate((image) => {
+                  const bounds = image.getBoundingClientRect();
+                  return {
+                    height: Math.min(bounds.bottom, innerHeight) - Math.max(bounds.top, 0),
+                    loaded: image.complete && image.naturalWidth > 0,
+                    portrait: image.naturalHeight > image.naturalWidth,
+                  };
+                });
+                assert.ok(visible.loaded, 'The screenshot should load without JavaScript');
+                assert.ok(visible.height > 0, 'Show the App in the first viewport');
+                assert.equal(visible.portrait, mobile, 'Use the App layout for this screen size');
+              }
+            );
             if (mobile) await page.locator('summary.site-nav__toggle').click();
             const nav = page.getByRole('navigation', {
               name: navName(prefix, mobile),

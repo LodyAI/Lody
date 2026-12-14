@@ -1,8 +1,7 @@
 import { SiteAnchor } from '@site/components/site-anchor';
-import { getMDXComponents } from '@site/components/mdx';
+import { ArticleContent, preloadArticle } from '@site/components/article-content';
 import { SiteFooter } from '@site/components/site-footer';
 import { SiteNav } from '@site/components/site-nav';
-import browserCollections from '@site/.source/browser';
 import { formatBlogDate, type BlogEntry, type BlogLocale } from '@site/lib/blog';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import type { ReactNode } from 'react';
@@ -136,62 +135,8 @@ function hasText(value: string | undefined): value is string {
   return value !== undefined && value.length > 0;
 }
 
-const blogContentLoaders: Record<
-  SiteLocale,
-  ReturnType<typeof browserCollections.blogEn.createClientLoader>
-> = {
-  en: browserCollections.blogEn.createClientLoader({
-    id: 'blogEn',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  zh: browserCollections.blogZh.createClientLoader({
-    id: 'blogZh',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  'zh-hant': browserCollections.blogZhHant.createClientLoader({
-    id: 'blogZhHant',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  ja: browserCollections.blogJa.createClientLoader({
-    id: 'blogJa',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  ko: browserCollections.blogKo.createClientLoader({
-    id: 'blogKo',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  es: browserCollections.blogEs.createClientLoader({
-    id: 'blogEs',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  fr: browserCollections.blogFr.createClientLoader({
-    id: 'blogFr',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-  ru: browserCollections.blogRu.createClientLoader({
-    id: 'blogRu',
-    component({ default: MDX }) {
-      return <MDX components={getMDXComponents()} />;
-    },
-  }),
-};
-
 export async function preloadBlogContent(locale: BlogLocale, docPath: string) {
-  await blogContentLoaders[locale].preload(docPath);
+  await preloadArticle('blog', locale, docPath);
 }
 
 function ArrowRightIcon() {
@@ -452,7 +397,9 @@ export function BlogPostPage({
           <BlogCover className="blog-article-cover" eager src={entry.image} />
         ) : null}
 
-        <div className="blog-prose">{blogContentLoaders[locale].useContent(entry.docPath)}</div>
+        <div className="blog-prose">
+          <ArticleContent collection="blog" locale={locale} docPath={entry.docPath} />
+        </div>
 
         {previous || next ? (
           <nav aria-label={text.adjacent} className="blog-adjacent">

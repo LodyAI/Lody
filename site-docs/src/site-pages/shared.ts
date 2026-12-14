@@ -111,6 +111,7 @@ export type DocsRouteData = {
   description?: string;
   path: string;
   docPath: string;
+  faqJsonLd?: Record<string, unknown>;
   pageTree: SerializedPageTree;
   toc: SerializedTocItem[];
   slug?: string[];

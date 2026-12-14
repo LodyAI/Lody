@@ -1,15 +1,13 @@
 import { SiteAnchor } from '@site/components/site-anchor';
-import { getMDXComponents } from '@site/components/mdx';
+import { ArticleContent, preloadArticle } from '@site/components/article-content';
 import { SiteFooter } from '@site/components/site-footer';
 import { SiteNav } from '@site/components/site-nav';
-import browserCollections from '@site/.source/browser';
 import {
   formatChangelogDate,
   type ChangelogEntry,
   type ChangelogLocale,
 } from '@site/lib/changelog';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
-import type { MDXComponents } from 'mdx/types';
 
 type ChangelogCopy = {
   eyebrow: string;
@@ -129,73 +127,8 @@ const copy: Record<SiteLocale, ChangelogCopy> = {
   },
 };
 
-// Changelog content owns its date + version via frontmatter (rendered in the rail), and
-// anchor links add docs-only `#` affordances that read as clutter here. Render headings as
-// plain elements so `.cl-prose` is the single source of typography.
-const changelogMdxComponents: MDXComponents = {
-  ...getMDXComponents(),
-  h1: (props) => <h2 {...props} />,
-  h2: (props) => <h2 {...props} />,
-  h3: (props) => <h3 {...props} />,
-  h4: (props) => <h4 {...props} />,
-};
-
-const changelogContentLoaders: Record<
-  SiteLocale,
-  ReturnType<typeof browserCollections.changelogEn.createClientLoader>
-> = {
-  en: browserCollections.changelogEn.createClientLoader({
-    id: 'changelogEn',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  zh: browserCollections.changelogZh.createClientLoader({
-    id: 'changelogZh',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  'zh-hant': browserCollections.changelogZhHant.createClientLoader({
-    id: 'changelogZhHant',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  ja: browserCollections.changelogJa.createClientLoader({
-    id: 'changelogJa',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  ko: browserCollections.changelogKo.createClientLoader({
-    id: 'changelogKo',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  es: browserCollections.changelogEs.createClientLoader({
-    id: 'changelogEs',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  fr: browserCollections.changelogFr.createClientLoader({
-    id: 'changelogFr',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-  ru: browserCollections.changelogRu.createClientLoader({
-    id: 'changelogRu',
-    component({ default: MDX }) {
-      return <MDX components={changelogMdxComponents} />;
-    },
-  }),
-};
-
 export async function preloadChangelogContent(locale: ChangelogLocale, docPath: string) {
-  await changelogContentLoaders[locale].preload(docPath);
+  await preloadArticle('changelog', locale, docPath);
 }
 
 export async function preloadChangelogContents(locale: ChangelogLocale, docPaths: string[]) {
@@ -293,7 +226,11 @@ export function ChangelogIndexPage({
                 </div>
                 <div className="cl-body">
                   <div className="cl-prose">
-                    {changelogContentLoaders[locale].useContent(entry.docPath)}
+                    <ArticleContent
+                      collection="changelog"
+                      locale={locale}
+                      docPath={entry.docPath}
+                    />
                   </div>
                   <SiteAnchor className="cl-permalink" href={entry.url}>
                     {t.permalink}
@@ -342,7 +279,9 @@ export function ChangelogDetailPage({
           {entry.description ? <p className="cl-detail-lead">{entry.description}</p> : null}
         </header>
 
-        <div className="cl-prose">{changelogContentLoaders[locale].useContent(entry.docPath)}</div>
+        <div className="cl-prose">
+          <ArticleContent collection="changelog" locale={locale} docPath={entry.docPath} />
+        </div>
 
         {newer || older ? (
           <nav className="cl-pager">

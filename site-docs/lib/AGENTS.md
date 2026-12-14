@@ -15,9 +15,10 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   for a URL already identified as a page.
 - `metadata.ts` creates canonical, alternate/hreflang, Open Graph, Twitter, robots, and
   article metadata records for TanStack `head()`.
-- `docs-faq.ts` emits FAQPage JSON-LD through `pageHead`.
-- `after-first-paint.ts` schedules post-`load` idle work so the landing hero H1
-  can become LCP without WebGL, rotating copy, or below-fold preview chunks.
+- `docs.server.ts` reads `docs-faq.ts` at build time. Pass only the current
+  article’s FAQPage JSON-LD to `pageHead`.
+- `after-first-paint.ts` schedules post-`load` idle work including the optional
+  homepage promotion. Keep the hero screenshot in the initial HTML.
 - `module-preload.ts` is the HTML-only `modulepreload` allowlist. JS hosts keep
   extracted route CSS so client nav to `/price` or legal is not unstyled.
 - `nightly-downloads.ts` validates the complete Nightly installer manifest. The

@@ -1,4 +1,3 @@
-import { founderCallUrl } from '@site/lib/founder-call';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 
 export type PlanId = 'free' | 'plus' | 'enterprise';
@@ -19,8 +18,6 @@ export type PricingPlan = {
   featured?: boolean;
   cta: string;
   href: string;
-  /** Optional low-key link under the primary CTA (e.g. book a founder call). */
-  secondaryCta?: { label: string; href: string };
   tone: PlanTone;
   features: readonly PlanFeature[];
 };
@@ -161,7 +158,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: 'For organizations with contracts, governance, and deployment requirements.',
         cta: 'Contact us',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Book a founder call', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Custom contracts and invoicing',
@@ -375,7 +371,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '为有合同、治理、安全审查和部署需求的组织设计。',
         cta: '联系我们',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '和创始人聊聊', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '定制合同与发票',
@@ -568,7 +563,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '為需要客製合約、治理規範與部署支援的組織設計。',
         cta: '聯絡我們',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '與創辦人聊聊', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '客製合約與發票開立',
@@ -767,7 +761,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '個別契約、ガバナンス、セキュリティ審査、導入支援が必要な組織向け。',
         cta: 'お問い合わせ',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '創業者と話す', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '個別契約・請求書払い',
@@ -973,7 +966,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: '맞춤 계약, 거버넌스, 보안 검토 및 배포 요건이 있는 조직을 위한 요금제.',
         cta: '문의하기',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: '창업자와 통화 예약', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           '맞춤 계약 및 세금계산서/인보이스',
@@ -1174,7 +1166,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         description: 'Para organizaciones con requisitos de contratos, gobierno y despliegue.',
         cta: 'Contáctanos',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Hablar con un fundador', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Contratos y facturación a medida',
@@ -1408,7 +1399,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Pour les organisations ayant des exigences de contrat, gouvernance et déploiement.',
         cta: 'Nous contacter',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Échanger avec un fondateur', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Contrats et facturation sur mesure',
@@ -1634,7 +1624,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Для организаций с требованиями к договорам, управлению доступом и развёртыванию.',
         cta: 'Связаться с нами',
         href: 'mailto:sales@lody.ai',
-        secondaryCta: { label: 'Созвониться с основателем', href: founderCallUrl('pricing') },
         tone: 'deep',
         features: [
           'Индивидуальные договоры и счета',

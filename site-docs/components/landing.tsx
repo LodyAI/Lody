@@ -1,40 +1,518 @@
+import {
+  ArrowRight,
+  Check,
+  CircleCheck,
+  CornerDownLeft,
+  GitBranch,
+  GitPullRequest,
+  LockKeyhole,
+  MessagesSquare,
+  MousePointer2,
+  RotateCcw,
+  SkipForward,
+  TriangleAlert,
+  Users,
+} from 'lucide-react';
+import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
 import { SiteAnchor } from '@site/components/site-anchor';
-import type { SiteLocale } from '@site/src/site-pages/shared';
-import { LANDING_COPY } from './landing-copy';
+import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
+import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
+import { LandingDownloads } from './landing-hero-download';
+import { CopyCommand, FeatureRail } from './landing-interactions';
+import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
 import { LandingPromoBanner } from './promo-banner';
 import { SiteFooter } from './site-footer';
 import { SiteNav } from './site-nav';
-import { UnderwaterExperience } from './underwater-experience';
 
-export type LandingLocale = SiteLocale;
+type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
-export function LandingPage({ locale }: { locale: LandingLocale }) {
-  const t = LANDING_COPY[locale];
+function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
+  const desktop = `/landing/workspace-${language}`;
+  return (
+    <div className="landing-workspace">
+      <div className="landing-window">
+        <picture>
+          <source
+            media="(max-width: 620px)"
+            srcSet={`/landing/phone-${language}.webp`}
+            width={402}
+            height={874}
+          />
+          <img
+            src={`${desktop}.webp`}
+            srcSet={`${desktop}.webp 1260w, ${desktop}@2x.webp 2520w`}
+            sizes="(min-width: 1340px) 1116px, (min-width: 1024px) calc(85vw - 18px), calc(92vw - 18px)"
+            width={1260}
+            height={844}
+            fetchPriority="high"
+            alt={copy.workspace}
+          />
+        </picture>
+      </div>
+      <span
+        className="landing-handset"
+        aria-hidden="true"
+        style={{ '--handset-screen': `url("/landing/handset-${language}.webp")` } as CSSProperties}
+      />
+    </div>
+  );
+}
+
+function AgentMark({ agent }: { agent: LandingAgent }) {
+  // Only the bundled registry artwork from generate-landing-agents.mjs.
+  return (
+    <span
+      className="landing-agent-mark"
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: agent.svg }}
+    />
+  );
+}
+
+function WorkflowCapture({
+  name,
+  language,
+  alt,
+}: {
+  name: 'machines' | 'annotation';
+  language: SiteLocale;
+  alt: string;
+}) {
+  const [width, height] = name === 'annotation' ? [486, 304] : [310, 273];
+  const base = `/landing/workflow/${name}-${language}`;
+  const props = {
+    className: 'landing-capture',
+    width,
+    height,
+    alt,
+    loading: 'lazy',
+    fetchPriority: 'low',
+    decoding: 'async',
+  } as const;
+  return (
+    <>
+      <img {...props} data-theme="dark" src={`${base}.webp`} />
+      <picture className="landing-capture-light">
+        {/* Without scripts the site stays dark and browsers ignore loading="lazy". */}
+        <source media="(scripting: none)" srcSet={`${base}.webp`} />
+        <img {...props} data-theme="light" src={`${base}-light.webp`} />
+      </picture>
+    </>
+  );
+}
+
+// Illustrative launch times in seconds, from the previous release to this one.
+const dispatchTargets = [
+  { system: 'macOS', agent: LANDING_AGENTS[1], before: 0.9, after: 0.9 },
+  { system: 'Linux', agent: LANDING_AGENTS[3], before: 1.1, after: 1.1 },
+  { system: 'Windows', agent: LANDING_AGENTS[0], before: 1.2, after: 4.8 },
+];
+
+function Dispatch({ locale }: { locale: SiteLocale }) {
+  const copy = LANDING_COPY[locale].delegation;
+  const seconds = new Intl.NumberFormat(locale, {
+    style: 'unit',
+    unit: 'second',
+    unitDisplay: 'narrow',
+  });
+  const stage = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const host = stage.current;
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } })
+      .connection;
+    if (
+      !host ||
+      connection?.saveData ||
+      !window.WebGL2RenderingContext ||
+      !window.IntersectionObserver
+    )
+      return;
+
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    const update = () => {
+      dispose?.();
+      dispose = undefined;
+      if (motion.matches) return;
+      void import('./landing-dispatch')
+        .then(({ mountDispatch }) => {
+          if (!cancelled && !motion.matches && !dispose) dispose = mountDispatch(host);
+        })
+        .catch(() => {
+          // The complete report is already in the HTML.
+        });
+    };
+    const view = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      view.disconnect();
+      motion.addEventListener('change', update);
+      update();
+    });
+    view.observe(host);
+    return () => {
+      cancelled = true;
+      view.disconnect();
+      motion.removeEventListener('change', update);
+      dispose?.();
+    };
+  }, []);
 
   return (
-    <div className="underwater-landing">
-      <SiteAnchor className="uw-skip-link" href="#main-content">
+    <div className="landing-dispatch" ref={stage}>
+      <div className="dispatch-sessions">
+        <div className="dispatch-parent">
+          <div className="dispatch-heading">
+            <span>
+              <MessagesSquare />
+              {copy.related}
+            </span>
+            <span className="dispatch-regression">
+              <TriangleAlert aria-hidden="true" />
+              {copy.regression}
+            </span>
+          </div>
+          <div className="dispatch-title">
+            <AgentMark agent={LANDING_AGENTS[0]} />
+            <strong>{copy.task}</strong>
+            <span className="dispatch-working" aria-hidden="true" />
+          </div>
+          <p className="dispatch-plan" aria-hidden="true">
+            {copy.plan}
+          </p>
+          <div className="dispatch-summary">
+            <strong>{copy.summary}</strong>
+            <span>{copy.settled}</span>
+          </div>
+        </div>
+        <ul aria-label={copy.task}>
+          {dispatchTargets.map(({ system, agent, before, after }) => {
+            const regression = after > before;
+            const timing = (
+              <>
+                {seconds.format(before)}
+                <span>→</span>
+                <b>{seconds.format(after)}</b>
+              </>
+            );
+            return (
+              <li key={system} className="dispatch-child" data-regression={regression || undefined}>
+                <div className="dispatch-line">
+                  <AgentMark agent={agent} />
+                  <strong>{agent.id === 'deepseek' ? 'DeepSeek' : agent.name}</strong>
+                  <span className="dispatch-system">{system}</span>
+                  <span className="dispatch-time">{timing}</span>
+                  <span className="dispatch-status" aria-hidden="true">
+                    <span className="dispatch-working" />
+                    {regression ? <TriangleAlert /> : <CircleCheck />}
+                  </span>
+                </div>
+                {regression && (
+                  <div className="dispatch-output" aria-hidden="true">
+                    <span>{copy.testing}</span>
+                    <span>
+                      {timing} <small>({after / before}×)</small>
+                    </span>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+      <button type="button" className="dispatch-replay">
+        <span className="dispatch-skip" title={copy.skip}>
+          <SkipForward aria-hidden="true" />
+          <span className="sr-only">{copy.skip}</span>
+        </span>
+        <span className="dispatch-repeat" title={copy.replay}>
+          <RotateCcw aria-hidden="true" />
+          <span className="sr-only">{copy.replay}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
+function Feature({
+  copy,
+  href,
+  children,
+  command,
+}: {
+  copy: FeatureCopy;
+  href: string;
+  children: ReactNode;
+  command?: ReactNode;
+}) {
+  return (
+    <section id={command ? 'connect' : 'dispatch'} className="landing-feature">
+      <div className="landing-feature__copy">
+        <h2>{copy.title}</h2>
+        <p>{copy.body}</p>
+        {copy.example && <blockquote>{copy.example}</blockquote>}
+        {command}
+        <SiteAnchor className="landing-text-link" href={href}>
+          {command && <LockKeyhole aria-hidden="true" size={15} />}
+          {copy.link}
+          <ArrowRight aria-hidden="true" size={16} />
+        </SiteAnchor>
+      </div>
+      <div className="landing-feature__visual">{children}</div>
+    </section>
+  );
+}
+
+function Handoff({ locale, language }: { locale: SiteLocale; language: ScreenshotLanguage }) {
+  const t = LANDING_COPY[locale].team;
+  return (
+    <section id="team" className="landing-handoff">
+      <header>
+        <h2>{t.title}</h2>
+        <p>{t.body}</p>
+      </header>
+      <div className="landing-handoff__steps">
+        <div>
+          <div className="landing-handoff__scene">
+            <div className="landing-review">
+              <img
+                src={`/landing/review-${language}.webp`}
+                loading="lazy"
+                fetchPriority="low"
+                decoding="async"
+                width={370}
+                height={164}
+                alt=""
+              />
+              <img
+                className="landing-review__reply"
+                src={`/landing/reply-${language}.webp`}
+                width={352}
+                height={116}
+                loading="lazy"
+                fetchPriority="low"
+                decoding="async"
+                alt=""
+              />
+            </div>
+          </div>
+          <h3>{t.session}</h3>
+          <p>{t.diff}</p>
+          <SiteAnchor
+            className="landing-text-link"
+            href={localizeSitePath('/docs/session-handoff', locale)}
+          >
+            {t.link}
+            <ArrowRight aria-hidden="true" size={16} />
+          </SiteAnchor>
+        </div>
+        <div>
+          <div className="landing-handoff__scene">
+            <WorkflowCapture name="annotation" language={locale} alt={t.annotation} />
+          </div>
+          <h3>{t.preview.title}</h3>
+          <p>{t.preview.body}</p>
+          <SiteAnchor
+            className="landing-text-link"
+            href={localizeSitePath('/docs/preview', locale)}
+          >
+            {t.preview.link}
+            <ArrowRight aria-hidden="true" size={16} />
+          </SiteAnchor>
+        </div>
+      </div>
+      <div className="landing-handoff__access">
+        <Users aria-hidden="true" size={21} />
+        <div>
+          <h3>{t.permissions.title}</h3>
+          <p>{t.permissions.body}</p>
+        </div>
+        <SiteAnchor className="landing-text-link" href={localizeSitePath('/docs/team', locale)}>
+          {t.permissions.link}
+          <ArrowRight aria-hidden="true" size={16} />
+        </SiteAnchor>
+      </div>
+    </section>
+  );
+}
+
+function BranchDiagram() {
+  return (
+    <>
+      <svg className="flow-branches" viewBox="0 0 300 160" fill="none" strokeWidth="1.6">
+        <path d="M0 80H300" stroke="currentColor" opacity=".36" />
+        <path d="M74 80C120 80 96 30 142 30H300" stroke="var(--flow-blue)" />
+        <path d="M96 80C142 80 118 130 164 130H300" stroke="var(--flow-teal)" />
+        <g fill="hsl(var(--landing-surface-1))">
+          <circle cx="108" cy="55" r="4" stroke="var(--flow-blue)" />
+          <circle cx="130" cy="105" r="4" stroke="var(--flow-teal)" />
+          <circle cx="178" cy="80" r="4" stroke="currentColor" />
+          <circle cx="239" cy="80" r="4" stroke="currentColor" />
+        </g>
+      </svg>
+      <span className="flow-label flow-main">
+        <GitBranch />
+        main
+      </span>
+      <span className="flow-label flow-fix">
+        <GitBranch />
+        fix/autosave
+      </span>
+      <span className="flow-label flow-test">
+        <GitBranch />
+        test/offline
+      </span>
+    </>
+  );
+}
+
+function RoleDiagram() {
+  return (
+    <div className="flow-roles">
+      <div>
+        <AgentMark agent={LANDING_AGENTS[0]} />
+        @reviewer
+        <CornerDownLeft />
+      </div>
+      <div>
+        <AgentMark agent={LANDING_AGENTS[1]} />
+        @writer
+      </div>
+      <span>
+        @<i />
+      </span>
+      <MousePointer2 fill="currentColor" />
+    </div>
+  );
+}
+
+function ChecksDiagram() {
+  return (
+    <div className="flow-checks">
+      <div>
+        <GitPullRequest />
+        #128 <span>+74</span>
+        <span>−4</span>
+      </div>
+      <div>
+        <Check />
+        pnpm lint
+      </div>
+      <div>
+        <Check />
+        pnpm test
+      </div>
+    </div>
+  );
+}
+
+function AgentWorkflow({ locale }: { locale: SiteLocale }) {
+  const t = LANDING_COPY[locale].workflow;
+  const entries = [
+    [t.worktrees, BranchDiagram],
+    [t.roles, RoleDiagram],
+    [t.github, ChecksDiagram],
+  ] as const;
+  return (
+    <ul className="landing-flow">
+      {entries.map(([[title, body], Diagram]) => (
+        <li key={title}>
+          <div className="flow-diagram" aria-hidden="true">
+            <Diagram />
+          </div>
+          <h3>{title}</h3>
+          <p>{body}</p>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function LandingPage({ locale }: { locale: SiteLocale }) {
+  const t = LANDING_COPY[locale];
+  const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
+  return (
+    <div className="landing-home" data-locale={locale}>
+      <SiteAnchor className="landing-skip" href="#main-content">
         {t.skipToContent}
       </SiteAnchor>
-
       <SiteNav locale={locale} />
-
       <OptionalEnhancement>
         <LandingPromoBanner locale={locale} />
       </OptionalEnhancement>
-
-      <UnderwaterExperience
-        subscriptions={t.subscriptions}
-        orchestration={t.orchestration}
-        cli={t.cli}
-        power={t.power}
-        mobileDeep={t.mobileDeep}
-        cta={t.cta}
-        hero={t.hero}
-        locale={locale}
-      />
-
+      <main id="main-content">
+        <section className="landing-hero">
+          <div className="landing-hero__intro">
+            <h1 className="landing-hero__title">
+              {t.title[0]} <br />
+              {t.title[1]}
+            </h1>
+            <p className="landing-hero__lead">{t.lead}</p>
+            <LandingDownloads locale={locale} hero />
+            {/* Anchor the light only once the HTML above it has established the intro height. */}
+            <LightRibbon hero />
+          </div>
+          <Workspace language={language} copy={t} />
+        </section>
+        <div className="landing-story">
+          <section className="landing-agents">
+            <h2>{t.agents}</h2>
+            <p>{t.billing}</p>
+            <ul>
+              {LANDING_AGENTS.map((agent) => (
+                <li key={agent.id}>
+                  <AgentMark agent={agent} />
+                  {agent.name}
+                </li>
+              ))}
+              <li>
+                <SiteAnchor href={localizeSitePath('/docs/cli-runtimes', locale)}>
+                  + {t.acp}
+                </SiteAnchor>
+              </li>
+            </ul>
+          </section>
+          <Feature
+            copy={t.devices}
+            href={localizeSitePath('/docs/encrypted-workspaces', locale)}
+            command={
+              <>
+                <div className="landing-terminal">
+                  <CopyCommand
+                    label={t.copyCommand}
+                    confirmation={t.copied}
+                    command={`curl -fsSL ${import.meta.env.LODY_INSTALL_URL} | sh`}
+                  />
+                </div>
+                <p className="landing-encryption">{t.encryption}</p>
+              </>
+            }
+          >
+            <WorkflowCapture name="machines" alt={t.devices.alt} language={language} />
+          </Feature>
+          <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
+            <Dispatch locale={locale} />
+          </Feature>
+          <FeatureRail copy={t.workflow} language={language} />
+          <Handoff locale={locale} language={language} />
+          <AgentWorkflow locale={locale} />
+        </div>
+        <section className="landing-close">
+          <LightRibbon />
+          <img
+            src="/landing/icon-transparent.png"
+            alt=""
+            width={76}
+            height={76}
+            loading="lazy"
+            fetchPriority="low"
+          />
+          <h2>{t.close}</h2>
+          <LandingDownloads locale={locale} />
+        </section>
+      </main>
       <SiteFooter locale={locale} />
     </div>
   );

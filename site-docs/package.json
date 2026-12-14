@@ -6,6 +6,7 @@
     "clean:out": "node scripts/clean-output.mjs",
     "generate": "fumadocs-mdx && node scripts/generate-sitemap.mjs && node scripts/generate-docs-search.mjs && node scripts/generate-llms.mjs && node scripts/generate-rss.mjs && node scripts/generate-blog-reading-time.mjs && node scripts/generate-docs-faq.mjs",
     "generate:routes": "tsr generate",
+    "generate:landing-agents": "node scripts/generate-landing-agents.mjs",
     "postinstall": "node scripts/postinstall.mjs",
     "predev": "corepack pnpm run generate",
     "dev": "vite dev --host 127.0.0.1 --port 3002",

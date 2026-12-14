@@ -5,19 +5,16 @@ import { SiteAnchor } from '@site/components/site-anchor';
  * Product nav lives in SiteNav only.
  */
 
-import { founderCallUrl } from '@site/lib/founder-call';
+import { X_HANDLE, X_HREF, XIcon } from './x-mark';
 import { GITHUB_REPO_URL } from '@site/lib/github';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 
 export type SiteFooterLocale = SiteLocale;
 
-const X_HREF = 'https://x.com/lody_ai';
-
 type SiteFooterCopy = {
   rights: string;
   footerNav: string;
   support: string;
-  bookCall: string;
   terms: string;
   privacy: string;
 };
@@ -27,7 +24,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: 'Footer',
     support: 'Support',
-    bookCall: 'Book a founder call',
     terms: 'Terms',
     privacy: 'Privacy',
   },
@@ -35,7 +31,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: '页脚',
     support: '支持',
-    bookCall: '和创始人聊聊',
     terms: '条款',
     privacy: '隐私',
   },
@@ -43,7 +38,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: '頁尾',
     support: '支援',
-    bookCall: '與創辦人聊聊',
     terms: '條款',
     privacy: '隱私',
   },
@@ -51,7 +45,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: 'フッター',
     support: 'サポート',
-    bookCall: '創業者と話す',
     terms: '利用規約',
     privacy: 'プライバシー',
   },
@@ -59,7 +52,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: '푸터',
     support: '지원',
-    bookCall: '창업자와 통화 예약',
     terms: '이용약관',
     privacy: '개인정보처리방침',
   },
@@ -67,7 +59,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: 'Pie de página',
     support: 'Soporte',
-    bookCall: 'Hablar con un fundador',
     terms: 'Términos',
     privacy: 'Privacidad',
   },
@@ -75,7 +66,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: 'Pied de page',
     support: 'Assistance',
-    bookCall: 'Échanger avec un fondateur',
     terms: 'Conditions',
     privacy: 'Confidentialité',
   },
@@ -83,7 +73,6 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
     rights: '© 2026 Lody',
     footerNav: 'Нижняя навигация',
     support: 'Поддержка',
-    bookCall: 'Созвониться с основателем',
     terms: 'Условия',
     privacy: 'Конфиденциальность',
   },
@@ -98,16 +87,19 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
         <p className="underwater-footer__rights">{t.rights}</p>
         <nav className="underwater-footer__links" aria-label={t.footerNav}>
           <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
-          <SiteAnchor href={founderCallUrl('footer')} rel="noreferrer" target="_blank">
-            {t.bookCall}
-          </SiteAnchor>
           <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
           <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
           <SiteAnchor href={GITHUB_REPO_URL} rel="noreferrer" target="_blank">
             GitHub
           </SiteAnchor>
-          <SiteAnchor href={X_HREF} rel="noreferrer" target="_blank">
-            X
+          <SiteAnchor
+            className="site-footer__x"
+            href={X_HREF}
+            aria-label={`X @${X_HANDLE}`}
+            rel="noreferrer"
+            target="_blank"
+          >
+            <XIcon />@{X_HANDLE}
           </SiteAnchor>
         </nav>
       </div>

@@ -1,15 +1,8 @@
 'use client';
 
-import { scheduleAfterLoadIdle } from '@site/lib/after-first-paint';
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type KeyboardEvent,
-  type TransitionEvent,
-} from 'react';
+import { Check, Copy, ChevronLeft, ChevronRight, Maximize2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { LandingCopy } from './landing-copy';
 
 export function LandingEffects() {
   useEffect(() => {
@@ -29,8 +22,185 @@ export function LandingEffects() {
   return null;
 }
 
-export function CopyCommand(props: { command: string; className?: string }) {
+const tools = [
+  'inbox',
+  'genui',
+  'automation',
+  'mobile',
+  'schedule',
+  'today',
+  'repositories',
+  'mcp',
+  'switching',
+  'usage',
+] as const;
+
+export function FeatureRail({
+  copy,
+  language,
+}: {
+  copy: LandingCopy['workflow'];
+  language: 'en' | 'zh' | 'zh-hant';
+}) {
+  const { title, previous, next } = copy;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [index, setIndex] = useState<number | null>(null);
+  const active = index === null ? null : tools[index];
+  const src = (key: (typeof tools)[number]) =>
+    key === 'today'
+      ? `/landing/today-${language}.webp`
+      : `/landing/workflow/${key}-${language}.webp`;
+
+  useEffect(() => {
+    if (active && !dialog.current?.open) dialog.current?.showModal();
+  }, [active]);
+
+  function step(direction: number) {
+    setIndex((current) =>
+      current === null ? null : (current + direction + tools.length) % tools.length
+    );
+  }
+
+  const list = useRef<HTMLUListElement>(null);
+  const [edges, setEdges] = useState({ start: true, end: true });
+  useEffect(() => {
+    const el = list.current!;
+    function sync() {
+      const start = el.scrollLeft <= 1;
+      const end = el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+      setEdges((old) => (old.start === start && old.end === end ? old : { start, end }));
+    }
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(el);
+    el.addEventListener('scroll', sync, { passive: true });
+    return () => {
+      el.removeEventListener('scroll', sync);
+      observer.disconnect();
+    };
+  }, []);
+  function move(direction: number) {
+    const el = list.current!;
+    const [first, second] = el.children;
+    if (!second) return;
+    const step = second.getBoundingClientRect().left - first.getBoundingClientRect().left;
+    if (step <= 0) return;
+    const current = Math.round(el.scrollLeft / step);
+    const count = Math.max(1, Math.round(el.clientWidth / step));
+    el.scrollTo({ left: (current + direction * count) * step });
+  }
+  return (
+    <section className="landing-tools" id="workflow" aria-labelledby="workflow-title">
+      <header>
+        <h2 id="workflow-title">{title}</h2>
+        <div hidden={edges.start && edges.end}>
+          <button
+            type="button"
+            aria-label={previous}
+            aria-controls="workflow-list"
+            disabled={edges.start}
+            onClick={() => move(-1)}
+          >
+            <ChevronLeft size={20} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            aria-label={next}
+            aria-controls="workflow-list"
+            disabled={edges.end}
+            onClick={() => move(1)}
+          >
+            <ChevronRight size={20} aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+      <ul ref={list} id="workflow-list" tabIndex={0} aria-labelledby="workflow-title">
+        {tools.map((key, i) => {
+          const [heading, body] = copy[key];
+          return (
+            <li key={key}>
+              <a
+                href={src(key)}
+                aria-haspopup="dialog"
+                onClick={(event) => {
+                  if (
+                    event.metaKey ||
+                    event.ctrlKey ||
+                    event.shiftKey ||
+                    event.altKey ||
+                    !dialog.current?.showModal
+                  )
+                    return;
+                  event.preventDefault();
+                  setIndex(i);
+                }}
+              >
+                <div className="tool-shot" data-feature={key}>
+                  <img loading="lazy" decoding="async" fetchPriority="low" alt="" src={src(key)} />
+                </div>
+                <h3>
+                  <span>
+                    {heading}
+                    <span className="sr-only"> — {copy.inspect}</span>
+                  </span>
+                  <Maximize2 size={16} aria-hidden="true" />
+                </h3>
+                <p>{body}</p>
+              </a>
+            </li>
+          );
+        })}
+      </ul>
+      <dialog
+        ref={dialog}
+        className="tool-dialog"
+        aria-labelledby="tool-title"
+        onClose={() => setIndex(null)}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) dialog.current?.close();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.preventDefault();
+            step(event.key === 'ArrowLeft' ? -1 : 1);
+          }
+        }}
+      >
+        {active && index !== null && (
+          <div>
+            <div className="tool-toolbar">
+              <button
+                type="button"
+                aria-label={copy.dismiss}
+                onClick={() => dialog.current?.close()}
+              >
+                <X size={19} />
+              </button>
+              <span>
+                {index + 1} / {tools.length}
+              </span>
+              <button type="button" aria-label={previous} onClick={() => step(-1)}>
+                <ChevronLeft size={20} />
+              </button>
+              <button type="button" aria-label={next} onClick={() => step(1)}>
+                <ChevronRight size={20} />
+              </button>
+            </div>
+            <div className="tool-detail" aria-live="polite" aria-atomic="true">
+              <img key={active} src={src(active)} alt={copy[active][0]} />
+              <h3 id="tool-title">{copy[active][0]}</h3>
+              <p>{copy[active][1]}</p>
+            </div>
+          </div>
+        )}
+      </dialog>
+    </section>
+  );
+}
+
+export function CopyCommand(props: { command: string; label: string; confirmation: string }) {
   const [copied, setCopied] = useState(false);
+  const commandRef = useRef<HTMLElement>(null);
   const resetTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -45,16 +215,16 @@ export function CopyCommand(props: { command: string; className?: string }) {
     try {
       await navigator.clipboard.writeText(props.command);
     } catch {
-      const textarea = document.createElement('textarea');
-      textarea.value = props.command;
-      textarea.setAttribute('readonly', 'true');
-      textarea.style.position = 'fixed';
-      textarea.style.left = '-9999px';
-      textarea.style.top = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+      // Leave the command selected for manual copying if the browser denies both APIs.
+      const selection = window.getSelection();
+      if (!selection || !commandRef.current) return;
+      selection.selectAllChildren(commandRef.current);
+      try {
+        if (!document.execCommand('copy')) return;
+      } catch {
+        return;
+      }
+      selection.removeAllRanges();
     }
 
     setCopied(true);
@@ -62,222 +232,23 @@ export function CopyCommand(props: { command: string; className?: string }) {
     resetTimerRef.current = window.setTimeout(() => setCopied(false), 5000);
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    void copy();
-  }
-
   return (
-    <div
-      aria-label={copied ? `Copied: ${props.command}` : `Copy command: ${props.command}`}
-      className={['alpha-pill alpha-pill--command', props.className].filter(Boolean).join(' ')}
-      data-copied={copied ? 'true' : 'false'}
-      onClick={() => void copy()}
-      onKeyDown={handleKeyDown}
-      role="button"
-      tabIndex={0}
-      title={copied ? 'Copied' : 'Click to copy'}
-    >
-      <span aria-hidden="true" className="alpha-pill__prompt">
-        $
+    <>
+      <button
+        type="button"
+        className="landing-terminal__command"
+        data-copied={copied}
+        onClick={() => void copy()}
+        aria-label={props.label + ' ' + props.command}
+      >
+        <span aria-hidden="true">$</span>
+        <code ref={commandRef}>{props.command}</code>
+        {copied ? <Check aria-hidden="true" size={20} /> : <Copy aria-hidden="true" size={18} />}
+      </button>
+      <span role="status" className="sr-only">
+        {copied ? props.confirmation : ''}
       </span>
-      <code className="alpha-pill__cmd">{props.command}</code>
-      <span aria-hidden="true" className="alpha-pill__sep" />
-      <span aria-hidden="true" className="alpha-pill__copy">
-        {copied ? (
-          <svg className="alpha-pill__copy-icon" fill="none" viewBox="0 0 24 24">
-            <path
-              d="M20 6L9 17l-5-5"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="1.8"
-            />
-          </svg>
-        ) : (
-          <svg className="alpha-pill__copy-icon" fill="none" viewBox="0 0 24 24">
-            <path
-              d="M9 9V6.8C9 5.81 9.81 5 10.8 5H18.2C19.19 5 20 5.81 20 6.8V14.2C20 15.19 19.19 16 18.2 16H16"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="1.6"
-            />
-            <path
-              d="M6.8 9H14.2C15.19 9 16 9.81 16 10.8V18.2C16 19.19 15.19 20 14.2 20H6.8C5.81 20 5 19.19 5 18.2V10.8C5 9.81 5.81 9 6.8 9Z"
-              stroke="currentColor"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth="1.6"
-            />
-          </svg>
-        )}
-      </span>
-    </div>
-  );
-}
-
-export function RotatingWords(props: {
-  prefix?: string;
-  words: readonly string[];
-  suffix?: string;
-  intervalMs?: number;
-  align?: 'auto' | 'start' | 'end' | 'center';
-}) {
-  const { prefix = '', words, suffix = '', intervalMs = 2000, align = 'auto' } = props;
-  const [index, setIndex] = useState(0);
-  const [transitionDisabled, setTransitionDisabled] = useState(false);
-  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
-  const [motionArmed, setMotionArmed] = useState(false);
-  const timerRef = useRef<number | undefined>(undefined);
-  const wordRefs = useRef<Array<HTMLSpanElement | null>>([]);
-  const [widths, setWidths] = useState<number[]>([]);
-  const [animateWidth, setAnimateWidth] = useState(false);
-
-  const renderedWords = useMemo(() => {
-    const first = words[0];
-    if (words.length <= 1 || !first) return words;
-    return [...words, first];
-  }, [words]);
-
-  useEffect(() => {
-    return scheduleAfterLoadIdle(() => setMotionArmed(true));
-  }, []);
-
-  useEffect(() => {
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    setPrefersReducedMotion(reducedMotion);
-    if (!motionArmed || reducedMotion || words.length <= 1) return undefined;
-
-    const stopTimer = () => {
-      if (timerRef.current !== undefined) window.clearInterval(timerRef.current);
-      timerRef.current = undefined;
-    };
-
-    const startTimer = () => {
-      if (timerRef.current !== undefined) return;
-      timerRef.current = window.setInterval(() => {
-        setIndex((current) => current + 1);
-      }, intervalMs);
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        stopTimer();
-        return;
-      }
-
-      startTimer();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange, { passive: true });
-    handleVisibilityChange();
-
-    return () => {
-      stopTimer();
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [intervalMs, motionArmed, words.length]);
-
-  // Measure each word's natural width so the viewport can size to the CURRENT
-  // word instead of the widest one. The suffix then slides in to sit against it
-  // (animated) rather than leaving a gap after short words. Wait until after
-  // first paint so the H1 LCP box does not resize during the LCP window.
-  useEffect(() => {
-    if (!motionArmed) return undefined;
-    const measure = () => {
-      const next = wordRefs.current.map((el) => (el ? el.getBoundingClientRect().width : 0));
-      setWidths((prev) =>
-        prev.length === next.length && prev.every((v, i) => Math.abs(v - next[i]) < 0.5)
-          ? prev
-          : next
-      );
-    };
-    measure();
-    const raf = requestAnimationFrame(() => setAnimateWidth(true));
-    let cancelled = false;
-    void document.fonts.ready.then(() => {
-      if (!cancelled) measure();
-    });
-    window.addEventListener('resize', measure, { passive: true });
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(raf);
-      window.removeEventListener('resize', measure);
-    };
-  }, [motionArmed, renderedWords]);
-
-  function disableTransitionBriefly() {
-    setTransitionDisabled(true);
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => setTransitionDisabled(false));
-    });
-  }
-
-  function handleTransitionEnd(event: TransitionEvent<HTMLSpanElement>) {
-    if (event.propertyName !== 'transform' || words.length <= 1) return;
-    if (index !== words.length) return;
-
-    setIndex(0);
-    disableTransitionBriefly();
-  }
-
-  useEffect(() => {
-    if (words.length <= 1 || index <= words.length) return;
-    setIndex(0);
-    disableTransitionBriefly();
-  }, [index, words.length]);
-
-  const wordAlign = align === 'auto' ? getAutoAlign(prefix, suffix) : align;
-  const renderedPrefix = needsSpaceAfterEnglishPrefix(prefix) ? `${prefix}\u00A0` : prefix;
-  const srPrefix = needsSpaceAfterEnglishPrefix(prefix) ? `${prefix} ` : prefix;
-  const srText = `${srPrefix}${words.join(' / ')}${suffix}`;
-  const rootStyle = { '--rw-index': String(index) } as CSSProperties;
-  const currentWidth = widths[index];
-  const viewportStyle: CSSProperties | undefined =
-    currentWidth != null
-      ? {
-          width: `${currentWidth}px`,
-          transition: animateWidth ? 'width 360ms cubic-bezier(0.2, 0.9, 0.2, 1)' : 'none',
-        }
-      : undefined;
-
-  return (
-    <span className={`rw rw-align-${wordAlign}`} style={rootStyle}>
-      <span className="sr-only">{srText}</span>
-      <span aria-hidden="true" className="rw-prefix">
-        {renderedPrefix}
-      </span>
-      <span aria-hidden="true" className="rw-viewport" style={viewportStyle}>
-        <span
-          className={[
-            'rw-strip',
-            prefersReducedMotion ? 'rw-strip-static' : '',
-            transitionDisabled ? 'rw-strip-no-transition' : '',
-          ]
-            .filter(Boolean)
-            .join(' ')}
-          onTransitionEnd={handleTransitionEnd}
-        >
-          {renderedWords.map((word, wordIndex) => (
-            <span className="rw-item" key={`${wordIndex}-${word}`}>
-              <span
-                className="rw-word"
-                ref={(el) => {
-                  wordRefs.current[wordIndex] = el;
-                }}
-              >
-                {word}
-              </span>
-            </span>
-          ))}
-        </span>
-      </span>
-      <span aria-hidden="true" className="rw-suffix">
-        {suffix}
-      </span>
-    </span>
+    </>
   );
 }
 
@@ -373,16 +344,4 @@ function installLandingScrollRevealEffect() {
     observer.disconnect();
     document.documentElement.classList.remove('lody-scroll-reveal');
   };
-}
-
-function getAutoAlign(prefix: string, suffix: string): 'start' | 'end' | 'center' {
-  if (prefix && !suffix) return 'start';
-  if (!prefix && suffix) return 'end';
-  return 'start';
-}
-
-function needsSpaceAfterEnglishPrefix(prefix: string) {
-  if (!prefix) return false;
-  if (/[\s\u00A0]$/.test(prefix)) return false;
-  return /[A-Za-z0-9]$/.test(prefix);
 }

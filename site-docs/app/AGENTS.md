@@ -14,11 +14,10 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 - Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
   `--mkt-*` and reference no `fd-` token, which is what keeps the reading override off
   them — check that before moving a component between marketing and reading surfaces.
-- `underwater.css` owns landing layout/legibility; `pricing.css` owns the pricing page.
-- `landing-first-paint.css` is the inlined first-screen sheet (`finalize-prerender-html.mjs`).
-  Keep it system-font-only and visually identical to the final hero/nav layout,
-  background, and type in `underwater.css` / `site-nav.css` (dark default).
-  Include the final hero/nav chrome: `.rw-*`, nav links/theme/toggle fill,
-  landing nav surface, dark overlay, `.underwater-btn__icon`, dark lead
-  treatment, and the desktop scroll hint (hidden ≤768px). Deferred CSS must
-  not restyle that chrome; only WebGL / chevron motion may start later.
+- `landing-first-paint.css` owns the homepage theme, navigation overrides, hero,
+  responsive picture and download links. `landing-home.css` covers the story,
+  promo strip, closing section and shared footer. Pricing uses `pricing.css`.
+- `finalize-prerender-html.mjs` inlines both landing sheets and `site-nav.css`
+  in the same order as `global.css`. Keep them self-contained, system-font-only
+  and dark by default, including before the deferred bundle applies.
+  Motion must leave all content visible without scroll timelines or scripting.

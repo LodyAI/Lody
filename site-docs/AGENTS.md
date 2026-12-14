@@ -3,8 +3,8 @@
 `CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
 Scoped rules live in `app/`, `components/`, `content/`, `lib/`, `public/`,
 `scripts/`, and `src/` — each has its own `AGENTS.md` and is read alongside this
-file. The directory map, component responsibilities, and the landing visual
-tuning shortcut are in [`README.md`](README.md).
+file. The directory map, component responsibilities, and the landing
+visual checks are in [`README.md`](README.md).
 
 ## Invariants
 
@@ -15,13 +15,9 @@ tuning shortcut are in [`README.md`](README.md).
 - Content SSOT for docs/blog/changelog/legal is `content/**`. Edit those MDX
   files directly. Public document images and compatibility files are tracked in
   `public/_docs-assets/` and `public/.well-known/`.
-- Ordinary site HTTPS navigation (marketing, docs, auth, invite, share, and recovery)
-  must remain in the browser. The global head owns an app-id-only iOS Smart App Banner;
-  never add an `app-argument`. `public/.well-known/apple-app-site-association` grants
-  recovery `webcredentials` and strictly conversation-scoped mobile `applinks`
-  (`/<workspaceSlug>/sessions/<sessionId>` only, excluding reserved prefixes);
-  `public/.well-known/assetlinks.json` authorizes `ai.lody.android` for the same
-  conversation-only App Links.
+- Ordinary site HTTPS links stay in the browser. Keep the iOS Smart App Banner
+  app-id-only. For conversation-only native links and recovery credentials,
+  follow [domain association policy](public/AGENTS.md#domain-association-policy).
 
 ## Marketing shell (pricing / download / changelog)
 
@@ -76,12 +72,8 @@ tuning shortcut are in [`README.md`](README.md).
   on the shared `index-*.css` parse. Docs keep that sheet render-blocking.
   The deployable static build output is `site-docs/out/client`; do not publish the
   SSR server bundle.
-- `src/routeTree.gen.ts`, `public/sitemap.xml`, `public/sitemap-*.xml`, `public/docs-search.json`, `public/llms.txt`,
-  `public/llms-full.txt`, `public/rss.xml`, `public/rss-*.xml`,
-  `lib/blog-reading-time.generated.ts`, and `lib/docs-faq.generated.ts` are
-  generated and ignored. `pretypecheck` runs `tsr generate`; `generate` writes
-  the SEO files. Do not edit or format the generated route tree or generated
-  public SEO files.
+- Leave generated files alone. `pretypecheck` runs `tsr generate` for the route tree.
+  See [generators](scripts/AGENTS.md) and [public assets](public/AGENTS.md).
 
 ## SEO and routing contracts
 
@@ -115,12 +107,10 @@ tuning shortcut are in [`README.md`](README.md).
 
 ## Product replica boundary
 
-- The landing's product demo is a site-owned, display-only replica in
-  `components/landing-replica/`: components take demo data as props and never
-  import the app (`@/*`, `@lody/components`, `@lody/shared`, `@lody/ui`), jotai, i18next,
-  Convex, platform ports, or workers. `scripts/app-boundary.mjs` (in `test`)
-  enforces it. To follow an app change, copy its markup into the replica; app
-  refactors no longer reach the landing on their own. Rationale:
+- The landing uses static App screenshots with synthetic data. See
+  [capture notes](context/landing-demos.md). Never import app packages, state
+  libraries, platform ports or workers to render previews. The site test runs
+  `scripts/app-boundary.mjs`. See the
   [standalone replica note](../.agents/notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
 - Keep `next-themes` as a direct dependency (fumadocs re-exports `useTheme`
   from it; bare transitive resolution fails under pnpm).
@@ -129,14 +119,3 @@ tuning shortcut are in [`README.md`](README.md).
   imports, and fully rendered in the prerendered HTML. Register the component in
   `components/mdx.tsx`; rationale:
   [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
-
-## Domain association policy
-
-`public/.well-known/apple-app-site-association` (relative to `site-docs`) carries
-`webcredentials.apps` for recovery passkeys plus `applinks` for
-`YTRMX32C99.ai.lody.mobile` scoped strictly to conversation session URLs
-(`/<workspaceSlug>/sessions/<sessionId>`), excluding reserved landing, locale, auth,
-and `/recovery` prefixes. Never add `appclips` or broad site-wide `applinks`.
-`public/.well-known/assetlinks.json` authorizes `ai.lody.android` with its release
-signing SHA-256 certificate fingerprint(s) for conversation-only Android App Links;
-never commit debug or placeholder fingerprints.
