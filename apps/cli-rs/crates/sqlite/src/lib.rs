@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
 pub mod automation;
+pub mod e2ee_derivation_quota;
+pub mod e2ee_realtime_journal;
+pub mod e2ee_wipe_fence;
 pub mod identity;
 pub mod lease;
 mod operations;
@@ -11,6 +14,16 @@ pub use automation::{
     AUTOMATION_SCHEMA_VERSION, SqliteAutomationStore, automation_identity_json,
     automation_workspace_storage_key,
 };
+pub use e2ee_derivation_quota::{
+    DEFAULT_MEMBER_DERIVATION_CAP, MemberDerivationQuotaReservation, MemberDerivationScope,
+    SqliteMemberDerivationQuotaStore,
+};
+pub use e2ee_realtime_journal::{
+    REALTIME_CLOCK_SKEW_LIMIT_MS, REALTIME_JOURNAL_SCHEMA_VERSION, RealtimeJournalClaimOutcome,
+    RealtimeJournalClaimRequest, RealtimeJournalEntry, RealtimeJournalEntryState,
+    RealtimeJournalKey, SqliteRealtimeJournalStore,
+};
+pub use e2ee_wipe_fence::{E2eeWipeFenceStore, PendingWipeRecord, RemovedTombstone};
 pub use identity::{
     HardwareProbeFn, HardwareProbeResult, LocalMachineIdentityStore, MachineIdentityConfig,
     compute_host_fingerprint_hash, derive_deterministic_machine_id, generate_random_uuid_v4,
@@ -84,6 +97,18 @@ impl SqliteDataLayout {
     pub fn automation_run_logs_dir(&self, machine_id: &str, workspace_id: &str) -> PathBuf {
         let key = automation_workspace_storage_key(machine_id, workspace_id);
         self.data_dir.join("automations").join("runs").join(key)
+    }
+
+    pub fn e2ee_dir(&self) -> PathBuf {
+        self.data_dir.join("e2ee")
+    }
+
+    pub fn e2ee_realtime_journal_db(&self) -> PathBuf {
+        self.e2ee_dir().join("realtime-journal.sqlite3")
+    }
+
+    pub fn e2ee_derivation_quota_db(&self) -> PathBuf {
+        self.e2ee_dir().join("derivation-quota.sqlite3")
     }
 
     pub fn data_dir(&self) -> &Path {
