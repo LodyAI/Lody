@@ -1346,6 +1346,37 @@ pub trait ApplicationService: Send + Sync {
     fn ids(&self) -> Arc<dyn IdGeneratorPort> {
         Arc::new(SequentialIdGenerator::default())
     }
+    /// Prepare or activate a machine identity through the authenticated local control socket.
+    /// Implementations verify the account, workspace and handoff pins before changing custody.
+    /// Return a v2 pairing receipt or a fixed LocalE2eePairingFailureSchema code as the error message.
+    fn local_e2ee_pairing(&self, _payload: Value) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_pairing_unavailable",
+        ))
+    }
+
+    /// Archive the explicitly selected machine identity after checking account and workspace binding.
+    fn local_e2ee_reset_identity(&self, _payload: Value) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_pairing_unavailable",
+        ))
+    }
+
+    /// Claim a signed desktop offer and install the workspace key. The offer is a secret.
+    /// On success return a public receipt with the workspace ID and its account/workspace reference.
+    fn pair_remote_machine_offer(
+        &self,
+        _offer_token: &str,
+        _json_output: bool,
+    ) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_pairing_unavailable",
+        ))
+    }
+
     fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {
         Err(PortError::capability_unavailable("e2eeRemoteRpc"))
     }

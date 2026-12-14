@@ -2519,6 +2519,7 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
             "/workspace-bundle",
             post(crate::controls_ipc::handle_workspace_bundle),
         )
+        .merge(crate::e2ee_pairing_ipc::routes())
         .layer(DefaultBodyLimit::disable())
         .with_state(shared)
 }
