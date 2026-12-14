@@ -1,5 +1,7 @@
 use crate::cloud_config::CloudSessionConfig;
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use lody_core::e2ee::retained_binding::{
     RetainedModeVerdict, classify_retained_e2ee_mode, validate_workspace_id_component,
 };
@@ -12,7 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -268,7 +272,7 @@ fn default_expires_in() -> u64 {
 }
 
 fn build_no_proxy_spec(network: &BackendNetworkPolicy) -> String {
-    let mut entries: Vec<&str> = vec!["localhost", "127.0.0.1", "::1"];
+    let mut entries: Vec<&str> = vec!["localhost", ".localhost", "127.0.0.1", "127.0.0.0/8", "::1"];
     for entry in &network.no_proxy {
         let trimmed = entry.trim();
         if !trimmed.is_empty() {
@@ -276,6 +280,114 @@ fn build_no_proxy_spec(network: &BackendNetworkPolicy) -> String {
         }
     }
     entries.join(",")
+}
+
+fn is_loopback_target(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let normalized = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if normalized.eq_ignore_ascii_case("localhost")
+        || normalized.to_ascii_lowercase().ends_with(".localhost")
+    {
+        return true;
+    }
+    let Ok(ip) = normalized.parse::<IpAddr>() else {
+        return false;
+    };
+    ip.is_loopback()
+        || matches!(
+            ip,
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        )
+}
+
+fn resolve_system_proxy_url(
+    url: &reqwest::Url,
+    system_matcher: &hyper_util::client::proxy::matcher::Matcher,
+    no_proxy_matcher: &hyper_util::client::proxy::matcher::Matcher,
+) -> Option<reqwest::Url> {
+    if is_loopback_target(url) {
+        return None;
+    }
+    let uri = url.as_str().parse::<http::Uri>().ok()?;
+    // `Matcher::intercept` checks the configured `.no(...)` exclusion rules first and returns
+    // `None` when the destination host matches any bypass rule.
+    no_proxy_matcher.intercept(&uri)?;
+    let intercepted = system_matcher.intercept(&uri)?;
+    let mut proxy_url = intercepted.uri().to_string().parse::<reqwest::Url>().ok()?;
+    if let Some((user, pass)) = intercepted.raw_auth() {
+        if proxy_url.set_username(user).is_err() {
+            return None;
+        }
+        if !pass.is_empty() && proxy_url.set_password(Some(pass)).is_err() {
+            return None;
+        }
+    } else if let Some(encoded) = intercepted
+        .basic_auth()
+        .and_then(|hv| hv.to_str().ok())
+        .and_then(|s| s.strip_prefix("Basic "))
+        && let Ok(decoded) = STANDARD.decode(encoded.trim())
+        && let Ok(creds) = String::from_utf8(decoded)
+    {
+        let (user, pass) = match creds.split_once(':') {
+            Some((u, p)) => (u, Some(p)),
+            None => (creds.as_str(), None),
+        };
+        if proxy_url.set_username(user).is_err() {
+            return None;
+        }
+        if let Some(p) = pass
+            && !p.is_empty()
+            && proxy_url.set_password(Some(p)).is_err()
+        {
+            return None;
+        }
+    }
+    Some(proxy_url)
+}
+
+fn build_proxy_with_system_matcher(
+    network: &BackendNetworkPolicy,
+    system_matcher: hyper_util::client::proxy::matcher::Matcher,
+) -> PortResult<reqwest::Proxy> {
+    let no_proxy_spec = build_no_proxy_spec(network);
+    if let Some(proxy_raw) = network
+        .https_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(reqwest::Proxy::all(proxy_raw)
+            .map_err(|e| {
+                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
+            })?
+            .no_proxy(reqwest::NoProxy::from_string(&no_proxy_spec)));
+    }
+
+    // Even when `network.https_proxy` is unset, reqwest's default `system()` matcher reads OS
+    // and env proxy settings (on macOS without applying bypass exceptions for loopback/no_proxy),
+    // which routes `http://127.0.0.1:<port>` through a local HTTP proxy that returns 502.
+    let system_matcher = Arc::new(system_matcher);
+    let no_proxy_matcher = Arc::new(
+        hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://proxy-bypass-sentinel.invalid")
+            .no(&no_proxy_spec)
+            .build(),
+    );
+    Ok(reqwest::Proxy::custom(move |url| {
+        resolve_system_proxy_url(url, &system_matcher, &no_proxy_matcher)
+    }))
+}
+
+pub(crate) fn build_http_proxy(network: &BackendNetworkPolicy) -> PortResult<reqwest::Proxy> {
+    build_proxy_with_system_matcher(
+        network,
+        hyper_util::client::proxy::matcher::Matcher::from_system(),
+    )
 }
 
 /// Loads and parses all PEM certificates from `network.custom_ca_bundle_path`.
@@ -339,19 +451,7 @@ pub(crate) fn build_async_http_client_with_redirect(
     if let Some(t) = request_timeout {
         builder = builder.timeout(t);
     }
-    if let Some(proxy_raw) = network
-        .https_proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let proxy = reqwest::Proxy::all(proxy_raw)
-            .map_err(|e| {
-                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
-            })?
-            .no_proxy(reqwest::NoProxy::from_string(&build_no_proxy_spec(network)));
-        builder = builder.proxy(proxy);
-    }
+    builder = builder.proxy(build_http_proxy(network)?);
     for cert in load_custom_ca_certificates(network)? {
         builder = builder.add_root_certificate(cert);
     }
@@ -376,19 +476,7 @@ pub fn build_blocking_http_client(
         .connect_timeout(connect_timeout)
         .timeout(Duration::from_secs(15))
         .user_agent("lody-cli-rs");
-    if let Some(proxy_raw) = network
-        .https_proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let proxy = reqwest::Proxy::all(proxy_raw)
-            .map_err(|e| {
-                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
-            })?
-            .no_proxy(reqwest::NoProxy::from_string(&build_no_proxy_spec(network)));
-        builder = builder.proxy(proxy);
-    }
+    builder = builder.proxy(build_http_proxy(network)?);
     for cert in load_custom_ca_certificates(network)? {
         builder = builder.add_root_certificate(cert);
     }
@@ -1356,5 +1444,146 @@ AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
         assert_eq!(async_empty.kind, PortErrorKind::InvalidInput);
         assert_eq!(blocking_empty.kind, PortErrorKind::InvalidInput);
         assert_eq!(async_empty.message, blocking_empty.message);
+    }
+
+    #[test]
+    fn system_proxy_bypass_exempts_loopback_and_no_proxy_while_proxying_public_hosts() {
+        let policy = BackendNetworkPolicy {
+            https_proxy: None,
+            no_proxy: vec![".corp.local".to_string(), "10.20.0.0/16".to_string()],
+            ..BackendNetworkPolicy::default()
+        };
+        let system_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://alice:s3cr3t@127.0.0.1:17890")
+            .build();
+        let no_proxy_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all("http://proxy-bypass-sentinel.invalid")
+            .no(build_no_proxy_spec(&policy))
+            .build();
+
+        for bypass_url in [
+            "http://127.0.0.1:4312/health",
+            "http://127.0.0.42:4312/health",
+            "http://localhost:4312/health",
+            "http://sub.localhost:4312/health",
+            "http://[::1]:4312/health",
+            "https://api.corp.local/v1",
+            "http://10.20.1.5:8080/status",
+        ] {
+            let url = reqwest::Url::parse(bypass_url).unwrap();
+            assert_eq!(
+                resolve_system_proxy_url(&url, &system_matcher, &no_proxy_matcher),
+                None,
+                "expected direct connection for {bypass_url}"
+            );
+        }
+
+        let public_url = reqwest::Url::parse("https://cloud.lody.ai/api").unwrap();
+        let resolved = resolve_system_proxy_url(&public_url, &system_matcher, &no_proxy_matcher)
+            .expect("expected public URL to still use system proxy");
+        assert_eq!(resolved.as_str(), "http://alice:s3cr3t@127.0.0.1:17890/");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_clients_connect_directly_to_loopback_while_non_exempt_uses_system_proxy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = target_listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                if stream.read(&mut buf).await.is_ok() {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await
+                        .expect("write mock loopback response");
+                }
+            }
+        });
+
+        // Fake system proxy returning 502 Bad Gateway whenever any request is routed through it.
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = proxy_listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                if stream.read(&mut buf).await.is_ok() {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .expect("write mock proxy response");
+                }
+            }
+        });
+
+        let policy = BackendNetworkPolicy {
+            https_proxy: None,
+            no_proxy: vec!["bypass.invalid".to_string()],
+            ..BackendNetworkPolicy::default()
+        };
+        let system_matcher = hyper_util::client::proxy::matcher::Matcher::builder()
+            .all(format!("http://{proxy_addr}"))
+            .build();
+
+        let async_client = reqwest::Client::builder()
+            .proxy(build_proxy_with_system_matcher(&policy, system_matcher).unwrap())
+            .build()
+            .unwrap();
+        let loopback_url = format!("http://{target_addr}/ping");
+        let loopback_resp = async_client.get(&loopback_url).send().await.unwrap();
+        assert_eq!(loopback_resp.status(), StatusCode::OK);
+        assert_eq!(loopback_resp.text().await.unwrap(), "ok");
+
+        let proxied_resp = async_client
+            .get("http://public.invalid/test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxied_resp.status(), StatusCode::BAD_GATEWAY);
+
+        // Also confirm the public builders (`build_http_client`, `build_async_http_client`,
+        // `build_blocking_http_client`) succeed against loopback directly.
+        let async_pub = build_async_http_client(&policy, Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(
+            async_pub.get(&loopback_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let blocking_addr = target_addr;
+        let policy_blocking = policy.clone();
+        let blocking_status = tokio::task::spawn_blocking(move || {
+            let client = build_blocking_http_client(&policy_blocking).unwrap();
+            client
+                .get(format!("http://{blocking_addr}/ping"))
+                .send()
+                .unwrap()
+                .status()
+        })
+        .await
+        .unwrap();
+        assert_eq!(blocking_status, StatusCode::OK);
+
+        let policy_lib = policy.clone();
+        let lib_status = tokio::task::spawn_blocking(move || {
+            let client = crate::build_http_client(&policy_lib).unwrap();
+            client
+                .get(format!("http://{blocking_addr}/ping"))
+                .send()
+                .unwrap()
+                .status()
+        })
+        .await
+        .unwrap();
+        assert_eq!(lib_status, StatusCode::OK);
+
+        target_task.abort();
+        proxy_task.abort();
     }
 }

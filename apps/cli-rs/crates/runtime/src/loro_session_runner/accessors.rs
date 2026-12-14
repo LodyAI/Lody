@@ -31,6 +31,41 @@ impl LoroSessionRunner {
         Arc::clone(&self.data_plane)
     }
 
+    pub(crate) async fn read_turn_provenance_and_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> (
+        Option<serde_json::Value>,
+        Option<serde_json::Map<String, serde_json::Value>>,
+    ) {
+        let dp = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let sid = session_id.to_string();
+        let tid = turn_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let raw_input_config = dp
+                .read_loro_session_history_entries(&ws, &sid)
+                .ok()
+                .and_then(|entries| {
+                    entries.into_iter().rev().find_map(|entry| {
+                        let matches_id = entry
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|id| id == tid);
+                        matches_id
+                            .then(|| entry.get("inputConfig").cloned())
+                            .flatten()
+                    })
+                });
+            let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
+            (raw_input_config, meta_fields)
+        })
+        .await
+        .unwrap_or((None, None))
+    }
+
     pub(crate) fn data_dir(&self) -> Option<&Path> {
         self.data_dir.as_deref()
     }

@@ -1652,7 +1652,15 @@ impl LoroSessionRunner {
             ));
         }
 
-        let turn_input_cfg = crate::invocation_context::sanitize_loro_turn_input_config(&turn);
+        let (raw_turn_input_cfg, meta_fields) = self
+            .read_turn_provenance_and_meta(workspace_id, session_id, &turn_id)
+            .await;
+        let turn_input_cfg =
+            crate::invocation_context::sanitize_loro_turn_input_config_with_provenance(
+                &turn,
+                raw_turn_input_cfg.as_ref(),
+                meta_fields.as_ref(),
+            );
         crate::invocation_context::record_turn_input_config(
             &mut slot.lock().turn_input_configs,
             &turn_id,
@@ -1745,6 +1753,7 @@ impl LoroSessionRunner {
                             return;
                         }
                         let history_sync_timeout = *self.history_sync_timeout.read();
+                        let push_sink = self.push_sink.read().clone();
                         let Some(spawn_res) =
                             run_cancellable_prepare_agent_spawn(PrepareAgentSpawnArgs {
                                 deps: Arc::clone(&self.deps),
@@ -1767,6 +1776,7 @@ impl LoroSessionRunner {
                                 generation,
                                 slot: Arc::clone(slot),
                                 sink: sink.clone(),
+                                push_sink,
                             })
                             .await
                         else {

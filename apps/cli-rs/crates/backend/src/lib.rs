@@ -74,27 +74,7 @@ pub(crate) fn build_http_client(network: &BackendNetworkPolicy) -> PortResult<Cl
         .connect_timeout(connect_timeout)
         .timeout(Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS))
         .user_agent("lody-cli-rs");
-    if let Some(proxy_raw) = network
-        .https_proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let mut no_proxy_entries: Vec<&str> = vec!["localhost", "127.0.0.1", "::1"];
-        for entry in &network.no_proxy {
-            let trimmed = entry.trim();
-            if !trimmed.is_empty() {
-                no_proxy_entries.push(trimmed);
-            }
-        }
-        let no_proxy_spec = no_proxy_entries.join(",");
-        let proxy = reqwest::Proxy::all(proxy_raw)
-            .map_err(|e| {
-                PortError::new(PortErrorKind::InvalidInput, format!("invalid proxy: {e}"))
-            })?
-            .no_proxy(reqwest::NoProxy::from_string(&no_proxy_spec));
-        builder = builder.proxy(proxy);
-    }
+    builder = builder.proxy(convex_client::build_http_proxy(network)?);
     for cert in convex_client::load_custom_ca_certificates(network)? {
         builder = builder.add_root_certificate(cert);
     }

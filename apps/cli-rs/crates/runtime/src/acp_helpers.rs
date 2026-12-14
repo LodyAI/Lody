@@ -1,11 +1,13 @@
 use lody_app::CustomCommandSpec;
 use lody_kernel::{Generation, KernelEvent};
 use lody_ports::{
-    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpFailure, AcpUserAction, AgentConfigRecord,
+    AcpAuthMethodSummary, AcpCapabilityRefreshOutcome, AcpFailure, AcpUserAction,
+    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId,
 };
+use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PromptFailureDisposition {
@@ -328,6 +330,132 @@ pub(crate) fn build_acp_capability_cache_entry(
     Value::Object(entry)
 }
 
+pub(crate) fn acp_capability_cache_entry_needs_refresh(
+    existing: Option<&Value>,
+    cfg: &AgentConfigRecord,
+) -> bool {
+    let Some(obj) = existing.and_then(Value::as_object) else {
+        return true;
+    };
+    let version = obj.get("cacheVersion").and_then(Value::as_u64).unwrap_or(0);
+    if version < ACP_CAPABILITY_CACHE_VERSION {
+        return true;
+    }
+    let fetched_at = obj.get("fetchedAt").and_then(Value::as_u64).unwrap_or(0);
+    if fetched_at == 0 {
+        return true;
+    }
+    if !obj.get("acknowledgedSteer").is_some_and(Value::is_boolean) {
+        return true;
+    }
+    let stored_cli = obj.get("cliType").and_then(Value::as_str).unwrap_or("");
+    let stored_agent = obj.get("agentType").and_then(Value::as_str).unwrap_or("");
+    stored_cli != cfg.cli_type || stored_agent != cfg.agent_type
+}
+
+/// Probes live ACP capabilities on session startup when Machine Flock does not yet hold
+/// a fresh v14 capability entry (for instance, newly created Custom Agent configs that
+/// never ran `machine/acp-capabilities-refresh`), writing the observed capabilities back
+/// so `acknowledgedSteer: false`, `sessionFork`, `goalActions`, `sessionTitle`, `modes`,
+/// `models`, and `configOptions` are immediately visible to clients.
+pub(crate) fn refresh_live_acp_capabilities_if_missing(
+    deps: &crate::DaemonDependencies,
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    cfg: &AgentConfigRecord,
+    cwd: &Path,
+) -> bool {
+    if cfg.id.trim().is_empty() {
+        return false;
+    }
+    let mid = &deps.machine_id.0;
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
+    };
+    if let Ok(existing) =
+        data_plane.flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
+        && !acp_capability_cache_entry_needs_refresh(existing.as_ref(), cfg)
+    {
+        return false;
+    }
+
+    let mut probe_cfg = cfg.clone();
+    let host_env = (deps.agent_env_builder)(cwd);
+    for key in ["PATH", "HOME", "USERPROFILE", "SystemRoot"] {
+        if let Some(val) = host_env.get(key) {
+            probe_cfg
+                .env
+                .entry(key.to_string())
+                .or_insert_with(|| val.clone());
+        }
+    }
+
+    let outcome = match deps
+        .artifacts
+        .probe_acp_capabilities(&probe_cfg, false, &|_| {})
+    {
+        Ok(out) => out,
+        Err(err) => {
+            lody_telemetry::tracing::debug!(
+                workspace_id = %workspace_id.0,
+                config_id = %cfg.id,
+                error = %err.message(),
+                "live ACP capability probe on session start skipped"
+            );
+            return false;
+        }
+    };
+
+    if outcome.success {
+        let entry = build_acp_capability_cache_entry(&outcome, deps.clock.now_epoch_ms().as_u64());
+        let wrote = match data_plane.write_acp_capabilities(workspace_id, mid, &cfg.id, &entry) {
+            Ok(()) => true,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    config_id = %cfg.id,
+                    error = %err.message(),
+                    "failed to write live ACP capabilities"
+                );
+                false
+            }
+        };
+        if !outcome.observed_model_config_options.is_empty() {
+            let per_model: BTreeMap<String, Value> = outcome
+                .observed_model_config_options
+                .iter()
+                .map(|(m, opts)| (m.clone(), json!(opts)))
+                .collect();
+            data_plane
+                .write_acp_model_config_options(
+                    workspace_id,
+                    mid,
+                    &cfg.id,
+                    &outcome.source_version,
+                    &per_model,
+                )
+                .log_warn_if_err("runtime.write_live_acp_model_config_options");
+        }
+        return wrote;
+    }
+    if outcome.auth_required && !outcome.auth_methods.is_empty() {
+        let methods = Value::Array(normalize_auth_methods_json(&outcome.auth_methods));
+        return match data_plane.write_acp_auth_methods(workspace_id, mid, &cfg.id, &methods) {
+            Ok(()) => true,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    config_id = %cfg.id,
+                    error = %err.message(),
+                    "failed to write live ACP auth methods"
+                );
+                false
+            }
+        };
+    }
+    false
+}
+
 pub(crate) fn run_authenticate_acp(
     runtime: &crate::DaemonRuntime,
     caller: &lody_ports::VerifiedPrincipal,
@@ -482,5 +610,58 @@ mod tests {
             supported.get("acknowledgedSteer").and_then(Value::as_bool),
             Some(true)
         );
+    }
+
+    #[test]
+    fn capability_cache_refresh_check_detects_missing_or_stale_entries() {
+        let cfg = AgentConfigRecord {
+            id: "cfg-custom".to_string(),
+            cli_type: "custom".to_string(),
+            agent_type: "custom".to_string(),
+            name: "Custom".to_string(),
+            env: BTreeMap::new(),
+            custom_acp: None,
+            runtime_overrides: None,
+        };
+        assert!(super::acp_capability_cache_entry_needs_refresh(None, &cfg));
+        assert!(super::acp_capability_cache_entry_needs_refresh(
+            Some(&json!({
+                "cliType": "custom",
+                "agentType": "custom",
+                "cacheVersion": 13,
+                "acknowledgedSteer": false,
+                "fetchedAt": 1_000
+            })),
+            &cfg
+        ));
+        assert!(super::acp_capability_cache_entry_needs_refresh(
+            Some(&json!({
+                "cliType": "custom",
+                "agentType": "custom",
+                "cacheVersion": 14,
+                "fetchedAt": 1_000
+            })),
+            &cfg
+        ));
+        assert!(super::acp_capability_cache_entry_needs_refresh(
+            Some(&json!({
+                "cliType": "builtin",
+                "agentType": "claude",
+                "cacheVersion": 14,
+                "acknowledgedSteer": true,
+                "fetchedAt": 1_000
+            })),
+            &cfg
+        ));
+        assert!(!super::acp_capability_cache_entry_needs_refresh(
+            Some(&json!({
+                "cliType": "custom",
+                "agentType": "custom",
+                "cacheVersion": 14,
+                "acknowledgedSteer": false,
+                "fetchedAt": 1_000
+            })),
+            &cfg
+        ));
     }
 }

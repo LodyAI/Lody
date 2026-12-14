@@ -418,19 +418,17 @@ pub(crate) async fn build_loro_prompt_blocks(
         let mut image_link_blocks = Vec::new();
         let mut comment_ref_texts = Vec::new();
         let mut visual_annotation_ref_texts = Vec::new();
-        let mut text_parts = Vec::new();
-        let mut has_text_block = false;
+        let mut raw_text_parts = Vec::new();
         let mut attachment_slots = Vec::new();
 
         for block in &raw_blocks {
             let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
             match kind {
                 "text" => {
-                    has_text_block = true;
                     if let Some(text) = block.get("text").and_then(Value::as_str)
                         && !text.trim().is_empty()
                     {
-                        text_parts.push(text.trim().to_owned());
+                        raw_text_parts.push(text.trim().to_owned());
                     }
                 }
                 "comment_reference" => {
@@ -492,9 +490,15 @@ pub(crate) async fn build_loro_prompt_blocks(
             }
         }
 
-        if text_parts.is_empty() && !has_text_block && !fallback_text.trim().is_empty() {
-            text_parts.push(fallback_text.trim().to_owned());
-        }
+        // `turn.prompt` (`inputConfig.prompt`) owns effective execution text, including
+        // accepted AgentConfig `customPrompt` and frozen AgentRole instructions;
+        // `inputBlocks` text retains raw authored prose for editing and is only used when
+        // no execution prompt was stored.
+        let text_parts = if !fallback_text.trim().is_empty() {
+            vec![fallback_text.trim().to_owned()]
+        } else {
+            raw_text_parts
+        };
 
         let mut prefix_parts =
             Vec::with_capacity(comment_ref_texts.len() + visual_annotation_ref_texts.len());
@@ -705,7 +709,7 @@ mod tests {
 
         let turn = make_turn(
             Some("u-owner"),
-            "fallback",
+            "",
             vec![
                 json!({ "type": "text", "text": " First " }),
                 json!({
@@ -1524,6 +1528,94 @@ mod tests {
             blocks[3],
             AcpPromptBlock::Text {
                 text: " look".to_string(),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn composed_prompt_overrides_authored_text_block_for_role_and_custom_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = make_store(dir.path(), "m-1");
+        let ws = WorkspaceId("ws-role-prompt".to_string());
+        let sid = "sess-role-prompt";
+
+        let turn = make_turn(
+            Some("u-owner"),
+            "Custom system prompt\n\nRole instruction prefix\n\nSolve the task",
+            vec![json!({ "type": "text", "text": "Solve the task" })],
+        );
+        let blocks = build_loro_prompt_blocks(&store, &ws, sid, &turn, false, Some("u-owner"))
+            .await
+            .expect("build composed prompt blocks");
+        assert_eq!(
+            blocks,
+            vec![AcpPromptBlock::Text {
+                text: "Custom system prompt\n\nRole instruction prefix\n\nSolve the task"
+                    .to_string(),
+            }]
+        );
+
+        let prepared = store
+            .prepare_local_image(&PrepareLocalImageRequest {
+                workspace_id: ws.clone(),
+                session_id: SessionId(sid.to_string()),
+                image_id: "img-role-inline".to_string(),
+                source: LocalImageSource::Base64 {
+                    base64: STANDARD.encode(b"role-img"),
+                },
+                file_name: "ref.png".to_string(),
+                mime_type: "image/png".to_string(),
+            })
+            .unwrap();
+        let authored = "Inspect [Image #1: ref.png] carefully";
+        let start = "Inspect ".encode_utf16().count();
+        let end = "Inspect [Image #1: ref.png]".encode_utf16().count();
+        let interleaved_turn = make_turn(
+            Some("u-owner"),
+            &format!("Custom system prompt\n\nRole instruction prefix\n\n{authored}"),
+            vec![
+                json!({
+                    "type": "image",
+                    "imageId": prepared.image_id,
+                    "localImageId": prepared.local_image_id,
+                    "machineId": prepared.machine_id,
+                    "transport": "local",
+                    "mimeType": "image/png",
+                    "fileName": "ref.png"
+                }),
+                json!({
+                    "type": "text",
+                    "text": authored,
+                    "spans": [{
+                        "start": start,
+                        "end": end,
+                        "kind": "attachment",
+                        "label": "ref.png",
+                        "target": "0"
+                    }]
+                }),
+            ],
+        );
+        let interleaved_blocks =
+            build_loro_prompt_blocks(&store, &ws, sid, &interleaved_turn, false, Some("u-owner"))
+                .await
+                .expect("build composed inline prompt blocks");
+        assert_eq!(
+            interleaved_blocks[0],
+            AcpPromptBlock::Text {
+                text:
+                    "Custom system prompt\n\nRole instruction prefix\n\nInspect [Image #1: ref.png]"
+                        .to_string(),
+            }
+        );
+        assert!(matches!(
+            interleaved_blocks[1],
+            AcpPromptBlock::Image { .. }
+        ));
+        assert_eq!(
+            interleaved_blocks[3],
+            AcpPromptBlock::Text {
+                text: " carefully".to_string(),
             }
         );
     }

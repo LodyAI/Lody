@@ -17,10 +17,14 @@ const MAX_RETAINED_TURN_CONFIGS: usize = 16;
 
 /// Builds a sanitized `inputConfig` object for `session/get-active-invocation-context`.
 ///
-/// Only non-secret routing/model/mode fields from the turn record are included;
-/// private `AgentConfigRecord` fields (`env`, `command`, `customAcp`) and prompt
-/// bodies are never exported.
-pub(crate) fn sanitize_loro_turn_input_config(turn: &LoroPendingUserTurn) -> Value {
+/// Includes safe routing/model/mode fields, frozen execution `prompt`, and frozen
+/// Agent Role provenance (`agentRoleId`, `agentRoleRevision`, `agentRoleSnapshot`),
+/// while never exporting private `AgentConfigRecord` fields (`env`, `command`, `customAcp`).
+pub(crate) fn sanitize_loro_turn_input_config_with_provenance(
+    turn: &LoroPendingUserTurn,
+    raw_input_config: Option<&Value>,
+    session_meta_fields: Option<&Map<String, Value>>,
+) -> Value {
     let mut map = Map::new();
     if let Some(id) = turn
         .agent_config_id
@@ -85,6 +89,59 @@ pub(crate) fn sanitize_loro_turn_input_config(turn: &LoroPendingUserTurn) -> Val
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         map.insert("configOptionValues".to_string(), Value::Object(opts));
+    }
+    let prompt = (!turn.prompt.trim().is_empty())
+        .then(|| turn.prompt.trim())
+        .or_else(|| {
+            raw_input_config
+                .and_then(|v| v.get("prompt"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(prompt) = prompt {
+        map.insert("prompt".to_string(), Value::String(prompt.to_string()));
+    }
+    let raw_obj = raw_input_config.and_then(Value::as_object);
+    if let Some(role_id) = raw_obj
+        .and_then(|o| o.get("agentRoleId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            session_meta_fields
+                .and_then(|m| m.get("agentRoleId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        map.insert(
+            "agentRoleId".to_string(),
+            Value::String(role_id.to_string()),
+        );
+    }
+    if let Some(rev) = raw_obj
+        .and_then(|o| o.get("agentRoleRevision"))
+        .filter(|v| v.is_number())
+        .or_else(|| {
+            session_meta_fields
+                .and_then(|m| m.get("agentRoleRevision"))
+                .filter(|v| v.is_number())
+        })
+    {
+        map.insert("agentRoleRevision".to_string(), rev.clone());
+    }
+    if let Some(snapshot) = raw_obj
+        .and_then(|o| o.get("agentRoleSnapshot"))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            session_meta_fields
+                .and_then(|m| m.get("agentRoleSnapshot"))
+                .filter(|v| v.is_object())
+        })
+    {
+        map.insert("agentRoleSnapshot".to_string(), snapshot.clone());
     }
     Value::Object(map)
 }
@@ -465,7 +522,21 @@ mod tests {
             config_option_values,
             status: "pending".to_string(),
         };
-        let sanitized = sanitize_loro_turn_input_config(&turn);
+        let sanitized = sanitize_loro_turn_input_config_with_provenance(
+            &turn,
+            Some(&json!({
+                "agentRoleId": "role-1",
+                "agentRoleRevision": 1,
+                "agentRoleSnapshot": {
+                    "id": "role-1",
+                    "name": "Reviewer",
+                    "promptPrefix": "Initial instruction"
+                },
+                "env": { "SECRET": "drop" },
+                "command": "drop"
+            })),
+            None,
+        );
         assert_eq!(sanitized["agentConfigId"], "cfg-1");
         assert_eq!(sanitized["cliType"], "builtin");
         assert_eq!(sanitized["agentType"], "claude");
@@ -473,10 +544,21 @@ mod tests {
         assert_eq!(sanitized["modelId"], "sonnet");
         assert_eq!(sanitized["mcpServerIds"], json!(["docs", "gh"]));
         assert_eq!(sanitized["configOptionValues"]["thinking"], "high");
-        assert!(sanitized.get("prompt").is_none());
+        assert_eq!(sanitized["prompt"], "sensitive prompt");
+        assert_eq!(sanitized["agentRoleId"], "role-1");
+        assert_eq!(sanitized["agentRoleRevision"], 1);
+        assert_eq!(
+            sanitized["agentRoleSnapshot"]["promptPrefix"],
+            "Initial instruction"
+        );
         assert!(sanitized.get("inputBlocks").is_none());
         assert!(sanitized.get("customAcp").is_none());
         assert!(sanitized.get("env").is_none());
+        assert!(sanitized.get("command").is_none());
+
+        let fallback_sanitized = sanitize_loro_turn_input_config_with_provenance(&turn, None, None);
+        assert_eq!(fallback_sanitized["prompt"], "sensitive prompt");
+        assert!(fallback_sanitized.get("agentRoleId").is_none());
     }
 
     #[test]
