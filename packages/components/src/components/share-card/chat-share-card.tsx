@@ -4,6 +4,8 @@ import { readMessageQuote, sanitizeMessageTextSpans, type MessageTextSpan } from
 import { cn } from '@lody/views/lib/cn';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { scopedConversationTheme } from '@lody/views/conversation/tokens.stylex';
+import { scopedThemeColors as scopedViewsThemeColors } from '@lody/views/tokens/theme-colors.stylex';
+import { scopedThemeSpace as scopedViewsThemeSpace } from '@lody/views/tokens/theme-scale.stylex';
 import {
   getMentionKindIcon,
   MENTION_CHIP_CLASS_NAME,
@@ -525,7 +527,9 @@ export function ChatShareCard({
       theme === 'light' ? productLightPalette : productDarkPalette,
       scopedConversationTheme,
       scopedThemeColors,
-      scopedThemeSpace
+      scopedThemeSpace,
+      scopedViewsThemeColors,
+      scopedViewsThemeSpace
     ).className
   );
   const captionParams = meta?.params?.filter((param) => param.trim().length > 0) ?? [];
