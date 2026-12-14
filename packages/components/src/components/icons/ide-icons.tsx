@@ -4,7 +4,7 @@ import sublimeIconUrl from '@/assets/sublime-icon.png';
 import ghosttyIconUrl from '@/assets/ghostty-icon.png';
 import seeIconUrl from '@/assets/see-icon.png';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { iconSurface } from './surface';
 
 export function TerminalIcon(props: SVGProps<SVGSVGElement>) {

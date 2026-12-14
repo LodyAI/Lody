@@ -767,7 +767,7 @@ test('staged Sorbet bundle runs version, live standalone ACP initialize, and ext
 test('Sorbet target binary staging swaps connector and sandbox-runtime vendor assets per target platform and arch', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'lody-sorbet-target-'))
   try {
-    const version = '0.1.0-alpha.43'
+    const version = '0.1.0-alpha.44'
     const emptySourceRoot = path.join(root, 'empty-source')
     await mkdir(emptySourceRoot, { recursive: true })
     await writeFile(path.join(emptySourceRoot, 'package.json'), JSON.stringify({ name: 'empty' }))

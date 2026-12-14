@@ -2821,3 +2821,165 @@ describe('MCP chat steering', () => {
     }
   });
 });
+
+describe('standalone CLI session chat steer and delivery receipts', () => {
+  async function standaloneFixture(options?: { activeTurn?: boolean }) {
+    const fixture = createFixture('codex', undefined, true);
+    await fixture.seedChat();
+    const doc = await fixture.manager.getOrCreateSessionDoc(sessionId);
+    const backend = await createSessionBackend(doc, await doc.getMetaState());
+    if (options?.activeTurn !== false) {
+      await backend.appendHistoryTurn({
+        id: 'local-active-assistant',
+        role: 'assistant',
+        finished: false,
+        timestamp: '2026-10-10T00:00:00.000Z',
+        items: [],
+        fileDiff: [],
+      });
+    }
+    vi.spyOn(workspaceAccess, 'canRequestMachineForCliToken').mockResolvedValue({ allowed: true });
+    vi.spyOn(commandRuntime, 'dispatchLocalControl').mockResolvedValue([
+      {
+        type: 'machine/status_response',
+        machineId,
+        success: true,
+      },
+    ] as never);
+    return {
+      ...fixture,
+      doc,
+      run: (deliveryMode: 'queue' | 'steer') =>
+        sendSessionChatResult(
+          fixture.environment.auth,
+          fixture.environment.workspace,
+          fixture.manager,
+          sessionId,
+          'Redirect work',
+          {},
+          undefined,
+          undefined,
+          { deliveryMode }
+        ),
+    };
+  }
+
+  it.each([
+    {
+      name: 'steers a busy same-machine session via Machine RPC when no in-process daemon host is bound',
+      response: (id: string): SessionSteerResponse => ({
+        type: 'session/steer_response',
+        sessionId,
+        userTurnId: id,
+        applied: true,
+        disposition: 'applied',
+      }),
+      expectedDelivery: 'steered' as const,
+      applied: true,
+    },
+    {
+      name: 'reports queued and persists the session write when same-machine standalone steer is unsupported',
+      response: (id: string): SessionSteerResponse => ({
+        type: 'session/steer_response',
+        sessionId,
+        userTurnId: id,
+        applied: false,
+        recoveryOwned: true,
+        disposition: 'unsupported',
+      }),
+      expectedDelivery: 'queued' as const,
+      applied: false,
+    },
+  ])('$name', async ({ response, expectedDelivery, applied }) => {
+    const fixture = await standaloneFixture({ activeTurn: true });
+    const synced = vi.spyOn(fixture.doc, 'waitUntilSynced');
+    const steerCalls: Array<{ expectedTurnId: string; userTurnId: string }> = [];
+    const client = {
+      requestSessionSteer: async (input: { expectedTurnId: string; userTurnId: string }) => {
+        steerCalls.push({ expectedTurnId: input.expectedTurnId, userTurnId: input.userTurnId });
+        return response(input.userTurnId);
+      },
+      requestSessionDispatchTurn: async () => null,
+    } as unknown as Parameters<Parameters<typeof commandRuntime.withMachineRpcClient>[1]>[0];
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, fn) =>
+      fn(client)
+    );
+
+    const result = await fixture.run('steer');
+    expect(result.delivery).toBe(expectedDelivery);
+    expect(steerCalls).toEqual([
+      { expectedTurnId: 'local-active-assistant', userTurnId: result.userTurnId },
+    ]);
+    expect(synced).toHaveBeenCalled();
+    expect(fixture.metadata.get(getSessionRoomId(sessionId))).not.toHaveProperty('latestUserMsgId');
+    if (applied) {
+      expect((await fixture.history()).at(-1)).toMatchObject({
+        id: result.userTurnId,
+        status: 'processing',
+        inputConfig: { _lodyDeliveryKind: 'steer' },
+      });
+      expect((await fixture.history()).at(-1)?.inputConfig?.chainDepth).toBeUndefined();
+    }
+  });
+
+  it('rejects structured completion waiting combined with steer delivery before any mutation', async () => {
+    const fixture = await standaloneFixture({ activeTurn: true });
+    const historyBefore = await fixture.history();
+    const steerMock = vi.fn();
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, fn) =>
+      fn({
+        requestSessionSteer: steerMock,
+        requestSessionDispatchTurn: async () => null,
+      } as unknown as Parameters<Parameters<typeof commandRuntime.withMachineRpcClient>[1]>[0])
+    );
+
+    await expect(
+      sendSessionChatResult(
+        fixture.environment.auth,
+        fixture.environment.workspace,
+        fixture.manager,
+        sessionId,
+        'Redirect work',
+        {},
+        // @ts-expect-error -- structured completion waits are forbidden with steer delivery
+        { outputMode: 'json', timeoutMs: 5_000 },
+        undefined,
+        { deliveryMode: 'steer' }
+      )
+    ).rejects.toThrow('Cannot combine structured completion waiting with steer delivery.');
+    expect(steerMock).not.toHaveBeenCalled();
+    expect(await fixture.history()).toHaveLength(historyBefore.length);
+  });
+
+  it('dispatches normally and reports dispatched or queued without invoking steer when idle or in queue mode', async () => {
+    const idleFixture = await standaloneFixture({ activeTurn: false });
+    const steerMock = vi.fn();
+    const idleClient = {
+      requestSessionSteer: steerMock,
+      requestSessionDispatchTurn: async () => null,
+    } as unknown as Parameters<Parameters<typeof commandRuntime.withMachineRpcClient>[1]>[0];
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, fn) =>
+      fn(idleClient)
+    );
+
+    const idleSteerResult = await idleFixture.run('steer');
+    expect(idleSteerResult.delivery).toBe('dispatched');
+    expect(steerMock).not.toHaveBeenCalled();
+    expect(idleFixture.metadata.get(getSessionRoomId(sessionId))).toHaveProperty(
+      'latestUserMsgId',
+      idleSteerResult.userTurnId
+    );
+
+    const busyFixture = await standaloneFixture({ activeTurn: true });
+    vi.spyOn(commandRuntime, 'withMachineRpcClient').mockImplementation(async (_args, fn) =>
+      fn(idleClient)
+    );
+    const busyQueueResult = await busyFixture.run('queue');
+    expect(busyQueueResult.delivery).toBe('queued');
+    expect(steerMock).not.toHaveBeenCalled();
+    expect(busyFixture.metadata.get(getSessionRoomId(sessionId))).toHaveProperty(
+      'latestUserMsgId',
+      busyQueueResult.userTurnId
+    );
+  });
+});

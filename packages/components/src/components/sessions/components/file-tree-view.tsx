@@ -19,7 +19,7 @@ import {
 } from '@/hooks/use-local-project-file-paths';
 import { buildFileTreeFromPaths, markFileTreeModified } from '@/lib/file-tree';
 import { getBasename } from '@/lib';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import {
   flattenVisibleFileTreeRows,

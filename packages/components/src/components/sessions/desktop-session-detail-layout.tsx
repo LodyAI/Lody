@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { motion, useReducedMotion } from 'framer-motion';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import type { ImperativePanelHandle } from 'react-resizable-panels';
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/ui/resizable';
 import { FocusScope } from '@/ui/focus-scope';

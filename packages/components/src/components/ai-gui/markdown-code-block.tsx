@@ -16,7 +16,7 @@ import { conversationFontSizeAtom } from '@/atoms/settings';
 import * as stylex from '@stylexjs/stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { withClassName } from '@/lib/stylex';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { useMarkdownCodeTokens, type MarkdownCodeToken } from './markdown-code-highlight';
 

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlarmClock, CalendarClock, ChevronDown, Repeat } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { getServerNow, resolveFireMs, type PendingScheduledTask } from '@lody/shared';
 import { themeColors } from '../../style/theme-colors.stylex';
 import {

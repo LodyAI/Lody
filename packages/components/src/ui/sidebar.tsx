@@ -15,7 +15,7 @@ import {
 } from '../style/theme-scale.stylex';
 
 import { useIsMobile } from '@/hooks/use-mobile';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { field } from '@lody/ui/field/field.tokens.stylex';

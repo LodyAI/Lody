@@ -1,46 +1,26 @@
 /**
- * Docs-owned, display-only previews for the Settings reference pages. These
- * replace the former static screenshots for:
+ * Docs previews for the Settings reference pages:
  *
- * - Subscription quota → `QuotaPreview`
- * - Token usage and estimated cost → `UsagePreview`
- * - Browser permission prompt / mobile OS notification banner
- *   → `NotificationPreview` (browser + mobile variants)
+ * - Subscription quota → `QuotaPreview` (`@lody/views/quota-card`)
+ * - Token usage and estimated cost → `UsagePreview` (`@lody/views/usage-calendar`)
+ * - Browser permission prompt / mobile OS notification banner → `NotificationPreview`
  *
- * The markup is copied/inspired from the app surfaces named in each component
- * comment below, but this file never imports app runtime code (`@/*`,
- * `@lody/*`, Convex, jotai, i18next, …). Data is synthetic and every preview
- * renders completely in prerendered HTML; see `site-docs/AGENTS.md` →
- * "Product replica boundary".
+ * All data is synthetic and renders completely in prerendered HTML; see
+ * `site-docs/AGENTS.md` → "Product replica boundary".
  */
 
+import { QuotaCard } from '@lody/views/quota-card';
+import { UsageCalendarView, type UsageCalendarDayItem } from '@lody/views/usage-calendar';
 import { localeCode, type SiteLocale } from '@site/src/site-pages/shared';
-import { Bell, Coins, DollarSign, Pencil, X } from 'lucide-react';
+import { Bell, X } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { AnthropicIcon, OpenAIIcon } from '../landing-replica/icons';
-import { cn } from '../landing-replica/utils';
+import { SiteViewsPreviewScope } from '../views-preview-scope';
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
 type PreviewProps = { locale?: SiteLocale };
-
-function formatCompact(value: number, locale: SiteLocale): string {
-  return new Intl.NumberFormat(localeCode(locale), {
-    notation: 'compact',
-    maximumFractionDigits: 1,
-  }).format(value);
-}
-
-function formatUsd(value: number, locale: SiteLocale): string {
-  return new Intl.NumberFormat(localeCode(locale), {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(value);
-}
 
 function PreviewFrame({ children, label }: { children: ReactNode; label: string }) {
   return (
@@ -292,118 +272,57 @@ const QUOTA_COPY: Record<SiteLocale, QuotaCopy> = {
   },
 };
 
-function MachineIdentity({
-  name,
-  meta,
-  editable = false,
-}: {
-  name: string;
-  meta: string;
-  editable?: boolean;
-}) {
-  return (
-    <div className="flex min-w-0 items-start gap-2">
-      <span
-        aria-hidden="true"
-        className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-status-success"
-      />
-      <div className="min-w-0">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-sm font-medium text-foreground">{name}</span>
-          {editable ? (
-            <Pencil aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          ) : null}
-        </div>
-        <p className="mt-0.5 text-xs text-muted-foreground">{meta}</p>
-      </div>
-    </div>
-  );
-}
-
-function QuotaWindowRow({ window }: { window: QuotaWindowCopy }) {
-  const percent = Math.min(100, Math.max(0, window.percent));
-  return (
-    <div className="min-w-0">
-      <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-none">
-        <span className="shrink-0 font-medium text-foreground/80">{window.label}</span>
-        <span className="relative h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
-          <span
-            className="absolute inset-y-0 left-0 rounded-full bg-muted-foreground/70"
-            style={{ width: `${percent}%` }}
-          />
-        </span>
-        <span className="w-8 shrink-0 text-right tabular-nums text-foreground">
-          {window.percent}%
-        </span>
-      </div>
-      <p
-        className="mt-1 truncate text-[10px] leading-none text-muted-foreground"
-        title={window.reset}
-      >
-        {window.reset}
-      </p>
-    </div>
-  );
-}
-
-function ProviderQuotaCard({ provider }: { provider: QuotaProviderCopy }) {
-  const Icon = provider.name === 'Claude' ? AnthropicIcon : OpenAIIcon;
-  return (
-    <div className="min-w-0 rounded-lg border border-border bg-card px-3 py-2.5">
-      <div className="flex items-center gap-1.5 text-xs font-medium text-card-foreground">
-        <Icon aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        <span>{provider.name}</span>
-      </div>
-      <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1">
-        {provider.windows.map((window) => (
-          <QuotaWindowRow key={window.label} window={window} />
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/**
- * Display-only replica of the Machines quota section: the machine list shape
- * copied from `account-machines-overview.tsx` and the compact 5h/7d meter layout
- * from `provider-row.tsx`. The surrounding pane/detail structure follows
- * `machine-detail-pane.tsx` and the `MachineDetailPane` story.
- */
+/** Subscription quota preview rendered directly with @lody/views/quota-card. */
 export function QuotaPreview({ locale = 'en' }: PreviewProps) {
   const copy = QUOTA_COPY[locale];
 
   return (
     <div className="my-6">
-      <PreviewFrame label={copy.caption}>
-        <div className="border-b border-border px-4 py-2">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-            {copy.machines}
-          </p>
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-4 text-foreground shadow-sm"
+      >
+        <div className="flex flex-col gap-3">
+          <QuotaCard
+            machine={{
+              id: 'my-machine',
+              name: copy.machineName,
+              meta: copy.machineMeta,
+              online: true,
+              providers: [
+                {
+                  provider: 'claude',
+                  name: copy.claude.name,
+                  windows: copy.claude.windows.map((w) => ({
+                    label: w.label,
+                    usedPercent: w.percent,
+                    resetLabel: w.reset,
+                  })),
+                },
+                {
+                  provider: 'codex',
+                  name: copy.codex.name,
+                  windows: copy.codex.windows.map((w) => ({
+                    label: w.label,
+                    usedPercent: w.percent,
+                    resetLabel: w.reset,
+                  })),
+                },
+              ],
+            }}
+          />
+          <QuotaCard
+            machine={{
+              id: 'other-machine',
+              name: copy.otherMachineName,
+              meta: copy.otherMachineMeta,
+              ownerLabel: copy.owner,
+              online: true,
+              providers: [],
+            }}
+          />
         </div>
-
-        <div className="px-4 py-3">
-          <p className="text-sm font-medium text-foreground">{copy.myMachines}</p>
-          <div className="mt-3 flex flex-col gap-3 lg:flex-row lg:items-start lg:gap-6">
-            <div className="shrink-0 lg:w-52">
-              <MachineIdentity name={copy.machineName} meta={copy.machineMeta} editable />
-            </div>
-            <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
-              <ProviderQuotaCard provider={copy.claude} />
-              <ProviderQuotaCard provider={copy.codex} />
-            </div>
-          </div>
-        </div>
-
-        <div className="border-t border-border px-4 py-3">
-          <p className="text-sm font-medium text-foreground">{copy.otherMachines}</p>
-          <div className="mt-2">
-            <MachineIdentity
-              name={copy.otherMachineName}
-              meta={`${copy.otherMachineMeta} · ${copy.owner}`}
-            />
-          </div>
-        </div>
-      </PreviewFrame>
+      </SiteViewsPreviewScope>
       <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );
@@ -535,270 +454,40 @@ const USAGE_TOTAL_TOKENS = USAGE_MODEL_TOTALS.reduce((sum, model) => sum + model
 /** At the reference blend, one million tokens costs roughly one dollar. */
 const USAGE_TOTAL_COST = USAGE_TOTAL_TOKENS / 1_000_000;
 
-function niceCeil(value: number): number {
-  if (!Number.isFinite(value) || value <= 0) return 1;
-  const magnitude = 10 ** Math.floor(Math.log10(value));
-  const normalized = value / magnitude;
-  const nice =
-    normalized <= 1
-      ? 1
-      : normalized <= 1.2
-        ? 1.2
-        : normalized <= 1.5
-          ? 1.5
-          : normalized <= 2
-            ? 2
-            : normalized <= 2.5
-              ? 2.5
-              : normalized <= 3
-                ? 3
-                : normalized <= 4
-                  ? 4
-                  : normalized <= 5
-                    ? 5
-                    : normalized <= 6
-                      ? 6
-                      : normalized <= 8
-                        ? 8
-                        : 10;
-  return nice * magnitude;
-}
+const DEMO_USAGE_DAYS: UsageCalendarDayItem[] = Array.from({ length: 140 }, (_, index) => {
+  const wave = Math.abs(Math.sin(index * 0.37) + Math.cos(index * 0.19));
+  const tokens = index % 7 === 0 ? 0 : Math.round(wave * 1_650_000);
+  const costUSD = Number(((tokens / 1_000_000) * 4.2).toFixed(2));
+  return {
+    date: `Day ${index + 1}`,
+    tokens,
+    costUSD,
+  };
+});
 
-type UsageChart = {
-  width: number;
-  height: number;
-  left: number;
-  right: number;
-  top: number;
-  bottom: number;
-  yMax: number;
-  yTicks: number[];
-  xTicks: { label: string; x: number }[];
-  areas: { id: string; color: string; areaPath: string; linePath: string }[];
-};
-
-function buildUsageChart(): UsageChart {
-  const width = 640;
-  const height = 220;
-  const left = 54;
-  const right = 16;
-  const top = 10;
-  const bottom = 28;
-  const plotWidth = width - left - right;
-  const plotHeight = height - top - bottom;
-
-  const bucketCount = USAGE_BUCKETS.length;
-  const maxBucket = Math.max(...USAGE_BUCKETS.map((bucket) => bucket.total));
-  const yMax = niceCeil(maxBucket * 1.05);
-
-  const xFor = (index: number) =>
-    bucketCount <= 1 ? left + plotWidth / 2 : left + (index / (bucketCount - 1)) * plotWidth;
-  const yFor = (value: number) => top + plotHeight - (value / yMax) * plotHeight;
-
-  const yTicks = Array.from({ length: 5 }, (_, index) => (yMax * index) / 4);
-  const xTicks = USAGE_BUCKETS.map((bucket, index) => ({
-    label: bucket.label,
-    x: xFor(index),
-  }));
-
-  const running = USAGE_BUCKETS.map(() => 0);
-  const areas = USAGE_MODELS.map((model, modelIndex) => {
-    const bottoms = running.slice();
-    const tops = running.map(
-      (accumulated, bucketIndex) => accumulated + USAGE_BUCKETS[bucketIndex].values[modelIndex]
-    );
-    for (let index = 0; index < tops.length; index += 1) running[index] = tops[index];
-
-    const upper = tops.map((value, index) => `${xFor(index)},${yFor(value)}`);
-    const lower = bottoms.map((value, index) => `${xFor(index)},${yFor(value)}`).reverse();
-
-    return {
-      id: model.id,
-      color: model.color,
-      areaPath: `M ${upper.join(' L ')} L ${lower.join(' L ')} Z`,
-      linePath: `M ${upper.join(' L ')}`,
-    };
-  });
-
-  return { width, height, left, right, top, bottom, yMax, yTicks, xTicks, areas };
-}
-
-const USAGE_CHART = buildUsageChart();
-
-function UsageRangeTabs({ copy }: { copy: UsageCopy }) {
-  return (
-    <div className="inline-flex items-center gap-0.5 rounded-lg border border-border/60 bg-muted/40 p-0.5">
-      {(['day', 'week', 'month', 'total'] as const).map((range) => (
-        <span
-          key={range}
-          className={cn(
-            'rounded-md px-2.5 py-1 text-xs',
-            range === 'total' ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground'
-          )}
-        >
-          {copy.rangeLabels[range]}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-function UsageKpiCard({
-  label,
-  value,
-  icon,
-}: {
-  label: string;
-  value: string;
-  icon: 'tokens' | 'cost';
-}) {
-  const Icon = icon === 'tokens' ? Coins : DollarSign;
-  return (
-    <div className="relative min-w-0 overflow-hidden rounded-lg border border-border/70 bg-card/60 p-4">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-2 truncate text-2xl font-normal tracking-tight tabular-nums text-foreground sm:text-3xl">
-        {value}
-      </p>
-      <Icon
-        aria-hidden="true"
-        className="pointer-events-none absolute -bottom-8 -right-8 h-28 w-28 text-muted-foreground/[0.08]"
-      />
-    </div>
-  );
-}
-
-function UsageStackedAreaChart({ locale }: { locale: SiteLocale }) {
-  const chart = USAGE_CHART;
-  const formatAxis = (value: number) => formatCompact(value, locale);
-
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox={`0 0 ${chart.width} ${chart.height}`}
-      className="block h-auto w-full"
-    >
-      <defs>
-        {chart.areas.map((area, index) => (
-          <linearGradient key={area.id} id={`docs-usage-area-${index}`} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={area.color} stopOpacity="0.42" />
-            <stop offset="100%" stopColor={area.color} stopOpacity="0.08" />
-          </linearGradient>
-        ))}
-      </defs>
-
-      {chart.yTicks.map((tick) => {
-        const y = chart.top + (1 - tick / chart.yMax) * (chart.height - chart.top - chart.bottom);
-        return (
-          <g key={tick}>
-            <line
-              x1={chart.left}
-              x2={chart.width - chart.right}
-              y1={y}
-              y2={y}
-              stroke="hsl(var(--border))"
-              strokeOpacity="0.45"
-            />
-            <text
-              x={chart.left - 8}
-              y={y + 3}
-              textAnchor="end"
-              fill="hsl(var(--muted-foreground))"
-              fontSize="10"
-            >
-              {formatAxis(tick)}
-            </text>
-          </g>
-        );
-      })}
-
-      {chart.xTicks.map((tick) => (
-        <text
-          key={tick.label}
-          x={tick.x}
-          y={chart.height - 8}
-          textAnchor="middle"
-          fill="hsl(var(--muted-foreground))"
-          fontSize="10"
-        >
-          {tick.label}
-        </text>
-      ))}
-
-      {chart.areas.map((area, index) => (
-        <g key={area.id}>
-          <path d={area.areaPath} fill={`url(#docs-usage-area-${index})`} />
-          <path
-            d={area.linePath}
-            fill="none"
-            stroke={area.color}
-            strokeOpacity="0.9"
-            strokeWidth="1.25"
-            strokeLinejoin="round"
-          />
-        </g>
-      ))}
-    </svg>
-  );
-}
-
-/**
- * Compact, display-only replica of the Settings → Stats usage page. The KPI
- * cards, range tabs, and stacked model legend follow `stats-setting-pure.tsx`;
- * the chart follows the stacked-area shape from `usage-stacked-area-chart.tsx`.
- * The heavier calendar/skyline (`usage-calendar-visualization.tsx`) is omitted
- * so the preview stays compact and purely server-renderable.
- */
+/** Interactive usage calendar & breakdown powered by @lody/views/usage-calendar. */
 export function UsagePreview({ locale = 'en' }: PreviewProps) {
   const copy = USAGE_COPY[locale];
-  const modelTotals = USAGE_MODEL_TOTALS.map((model) => ({
-    ...model,
-    label: model.id === 'other' ? copy.otherModel : model.label,
-    formattedTotal: formatCompact(model.total, locale),
-  }));
 
   return (
     <div className="my-6">
-      <PreviewFrame label={copy.caption}>
-        <div className="flex flex-wrap items-end justify-between gap-3 px-4 pb-1 pt-4">
-          <div className="min-w-0">
-            <p className="truncate text-sm font-medium text-foreground">{copy.workspace}</p>
-          </div>
-          <UsageRangeTabs copy={copy} />
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 px-4 py-3">
-          <UsageKpiCard
-            icon="tokens"
-            label={copy.tokens}
-            value={formatCompact(USAGE_TOTAL_TOKENS, locale)}
-          />
-          <UsageKpiCard icon="cost" label={copy.cost} value={formatUsd(USAGE_TOTAL_COST, locale)} />
-        </div>
-
-        <div className="border-t border-border/60 px-4 pb-3 pt-2">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-            {copy.byModel}
-          </p>
-          <div className="mt-2">
-            <UsageStackedAreaChart locale={locale} />
-          </div>
-          <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1.5 border-t border-border/60 pt-2">
-            {modelTotals.map((model) => (
-              <span key={model.id} className="inline-flex min-w-0 items-center gap-1.5 text-xs">
-                <span
-                  aria-hidden="true"
-                  className="h-2.5 w-2.5 shrink-0 rounded-[3px]"
-                  style={{ backgroundColor: model.color }}
-                />
-                <span className="max-w-[180px] truncate text-muted-foreground">{model.label}</span>
-                <span className="shrink-0 tabular-nums text-foreground">
-                  {model.formattedTotal}
-                </span>
-              </span>
-            ))}
-          </div>
-        </div>
-      </PreviewFrame>
+      <SiteViewsPreviewScope
+        locale={locale}
+        className="overflow-hidden rounded-xl border border-border bg-background p-3 text-foreground shadow-sm sm:p-4"
+      >
+        <UsageCalendarView
+          days={DEMO_USAGE_DAYS}
+          totalTokens={USAGE_TOTAL_TOKENS}
+          totalCostUSD={USAGE_TOTAL_COST}
+          locale={localeCode(locale)}
+          topModels={USAGE_MODEL_TOTALS.map((model) => ({
+            modelId: model.id,
+            label: model.id === 'other' ? copy.otherModel : model.label,
+            tokens: model.total,
+            costUSD: Number(((model.total / USAGE_TOTAL_TOKENS) * USAGE_TOTAL_COST).toFixed(2)),
+          }))}
+        />
+      </SiteViewsPreviewScope>
       <p className="mt-2 text-center text-xs text-muted-foreground">{copy.caption}</p>
     </div>
   );

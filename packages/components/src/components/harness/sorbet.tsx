@@ -60,6 +60,7 @@ import { useHarnessDevices } from './machines';
 import {
   getHarness,
   harness,
+  modelSelectorUsesProvider,
   onHarnessTargetClear,
   type EndpointProtocol,
   type HarnessState,
@@ -787,9 +788,8 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
   }, [runtime]);
   const clearOrphanedProviderModels = useCallback(
     async (providerId: string) => {
-      const prefix = `${providerId}/`;
       const matchesProvider = (selector: unknown): selector is string =>
-        typeof selector === 'string' && (selector === providerId || selector.startsWith(prefix));
+        modelSelectorUsesProvider(selector, providerId);
       const published = publishedTargetRef.current;
       if (published) {
         const currentDefaults = published.config.sessionDefaults;
@@ -938,6 +938,9 @@ export function SorbetBridge({ children }: { children: ReactNode }) {
         // capability probe runs again — a stale method would offer sign-in to
         // an endpoint that no longer exists.
         if (deleted) {
+          // The Provider is gone for good, so its profile pick cannot become
+          // valid on another read; a disconnect keeps the pick for re-login.
+          harness.forgetProviderModels(providerId);
           await clearOrphanedProviderModels(providerId);
           await reprobe().catch(() => {});
         }

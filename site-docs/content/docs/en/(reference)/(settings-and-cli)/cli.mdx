@@ -596,6 +596,7 @@ Send another user turn to an existing session on the current machine.
 ```bash
 lody session chat <sessionId> "continue from the last patch"
 LODY_SESSION_ID=<sessionId> lody session chat --prompt "continue from the last patch"
+lody session chat <sessionId> --steer "focus on the failing test first"
 ```
 
 Notable parameters:
@@ -603,6 +604,7 @@ Notable parameters:
 - `sessionId` can come from the positional argument or `LODY_SESSION_ID`
 - prompt input can come from positional text, `--prompt`, `--prompt-file`, or stdin
 - `--mode <modeId>` and `--model <modelId>` override ACP selections for this turn
+- `--delivery-mode <queue|steer>` controls delivery when the target session is busy (`queue` by default); `--steer` is shorthand for `--delivery-mode steer` and cannot be combined with `--wait` or `--delivery-mode queue`
 
 Exact flags:
 
