@@ -82,6 +82,11 @@ fn same_mq_user_input(existing: &Value, incoming: &Value) -> bool {
         || field(existing, "task").is_none()
         || field(existing, "task") != field(incoming, "task")
         || field(existing, "userId") != field(incoming, "userId")
+        // A retry may omit `author` (TS rows carry it, Rust sends often do not), but a
+        // retry that names a different author is a different input.
+        || incoming
+            .get("author")
+            .is_some_and(|author| existing.get("author") != Some(author))
     {
         return false;
     }

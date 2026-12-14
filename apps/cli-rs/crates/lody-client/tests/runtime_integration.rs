@@ -2127,6 +2127,24 @@ async fn local_no_remote_session_create_and_send_syncs_meta_without_get_remote_s
         .await
         .expect("local send must succeed without remote configured");
 
+    // Replaying the same turn with a different author is a conflicting payload, not a retry.
+    let author_changed = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "message".to_string(),
+            action: "send".to_string(),
+            schema_version: 1,
+            payload: json!({
+                "workspaceId": ws_local.0,
+                "sessionId": sid.0,
+                "turnId": "turn-local-1",
+                "prompt": "local no-remote send",
+                "author": { "kind": "agent", "sessionId": "other-session" },
+            }),
+        })
+        .await
+        .expect_err("same turn with a changed author must not be accepted as a retry");
+    assert_eq!(author_changed.kind, lody_ports::PortErrorKind::Conflict);
+
     let got = runtime
         .execute(ClientCommand::Session {
             action: "get".to_string(),
