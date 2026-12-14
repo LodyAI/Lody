@@ -1,5 +1,14 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { IncomingMessage } from 'node:http';
+import { createServer, request, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { createRequire } from 'node:module';
+import type Ws from '../../cli/node_modules/@types/ws/index.d.ts';
+import {
+  decodeClientFrame,
+  encodeClientFrame,
+  DS_WS_SUBPROTOCOL,
+  DS_WS_SUBPROTOCOL_V1_1,
+} from '../../cli/node_modules/@loro-dev/streams-client/dist/index.js';
 import { join } from 'node:path';
 import type {
   E2eeAppendRecordRequest,
@@ -27,6 +36,12 @@ import {
   hashRecordBytes,
   verifyLedger,
 } from '../../../packages/e2ee-core/src/protocol/index.ts';
+
+const { WebSocket, WebSocketServer } = createRequire(import.meta.url)(
+  '../../cli/node_modules/ws'
+) as typeof Ws;
+const asBuffer = (value: Ws.RawData) =>
+  Buffer.isBuffer(value) ? value : Array.isArray(value) ? Buffer.concat(value) : Buffer.from(value);
 
 const bucketId = 'lody-ec';
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -131,6 +146,9 @@ function makeCanaryAudit() {
   };
 }
 
+type StreamFault = 503 | 'drop_ws' | 'tamper_ciphertext_1byte';
+type WorkspaceListingOverride = { contentMode: 'plaintext' | 'e2ee'; genesisHash?: string };
+
 type Mailbox = Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>;
 
 /** Start an isolated loopback relay. Callers own the temporary directory; the
@@ -141,7 +159,19 @@ export async function startFakeE2eeCloud(options: {
   userId: string;
   cliToken: string;
   durableStreamsUpstreamUrl?: string;
+  enableStreamsWebSocket?: boolean;
   now?: () => number;
+  /** The test's authorized signer prepares the original future ledger record. */
+  upgradeRecordForVersion?: (input: {
+    requiredVersion: number;
+    previousHash: string;
+  }) => Uint8Array | Promise<Uint8Array>;
+  /** The test's owner signs removal of the specific admitted machine. */
+  revocationRecordForMachine?: (input: {
+    machineId: string;
+    deviceId: string;
+    previousHash: string;
+  }) => Uint8Array | Promise<Uint8Array>;
 }) {
   const { workspaceId, userId, cliToken } = options;
   const scope = Scope.makeUnsafe();
@@ -149,9 +179,20 @@ export async function startFakeE2eeCloud(options: {
   let offsetMs = 0;
   const now = () => (options.now ?? Date.now)() + offsetMs;
   let dropped = false;
+  let listingOverride: WorkspaceListingOverride | undefined;
+  const streamsFaults: { status: StreamFault; remaining: number }[] = [];
+  const machines = new Map<string, string>();
+  const controlSockets = new Set<IncomingMessage['socket']>();
+  const takeStreamsFault = (status: StreamFault) => {
+    const index = streamsFaults.findIndex((fault) => fault.status === status);
+    if (index < 0) return false;
+    if (--streamsFaults[index]!.remaining === 0) streamsFaults.splice(index, 1);
+    return true;
+  };
   const failures: { pattern: string | RegExp; status: number }[] = [];
   const modifications: (string | RegExp)[] = [];
   const revoked = new Set<string>();
+  const signedRevocations = new Set<string>();
   const credentialHashes = new Map<string, string>();
   const tokens = new Map<string, { device: string; expiresAt: number }>();
   const attachmentTokens = new Map<string, { device: string; expiresAt: number }>();
@@ -173,6 +214,7 @@ export async function startFakeE2eeCloud(options: {
     | { request: E2eeWorkspaceCreateRequest; mailbox: Mailbox; genesisHash: string }
     | undefined;
   let baseUrl = '';
+  const streamsSockets = new Set<Ws>();
   const current = () => creation ?? fail('e2ee_workspace_missing');
   const describe = () => ({
     workspaceId,
@@ -190,7 +232,19 @@ export async function startFakeE2eeCloud(options: {
     contentMode: 'e2ee' as const,
     genesisHash: current().genesisHash,
   });
-  const identify = (access: E2eeDeviceAccess) => {
+  const listing = () => {
+    const workspace = catalog();
+    if (!listingOverride) return workspace;
+    return {
+      ...workspace,
+      ...listingOverride,
+      genesisHash:
+        listingOverride.contentMode === 'plaintext'
+          ? listingOverride.genesisHash
+          : (listingOverride.genesisHash ?? workspace.genesisHash),
+    };
+  };
+  const identify = (access: E2eeDeviceAccess, readHistory = false) => {
     if (
       access.workspaceId !== workspaceId ||
       (access.cliToken !== undefined && access.cliToken !== cliToken)
@@ -199,7 +253,7 @@ export async function startFakeE2eeCloud(options: {
     }
     if (!/^[a-f0-9]{64}$/.test(access.credential)) fail('e2ee_unauthorized');
     const id = credentialHashes.get(sha256(raw(access.credential))) ?? fail('e2ee_unauthorized');
-    if (revoked.has(id)) fail('e2ee_device_revoked');
+    if (revoked.has(id) && !(readHistory && signedRevocations.has(id))) fail('e2ee_device_revoked');
     return id;
   };
   const authorizeToken = (grants: typeof tokens, authorization: string | undefined) => {
@@ -214,7 +268,7 @@ export async function startFakeE2eeCloud(options: {
     });
   const history = (input: E2eeWorkspaceHistoryRequest) => {
     if (input.workspaceId !== workspaceId) fail('e2ee_workspace_missing');
-    if (input.credential) identify(input as E2eeDeviceAccess);
+    if (input.credential) identify(input as E2eeDeviceAccess, true);
     if (input.cliToken !== undefined && input.cliToken !== cliToken) fail('e2ee_unauthorized');
     const originals = upgradeRecord ? [...records, upgradeRecord] : records;
     const pinned = input.cursor?.split(':')[5];
@@ -404,14 +458,21 @@ export async function startFakeE2eeCloud(options: {
       now,
       websocket: (req, frame) => {
         const url = new URL(req.url ?? '/', baseUrl);
-        if (frame === undefined) audit.scanRequest(req, url);
-        else audit.scan(url.pathname, 'websocket', Buffer.from(frame));
+        if (frame === undefined) {
+          audit.scanRequest(req, url);
+          if (!/^\/api\/[^/]+\/sync$/.test(url.pathname)) return;
+          controlSockets.add(req.socket);
+          req.socket.once('close', () => controlSockets.delete(req.socket));
+        } else {
+          audit.scan(url.pathname, 'websocket', Buffer.from(frame));
+        }
       },
       http: async ({ req, res, url, body }) => {
         const json = (status: number, value: unknown) => {
           res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
           return null;
         };
+        if (url.pathname === '/healthz' && req.method === 'GET') return json(200, { ok: true });
         if (url.pathname === '/__audit/canaries' && req.method === 'POST') {
           const { label, text, bytesBase64 } = JSON.parse(body.toString('utf8'));
           audit.registerCanary(
@@ -430,6 +491,9 @@ export async function startFakeE2eeCloud(options: {
           } catch {}
         }
         audit.scan(convexPath || url.pathname, 'body', body);
+        if (url.pathname.startsWith(`/ds/${bucketId}/`) && takeStreamsFault(503)) {
+          return json(503, { error: 'injected_streams_failure' });
+        }
         const faultIndex = failures.findIndex(
           ({ pattern }) => matches(pattern, url.pathname) || matches(pattern, convexPath)
         );
@@ -488,8 +552,9 @@ export async function startFakeE2eeCloud(options: {
           authorizeToken(tokens, req.headers.authorization)
         ) {
           const index = modifications.findIndex((pattern) => matches(pattern, url.pathname));
-          if (index >= 0) {
-            modifications.splice(index, 1);
+          const legacyFault = index >= 0;
+          if (legacyFault || takeStreamsFault('tamper_ciphertext_1byte')) {
+            if (legacyFault) modifications.splice(index, 1);
             const changed = Buffer.from(body);
             changed[changed.length - 1] = changed.at(-1)! ^ 1;
             return changed;
@@ -504,7 +569,10 @@ export async function startFakeE2eeCloud(options: {
           return {
             valid: true,
             userId,
-            workspaces: creation && input.includeEncrypted ? [catalog()] : [],
+            workspaces:
+              creation && (input.includeEncrypted || listingOverride?.contentMode === 'plaintext')
+                ? [listing()]
+                : [],
           };
         }
         switch (path) {
@@ -603,7 +671,11 @@ export async function startFakeE2eeCloud(options: {
             }
             records.push(original);
             appended.set(input.requestId, input);
-            if (session) session.state = { ...session.state, status: 'admitted' };
+            if (session) {
+              session.state = { ...session.state, status: 'admitted' };
+              const material = session.state.material;
+              if (material) machines.set(material.machineId, material.deviceId);
+            }
             return { status: 'committed', recordHash: hash };
           }
           case 'e2eeContent:contentStreamsToken': {
@@ -694,12 +766,15 @@ export async function startFakeE2eeCloud(options: {
               session.state = { ...state, status: 'admitted' };
             }
             if (path.endsWith(':complete')) {
+              const material = state.material;
               if (
-                state.material?.deviceId !== device ||
+                !material ||
+                material.deviceId !== device ||
                 !['admitted', 'ready'].includes(state.status)
               )
-                fail('e2ee_pairing_unavailable');
+                return fail('e2ee_pairing_unavailable');
               session.state = { ...state, status: 'ready' };
+              machines.set(material.machineId, device);
               if (input.includeBootstrap) return { ...session.state, bootstrap: bootstrap(input) };
             }
             return session.state;
@@ -721,13 +796,99 @@ export async function startFakeE2eeCloud(options: {
       },
     },
   });
-  baseUrl = cloud.baseUrl;
+  let gateway: Awaited<ReturnType<typeof startStreamsGateway>> | undefined;
+  try {
+    if (options.enableStreamsWebSocket) {
+      const upstream = options.durableStreamsUpstreamUrl ?? fail('streams_upstream_required');
+      gateway = await startStreamsGateway(cloud.baseUrl, upstream, {
+        audit,
+        sockets: streamsSockets,
+        takeFault: takeStreamsFault,
+        authorize: (token) => authorizeToken(tokens, token),
+      });
+    }
+  } catch (error) {
+    await cloud.close();
+    await Effect.runPromise(Scope.close(scope, Exit.void));
+    throw error;
+  }
+  baseUrl = gateway?.baseUrl ?? cloud.baseUrl;
   return {
     ...cloud,
+    baseUrl,
     registerCanary: audit.registerCanary,
     getViolations: audit.getViolations,
     setClockOffsetMs(delta: number) {
       offsetMs = delta;
+    },
+    advanceClockMs(deltaMs: number) {
+      if (
+        !Number.isSafeInteger(deltaMs) ||
+        deltaMs < 0 ||
+        !Number.isSafeInteger(offsetMs + deltaMs)
+      ) {
+        fail('invalid_clock_delta');
+      }
+      offsetMs += deltaMs;
+      return now();
+    },
+    injectNextStreamsFault({ status, count }: { status: StreamFault; count: number }) {
+      if (!Number.isSafeInteger(count) || count < 1) fail('invalid_fault_count');
+      if (status === 'drop_ws') {
+        for (const socket of streamsSockets) {
+          if (count === 0) break;
+          socket.terminate();
+          count -= 1;
+        }
+      }
+      if (count > 0) streamsFaults.push({ status, remaining: count });
+    },
+    setWorkspaceListingOverride(id: string, override?: WorkspaceListingOverride) {
+      if (id !== workspaceId) fail('e2ee_workspace_missing');
+      listingOverride = override && { ...override };
+    },
+    async pushUpgradeRequired(id: string, requiredVersion: number) {
+      if (id !== workspaceId) fail('e2ee_workspace_missing');
+      if (!Number.isSafeInteger(requiredVersion) || requiredVersion < 2)
+        fail('invalid_required_version');
+      const prepare = options.upgradeRecordForVersion ?? fail('signed_upgrade_fixture_required');
+      const previousHash = recordHash(records.at(-1) ?? fail('e2ee_workspace_missing'));
+      const next = await prepare({ requiredVersion, previousHash });
+      if (recordHash(records.at(-1)!) !== previousHash) fail('e2ee_conflict');
+      upgradeRecord = Buffer.from(next);
+      for (const socket of controlSockets) socket.destroy();
+    },
+    async revokeMachine(id: string, machineId: string) {
+      if (id !== workspaceId) fail('e2ee_workspace_missing');
+      const deviceId = machines.get(machineId) ?? fail('e2ee_unknown_machine');
+      if (signedRevocations.has(deviceId)) return;
+      const prepare =
+        options.revocationRecordForMachine ?? fail('signed_revocation_fixture_required');
+      const previousHash = recordHash(records.at(-1) ?? fail('e2ee_workspace_missing'));
+      const record = Buffer.from(await prepare({ machineId, deviceId, previousHash }));
+      if (recordHash(records.at(-1)!) !== previousHash || upgradeRecord) fail('e2ee_conflict');
+      const { body } = Result.getOrThrow(decodeRecord(record));
+      if (body.type !== 'ordinary') return fail('e2ee_invalid_record');
+      const { operation } = body;
+      if (
+        (operation.type !== 'revokeCloudMachineAndPublishEpoch' &&
+          operation.type !== 'revokeDeviceAndPublishEpoch' &&
+          operation.type !== 'revokeDevice') ||
+        hex(operation.target.toBytes()) !== deviceId
+      )
+        return fail('e2ee_invalid_revocation');
+      const anchor = Result.getOrThrow(Bytes.genesisHash(raw(current().genesisHash)));
+      Result.getOrThrow(
+        extendLedger(Result.getOrThrow(viewOf(anchor)), [record], {
+          length: records.length + 1,
+          head: hashRecordBytes(record),
+        })
+      );
+      records.push(record);
+      revoked.add(deviceId);
+      signedRevocations.add(deviceId);
+      for (const socket of streamsSockets) socket.terminate();
+      for (const socket of controlSockets) socket.destroy();
     },
     failOnce(pathPattern: string | RegExp, status: number) {
       failures.push({ pattern: pathPattern, status });
@@ -748,7 +909,7 @@ export async function startFakeE2eeCloud(options: {
     },
     async close() {
       try {
-        await cloud.close();
+        await Promise.all([gateway?.close(), cloud.close()]);
       } finally {
         await Effect.runPromise(Scope.close(scope, Exit.void));
       }
@@ -758,4 +919,183 @@ export async function startFakeE2eeCloud(options: {
 
 function epochGroupKey({ genesis, epoch, commitment, recordHash }: ReadEpochGroupRequest['key']) {
   return JSON.stringify([genesis, epoch, commitment, recordHash]);
+}
+
+/** The fake cloud owns HTTP policy. Only the native Streams WS endpoint needs a relay. */
+async function startStreamsGateway(
+  cloudUrl: string,
+  riverrunUrl: string,
+  options: {
+    audit: ReturnType<typeof makeCanaryAudit>;
+    sockets: Set<Ws>;
+    takeFault: (status: StreamFault) => boolean;
+    authorize: (token: string) => boolean;
+  }
+) {
+  const upstream = new URL(riverrunUrl);
+  if (upstream.protocol !== 'http:' || upstream.hostname !== '127.0.0.1') {
+    fail('non_loopback_streams_upstream');
+  }
+  const streamsPath = '/ds/ws';
+  const websocketUpstream = new URL(streamsPath, upstream);
+  websocketUpstream.protocol = 'ws:';
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 8 * 1024 * 1024,
+    handleProtocols: (protocols: Set<string>) =>
+      [DS_WS_SUBPROTOCOL_V1_1, DS_WS_SUBPROTOCOL].find((protocol) => protocols.has(protocol)) ??
+      false,
+  });
+  const relays = new Set<IncomingMessage['socket']>();
+  const server = createServer((req, res) => {
+    if (req.url === streamsPath && req.method === 'GET') {
+      res.writeHead(426, { 'sec-websocket-protocol': DS_WS_SUBPROTOCOL }).end();
+      return;
+    }
+    const target = new URL(cloudUrl);
+    const forward = request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: req.url,
+        method: req.method,
+        headers: req.headers,
+        agent: false,
+      },
+      (response) => {
+        res.writeHead(response.statusCode ?? 502, response.headers);
+        response.on('error', () => res.destroy());
+        response.pipe(res);
+      }
+    );
+    res.once('close', () => forward.destroy());
+    forward.on('error', () => {
+      if (res.headersSent) res.destroy();
+      else res.writeHead(502).end();
+    });
+    req.pipe(forward);
+  });
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url !== streamsPath) {
+      const target = new URL(cloudUrl);
+      const forward = request({
+        hostname: target.hostname,
+        port: target.port,
+        path: req.url,
+        headers: req.headers,
+        agent: false,
+      });
+      socket.on('error', () => forward.destroy());
+      socket.once('close', () => forward.destroy());
+      forward.on('error', () => socket.destroy());
+      forward.on('response', (response) => {
+        response.resume();
+        socket.destroy();
+      });
+      forward.on('upgrade', (response, remote, initial) => {
+        relays.add(remote);
+        remote.once('close', () => {
+          relays.delete(remote);
+          socket.destroy();
+        });
+        remote.on('error', () => socket.destroy());
+        socket.once('close', () => remote.destroy());
+        socket.write(
+          `HTTP/1.1 101 Switching Protocols\r\n${response.rawHeaders
+            .map((value, index) => value + (index % 2 ? '\r\n' : ': '))
+            .join('')}\r\n`
+        );
+        if (initial.length) socket.write(initial);
+        if (head.length) remote.write(head);
+        socket.pipe(remote).pipe(socket);
+      });
+      forward.end();
+      return;
+    }
+    options.audit.scanRequest(req, new URL(streamsPath, cloudUrl));
+    if (options.takeFault('drop_ws')) {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (client) => {
+      const v11 = client.protocol === DS_WS_SUBPROTOCOL_V1_1;
+      if (!client.protocol) {
+        client.terminate();
+        return;
+      }
+      options.sockets.add(client);
+      const remote = new WebSocket(websocketUpstream, client.protocol);
+      let pending: Buffer[] = [];
+      let pendingBytes = 0;
+      let token = '';
+      const close = () => {
+        client.terminate();
+        remote.terminate();
+      };
+      client.on('error', close);
+      remote.on('error', close);
+      client.once('close', () => {
+        options.sockets.delete(client);
+        remote.terminate();
+      });
+      remote.once('close', () => client.terminate());
+      remote.on('open', () => {
+        for (const frame of pending) remote.send(frame);
+        pending = [];
+      });
+      remote.on('message', (frame) => {
+        if (!options.authorize(token)) return close();
+        if (client.readyState === WebSocket.OPEN) client.send(frame);
+      });
+      client.on('message', (rawFrame) => {
+        const bytes = asBuffer(rawFrame);
+        options.audit.scan(streamsPath, 'websocket', bytes);
+        try {
+          const frame = decodeClientFrame(bytes, v11);
+          if (frame.type === 'auth') token = frame.token;
+          if (
+            !options.authorize(token) ||
+            ('stream' in frame && frame.stream && !frame.stream.startsWith(`${bucketId}/`))
+          ) {
+            return close();
+          }
+          let wire = bytes;
+          if (
+            frame.type === 'append' &&
+            frame.payload.length &&
+            options.takeFault('tamper_ciphertext_1byte')
+          ) {
+            const payload = Buffer.from(frame.payload);
+            payload[payload.length - 1] = payload.at(-1)! ^ 1;
+            wire = Buffer.from(encodeClientFrame({ ...frame, payload }, v11));
+          }
+          if (remote.readyState === WebSocket.OPEN) remote.send(wire);
+          else if (remote.readyState === WebSocket.CONNECTING) {
+            pendingBytes += wire.length;
+            if (pendingBytes > 8 * 1024 * 1024) return close();
+            pending.push(wire);
+          }
+        } catch {
+          close();
+        }
+      });
+    });
+  });
+  await new Promise<void>((done, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      done();
+    });
+  });
+  return {
+    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    async close() {
+      for (const socket of options.sockets) socket.terminate();
+      for (const socket of relays) socket.destroy();
+      wss.close();
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    },
+  };
 }
