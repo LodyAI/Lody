@@ -499,7 +499,7 @@ async fn handle_healthz(
 async fn handle_probe_state(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-) -> Result<Json<lody_wire::DaemonStateResponse>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     let service = Arc::clone(&st.service);
     let mounts = tokio::task::spawn_blocking(move || {
@@ -530,7 +530,7 @@ async fn handle_probe_state(
             })],
         ),
     };
-    Ok(Json(lody_wire::DaemonStateResponse {
+    let wire = lody_wire::DaemonStateResponse {
         schema_version: 1,
         phase: "running".to_string(),
         startup_stage: "ready".to_string(),
@@ -541,7 +541,19 @@ async fn handle_probe_state(
         mounted_workspaces,
         issues,
         protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
-    }))
+    };
+    let mut value = serde_json::to_value(wire).map_err(|err| {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "error".to_string(),
+            Value::String(format!("encode daemon state: {err}")),
+        );
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(Value::Object(obj)))
+    })?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
+    }
+    Ok(Json(value))
 }
 
 async fn handle_daemon_shutdown(

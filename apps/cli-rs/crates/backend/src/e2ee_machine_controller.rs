@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "e2ee_machine_controller_recovery.rs"]
+mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
 mod store;
 
@@ -43,8 +45,12 @@ use lody_core::e2ee::retained_binding::{
 };
 use lody_ports::{ClockPort, ErrorCode, PortError, PortErrorKind, PortResult};
 use lody_telemetry::ResultObserveExt as _;
-use loro_e2ee::custody::{seal_device_credential, seal_device_secrets};
+use loro_e2ee::custody::{
+    open_device_credential, open_device_secrets, open_installed_epoch, seal_device_credential,
+    seal_device_secrets,
+};
 use loro_e2ee::loro_e2ee_core::SignatureSeed;
+use loro_e2ee::loro_e2ee_core::pq_sig::derive_device_p384_key;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::{NodeDeviceKind, NodeDeviceSecrets};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
     DeviceStatus, LedgerStateSnapshot, LedgerTip, LedgerView, MembershipId, RecordBody,
@@ -464,6 +470,15 @@ struct PreparedSecretsInMemory {
     activated: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct IncompatibleWorkspaceRecord {
+    pub(super) workspace_id: String,
+    pub(super) account_hash_prefix: Option<String>,
+    pub(super) state: &'static str,
+    pub(super) detail: String,
+    pub(super) is_downgrade_conflict: bool,
+}
+
 struct ManagedWorkspace {
     workspace_id: String,
     account_id: String,
@@ -476,9 +491,34 @@ struct ManagedWorkspace {
     custody: Arc<dyn MachineKekCustody>,
     store: Arc<FileE2eeStore>,
     device_credential: Zeroizing<[u8; 32]>,
+    transport_seed: Zeroizing<[u8; 32]>,
+    encryption_seed: Zeroizing<[u8; 32]>,
+    signature_seed: Zeroizing<[u8; 32]>,
+    p384_private_scalar: Zeroizing<[u8; 48]>,
+    epoch_keys: BTreeMap<u32, Zeroizing<[u8; 32]>>,
+    cached_ledger_view: Option<LedgerView>,
     signing_public_key_hex: Option<String>,
     write_grace_deadline_ms: Option<u64>,
     installed_epochs: Vec<u32>,
+}
+
+impl ManagedWorkspace {
+    fn clear_secrets(&mut self) {
+        self.device_credential.zeroize();
+        self.transport_seed.zeroize();
+        self.encryption_seed.zeroize();
+        self.signature_seed.zeroize();
+        self.p384_private_scalar.zeroize();
+        self.epoch_keys.clear();
+        self.cached_ledger_view = None;
+        self.installed_epochs.clear();
+    }
+}
+
+impl Drop for ManagedWorkspace {
+    fn drop(&mut self) {
+        self.clear_secrets();
+    }
 }
 
 struct PreparedSessionRecord {
@@ -486,6 +526,8 @@ struct PreparedSessionRecord {
     superseded_sessions: BTreeSet<[u8; 16]>,
     latest_pending_session: Option<[u8; 16]>,
 }
+
+type RpcSecretSeedMap = BTreeMap<(String, String), Zeroizing<[u8; 32]>>;
 
 /// Lifecycle controller coordinating local/remote machine pairing, identity reset,
 /// verified ledger + keyring synchronization, and fail-closed revocation erasure.
@@ -495,6 +537,8 @@ pub struct E2eeMachineLifecycleController {
     auth_token: RwLock<Option<SecretString>>,
     cli_token: RwLock<Option<SecretString>>,
     workspaces: RwLock<BTreeMap<String, Arc<Mutex<ManagedWorkspace>>>>,
+    incompatible_workspaces: RwLock<BTreeMap<String, IncompatibleWorkspaceRecord>>,
+    rpc_secret_seeds: Mutex<RpcSecretSeedMap>,
     prepared: Mutex<BTreeMap<String, PreparedSessionRecord>>,
     reset_cache: Mutex<BTreeMap<String, LocalE2eeResetResponse>>,
     ws_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -538,6 +582,8 @@ impl E2eeMachineLifecycleController {
             auth_token,
             cli_token,
             workspaces: RwLock::new(BTreeMap::new()),
+            incompatible_workspaces: RwLock::new(BTreeMap::new()),
+            rpc_secret_seeds: Mutex::new(BTreeMap::new()),
             prepared: Mutex::new(BTreeMap::new()),
             reset_cache: Mutex::new(BTreeMap::new()),
             ws_locks: Mutex::new(BTreeMap::new()),
@@ -1078,7 +1124,7 @@ impl E2eeMachineLifecycleController {
         )?;
 
         // Seal custody container & persist into FileE2eeStore, then unlock + sync mailbox + keyring.
-        self.install_custody_and_unlock(
+        Box::pin(self.install_custody_and_unlock(
             &req.account_id,
             &req.workspace_id,
             req.genesis_hash,
@@ -1091,7 +1137,7 @@ impl E2eeMachineLifecycleController {
             &store,
             &runtime,
             e2ee_backend,
-        )
+        ))
         .await?;
 
         if let Some(rec) = self.prepared.lock().get_mut(&req.workspace_id) {
@@ -1249,6 +1295,22 @@ impl E2eeMachineLifecycleController {
         let signing_pk_hex = view
             .historical_device_signing_key(&identity.device_id)
             .map(hex::encode);
+        let scope = CustodyScope {
+            server_id: self.cfg.profile.server_id.to_string(),
+            group_id: genesis_hash,
+        };
+        let p384_key = derive_device_p384_key(&secrets.signature_seed, &ProtocolProfile::lody_v1());
+        let p384_scalar = *p384_key.private_scalar();
+        let epoch_keys = self
+            .reload_epoch_keys_from_custody(
+                genesis_hash,
+                identity.device_id,
+                &scope,
+                custody,
+                store,
+            )
+            .await
+            .unwrap_or_default();
 
         let managed = ManagedWorkspace {
             workspace_id: workspace_id.to_string(),
@@ -1262,10 +1324,17 @@ impl E2eeMachineLifecycleController {
             custody: Arc::clone(custody),
             store: Arc::clone(store),
             device_credential: Zeroizing::new(*device_credential),
+            transport_seed: Zeroizing::new(secrets.transport_seed),
+            encryption_seed: Zeroizing::new(secrets.encryption_seed),
+            signature_seed: Zeroizing::new(secrets.signature_seed),
+            p384_private_scalar: Zeroizing::new(p384_scalar),
+            epoch_keys,
+            cached_ledger_view: Some(view.clone()),
             signing_public_key_hex: signing_pk_hex,
             write_grace_deadline_ms: rt_snap.write_grace_deadline_ms,
             installed_epochs: rt_snap.installed_epochs,
         };
+        self.incompatible_workspaces.write().remove(workspace_id);
         self.workspaces
             .write()
             .insert(workspace_id.to_string(), Arc::new(Mutex::new(managed)));
@@ -1309,6 +1378,10 @@ impl E2eeMachineLifecycleController {
             .log_debug_if_err("e2ee_machine_controller.reset_drop_namespace");
 
         let removed_ws = self.workspaces.write().remove(&req.workspace_id);
+        self.incompatible_workspaces
+            .write()
+            .remove(&req.workspace_id);
+        self.scrub_workspace_rpc_seeds(&req.workspace_id);
         if let Some(slot) = removed_ws {
             let (custody, genesis, runtime) = {
                 let guard = slot.lock();
@@ -1586,22 +1659,21 @@ impl E2eeMachineLifecycleController {
             },
         )?;
 
-        let mount_state = self
-            .install_custody_and_unlock(
-                &offer.account_id,
-                &offer.workspace_id,
-                offer.genesis_hash,
-                offer.membership_id,
-                owner_user_id,
-                &secrets,
-                &device_credential,
-                &view,
-                &custody,
-                &store,
-                &runtime,
-                e2ee_backend,
-            )
-            .await?;
+        let mount_state = Box::pin(self.install_custody_and_unlock(
+            &offer.account_id,
+            &offer.workspace_id,
+            offer.genesis_hash,
+            offer.membership_id,
+            owner_user_id,
+            &secrets,
+            &device_credential,
+            &view,
+            &custody,
+            &store,
+            &runtime,
+            e2ee_backend,
+        ))
+        .await?;
 
         // Sign and persist MachineBootstrapV2 (`remote-bootstrap.json`).
         let unsigned_boot = UnsignedMachineBootstrapV2 {
@@ -1878,12 +1950,21 @@ impl E2eeMachineLifecycleController {
             return self.handle_upgrade_halt(&slot, &runtime).await;
         }
 
+        let refreshed_view_and_keys = self.reload_slot_keys_and_ledger(&slot).await;
         let next = {
             let mut guard = slot.lock();
             let derived = derive_mount_state_from_snapshot(genesis_hash, &rt_snap);
             guard.mount_state = derived.clone();
             guard.write_grace_deadline_ms = rt_snap.write_grace_deadline_ms;
             guard.installed_epochs = rt_snap.installed_epochs;
+            if let Ok((epoch_keys, ledger_view)) = refreshed_view_and_keys {
+                if !epoch_keys.is_empty() {
+                    guard.epoch_keys = epoch_keys;
+                }
+                if ledger_view.is_some() {
+                    guard.cached_ledger_view = ledger_view;
+                }
+            }
             derived
         };
         self.bump_state_watch();
@@ -1944,9 +2025,9 @@ impl E2eeMachineLifecycleController {
             };
             let (next, _) = transition_mount(prev, ev);
             guard.mount_state = next;
-            guard.device_credential.zeroize();
-            guard.installed_epochs.clear();
+            guard.clear_secrets();
         }
+        self.scrub_workspace_rpc_seeds(workspace_id);
         self.bump_state_watch();
         self.cfg
             .keyring_bridge
@@ -2086,13 +2167,13 @@ impl E2eeMachineLifecycleController {
             let prev = guard.mount_state.clone();
             let (next, _) = transition_mount(prev, E2eeMountEvent::DropWorkspaceSucceeded);
             guard.mount_state = next.clone();
-            guard.device_credential.zeroize();
-            guard.installed_epochs.clear();
+            guard.clear_secrets();
             guard
                 .e2ee_backend
-                .set_workspace_credential(workspace_id, None);
+                .set_workspace_credential(workspace_id.clone(), None);
             next
         };
+        self.scrub_workspace_rpc_seeds(&workspace_id);
         self.bump_state_watch();
         Ok(next)
     }
@@ -2123,9 +2204,13 @@ impl E2eeMachineLifecycleController {
                 slot.lock().account_id.clone()
             } else if let Some(entry) = index.workspaces.get(&ws_id) {
                 entry.account_id.clone()
+            } else if let Some(found_account) =
+                self.read_account_id_from_dir(&rec.account_hash, &ws_id)
+            {
+                found_account
             } else {
-                // Wipe custody directly by hash directory if no account string resolved.
-                self.wipe_hashed_workspace_dir(&rec.account_hash, &ws_id)?;
+                // Wipe custody and persist removed.json directly by hash directory.
+                self.wipe_hashed_workspace_dir(&rec.account_hash, &ws_id, &rec)?;
                 completed.push(ws_id);
                 continue;
             };
@@ -2172,7 +2257,12 @@ impl E2eeMachineLifecycleController {
         Ok(completed)
     }
 
-    fn wipe_hashed_workspace_dir(&self, account_hash: &str, workspace_id: &str) -> PortResult<()> {
+    fn wipe_hashed_workspace_dir(
+        &self,
+        account_hash: &str,
+        workspace_id: &str,
+        rec: &E2eePendingWipeRecord,
+    ) -> PortResult<()> {
         let dir = self
             .cfg
             .data_dir
@@ -2198,7 +2288,27 @@ impl E2eeMachineLifecycleController {
                 fs::remove_dir_all(&cdir)
                     .log_debug_if_err("e2ee_machine_controller.wipe_hashed_custody_dir");
             }
+            let now_ms = self.cfg.clock.now_epoch_ms().as_u64();
+            let tombstone = E2eeRemovedTombstone {
+                genesis_hash: rec.genesis_hash.clone(),
+                signing_public_key: rec.signing_public_key.clone(),
+                membership_id: rec.membership_id.clone(),
+                reason: Some(rec.reason.clone()),
+                removed_at_ms: Some(now_ms),
+            };
+            let tomb_bytes = serde_json::to_vec_pretty(&tombstone).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("encode removed tombstone: {e}"),
+                )
+            })?;
+            atomic_write_private_file(&dir.join("removed.json"), &tomb_bytes)?;
         }
+        self.remove_workspace_index_entry(workspace_id)
+            .log_debug_if_err("e2ee_machine_controller.wipe_hashed_rm_index");
+        self.workspaces.write().remove(workspace_id);
+        self.incompatible_workspaces.write().remove(workspace_id);
+        self.scrub_workspace_rpc_seeds(workspace_id);
         Ok(())
     }
 
@@ -2280,6 +2390,7 @@ impl E2eeMachineLifecycleController {
     #[must_use]
     pub fn doctor_summary(&self) -> Value {
         let mut ws_summaries = Vec::new();
+        let mut downgrade_conflicts = Vec::new();
         for (ws_id, slot) in self.workspaces.read().iter() {
             let guard = slot.lock();
             let state_label = match &guard.mount_state {
@@ -2289,7 +2400,10 @@ impl E2eeMachineLifecycleController {
                 E2eeWorkspaceMountState::Unlocked { .. } => "unlocked",
                 E2eeWorkspaceMountState::UpgradeRequired { .. } => "upgrade_required",
                 E2eeWorkspaceMountState::LocalDataIncompatible { .. } => "local_data_incompatible",
-                E2eeWorkspaceMountState::DowngradeBlocked { .. } => "downgrade_blocked",
+                E2eeWorkspaceMountState::DowngradeBlocked { .. } => {
+                    downgrade_conflicts.push(ws_id.clone());
+                    "downgrade_blocked"
+                }
                 E2eeWorkspaceMountState::RevokedWiping { .. } => "revoked_wiping",
                 E2eeWorkspaceMountState::Removed => "removed",
             };
@@ -2310,6 +2424,7 @@ impl E2eeMachineLifecycleController {
                 "genesisHash": hex::encode(guard.genesis_hash),
                 "deviceId": hex::encode(guard.device_id),
                 "state": state_label,
+                "epoch": active_epoch,
                 "activeEpoch": active_epoch,
                 "installedEpochs": guard.installed_epochs,
                 "allowsReads": guard.mount_state.allows_reads(),
@@ -2322,12 +2437,33 @@ impl E2eeMachineLifecycleController {
                 "hasRetainedBinding": has_retained_binding,
             }));
         }
+        for (ws_id, rec) in self.incompatible_workspaces.read().iter() {
+            if rec.is_downgrade_conflict {
+                downgrade_conflicts.push(ws_id.clone());
+            }
+            ws_summaries.push(json!({
+                "workspaceId": rec.workspace_id,
+                "accountHashPrefix": rec.account_hash_prefix,
+                "state": rec.state,
+                "detail": rec.detail,
+                "allowsReads": false,
+                "allowsWrites": false,
+                "allowsSyncPulls": false,
+                "sealingHeld": true,
+                "receivingHeld": true,
+                "isFailClosed": true,
+            }));
+        }
+        let pending_wipes = self.collect_pending_wipe_workspace_ids();
         json!({
+            "enabled": true,
             "machineId": self.cfg.machine_id,
             "serverId": self.cfg.profile.server_id.as_str(),
             "custodyMode": self.cfg.custody_mode.label(),
             "workspaceCount": ws_summaries.len(),
             "workspaces": ws_summaries,
+            "downgradeConflicts": downgrade_conflicts,
+            "pendingWipes": pending_wipes,
         })
     }
 
@@ -2402,6 +2538,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
     fn workspace_stream_mode(&self, workspace_id: &str) -> WorkspaceStreamMode {
         if self.workspaces.read().contains_key(workspace_id)
             || self.prepared.lock().contains_key(workspace_id)
+            || self
+                .incompatible_workspaces
+                .read()
+                .contains_key(workspace_id)
         {
             WorkspaceStreamMode::Encrypted
         } else {
@@ -2410,6 +2550,13 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
     }
 
     fn allows_remote_pulls(&self, workspace_id: &str) -> PortResult<bool> {
+        if self
+            .incompatible_workspaces
+            .read()
+            .contains_key(workspace_id)
+        {
+            return Ok(false);
+        }
         let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
             return Ok(!self.prepared.lock().contains_key(workspace_id));
         };

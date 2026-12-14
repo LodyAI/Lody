@@ -2389,9 +2389,15 @@ dependencies = [
 name = "lody"
 version = "0.121.0"
 dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.23.1",
+ "getrandom 0.3.4",
+ "hex",
  "lody-agent",
  "lody-app",
  "lody-backend",
+ "lody-core",
  "lody-engine",
  "lody-entry",
  "lody-env",
@@ -2403,9 +2409,17 @@ dependencies = [
  "lody-telemetry",
  "lody-win-pipe-acl",
  "lody-worktree",
+ "loro-e2ee",
+ "loro-e2ee-core",
+ "parking_lot",
+ "reqwest 0.13.5",
+ "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
+ "tokio-util",
+ "zeroize",
 ]
 
 [[package]]
