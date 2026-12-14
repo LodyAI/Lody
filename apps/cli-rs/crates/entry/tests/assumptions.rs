@@ -3222,3 +3222,363 @@ fn non_local_session_archive_online_offline_and_cold_start_history_resolve_ownin
     .unwrap();
     assert_eq!(revive_cold_code, 409, "{revive_cold_body}");
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_help_version_status_json_project_control_http400_and_session_subcommands() {
+    let lody_bin = build_workspace_binary("lody", "lody");
+    let sandbox = tempfile::tempdir().unwrap();
+    let data_dir = sandbox.path().join("d");
+    let home_dir = sandbox.path().join("h");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    // 1. --help, <subcmd> --help, --version, -v exit 0 and print to stdout with empty stderr.
+    for help_args in [
+        &["--help"][..],
+        &["login", "--help"][..],
+        &["session", "--help"][..],
+    ] {
+        let out = Command::new(&lody_bin)
+            .args(help_args)
+            .env("LODY_DATA_DIR", &data_dir)
+            .env("HOME", &home_dir)
+            .env("LODY_PLATFORM", "local")
+            .output()
+            .expect("run help");
+        assert!(
+            out.status.success(),
+            "{help_args:?} failed: status={:?} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{help_args:?} wrote to stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "{help_args:?} stdout={stdout}");
+    }
+
+    for ver_args in [&["--version"][..], &["-v"][..]] {
+        let out = Command::new(&lody_bin)
+            .args(ver_args)
+            .env("LODY_DATA_DIR", &data_dir)
+            .env("HOME", &home_dir)
+            .env("LODY_PLATFORM", "local")
+            .output()
+            .expect("run version");
+        assert!(out.status.success(), "{ver_args:?} failed");
+        assert!(out.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("lody "));
+    }
+
+    let bad_arg_out = Command::new(&lody_bin)
+        .arg("--unknown-cli-flag")
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run bad arg");
+    assert_eq!(bad_arg_out.status.code(), Some(2));
+    assert!(!bad_arg_out.stderr.is_empty());
+
+    // 2. Offline `lody status --json` and offline `lody session create/chat/stop` error semantics.
+    let offline_status = Command::new(&lody_bin)
+        .args(["status", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run offline status --json");
+    assert!(
+        offline_status.status.success(),
+        "offline status --json failed: {}",
+        String::from_utf8_lossy(&offline_status.stderr)
+    );
+    let offline_status_json: Value =
+        serde_json::from_slice(&offline_status.stdout).expect("offline status json");
+    assert_eq!(offline_status_json["ok"], true);
+    assert_eq!(offline_status_json["running"], false);
+    assert!(offline_status_json["machineId"].as_str().is_some());
+
+    for offline_mut in [
+        &["session", "create", "hello"][..],
+        &["session", "chat", "s1", "hello"][..],
+        &["session", "stop", "s1"][..],
+    ] {
+        let out = Command::new(&lody_bin)
+            .args(offline_mut)
+            .env("LODY_DATA_DIR", &data_dir)
+            .env("HOME", &home_dir)
+            .env("LODY_PLATFORM", "local")
+            .output()
+            .expect("run offline mutating session cmd");
+        assert!(
+            !out.status.success(),
+            "offline {offline_mut:?} must fail without daemon"
+        );
+    }
+
+    // 3. Start daemon to verify online `status --json`, `/project-control` HTTP 400, and `lody session`.
+    let child = Command::new(&lody_bin)
+        .args(["daemon", "run"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon");
+    let mut guard = Some(DaemonGuard {
+        child,
+        data_dir: data_dir.clone(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let meta = loop {
+        if let Some(m) = lody_entry::probe_live_daemon(&data_dir) {
+            break m;
+        }
+        assert!(Instant::now() < deadline, "daemon readiness timed out");
+        std::thread::yield_now();
+    };
+    let control_sock = Path::new(&meta.control_socket_path);
+    let tok = meta.token.as_deref();
+
+    let online_status = Command::new(&lody_bin)
+        .args(["status", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run online status --json");
+    assert!(online_status.status.success());
+    let online_status_json: Value =
+        serde_json::from_slice(&online_status.stdout).expect("online status json");
+    assert_eq!(online_status_json["ok"], true);
+    assert_eq!(online_status_json["running"], true);
+    assert_eq!(online_status_json["pid"], meta.pid);
+    assert_eq!(online_status_json["phase"], "running");
+
+    // 4. `/project-control` invalid requests must return HTTP 400 with consistent JSON error body.
+    for (req_payload, expected_type) in [
+        (
+            json!({ "type": "local-project/read-file", "rootPath": sandbox.path() }),
+            "local-project/read-file",
+        ),
+        (json!({ "type": "local-project/add" }), "local-project/add"),
+        (
+            json!({ "type": "local-project/scan", "rootPath": "   " }),
+            "local-project/scan",
+        ),
+        (
+            json!({ "type": "local-project/prepare-add" }),
+            "local-project/prepare-add",
+        ),
+        (
+            json!({ "type": "local-project/delete" }),
+            "local-project/delete",
+        ),
+        (
+            json!({ "type": "local-project/create-directory", "parentPath": sandbox.path() }),
+            "local-project/create-directory",
+        ),
+        (
+            json!({
+                "type": "local-project/set-worktree-setup",
+                "localProjectId": "proj-1",
+                "config": { "scripts": { "bash": 123 } }
+            }),
+            "local-project/set-worktree-setup",
+        ),
+        (
+            json!({ "type": "worktree/read-file", "repoKey": "o/r", "sessionId": "s1" }),
+            "worktree/read-file",
+        ),
+        (
+            json!({ "type": "local-project/unsupported" }),
+            "local-project/unsupported",
+        ),
+        (json!({}), "local-project/add"),
+    ] {
+        let (code, body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/project-control",
+            tok,
+            Some(&req_payload),
+        )
+        .unwrap();
+        assert_eq!(
+            code, 400,
+            "expected HTTP 400 for {req_payload}, got {code}: {body}"
+        );
+        let err_json: Value = serde_json::from_str(&body).expect("400 error body must be JSON");
+        assert_eq!(err_json["ok"], false, "{err_json}");
+        assert_eq!(err_json["type"], expected_type, "{err_json}");
+        assert_eq!(err_json["error"], "invalid_request", "{err_json}");
+        assert!(err_json["message"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    // 5. `lody session create`, `list`, `status`, `chat`, `stop` end-to-end against live daemon.
+    let create_out = Command::new(&lody_bin)
+        .args(["session", "create", "--json", "hello from cli"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run session create");
+    assert!(
+        create_out.status.success(),
+        "session create failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let create_json: Value =
+        serde_json::from_slice(&create_out.stdout).expect("session create json");
+    assert_eq!(create_json["ok"], true);
+    let session_id = create_json["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
+
+    let list_out = Command::new(&lody_bin)
+        .args(["session", "list", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run session list");
+    assert!(
+        list_out.status.success(),
+        "session list failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("session list json");
+    assert_eq!(list_json["ok"], true);
+    assert!(
+        list_json["sessions"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|s| s["id"] == session_id)),
+        "created session missing from list: {list_json}"
+    );
+
+    let status_out = Command::new(&lody_bin)
+        .args(["session", "status", &session_id, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run session status");
+    assert!(
+        status_out.status.success(),
+        "session status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: Value =
+        serde_json::from_slice(&status_out.stdout).expect("session status json");
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["sessionId"], session_id);
+
+    let missing_status = Command::new(&lody_bin)
+        .args(["session", "status", "sess-does-not-exist", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run missing session status");
+    assert!(
+        !missing_status.status.success(),
+        "missing session status must fail"
+    );
+
+    let chat_out = Command::new(&lody_bin)
+        .args(["session", "chat", &session_id, "follow up", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run session chat");
+    assert!(
+        chat_out.status.success(),
+        "session chat failed: {}",
+        String::from_utf8_lossy(&chat_out.stderr)
+    );
+    let chat_json: Value = serde_json::from_slice(&chat_out.stdout).expect("session chat json");
+    assert_eq!(chat_json["ok"], true);
+    assert_eq!(chat_json["sessionId"], session_id);
+    assert!(chat_json["userTurnId"].as_str().is_some());
+
+    let stop_out = Command::new(&lody_bin)
+        .args(["session", "stop", &session_id, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run session stop");
+    assert!(
+        stop_out.status.success(),
+        "session stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_json: Value = serde_json::from_slice(&stop_out.stdout).expect("session stop json");
+    assert_eq!(stop_json["ok"], true);
+    assert_eq!(stop_json["sessionId"], session_id);
+    assert_eq!(stop_json["stopped"], true);
+
+    // Stop daemon and verify offline `session list` and `session status`.
+    let _ = send_unix_http(
+        control_sock,
+        "POST",
+        "/daemon-shutdown",
+        tok,
+        Some(&json!({})),
+    );
+    if let Some(mut g) = guard.take() {
+        let _ = g.child.wait();
+    }
+    let stop_deadline = Instant::now() + Duration::from_secs(10);
+    while lody_entry::probe_live_daemon(&data_dir).is_some() {
+        assert!(Instant::now() < stop_deadline, "daemon did not stop");
+        std::thread::yield_now();
+    }
+
+    let offline_list = Command::new(&lody_bin)
+        .args(["session", "list", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run offline session list");
+    assert!(
+        offline_list.status.success(),
+        "offline session list failed: {}",
+        String::from_utf8_lossy(&offline_list.stderr)
+    );
+    let offline_list_json: Value =
+        serde_json::from_slice(&offline_list.stdout).expect("offline session list json");
+    assert!(
+        offline_list_json["sessions"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|s| s["id"] == session_id)),
+        "offline session list missing {session_id}: {offline_list_json}"
+    );
+
+    let offline_session_status = Command::new(&lody_bin)
+        .args(["session", "status", &session_id, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run offline session status");
+    assert!(
+        offline_session_status.status.success(),
+        "offline session status failed: {}",
+        String::from_utf8_lossy(&offline_session_status.stderr)
+    );
+    let offline_session_status_json: Value = serde_json::from_slice(&offline_session_status.stdout)
+        .expect("offline session status json");
+    assert_eq!(offline_session_status_json["ok"], true);
+    assert_eq!(offline_session_status_json["sessionId"], session_id);
+}
