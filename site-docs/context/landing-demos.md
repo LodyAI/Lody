@@ -1,7 +1,7 @@
 # Homepage screenshots, illustrations and scrolling
 
 The static HTML shows the top of the App in the first viewport. Platform
-downloads and the Web App link work before hydration. The screenshots stay
+downloads and the Web App link work before hydration. The hero screenshots stay
 level while scrolling or moving the pointer and never request a motion sensor.
 The remote machine link jumps to the install command at `#connect`.
 Show the featured agents in settings order and the ACP runtime guide together in
@@ -16,9 +16,10 @@ Mix local and GitHub projects and show several pull request states. Leave out
 loading indicators in still images. The [Today story](../../packages/components/src/stories/TodayConversations.stories.tsx)
 links the same conversation from a daily note.
 
-The desktop and review captures use release 0.121.0
+The original dark desktop and review captures use release 0.121.0
 (`748125306c7b5da27795b0aea0bda2cc1137636f`). For release-specific captures,
-apply the stories to that release. The native iOS captures use the corresponding
+apply the stories to that release. The light desktop and review captures use the
+current Storybook fixtures. The native iOS captures use the corresponding
 [mobile source](../../apps/mobile/ios) at `2a66196f22106978c47ec614cb372146cccdd1fc`.
 The site never imports a product runtime.
 
@@ -31,8 +32,9 @@ pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs http://127.0
 pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs http://127.0.0.1:6006 --notes
 ```
 
-The first command refreshes all Storybook images. Use the second command on
-its own to refresh only the note. The script fixes the clock and blocks
+The first command refreshes the dark Storybook images. Repeat with `--light`
+to capture light mode. Use the second command to refresh only the note.
+Both capture scripts accept `BROWSER_CHANNEL=chrome` for local Chrome. The script fixes the clock and blocks
 off-origin requests. A narrow touch profile captures the two web review
 details. The native iPhone images come from a separate step.
 
@@ -40,11 +42,13 @@ For each locale, capture a full iPhone 17 Pro simulator screen at 1206 × 2622
 pixels using a native session with the synthetic draft example. Capture the
 conversation showing the recovery tests as `phone-<locale>.png`, and the
 follow-up with the offline label selected in the native Questions sheet as
-`handset-<locale>.png`. Use `en`, `zh` and `zh-hant` for the six PNGs. Other
-site languages use the English images.
+`handset-<locale>.png`. Repeat in light mode with `-light` before `.png`.
+Use `en`, `zh` and `zh-hant` for all twelve PNGs. Other site languages use
+the English images.
 
 ```sh
 pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs --ios /path/to/native-pngs
+pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs --ios /path/to/native-pngs --light
 ```
 
 | WebP in `public/landing/` | Source                               | Reference dimensions          |
@@ -73,8 +77,9 @@ against the product Storybook. Append one or more feature keys such as
 `mobile schedule` to refresh just those scenes. The script captures individual
 product panels with fictional data in English, Simplified Chinese and Traditional
 Chinese. Except for `annotation`, other site locales use the English images.
-Set `BROWSER_CHANNEL=chrome` to use a local Chrome installation. The simulator viewer displays
-the corresponding native `phone-*.webp` fixture in place of its test clock.
+The workflow script captures both themes by default. Append `--light` to
+refresh only light mode. The simulator viewer displays the matching native
+`phone-*.webp` fixture in place of its test clock.
 Refresh the mobile scene whenever the native screenshots change. The Today
 card uses the separate `capture-landing.mjs --notes` capture above.
 
@@ -88,8 +93,9 @@ horizontal scrolling with JavaScript disabled.
 Use the capture command above with `machines` to render
 `packages/components/src/stories/SiteWorkflows.stories.tsx` in both themes.
 The machine picker comes from `DesktopMachineMenu`. CPU and memory show usage,
-while disk shows free space. Check that the selected theme loads only its own
-lazy WebP capture.
+while disk shows free space. The capture script removes the menu background
+and shadow so the product controls can sit directly on the glass. Check that
+the selected theme loads only its own lazy WebP capture.
 
 The cross-platform example at `#dispatch` follows the hierarchy in the
 `SessionRelationsChip` Storybook stories. The parent starts one sub-conversation
@@ -123,10 +129,11 @@ and survives a failed module load or lost rendering context.
 2. Check `/`, `/zh/` and `/zh-hant/` at 1440 × 900, 1280 × 720 and 390 × 844 on
    `pnpm --filter @lody/site-docs preview:static`. Test dark and light themes.
    Confirm the phone never requests desktop artwork or the foreground handset.
-3. Scroll over the screenshots on a trackpad and a touch viewport. The document
-   should scroll without nested scrolling, tilt or sensor prompts. Check that
-   the menu, session report and diagrams remain legible without scripting
-   on both themes. Reduced motion leaves both scenes stationary.
+3. Check that the saved theme loads only its own hero and machine picker.
+   Toggle the theme and compare the gallery thumbnails, direct links and dialog.
+   Move a mouse across both glass panels. The nearest edge lifts, then returns
+   to rest on exit. Check touch scrolling, reduced motion and the static view
+   without JavaScript. None should tilt or prompt for sensor access.
 4. Follow the remote machine link, copy the command and compare it with the
    installer in the CLI documentation. Check the collaboration, encryption,
    and sharing links. Open the Today card in the feature list.

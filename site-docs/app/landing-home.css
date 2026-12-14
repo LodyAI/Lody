@@ -349,14 +349,8 @@
 
 .landing-capture {
   display: block;
-  width: min(100%, 380px);
   margin: auto;
   height: auto;
-  padding: 4px;
-  border-radius: 14px;
-  background: var(--feature-glass);
-  border: 1px solid var(--landing-glass-edge);
-  box-shadow: 0 22px 45px -22px #0013276b;
 }
 
 /* Respect the saved theme before hydration. The hidden lazy image stays unloaded. */
@@ -368,13 +362,112 @@ html:not(.light) .landing-capture[data-theme='light'] {
   display: none;
 }
 
+/* Both product surfaces have a static glass face before WebGL is available. */
+.landing-panel {
+  --pointer-x: 0.5;
+  --pointer-y: 0.5;
+  --panel-frost: linear-gradient(128deg, #27323af2, #10161bf5 58%, #19252dec);
+  --panel-border: #a4d3eb52;
+  --panel-highlight: #dbf5ff55;
+  --panel-shadow: #001e324a;
+  --panel-glint: #bfeaff1c;
+  position: relative;
+}
+
+html.light .landing-panel {
+  --panel-frost: linear-gradient(127deg, #ffffffed, #e9f2f6eb 75%, #f9feffea);
+  --panel-border: #88a5bc61;
+  --panel-highlight: #fff;
+  --panel-shadow: #254b652b;
+  --panel-glint: #ffffff80;
+}
+
+#connect .landing-panel {
+  width: min(100%, 438px);
+  margin: auto;
+}
+
+.landing-machine {
+  position: relative;
+  padding: 6%;
+}
+
+.landing-machine::before,
+.landing-machine::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: 3.5%;
+  border-radius: 5.4% / 6%;
+  pointer-events: none;
+}
+
+.landing-machine:not([data-glass])::before,
+.dispatch-parent,
+.dispatch-child {
+  background: var(--panel-frost);
+  box-shadow:
+    inset 0 0 0 1px var(--panel-border),
+    inset 0 2px 2px var(--panel-highlight),
+    0 15px 35px -18px var(--panel-shadow);
+}
+
+.landing-machine .landing-capture {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  filter: brightness(1.14);
+}
+
+html.light .landing-machine .landing-capture {
+  filter: brightness(0.78);
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .landing-machine,
+  .landing-dispatch {
+    transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .landing-panel[data-lifted] > div {
+    transform: perspective(1100px) translate3d(0, -3px, 6px)
+      rotateX(calc((var(--pointer-y) - 0.5) * 5deg)) rotateY(calc((0.5 - var(--pointer-x)) * 4deg));
+    transition-duration: 200ms;
+  }
+
+  .landing-machine::after,
+  .dispatch-parent::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(
+      ellipse 48% 52% at calc(var(--pointer-x) * 100%) calc(var(--pointer-y) * 100%),
+      var(--panel-glint),
+      transparent
+    );
+    opacity: 0;
+    transition: opacity 240ms;
+  }
+
+  .dispatch-parent {
+    isolation: isolate;
+  }
+
+  .dispatch-parent::after {
+    z-index: -1;
+    border-radius: inherit;
+  }
+
+  .landing-panel[data-lifted] :is(.landing-machine, .dispatch-parent)::after {
+    opacity: 1;
+  }
+}
+
 /* The report remains a complete, readable session tree without WebGL. */
 .landing-dispatch {
   --dispatch-success: #8ae2c6;
   --dispatch-alert: #ffbf82;
-  --dispatch-frost: linear-gradient(125deg, #2a3036ee, #101418f5 60%, #1c262de8);
-  --dispatch-highlight: #cfedff48;
-  --dispatch-border: #8ac3d842;
   position: relative;
   container-type: inline-size;
   margin-inline: -3%;
@@ -388,12 +481,9 @@ html:not(.light) .landing-capture[data-theme='light'] {
 html.light .landing-dispatch {
   --dispatch-success: #117862;
   --dispatch-alert: #97470d;
-  --dispatch-frost: linear-gradient(127deg, #ffffffed, #e9f2f6eb 75%, #f9feffea);
-  --dispatch-highlight: #fff;
-  --dispatch-border: #88a5bc61;
 }
 
-.landing-dispatch canvas,
+.landing-panel canvas,
 .dispatch-sessions {
   position: absolute;
   inset: 0;
@@ -405,12 +495,7 @@ html.light .landing-dispatch {
 .dispatch-parent,
 .dispatch-child {
   position: absolute;
-  background: var(--dispatch-frost);
   border-radius: 3.8cqw;
-  box-shadow:
-    inset 0 0 0 1px var(--dispatch-border),
-    inset 0 2px 2px var(--dispatch-highlight),
-    0 2cqw 6cqw -3cqw #001e324a;
 }
 
 .dispatch-parent {
@@ -512,8 +597,8 @@ html.light .landing-dispatch {
   height: 12%;
   border-radius: 1.85cqw;
   box-shadow:
-    inset 0 0 0 1px var(--dispatch-border),
-    inset 0 1px var(--dispatch-highlight),
+    inset 0 0 0 1px var(--panel-border),
+    inset 0 1px var(--panel-highlight),
     0 2px 6px #00182917;
 }
 .dispatch-child:nth-child(2) {
@@ -697,7 +782,7 @@ html.light .landing-dispatch {
   border-radius: 17px;
   background: var(--feature-glass);
   border: 1px solid var(--landing-glass-edge);
-  box-shadow: 0 18px 38px -14px #0006;
+  box-shadow: 0 18px 38px -14px #00172b4a;
   width: 84%;
   height: auto;
 }
@@ -855,6 +940,10 @@ html.light .landing-dispatch {
 .landing-handoff__scene .landing-capture {
   width: min(100%, 464px);
   padding: 2px;
+  border-radius: 14px;
+  background: var(--feature-glass);
+  border: 1px solid var(--landing-glass-edge);
+  box-shadow: 0 18px 38px -14px #00172b4a;
 }
 .landing-handoff__access {
   display: grid;
@@ -1142,25 +1231,68 @@ html.light .flow-diagram {
   outline-offset: -2px;
 }
 .tool-shot {
+  --glass-base: #101721;
+  --glass-shine: #afd9ff26;
+  --glass-glint: #d3f0ff70;
+  --glass-edge: #bfdefa38;
+  --glass-rim: #e0f5ff54;
+  --glass-shadow: #0008;
   position: relative;
   isolation: isolate;
   display: grid;
   place-items: center;
   aspect-ratio: 1.54;
-  border-radius: 16px;
+  border-radius: 18px;
   overflow: hidden;
   background:
-    radial-gradient(ellipse at 8% 0%, #47d4d81a, transparent 62%),
-    radial-gradient(ellipse at 94% 100%, #468de41a, transparent 62%), var(--feature-glass);
-  box-shadow: inset 0 0 0 1px var(--landing-glass-edge);
+    radial-gradient(ellipse 30% 7% at var(--glint, 23%) 0%, var(--glass-shine), transparent),
+    linear-gradient(116deg, transparent 7%, var(--glass-shine) 29%, transparent 47%),
+    linear-gradient(144deg, var(--glass-shine), transparent 50%, var(--glass-shine) 120%),
+    var(--glass-base);
 }
+
+.landing-tools li:nth-child(3n + 2) .tool-shot {
+  --glint: 60%;
+}
+.landing-tools li:nth-child(3n) .tool-shot {
+  --glint: 85%;
+}
+
+html.light .tool-shot {
+  --glass-base: #d5e7f6;
+  --glass-shine: #ffffffbb;
+  --glass-glint: #fff;
+  --glass-edge: #6995b744;
+  --glass-rim: #fff;
+  --glass-shadow: #275d8436;
+}
+
+.tool-shot::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(ellipse 20% 2.5px at var(--glint, 23%) 0%, var(--glass-glint), transparent),
+    radial-gradient(
+      ellipse 13% 2px at calc(100% - var(--glint, 23%)) 100%,
+      var(--glass-glint),
+      transparent
+    );
+  box-shadow:
+    inset 0 0 0 1px var(--glass-edge),
+    inset 0 2px 2px -1px var(--glass-rim),
+    inset 0 -1px 3px var(--glass-shine);
+  pointer-events: none;
+}
+
 .tool-shot img {
   position: absolute;
-  width: 91%;
-  border-radius: 9px;
+  width: 88%;
+  border-radius: 10px;
   box-shadow:
-    0 0 0 1px #ffffff1f,
-    0 10px 22px #03061952;
+    0 0 0 1px hsl(var(--landing-ink) / 0.09),
+    0 10px 22px -6px var(--glass-shadow);
 }
 .tool-shot[data-feature='mobile'] img {
   top: 8%;
@@ -1188,7 +1320,7 @@ html.light .flow-diagram {
     transition: transform 0.3s ease;
   }
   .landing-tools a:hover .tool-shot img {
-    transform: scale(1.035);
+    transform: translateY(-2px) scale(1.015);
   }
 }
 html:has(.tool-dialog[open]) {

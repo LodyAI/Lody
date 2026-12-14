@@ -404,7 +404,6 @@ export default {
   title: 'Site/Workspace',
   component: SiteWorkspace,
   parameters: { layout: 'fullscreen' },
-  globals: { theme: 'dark' },
 } satisfies Meta<typeof SiteWorkspace>;
 
 export const Conversation: StoryObj<typeof SiteWorkspace> = {};

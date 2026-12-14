@@ -13,7 +13,9 @@ import {
   TriangleAlert,
   Users,
 } from 'lucide-react';
-import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, type CSSProperties, type ReactNode, type PointerEvent } from 'react';
+import { useHydrated } from '@tanstack/react-router';
+import { useTheme } from 'fumadocs-ui/provider/base';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
@@ -29,32 +31,53 @@ import { SiteNav } from './site-nav';
 type ScreenshotLanguage = 'en' | 'zh' | 'zh-hant';
 
 function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: LandingCopy }) {
-  const desktop = `/landing/workspace-${language}`;
+  // The inlined CSS picks the saved theme before hydration. Hidden lazy pictures
+  // stay unfetched, while the visible one gets priority even on a narrow phone.
+  const sizes =
+    '(min-width: 1340px) 1116px, (min-width: 1024px) calc(85vw - 18px), calc(92vw - 18px)';
   return (
     <div className="landing-workspace">
       <div className="landing-window">
-        <picture>
-          <source
-            media="(max-width: 620px)"
-            srcSet={`/landing/phone-${language}.webp`}
-            width={402}
-            height={874}
-          />
-          <img
-            src={`${desktop}.webp`}
-            srcSet={`${desktop}.webp 1260w, ${desktop}@2x.webp 2520w`}
-            sizes="(min-width: 1340px) 1116px, (min-width: 1024px) calc(85vw - 18px), calc(92vw - 18px)"
-            width={1260}
-            height={844}
-            fetchPriority="high"
-            alt={copy.workspace}
-          />
-        </picture>
+        {['dark', 'light'].map((theme) => {
+          const key = theme === 'light' ? `${language}-light` : language;
+          const desktop = `/landing/workspace-${key}`;
+          return (
+            <picture key={theme} data-theme={theme}>
+              {theme === 'light' && (
+                <source
+                  media="(scripting: none)"
+                  srcSet="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"
+                />
+              )}
+              <source
+                media="(max-width: 620px)"
+                srcSet={`/landing/phone-${key}.webp`}
+                width={402}
+                height={874}
+              />
+              <img
+                src={`${desktop}.webp`}
+                srcSet={`${desktop}.webp 1260w, ${desktop}@2x.webp 2520w`}
+                sizes={sizes}
+                width={1260}
+                height={844}
+                loading="lazy"
+                fetchPriority="high"
+                alt={copy.workspace}
+              />
+            </picture>
+          );
+        })}
       </div>
       <span
         className="landing-handset"
         aria-hidden="true"
-        style={{ '--handset-screen': `url("/landing/handset-${language}.webp")` } as CSSProperties}
+        style={
+          {
+            '--handset-screen': `url("/landing/handset-${language}.webp")`,
+            '--handset-light': `url("/landing/handset-${language}-light.webp")`,
+          } as CSSProperties
+        }
       />
     </div>
   );
@@ -80,7 +103,7 @@ function WorkflowCapture({
   language: SiteLocale;
   alt: string;
 }) {
-  const [width, height] = name === 'annotation' ? [486, 304] : [310, 273];
+  const [width, height] = name === 'annotation' ? [486, 304] : [309, 273];
   const base = `/landing/workflow/${name}-${language}`;
   const props = {
     className: 'landing-capture',
@@ -117,51 +140,8 @@ function Dispatch({ locale }: { locale: SiteLocale }) {
     unit: 'second',
     unitDisplay: 'narrow',
   });
-  const stage = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const host = stage.current;
-    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } })
-      .connection;
-    if (
-      !host ||
-      connection?.saveData ||
-      !window.WebGL2RenderingContext ||
-      !window.IntersectionObserver
-    )
-      return;
-
-    const motion = matchMedia('(prefers-reduced-motion: reduce)');
-    let dispose: (() => void) | undefined;
-    let cancelled = false;
-    const update = () => {
-      dispose?.();
-      dispose = undefined;
-      if (motion.matches) return;
-      void import('./landing-dispatch')
-        .then(({ mountDispatch }) => {
-          if (!cancelled && !motion.matches && !dispose) dispose = mountDispatch(host);
-        })
-        .catch(() => {
-          // The complete report is already in the HTML.
-        });
-    };
-    const view = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      view.disconnect();
-      motion.addEventListener('change', update);
-      update();
-    });
-    view.observe(host);
-    return () => {
-      cancelled = true;
-      view.disconnect();
-      motion.removeEventListener('change', update);
-      dispose?.();
-    };
-  }, []);
-
   return (
-    <div className="landing-dispatch" ref={stage}>
+    <>
       <div className="dispatch-sessions">
         <div className="dispatch-parent">
           <div className="dispatch-heading">
@@ -232,6 +212,82 @@ function Dispatch({ locale }: { locale: SiteLocale }) {
           <span className="sr-only">{copy.replay}</span>
         </span>
       </button>
+    </>
+  );
+}
+
+// Measure the stationary hit area, so the tilt never feeds back into the pointer position.
+function liftPanel(event: PointerEvent<HTMLDivElement>) {
+  if (event.pointerType !== 'mouse') return;
+  const panel = event.currentTarget;
+  if (!panel.hasAttribute('data-lifted')) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    panel.dataset.lifted = '';
+  }
+  const rect = panel.getBoundingClientRect();
+  panel.style.setProperty('--pointer-x', String((event.clientX - rect.left) / rect.width));
+  panel.style.setProperty('--pointer-y', String((event.clientY - rect.top) / rect.height));
+}
+
+function lowerPanel(event: PointerEvent<HTMLDivElement>) {
+  delete event.currentTarget.dataset.lifted;
+}
+
+function GlassPanel({ machine, children }: { machine: boolean; children: ReactNode }) {
+  const stage = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const host = stage.current;
+    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } })
+      .connection;
+    if (
+      !host ||
+      connection?.saveData ||
+      !window.WebGL2RenderingContext ||
+      !window.IntersectionObserver
+    )
+      return;
+
+    const motion = matchMedia('(prefers-reduced-motion: reduce)');
+    let dispose: (() => void) | undefined;
+    let cancelled = false;
+    const update = () => {
+      dispose?.();
+      dispose = undefined;
+      if (motion.matches) return;
+      void import('./landing-dispatch')
+        .then(({ mountDispatch, mountMachine }) => {
+          if (!cancelled && !motion.matches && !dispose)
+            dispose = machine ? mountMachine(host) : mountDispatch(host);
+        })
+        .catch(() => {
+          // Both panels have a static CSS surface.
+        });
+    };
+    const view = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      view.disconnect();
+      motion.addEventListener('change', update);
+      update();
+    });
+    view.observe(host);
+    return () => {
+      cancelled = true;
+      view.disconnect();
+      motion.removeEventListener('change', update);
+      dispose?.();
+    };
+  }, [machine]);
+
+  return (
+    <div
+      className="landing-panel"
+      onPointerMove={liftPanel}
+      onPointerLeave={lowerPanel}
+      onPointerCancel={lowerPanel}
+    >
+      <div className={machine ? 'landing-machine' : 'landing-dispatch'} ref={stage}>
+        {children}
+      </div>
     </div>
   );
 }
@@ -260,12 +316,14 @@ function Feature({
           <ArrowRight aria-hidden="true" size={16} />
         </SiteAnchor>
       </div>
-      <div className="landing-feature__visual">{children}</div>
+      <div className="landing-feature__visual">
+        <GlassPanel machine={!!command}>{children}</GlassPanel>
+      </div>
     </section>
   );
 }
 
-function Handoff({ locale, language }: { locale: SiteLocale; language: ScreenshotLanguage }) {
+function Handoff({ locale, capture }: { locale: SiteLocale; capture: string }) {
   const t = LANDING_COPY[locale].team;
   return (
     <section id="team" className="landing-handoff">
@@ -278,7 +336,7 @@ function Handoff({ locale, language }: { locale: SiteLocale; language: Screensho
           <div className="landing-handoff__scene">
             <div className="landing-review">
               <img
-                src={`/landing/review-${language}.webp`}
+                src={`/landing/review-${capture}.webp`}
                 loading="lazy"
                 fetchPriority="low"
                 decoding="async"
@@ -288,7 +346,7 @@ function Handoff({ locale, language }: { locale: SiteLocale; language: Screensho
               />
               <img
                 className="landing-review__reply"
-                src={`/landing/reply-${language}.webp`}
+                src={`/landing/reply-${capture}.webp`}
                 width={352}
                 height={116}
                 loading="lazy"
@@ -433,6 +491,8 @@ function AgentWorkflow({ locale }: { locale: SiteLocale }) {
 export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
+  const { resolvedTheme } = useTheme();
+  const capture = useHydrated() && resolvedTheme === 'light' ? `${language}-light` : language;
   return (
     <div className="landing-home" data-locale={locale}>
       <SiteAnchor className="landing-skip" href="#main-content">
@@ -495,8 +555,8 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
           <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
             <Dispatch locale={locale} />
           </Feature>
-          <FeatureRail copy={t.workflow} language={language} />
-          <Handoff locale={locale} language={language} />
+          <FeatureRail copy={t.workflow} capture={capture} />
+          <Handoff locale={locale} capture={capture} />
           <AgentWorkflow locale={locale} />
         </div>
         <section className="landing-close">

@@ -9,6 +9,42 @@ function ease(t: number, start: number, end: number) {
   return x * x * (3 - 2 * x);
 }
 
+// Render the same glass under the transparent product capture, without an animation loop.
+export function mountMachine(host: HTMLDivElement) {
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('aria-hidden', 'true');
+  const glass = makeGlass(canvas);
+  if (!glass) return;
+  const root = document.documentElement;
+  const draw = () => {
+    const { clientWidth: width, clientHeight: height } = host;
+    if (!width || !height) return;
+    glass.resize(width, height, width * 2.3);
+    glass.begin(duration, 1, root.classList.contains('light'));
+    const inset = width * 0.035;
+    const pose = new DOMMatrix().translate(inset - width / 2, inset - height / 2);
+    glass.pane(pose, width - inset * 2, height - inset * 2, width * 0.05, width * 0.018, 1);
+    if (!canvas.isConnected) {
+      host.prepend(canvas);
+      host.dataset.glass = '';
+    }
+  };
+  const size = new ResizeObserver(draw);
+  const theme = new MutationObserver(draw);
+  const dispose = () => {
+    size.disconnect();
+    theme.disconnect();
+    canvas.removeEventListener('webglcontextlost', dispose);
+    canvas.remove();
+    glass.dispose();
+    delete host.dataset.glass;
+  };
+  size.observe(host);
+  theme.observe(root, { attributes: true, attributeFilter: ['class'] });
+  canvas.addEventListener('webglcontextlost', dispose);
+  return dispose;
+}
+
 export function mountDispatch(host: HTMLDivElement) {
   const canvas = document.createElement('canvas');
   canvas.setAttribute('aria-hidden', 'true');

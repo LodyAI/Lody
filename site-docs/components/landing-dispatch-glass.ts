@@ -83,6 +83,9 @@ void main() {
   float shadow = max(0.,contour(local-vec2(-.004,.012)*viewport.x))/viewport.x;
   float row = 1.-smoothstep(.075,.21,size.y/viewport.x);
   float shade = (.12*beam(shadow,600.)+.36*beam(shadow,7400.))*(1.-mask)*(1.-.7*row);
+  // Fade the outer shadow before the canvas ends, including on the tilted panes.
+  vec2 margin = (viewport*.5 - abs(world.xy/(1.-world.z/lens)))/viewport.x;
+  shade *= smoothstep(0.,.034,min(margin.x,margin.y));
   if (mask==0. && shade<.001) discard;
 
   // Two broad studio lights, a skimming ray and caustics under the glass.
@@ -104,9 +107,11 @@ void main() {
   c += (top*.065 + lip*.078 + .047*beam(drift+.33,45.))*vec3(.85,.93,1.);
   c += vec3(.9,.94,1.)*(.073*glow+.32*glimmer);
   vec3 spectrum = vec3(beam(stripe-.007,6600.),beam(stripe,5900.),beam(stripe+.009,5200.));
-  c += (.012+.139*focus) * spectrum * vec3(.34,.89,.96);
-  c += beam(stripe,180.)*vec3(.0,.071,.08);
-  c -= daylight*(.17*beam(stripe,265.)+.09*lip)*vec3(1.,.48,.22);
+  // Keep refraction strongest at the rim, away from the gauges and report text.
+  float reflection = mix(1.,.24+.76*exp(depth/.055),focus);
+  c += reflection * (.012+.139*focus) * spectrum * vec3(.34,.89,.96);
+  c += reflection * beam(stripe,180.)*vec3(.0,.071,.08);
+  c -= daylight*(reflection*.17*beam(stripe,265.)+.09*lip)*vec3(1.,.48,.22);
   // Subpixel reflections across the polished lip, independent of bevel tessellation.
   float glint = pow(.5+.5*sin(18.*drift+uv.y*3.+t),7.);
   float flare = beam(stripe,1350.)*focus;

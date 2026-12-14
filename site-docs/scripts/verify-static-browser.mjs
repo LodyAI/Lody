@@ -610,6 +610,55 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  for (const mobile of [false, true]) {
+    const context = await newContext({ mobile });
+    try {
+      await run(
+        `A saved light theme loads only matching App screenshots on ${mobile ? 'mobile' : 'desktop'}`,
+        async () => {
+          await context.addInitScript(() => localStorage.setItem('theme', 'light'));
+          const page = await context.newPage();
+          const captures = new Set();
+          page.on('request', (request) => {
+            const { pathname } = new URL(request.url());
+            if (/^\/landing\/(?:workspace|phone|handset|workflow\/machines)-/u.test(pathname))
+              captures.add(pathname);
+          });
+          await page.goto(origin);
+          await settled(page);
+          const hero = page.locator('main section').first().getByRole('img');
+          await hero.evaluate((image) => image.decode());
+          const picker = page.locator('#connect').getByRole('img');
+          await picker.scrollIntoViewIfNeeded();
+          await picker.evaluate((image) => image.decode());
+          const expected = mobile
+            ? ['/landing/phone-en-light.webp']
+            : ['/landing/workspace-en-light.webp', '/landing/handset-en-light.webp'];
+          assert.deepEqual(
+            captures,
+            new Set([...expected, '/landing/workflow/machines-en-light.webp'])
+          );
+
+          const card = page.locator('#workflow-list a').first();
+          await card.click();
+          const enlarged = page.getByRole('dialog').getByRole('img');
+          await enlarged.evaluate((image) => image.decode());
+          const href = await card.getAttribute('href');
+          assert.match(href, /-light\.webp$/u);
+          assert.equal(await enlarged.getAttribute('src'), href);
+          await page.keyboard.press('Escape');
+          await page.getByRole('button', { name: 'Toggle color theme' }).click();
+          await page.locator('html.dark').waitFor();
+          await hero.scrollIntoViewIfNeeded();
+          await hero.evaluate((image) => image.decode());
+          assert.doesNotMatch(await hero.evaluate((image) => image.currentSrc), /-light/u);
+          assert.notEqual(await card.getAttribute('href'), href);
+        }
+      );
+    } finally {
+      await context.close();
+    }
+  }
   for (const prefix of ['', '/zh']) {
     for (const mobile of [false, true]) {
       const context = await newContext({ js: false, mobile });

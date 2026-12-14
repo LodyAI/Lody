@@ -35,21 +35,13 @@ const tools = [
   'usage',
 ] as const;
 
-export function FeatureRail({
-  copy,
-  language,
-}: {
-  copy: LandingCopy['workflow'];
-  language: 'en' | 'zh' | 'zh-hant';
-}) {
+export function FeatureRail({ copy, capture }: { copy: LandingCopy['workflow']; capture: string }) {
   const { title, previous, next } = copy;
   const dialog = useRef<HTMLDialogElement>(null);
   const [index, setIndex] = useState<number | null>(null);
   const active = index === null ? null : tools[index];
   const src = (key: (typeof tools)[number]) =>
-    key === 'today'
-      ? `/landing/today-${language}.webp`
-      : `/landing/workflow/${key}-${language}.webp`;
+    key === 'today' ? `/landing/today-${capture}.webp` : `/landing/workflow/${key}-${capture}.webp`;
 
   useEffect(() => {
     if (active && !dialog.current?.open) dialog.current?.showModal();

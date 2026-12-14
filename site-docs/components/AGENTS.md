@@ -30,12 +30,15 @@ Screenshot notes live in
   platform links and workspace picture in prerendered HTML. Desktop and phone
   show the top of the App in the first viewport. Use a native picture source
   for portrait screens so a small phone does not fetch a desktop screenshot.
-- Keep screenshots level on load, hover and scroll, without motion sensor
-  access. The machine picker uses lazy WebP captures in both themes. Render
-  the complete parent and child session report in HTML. Load the optional
-  3D animation on entering the viewport and leave the report visible after
-  one play. The hero light remains idle-loaded. Both effects must pause
-  offscreen and keep a static view on failure, reduced motion or data saving.
+- Keep the hero level on load, hover and scroll. Pick the saved theme in
+  first-paint CSS so only the visible picture loads. Keep native screenshots,
+  gallery links and the enlarged view in the same theme.
+- Only the machine picker and parent session report tilt toward the mouse.
+  Keep touch scrolling native and never request motion sensors. Render the
+  complete report in HTML. Load the glass renderer on viewport entry. Draw
+  the picker on demand and play the session animation once. Keep the hero
+  light idle-loaded. Pause animations offscreen and preserve a static view
+  on failure, reduced motion or data saving.
 - The hero and closing section share `landing-hero-download.tsx` and
   `landing-platform-download.ts`. The unhydrated primary link opens the
   localized all-platform page. Preserve the Web App and Intel Mac links.

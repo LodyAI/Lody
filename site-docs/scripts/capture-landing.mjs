@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, devices } from 'playwright-core';
 
-const [source, option] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const [source, option] = args.filter((arg) => arg !== '--light');
+const theme = args.includes('--light') ? 'light' : 'dark';
+const variant = theme === 'light' ? '-light' : '';
 const languages = [
   ['en', 'en', 'en-US', 'Autosave drafts', 'Maya Chen', 'Mergeable'],
   ['zh', 'zh_CN', 'zh-CN', '草稿自动保存', '陈夏', '可合并'],
@@ -33,7 +36,7 @@ if (source === '--ios') {
       ['phone', 804],
       ['handset', 402],
     ]) {
-      const name = `${screen}-${suffix}`;
+      const name = `${screen}-${suffix}${variant}`;
       const png = readFileSync(join(folder, name + '.png'));
       if (png.readUInt32BE(16) !== 1206 || png.readUInt32BE(20) !== 2622) {
         throw new Error(`${name} must be a full iPhone 17 Pro capture`);
@@ -49,7 +52,7 @@ async function save(page, name, clip) {
 }
 
 const storybook = new URL(source ?? 'http://127.0.0.1:6006');
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL ?? 'chromium' });
 try {
   for (const [suffix, language, locale, title, reviewer, ready] of languages) {
     for (const [view, scale] of [
@@ -67,7 +70,7 @@ try {
         deviceScaleFactor: scale,
         locale,
         timezoneId: 'Asia/Shanghai',
-        colorScheme: 'dark',
+        colorScheme: theme,
         reducedMotion: 'reduce',
       });
       // Keep fictional repositories offline. The sidebar falls back to the GitHub mark.
@@ -81,7 +84,7 @@ try {
       url.search = new URLSearchParams({
         viewMode: 'story',
         id: notes ? 'today-with-conversations--landing' : 'site-workspace--conversation',
-        globals: `theme:dark;locale:${language}`,
+        globals: `theme:${theme};locale:${language}`,
       });
       await page.goto(url.href, { waitUntil: 'commit' });
       const author = page.getByText(reviewer, { exact: true }).first();
@@ -100,6 +103,8 @@ try {
         await Promise.all([...document.images].map((img) => img.decode().catch(() => {})));
         await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
       });
+      if ((await page.locator('html.dark').count()) !== Number(theme === 'dark'))
+        throw new Error(`${view} did not render the ${theme} theme`);
       const copy = await page.locator('body').innerText();
       // File extensions and the model name belong to the product. Message is
       // the editor's visually hidden accessibility label in the story.
@@ -110,18 +115,18 @@ try {
       if (unexpected) throw new Error(`${view}-${suffix} contains unexpected copy: ${unexpected}`);
       if (!mobile) {
         const scaleSuffix = view === 'workspace' && scale === 2 ? '@2x' : '';
-        await save(page, `${view}-${suffix}${scaleSuffix}`);
+        await save(page, `${view}-${suffix}${variant}${scaleSuffix}`);
       } else {
         // Use the actual file list and follow-up at phone width for the handoff detail.
         const table = await results.boundingBox();
         const byline = await author.boundingBox();
-        await save(page, 'review-' + suffix, {
+        await save(page, 'review-' + suffix + variant, {
           x: 4,
           y: Math.round(table.y + table.height) + 10,
           width: 370,
           height: 164,
         });
-        await save(page, 'reply-' + suffix, {
+        await save(page, 'reply-' + suffix + variant, {
           x: 27,
           y: Math.round(byline.y) - 12,
           width: 352,

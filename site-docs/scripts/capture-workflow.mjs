@@ -6,6 +6,8 @@ import { chromium } from 'playwright-core';
 import { LANDING_COPY } from '../components/landing-copy.ts';
 
 const origin = new URL(process.argv[2] ?? 'http://127.0.0.1:6006');
+const requested = process.argv.slice(3).filter((arg) => arg !== '--light');
+const themes = process.argv.includes('--light') ? ['light'] : ['dark', 'light'];
 const out = new URL('../public/landing/workflow/', import.meta.url);
 mkdirSync(out, { recursive: true });
 const languages = [
@@ -71,7 +73,7 @@ const examples = {
   repositories: [['Shop', '商城', '商城']],
 };
 
-async function prepare(page, name, language) {
+async function prepare(page, name, language, variant) {
   if (name === 'annotation') {
     // Select the chart through the live inspector. The draft stays unsent.
     const preview = page.frameLocator('[data-lody-managed-preview-frame]');
@@ -91,7 +93,9 @@ async function prepare(page, name, language) {
     await page.getByText('5', { exact: true }).waitFor();
   }
   if (name === 'mobile') {
-    const phone = readFileSync(new URL('../phone-' + languages[language][0] + '.webp', out));
+    const phone = readFileSync(
+      new URL('../phone-' + languages[language][0] + variant + '.webp', out)
+    );
     // The simulator story has a blank test stream. Supply the site's native iOS capture.
     const viewer = page.frameLocator('iframe').locator('body');
     await viewer.getByText('9:41').waitFor();
@@ -163,8 +167,7 @@ try {
     await page.clock.setFixedTime(new Date('2026-12-08T02:25:30Z'));
     for (const [name, id, width, height] of scenes) {
       if (name !== 'annotation' && index >= languages.length) continue;
-      if (process.argv[3] && !process.argv.slice(3).includes(name)) continue;
-      const themes = ['machines', 'annotation'].includes(name) ? ['dark', 'light'] : ['dark'];
+      if (requested.length && !requested.includes(name)) continue;
       for (const theme of themes) {
         console.log(suffix, name, theme);
         await page.emulateMedia({ colorScheme: theme });
@@ -184,7 +187,10 @@ try {
         if (await page.locator('.sb-show-errordisplay').count())
           throw new Error(await page.locator('body').innerText());
         await page.waitForLoadState('networkidle');
-        await prepare(page, name, index);
+        if ((await page.locator('html.dark').count()) !== Number(theme === 'dark'))
+          throw new Error(`${name} did not render the ${theme} theme`);
+        const variant = theme === 'light' ? '-light' : '';
+        await prepare(page, name, index, variant);
         await page.evaluate(() => document.fonts.ready);
         const panel = {
           machines: page.getByRole('menu'),
@@ -200,11 +206,16 @@ try {
           usage: { x: 24, y: 24, width: 656, height: 342 },
         }[name] ?? { x: 0, y: 0, width, height };
         const input = panel
-          ? await panel.screenshot({ animations: 'disabled' })
+          ? await panel.screenshot({
+              animations: 'disabled',
+              // Leave the live menu's controls intact. The landing page supplies the glass.
+              omitBackground: true,
+              style: `html, body, [role="menu"] { background: transparent !important; box-shadow: none !important; }
+                      #storybook-root { visibility: hidden !important; }
+                      [role="menu"] { visibility: visible !important; }`,
+            })
           : await page.screenshot({ clip, animations: 'disabled' });
-        const dest = fileURLToPath(
-          new URL(name + '-' + suffix + (theme === 'light' ? '-light' : '') + '.webp', out)
-        );
+        const dest = fileURLToPath(new URL(name + '-' + suffix + variant + '.webp', out));
         execFileSync(
           'cwebp',
           [

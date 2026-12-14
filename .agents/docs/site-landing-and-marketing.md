@@ -52,9 +52,10 @@ an animated full-screen sample costs them seconds of every CPU core.
 
 The homepage prioritizes a desktop or phone screenshot in the static HTML.
 Wide layouts layer a small native iOS screenshot over the desktop. Narrow
-screens show the native conversation alone. The screenshots stay level under
-touch, hover and scrolling. The machine picker uses localized product Storybook
-captures with sample data in both themes. A parent chat dispatches three
+screens show the native conversation alone. The hero stays level under
+touch, hover and scrolling. Inlined CSS selects the visible theme before
+hydration. The machine picker uses transparent Storybook captures with
+sample data in both themes. A parent chat dispatches three
 sub-conversations to Codex, Claude Code and DeepSeek Harness on separate
 machines, flags a Windows startup regression and marks them settled.
 The scrollable feature list starts with Inbox, GenUI and Automation and
@@ -75,10 +76,12 @@ poster. The shared marketing field above stays inactive here.
 The previous homepage used a full-screen three.js point cloud, a terrain worker
 and scripted previews after the hero. Deferring those imports reduced contention
 for the first paint but still meant transferring a second renderer before the
-visitor could see the product. The cross-platform section loads its own 3D renderer
-only on entering the viewport. It pauses offscreen, plays once and offers
-replay. The final HTML report works without scripting and remains visible
-for reduced motion, data saving or WebGL failure.
+visitor could see the product. The machine picker and cross-platform report
+load their shared glass renderer on viewport entry. The picker draws once
+per size and theme. The report pauses offscreen, plays once and offers
+replay. A mouse can lift the near edge of either panel. CSS preserves both
+surfaces without scripting, with reduced motion or data saving, or on WebGL
+failure.
 The [capture guide](../../site-docs/context/landing-demos.md) covers refreshing
 the images when the product changes.
 

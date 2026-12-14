@@ -1,4 +1,4 @@
-import { ArrowUpRight, Download, Terminal } from 'lucide-react';
+import { ArrowUpRight, Download, Star, Terminal } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { GITHUB_REPO_URL } from '@site/lib/github';
 import { SiteAnchor } from '@site/components/site-anchor';
@@ -81,17 +81,18 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
               <Terminal aria-hidden="true" size={14} />
               {t.connect}
             </a>
-            <span aria-hidden="true">·</span>
             <SiteAnchor
               className="landing-source"
               href={GITHUB_REPO_URL}
-              aria-label={t.source}
+              aria-label={t.star}
               title={t.source}
               target="_blank"
               rel="noreferrer"
             >
               <GithubMark />
+              <span>{t.star}</span>
               <span>GitHub</span>
+              <Star aria-hidden="true" size={14} />
             </SiteAnchor>
           </>
         ) : (
