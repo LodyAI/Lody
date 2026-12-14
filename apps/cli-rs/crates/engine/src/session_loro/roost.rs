@@ -1635,6 +1635,7 @@ fn read_room_projection_with(
 ) -> PortResult<RoomProjectionState> {
     let mut before: Option<String> = None;
     let mut turn_ids: Vec<String> = Vec::new();
+    let mut seen_turn_ids: HashSet<String> = HashSet::new();
     loop {
         let Some(snapshot) = roost_read_query(
             hub,
@@ -1665,17 +1666,36 @@ fn read_room_projection_with(
         }
         let mut last_id: Option<String> = None;
         for item in headers {
-            if let Some(id) = item
+            if strict {
+                let status = item.get("status").and_then(Value::as_str);
+                if status != Some("found") {
+                    return Err(strict_read_error(format!(
+                        "Roost turn header is unavailable or incomplete (status: {})",
+                        status.unwrap_or("malformed")
+                    )));
+                }
+            }
+            let id = item
                 .get("header")
                 .and_then(|h| h.get("turn_id"))
                 .or_else(|| item.get("turn_id"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let id_owned = id.to_string();
-                last_id = Some(id_owned.clone());
-                turn_ids.push(id_owned);
+                .filter(|s| !s.is_empty());
+            let Some(id) = id else {
+                if strict {
+                    return Err(strict_read_error(
+                        "Malformed Roost turn header missing turn_id",
+                    ));
+                }
+                continue;
+            };
+            if strict && !seen_turn_ids.insert(id.to_string()) {
+                return Err(strict_read_error(format!(
+                    "Duplicate Roost turn header encountered while paging ({id})"
+                )));
             }
+            last_id = Some(id.to_string());
+            turn_ids.push(id.to_string());
         }
         if headers.len() < ROOST_READ_PAGE_LIMIT {
             break;
@@ -1683,6 +1703,11 @@ fn read_room_projection_with(
         match last_id {
             Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
                 before = Some(next_before);
+            }
+            _ if strict => {
+                return Err(strict_read_error(
+                    "Roost header pagination stalled without advancing cursor",
+                ));
             }
             _ => break,
         }
