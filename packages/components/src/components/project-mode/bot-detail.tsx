@@ -26,6 +26,7 @@ import {
   showNavigationSidebarAtom,
 } from '@/atoms';
 import { docMetaCacheReadyAtom, sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { toggleMobileDrawerAtom } from '@/atoms/ui';
 import { parseGitHubReferenceUrl } from '@/components/ai-gui/github-reference-link';
 import { PrLinkProvider } from '@/components/ai-gui/pr-link-context';
 import { DesktopSessionDetailLayout } from '@/components/sessions/desktop-session-detail-layout';
@@ -47,7 +48,6 @@ import { useWorkspaceBotById, useWorkspaceBotsCatalog } from '@/hooks/use-worksp
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
-import { useSidebar } from '@/ui/sidebar';
 import {
   useMacTrafficLightRowPadStyle,
   useWindowsCaptionPadStyle,
@@ -222,7 +222,7 @@ export function BotDetail({ botId }: BotDetailProps) {
   const { t } = useTranslation();
   const router = useRouter();
   const isMobile = useIsMobile();
-  const { toggleSidebar: toggleMobileSidebar } = useSidebar();
+  const toggleMobileSidebar = useSetAtom(toggleMobileDrawerAtom);
   const { openSettings } = useOpenSettings();
   const { restoreSession } = useSessionActions();
   const { resetBotConversation, creating: creatingFreshBotSession } = useResetBotConversation();
