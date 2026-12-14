@@ -8,7 +8,7 @@
     "apps/mobile-capacitor/AGENTS.md": 1240,
     "packages/components/src/providers/AGENTS.md": 1310,
     "packages/ui/AGENTS.md": 1380,
-    "apps/mobile/ios/packages/LodyKit/Sources/LodyKit/Sessions/AGENTS.md": 1400,
+    "apps/mobile/ios/packages/LodyKit/Sources/LodyKit/Sessions/AGENTS.md": 1450,
     "apps/cli/src/session/AGENTS.md": 1500,
     "apps/cli/src/session/worktree/AGENTS.md": 1300,
     "apps/cli/src/orchestration/AGENTS.md": 1335,
