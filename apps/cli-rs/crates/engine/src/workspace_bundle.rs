@@ -6,6 +6,7 @@ use crate::session_loro::{RoostExportRead, loro_to_json, roost_export_visible_en
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use flock::{ExportBundle, Flock, FormatConfig, ScanOptions};
+use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
     BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleRoomClass, PortError, PortErrorKind,
     PortResult, WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef,
@@ -244,6 +245,26 @@ fn map_meta_key(key: &[Value], source_workspace_id: &str, target_workspace_id: &
     key.to_vec()
 }
 
+/// Meta rows withheld from import: rows for explicitly withheld rooms, and on
+/// cross-workspace import, rows for machine-scoped rooms.
+fn skip_meta_row(
+    key: &[Value],
+    withheld: &BTreeSet<&str>,
+    cross_workspace: bool,
+    source_workspace_id: &str,
+) -> bool {
+    let Some(doc_id) = meta_row_doc_id(key) else {
+        return false;
+    };
+    withheld.contains(doc_id)
+        || (cross_workspace
+            && matches!(
+                classify_bundle_room(doc_id, source_workspace_id),
+                BundleRoomClass::Room { codec, .. }
+                    if bundle_codec_traits(codec).is_some_and(|t| t.machine)
+            ))
+}
+
 fn cross_workspace_row_withheld(codec: &str, key: &[Value]) -> bool {
     codec == "schedule-registry/v1"
         && !matches!(
@@ -262,16 +283,6 @@ fn loro_vv_shares_peer(target: &LoroVersionVector, source: &LoroVersionVector) -
     source
         .iter()
         .any(|(peer, &counter)| counter > 0 && target.get(peer).copied().unwrap_or(0) > 0)
-}
-
-fn is_safe_attachment_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 200
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn collect_attachment_items_from_array(
@@ -302,16 +313,16 @@ fn collect_attachment_items_from_array(
                 let Some(file_id) = item
                     .get("fileId")
                     .and_then(Value::as_str)
-                    .filter(|id| is_safe_attachment_id(id))
+                    .filter(|id| is_safe_session_file_segment(id))
                 else {
                     continue;
                 };
                 let storage_session_id = item
                     .get("storageSessionId")
                     .and_then(Value::as_str)
-                    .filter(|sid| is_safe_attachment_id(sid))
+                    .filter(|sid| is_safe_session_file_segment(sid))
                     .unwrap_or(default_session_id);
-                if !is_safe_attachment_id(storage_session_id) {
+                if !is_safe_session_file_segment(storage_session_id) {
                     continue;
                 }
                 let transport = item
@@ -1033,19 +1044,9 @@ impl LoroEngineHub {
         let mut target_meta = open_flock_from_bytes(Some(&target_meta_bytes), &peer_id)?;
         let mut provisional = open_flock_from_bytes(Some(&target_meta_bytes), &peer_id)?;
 
-        let skip_provisional = |key: &[Value]| -> bool {
-            let Some(doc_id) = meta_row_doc_id(key) else {
-                return false;
-            };
-            if !cross_workspace {
-                return false;
-            }
-            matches!(
-                classify_bundle_room(doc_id, source_ws),
-                BundleRoomClass::Room { codec, .. }
-                    if bundle_codec_traits(codec).is_some_and(|t| t.machine)
-            )
-        };
+        let no_withheld = BTreeSet::new();
+        let skip_provisional =
+            |key: &[Value]| skip_meta_row(key, &no_withheld, cross_workspace, source_ws);
         let map_provisional = |key: &[Value]| map_meta_key(key, source_ws, target_ws);
         let provisional_policy = FlockRowPolicy {
             skip: Some(&skip_provisional),
@@ -1329,22 +1330,8 @@ impl LoroEngineHub {
         let withheld_set: BTreeSet<&str> = withheld_meta_ids.iter().map(String::as_str).collect();
 
         let mut merged_meta = open_flock_from_bytes(Some(&target_meta_bytes), &peer_id)?;
-        let skip_final_meta = |key: &[Value]| -> bool {
-            let Some(doc_id) = meta_row_doc_id(key) else {
-                return false;
-            };
-            if withheld_set.contains(doc_id) {
-                return true;
-            }
-            if !cross_workspace {
-                return false;
-            }
-            matches!(
-                classify_bundle_room(doc_id, source_ws),
-                BundleRoomClass::Room { codec, .. }
-                    if bundle_codec_traits(codec).is_some_and(|t| t.machine)
-            )
-        };
+        let skip_final_meta =
+            |key: &[Value]| skip_meta_row(key, &withheld_set, cross_workspace, source_ws);
         let final_meta_policy = FlockRowPolicy {
             skip: Some(&skip_final_meta),
             map_key: cross_workspace.then_some(&map_provisional as &dyn Fn(&[Value]) -> Vec<Value>),
@@ -1411,20 +1398,12 @@ impl LoroEngineHub {
                     .iter()
                     .map(String::as_str)
                     .collect();
-                let skip_meta = |key: &[Value]| -> bool {
-                    let Some(doc_id) = meta_row_doc_id(key) else {
-                        return false;
-                    };
-                    if withheld_set.contains(doc_id) {
-                        return true;
-                    }
-                    if !cross_workspace {
-                        return false;
-                    }
-                    matches!(
-                        classify_bundle_room(doc_id, request.source_workspace_id),
-                        BundleRoomClass::Room { codec, .. }
-                            if bundle_codec_traits(codec).is_some_and(|t| t.machine)
+                let skip_meta = |key: &[Value]| {
+                    skip_meta_row(
+                        key,
+                        &withheld_set,
+                        cross_workspace,
+                        request.source_workspace_id,
                     )
                 };
                 let map_meta =

@@ -10,6 +10,18 @@ pub const SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES: u64 = 20 * 1024 * 1024;
 pub const SESSION_FILE_MAX_SIZE_BYTES: u64 = 100 * 1024 * 1024;
 pub const SESSION_FILE_MAX_COUNT: usize = 8;
 
+/// Whether a session or attachment id is safe to use as one path segment under
+/// the local `session-files` directory (workspace bundles pack and restore by it).
+pub fn is_safe_session_file_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalImageSource {
