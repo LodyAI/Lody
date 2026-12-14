@@ -81,6 +81,23 @@ pub trait SessionHistoryRpcPort: Send + Sync {
     fn close_subscription(&self, session_id: &SessionId, subscription_id: &str)
     -> PortResult<bool>;
 
+    /// Unregister `subscription_id` only if its registered sink matches `sink`.
+    /// Prevents a dropped older stream from evicting a newer re-opened subscription
+    /// with the same ID, and skips emitting a `closed` frame when the receiver is gone.
+    fn unregister_subscription_if_sink_matches(
+        &self,
+        session_id: &SessionId,
+        subscription_id: &str,
+        _sink: &SessionHistorySubscriptionSink,
+    ) -> PortResult<bool> {
+        self.close_subscription(session_id, subscription_id)
+    }
+
+    /// Number of currently active subscriptions registered on this port.
+    fn active_subscription_count(&self) -> usize {
+        0
+    }
+
     /// Opaque instance generation scoped to checkpoint strings (`gen:<id>:rev:<n>`).
     fn checkpoint_generation(&self) -> Option<&str> {
         None

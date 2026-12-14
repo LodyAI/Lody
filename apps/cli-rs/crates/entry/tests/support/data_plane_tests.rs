@@ -129,3 +129,424 @@ fn remote_refresh_merges_plain_rows_without_erasing_sessions_or_e2ee_state() {
         ["ws-new", "ws-plain"]
     );
 }
+
+struct StubDataPlaneSync {
+    imports: Mutex<Vec<DataPlaneDelta>>,
+    next_export: Mutex<Option<String>>,
+    export_seq: AtomicU64,
+}
+
+impl StubDataPlaneSync {
+    fn new() -> Self {
+        Self {
+            imports: Mutex::new(Vec::new()),
+            next_export: Mutex::new(None),
+            export_seq: AtomicU64::new(1),
+        }
+    }
+}
+
+impl DataPlaneSyncPort for StubDataPlaneSync {
+    fn export_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+    ) -> PortResult<lody_app::DataPlaneSyncResult> {
+        let payload = self
+            .next_export
+            .lock()
+            .as_ref()
+            .map(|b64| DataPlaneDelta::DocUpdate {
+                data_base64: b64.clone(),
+            });
+        let ver = self.export_seq.fetch_add(1, Ordering::Relaxed);
+        Ok(lody_app::DataPlaneSyncResult {
+            payload,
+            server_version: Some(format!("v-{ver}")),
+        })
+    }
+
+    fn import_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        self.imports.lock().push(payload);
+        let ver = self.export_seq.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(format!("v-{ver}")))
+    }
+}
+
+async fn connect_and_auth_dp(
+    sock_path: &Path,
+    token: &str,
+) -> (
+    BufReader<tokio::net::unix::OwnedReadHalf>,
+    tokio::net::unix::OwnedWriteHalf,
+) {
+    let stream = tokio::net::UnixStream::connect(sock_path)
+        .await
+        .expect("connect dp uds");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let auth = format!("{}\n", json!({ "type": "authenticate", "token": token }));
+    write_half
+        .write_all(auth.as_bytes())
+        .await
+        .expect("write auth");
+    let mut ack = String::new();
+    reader.read_line(&mut ack).await.expect("read auth ack");
+    assert!(
+        ack.contains("\"authenticated\""),
+        "expected auth ack: {ack}"
+    );
+    (reader, write_half)
+}
+
+async fn read_dp_json(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+        .await
+        .expect("dp read timeout")
+        .expect("dp read ok");
+    assert!(n > 0, "unexpected EOF reading data-plane frame");
+    serde_json::from_str(line.trim()).expect("valid dp json")
+}
+
+#[tokio::test]
+async fn oversized_doc_update_chunks_and_frames_are_rejected_deterministically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_port = Arc::new(StubDataPlaneSync::new());
+    let shutdown = CancellationToken::new();
+    let limits = DataPlaneLimits {
+        max_frame_bytes: 2048,
+        max_payload_bytes: 512,
+        max_assembled_bytes: 1024,
+        max_chunk_count: 3,
+        max_chunk_assemblies_per_conn: 4,
+        max_queued_frames: 32,
+        max_queued_bytes: 64 * 1024,
+        max_ephemeral_frames: 16,
+        max_ephemeral_bytes: 16 * 1024,
+    };
+    let (sock_path, _broadcaster, server_task) = start_local_loro_data_plane_server_with_limits(
+        dir.path(),
+        "test-limits",
+        "tok-dp-limits".to_string(),
+        Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+        None,
+        limits,
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-limits").await;
+    let room = json!({ "scope": "doc", "docId": "doc-1" });
+
+    // 1. Single chunk exceeding max_payload_bytes (600 > 512) is rejected.
+    let big_chunk = json!({
+        "type": "update",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-1",
+        "peerId": "peer-1",
+        "room": room,
+        "payload": {
+            "kind": "doc-update-chunk",
+            "transferId": "xfer-too-big-single",
+            "chunkIndex": 0,
+            "chunkCount": 1,
+            "dataBase64": "A".repeat(600),
+        }
+    });
+    writer
+        .write_all(format!("{big_chunk}\n").as_bytes())
+        .await
+        .expect("write big chunk");
+    let err1 = read_dp_json(&mut reader).await;
+    assert_eq!(err1["type"], "error");
+    assert_eq!(err1["code"], LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+
+    // 2. chunkCount exceeding max_chunk_count (4 > 3) is rejected on first chunk.
+    let too_many_chunks = json!({
+        "type": "update",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-1",
+        "peerId": "peer-1",
+        "room": room,
+        "payload": {
+            "kind": "doc-update-chunk",
+            "transferId": "xfer-too-many",
+            "chunkIndex": 0,
+            "chunkCount": 4,
+            "dataBase64": "AAAA",
+        }
+    });
+    writer
+        .write_all(format!("{too_many_chunks}\n").as_bytes())
+        .await
+        .expect("write too many chunks");
+    let err2 = read_dp_json(&mut reader).await;
+    assert_eq!(err2["type"], "error");
+    assert_eq!(err2["code"], LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+
+    // 3. Multi-chunk assembly whose cumulative size exceeds max_assembled_bytes (1200 > 1024) is rejected.
+    for idx in 0..3 {
+        let chunk = json!({
+            "type": "update",
+            "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+            "workspaceId": "ws-1",
+            "peerId": "peer-1",
+            "room": room,
+            "payload": {
+                "kind": "doc-update-chunk",
+                "transferId": "xfer-assembled-overflow",
+                "chunkIndex": idx,
+                "chunkCount": 3,
+                "dataBase64": "B".repeat(400),
+            }
+        });
+        writer
+            .write_all(format!("{chunk}\n").as_bytes())
+            .await
+            .expect("write assembled overflow chunk");
+    }
+    let err3 = read_dp_json(&mut reader).await;
+    assert_eq!(err3["type"], "error");
+    assert_eq!(err3["code"], LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+    assert!(
+        sync_port.imports.lock().is_empty(),
+        "rejected chunked transfers must never reach import_room_delta"
+    );
+
+    // 4. Single line exceeding max_frame_bytes (2048) is rejected without killing the connection.
+    let huge_line = format!(
+        "{{\"type\":\"ping\",\"protocolVersion\":{},\"pad\":\"{}\"}}\n",
+        LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "C".repeat(2500)
+    );
+    writer
+        .write_all(huge_line.as_bytes())
+        .await
+        .expect("write huge line");
+    let err4 = read_dp_json(&mut reader).await;
+    assert_eq!(err4["type"], "error");
+    assert_eq!(err4["code"], LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+
+    // Connection remains alive for valid control frames.
+    let ping = format!(
+        "{}\n",
+        json!({ "type": "ping", "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION })
+    );
+    writer.write_all(ping.as_bytes()).await.expect("write ping");
+    let pong = read_dp_json(&mut reader).await;
+    assert_eq!(pong["type"], "pong");
+
+    shutdown.cancel();
+    server_task.await.expect("dp server join");
+}
+
+#[tokio::test]
+async fn slow_consumer_on_ordered_room_stream_is_disconnected_and_can_resync() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_port = Arc::new(StubDataPlaneSync::new());
+    let shutdown = CancellationToken::new();
+    let limits = DataPlaneLimits {
+        max_frame_bytes: 64 * 1024,
+        max_payload_bytes: 32 * 1024,
+        max_assembled_bytes: 128 * 1024,
+        max_chunk_count: 64,
+        max_chunk_assemblies_per_conn: 16,
+        max_queued_frames: 4,
+        max_queued_bytes: 4096,
+        max_ephemeral_frames: 8,
+        max_ephemeral_bytes: 4096,
+    };
+    let (sock_path, broadcaster, server_task) = start_local_loro_data_plane_server_with_limits(
+        dir.path(),
+        "test-slow",
+        "tok-dp-slow".to_string(),
+        Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+        None,
+        limits,
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-slow").await;
+    let room = DataPlaneRoom::Doc {
+        doc_id: "doc-slow".to_string(),
+    };
+    let join = json!({
+        "type": "join",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-slow",
+        "peerId": "peer-slow",
+        "requestId": "req-1",
+        "room": room,
+    });
+    writer
+        .write_all(format!("{join}\n").as_bytes())
+        .await
+        .expect("write join");
+    let joined = read_dp_json(&mut reader).await;
+    assert_eq!(joined["type"], "joined");
+    let status = read_dp_json(&mut reader).await;
+    assert_eq!(status["type"], "room-status");
+    assert_eq!(status["status"], "joined");
+    assert_eq!(broadcaster.active_connection_count(), 1);
+    assert_eq!(broadcaster.room_subscriber_count("ws-slow", &room), 1);
+
+    // Client stops reading completely while server publishes 16 KiB deltas.
+    // Once socket send buffer fills, bounded queue (max 4 frames / 4096 bytes) trips and disconnects.
+    *sync_port.next_export.lock() = Some("X".repeat(16 * 1024));
+    let mut disconnected = false;
+    for _ in 0..256 {
+        broadcaster
+            .notify_room_updated("ws-slow", room.clone())
+            .await;
+        if broadcaster.active_connection_count() == 0 {
+            disconnected = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        disconnected,
+        "slow consumer must be explicitly disconnected instead of growing queue unboundedly"
+    );
+    assert_eq!(broadcaster.room_subscriber_count("ws-slow", &room), 0);
+
+    // Draining the old reader hits EOF because the daemon closed the socket.
+    let mut drain_buf = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            drain_buf.clear();
+            if reader.read_line(&mut drain_buf).await.expect("drain read") == 0 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("old slow socket did not reach EOF");
+    drop(reader);
+    drop(writer);
+
+    // Reconnecting on a fresh socket catches up and resynchronizes cleanly.
+    *sync_port.next_export.lock() = Some("LATEST_SNAPSHOT".to_string());
+    let (mut reader2, mut writer2) = connect_and_auth_dp(&sock_path, "tok-dp-slow").await;
+    let rejoin = json!({
+        "type": "join",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-slow",
+        "peerId": "peer-slow",
+        "requestId": "req-2",
+        "room": room,
+    });
+    writer2
+        .write_all(format!("{rejoin}\n").as_bytes())
+        .await
+        .expect("write rejoin");
+    let rejoined = read_dp_json(&mut reader2).await;
+    assert_eq!(rejoined["type"], "joined");
+    assert_eq!(rejoined["payload"]["dataBase64"], "LATEST_SNAPSHOT");
+
+    shutdown.cancel();
+    server_task.await.expect("dp server join");
+}
+
+#[tokio::test]
+async fn ephemeral_monitor_burst_is_bounded_and_preserves_ordered_room_sync() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sync_port = Arc::new(StubDataPlaneSync::new());
+    let shutdown = CancellationToken::new();
+    let limits = DataPlaneLimits {
+        max_frame_bytes: 64 * 1024,
+        max_payload_bytes: 32 * 1024,
+        max_assembled_bytes: 128 * 1024,
+        max_chunk_count: 64,
+        max_chunk_assemblies_per_conn: 16,
+        max_queued_frames: 64,
+        max_queued_bytes: 64 * 1024,
+        max_ephemeral_frames: 3,
+        max_ephemeral_bytes: 4096,
+    };
+    let (sock_path, broadcaster, server_task) = start_local_loro_data_plane_server_with_limits(
+        dir.path(),
+        "test-ephemeral",
+        "tok-dp-eph".to_string(),
+        Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+        None,
+        limits,
+        shutdown.clone(),
+    )
+    .await
+    .expect("start dp");
+
+    let (mut reader, mut writer) = connect_and_auth_dp(&sock_path, "tok-dp-eph").await;
+    let room = DataPlaneRoom::Doc {
+        doc_id: "doc-eph".to_string(),
+    };
+    let join = json!({
+        "type": "join",
+        "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+        "workspaceId": "ws-eph",
+        "peerId": "peer-eph",
+        "requestId": "req-eph",
+        "room": room,
+    });
+    writer
+        .write_all(format!("{join}\n").as_bytes())
+        .await
+        .expect("write join");
+    let _ = read_dp_json(&mut reader).await;
+    let _ = read_dp_json(&mut reader).await;
+
+    // Enqueue many ephemeral machine-monitor broadcasts while reader pauses, plus one ordered update.
+    for seq in 0..20 {
+        let frame = format!(
+            "{}\n",
+            json!({
+                "type": "machine-monitor",
+                "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                "workspaceId": "ws-eph",
+                "dataBase64": format!("m-{seq}"),
+            })
+        );
+        broadcaster.hub.broadcast_raw(&frame);
+    }
+    *sync_port.next_export.lock() = Some("ORDERED_DELTA".to_string());
+    broadcaster
+        .notify_room_updated("ws-eph", room.clone())
+        .await;
+
+    // Connection stays alive (ephemeral burst evicted stale snapshots, never disconnected room).
+    assert_eq!(broadcaster.active_connection_count(), 1);
+
+    let ping = format!(
+        "{}\n",
+        json!({ "type": "ping", "protocolVersion": LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION })
+    );
+    writer.write_all(ping.as_bytes()).await.expect("write ping");
+
+    let mut saw_ordered_update = false;
+    let mut saw_pong = false;
+    while !saw_pong {
+        let msg = read_dp_json(&mut reader).await;
+        if msg["type"] == "update" && msg["payload"]["dataBase64"] == "ORDERED_DELTA" {
+            saw_ordered_update = true;
+        } else if msg["type"] == "pong" {
+            saw_pong = true;
+        }
+    }
+    assert!(
+        saw_ordered_update,
+        "ordered room update must be delivered despite ephemeral burst"
+    );
+
+    shutdown.cancel();
+    server_task.await.expect("dp server join");
+}
