@@ -1198,7 +1198,7 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
     const firstDoc = (await first.repo.openPersistedDoc(docId)).doc;
     expect((await syncDoc(first, docId, firstDoc)).ok).toBe(true);
 
-    const streamUrl = `${gatewayBaseUrl}/ds/lody/${getLoroStreamIdForDocId(workspaceId, docId)}`;
+    const streamUrl = `${gatewayBaseUrl}/ds/lody/${encodeURIComponent(getLoroStreamIdForDocId(workspaceId, docId))}`;
     const persistedBefore = first.store.sqliteStore.db
       .prepare(
         'SELECT next_offset, server_lower_bound_version FROM cli_process_doc_cursors WHERE doc_id = ?'
@@ -1241,6 +1241,81 @@ describe('CLI Streams checkpoints are bound to the replica that loaded them', ()
     expect((await syncDoc(second, docId, secondDoc)).ok).toBe(true);
     expect(recovery.bootstraps()).toBe(1);
     expect(secondDoc.getText('t').toString()).toBe('AB');
+  });
+
+  it('ignores a malformed cli_process_doc_cursors schema during loadDoc and falls back to bootstrap', async () => {
+    const docId = 'session-oneshot-malformed-table';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'survived');
+    remote.commit();
+
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    const seed = await openCliProcess('process');
+    const seedDoc = (await seed.repo.openPersistedDoc(docId)).doc;
+    seedDoc.import(remote.export({ mode: 'snapshot' }));
+    await seed.repo.flush();
+    seed.store.sqliteStore.db.exec(
+      'DROP TABLE IF EXISTS cli_process_doc_cursors; CREATE TABLE cli_process_doc_cursors (broken TEXT);'
+    );
+    await closeCliProcess(seed);
+
+    const next = await openCliProcess('process');
+    const loaded = (await next.repo.openPersistedDoc(docId)).doc;
+    expect(loaded.getText('t').toString()).toBe('survived');
+    expect((await syncDoc(next, docId, loaded)).ok).toBe(true);
+    expect(server.bootstraps()).toBe(1);
+    expect(loaded.getText('t').toString()).toBe('survived');
+  });
+
+  it('deletes persisted process cursor rows on delete() without touching shared daemon cursors', async () => {
+    const docId = 'session-oneshot-delete-disk';
+    const remote = new LoroDoc();
+    remote.setPeerId('1');
+    remote.getText('t').insert(0, 'payload');
+    remote.commit();
+
+    const server = createStreamsServer(remote.export({ mode: 'snapshot' }));
+    const first = await openCliProcess('process');
+    const firstDoc = (await first.repo.openPersistedDoc(docId)).doc;
+    expect(
+      (
+        await withTransport(
+          first,
+          (adapter) => adapter.syncDoc(docId, firstDoc),
+          LEGACY_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(server.bootstraps()).toBe(1);
+    expect(
+      first.store.sqliteStore.db
+        .prepare('SELECT stream_url FROM cli_process_doc_cursors WHERE doc_id = ?')
+        .all(docId)
+    ).toHaveLength(1);
+
+    const aliasUrl = `${DEFAULT_LORO_STREAMS_BASE_URL}/ds/lody/${encodeURIComponent(getLoroStreamIdForDocId(workspaceId, docId))}`;
+    await first.documentRemoteCursorStore.delete?.(aliasUrl);
+    expect(
+      first.store.sqliteStore.db
+        .prepare('SELECT stream_url FROM cli_process_doc_cursors WHERE doc_id = ?')
+        .all(docId)
+    ).toEqual([]);
+    expect(first.store.sqliteStore.db.prepare('SELECT * FROM remote_cursors').all()).toEqual([]);
+    await closeCliProcess(first);
+
+    const second = await openCliProcess('process');
+    const secondDoc = (await second.repo.openPersistedDoc(docId)).doc;
+    expect(
+      (
+        await withTransport(
+          second,
+          (adapter) => adapter.syncDoc(docId, secondDoc),
+          DEFAULT_LORO_STREAMS_BASE_URL
+        )
+      ).ok
+    ).toBe(true);
+    expect(server.bootstraps()).toBe(2);
   });
 });
 

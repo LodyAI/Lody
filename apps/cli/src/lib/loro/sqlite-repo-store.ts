@@ -280,7 +280,7 @@ export type DocumentCursorScope = 'shared-durable' | 'process';
 
 const PROCESS_DOC_CURSORS_TABLE = 'cli_process_doc_cursors';
 const PROCESS_DOC_CURSORS_INDEX = 'idx_cli_process_doc_cursors_doc_id';
-const PROCESS_CURSOR_BUSY_RETRY_MS = 5_000;
+const PROCESS_CURSOR_BUSY_RETRY_MS = 750;
 const PROCESS_CURSOR_BUSY_BASE_DELAY_MS = 5;
 const PROCESS_CURSOR_BUSY_MAX_DELAY_MS = 100;
 
@@ -442,22 +442,26 @@ const readProcessDocCursorsForDoc = (
   docId: string
 ): Map<string, RemoteCursor> => {
   const captured = new Map<string, RemoteCursor>();
-  if (!database.open || !hasProcessCursorTable(database)) return captured;
-  const rows = database
-    .prepare(
-      `SELECT stream_url, next_offset, server_lower_bound_version, updated_at_ms
-       FROM "${PROCESS_DOC_CURSORS_TABLE}"
-       WHERE doc_id = ?`
-    )
-    .all(docId) as Array<{
-    stream_url: string;
-    next_offset: string;
-    server_lower_bound_version: string;
-    updated_at_ms: number;
-  }>;
-  for (const row of rows) {
-    const cursor = parseProcessCursorRow(row);
-    if (cursor) captured.set(cursor.streamUrl, cursor);
+  try {
+    if (!database.open || !hasProcessCursorTable(database)) return captured;
+    const rows = database
+      .prepare(
+        `SELECT stream_url, next_offset, server_lower_bound_version, updated_at_ms
+         FROM "${PROCESS_DOC_CURSORS_TABLE}"
+         WHERE doc_id = ?`
+      )
+      .all(docId) as Array<{
+      stream_url: string;
+      next_offset: string;
+      server_lower_bound_version: string;
+      updated_at_ms: number;
+    }>;
+    for (const row of rows) {
+      const cursor = parseProcessCursorRow(row);
+      if (cursor) captured.set(cursor.streamUrl, cursor);
+    }
+  } catch {
+    captured.clear();
   }
   return captured;
 };
