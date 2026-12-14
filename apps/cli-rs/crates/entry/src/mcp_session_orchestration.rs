@@ -1,34 +1,15 @@
-use crate::error_map::mcp_tool_error_code;
+use crate::mcp_envelope::{
+    mcp_envelope_result, mcp_structured_error_result, port_error_to_mcp_result,
+};
 use crate::mcp_http::McpRequestContext;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, McpChatRequest, McpCreateRequest,
     McpErrorEnvelope, McpOperationGetRequest, McpOperationListRequest, McpOrchestrationOutcome,
-    McpStructuredError, PortError, VerifiedPrincipal, parse_lody_operation_cancel_call,
+    PortError, VerifiedPrincipal, parse_lody_operation_cancel_call,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-pub(crate) fn mcp_envelope_result(payload: &Value, is_error: bool) -> Value {
-    json!({
-        "content": [
-            {
-                "type": "text",
-                "text": payload.to_string(),
-            }
-        ],
-        "isError": is_error,
-    })
-}
-
-fn mcp_structured_error_result(code: &str, message: impl Into<String>, retryable: bool) -> Value {
-    let env = McpErrorEnvelope::from_error(McpStructuredError::new(code, message, retryable));
-    mcp_envelope_result(&json!(env), true)
-}
-
-fn port_error_to_mcp_result(err: &PortError) -> Value {
-    mcp_structured_error_result(mcp_tool_error_code(err), err.message().to_string(), false)
-}
 
 fn opt_string_field(args: &Value, key: &str) -> Result<Option<String>, Value> {
     match args.get(key) {
