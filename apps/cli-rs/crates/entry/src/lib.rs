@@ -7,6 +7,7 @@ mod code_collab_ipc;
 mod controls_ipc;
 mod daemon_lifecycle;
 pub mod data_plane;
+mod e2ee_pairing_ipc;
 pub mod error_map;
 mod history_ipc;
 pub mod host;
@@ -22,6 +23,7 @@ pub mod mcp_http;
 mod mcp_session_orchestration;
 mod mcp_session_read;
 mod named_pipe;
+mod pair_cli;
 mod preview_ipc;
 mod project_ipc;
 pub mod runner;
@@ -60,6 +62,7 @@ pub use mcp_http::{
     ip_to_proc_net_hexes, parse_mcp_context_headers, start_mcp_http_server,
     start_mcp_http_server_with_registry, timing_safe_token_equal,
 };
+pub use pair_cli::PairArgs;
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
@@ -117,6 +120,7 @@ enum CliCommand {
         #[command(subcommand)]
         action: MachineSubcommand,
     },
+    Pair(pair_cli::PairArgs),
     Project {
         #[command(subcommand)]
         action: ProjectSubcommand,
@@ -149,6 +153,7 @@ enum DaemonSubcommand {
 
 #[derive(Debug, Subcommand)]
 enum MachineSubcommand {
+    Pair(pair_cli::PairArgs),
     #[command(name = "restore-id")]
     RestoreId {
         machine_id: String,
@@ -215,6 +220,7 @@ pub enum DispatchPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneShotAction {
+    Pair(pair_cli::PairArgs),
     Status,
     McpStdio,
     MachineRestoreId {
@@ -255,8 +261,24 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
     full.push("lody".to_string());
     full.extend(args.iter().cloned());
 
-    let parsed = CliRoot::try_parse_from(full)
-        .map_err(|e| PortError::from_source(PortErrorKind::InvalidInput, e.to_string(), e))?;
+    let parsed = CliRoot::try_parse_from(full).map_err(|err| {
+        let mut command = args
+            .iter()
+            .map(String::as_str)
+            .skip_while(|arg| matches!(*arg, "-V" | "--version"));
+        let is_pair = match command.next() {
+            Some("pair") => true,
+            Some("machine") => command.next() == Some("pair"),
+            _ => false,
+        };
+        let has_offer = args
+            .iter()
+            .any(|arg| arg == "--offer" || arg.starts_with("--offer="));
+        if (is_pair || has_offer) && err.kind() != clap::error::ErrorKind::DisplayHelp {
+            return pair_cli::invalid_offer_input();
+        }
+        PortError::from_source(PortErrorKind::InvalidInput, err.to_string(), err)
+    })?;
     if parsed.version {
         return Ok(DispatchPlan::PrintVersion);
     }
@@ -282,7 +304,9 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
                 Ok(DispatchPlan::OneShot(OneShotAction::Status))
             }
         },
+        Some(CliCommand::Pair(args)) => Ok(DispatchPlan::OneShot(OneShotAction::Pair(args))),
         Some(CliCommand::Machine { action }) => match action {
+            MachineSubcommand::Pair(args) => Ok(DispatchPlan::OneShot(OneShotAction::Pair(args))),
             MachineSubcommand::RestoreId { machine_id, json } => {
                 Ok(DispatchPlan::OneShot(OneShotAction::MachineRestoreId {
                     machine_id,
@@ -680,7 +704,10 @@ pub fn try_execute_via_live_daemon(
     data_dir: &Path,
     action: &OneShotAction,
 ) -> Option<PortResult<String>> {
-    if matches!(action, OneShotAction::MachineRestoreId { .. }) {
+    if matches!(
+        action,
+        OneShotAction::MachineRestoreId { .. } | OneShotAction::Pair(_)
+    ) {
         return None;
     }
 
@@ -832,6 +859,7 @@ pub fn execute_offline_oneshot(
         account_id: None,
     };
     match action {
+        OneShotAction::Pair(args) => args.execute(service),
         OneShotAction::Status | OneShotAction::McpStdio => {
             let resp = service.query(&caller, AppQuery::DaemonStatus)?;
             Ok(format!("{resp:?}"))
