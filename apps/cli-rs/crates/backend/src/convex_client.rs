@@ -19,18 +19,19 @@ pub struct LoroStreamsAuthToken {
     pub expires_in_secs: u64,
 }
 
+/// Convex HTTP API response envelope shared by every Convex RPC caller in this crate.
 #[derive(Debug, Deserialize)]
-struct ConvexEnvelope {
+pub(crate) struct ConvexEnvelope {
     #[serde(default)]
-    status: String,
-    value: Option<Value>,
+    pub(crate) status: String,
+    pub(crate) value: Option<Value>,
     #[serde(rename = "errorMessage")]
-    error_message: Option<String>,
+    pub(crate) error_message: Option<String>,
     #[serde(rename = "errorData")]
-    error_data: Option<Value>,
+    pub(crate) error_data: Option<Value>,
     #[serde(rename = "errorCode")]
-    error_code: Option<String>,
-    code: Option<String>,
+    pub(crate) error_code: Option<String>,
+    pub(crate) code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,7 +42,7 @@ struct MachineRegistrationResponse {
     shared_with_team: bool,
 }
 
-fn extract_convex_error_code(env: &ConvexEnvelope) -> Option<&str> {
+pub(crate) fn extract_convex_error_code(env: &ConvexEnvelope) -> Option<&str> {
     env.error_code
         .as_deref()
         .or(env.code.as_deref())
@@ -327,7 +328,7 @@ pub(crate) fn discover_cloud_catalog_blocking_for_data_dir(
     discover_cloud_catalog_blocking_with_local_e2ee(cfg, Some((data_dir, machine_id)))
 }
 
-fn build_convex_rpc_url(base_url: &str, kind: &str) -> String {
+pub(crate) fn build_convex_rpc_url(base_url: &str, kind: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     let kind = kind.trim_start_matches('/');
     if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {

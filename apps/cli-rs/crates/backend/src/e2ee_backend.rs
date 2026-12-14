@@ -2,7 +2,9 @@
 //! `packages/cloud-api/src/e2ee-{workspaces,account-pairing,epoch-staging,device}.ts`.
 
 use crate::cloud_link::SecretString;
-use crate::convex_client::build_async_http_client;
+use crate::convex_client::{
+    ConvexEnvelope, build_async_http_client, build_convex_rpc_url, extract_convex_error_code,
+};
 use crate::parse_retry_after_ms;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
@@ -519,7 +521,7 @@ impl ConvexE2eeBackend {
         bearer: Option<SecretString>,
         redacted_secrets: &[SecretString],
     ) -> Result<Value, BackendError> {
-        let url = format!("{}/api/{kind}", self.convex_base_url);
+        let url = build_convex_rpc_url(&self.convex_base_url, kind);
         let mut req = self.http.post(&url).json(&json!({
             "path": path,
             "args": args,
@@ -539,13 +541,13 @@ impl ConvexE2eeBackend {
         let body = self.redact_known_secrets(resp.text().await.unwrap_or_default(), &extra);
 
         if status.as_u16() == 560 {
-            let env: ConvexRpcEnvelope = serde_json::from_str(&body)
+            let env: ConvexEnvelope = serde_json::from_str(&body)
                 .map_err(|e| BackendError::Protocol(format!("convex 560 decode {path}: {e}")))?;
             return Err(classify_convex_envelope(path, Some(status), &env));
         }
 
         if !status.is_success() {
-            if let Ok(env) = serde_json::from_str::<ConvexRpcEnvelope>(&body)
+            if let Ok(env) = serde_json::from_str::<ConvexEnvelope>(&body)
                 && (env.error_code.is_some()
                     || env.code.is_some()
                     || env.error_data.is_some()
@@ -556,7 +558,7 @@ impl ConvexE2eeBackend {
             return Err(classify_http_status(path, status, &body, retry_after_ms));
         }
 
-        let env: ConvexRpcEnvelope = serde_json::from_str(&body)
+        let env: ConvexEnvelope = serde_json::from_str(&body)
             .map_err(|e| BackendError::Protocol(format!("convex json decode {path}: {e}")))?;
         if env.status != "success" {
             return Err(classify_convex_envelope(path, None, &env));
@@ -599,16 +601,14 @@ impl ConvexE2eeBackend {
             .await?;
         let cli_tok = self.cli_token();
         let auth = self.auth_token();
-        let mut args = json!({
-            "workspaceId": self.workspace_id,
-            "credential": cred.expose_secret(),
-            "key": key,
-        });
-        if let Some(ref ct) = cli_tok
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
-        }
+        let args = device_access_args(
+            &self.workspace_id,
+            &cred,
+            cli_tok.as_ref(),
+            json!({
+                "key": key,
+            }),
+        );
         let val = self
             .call_convex_with_redactions(
                 "query",
@@ -741,18 +741,16 @@ impl ConvexE2eeBackend {
             .await?;
         let cli_tok = self.cli_token();
         let auth = self.auth_token();
-        let mut args = json!({
-            "workspaceId": self.workspace_id,
-            "credential": cred.expose_secret(),
-            "id": id,
-            "frameHex": frame_hex,
-            "includeReceipt": true,
-        });
-        if let Some(ref ct) = cli_tok
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
-        }
+        let args = device_access_args(
+            &self.workspace_id,
+            &cred,
+            cli_tok.as_ref(),
+            json!({
+                "id": id,
+                "frameHex": frame_hex,
+                "includeReceipt": true,
+            }),
+        );
         let val = self
             .call_convex_with_redactions(
                 "mutation",
@@ -948,19 +946,17 @@ impl E2eeBackend for ConvexE2eeBackend {
             Some(raw) => parse_envelope_cursor(raw)?,
         };
 
-        let mut args = json!({
-            "workspaceId": self.workspace_id,
-            "credential": cred.expose_secret(),
-            "epoch": epoch,
-            "cursor": inner_cursor,
-            "limit": E2EE_MAILBOX_FETCH_LIMIT,
-            "includeSlot": true,
-        });
-        if let Some(ref ct) = cli_tok
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
-        }
+        let args = device_access_args(
+            &self.workspace_id,
+            &cred,
+            cli_tok.as_ref(),
+            json!({
+                "epoch": epoch,
+                "cursor": inner_cursor,
+                "limit": E2EE_MAILBOX_FETCH_LIMIT,
+                "includeSlot": true,
+            }),
+        );
 
         let page: E2eeMailboxFetchReplyDto = self
             .call_typed_with_redactions(
@@ -1081,17 +1077,15 @@ impl E2eeBackend for ConvexE2eeBackend {
             record_hash: staged.record_hash.clone(),
         };
 
-        let mut args = json!({
-            "workspaceId": self.workspace_id,
-            "credential": cred.expose_secret(),
-            "group": &staged,
-            "includeReadback": true,
-        });
-        if let Some(ref ct) = cli_tok
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
-        }
+        let args = device_access_args(
+            &self.workspace_id,
+            &cred,
+            cli_tok.as_ref(),
+            json!({
+                "group": &staged,
+                "includeReadback": true,
+            }),
+        );
 
         let reply: StageEpochGroupReply = self
             .call_typed_with_redactions(
@@ -1594,18 +1588,24 @@ struct OkReplyDto {
     ok: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct ConvexRpcEnvelope {
-    #[serde(default)]
-    status: String,
-    value: Option<Value>,
-    #[serde(rename = "errorMessage")]
-    error_message: Option<String>,
-    #[serde(rename = "errorData")]
-    error_data: Option<Value>,
-    #[serde(rename = "errorCode")]
-    error_code: Option<String>,
-    code: Option<String>,
+/// Builds Convex device-access arguments: `workspaceId`, `credential`, optional `cliToken`, plus `extra`.
+fn device_access_args(
+    workspace_id: &str,
+    credential: &SecretString,
+    cli_token: Option<&SecretString>,
+    extra: Value,
+) -> Value {
+    let mut args = json!({
+        "workspaceId": workspace_id,
+        "credential": credential.expose_secret(),
+    });
+    if let (Some(obj), Value::Object(extra)) = (args.as_object_mut(), extra) {
+        obj.extend(extra);
+        if let Some(ct) = cli_token {
+            obj.insert("cliToken".into(), Value::String(ct.expose_secret().into()));
+        }
+    }
+    args
 }
 
 fn sanitize_secret(raw: Option<String>) -> Option<SecretString> {
@@ -1693,29 +1693,10 @@ fn compute_epoch_delivery_id(
     Ok(to_lower_hex(&digest[..16]))
 }
 
-fn extract_error_code(env: &ConvexRpcEnvelope) -> Option<&str> {
-    env.error_code
-        .as_deref()
-        .or(env.code.as_deref())
-        .or_else(|| {
-            env.error_data.as_ref().and_then(|d| {
-                d.as_str().or_else(|| {
-                    d.get("code")
-                        .or_else(|| d.get("errorCode"))
-                        .or_else(|| d.get("kind"))
-                        .or_else(|| d.get("type"))
-                        .and_then(Value::as_str)
-                })
-            })
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 fn classify_convex_envelope(
     path: &str,
     http_status: Option<StatusCode>,
-    env: &ConvexRpcEnvelope,
+    env: &ConvexEnvelope,
 ) -> BackendError {
     let msg = env
         .error_message
@@ -1724,7 +1705,7 @@ fn classify_convex_envelope(
         .filter(|s| !s.is_empty())
         .unwrap_or("request rejected");
 
-    if let Some(code) = extract_error_code(env) {
+    if let Some(code) = extract_convex_error_code(env) {
         if let Some(err) = classify_e2ee_code(code) {
             return err;
         }
@@ -1790,7 +1771,6 @@ fn classify_e2ee_code(code: &str) -> Option<BackendError> {
             | "e2ee_pairing_cancelled_create_new_command"
             | "e2ee_pairing_superseded_create_new_command"
             | "e2ee_pairing_invalid_command"
-            | "e2ee_binding_conflict"
     ) {
         return Some(BackendError::Protocol(code.to_string()));
     }
