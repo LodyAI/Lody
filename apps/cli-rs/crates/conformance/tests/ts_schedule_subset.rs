@@ -1021,6 +1021,9 @@ async fn ts_subset_positive_executes_once_with_prepared_loro_and_restart_idempot
     );
 
     runtime.shutdown().await;
+    drop(runtime);
+    drop(_repo);
+    drop(hub);
 
     // Restart with a fresh hub/runtime against the same data_dir before next slot fires.
     let restarted_clock = Arc::new(VirtualClock::new((start_ms + 5_000) as u64));
@@ -2662,6 +2665,8 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
     rt.shutdown().await;
 
     // Reopen from disk and tick at same window: must remain idempotent with 0 extra launches.
+    drop(rt);
+    drop(repo);
     drop(hub);
     let hub2 = env.open_hub();
     let now2 = s3 + 5_000;

@@ -355,7 +355,9 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
 
     // 4. Restart recovery before promoted steer runs: pending survives restart via Meta steerTurnStatuses.
     runtime.shutdown().await;
+    drop(rpc);
     drop(runtime);
+    hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
     let hub_pre_restart =
@@ -385,6 +387,10 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
             )]),
         )
         .expect("seed pending steerTurnStatuses");
+    hub_pre_restart
+        .suspend_storage()
+        .await
+        .expect("suspend pre-restart hub");
     drop(hub_pre_restart);
 
     let hub2 = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("reopen hub2");
@@ -419,6 +425,7 @@ async fn d17_roost_steer_boundaries_exited_acp_stale_turn_restart_and_loro_uncha
     );
     rt2.shutdown().await;
     drop(rt2);
+    hub2.suspend_storage().await.expect("suspend hub2");
     drop(hub2);
 
     // Boot rt3 and fire Meta scan: handled steer must NOT replay again.

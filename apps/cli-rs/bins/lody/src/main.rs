@@ -170,7 +170,7 @@ fn compose_runtime(
     lease_mode: StorageLeaseMode,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
-) -> PortResult<(DaemonRuntime, Arc<dyn DataPlaneSyncPort>)> {
+) -> PortResult<(DaemonRuntime, Arc<lody_engine::LoroEngineHub>)> {
     let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
     cfg.has_isolated_backend_profile = has_isolated_backend_profile;
     cfg.host_env = Some(host_env.clone());
@@ -187,7 +187,7 @@ fn compose_runtime(
         e2ee_remote_control_enabled: false,
     )?;
     let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
-    Ok(((*runtime).clone(), engine_hub as Arc<dyn DataPlaneSyncPort>))
+    Ok(((*runtime).clone(), engine_hub))
 }
 
 fn main() -> ExitCode {
@@ -477,7 +477,7 @@ fn main() -> ExitCode {
                 }
             };
             let exit_res = tokio_rt.block_on(async {
-                let (runtime, data_plane) = match compose_runtime(
+                let (runtime, engine_hub) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
                     has_isolated_backend_profile,
@@ -486,9 +486,11 @@ fn main() -> ExitCode {
                     Arc::clone(&clock),
                     Arc::clone(&ids),
                 ) {
-                    Ok((rt, dp)) => (Arc::new(rt), dp),
+                    Ok((rt, hub)) => (Arc::new(rt), hub),
                     Err(err) => return Err(err.to_string()),
                 };
+                let data_plane: Arc<dyn DataPlaneSyncPort> =
+                    Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>;
                 let home_dir = host_env
                     .home_dir
                     .clone()
@@ -502,7 +504,7 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
-                serve_local_daemon_with_options(
+                let serve_res = serve_local_daemon_with_options(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
@@ -517,7 +519,17 @@ fn main() -> ExitCode {
                     },
                 )
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string());
+                runtime.shutdown().await;
+                if let Err(err) = engine_hub.suspend_storage().await {
+                    lody_telemetry::tracing::warn!(
+                        error = %err.message,
+                        "failed to suspend engine storage during daemon shutdown"
+                    );
+                }
+                drop(engine_hub);
+                drop(runtime);
+                serve_res
             });
             // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
             tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));

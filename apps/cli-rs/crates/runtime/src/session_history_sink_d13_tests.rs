@@ -208,6 +208,7 @@ mod cases {
             .expect("save setup-1")["ok"],
             true
         );
+        hub.suspend_storage().await.expect("suspend hub");
         drop(hub);
 
         let reopened = open();
@@ -343,6 +344,7 @@ mod cases {
         assert_eq!(ambiguous_err.code(), ErrorCode::Conflict);
 
         drop(dp);
+        reopened.suspend_storage().await.expect("suspend reopened");
         drop(reopened);
 
         // 2. Write a TS-formatted unmigrated file (version:1, migrated:false) while Flock has a full legacy config.
@@ -453,8 +455,10 @@ mod cases {
 
         // After migration, ts-cfg still resolves after reopen from the private store.
         drop(ts_dp);
+        ts_hub.suspend_storage().await.expect("suspend ts_hub");
         drop(ts_hub);
-        let ts_reopened: Arc<dyn DataPlaneSyncPort> = open();
+        let ts_reopened_hub = open();
+        let ts_reopened: Arc<dyn DataPlaneSyncPort> = ts_reopened_hub.clone();
         let post_mig = resolve_loro_turn_config(
             &ts_reopened,
             &mid.0,
@@ -471,6 +475,11 @@ mod cases {
 
         // 3. Corrupted private store JSON and wrong version both fail closed with Unavailable (no Flock fallback).
         drop(ts_reopened);
+        ts_reopened_hub
+            .suspend_storage()
+            .await
+            .expect("suspend ts_reopened");
+        drop(ts_reopened_hub);
         std::fs::write(&ts_store_path, b"{not-json").unwrap();
         let damaged_dp: Arc<dyn DataPlaneSyncPort> = open();
         let damaged_err = resolve_loro_turn_config(
@@ -707,7 +716,8 @@ mod cases {
 
         // Case 1: Legal empty v1 (migrated:false, rows:[]) with no shared Flock -> NotFound.
         write_unmigrated(json!([]), json!([]), json!([]));
-        let dp_empty: Arc<dyn DataPlaneSyncPort> = open();
+        let hub_empty = open();
+        let dp_empty: Arc<dyn DataPlaneSyncPort> = hub_empty.clone();
         assert_eq!(
             resolve_loro_turn_config(
                 &dp_empty,
@@ -722,6 +732,8 @@ mod cases {
             ErrorCode::NotFound
         );
         drop(dp_empty);
+        hub_empty.suspend_storage().await.unwrap();
+        drop(hub_empty);
 
         // Case 2: Only private A in unmigrated v1 rows -> explicit A AND default both resolve A!
         let cfg_a = json!({
@@ -756,7 +768,8 @@ mod cases {
             json!([]),
             json!([]),
         );
-        let dp_a: Arc<dyn DataPlaneSyncPort> = open();
+        let hub_a = open();
+        let dp_a: Arc<dyn DataPlaneSyncPort> = hub_a.clone();
         let explicit_a = resolve_loro_turn_config(
             &dp_a,
             &mid.0,
@@ -785,6 +798,9 @@ mod cases {
             default_a.custom_acp.as_ref().map(|c| &c.command),
             Some(&PathBuf::from("/bin/acp-a"))
         );
+        drop(dp_a);
+        hub_a.suspend_storage().await.unwrap();
+        drop(hub_a);
 
         // Case 3: Private A + Shared B (same type) -> explicit A & B work; default is Conflict (ambiguous) and never migrates!
         let hub = open();
@@ -882,7 +898,11 @@ mod cases {
             json!(["cfg-a"]),
             json!([]),
         );
-        let dp_collision: Arc<dyn DataPlaneSyncPort> = open();
+        drop(dp_ab);
+        hub.suspend_storage().await.unwrap();
+        drop(hub);
+        let hub_collision = open();
+        let dp_collision: Arc<dyn DataPlaneSyncPort> = hub_collision.clone();
         assert_eq!(
             resolve_loro_turn_config(
                 &dp_collision,
@@ -910,6 +930,9 @@ mod cases {
             only_b.custom_acp.as_ref().map(|c| &c.command),
             Some(&PathBuf::from("/bin/private-b"))
         );
+        drop(dp_collision);
+        hub_collision.suspend_storage().await.unwrap();
+        drop(hub_collision);
 
         // Case 5: Re-seed A+B, migrate via `list`, reopen -> exact same explicit ok + default Conflict behavior!
         write_unmigrated(
@@ -921,6 +944,7 @@ mod cases {
         hub_before_mig
             .control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap();
+        hub_before_mig.suspend_storage().await.unwrap();
         drop(hub_before_mig);
         let dp_after_mig: Arc<dyn DataPlaneSyncPort> = open();
         assert_eq!(

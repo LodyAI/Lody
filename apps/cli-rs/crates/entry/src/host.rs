@@ -6,7 +6,7 @@ use lody_app::{
 use lody_env::HostEnv;
 use lody_ports::{
     BackendPort, ClockPort, IdGeneratorPort, MachineId, ManagedArtifactSource, McpEnvVar,
-    McpServerMount, McpServerTransport, StorageLeaseMode,
+    McpServerMount, McpServerTransport, StorageLeaseMode, StorageLeasePort,
 };
 use lody_wire::{
     MachineAcpBinaryStatusResponse, MachineAgentConfigRpcResult, MachineDiskInfoWire,
@@ -40,6 +40,9 @@ pub struct DaemonHostConfig {
     pub backend: Option<Arc<dyn BackendPort>>,
     pub storage_lease_mode: StorageLeaseMode,
     pub use_storage_lease: bool,
+    /// Optional process-wide storage lease already acquired by the outer host (e.g. `lody-app-server`)
+    /// so opening the daemon subsystem reuses it instead of self-deadlocking on `storage.lock`.
+    pub preacquired_storage_lease: Option<Arc<dyn StorageLeasePort>>,
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdGeneratorPort>,
     pub default_cwd: Option<PathBuf>,
@@ -61,6 +64,7 @@ impl DaemonHostConfig {
             backend: None,
             storage_lease_mode: StorageLeaseMode::OnlineHost,
             use_storage_lease: true,
+            preacquired_storage_lease: None,
             clock,
             ids,
             default_cwd: None,
@@ -78,6 +82,7 @@ pub struct DaemonHostContext {
     pub lease_mode: StorageLeaseMode,
     pub lease_wait_timeout: Duration,
     pub use_storage_lease: bool,
+    pub preacquired_storage_lease: Option<Arc<dyn StorageLeasePort>>,
     pub is_default_data_dir: bool,
     pub artifact_source: ManagedArtifactSource,
     pub repos_root: PathBuf,
@@ -276,6 +281,7 @@ pub fn prepare_daemon_host_context(config: DaemonHostConfig) -> PortResult<Daemo
         lease_mode: config.storage_lease_mode,
         lease_wait_timeout,
         use_storage_lease: config.use_storage_lease,
+        preacquired_storage_lease: config.preacquired_storage_lease,
         is_default_data_dir,
         artifact_source,
         repos_root,
@@ -313,19 +319,22 @@ macro_rules! open_standard_daemon_host {
                 ::std::sync::Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>,
             > = $e2ee_trust;
 
-            let storage_lease = if ctx.use_storage_lease {
-                ::std::option::Option::Some(::std::sync::Arc::new(
-                    lody_sqlite::FileStorageLease::acquire(
-                        &ctx.locks_dir,
-                        ctx.lease_mode,
-                        ctx.lease_wait_timeout,
-                        ctx.clock.as_ref(),
-                    )?,
-                )
-                    as ::std::sync::Arc<dyn lody_ports::StorageLeasePort>)
-            } else {
-                ::std::option::Option::None
-            };
+            let storage_lease =
+                if let ::std::option::Option::Some(lease) = ctx.preacquired_storage_lease {
+                    ::std::option::Option::Some(lease)
+                } else if ctx.use_storage_lease {
+                    ::std::option::Option::Some(::std::sync::Arc::new(
+                        lody_sqlite::FileStorageLease::acquire(
+                            &ctx.locks_dir,
+                            ctx.lease_mode,
+                            ctx.lease_wait_timeout,
+                            ctx.clock.as_ref(),
+                        )?,
+                    )
+                        as ::std::sync::Arc<dyn lody_ports::StorageLeasePort>)
+                } else {
+                    ::std::option::Option::None
+                };
 
             let identity_store = ::std::sync::Arc::new(
                 lody_sqlite::LocalMachineIdentityStore::new(lody_sqlite::MachineIdentityConfig {

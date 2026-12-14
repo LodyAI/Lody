@@ -6,7 +6,9 @@ pub mod summary;
 pub use ipc::{DaemonRunFile, LocalIpcClient};
 pub use sandbox::{CliOutput, ConformanceSandbox, TargetBinary};
 pub use scenarios::{
-    run_all_business_scenarios, run_differential_suite, run_shared_data_dir_handoff,
+    ExpectedHandoffTurn, run_all_business_scenarios, run_differential_suite,
+    run_shared_data_dir_handoff, verify_handoff_project_visible, verify_handoff_session_metadata,
+    verify_handoff_turns_content,
 };
 pub use summary::{
     BusinessOutcome, ProjectBusinessSummary, SessionBusinessSummary, TurnBusinessSummary,

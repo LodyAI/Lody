@@ -720,3 +720,168 @@ async fn connected_runtime_derives_per_workspace_credentials_syncs_envelopes_and
 
     server_task.abort();
 }
+
+#[tokio::test]
+async fn assembled_server_acquires_storage_lease_before_engine_without_daemon_self_deadlock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let locks_dir = dir.path().join("locks");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&locks_dir).expect("mkdir locks");
+
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+        lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+        lody_env::keys::HOME => Some(dir.path().to_string_lossy().into_owned()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-lock-order-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = true;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+
+    // Must not self-deadlock when outer app-server assembly AND inner LocalDaemonSubsystemFactory
+    // both have `use_storage_lease = true`.
+    let state = build_assembled_server_state(cfg)
+        .await
+        .expect("app-server assembly must reuse preacquired storage lease without self-deadlock");
+    assert!(state.agent_subsystem.is_enabled());
+    assert!(
+        data_dir.join("loro").join("files.lock").exists(),
+        "LoroEngineHub must hold loro/files.lock under the storage lease"
+    );
+
+    // Concurrent OnlineHost and StorageOnly leases must both be rejected while app-server is live.
+    let err_online = lody_sqlite::FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::OnlineHost,
+        Duration::ZERO,
+        clock.as_ref(),
+    )
+    .err()
+    .expect("concurrent online-host lease must conflict");
+    assert_eq!(err_online.kind, PortErrorKind::Conflict);
+
+    let err_oneshot = lody_sqlite::FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::StorageOnly,
+        Duration::ZERO,
+        clock.as_ref(),
+    )
+    .err()
+    .expect("concurrent storage-only lease must conflict");
+    assert_eq!(err_oneshot.kind, PortErrorKind::Conflict);
+
+    // Disabling agentSubsystem keeps the outer storage lease held (since LoroEngineHub & e2ee.sqlite3
+    // remain open), and re-enabling reuses the same lease without self-deadlock.
+    let disabled = state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 1)
+        .await
+        .expect("disable agent subsystem");
+    assert!(!disabled.enabled);
+
+    let err_while_disabled = lody_sqlite::FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::StorageOnly,
+        Duration::ZERO,
+        clock.as_ref(),
+    )
+    .err()
+    .expect("storage lease must remain held while app-server keeps LoroEngineHub open");
+    assert_eq!(err_while_disabled.kind, PortErrorKind::Conflict);
+
+    let reenabled = state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 2)
+        .await
+        .expect("re-enabling agent subsystem must reuse preacquired lease without self-deadlock");
+    assert!(reenabled.enabled);
+
+    state.agent_subsystem.shutdown().await;
+    state.shutdown_storage().await;
+    drop(state);
+
+    // Once AppServerState drops, both `loro/files.lock` and `storage.lock`/`online-host.lock`
+    // must be released cleanly.
+    let reacquired = lody_sqlite::FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::OnlineHost,
+        Duration::from_millis(50),
+        clock.as_ref(),
+    )
+    .expect("online-host lease must be acquirable after AppServerState drops");
+    let reopened = LoroEngineHub::open_dir(&data_dir, MachineId("m-after-drop".to_string()))
+        .expect("LoroEngineHub must reopen cleanly after AppServerState drops");
+    drop(reopened);
+    drop(reacquired);
+}
+
+#[tokio::test]
+async fn assembled_server_fails_closed_on_contended_storage_lease_before_opening_engine() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let locks_dir = dir.path().join("locks");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    std::fs::create_dir_all(&locks_dir).expect("mkdir locks");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+
+    let external_lease = lody_sqlite::FileStorageLease::acquire(
+        &locks_dir,
+        StorageLeaseMode::OnlineHost,
+        Duration::ZERO,
+        clock.as_ref(),
+    )
+    .expect("external online-host lease");
+
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+        lody_env::keys::LODY_LOCKS_DIR => Some(locks_dir.to_string_lossy().into_owned()),
+        lody_env::keys::HOME => Some(dir.path().to_string_lossy().into_owned()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+
+    let mut cfg = AppServerAssemblyConfig::new(
+        data_dir.clone(),
+        "host-lock-contended-test".to_string(),
+        None,
+        Arc::clone(&clock),
+        ids,
+    );
+    cfg.initial_agent_subsystem_enabled = false;
+    cfg.daemon_config.use_storage_lease = true;
+    cfg.daemon_config.storage_lease_mode = StorageLeaseMode::OnlineHost;
+    cfg.daemon_config.host_env = Some(host_env);
+
+    let err = match build_assembled_server_state(cfg).await {
+        Ok(_) => panic!("contended storage lease must fail assembly"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, PortErrorKind::Conflict);
+    assert!(
+        !data_dir.join("loro").exists(),
+        "LoroEngineHub must not be opened before FileStorageLease is acquired"
+    );
+    assert!(
+        !data_dir.join("e2ee.sqlite3").exists(),
+        "SqliteE2eeStore must not be opened before FileStorageLease is acquired"
+    );
+
+    drop(external_lease);
+}

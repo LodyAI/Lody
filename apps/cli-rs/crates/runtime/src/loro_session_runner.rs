@@ -30,7 +30,6 @@ use crate::loro_session_lifecycle::{
     dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_and_take_rescan,
     evict_slot_if_same, evict_unstarted_idle_slot, execute_background_or_config_loro_action,
     execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
-    wait_for_slot_drain_finish,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
@@ -42,7 +41,6 @@ use crate::session_history_sink::{
     reconcile_loro_session_startup_processing, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
-use futures_util::future::join_all;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
@@ -108,6 +106,8 @@ pub(crate) struct LoroSessionRunner {
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
     rpc_offer_seq: Arc<AtomicU64>,
+    background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
+    next_background_task_id: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
 }
 
@@ -151,6 +151,8 @@ impl LoroSessionRunner {
             archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             rpc_offer_seq: Arc::new(AtomicU64::new(0)),
+            background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            next_background_task_id: Arc::new(AtomicU64::new(1)),
             shutdown_token: CancellationToken::new(),
         }
     }
@@ -311,7 +313,7 @@ impl LoroSessionRunner {
         let ws = workspace_id.clone();
         let room_owned = room.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+            self.spawn_tracked_task(&handle, async move {
                 runner.handle_room_changed(ws, room_owned).await;
             });
         }
@@ -850,56 +852,6 @@ impl LoroSessionRunner {
         )
     }
 
-    pub(crate) async fn shutdown(&self) {
-        self.shutdown_token.cancel();
-        let slots: Vec<(WorkspaceId, String, Arc<Mutex<SessionSlot>>)> = {
-            let map = self.slots.lock();
-            map.iter()
-                .map(|((ws, sid), s)| (WorkspaceId(ws.clone()), sid.clone(), Arc::clone(s)))
-                .collect()
-        };
-        let mut terminate_tasks = Vec::new();
-        let mut drain_slots = Vec::with_capacity(slots.len());
-        for (_, sid, slot) in slots {
-            let actions = self.step_slot(&slot, &sid, KernelEvent::ShutdownRequested, "shutdown");
-            let mut guard = slot.lock();
-            if let Some(pump) = guard.idle_pump.take() {
-                pump.stop_notify.notify_one();
-                pump.join.abort();
-            }
-            guard.turn_cancel.cancel();
-            guard.resolve_cancel_waiters();
-            guard.drain_wake.notify_one();
-            let _retired = actions
-                .iter()
-                .any(|a| matches!(a, KernelAction::RetireAgent { .. }));
-            let warm = guard.warm.take();
-            drop(guard);
-            drain_slots.push(slot);
-            if let Some(w) = warm {
-                w.active_generation.store(0, Ordering::SeqCst);
-                let port = w.port;
-                terminate_tasks.push(tokio::task::spawn_blocking(move || {
-                    port.terminate()
-                        .log_debug_if_err("loro_runner.shutdown_terminate");
-                }));
-            }
-        }
-        drop(join_all(terminate_tasks).await);
-        // Wait for in-flight `drain_session_loop` tasks (including post-turn
-        // `set_idle_meta_and_presence` writes) to exit so a stopped runtime
-        // cannot clobber subsequent meta updates after `shutdown().await`.
-        let drain_budget = self.settling_timeout.max(self.cancel_drain_timeout);
-        drop(
-            join_all(
-                drain_slots
-                    .iter()
-                    .map(|slot| wait_for_slot_drain_finish(slot, drain_budget)),
-            )
-            .await,
-        );
-    }
-
     /// Run recovery on the same serialized drain that will consume the next input.
     /// Metadata and history can arrive separately after a restart.
     async fn reconcile_session_startup_processing(
@@ -1021,11 +973,13 @@ impl LoroSessionRunner {
             return;
         }
         let runner = self.clone();
-        tokio::spawn(async move {
-            runner
-                .drain_session_loop(workspace_id, session_id, slot)
-                .await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.spawn_tracked_task(&handle, async move {
+                runner
+                    .drain_session_loop(workspace_id, session_id, slot)
+                    .await;
+            });
+        }
     }
 
     fn mark_slot_ownership_lost(

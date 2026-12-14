@@ -1443,6 +1443,31 @@ fn open_dir_isolates_loro_from_existing_legacy_loro_repo() {
 }
 
 #[test]
+fn open_dir_enforces_exclusive_directory_lock_until_dropped() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mid = MachineId("m_dir_lock".to_string());
+
+    let first = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("first open succeeds");
+    assert!(
+        data_dir.join("loro").join("files.lock").exists(),
+        "RepoEngine open_dir must create and hold files.lock"
+    );
+
+    let err = match LoroEngineHub::open_dir(&data_dir, mid.clone()) {
+        Ok(_) => panic!("concurrent second open_dir must fail while files.lock is held"),
+        Err(err) => err,
+    };
+    assert_eq!(err.kind, PortErrorKind::Internal);
+
+    drop(first);
+
+    let reopened =
+        LoroEngineHub::open_dir(&data_dir, mid).expect("reopen succeeds after first hub drops");
+    assert_eq!(reopened.data_dir(), Some(data_dir.join("loro").as_path()));
+}
+
+#[test]
 fn repo_client_reads_ts_pull_requests_with_links_and_lifecycle_and_writes_pull_requests() {
     let temp = tempfile::tempdir().unwrap();
     let data_dir = temp.path().join("data");

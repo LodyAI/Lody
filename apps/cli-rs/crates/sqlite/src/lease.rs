@@ -130,8 +130,9 @@ pub struct FileStorageLease {
     mode: StorageLeaseMode,
     online_lock_path: PathBuf,
     yield_signal_path: PathBuf,
-    _online_host_guard: Option<HeldFdLock>,
+    // Release `storage.lock` before `online-host.lock` (LIFO relative to acquisition).
     _storage_guard: HeldFdLock,
+    _online_host_guard: Option<HeldFdLock>,
 }
 
 impl FileStorageLease {

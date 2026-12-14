@@ -143,7 +143,6 @@ pub struct DaemonDependencies {
     pub agent_env_builder: Arc<AgentEnvBuilder>,
     pub terminal_env_builder: Arc<TerminalEnvBuilder>,
     pub storage_lease_mode: StorageLeaseMode,
-    pub storage_lease: Option<Arc<dyn StorageLeasePort>>,
     pub engine: Arc<dyn EnginePort>,
     pub history: Arc<dyn HistoryPort>,
     pub inbox: Arc<dyn InboxStorePort>,
@@ -162,11 +161,12 @@ pub struct DaemonDependencies {
     pub backend: Option<Arc<dyn BackendPort>>,
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdGeneratorPort>,
+    // Keep last so SQLite handles and `LoroEngineHub` (`loro/files.lock`) drop before releasing `storage.lock`.
+    pub storage_lease: Option<Arc<dyn StorageLeasePort>>,
 }
 
 #[derive(Clone)]
 pub struct DaemonRuntime {
-    pub(crate) deps: Arc<DaemonDependencies>,
     machine_monitor: Arc<dyn MachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
@@ -195,6 +195,8 @@ pub struct DaemonRuntime {
     cancel_drain_timeout: Duration,
     launch_mode: String,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
+    pub(crate) deps: Arc<DaemonDependencies>,
 }
 
 pub(crate) fn ignore_unwired(res: PortResult<()>) -> PortResult<()> {

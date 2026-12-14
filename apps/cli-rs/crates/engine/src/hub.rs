@@ -9,7 +9,8 @@ use loro_json_patch::codec::JsonCodecOptions;
 use loro_json_patch::{JsonValue, json_value_to_serde, serde_to_json_value};
 use loro_repo_engine::{
     ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
-    LodyKeyringProtector, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind, RpcResult,
+    LodyKeyringProtector, OpenDirOptions, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind,
+    RpcResult, SuspendOptions,
 };
 use loro_repo_types::{
     FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind, WireValue,
@@ -221,7 +222,15 @@ impl LoroEngineHub {
         }
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
-        let engine = RepoEngine::open_dir_with_protector(&root, protector).map_err(map_v2_err)?;
+        let engine = RepoEngine::open_dir_with(
+            &root,
+            OpenDirOptions {
+                lock_directory: true,
+                protector: Some(protector),
+                default_streams_url: None,
+            },
+        )
+        .map_err(map_v2_err)?;
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
@@ -395,6 +404,17 @@ impl LoroEngineHub {
 
     pub fn engine(&self) -> &Arc<RepoEngine> {
         &self.engine
+    }
+
+    /// Flushes and closes namespace SQLite handles and releases `files.lock` for clean shutdown.
+    pub async fn suspend_storage(&self) -> PortResult<()> {
+        drop(
+            self.engine
+                .suspend(SuspendOptions::default())
+                .await
+                .map_err(map_v2_err)?,
+        );
+        Ok(())
     }
 
     pub fn keyring(&self) -> &Arc<LodyKeyringProtector> {
