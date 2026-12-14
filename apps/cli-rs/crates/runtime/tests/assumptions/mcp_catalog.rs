@@ -652,7 +652,7 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
         "id": "role-reviewer-1111",
         "ownerUserId": "user-2",
         "visibility": "workspace",
-        "name": "Code Reviewer",
+        "name": "Code -- Reviewer",
         "description": "Reviews diffs carefully",
         "machineId": m1,
         "agentConfigId": "cfg-00",
@@ -902,6 +902,18 @@ fn lody_catalog_agent_configs_roles_mcp_allowlist_selectors_and_pagination() {
     );
     assert_eq!(got_role["item"]["promptPrefix"], "MULTI_PREFIX");
     assert_eq!(got_role["targets"].as_array().unwrap().len(), 2);
+
+    // Mention slugs follow TS normalizeAgentRoleMentionSlug: hyphen runs collapse.
+    let got_by_slug = unwrap_json(
+        call_catalog(
+            &runtime,
+            &caller,
+            &ws,
+            json!({ "action": "agent_roles", "arguments": { "id": "@Code-Reviewer" } }),
+        )
+        .expect("get role by mention slug"),
+    );
+    assert_eq!(got_by_slug["item"]["id"], "role-reviewer-1111");
 
     let priv_err = unwrap_err(
         call_catalog(

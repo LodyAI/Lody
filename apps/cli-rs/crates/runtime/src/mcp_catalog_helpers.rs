@@ -239,22 +239,10 @@ fn edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {
     (dist <= max_dist).then_some(dist)
 }
 
+/// TS `normalizeAgentRoleMentionSlug`: one shared implementation so catalog selectors and
+/// Role proposals agree on slugs.
 pub(super) fn normalize_role_slug(raw: &str) -> String {
-    let stripped = strip_at(raw);
-    let mut out = String::with_capacity(stripped.len());
-    for ch in stripped.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out.trim_matches('-').to_string()
+    lody_app::normalize_agent_role_mention_slug(raw)
 }
 
 fn same_label(field: Option<&str>, tok: &str, lt: &str, st: &str) -> bool {
