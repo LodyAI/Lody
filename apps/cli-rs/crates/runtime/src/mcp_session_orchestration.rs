@@ -756,15 +756,10 @@ impl DaemonRuntime {
             .data_plane
             .as_ref()
             .ok_or_else(|| err_struct("UNAVAILABLE", "Local data plane is not attached", true))?;
-        let metas = self
-            .load_workspace_session_metas(workspace_id)
+        let (metas, raw_fields) = self
+            .load_workspace_session_metas_with_raw(data_plane.as_ref(), workspace_id)
             .await
             .map_err(map_port_err)?;
-        let raw_fields = data_plane
-            .list_workspace_session_meta_fields(workspace_id)
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
 
         let actor_handle = self.session_handle(workspace_id, invoking_session_id);
         let loro_meta = metas.get(&invoking_session_id.0);
@@ -874,7 +869,9 @@ impl DaemonRuntime {
             ));
         }
 
-        let (entries, _) = if let Some(meta) = loro_meta {
+        // Only create/chat (require_active) use the delegation chain depth; skip reading the
+        // invoking session's history for every other tool call.
+        let (entries, _) = if require_active && let Some(meta) = loro_meta {
             self.read_session_raw_history_entries(
                 workspace_id,
                 &invoking_session_id.0,
