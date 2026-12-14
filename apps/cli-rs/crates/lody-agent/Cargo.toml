@@ -11,6 +11,7 @@ async-trait.workspace = true
 hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+lody-win-pipe-acl.workspace = true
 parking_lot.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true

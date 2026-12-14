@@ -1,4 +1,8 @@
 use crate::machine_monitor_plane::{MachineMonitorBroadcastFn, MachineMonitorPlane};
+#[cfg(unix)]
+use crate::socket_paths::{
+    MAX_UNIX_SOCKET_PATH_BYTES, path_byte_len, resolve_private_short_socket_dir,
+};
 use lody_app::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
@@ -8,16 +12,14 @@ use lody_app::{
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -371,21 +373,63 @@ pub struct LocalMachineDataPlaneConfig {
     pub ids: Arc<dyn IdGeneratorPort>,
 }
 
-fn hash_path(path: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
+/// Resolves the local Loro data-plane endpoint using explicit S1 private roots on Unix
+/// (never falling back to a shared world-writable `/tmp`) or a per-`data_dir` Windows Named Pipe.
+pub fn resolve_data_plane_socket_path_with_roots(
+    data_dir: &Path,
+    namespace: &str,
+    runtime_dir: Option<&Path>,
+    temp_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> io::Result<PathBuf> {
+    let run_dir = data_dir.join("run");
+    #[cfg(unix)]
+    {
+        crate::socket_paths::ensure_private_dir_entry(&run_dir)?;
+        let primary = run_dir.join(format!("{namespace}-loro-data-plane.sock"));
+        if path_byte_len(&primary) <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return Ok(primary);
+        }
+
+        let short_in_run = run_dir.join("dp.sock");
+        if path_byte_len(&short_in_run) <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return Ok(short_in_run);
+        }
+
+        let short_dir =
+            resolve_private_short_socket_dir(data_dir, "dp.sock", runtime_dir, temp_dir, home_dir)?;
+        Ok(short_dir.join("dp.sock"))
+    }
+    #[cfg(windows)]
+    {
+        drop((runtime_dir, temp_dir, home_dir));
+        fs::create_dir_all(&run_dir)?;
+        let suffix = crate::socket_paths::full_data_dir_hash(data_dir);
+        Ok(PathBuf::from(format!(
+            r"\\.\pipe\{namespace}-loro-data-plane-{suffix}"
+        )))
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        drop((run_dir, namespace, runtime_dir, temp_dir, home_dir));
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "local Loro data-plane endpoint is unsupported on this platform",
+        ))
+    }
 }
 
 pub fn resolve_data_plane_socket_path(data_dir: &Path, namespace: &str) -> io::Result<PathBuf> {
-    let run_dir = data_dir.join("run");
-    fs::create_dir_all(&run_dir)?;
-    let candidate = run_dir.join(format!("{namespace}-loro-data-plane.sock"));
-    if candidate.to_string_lossy().len() <= 96 {
-        return Ok(candidate);
-    }
-    let short_hash = hash_path(data_dir);
-    Ok(std::env::temp_dir().join(format!("lody-{short_hash:x}-dp.sock")))
+    let runtime_dir = lody_env::xdg_runtime_dir();
+    let temp_dir = std::env::temp_dir();
+    let home_dir = lody_env::home_dir();
+    resolve_data_plane_socket_path_with_roots(
+        data_dir,
+        namespace,
+        runtime_dir.as_deref(),
+        Some(temp_dir.as_path()),
+        home_dir.as_deref(),
+    )
 }
 
 #[derive(Clone)]
@@ -1139,7 +1183,6 @@ impl DataPlanePushSink for CompositePushSink {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn write_remote_workspace_catalog(
     catalog_path: &Path,
     machine_id: &str,
@@ -1147,8 +1190,6 @@ pub(crate) fn write_remote_workspace_catalog(
     bootstrap: &RemoteCatalogBootstrap,
     now_ms: u64,
 ) {
-    use std::os::unix::fs::PermissionsExt;
-
     let mut catalog = fs::read_to_string(catalog_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -1301,8 +1342,12 @@ pub(crate) fn write_remote_workspace_catalog(
     if let Ok(raw_cat) = serde_json::to_vec_pretty(&catalog)
         && fs::write(&tmp_catalog, raw_cat).is_ok()
     {
-        fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
-            .log_debug_if_err("data_plane.chmod_catalog_tmp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
+                .log_debug_if_err("data_plane.chmod_catalog_tmp");
+        }
         fs::rename(&tmp_catalog, catalog_path).log_warn_if_err("data_plane.rename_catalog");
     }
 }
@@ -1318,7 +1363,6 @@ pub(crate) fn has_e2ee_evidence(workspace: &Value) -> bool {
             .any(|key| workspace.get(*key).is_some_and(|value| !value.is_null()))
 }
 
-#[cfg(unix)]
 pub(crate) fn read_cached_remote_workspace_catalog(
     catalog_path: &Path,
 ) -> Option<RemoteCatalogBootstrap> {
@@ -1370,7 +1414,6 @@ pub(crate) fn read_cached_remote_workspace_catalog(
     })
 }
 
-#[cfg(unix)]
 pub(crate) fn ensure_local_identity_and_catalog(
     data_dir: &Path,
     catalog_path: &Path,
@@ -1380,8 +1423,6 @@ pub(crate) fn ensure_local_identity_and_catalog(
     derived_workspace_id: &str,
     now_ms: u64,
 ) -> String {
-    use std::os::unix::fs::PermissionsExt;
-
     let identity_path = data_dir.join("local-identity.json");
     let uid = fs::read_to_string(&identity_path)
         .ok()
@@ -1402,8 +1443,12 @@ pub(crate) fn ensure_local_identity_and_catalog(
             if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
                 && fs::write(&tmp_id, raw_id).is_ok()
             {
-                fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600))
-                    .log_debug_if_err("data_plane.chmod_identity_tmp");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600))
+                        .log_debug_if_err("data_plane.chmod_identity_tmp");
+                }
                 fs::rename(&tmp_id, &identity_path).log_warn_if_err("data_plane.rename_identity");
             }
             derived_user_id.to_string()
@@ -1438,8 +1483,12 @@ pub(crate) fn ensure_local_identity_and_catalog(
         if let Ok(raw_cat) = serde_json::to_vec_pretty(&default_catalog)
             && fs::write(&tmp_catalog, raw_cat).is_ok()
         {
-            fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
-                .log_debug_if_err("data_plane.chmod_default_catalog");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp_catalog, fs::Permissions::from_mode(0o600))
+                    .log_debug_if_err("data_plane.chmod_default_catalog");
+            }
             fs::rename(&tmp_catalog, catalog_path)
                 .log_warn_if_err("data_plane.rename_default_catalog");
         }
@@ -2310,7 +2359,144 @@ async fn handle_client_line(
     }
 }
 
-#[cfg(unix)]
+/// Connects a Windows Named Pipe client stream to the local Loro data-plane server.
+#[cfg(windows)]
+pub async fn connect_local_loro_data_plane_pipe(
+    pipe_name: &str,
+) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    crate::named_pipe::connect_named_pipe_client(pipe_name).await
+}
+
+fn spawn_data_plane_connection<S>(
+    stream: S,
+    conn_id: u64,
+    hub: Arc<DataPlaneHub>,
+    expected_token: String,
+    conn_cancel: CancellationToken,
+    conn_tracker: &TaskTracker,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let writer_tracker = conn_tracker.clone();
+    drop(conn_tracker.spawn(async move {
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+
+        let auth_line = match tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            read_bounded_line(&mut reader, HANDSHAKE_MAX_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(Some(Ok(line)))) => line,
+            _ => return,
+        };
+        let Ok(hello) = serde_json::from_str::<Value>(&auth_line) else {
+            return;
+        };
+        let hello_type = hello.get("type").and_then(Value::as_str);
+        let supplied_token = hello.get("token").and_then(Value::as_str).unwrap_or("");
+        if hello_type != Some("authenticate")
+            || !crate::mcp_http::timing_safe_token_equal(supplied_token, &expected_token)
+        {
+            return;
+        }
+        if write_half
+            .write_all(b"{\"type\":\"authenticated\"}\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let tx = ConnectionSender::new(conn_id, hub.limits, conn_cancel.clone());
+        hub.register_connection(conn_id, tx.clone());
+
+        let writer_cancel = conn_cancel.clone();
+        let writer_sender = tx.clone();
+        let writer_task = writer_tracker.spawn(async move {
+            loop {
+                let next_line = loop {
+                    if writer_cancel.is_cancelled() {
+                        break None;
+                    }
+                    let notified = writer_sender.notify.notified();
+                    if let Some(line) = writer_sender.pop_next() {
+                        break Some(line);
+                    }
+                    if writer_sender.is_closed() {
+                        break None;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = writer_cancel.cancelled() => break None,
+                        _ = notified => {}
+                    }
+                };
+                let Some(line) = next_line else {
+                    break;
+                };
+                let write_res = tokio::select! {
+                    biased;
+                    _ = writer_cancel.cancelled() => break,
+                    res = write_half.write_all(line.as_bytes()) => res,
+                };
+                if write_res.is_err() {
+                    break;
+                }
+            }
+            writer_sender.close();
+            writer_cancel.cancel();
+        });
+
+        let mut assemblies = BTreeMap::new();
+        let max_frame_bytes = hub.limits.max_frame_bytes;
+        loop {
+            let next = tokio::select! {
+                _ = conn_cancel.cancelled() => None,
+                res = tokio::time::timeout(
+                    IDLE_TIMEOUT,
+                    read_bounded_line(&mut reader, max_frame_bytes),
+                ) => match res {
+                    Ok(Ok(Some(item))) => Some(item),
+                    _ => None,
+                }
+            };
+            let Some(item) = next else {
+                break;
+            };
+            match item {
+                Ok(line) => {
+                    handle_client_line(&hub, conn_id, &tx, &mut assemblies, &line).await;
+                }
+                Err(()) => {
+                    tx.send_serialized(
+                        &DataPlaneErrorFrame {
+                            kind: "error",
+                            protocol_version: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
+                            workspace_id: None,
+                            peer_id: None,
+                            request_id: None,
+                            room: None,
+                            code: LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
+                            message: "Loro data-plane frame exceeded buffer limit; frame dropped",
+                            terminal: None,
+                        },
+                        OutboundClass::Control,
+                    );
+                }
+            }
+        }
+
+        conn_cancel.cancel();
+        hub.unregister_connection(conn_id);
+        tx.close();
+        writer_task
+            .await
+            .log_debug_if_err("data_plane.writer_task_join");
+    }));
+}
+
 pub async fn start_local_loro_data_plane_server(
     data_dir: &Path,
     namespace: &str,
@@ -2324,7 +2510,6 @@ pub async fn start_local_loro_data_plane_server(
     .await
 }
 
-#[cfg(unix)]
 pub async fn start_local_loro_data_plane_server_with_machine(
     data_dir: &Path,
     namespace: &str,
@@ -2345,7 +2530,6 @@ pub async fn start_local_loro_data_plane_server_with_machine(
     Ok((path, handle))
 }
 
-#[cfg(unix)]
 pub async fn start_local_loro_data_plane_server_with_broadcaster(
     data_dir: &Path,
     namespace: &str,
@@ -2366,7 +2550,6 @@ pub async fn start_local_loro_data_plane_server_with_broadcaster(
     .await
 }
 
-#[cfg(unix)]
 pub(crate) async fn start_local_loro_data_plane_server_with_limits(
     data_dir: &Path,
     namespace: &str,
@@ -2376,289 +2559,181 @@ pub(crate) async fn start_local_loro_data_plane_server_with_limits(
     limits: DataPlaneLimits,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use tokio::net::UnixListener;
-
     let socket_path = resolve_data_plane_socket_path(data_dir, namespace).map_err(|e| {
-        PortError::from_source(PortErrorKind::Unavailable, "resolve data_plane UDS", e)
+        PortError::from_source(PortErrorKind::Unavailable, "resolve data_plane endpoint", e)
     })?;
-    if let Some(parent) = socket_path.parent() {
-        crate::ipc::ensure_private_dir_entry(parent).map_err(|e| {
-            PortError::from_source(PortErrorKind::Unavailable, "ensure data_plane dir 0700", e)
+
+    #[cfg(unix)]
+    let (listener, owner_uid) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use tokio::net::UnixListener;
+
+        if let Some(parent) = socket_path.parent() {
+            crate::ipc::ensure_private_dir_entry(parent).map_err(|e| {
+                PortError::from_source(PortErrorKind::Unavailable, "ensure data_plane dir 0700", e)
+            })?;
+        }
+        fs::remove_file(&socket_path).log_trace_if_err("data_plane.rm_stale_socket");
+        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "bind data_plane UDS", e)
         })?;
-    }
-    fs::remove_file(&socket_path).log_trace_if_err("data_plane.rm_stale_socket");
-    let listener = UnixListener::bind(&socket_path).map_err(|e| {
-        PortError::from_source(PortErrorKind::Unavailable, "bind data_plane UDS", e)
-    })?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!("enforce 0600 permissions on {}", socket_path.display()),
-            e,
-        )
-    })?;
-    let owner_uid = fs::metadata(&socket_path)
-        .map_err(|e| {
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Unavailable,
-                format!("stat bound data_plane UDS {}", socket_path.display()),
+                format!("enforce 0600 permissions on {}", socket_path.display()),
                 e,
             )
-        })?
-        .uid();
-
-    let defer_initial_reg = local_machine
-        .as_ref()
-        .is_some_and(|cfg| cfg.defer_initial_registration);
-    let initial_workspaces: Vec<String> = local_machine
-        .as_ref()
-        .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
-        .unwrap_or_default();
-    let conn_tracker = TaskTracker::new();
-    let hub = DataPlaneHub::new(
-        sync_port,
-        local_machine,
-        limits,
-        shutdown.clone(),
-        &conn_tracker,
-    );
-    let broadcaster = DataPlaneBroadcaster {
-        hub: Arc::clone(&hub),
+        })?;
+        let owner_uid = fs::metadata(&socket_path)
+            .map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    format!("stat bound data_plane UDS {}", socket_path.display()),
+                    e,
+                )
+            })?
+            .uid();
+        (listener, owner_uid)
     };
-    if !defer_initial_reg {
-        for ws in &initial_workspaces {
-            hub.ensure_workspace_registered(ws).await;
-        }
+
+    #[cfg(windows)]
+    let mut pipe_listener = {
+        let pipe_name = socket_path.to_string_lossy().into_owned();
+        crate::named_pipe::NamedPipeListener::bind(&pipe_name).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "bind data_plane named pipe", e)
+        })?
+    };
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        drop((
+            token,
+            sync_port,
+            local_machine,
+            limits,
+            shutdown,
+            socket_path,
+        ));
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "local Loro data-plane server is unsupported on this platform",
+        ));
     }
 
-    let conn_seq = Arc::new(AtomicU64::new(1));
-    let sock_for_cleanup = socket_path.clone();
-
-    let heartbeat_hub = Arc::clone(&hub);
-    let heartbeat_shutdown = shutdown.clone();
-    let heartbeat_task = conn_tracker.spawn(async move {
-        let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                _ = heartbeat_shutdown.cancelled() => break,
-                _ = ticker.tick() => {
-                    heartbeat_hub.broadcast_presence_heartbeat();
-                }
+    #[cfg(any(unix, windows))]
+    {
+        let defer_initial_reg = local_machine
+            .as_ref()
+            .is_some_and(|cfg| cfg.defer_initial_registration);
+        let initial_workspaces: Vec<String> = local_machine
+            .as_ref()
+            .map(|cfg| cfg.workspace_owners.keys().cloned().collect())
+            .unwrap_or_default();
+        let conn_tracker = TaskTracker::new();
+        let hub = DataPlaneHub::new(
+            sync_port,
+            local_machine,
+            limits,
+            shutdown.clone(),
+            &conn_tracker,
+        );
+        let broadcaster = DataPlaneBroadcaster {
+            hub: Arc::clone(&hub),
+        };
+        if !defer_initial_reg {
+            for ws in &initial_workspaces {
+                hub.ensure_workspace_registered(ws).await;
             }
         }
-    });
 
-    let handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { break; };
-                    match stream.peer_cred() {
-                        Ok(cred) if cred.uid() == owner_uid => {}
-                        Ok(cred) => {
-                            lody_telemetry::tracing::warn!(
-                                peer_uid = cred.uid(),
-                                owner_uid,
-                                "rejected data_plane UDS connection from foreign UID"
-                            );
-                            continue;
-                        }
-                        Err(err) => {
-                            lody_telemetry::tracing::debug!(
-                                error = %err,
-                                "data_plane peer_cred failed; closing connection"
-                            );
-                            continue;
-                        }
+        let conn_seq = Arc::new(AtomicU64::new(1));
+        #[cfg(unix)]
+        let sock_for_cleanup = socket_path.clone();
+
+        let heartbeat_hub = Arc::clone(&hub);
+        let heartbeat_shutdown = shutdown.clone();
+        let heartbeat_task = conn_tracker.spawn(async move {
+            let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = heartbeat_shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        heartbeat_hub.broadcast_presence_heartbeat();
                     }
-                    let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
-                    let hub = Arc::clone(&hub);
-                    let expected_token = token.clone();
-                    let conn_cancel = shutdown.child_token();
-                    let writer_tracker = conn_tracker.clone();
-                    drop(conn_tracker.spawn(async move {
-                        let (read_half, mut write_half) = stream.into_split();
-                        let mut reader = BufReader::new(read_half);
-
-                        let auth_line = match tokio::time::timeout(
-                            HANDSHAKE_TIMEOUT,
-                            read_bounded_line(&mut reader, HANDSHAKE_MAX_BYTES),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(Ok(line)))) => line,
-                            _ => return,
-                        };
-                        let Ok(hello) = serde_json::from_str::<Value>(&auth_line) else {
-                            return;
-                        };
-                        let hello_type = hello.get("type").and_then(Value::as_str);
-                        let supplied_token = hello.get("token").and_then(Value::as_str).unwrap_or("");
-                        if hello_type != Some("authenticate")
-                            || !crate::mcp_http::timing_safe_token_equal(
-                                supplied_token,
-                                &expected_token,
-                            )
-                        {
-                            return;
-                        }
-                        if write_half
-                            .write_all(b"{\"type\":\"authenticated\"}\n")
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-
-                        let tx = ConnectionSender::new(conn_id, hub.limits, conn_cancel.clone());
-                        hub.register_connection(conn_id, tx.clone());
-
-                        let writer_cancel = conn_cancel.clone();
-                        let writer_sender = tx.clone();
-                        let writer_task = writer_tracker.spawn(async move {
-                            loop {
-                                let next_line = loop {
-                                    if writer_cancel.is_cancelled() {
-                                        break None;
-                                    }
-                                    let notified = writer_sender.notify.notified();
-                                    if let Some(line) = writer_sender.pop_next() {
-                                        break Some(line);
-                                    }
-                                    if writer_sender.is_closed() {
-                                        break None;
-                                    }
-                                    tokio::select! {
-                                        biased;
-                                        _ = writer_cancel.cancelled() => break None,
-                                        _ = notified => {}
-                                    }
-                                };
-                                let Some(line) = next_line else {
-                                    break;
-                                };
-                                let write_res = tokio::select! {
-                                    biased;
-                                    _ = writer_cancel.cancelled() => break,
-                                    res = write_half.write_all(line.as_bytes()) => res,
-                                };
-                                if write_res.is_err() {
-                                    break;
-                                }
-                            }
-                            writer_sender.close();
-                            writer_cancel.cancel();
-                        });
-
-                        let mut assemblies = BTreeMap::new();
-                        let max_frame_bytes = hub.limits.max_frame_bytes;
-                        loop {
-                            let next = tokio::select! {
-                                _ = conn_cancel.cancelled() => None,
-                                res = tokio::time::timeout(
-                                    IDLE_TIMEOUT,
-                                    read_bounded_line(&mut reader, max_frame_bytes),
-                                ) => match res {
-                                    Ok(Ok(Some(item))) => Some(item),
-                                    _ => None,
-                                }
-                            };
-                            let Some(item) = next else {
-                                break;
-                            };
-                            match item {
-                                Ok(line) => {
-                                    handle_client_line(&hub, conn_id, &tx, &mut assemblies, &line)
-                                        .await;
-                                }
-                                Err(()) => {
-                                    tx.send_serialized(
-                                        &DataPlaneErrorFrame {
-                                            kind: "error",
-                                            protocol_version: LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION,
-                                            workspace_id: None,
-                                            peer_id: None,
-                                            request_id: None,
-                                            room: None,
-                                            code: LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
-                                            message: "Loro data-plane frame exceeded buffer limit; frame dropped",
-                                            terminal: None,
-                                        },
-                                        OutboundClass::Control,
-                                    );
-                                }
-                            }
-                        }
-
-                        conn_cancel.cancel();
-                        hub.unregister_connection(conn_id);
-                        tx.close();
-                        writer_task
-                            .await
-                            .log_debug_if_err("data_plane.writer_task_join");
-                    }));
                 }
             }
-        }
-        heartbeat_task
-            .await
-            .log_debug_if_err("data_plane.heartbeat_task_join");
-        conn_tracker.close();
-        drop(tokio::time::timeout(Duration::from_secs(2), conn_tracker.wait()).await);
-        fs::remove_file(&sock_for_cleanup).log_trace_if_err("data_plane.rm_socket_on_shutdown");
-    });
+        });
 
-    Ok((socket_path, broadcaster, handle))
-}
+        let handle = tokio::spawn(async move {
+            #[cfg(unix)]
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == owner_uid => {}
+                            Ok(cred) => {
+                                lody_telemetry::tracing::warn!(
+                                    peer_uid = cred.uid(),
+                                    owner_uid,
+                                    "rejected data_plane UDS connection from foreign UID"
+                                );
+                                continue;
+                            }
+                            Err(err) => {
+                                lody_telemetry::tracing::debug!(
+                                    error = %err,
+                                    "data_plane peer_cred failed; closing connection"
+                                );
+                                continue;
+                            }
+                        }
+                        let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
+                        spawn_data_plane_connection(
+                            stream,
+                            conn_id,
+                            Arc::clone(&hub),
+                            token.clone(),
+                            shutdown.child_token(),
+                            &conn_tracker,
+                        );
+                    }
+                }
+            }
+            #[cfg(windows)]
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    accepted = pipe_listener.accept_stream() => {
+                        let Ok(stream) = accepted else { break; };
+                        let conn_id = conn_seq.fetch_add(1, Ordering::Relaxed);
+                        spawn_data_plane_connection(
+                            stream,
+                            conn_id,
+                            Arc::clone(&hub),
+                            token.clone(),
+                            shutdown.child_token(),
+                            &conn_tracker,
+                        );
+                    }
+                }
+            }
+            heartbeat_task
+                .await
+                .log_debug_if_err("data_plane.heartbeat_task_join");
+            conn_tracker.close();
+            drop(tokio::time::timeout(Duration::from_secs(2), conn_tracker.wait()).await);
+            #[cfg(unix)]
+            fs::remove_file(&sock_for_cleanup).log_trace_if_err("data_plane.rm_socket_on_shutdown");
+        });
 
-#[cfg(not(unix))]
-pub async fn start_local_loro_data_plane_server(
-    _data_dir: &Path,
-    _namespace: &str,
-    _token: String,
-    _sync_port: Arc<dyn DataPlaneSyncPort>,
-    _shutdown: CancellationToken,
-) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
-    Err(PortError::new(
-        PortErrorKind::Unavailable,
-        "local Loro data-plane server currently requires Unix domain sockets",
-    ))
-}
-
-#[cfg(not(unix))]
-pub async fn start_local_loro_data_plane_server_with_machine(
-    _data_dir: &Path,
-    _namespace: &str,
-    _token: String,
-    _sync_port: Arc<dyn DataPlaneSyncPort>,
-    _local_machine: Option<LocalMachineDataPlaneConfig>,
-    _shutdown: CancellationToken,
-) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
-    Err(PortError::new(
-        PortErrorKind::Unavailable,
-        "local Loro data-plane server currently requires Unix domain sockets",
-    ))
-}
-
-#[cfg(not(unix))]
-pub async fn start_local_loro_data_plane_server_with_broadcaster(
-    _data_dir: &Path,
-    _namespace: &str,
-    _token: String,
-    _sync_port: Arc<dyn DataPlaneSyncPort>,
-    _local_machine: Option<LocalMachineDataPlaneConfig>,
-    _shutdown: CancellationToken,
-) -> PortResult<(PathBuf, DataPlaneBroadcaster, tokio::task::JoinHandle<()>)> {
-    Err(PortError::new(
-        PortErrorKind::Unavailable,
-        "local Loro data-plane server currently requires Unix domain sockets",
-    ))
+        Ok((socket_path, broadcaster, handle))
+    }
 }
 
 #[cfg(test)]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "../tests/support/data_plane_tests.rs"]
 mod remote_catalog_tests;

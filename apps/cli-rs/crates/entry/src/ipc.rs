@@ -4,12 +4,13 @@ use crate::acp_ipc::{
     format_acp_capabilities_refresh_response,
 };
 pub use crate::daemon_lifecycle::{DEFAULT_DAEMON_SHUTDOWN_BUDGET, LocalDaemonOptions};
-#[cfg(unix)]
 use crate::daemon_lifecycle::{
     DaemonCleanupState, EntryTaskScope, run_http_servers_with_bounded_shutdown,
     spawn_parent_stdin_eof_watcher,
 };
+#[cfg(unix)]
 pub(crate) use crate::socket_paths::ensure_private_dir_entry;
+#[cfg(unix)]
 use crate::socket_paths::{
     MAX_UNIX_SOCKET_PATH_BYTES, path_byte_len, resolve_private_short_socket_dir,
 };
@@ -34,7 +35,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -48,7 +51,6 @@ pub const IPC_TOKEN_HEADER: &str = "x-lody-local-token";
 pub const LOCAL_CONTROL_HEADER: &str = "x-lody-local-control";
 const REMOTE_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-#[cfg(unix)]
 fn is_transient_catalog_error(err: &PortError) -> bool {
     err.disposition.is_retryable()
         || matches!(
@@ -57,7 +59,6 @@ fn is_transient_catalog_error(err: &PortError) -> bool {
         )
 }
 
-#[cfg(unix)]
 fn credential_user_id(data_dir: &Path) -> Option<String> {
     fs::read_to_string(data_dir.join("credentials.json"))
         .ok()
@@ -72,7 +73,6 @@ fn credential_user_id(data_dir: &Path) -> Option<String> {
         })
 }
 
-#[cfg(unix)]
 fn cached_or_credential_user_id(data_dir: &Path) -> Option<String> {
     credential_user_id(data_dir).or_else(|| {
         crate::data_plane::read_cached_remote_workspace_catalog(
@@ -83,7 +83,6 @@ fn cached_or_credential_user_id(data_dir: &Path) -> Option<String> {
     })
 }
 
-#[cfg(unix)]
 struct RemoteCatalogRefreshContext {
     bridge: Arc<dyn RemoteSyncBridge>,
     data_dir: PathBuf,
@@ -93,7 +92,6 @@ struct RemoteCatalogRefreshContext {
     service: Arc<dyn ApplicationService>,
 }
 
-#[cfg(unix)]
 fn spawn_remote_catalog_refresh(
     context: RemoteCatalogRefreshContext,
     cancel: CancellationToken,
@@ -185,12 +183,12 @@ impl DaemonRunMetadata {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
     if let Some(parent) = dest.parent() {
+        #[cfg(unix)]
         ensure_private_dir_entry(parent)?;
+        #[cfg(not(unix))]
+        fs::create_dir_all(parent)?;
     }
     let pid = std::process::id();
     let file_name = dest
@@ -201,16 +199,21 @@ pub(crate) fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result
     if fs::symlink_metadata(&tmp_path).is_ok() {
         fs::remove_file(&tmp_path)?;
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    if let Err(err) = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)))
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    #[cfg(unix)]
+    let write_res = write_res.and_then(|()| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+    });
+    if let Err(err) = write_res {
         drop(file);
         fs::remove_file(&tmp_path).log_trace_if_err("ipc.cleanup_failed_private_tmp");
         return Err(err);
@@ -220,12 +223,10 @@ pub(crate) fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result
     Ok(())
 }
 
+#[cfg(unix)]
 fn resolve_socket_paths(data_dir: &Path, home_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let run_dir = data_dir.join("run");
-    #[cfg(unix)]
     ensure_private_dir_entry(&run_dir)?;
-    #[cfg(not(unix))]
-    fs::create_dir_all(&run_dir)?;
 
     let probe = run_dir.join("p.sock");
     let control = run_dir.join("c.sock");
@@ -1538,7 +1539,6 @@ fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     hex::encode(&digest[..16])
 }
 
-#[cfg(unix)]
 fn resolve_host_os_name() -> String {
     match std::env::consts::OS {
         "macos" => "darwin".to_string(),
@@ -1547,7 +1547,6 @@ fn resolve_host_os_name() -> String {
     }
 }
 
-#[cfg(unix)]
 fn is_usable_hostname(candidate: &str) -> bool {
     let trimmed = candidate.trim();
     if trimmed.is_empty() {
@@ -1562,7 +1561,6 @@ fn is_usable_hostname(candidate: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
 fn resolve_local_machine_name(fallback: &str) -> String {
     if let Ok(output) = std::process::Command::new("hostname").output()
         && output.status.success()
@@ -1588,7 +1586,6 @@ fn resolve_local_machine_name(fallback: &str) -> String {
     fallback.to_string()
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn read_local_machine_data_plane_config(
     catalog_path: &Path,
@@ -1672,7 +1669,6 @@ fn read_local_machine_data_plane_config(
     }
 }
 
-#[cfg(unix)]
 pub async fn serve_local_daemon(
     data_dir: &Path,
     home_dir: &Path,
@@ -1694,7 +1690,6 @@ pub async fn serve_local_daemon(
     .await
 }
 
-#[cfg(unix)]
 pub async fn serve_local_daemon_with_data_plane(
     data_dir: &Path,
     home_dir: &Path,
@@ -1717,17 +1712,14 @@ pub async fn serve_local_daemon_with_data_plane(
     .await
 }
 
-#[cfg(unix)]
 struct DaemonDataDirLock {
     release_tx: Option<std::sync::mpsc::Sender<()>>,
     holder: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(unix)]
 impl DaemonDataDirLock {
     fn acquire(data_dir: &Path) -> PortResult<Self> {
         use std::fs::OpenOptions;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
         fs::create_dir_all(data_dir).map_err(|e| {
             PortError::new(
@@ -1735,12 +1727,16 @@ impl DaemonDataDirLock {
                 format!("failed to create data_dir {}: {e}", data_dir.display()),
             )
         })?;
-        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                format!("failed to chmod 0700 {}: {e}", data_dir.display()),
-            )
-        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("failed to chmod 0700 {}: {e}", data_dir.display()),
+                )
+            })?;
+        }
 
         let lock_path = data_dir.join("app-server.lock");
         let path_owned = lock_path.clone();
@@ -1748,14 +1744,18 @@ impl DaemonDataDirLock {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
 
         let holder = std::thread::spawn(move || {
-            let file = match OpenOptions::new()
+            let mut open_opts = OpenOptions::new();
+            open_opts
                 .create(true)
                 .read(true)
                 .write(true)
-                .truncate(false)
-                .mode(0o600)
-                .open(&path_owned)
+                .truncate(false);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                open_opts.mode(0o600);
+            }
+            let file = match open_opts.open(&path_owned) {
                 Ok(f) => f,
                 Err(e) => {
                     if let Err(send_err) = ready_tx.send(Err(e.to_string())) {
@@ -1819,7 +1819,6 @@ impl DaemonDataDirLock {
     }
 }
 
-#[cfg(unix)]
 impl Drop for DaemonDataDirLock {
     fn drop(&mut self) {
         drop(self.release_tx.take());
@@ -1877,7 +1876,6 @@ impl axum::serve::Listener for PeerCredUnixListener {
     }
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_local_daemon_with_remote_sync(
     data_dir: &Path,
@@ -1903,7 +1901,6 @@ pub async fn serve_local_daemon_with_remote_sync(
     .await
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_local_daemon_with_options(
     data_dir: &Path,
@@ -1962,7 +1959,6 @@ pub async fn serve_local_daemon_with_options(
     res
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn serve_local_daemon_inner(
     data_dir: &Path,
@@ -1978,9 +1974,6 @@ async fn serve_local_daemon_inner(
     entry_scope: &EntryTaskScope,
     cleanup: &mut DaemonCleanupState,
 ) -> PortResult<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use tokio::net::UnixListener;
-
     let host_caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(my_pid),
         account_id: None,
@@ -1997,56 +1990,115 @@ async fn serve_local_daemon_inner(
     };
     cleanup.machine_id = Some(machine_id.clone());
 
-    let (probe_path, control_path) = resolve_socket_paths(data_dir, home_dir)
-        .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
-    fs::remove_file(&probe_path).log_trace_if_err("ipc.rm_probe");
-    fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control");
+    #[cfg(unix)]
+    let (probe_path, control_path, probe_http_listener, control_http_listener) = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use tokio::net::UnixListener;
 
-    let probe_listener = UnixListener::bind(&probe_path)
-        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind probe UDS", e))?;
-    cleanup.probe_path = Some(probe_path.clone());
-    fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!(
-                "failed to enforce 0600 permissions on {}",
-                probe_path.display()
-            ),
-            e,
-        )
-    })?;
-    let probe_owner_uid = fs::metadata(&probe_path)
-        .map_err(|e| {
+        let (probe_path, control_path) = resolve_socket_paths(data_dir, home_dir)
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
+        fs::remove_file(&probe_path).log_trace_if_err("ipc.rm_probe");
+        fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control");
+
+        let probe_listener = UnixListener::bind(&probe_path)
+            .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind probe UDS", e))?;
+        cleanup.probe_path = Some(probe_path.clone());
+        fs::set_permissions(&probe_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Unavailable,
-                format!("failed to stat bound UDS {}", probe_path.display()),
+                format!(
+                    "failed to enforce 0600 permissions on {}",
+                    probe_path.display()
+                ),
                 e,
             )
-        })?
-        .uid();
+        })?;
+        let probe_owner_uid = fs::metadata(&probe_path)
+            .map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    format!("failed to stat bound UDS {}", probe_path.display()),
+                    e,
+                )
+            })?
+            .uid();
 
-    let control_listener = UnixListener::bind(&control_path)
-        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind control UDS", e))?;
-    cleanup.control_path = Some(control_path.clone());
-    fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!(
-                "failed to enforce 0600 permissions on {}",
-                control_path.display()
-            ),
-            e,
-        )
-    })?;
-    let control_owner_uid = fs::metadata(&control_path)
-        .map_err(|e| {
+        let control_listener = UnixListener::bind(&control_path).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "bind control UDS", e)
+        })?;
+        cleanup.control_path = Some(control_path.clone());
+        fs::set_permissions(&control_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Unavailable,
-                format!("failed to stat bound UDS {}", control_path.display()),
+                format!(
+                    "failed to enforce 0600 permissions on {}",
+                    control_path.display()
+                ),
                 e,
             )
-        })?
-        .uid();
+        })?;
+        let control_owner_uid = fs::metadata(&control_path)
+            .map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    format!("failed to stat bound UDS {}", control_path.display()),
+                    e,
+                )
+            })?
+            .uid();
+
+        (
+            probe_path,
+            control_path,
+            PeerCredUnixListener {
+                inner: probe_listener,
+                owner_uid: probe_owner_uid,
+            },
+            PeerCredUnixListener {
+                inner: control_listener,
+                owner_uid: control_owner_uid,
+            },
+        )
+    };
+
+    #[cfg(windows)]
+    let (probe_path, control_path, probe_http_listener, control_http_listener) = {
+        let pipe_suffix = service.ids().next_secret_hex();
+        let probe_pipe = format!(r"\\.\pipe\{namespace}-probe-{pipe_suffix}");
+        let control_pipe = format!(r"\\.\pipe\{namespace}-control-{pipe_suffix}");
+        let probe_path = PathBuf::from(&probe_pipe);
+        let control_path = PathBuf::from(&control_pipe);
+        let probe_listener =
+            crate::named_pipe::NamedPipeListener::bind(&probe_pipe).map_err(|e| {
+                PortError::from_source(PortErrorKind::Unavailable, "bind probe named pipe", e)
+            })?;
+        cleanup.probe_path = Some(probe_path.clone());
+        let control_listener =
+            crate::named_pipe::NamedPipeListener::bind(&control_pipe).map_err(|e| {
+                PortError::from_source(PortErrorKind::Unavailable, "bind control named pipe", e)
+            })?;
+        cleanup.control_path = Some(control_path.clone());
+        (probe_path, control_path, probe_listener, control_listener)
+    };
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        drop((
+            home_dir,
+            namespace,
+            version,
+            enable_mcp_http,
+            data_plane,
+            remote_sync,
+            http_grace,
+            entry_scope,
+            cleanup,
+        ));
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "local daemon server is unsupported on this platform",
+        ));
+    }
 
     let token = service.ids().next_secret_hex();
 
@@ -2385,47 +2437,48 @@ async fn serve_local_daemon_inner(
     let signal_cancel = entry_scope.cancel.clone();
 
     drop(entry_scope.tracker.spawn(async move {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = signal_cancel.cancelled() => {}
-            _ = tokio::signal::ctrl_c() => {
-                lody_telemetry::tracing::info!("received SIGINT; shutting down daemon");
-                signal_shutdown.cancel();
-            }
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
+        #[cfg(unix)]
+        {
+            let mut sigterm =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            tokio::select! {
+                _ = signal_cancel.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    lody_telemetry::tracing::info!("received SIGINT; shutting down daemon");
+                    signal_shutdown.cancel();
                 }
-            } => {
-                lody_telemetry::tracing::info!("received SIGTERM; shutting down daemon");
-                signal_shutdown.cancel();
+                _ = async {
+                    if let Some(ref mut s) = sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    lody_telemetry::tracing::info!("received SIGTERM; shutting down daemon");
+                    signal_shutdown.cancel();
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = signal_cancel.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {
+                    lody_telemetry::tracing::info!("received Ctrl-C; shutting down daemon");
+                    signal_shutdown.cancel();
+                }
             }
         }
     }));
 
-    let probe_srv = axum::serve(
-        PeerCredUnixListener {
-            inner: probe_listener,
-            owner_uid: probe_owner_uid,
-        },
-        probe_app,
-    )
-    .with_graceful_shutdown(async move {
-        probe_shutdown.cancelled().await;
-    });
-    let control_srv = axum::serve(
-        PeerCredUnixListener {
-            inner: control_listener,
-            owner_uid: control_owner_uid,
-        },
-        control_app,
-    )
-    .with_graceful_shutdown(async move {
-        control_shutdown.cancelled().await;
-    });
+    let probe_srv =
+        axum::serve(probe_http_listener, probe_app).with_graceful_shutdown(async move {
+            probe_shutdown.cancelled().await;
+        });
+    let control_srv =
+        axum::serve(control_http_listener, control_app).with_graceful_shutdown(async move {
+            control_shutdown.cancelled().await;
+        });
 
     run_http_servers_with_bounded_shutdown(
         async move { probe_srv.await },
@@ -2437,7 +2490,6 @@ async fn serve_local_daemon_inner(
     Ok(())
 }
 
-#[cfg(unix)]
 fn build_control_router(shared: Arc<ServerState>) -> Router {
     Router::new()
         .route("/daemon-shutdown", post(handle_daemon_shutdown))
@@ -2471,89 +2523,58 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
         .with_state(shared)
 }
 
-#[cfg(not(unix))]
-pub async fn serve_local_daemon(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-) -> PortResult<()> {
-    serve_local_daemon_with_data_plane(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        None,
-    )
-    .await
+fn build_local_http_request(
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(String, String)],
+    body: Option<&Value>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let payload = match body {
+        Some(v) => serde_json::to_vec(v)?,
+        None => Vec::new(),
+    };
+
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{LOCAL_CONTROL_HEADER}: 1\r\n"
+    );
+    if let Some(tok) = token {
+        req.push_str(&format!("{IPC_TOKEN_HEADER}: {tok}\r\n"));
+    }
+    for (hk, hv) in extra_headers {
+        req.push_str(&format!("{hk}: {hv}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+
+    Ok((req.into_bytes(), payload))
 }
 
-#[cfg(not(unix))]
-pub async fn serve_local_daemon_with_data_plane(
-    _data_dir: &Path,
-    _home_dir: &Path,
-    _namespace: &str,
-    _version: &str,
-    _enable_mcp_http: bool,
-    _service: Arc<dyn ApplicationService>,
-    _data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-) -> PortResult<()> {
-    Err(PortError::new(
-        PortErrorKind::Unavailable,
-        "local daemon server currently requires Unix domain sockets",
-    ))
+fn parse_http_status_line(status_line: &str) -> u16 {
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500)
 }
 
-#[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_local_daemon_with_remote_sync(
-    data_dir: &Path,
-    home_dir: &Path,
-    namespace: &str,
-    version: &str,
-    enable_mcp_http: bool,
-    service: Arc<dyn ApplicationService>,
-    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
-) -> PortResult<()> {
-    serve_local_daemon_with_options(
-        data_dir,
-        home_dir,
-        namespace,
-        version,
-        enable_mcp_http,
-        service,
-        data_plane,
-        remote_sync,
-        LocalDaemonOptions::default(),
-    )
-    .await
+fn apply_http_header_line(trimmed: &str, chunked: &mut bool, content_len: &mut Option<usize>) {
+    if let Some((k, v)) = trimmed.split_once(':') {
+        if k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.to_ascii_lowercase().contains("chunked")
+        {
+            *chunked = true;
+        } else if k.trim().eq_ignore_ascii_case("content-length") {
+            *content_len = v.trim().parse::<usize>().ok();
+        }
+    }
 }
 
-#[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)]
-pub async fn serve_local_daemon_with_options(
-    _data_dir: &Path,
-    _home_dir: &Path,
-    _namespace: &str,
-    _version: &str,
-    _enable_mcp_http: bool,
-    _service: Arc<dyn ApplicationService>,
-    _data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
-    _remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
-    _options: LocalDaemonOptions,
-) -> PortResult<()> {
-    Err(PortError::new(
-        PortErrorKind::Unavailable,
-        "local daemon server currently requires Unix domain sockets",
-    ))
-}
-
-#[cfg(unix)]
 pub fn send_unix_http(
     socket_path: &Path,
     method: &str,
@@ -2579,29 +2600,8 @@ pub fn send_unix_http_with_headers(
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
-    let payload = match body {
-        Some(v) => serde_json::to_vec(v)?,
-        None => Vec::new(),
-    };
-
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{LOCAL_CONTROL_HEADER}: 1\r\n"
-    );
-    if let Some(tok) = token {
-        req.push_str(&format!("{IPC_TOKEN_HEADER}: {tok}\r\n"));
-    }
-    for (hk, hv) in extra_headers {
-        req.push_str(&format!("{hk}: {hv}\r\n"));
-    }
-    if body.is_some() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-
-    stream.write_all(req.as_bytes())?;
+    let (req_bytes, payload) = build_local_http_request(method, path, token, extra_headers, body)?;
+    stream.write_all(&req_bytes)?;
     if !payload.is_empty() {
         stream.write_all(&payload)?;
     }
@@ -2610,11 +2610,7 @@ pub fn send_unix_http_with_headers(
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(500);
+    let status = parse_http_status_line(&status_line);
 
     let mut chunked = false;
     let mut content_len: Option<usize> = None;
@@ -2625,15 +2621,7 @@ pub fn send_unix_http_with_headers(
         if trimmed.is_empty() {
             break;
         }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().ok();
-            }
-        }
+        apply_http_header_line(trimmed, &mut chunked, &mut content_len);
     }
 
     let bytes = if chunked {
@@ -2668,21 +2656,112 @@ pub fn send_unix_http_with_headers(
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-#[cfg(not(unix))]
-pub fn send_unix_http(
-    _socket_path: &Path,
-    _method: &str,
-    _path: &str,
-    _token: Option<&str>,
-    _body: Option<&Value>,
+#[cfg(windows)]
+async fn send_named_pipe_http_async(
+    pipe_name: String,
+    req_bytes: Vec<u8>,
+    payload: Vec<u8>,
 ) -> io::Result<(u16, String)> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "unix sockets unavailable",
-    ))
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let stream = crate::named_pipe::connect_named_pipe_client(&pipe_name).await?;
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    write_half.write_all(&req_bytes).await?;
+    if !payload.is_empty() {
+        write_half.write_all(&payload).await?;
+    }
+    write_half.flush().await?;
+
+    let mut reader = BufReader::new(read_half);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await?;
+    let status = parse_http_status_line(&status_line);
+
+    let mut chunked = false;
+    let mut content_len: Option<usize> = None;
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).await?;
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        apply_http_header_line(trimmed, &mut chunked, &mut content_len);
+    }
+
+    let bytes = if chunked {
+        let mut acc = Vec::new();
+        loop {
+            let mut sz_line = String::new();
+            reader.read_line(&mut sz_line).await?;
+            let hex = sz_line.trim().split(';').next().unwrap_or("0");
+            let n = usize::from_str_radix(hex, 16).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let mut buf = vec![0u8; n];
+            reader.read_exact(&mut buf).await?;
+            acc.extend_from_slice(&buf);
+            let mut crlf = [0u8; 2];
+            reader
+                .read_exact(&mut crlf)
+                .await
+                .log_trace_if_err("ipc.chunked_crlf");
+        }
+        acc
+    } else if let Some(n) = content_len {
+        let mut buf = vec![0u8; n];
+        reader.read_exact(&mut buf).await?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).await?;
+        buf
+    };
+
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn send_unix_http_with_headers(
+    socket_path: &Path,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra_headers: &[(String, String)],
+    body: Option<&Value>,
+) -> io::Result<(u16, String)> {
+    let pipe_name =
+        crate::named_pipe::normalize_pipe_name(&socket_path.to_string_lossy()).to_string();
+    let (req_bytes, payload) = build_local_http_request(method, path, token, extra_headers, body)?;
+
+    let run_op = move || -> io::Result<(u16, String)> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?;
+        rt.block_on(async move {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                send_named_pipe_http_async(pipe_name, req_bytes, payload),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "named pipe HTTP request timed out")
+            })?
+        })
+    };
+
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(run_op)
+            .join()
+            .map_err(|_| io::Error::other("named pipe HTTP worker thread panicked"))?
+    } else {
+        run_op()
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 pub fn send_unix_http_with_headers(
     _socket_path: &Path,
     _method: &str,
@@ -2693,7 +2772,7 @@ pub fn send_unix_http_with_headers(
 ) -> io::Result<(u16, String)> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "unix sockets unavailable",
+        "local IPC transport unavailable on this platform",
     ))
 }
 

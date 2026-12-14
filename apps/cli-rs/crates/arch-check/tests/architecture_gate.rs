@@ -274,12 +274,13 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "lody-ports",
             "lody-env",
             "lody-telemetry",
+            "lody-win-pipe-acl",
             "lody-wire",
         ]),
     );
     allowed_internal.insert(
         "lody-agent",
-        BTreeSet::from(["lody-ports", "lody-telemetry"]),
+        BTreeSet::from(["lody-ports", "lody-telemetry", "lody-win-pipe-acl"]),
     );
     for leaf in [
         "lody-sqlite",
@@ -388,7 +389,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                 || DAEMON_CRATES.contains(&dep.as_str())
                 || matches!(
                     dep.as_str(),
-                    "lody-win-pipe-acl" | "portable-pty" | "rquickjs" | "axum" | "native-tls"
+                    "portable-pty" | "rquickjs" | "axum" | "native-tls"
                 );
             if forbidden {
                 violations.push(format!(
