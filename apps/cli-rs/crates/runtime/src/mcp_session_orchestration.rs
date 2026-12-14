@@ -12,6 +12,8 @@ mod mcp_chat_recovery;
 mod mcp_operation_queries;
 #[path = "mcp_operation_reconcile.rs"]
 mod mcp_operation_reconcile;
+#[path = "mcp_session_role.rs"]
+mod mcp_session_role;
 use lody_app::{
     AppResponse, McpChatRequest, McpCreateRequest, McpOperationGetRequest, McpOrchestrationOutcome,
     McpStructuredError,
@@ -27,6 +29,10 @@ use lody_ports::{
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;
 pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
+use mcp_session_role::{
+    McpCreateCanonicalInput, build_mcp_session_create_canonical_command, compose_agent_turn_prompt,
+    resolve_mcp_session_create_role,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,12 +213,12 @@ fn validate_unsupported_create_fields(req: &McpCreateRequest) -> Result<(), McpS
             false,
         ));
     }
-    if non_empty_trimmed_owned(req.agent_role_id.as_deref()).is_some()
-        || non_empty_trimmed_owned(req.agent_role_machine_id.as_deref()).is_some()
+    if non_empty_trimmed_owned(req.agent_role_machine_id.as_deref()).is_some()
+        && non_empty_trimmed_owned(req.agent_role_id.as_deref()).is_none()
     {
         return Err(err_struct(
-            "UNSUPPORTED",
-            "agentRoleId/agentRoleMachineId are not supported; use agentConfigId",
+            "INVALID_INPUT",
+            "agentRoleMachineId requires agentRoleId",
             false,
         ));
     }
@@ -1011,12 +1017,34 @@ impl DaemonRuntime {
         }
 
         let local_machine_id = self.deps.machine_id.0.clone();
-        let target_machine_id = non_empty_trimmed_owned(req.machine_id.as_deref())
+        let resolved_role = match resolve_mcp_session_create_role(
+            self,
+            data_plane.as_ref(),
+            &req.workspace_id,
+            &requester_uid,
+            &local_machine_id,
+            &req,
+        )? {
+            Ok(role) => role,
+            Err(e) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: e },
+                ));
+            }
+        };
+
+        let target_machine_id = resolved_role
+            .as_ref()
+            .map(|r| r.target.machine_id.clone())
+            .or_else(|| non_empty_trimmed_owned(req.machine_id.as_deref()))
             .unwrap_or_else(|| local_machine_id.clone());
         let is_remote = target_machine_id != local_machine_id;
 
-        let Some(work_context_val) = req.work_context.as_ref() else {
-            return Ok(err_resp("INVALID_INPUT", "workContext is required", false));
+        let default_role_work_context = json!({ "kind": "chat" });
+        let work_context_val = match req.work_context.as_ref() {
+            Some(v) => v,
+            None if resolved_role.is_some() => &default_role_work_context,
+            None => return Ok(err_resp("INVALID_INPUT", "workContext is required", false)),
         };
         let Some(wc_obj) = work_context_val.as_object() else {
             return Ok(err_resp(
@@ -1114,14 +1142,59 @@ impl DaemonRuntime {
             None => None,
         };
 
-        let agent_cfg_selector = non_empty_trimmed_owned(req.agent_config_id.as_deref())
-            .or_else(|| invoking_meta.and_then(|m| m.agent_config_id.clone()));
-        let Some(agent_cfg_selector) = agent_cfg_selector else {
+        let agent_cfg_selector = if let Some(ref role) = resolved_role {
+            role.target.agent_config_id.clone()
+        } else if let Some(sel) = non_empty_trimmed_owned(req.agent_config_id.as_deref())
+            .or_else(|| invoking_meta.and_then(|m| m.agent_config_id.clone()))
+        {
+            sel
+        } else {
             return Ok(err_resp(
                 "INVALID_INPUT",
                 "agentConfigId is required when invoking session has no agentConfigId",
                 false,
             ));
+        };
+
+        // Manual run-config overrides are stripped when `agentRoleId` is supplied so the
+        // Role's frozen target runConfig remains authoritative.
+        let (
+            effective_mode_id,
+            effective_model_id,
+            effective_config_option_values,
+            effective_memory,
+        ) = if let Some(ref role) = resolved_role {
+            (
+                non_empty_trimmed_owned(
+                    role.target.run_config.get("modeId").and_then(Value::as_str),
+                ),
+                non_empty_trimmed_owned(
+                    role.target
+                        .run_config
+                        .get("modelId")
+                        .and_then(Value::as_str),
+                ),
+                role.target
+                    .run_config
+                    .get("configOptionValues")
+                    .and_then(Value::as_object)
+                    .filter(|m| !m.is_empty())
+                    .map(|m| Value::Object(m.clone())),
+                role.target
+                    .run_config
+                    .get("memory")
+                    .filter(|v| v.is_object())
+                    .cloned(),
+            )
+        } else {
+            (
+                non_empty_trimmed_owned(req.mode_id.as_deref()),
+                non_empty_trimmed_owned(req.model_id.as_deref()),
+                req.config_option_values
+                    .as_ref()
+                    .and_then(|cov| serde_json::to_value(cov).ok()),
+                None,
+            )
         };
 
         let mut deferred_retry_mismatch = false;
@@ -1160,25 +1233,26 @@ impl DaemonRuntime {
             ) else {
                 return Ok(reused_operation_error(&operation_id));
             };
-            let candidate_cmd = canonicalize_json(&json!({
-                "kind": "session_create",
-                "workspaceId": req.workspace_id.0,
-                "requesterSessionId": req.invoking_session_id.0,
-                "machineId": target_machine_id,
-                "prompt": prompt,
-                "workContext": work_context_val,
-                "agentConfigId": agent_cfg_selector,
-                "title": non_empty_trimmed_owned(req.title.as_deref()),
-                "standalone": standalone,
-                "parentConversationId": req.parent_conversation_id,
-                "useCurrentSessionAsParent": req.use_current_session_as_parent,
-                "deliveryMode": non_empty_trimmed_owned(req.delivery_mode.as_deref()),
-                "modeId": non_empty_trimmed_owned(req.mode_id.as_deref()),
-                "modelId": non_empty_trimmed_owned(req.model_id.as_deref()),
-                "configOptionValues": req.config_option_values,
-                "mcpServerIds": req.mcp_server_ids,
-                "deadlineSeconds": req.deadline_seconds,
-            }));
+            let candidate_cmd =
+                build_mcp_session_create_canonical_command(&McpCreateCanonicalInput {
+                    workspace_id: &req.workspace_id.0,
+                    invoking_session_id: &req.invoking_session_id.0,
+                    machine_id: &target_machine_id,
+                    prompt: &prompt,
+                    work_context: work_context_val,
+                    agent_config_id: &agent_cfg_selector,
+                    resolved_role: resolved_role.as_ref(),
+                    title: non_empty_trimmed_owned(req.title.as_deref()),
+                    standalone,
+                    parent_conversation_id: &req.parent_conversation_id,
+                    use_current_session_as_parent: req.use_current_session_as_parent,
+                    delivery_mode: non_empty_trimmed_owned(req.delivery_mode.as_deref()),
+                    mode_id: effective_mode_id.as_deref(),
+                    model_id: effective_model_id.as_deref(),
+                    config_option_values: &effective_config_option_values,
+                    mcp_server_ids: &req.mcp_server_ids,
+                    deadline_seconds: &req.deadline_seconds,
+                });
             if let Ok(candidate_json) = serde_json::to_string(&candidate_cmd) {
                 let candidate_fp = sha256_hex(&candidate_json);
                 if candidate_fp == existing_op.fingerprint {
@@ -1459,25 +1533,26 @@ impl DaemonRuntime {
             .unwrap_or("")
             .to_string();
 
-        let canonical_command = canonicalize_json(&json!({
-            "kind": "session_create",
-            "workspaceId": req.workspace_id.0,
-            "requesterSessionId": req.invoking_session_id.0,
-            "machineId": target_machine_id,
-            "prompt": prompt,
-            "workContext": work_context_val,
-            "agentConfigId": resolved_agent_config_id,
-            "title": non_empty_trimmed_owned(req.title.as_deref()),
-            "standalone": standalone,
-            "parentConversationId": req.parent_conversation_id,
-            "useCurrentSessionAsParent": req.use_current_session_as_parent,
-            "deliveryMode": non_empty_trimmed_owned(req.delivery_mode.as_deref()),
-            "modeId": non_empty_trimmed_owned(req.mode_id.as_deref()),
-            "modelId": non_empty_trimmed_owned(req.model_id.as_deref()),
-            "configOptionValues": req.config_option_values,
-            "mcpServerIds": mcp_server_ids,
-            "deadlineSeconds": req.deadline_seconds,
-        }));
+        let canonical_command =
+            build_mcp_session_create_canonical_command(&McpCreateCanonicalInput {
+                workspace_id: &req.workspace_id.0,
+                invoking_session_id: &req.invoking_session_id.0,
+                machine_id: &target_machine_id,
+                prompt: &prompt,
+                work_context: work_context_val,
+                agent_config_id: &resolved_agent_config_id,
+                resolved_role: resolved_role.as_ref(),
+                title: non_empty_trimmed_owned(req.title.as_deref()),
+                standalone,
+                parent_conversation_id: &req.parent_conversation_id,
+                use_current_session_as_parent: req.use_current_session_as_parent,
+                delivery_mode: non_empty_trimmed_owned(req.delivery_mode.as_deref()),
+                mode_id: effective_mode_id.as_deref(),
+                model_id: effective_model_id.as_deref(),
+                config_option_values: &effective_config_option_values,
+                mcp_server_ids: &mcp_server_ids,
+                deadline_seconds: &req.deadline_seconds,
+            });
         let canonical_command_json = serde_json::to_string(&canonical_command)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let fingerprint = sha256_hex(&canonical_command_json);
@@ -1661,30 +1736,51 @@ impl DaemonRuntime {
                 None => {}
             }
         }
-        if let Some(m) = non_empty_trimmed_owned(req.mode_id.as_deref()) {
+        if let Some(m) = effective_mode_id.as_deref() {
             meta_fields.insert("modeId".to_string(), json!(m));
         }
-        if let Some(m) = non_empty_trimmed_owned(req.model_id.as_deref()) {
+        if let Some(m) = effective_model_id.as_deref() {
             meta_fields.insert("modelId".to_string(), json!(m));
         }
+        if let Some(ref role) = resolved_role {
+            meta_fields.insert("agentRoleId".to_string(), json!(role.role_id));
+            meta_fields.insert("agentRoleRevision".to_string(), json!(role.revision));
+            meta_fields.insert("agentRoleSnapshot".to_string(), role.snapshot.clone());
+        }
+
+        let effective_prompt = compose_agent_turn_prompt(
+            agent_cfg.get("prompt").and_then(Value::as_str),
+            resolved_role
+                .as_ref()
+                .and_then(|r| r.prompt_prefix.as_deref()),
+            &prompt,
+        );
 
         let mut cfg_obj = serde_json::Map::new();
-        cfg_obj.insert("prompt".to_string(), json!(prompt));
+        cfg_obj.insert("prompt".to_string(), json!(effective_prompt));
         cfg_obj.insert("cliType".to_string(), json!(cli_type));
         cfg_obj.insert("agentType".to_string(), json!(agent_type));
         cfg_obj.insert("agentConfigId".to_string(), json!(resolved_agent_config_id));
         cfg_obj.insert("chainDepth".to_string(), json!(child_chain_depth));
-        if let Some(m) = non_empty_trimmed_owned(req.mode_id.as_deref()) {
+        if let Some(m) = effective_mode_id.as_deref() {
             cfg_obj.insert("modeId".to_string(), json!(m));
         }
-        if let Some(m) = non_empty_trimmed_owned(req.model_id.as_deref()) {
+        if let Some(m) = effective_model_id.as_deref() {
             cfg_obj.insert("modelId".to_string(), json!(m));
         }
-        if let Some(cov) = req.config_option_values {
-            cfg_obj.insert("configOptionValues".to_string(), json!(cov));
+        if let Some(cov) = effective_config_option_values {
+            cfg_obj.insert("configOptionValues".to_string(), cov);
+        }
+        if let Some(mem) = effective_memory {
+            cfg_obj.insert("memory".to_string(), mem);
         }
         if let Some(ids) = mcp_server_ids {
             cfg_obj.insert("mcpServerIds".to_string(), json!(ids));
+        }
+        if let Some(ref role) = resolved_role {
+            cfg_obj.insert("agentRoleId".to_string(), json!(role.role_id));
+            cfg_obj.insert("agentRoleRevision".to_string(), json!(role.revision));
+            cfg_obj.insert("agentRoleSnapshot".to_string(), role.snapshot.clone());
         }
 
         let author = build_delegated_author(

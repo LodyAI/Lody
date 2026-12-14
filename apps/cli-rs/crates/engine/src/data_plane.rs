@@ -283,6 +283,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpAuthenticationInteractions": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
+        "sessionAgentSwitch": 1,
     })
 }
 
@@ -1983,5 +1984,14 @@ mod tests {
             Some((5_000, 2))
         );
         let _ = room;
+    }
+
+    #[test]
+    fn machine_protocol_capabilities_advertise_session_agent_switch() {
+        let caps = default_machine_protocol_capabilities();
+        assert_eq!(
+            caps.get("sessionAgentSwitch").and_then(Value::as_i64),
+            Some(1)
+        );
     }
 }

@@ -2520,6 +2520,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "hex",
+ "http",
+ "hyper-util",
  "lody-core",
  "lody-ports",
  "lody-telemetry",

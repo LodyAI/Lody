@@ -2240,3 +2240,1203 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
 
     runtime.shutdown().await;
 }
+
+mod wave_b_controls {
+    use super::*;
+    use lody_app::{AppCommand, AppResponse, McpCreateRequest, McpOrchestrationOutcome};
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        AcceptOperationOutcome, AcceptOperationRequest, AcpBinaryProgress,
+        AcpCapabilityRefreshOutcome, AcpModeSummary, AcpModelSummary, AdmittedTurnInput,
+        DataPlanePushSink, InboxStorePort, OperationItemError, OperationItemStatus, OperationState,
+        StoredOperationRecord, SubmissionStage, format_iso_millis,
+    };
+
+    #[derive(Default)]
+    struct WaveBInbox {
+        inner: MemoryInbox,
+        ops: Mutex<BTreeMap<(String, String), StoredOperationRecord>>,
+    }
+
+    impl InboxStorePort for WaveBInbox {
+        fn store_name(&self) -> &'static str {
+            "wave-b-memory-inbox"
+        }
+        fn admit_turn(
+            &self,
+            input: &AdmittedTurnInput,
+        ) -> PortResult<lody_ports::AdmissionVerdict> {
+            self.inner.admit_turn(input)
+        }
+        fn claim_next_runnable(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            self.inner.claim_next_runnable(ws, sid)
+        }
+        fn update_submission_stage(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+            stage: SubmissionStage,
+        ) -> PortResult<()> {
+            self.inner.update_submission_stage(ws, sid, tid, stage)
+        }
+        fn is_input_ended(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<bool> {
+            self.inner.is_input_ended(ws, sid, tid)
+        }
+        fn input_presence(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+            self.inner.input_presence(ws, sid, tid)
+        }
+        fn set_inbox_paused(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            paused: bool,
+        ) -> PortResult<()> {
+            self.inner.set_inbox_paused(ws, sid, paused)
+        }
+        fn erase_workspace_inbox(&self, ws: &WorkspaceId) -> PortResult<()> {
+            self.inner.erase_workspace_inbox(ws)
+        }
+        fn accept_or_match_operation(
+            &self,
+            req: &AcceptOperationRequest,
+        ) -> PortResult<AcceptOperationOutcome> {
+            let mut ops = self.ops.lock().expect("ops");
+            let key = (req.requester_session_id.0.clone(), req.operation_id.clone());
+            if let Some(existing) = ops.get(&key) {
+                if existing.fingerprint == req.fingerprint && existing.kind == req.kind {
+                    return Ok(AcceptOperationOutcome::MatchedExisting(existing.clone()));
+                }
+                return Ok(AcceptOperationOutcome::ReusedConflict);
+            }
+            let rec = StoredOperationRecord {
+                workspace_id: req.workspace_id.0.clone(),
+                owner_machine_id: req.owner_machine_id.clone(),
+                requester_session_id: req.requester_session_id.0.clone(),
+                requester_user_id: req.requester_user_id.0.clone(),
+                operation_id: req.operation_id.clone(),
+                kind: req.kind,
+                fingerprint: req.fingerprint.clone(),
+                canonical_command_json: req.canonical_command_json.clone(),
+                frozen_config_json: req.frozen_config_json.clone(),
+                initiator_chain_depth: req.initiator_chain_depth,
+                created_at: format_iso_millis(req.created_at_ms),
+                deadline_at: format_iso_millis(req.deadline_at_ms),
+                state: OperationState::Active,
+                items: req.initial_items.clone(),
+                completion_json: None,
+                finished_at: None,
+            };
+            ops.insert(key, rec.clone());
+            Ok(AcceptOperationOutcome::Created(rec))
+        }
+        fn get_operation_for_requester(
+            &self,
+            requester_session_id: &str,
+            operation_id: &str,
+        ) -> PortResult<Option<StoredOperationRecord>> {
+            Ok(self
+                .ops
+                .lock()
+                .expect("ops")
+                .get(&(requester_session_id.to_string(), operation_id.to_string()))
+                .cloned())
+        }
+        fn update_operation_item_target(
+            &self,
+            requester_session_id: &str,
+            operation_id: &str,
+            item_index: u32,
+            target_session_id: Option<&str>,
+            user_turn_id: Option<&str>,
+            input_durable: bool,
+            _now_ms: i64,
+        ) -> PortResult<Option<StoredOperationRecord>> {
+            let mut ops = self.ops.lock().expect("ops");
+            let Some(op) =
+                ops.get_mut(&(requester_session_id.to_string(), operation_id.to_string()))
+            else {
+                return Ok(None);
+            };
+            if op.state == OperationState::Active
+                && let Some(item) = op.items.get_mut(item_index as usize)
+            {
+                if let Some(sid) = target_session_id {
+                    item.target_session_id = Some(sid.to_string());
+                }
+                if let Some(tid) = user_turn_id {
+                    item.user_turn_id = Some(tid.to_string());
+                }
+                item.input_durable = input_durable;
+            }
+            Ok(Some(op.clone()))
+        }
+        fn settle_operation_direct(
+            &self,
+            requester_session_id: &str,
+            operation_id: &str,
+            status: OperationItemStatus,
+            target_session_id: Option<&str>,
+            user_turn_id: Option<&str>,
+            assistant_turn_id: Option<&str>,
+            output_text: Option<&str>,
+            error: Option<&OperationItemError>,
+            standalone: bool,
+            _skip_receipt: bool,
+            now_ms: i64,
+        ) -> PortResult<Option<StoredOperationRecord>> {
+            let mut ops = self.ops.lock().expect("ops");
+            let Some(op) =
+                ops.get_mut(&(requester_session_id.to_string(), operation_id.to_string()))
+            else {
+                return Ok(None);
+            };
+            if op.state != OperationState::Finished {
+                if let Some(item) = op.items.first_mut() {
+                    item.status = status;
+                    item.standalone = standalone;
+                    if let Some(sid) = target_session_id {
+                        item.target_session_id = Some(sid.to_string());
+                    }
+                    if let Some(tid) = user_turn_id {
+                        item.user_turn_id = Some(tid.to_string());
+                    }
+                    item.assistant_turn_id = assistant_turn_id.map(ToOwned::to_owned);
+                    item.output_text = output_text.map(ToOwned::to_owned);
+                    item.error = error.cloned();
+                    item.input_durable = true;
+                }
+                op.state = OperationState::Finished;
+                op.finished_at = Some(format_iso_millis(now_ms));
+            }
+            Ok(Some(op.clone()))
+        }
+    }
+
+    #[derive(Default)]
+    struct WaveBAcpState {
+        seq: AtomicUsize,
+        probe_count: AtomicUsize,
+        launches: Mutex<Vec<(String, PathBuf, Option<String>)>>,
+        prompts: Mutex<Vec<(String, String)>>,
+        terminated: Mutex<Vec<String>>,
+        sinks_by_id: Mutex<BTreeMap<String, Arc<dyn AcpEventSink>>>,
+        prompt_notify: WatchSignal,
+    }
+
+    struct WaveBAcpSession {
+        acp_session_id: String,
+        state: Arc<WaveBAcpState>,
+        sink: Arc<dyn AcpEventSink>,
+    }
+
+    impl AcpSessionPort for WaveBAcpSession {
+        fn acp_session_id(&self) -> &str {
+            &self.acp_session_id
+        }
+        fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+            self.state
+                .prompts
+                .lock()
+                .expect("prompts")
+                .push((self.acp_session_id.clone(), prompt.to_string()));
+            self.state.prompt_notify.signal();
+            Ok(())
+        }
+        fn steer(&self, _prompt: &str) -> PortResult<lody_ports::SteerVerdict> {
+            Err(PortError::capability_unavailable("steer"))
+        }
+        fn reply_permission(&self, _decision: &lody_ports::PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "cancelled".to_string(),
+            });
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            self.state
+                .terminated
+                .lock()
+                .expect("terminated")
+                .push(self.acp_session_id.clone());
+            self.sink.on_acp_event(AcpInboundEvent::ProcessExited {
+                exit_code: Some(0),
+                prompt_was_in_flight: false,
+            });
+            Ok(())
+        }
+    }
+
+    struct WaveBAcpLauncher(Arc<WaveBAcpState>);
+    impl AcpLauncherPort for WaveBAcpLauncher {
+        fn max_concurrent_starts(&self) -> usize {
+            4
+        }
+        fn launch_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            sink: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let acp_sid = format!("acp-wave-b-{seq}");
+            self.0.launches.lock().expect("launches").push((
+                acp_sid.clone(),
+                spec.command.clone(),
+                spec.resume_session_id.clone(),
+            ));
+            self.0
+                .sinks_by_id
+                .lock()
+                .expect("sinks")
+                .insert(acp_sid.clone(), Arc::clone(&sink));
+            Ok(Box::new(WaveBAcpSession {
+                acp_session_id: acp_sid,
+                state: Arc::clone(&self.0),
+                sink,
+            }))
+        }
+    }
+
+    struct ProbeArtifacts {
+        state: Arc<WaveBAcpState>,
+        acknowledged_steer: bool,
+    }
+
+    impl ArtifactRegistryPort for ProbeArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &lody_ports::AgentConfigRecord,
+            cwd: &Path,
+            mcp_mounts: Vec<McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            let (command, args) = cfg.custom_acp.as_ref().map_or_else(
+                || {
+                    (
+                        PathBuf::from(format!("/bin/{}", cfg.agent_type)),
+                        Vec::new(),
+                    )
+                },
+                |spec| (spec.command.clone(), spec.args.clone()),
+            );
+            Ok(AcpSpawnSpec {
+                adapter_id: format!("{}:{}:{}", cfg.id, cfg.cli_type, cfg.agent_type),
+                command,
+                args,
+                env: cfg.env.clone(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts,
+                resume_session_id: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "stub"))
+        }
+        fn probe_acp_capabilities(
+            &self,
+            config: &lody_ports::AgentConfigRecord,
+            _read_model_options: bool,
+            _on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        ) -> PortResult<AcpCapabilityRefreshOutcome> {
+            self.state.probe_count.fetch_add(1, Ordering::SeqCst);
+            Ok(AcpCapabilityRefreshOutcome {
+                config_id: config.id.clone(),
+                cli_type: config.cli_type.clone(),
+                agent_type: config.agent_type.clone(),
+                success: true,
+                source_version: "custom-probe-1.0".to_string(),
+                modes: vec![AcpModeSummary {
+                    id: "default".to_string(),
+                    name: "Default".to_string(),
+                    description: None,
+                }],
+                models: vec![AcpModelSummary {
+                    model_id: "model-x".to_string(),
+                    name: "Model X".to_string(),
+                    description: None,
+                }],
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                auth_required: false,
+                auth_methods: Vec::new(),
+                session_fork: true,
+                session_title: true,
+                acknowledged_steer: self.acknowledged_steer,
+                goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                error: None,
+            })
+        }
+    }
+
+    struct PushSignalSink(Arc<WatchSignal>);
+    impl DataPlanePushSink for PushSignalSink {
+        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {
+            self.0.signal();
+        }
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    fn flock_put_at(
+        hub: &LoroEngineHub,
+        ws: &WorkspaceId,
+        room: &DataPlaneRoom,
+        entries: &[(&[&str], Value)],
+        ts_ms: i64,
+    ) {
+        let mut flock =
+            flock::Flock::create(flock::FormatConfig::v1(), format!("peer-{ts_ms}")).unwrap();
+        for (path, val) in entries {
+            let key = path.iter().map(|s| json!(*s)).collect::<Vec<_>>();
+            flock.put(key, val.clone(), Some(ts_ms)).unwrap();
+        }
+        let bundle = serde_json::to_value(flock.export_json(None, None, None)).unwrap();
+        hub.import_room_delta(ws, room, DataPlaneDelta::FlockJson { bundle })
+            .unwrap();
+    }
+
+    async fn wait_for_prompt_count(state: &WaveBAcpState, count: usize) -> (String, String) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx = state.prompt_notify.subscribe();
+            loop {
+                {
+                    let prompts = state.prompts.lock().expect("prompts");
+                    if prompts.len() >= count {
+                        return prompts[count - 1].clone();
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    panic!("prompt notify closed");
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for prompt")
+    }
+
+    fn finish_prompt(state: &WaveBAcpState, acp_sid: &str, reply: &str) {
+        let sink = state
+            .sinks_by_id
+            .lock()
+            .expect("sinks")
+            .get(acp_sid)
+            .cloned()
+            .expect("acp sink");
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: reply.to_string(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+    }
+
+    async fn wait_for_settled(
+        hub: &LoroEngineHub,
+        sig: &WatchSignal,
+        ws: &WorkspaceId,
+        sid: &str,
+        turn_id: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut rx = sig.subscribe();
+            loop {
+                if let Ok(Some(meta)) = hub.read_session_meta_entry(ws, sid)
+                    && meta.last_handled_user_msg_id.as_deref() == Some(turn_id)
+                {
+                    let fields = hub.read_session_meta_fields_map(ws, sid).ok().flatten();
+                    let is_idle = fields
+                        .and_then(|m| m.get("status").cloned())
+                        .and_then(|s| s.get("type").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .as_deref()
+                        == Some("idle");
+                    if is_idle {
+                        return;
+                    }
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for turn settlement");
+    }
+
+    fn build_wave_b_runtime(
+        temp: &Path,
+        mid: &MachineId,
+        acknowledged_steer: bool,
+    ) -> (
+        DaemonRuntime,
+        Arc<LoroEngineHub>,
+        Arc<WaveBAcpState>,
+        Arc<WatchSignal>,
+    ) {
+        let hub = LoroEngineHub::open_dir(temp.join("data"), mid.clone()).expect("open hub");
+        let acp_state = Arc::new(WaveBAcpState::default());
+        let push_sig = Arc::new(WatchSignal::default());
+        let engine = Arc::new(ConfigurableEngine::new(vec![]));
+        let runtime = DaemonRuntime::with_settling_timeout(
+            DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(StaticMachineIdentity(mid.clone())),
+                default_cwd: temp.to_path_buf(),
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+                storage_lease_mode: StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine,
+                history: Arc::new(MemoryHistory::default()),
+                inbox: Arc::new(WaveBInbox::default()),
+                projects: Arc::new(FixedProjects),
+                schedule_repo: Arc::new(UnavailableScheduleRepo),
+                schedule_ledger: Arc::new(UnavailableScheduleLedger),
+                automation_store: Arc::new(UnavailableAutomationStore),
+                automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+                pr_poller_store: Arc::new(UnavailablePrPollerStore),
+                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+                diff_store: Arc::new(RecordingDiff::default()),
+                artifacts: Arc::new(ProbeArtifacts {
+                    state: Arc::clone(&acp_state),
+                    acknowledged_steer,
+                }),
+                acp: Arc::new(WaveBAcpLauncher(Arc::clone(&acp_state))),
+                pty: Arc::new(lody_ports::UnavailablePtyPort),
+                worktree: Arc::new(RecordingWorktree::default()),
+                backend: None,
+                clock: Arc::new(SystemClock::new()),
+                ids: Arc::new(SystemIdGenerator::new()),
+            },
+            Duration::from_millis(50),
+        )
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+        .with_mcp_stdio_mount_builder(Arc::new(|_, _, _, _| None));
+        runtime.set_data_plane_push_sink(Arc::new(PushSignalSink(Arc::clone(&push_sig))));
+        (runtime, hub, acp_state, push_sig)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_acp_capabilities_writeback_on_session_start_populates_acknowledged_steer_false() {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("m-live-caps".to_string());
+        let ws = WorkspaceId("ws-live-caps".to_string());
+        let (runtime, hub, acp_state, push_sig) = build_wave_b_runtime(temp.path(), &mid, false);
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        flock_put_at(
+            &hub,
+            &ws,
+            &mf_room,
+            &[(
+                &["agentConfig", "cfg-queue-unprobed"],
+                json!({
+                    "id": "cfg-queue-unprobed",
+                    "machineId": mid.0,
+                    "name": "Queue Unprobed Custom",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "customAcp": { "command": "/opt/lody-test/queue-acp", "args": [] },
+                }),
+            )],
+            1_000,
+        );
+        assert_eq!(
+            hub.flock_get_value(&ws, &mf_room, &["acpCapability", "cfg-queue-unprobed"])
+                .unwrap(),
+            None
+        );
+
+        let sid = "s-live-caps-1";
+        let meta_fields = BTreeMap::from([
+            ("id".to_string(), json!(sid)),
+            ("machineId".to_string(), json!(mid.0)),
+            ("userId".to_string(), json!("u-owner")),
+            ("agentConfigId".to_string(), json!("cfg-queue-unprobed")),
+            ("cliType".to_string(), json!("custom")),
+            ("agentType".to_string(), json!("custom")),
+            ("isArchived".to_string(), json!(false)),
+            ("historyBackend".to_string(), json!("loro")),
+            ("latestUserMsgId".to_string(), json!("t1")),
+        ]);
+        hub.create_loro_session_meta(&ws, sid, &meta_fields)
+            .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t1".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "hold first turn".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "hold first turn",
+                    "agentConfigId": "cfg-queue-unprobed",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_1, _) = wait_for_prompt_count(&acp_state, 1).await;
+        // While Turn 1 is still active, Machine Flock must already contain live acpCapabilities
+        // with explicit `acknowledgedSteer: false` so queue interrupt_and_queue unlocks.
+        let cached = hub
+            .flock_get_value(&ws, &mf_room, &["acpCapability", "cfg-queue-unprobed"])
+            .unwrap()
+            .expect("live acpCapabilities must be written back on session startup");
+        assert_eq!(cached["acknowledgedSteer"], json!(false));
+        assert_eq!(cached["cacheVersion"], json!(14));
+        assert_eq!(cached["provenance"], json!("runtime"));
+        assert_eq!(cached["sessionFork"], json!(true));
+        assert_eq!(cached["sessionTitle"], json!(true));
+        assert_eq!(cached["goalActions"], json!(["approve", "reject"]));
+        assert_eq!(cached["modes"][0]["id"], json!("default"));
+        assert_eq!(cached["models"][0]["modelId"], json!("model-x"));
+        assert!(cached["fetchedAt"].as_u64().is_some_and(|v| v > 0));
+        assert_eq!(acp_state.probe_count.load(Ordering::SeqCst), 1);
+
+        finish_prompt(&acp_state, &acp_sid_1, "done 1");
+        wait_for_settled(&hub, &push_sig, &ws, sid, "t1").await;
+
+        // Turn 2 on a fresh session reusing the same agent config must reuse the fresh v14 cache.
+        let sid2 = "s-live-caps-2";
+        let mut meta2 = meta_fields.clone();
+        meta2.insert("id".to_string(), json!(sid2));
+        meta2.insert("latestUserMsgId".to_string(), json!("t2"));
+        hub.create_loro_session_meta(&ws, sid2, &meta2).unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid2,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t2".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "second session".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "second session",
+                    "agentConfigId": "cfg-queue-unprobed",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                }),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+        let (acp_sid_2, _) = wait_for_prompt_count(&acp_state, 2).await;
+        assert_eq!(
+            acp_state.probe_count.load(Ordering::SeqCst),
+            1,
+            "fresh v14 acpCapability cache must prevent redundant probes on subsequent starts"
+        );
+        finish_prompt(&acp_state, &acp_sid_2, "done 2");
+        wait_for_settled(&hub, &push_sig, &ws, sid2, "t2").await;
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn role_and_custom_prompt_freeze_across_edits_and_support_mcp_agent_role_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("m-role-custom".to_string());
+        let ws = WorkspaceId("ws-role-custom".to_string());
+        let (runtime, hub, acp_state, push_sig) = build_wave_b_runtime(temp.path(), &mid, true);
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: Some(1),
+            account_id: Some(UserId("u-owner".to_string())),
+        };
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        let wf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:wf:workspace", ws.0),
+        };
+        flock_put_at(
+            &hub,
+            &ws,
+            &mf_room,
+            &[
+                (
+                    &["agentConfig", "cfg-custom-a"],
+                    json!({
+                        "id": "cfg-custom-a",
+                        "machineId": mid.0,
+                        "name": "Custom Provider A",
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "prompt": "Provider A system v1",
+                        "customAcp": { "command": "/opt/lody-test/custom-a", "args": [] },
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-custom-b"],
+                    json!({
+                        "id": "cfg-custom-b",
+                        "machineId": mid.0,
+                        "name": "Custom Provider B",
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "prompt": "Alternate provider B prompt",
+                        "customAcp": { "command": "/opt/lody-test/custom-b", "args": [] },
+                    }),
+                ),
+            ],
+            1_000,
+        );
+        flock_put_at(
+            &hub,
+            &ws,
+            &wf_room,
+            &[
+                (
+                    &["machine", &mid.0],
+                    json!({ "id": mid.0, "name": "Local Mac", "ownerUserId": "u-owner" }),
+                ),
+                (
+                    &["machine", "m-other"],
+                    json!({ "id": "m-other", "name": "Remote Box", "ownerUserId": "u-owner" }),
+                ),
+                (
+                    &["agentRole", "role-reviewer"],
+                    json!({
+                        "id": "role-reviewer",
+                        "name": "Reviewer",
+                        "emoji": "🔍",
+                        "visibility": "workspace",
+                        "ownerUserId": "u-owner",
+                        "machineId": mid.0,
+                        "agentConfigId": "cfg-custom-a",
+                        "runConfig": { "modeId": "review", "modelId": "role-model-v1" },
+                        "promptPrefix": "Initial frozen role instruction",
+                        "revision": 1,
+                    }),
+                ),
+                (
+                    &["agentRole", "role-multi"],
+                    json!({
+                        "id": "role-multi",
+                        "name": "Multi Target",
+                        "visibility": "workspace",
+                        "ownerUserId": "u-owner",
+                        "machineId": mid.0,
+                        "agentConfigId": "cfg-custom-a",
+                        "runConfig": {},
+                        "additionalTargets": [{
+                            "machineId": "m-other",
+                            "agentConfigId": "cfg-custom-other",
+                            "runConfig": {},
+                        }],
+                        "revision": 1,
+                    }),
+                ),
+            ],
+            1_000,
+        );
+
+        // 1. Direct Loro session with inputBlocks + composed Role+customPrompt in inputConfig.prompt.
+        let sid_role = "s-role-frozen";
+        hub.create_loro_session_meta(
+            &ws,
+            sid_role,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid_role)),
+                ("machineId".to_string(), json!(mid.0)),
+                ("userId".to_string(), json!("u-owner")),
+                ("agentConfigId".to_string(), json!("cfg-custom-a")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("custom")),
+                ("agentRoleId".to_string(), json!("role-reviewer")),
+                ("agentRoleRevision".to_string(), json!(1)),
+                (
+                    "agentRoleSnapshot".to_string(),
+                    json!({ "id": "role-reviewer", "revision": 1, "name": "Reviewer", "emoji": "🔍" }),
+                ),
+                ("isArchived".to_string(), json!(false)),
+                ("historyBackend".to_string(), json!("loro")),
+                ("latestUserMsgId".to_string(), json!("t-role-1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid_role,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-role-1".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "Audit diff carefully".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "Provider A system v1\n\nInitial frozen role instruction\n\nAudit diff carefully",
+                    "inputBlocks": [{ "type": "text", "text": "Audit diff carefully" }],
+                    "agentConfigId": "cfg-custom-a",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "agentRoleId": "role-reviewer",
+                    "agentRoleRevision": 1,
+                    "agentRoleSnapshot": { "id": "role-reviewer", "revision": 1, "name": "Reviewer", "emoji": "🔍" },
+                }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_role, sent_role_prompt) = wait_for_prompt_count(&acp_state, 1).await;
+        assert_eq!(
+            sent_role_prompt,
+            "Provider A system v1\n\nInitial frozen role instruction\n\nAudit diff carefully"
+        );
+        let inv_before = runtime
+            .active_invocation_context(&caller, &ws, &SessionId(sid_role.to_string()))
+            .unwrap()
+            .expect("active invocation during role turn");
+        assert_eq!(
+            inv_before.input_config["agentRoleId"],
+            json!("role-reviewer")
+        );
+        assert_eq!(inv_before.input_config["agentRoleRevision"], json!(1));
+        assert_eq!(
+            inv_before.input_config["agentRoleSnapshot"]["name"],
+            json!("Reviewer")
+        );
+        assert_eq!(
+            inv_before.input_config["prompt"],
+            json!(
+                "Provider A system v1\n\nInitial frozen role instruction\n\nAudit diff carefully"
+            )
+        );
+
+        // Mutate both the Role promptPrefix and customProvider prompt while active session runs.
+        flock_put_at(
+            &hub,
+            &ws,
+            &wf_room,
+            &[(
+                &["agentRole", "role-reviewer"],
+                json!({
+                    "id": "role-reviewer",
+                    "name": "Reviewer",
+                    "emoji": "🔍",
+                    "visibility": "workspace",
+                    "ownerUserId": "u-owner",
+                    "machineId": mid.0,
+                    "agentConfigId": "cfg-custom-a",
+                    "runConfig": { "modeId": "review", "modelId": "role-model-v1" },
+                    "promptPrefix": "EDITED role instruction",
+                    "revision": 2,
+                }),
+            )],
+            2_000,
+        );
+        flock_put_at(
+            &hub,
+            &ws,
+            &mf_room,
+            &[(
+                &["agentConfig", "cfg-custom-a"],
+                json!({
+                    "id": "cfg-custom-a",
+                    "machineId": mid.0,
+                    "name": "Custom Provider A",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "prompt": "Provider A system EDITED v2",
+                    "customAcp": { "command": "/opt/lody-test/custom-a", "args": [] },
+                }),
+            )],
+            2_000,
+        );
+
+        let inv_after_edit = runtime
+            .active_invocation_context(&caller, &ws, &SessionId(sid_role.to_string()))
+            .unwrap()
+            .expect("frozen invocation remains intact across role edit");
+        assert_eq!(inv_after_edit.input_config["agentRoleRevision"], json!(1));
+        assert_eq!(
+            inv_after_edit.input_config["prompt"],
+            json!(
+                "Provider A system v1\n\nInitial frozen role instruction\n\nAudit diff carefully"
+            )
+        );
+        finish_prompt(&acp_state, &acp_sid_role, "role turn done");
+        wait_for_settled(&hub, &push_sig, &ws, sid_role, "t-role-1").await;
+
+        // 2. MCP lody_session_create: multi-machine Role requires agentRoleMachineId.
+        let multi_err = runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpSessionCreate {
+                    req: McpCreateRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId(sid_role.to_string()),
+                        operation_id: Some("op-role-multi".to_string()),
+                        prompt: Some("Need machine disambiguation".to_string()),
+                        resume: None,
+                        standalone: None,
+                        parent_conversation_id: None,
+                        use_current_session_as_parent: None,
+                        work_context: None,
+                        agent_config_id: None,
+                        agent_role_id: Some("role-multi".to_string()),
+                        agent_role_machine_id: None,
+                        title: None,
+                        machine_id: None,
+                        delivery_mode: None,
+                        mode_id: None,
+                        model_id: None,
+                        config_option_values: None,
+                        mcp_server_ids: None,
+                        deadline_seconds: None,
+                        attachments: None,
+                        items: None,
+                        defaults: None,
+                        wait: None,
+                        session_id: None,
+                        adapter_id: None,
+                        source_turn_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        match multi_err {
+            AppResponse::McpOrchestration(McpOrchestrationOutcome::Error { error }) => {
+                assert_eq!(error.code, "AGENT_ROLE_MACHINE_REQUIRED");
+            }
+            other => panic!("expected AGENT_ROLE_MACHINE_REQUIRED, got {other:?}"),
+        }
+
+        // 3. MCP lody_session_create with agentRoleId strips manual overrides, freezes v2 role,
+        //    and composes edited customPrompt + rolePromptPrefix + authored prompt.
+        let role_create_resp = runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpSessionCreate {
+                    req: McpCreateRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId(sid_role.to_string()),
+                        operation_id: Some("op-role-create-1".to_string()),
+                        prompt: Some("Check PR".to_string()),
+                        resume: None,
+                        standalone: None,
+                        parent_conversation_id: None,
+                        use_current_session_as_parent: None,
+                        work_context: None,
+                        agent_config_id: Some("cfg-custom-b".to_string()),
+                        agent_role_id: Some("role-reviewer".to_string()),
+                        agent_role_machine_id: None,
+                        title: None,
+                        machine_id: Some("m-other".to_string()),
+                        delivery_mode: None,
+                        mode_id: Some("manual-mode".to_string()),
+                        model_id: Some("manual-model".to_string()),
+                        config_option_values: None,
+                        mcp_server_ids: None,
+                        deadline_seconds: None,
+                        attachments: None,
+                        items: None,
+                        defaults: None,
+                        wait: None,
+                        session_id: None,
+                        adapter_id: None,
+                        source_turn_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let role_child_sid = match role_create_resp {
+            AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => {
+                payload["items"][0]["target"]["sessionId"]
+                    .as_str()
+                    .or_else(|| {
+                        payload["completion"]["value"]["items"][0]["target"]["sessionId"].as_str()
+                    })
+                    .unwrap_or_else(|| panic!("expected child sessionId in {payload}"))
+                    .to_string()
+            }
+            other => panic!("expected created role session json, got {other:?}"),
+        };
+        let (acp_sid_role_child, sent_child_prompt) = wait_for_prompt_count(&acp_state, 2).await;
+        assert_eq!(
+            sent_child_prompt,
+            "Provider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
+        );
+        let child_meta = hub
+            .read_session_meta_fields_map(&ws, &role_child_sid)
+            .unwrap()
+            .expect("child meta fields");
+        assert_eq!(
+            child_meta.get("agentConfigId"),
+            Some(&json!("cfg-custom-a"))
+        );
+        assert_eq!(child_meta.get("agentRoleId"), Some(&json!("role-reviewer")));
+        assert_eq!(child_meta.get("agentRoleRevision"), Some(&json!(2)));
+        assert_eq!(child_meta.get("modeId"), Some(&json!("review")));
+        assert_eq!(child_meta.get("modelId"), Some(&json!("role-model-v1")));
+        finish_prompt(&acp_state, &acp_sid_role_child, "child done");
+        wait_for_settled(
+            &hub,
+            &push_sig,
+            &ws,
+            &role_child_sid,
+            child_meta["latestUserMsgId"].as_str().unwrap(),
+        )
+        .await;
+
+        // 4. Separate sessions on cfg-custom-b keep alternateCustomPrompt isolated.
+        let b_resp = runtime
+            .execute_async(
+                &caller,
+                AppCommand::McpSessionCreate {
+                    req: McpCreateRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId(sid_role.to_string()),
+                        operation_id: Some("op-provider-b-1".to_string()),
+                        prompt: Some("Task B".to_string()),
+                        resume: None,
+                        standalone: Some(true),
+                        parent_conversation_id: None,
+                        use_current_session_as_parent: None,
+                        work_context: Some(json!({ "kind": "chat" })),
+                        agent_config_id: Some("cfg-custom-b".to_string()),
+                        agent_role_id: None,
+                        agent_role_machine_id: None,
+                        title: None,
+                        machine_id: None,
+                        delivery_mode: None,
+                        mode_id: None,
+                        model_id: None,
+                        config_option_values: None,
+                        mcp_server_ids: None,
+                        deadline_seconds: None,
+                        attachments: None,
+                        items: None,
+                        defaults: None,
+                        wait: None,
+                        session_id: None,
+                        adapter_id: None,
+                        source_turn_id: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let b_sid = match b_resp {
+            AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => {
+                payload["items"][0]["target"]["sessionId"]
+                    .as_str()
+                    .or_else(|| {
+                        payload["completion"]["value"]["items"][0]["target"]["sessionId"].as_str()
+                    })
+                    .unwrap_or_else(|| panic!("expected provider B sessionId in {payload}"))
+                    .to_string()
+            }
+            other => panic!("expected provider B session json, got {other:?}"),
+        };
+        let (acp_sid_b, sent_b_prompt) = wait_for_prompt_count(&acp_state, 3).await;
+        assert_eq!(sent_b_prompt, "Alternate provider B prompt\n\nTask B");
+        finish_prompt(&acp_state, &acp_sid_b, "b done");
+        let b_meta = hub
+            .read_session_meta_fields_map(&ws, &b_sid)
+            .unwrap()
+            .unwrap();
+        wait_for_settled(
+            &hub,
+            &push_sig,
+            &ws,
+            &b_sid,
+            b_meta["latestUserMsgId"].as_str().unwrap(),
+        )
+        .await;
+
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mid_session_custom_provider_switch_reclaims_old_acp_and_injects_handover() {
+        let temp = tempfile::tempdir().unwrap();
+        let mid = MachineId("m-custom-switch".to_string());
+        let ws = WorkspaceId("ws-custom-switch".to_string());
+        let (runtime, hub, acp_state, push_sig) = build_wave_b_runtime(temp.path(), &mid, true);
+
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        };
+        flock_put_at(
+            &hub,
+            &ws,
+            &mf_room,
+            &[
+                (
+                    &["agentConfig", "cfg-custom-1"],
+                    json!({
+                        "id": "cfg-custom-1",
+                        "machineId": mid.0,
+                        "name": "Custom One",
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "customAcp": { "command": "/opt/lody-test/acp-one", "args": [] },
+                    }),
+                ),
+                (
+                    &["agentConfig", "cfg-custom-2"],
+                    json!({
+                        "id": "cfg-custom-2",
+                        "machineId": mid.0,
+                        "name": "Custom Two",
+                        "cliType": "custom",
+                        "agentType": "custom",
+                        "customAcp": { "command": "/opt/lody-test/acp-two", "args": [] },
+                    }),
+                ),
+            ],
+            1_000,
+        );
+
+        let sid = "s-custom-switch";
+        hub.create_loro_session_meta(
+            &ws,
+            sid,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid)),
+                ("machineId".to_string(), json!(mid.0)),
+                ("userId".to_string(), json!("u-owner")),
+                ("agentConfigId".to_string(), json!("cfg-custom-1")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("custom")),
+                ("isArchived".to_string(), json!(false)),
+                ("historyBackend".to_string(), json!("loro")),
+                ("latestUserMsgId".to_string(), json!("t1")),
+            ]),
+        )
+        .unwrap();
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t1".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "Remember token ALPHA".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "Remember token ALPHA",
+                    "agentConfigId": "cfg-custom-1",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_1, _) = wait_for_prompt_count(&acp_state, 1).await;
+        finish_prompt(&acp_state, &acp_sid_1, "Noted ALPHA.");
+        wait_for_settled(&hub, &push_sig, &ws, sid, "t1").await;
+
+        // Mid-session switch to cfg-custom-2.
+        hub.mutate_loro_session_doc(
+            &ws,
+            sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t2".to_string(),
+                user_id: "u-owner".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "What token did I share?".to_string(),
+                items: None,
+                input_config: json!({
+                    "prompt": "What token did I share?",
+                    "agentConfigId": "cfg-custom-2",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                }),
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+            },
+        )
+        .unwrap();
+        hub.update_loro_session_meta_fields(
+            &ws,
+            sid,
+            &BTreeMap::from([("latestUserMsgId".to_string(), json!("t2"))]),
+        )
+        .unwrap();
+        runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+        let (acp_sid_2, switched_prompt) = wait_for_prompt_count(&acp_state, 2).await;
+        assert_ne!(acp_sid_2, acp_sid_1);
+        assert_eq!(
+            acp_state.terminated.lock().unwrap().as_slice(),
+            std::slice::from_ref(&acp_sid_1),
+            "old custom ACP process must be terminated on mid-session switch"
+        );
+        {
+            let launches = acp_state.launches.lock().unwrap();
+            assert_eq!(launches.len(), 2);
+            assert_eq!(launches[1].1, Path::new("/opt/lody-test/acp-two"));
+            assert_eq!(
+                launches[1].2, None,
+                "switch must not resume prior ACP session"
+            );
+        }
+        assert!(
+            switched_prompt.contains("=== Previous Conversation Context ===")
+                && switched_prompt.contains("Remember token ALPHA")
+                && switched_prompt.contains("Noted ALPHA.")
+                && switched_prompt.contains("What token did I share?"),
+            "switched turn must prepend sanitized handover replay, got: {switched_prompt}"
+        );
+        finish_prompt(&acp_state, &acp_sid_2, "ALPHA");
+        wait_for_settled(&hub, &push_sig, &ws, sid, "t2").await;
+
+        let meta_after = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
+        assert_eq!(meta_after.agent_config_id.as_deref(), Some("cfg-custom-2"));
+        let entries = hub.read_loro_session_history_entries(&ws, sid).unwrap();
+        assert!(
+            entries.iter().any(|e| {
+                e.get("id").and_then(Value::as_str) == Some("agent-switched:t2")
+                    && e.pointer("/items/0/name").and_then(Value::as_str) == Some("agent_switched")
+            }),
+            "agent switch must commit agent_switched notice, entries={entries:?}"
+        );
+        runtime.shutdown().await;
+    }
+}

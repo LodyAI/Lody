@@ -843,6 +843,7 @@ pub(super) struct ParsedRoleTarget {
 pub(super) struct ParsedAgentRole {
     pub(super) id: String,
     pub(super) name: String,
+    pub(super) emoji: String,
     pub(super) description: String,
     pub(super) visibility: String,
     pub(super) owner_user_id: String,
@@ -935,6 +936,13 @@ pub(super) fn parse_agent_role(fallback_id: &str, raw: &Value) -> Option<ParsedA
         .unwrap_or("")
         .to_string();
     let revision = obj.get("revision").and_then(Value::as_u64).unwrap_or(1);
+    let emoji = obj
+        .get("emoji")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("🪼")
+        .to_string();
     let prompt_prefix = obj
         .get("promptPrefix")
         .and_then(Value::as_str)
@@ -996,6 +1004,7 @@ pub(super) fn parse_agent_role(fallback_id: &str, raw: &Value) -> Option<ParsedA
     Some(ParsedAgentRole {
         id,
         name,
+        emoji,
         description,
         visibility,
         owner_user_id,
