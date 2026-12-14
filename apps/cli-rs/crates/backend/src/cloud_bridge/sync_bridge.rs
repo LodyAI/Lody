@@ -1,5 +1,5 @@
-use super::{CloudCoordinator, CloudSyncHandle};
-use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig, read_cloud_credentials};
+use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
+use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_blocking_for_data_dir};
 use crate::loro_streams::StreamsHttpClient;
@@ -59,21 +59,19 @@ impl CloudSyncBridge {
         })))
     }
 
-    fn resolve_current_session(&self, data_dir: &Path) -> Option<CloudSessionConfig> {
-        if let Some(profile) = &self.fixed_profile {
-            return CloudSessionConfig::resolve_from_profile(profile, &self.env, data_dir)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    self.env
-                        .is_cloud_platform
-                        .then(|| {
-                            read_cloud_credentials(data_dir).map(|c| self.cfg.with_credentials(c))
-                        })
-                        .flatten()
-                });
-        }
-        CloudSessionConfig::resolve(&self.env, data_dir)
+    fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
+        let expectation = self.cfg.binding_expectation(
+            self.fixed_profile.as_ref(),
+            self.cfg.credentials.user_id.as_deref(),
+            None,
+            BTreeSet::new(),
+        );
+        self.cfg.reload_bound_credentials(
+            data_dir,
+            Some(&self.env),
+            self.fixed_profile.as_ref(),
+            &expectation,
+        )
     }
 
     /// Returns the configured API/server origin for this sync bridge.
@@ -123,11 +121,29 @@ impl RemoteSyncBridge for CloudSyncBridge {
         data_dir: &Path,
         machine_id: &str,
     ) -> PortResult<Option<RemoteCatalogBootstrap>> {
-        let Some(cfg) = self.resolve_current_session(data_dir) else {
+        let Some(cfg) = self.resolve_current_session(data_dir)? else {
             return Ok(None);
         };
         match discover_cloud_catalog_blocking_for_data_dir(&cfg, data_dir, machine_id) {
             Ok(bootstrap) => {
+                if let Some(expected_user) = self
+                    .cfg
+                    .credentials
+                    .user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !bootstrap.user_id.trim().is_empty()
+                    && bootstrap.user_id.trim() != expected_user
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        format!(
+                            "discovered catalog account '{}' does not match bound account '{}'",
+                            bootstrap.user_id, expected_user
+                        ),
+                    ));
+                }
                 self.auth_revoked.store(false, Ordering::SeqCst);
                 Ok(Some(bootstrap))
             }
@@ -142,7 +158,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
 
     fn start(&self, ctx: RemoteSyncContext) -> PortResult<Arc<dyn RemoteSyncHandle>> {
         let cfg = self
-            .resolve_current_session(&self.data_dir)
+            .resolve_current_session(&self.data_dir)?
             .ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::Unavailable,
@@ -155,7 +171,11 @@ impl RemoteSyncBridge for CloudSyncBridge {
                 format!("cloud bridge requires tokio runtime: {e}"),
             )
         })?;
-        let convex = Arc::clone(&self.convex);
+        let convex = if cfg.credentials.token == self.cfg.credentials.token {
+            Arc::clone(&self.convex)
+        } else {
+            Arc::new(ConvexAsyncClient::new(cfg.clone())?)
+        };
         let streams = StreamsHttpClient::new(&cfg.network)?;
         let root_cancel = CancellationToken::new();
         let monitor = CloudMachineMonitor::new(
@@ -187,10 +207,17 @@ impl RemoteSyncBridge for CloudSyncBridge {
             Arc::clone(&convex),
             ctx.machine_id.clone(),
         )?);
+        let session = CloudSessionRuntime::new(
+            convex,
+            cfg,
+            Some(self.env.clone()),
+            self.fixed_profile.clone(),
+            self.data_dir.clone(),
+        );
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
-            convex,
+            session,
             streams,
             roost,
             monitor,
@@ -218,11 +245,8 @@ impl RemoteSyncBridge for CloudSyncBridge {
             boot_coord.bootstrap_all_workspaces().await;
         });
         let refresh_coord = Arc::clone(&coordinator);
-        let refresh_data_dir = self.data_dir.clone();
         rt.spawn(async move {
-            refresh_coord
-                .refresh_catalog_loop(cfg, refresh_data_dir)
-                .await;
+            refresh_coord.refresh_catalog_loop().await;
         });
         Ok(Arc::new(CloudSyncHandle {
             coordinator,

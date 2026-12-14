@@ -84,6 +84,14 @@ pub(super) fn published_agent_capabilities_for_setup(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentPollOutcome {
+    Ok,
+    RetryImmediate,
+    RetryBackoff,
+    StopForbidden,
+}
+
 impl CloudCoordinator {
     pub(super) fn published_agent_capabilities(&self) -> &'static [&'static str] {
         published_agent_capabilities_for_setup(self.ctx.provider_check.is_some())
@@ -297,16 +305,19 @@ impl CloudCoordinator {
         probes: &Arc<tokio::sync::Semaphore>,
         logins: &mut super::provider::Logins,
         receiver: &mut Receiver,
-    ) -> Option<()> {
+    ) -> AgentPollOutcome {
         let ws = &link.workspace_id;
         let mid = &self.ctx.machine_id;
-        let snap = link
-            .auth
-            .current_or_proactive_refresh(self.as_ref())
-            .await
-            .ok()?;
+        let snap = match link.auth.current_or_proactive_refresh(self.as_ref()).await {
+            Ok(snap) => snap,
+            Err(err) if err.kind == lody_ports::PortErrorKind::Forbidden => {
+                return AgentPollOutcome::StopForbidden;
+            }
+            Err(_) => return AgentPollOutcome::RetryBackoff,
+        };
         let stream = durable_stream_url(&snap.gateway_base_url, &format!("{ws}:rpc:req:{mid}"));
-        let client = self.convex.http_client();
+        let convex = self.current_convex();
+        let client = convex.http_client();
         let token = snap.token.expose_secret();
         let Receiver {
             offset,
@@ -315,30 +326,53 @@ impl CloudCoordinator {
             wake,
         } = receiver;
         if offset.is_none() {
-            let made = client
+            let Ok(made) = client
                 .put(&stream)
                 .bearer_auth(token)
                 .header("Content-Type", "application/json")
                 .header("Stream-TTL", "86400")
                 .send()
                 .await
-                .ok()?;
-            if !made.status().is_success() && made.status() != reqwest::StatusCode::CONFLICT {
-                return None;
+            else {
+                return AgentPollOutcome::RetryBackoff;
+            };
+            if made.status() == reqwest::StatusCode::FORBIDDEN {
+                return AgentPollOutcome::StopForbidden;
             }
+            if made.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return match link
+                    .auth
+                    .on_gateway_unauthorized(
+                        snap.generation,
+                        "agent rpc stream init 401",
+                        self.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(_) => AgentPollOutcome::RetryImmediate,
+                    Err(_) => AgentPollOutcome::RetryBackoff,
+                };
+            }
+            if !made.status().is_success() && made.status() != reqwest::StatusCode::CONFLICT {
+                return AgentPollOutcome::RetryBackoff;
+            }
+            link.auth.mark_auth_healthy(snap.generation);
             let sync = Arc::clone(&self.ctx.sync_port);
             let workspace = WorkspaceId(ws.clone());
             let caps = self.published_agent_capabilities();
-            tokio::task::spawn_blocking(move || {
-                sync.control_machine_agents_with_capabilities(
-                    &workspace,
-                    json!({"action":"list"}),
-                    caps,
-                )
-            })
-            .await
-            .ok()?
-            .ok()?;
+            if !matches!(
+                tokio::task::spawn_blocking(move || {
+                    sync.control_machine_agents_with_capabilities(
+                        &workspace,
+                        json!({"action":"list"}),
+                        caps,
+                    )
+                })
+                .await,
+                Ok(Ok(_))
+            ) {
+                return AgentPollOutcome::RetryBackoff;
+            }
             *offset = Some("-1".into());
             wake.notify_one();
             self.push_room_delta(ws, DataPlaneRoom::Meta).await;
@@ -350,62 +384,98 @@ impl CloudCoordinator {
             )
             .await;
         }
-        let mut res = client
+        let Some(cur_offset) = offset.as_deref() else {
+            return AgentPollOutcome::RetryBackoff;
+        };
+        let Ok(mut res) = client
             .get(format!(
                 "{stream}?offset={}&live=long-poll",
-                lody_ports::encode_uri_component(offset.as_deref()?)
+                lody_ports::encode_uri_component(cur_offset)
             ))
             .timeout(Duration::from_secs(65))
             .bearer_auth(token)
             .send()
             .await
-            .ok()?;
+        else {
+            return AgentPollOutcome::RetryBackoff;
+        };
+        if res.status() == reqwest::StatusCode::FORBIDDEN {
+            return AgentPollOutcome::StopForbidden;
+        }
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return match link
+                .auth
+                .on_gateway_unauthorized(snap.generation, "agent rpc poll 401", self.as_ref())
+                .await
+            {
+                Ok(_) => AgentPollOutcome::RetryImmediate,
+                Err(_) => AgentPollOutcome::RetryBackoff,
+            };
+        }
         if matches!(
             res.status(),
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
         ) {
             *offset = None;
-            return None;
+            return AgentPollOutcome::RetryBackoff;
         }
         if !res.status().is_success() {
-            return None;
+            return AgentPollOutcome::RetryBackoff;
         }
-        let next = res
+        link.auth.mark_auth_healthy(snap.generation);
+        let Some(next) = res
             .headers()
-            .get("Stream-Next-Offset")?
-            .to_str()
-            .ok()?
-            .to_string();
+            .get("Stream-Next-Offset")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned)
+        else {
+            return AgentPollOutcome::RetryBackoff;
+        };
         let mut body = Vec::new();
-        while let Some(chunk) = res.chunk().await.ok()? {
-            if body.len() + chunk.len() > 16 * 1024 * 1024 {
-                *offset = Some(next);
-                return None;
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > 16 * 1024 * 1024 {
+                        *offset = Some(next);
+                        return AgentPollOutcome::RetryBackoff;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return AgentPollOutcome::RetryBackoff,
             }
-            body.extend_from_slice(&chunk);
         }
         *offset = Some(next);
         if body.is_empty() {
-            return Some(());
+            return AgentPollOutcome::Ok;
         }
-        let requests: Vec<Value> = serde_json::from_slice(&body).ok()?;
+        let Ok(requests) = serde_json::from_slice::<Vec<Value>>(&body) else {
+            return AgentPollOutcome::RetryBackoff;
+        };
         seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         for req in requests {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
-                return None;
+                return AgentPollOutcome::RetryBackoff;
             }
             let Some(reply) =
                 response_target(&req, ws, mid, self.ctx.clock.now_epoch_ms().as_u64())
             else {
                 continue;
             };
-            let id = req["id"].as_str()?;
+            let Some(id) = req["id"].as_str() else {
+                return AgentPollOutcome::RetryBackoff;
+            };
             if id.is_empty() || seen.contains_key(id) {
                 continue;
             }
-            seen.insert(id.to_owned(), req["expiresAt"].as_u64()?);
-            let method = req["method"].as_str()?;
+            let Some(exp_at) = req["expiresAt"].as_u64() else {
+                return AgentPollOutcome::RetryBackoff;
+            };
+            seen.insert(id.to_owned(), exp_at);
+            let Some(method) = req["method"].as_str() else {
+                return AgentPollOutcome::RetryBackoff;
+            };
             if matches!(
                 method,
                 "machine/acp-authenticate"
@@ -418,7 +488,7 @@ impl CloudCoordinator {
                 }
             }
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
-                return None;
+                return AgentPollOutcome::RetryBackoff;
             }
             let mut response = json!({"jsonrpc":"2.0","method":method,"id":req["id"],"rpcVersion":"1","machineId":mid});
             let result = match method {
@@ -455,7 +525,7 @@ impl CloudCoordinator {
             }
             self.send_provider_result(link, reply, &response).await;
         }
-        Some(())
+        AgentPollOutcome::Ok
     }
 
     pub(super) fn spawn_agent_rpc(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
@@ -471,14 +541,29 @@ impl CloudCoordinator {
                 tokio::select! {
                     _=link.cancel.cancelled()=>return,
                     result=owner.agent_poll(&link,&probes,&mut logins,&mut receiver)=>{
-                        if result.is_some(){delay=1;continue}
-                        if link.auth.is_revoked(){return}
-                        lody_telemetry::tracing::warn!(op="agent_config.listen","Agent configuration channel unavailable");
-                        tokio::select!{
-                            _=link.cancel.cancelled()=>return,
-                            _=tokio::time::sleep(Duration::from_secs(delay))=>{}
+                        match result {
+                            AgentPollOutcome::Ok => { delay = 1; continue; }
+                            AgentPollOutcome::RetryImmediate => { continue; }
+                            AgentPollOutcome::StopForbidden => {
+                                lody_telemetry::tracing::warn!(
+                                    workspace_id = %link.workspace_id,
+                                    op = "agent_config.listen",
+                                    "Agent configuration channel forbidden; stopping single stream"
+                                );
+                                return;
+                            }
+                            AgentPollOutcome::RetryBackoff => {
+                                if link.auth.is_revoked() {
+                                    return;
+                                }
+                                lody_telemetry::tracing::warn!(op="agent_config.listen","Agent configuration channel unavailable");
+                                tokio::select!{
+                                    _=link.cancel.cancelled()=>return,
+                                    _=tokio::time::sleep(Duration::from_secs(delay))=>{}
+                                }
+                                delay=(delay*2).min(30);
+                            }
                         }
-                        delay=(delay*2).min(30);
                     }
                 }
             }

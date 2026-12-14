@@ -1,8 +1,10 @@
-use lody_core::{ServerProfile, normalize_server_origin};
+use lody_core::profile::load_server_profile;
+use lody_core::{ServerId, ServerProfile, normalize_server_origin};
 use lody_ports::{
     BackendNetworkPolicy, CANONICAL_LODY_CLOUD_ORIGIN, PortError, PortErrorKind, PortResult,
 };
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -48,10 +50,55 @@ struct RawCredentialsMachine {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCredentialsServer {
+    id: Option<String>,
+    server_id: Option<String>,
+    origin: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCredentialsWorkspace {
+    id: Option<String>,
+    workspace_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawCredentialsFile {
     token: Option<String>,
     user: Option<RawCredentialsUser>,
     machine: Option<RawCredentialsMachine>,
+    server: Option<RawCredentialsServer>,
+    workspace: Option<RawCredentialsWorkspace>,
+    server_id: Option<String>,
+    server_origin: Option<String>,
+    server_url: Option<String>,
+    workspace_id: Option<String>,
+}
+
+/// Credentials parsed from `credentials.json` together with optional account/server/workspace
+/// binding claims used to reject cross-account or cross-environment credential reuse on reload.
+#[derive(Debug, Clone)]
+pub struct LoadedCloudCredentials {
+    pub credentials: CloudCredentials,
+    pub server_id: Option<String>,
+    pub server_url: Option<String>,
+    pub workspace_id: Option<String>,
+    pub explicit_workspace_conflict: bool,
+}
+
+/// Expected binding context that reloaded credentials must satisfy before replacing active session
+/// credentials.
+#[derive(Debug, Clone, Default)]
+pub struct CredentialBindingExpectation {
+    pub expected_user_id: Option<String>,
+    pub expected_server_id: Option<ServerId>,
+    pub expected_server_origins: Vec<String>,
+    pub expected_workspace_id: Option<String>,
+    pub bound_workspaces: BTreeSet<String>,
 }
 
 fn clean_opt(raw: Option<String>) -> Option<String> {
@@ -104,7 +151,7 @@ fn normalize_endpoint_origin(raw: &str, field_name: &str) -> PortResult<String> 
     Ok(parsed.origin().ascii_serialization())
 }
 
-pub fn read_cloud_credentials(data_dir: &Path) -> Option<CloudCredentials> {
+pub fn read_cloud_credentials_with_binding(data_dir: &Path) -> Option<LoadedCloudCredentials> {
     let raw = fs::read_to_string(data_dir.join("credentials.json")).ok()?;
     let parsed: RawCredentialsFile = serde_json::from_str(&raw).ok()?;
     let token = parsed
@@ -127,12 +174,248 @@ pub fn read_cloud_credentials(data_dir: &Path) -> Option<CloudCredentials> {
         .and_then(|m| m.machine_name)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    Some(CloudCredentials {
-        token,
-        user_id,
-        machine_id,
-        machine_name,
+    let server_id = clean_opt(parsed.server_id).or_else(|| {
+        parsed
+            .server
+            .as_ref()
+            .and_then(|s| clean_opt(s.server_id.clone()).or_else(|| clean_opt(s.id.clone())))
+    });
+    let server_url = clean_opt(parsed.server_origin)
+        .or_else(|| clean_opt(parsed.server_url))
+        .or_else(|| {
+            parsed
+                .server
+                .as_ref()
+                .and_then(|s| clean_opt(s.origin.clone()).or_else(|| clean_opt(s.url.clone())))
+        });
+    let explicit_workspace_id = clean_opt(parsed.workspace_id).or_else(|| {
+        parsed
+            .workspace
+            .as_ref()
+            .and_then(|w| clean_opt(w.workspace_id.clone()).or_else(|| clean_opt(w.id.clone())))
+    });
+    let service_workspace_id = user_id
+        .as_deref()
+        .and_then(|uid| uid.strip_prefix("svc_ws_"))
+        .map(str::trim)
+        .filter(|ws| !ws.is_empty())
+        .map(ToOwned::to_owned);
+    let explicit_workspace_conflict = matches!(
+        (&explicit_workspace_id, &service_workspace_id),
+        (Some(explicit), Some(svc)) if explicit != svc
+    );
+    let workspace_id = explicit_workspace_id.or(service_workspace_id);
+    Some(LoadedCloudCredentials {
+        credentials: CloudCredentials {
+            token,
+            user_id,
+            machine_id,
+            machine_name,
+        },
+        server_id,
+        server_url,
+        workspace_id,
+        explicit_workspace_conflict,
     })
+}
+
+pub fn read_cloud_credentials(data_dir: &Path) -> Option<CloudCredentials> {
+    read_cloud_credentials_with_binding(data_dir).map(|loaded| loaded.credentials)
+}
+
+/// Strictly verifies that `loaded` credentials match the active account, server URL/ID, and
+/// workspace binding before allowing credential reload.
+pub fn validate_reloaded_credentials(
+    loaded: &LoadedCloudCredentials,
+    data_dir: &Path,
+    expectation: &CredentialBindingExpectation,
+) -> PortResult<()> {
+    if let Some(expected_user) = expectation
+        .expected_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match loaded
+            .credentials
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(actual_user) if actual_user == expected_user => {}
+            Some(actual_user) => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "reloaded credentials account '{actual_user}' does not match active account '{expected_user}'"
+                    ),
+                ));
+            }
+            None => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "reloaded credentials missing account user_id for active account '{expected_user}'"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let mut normalized_expected_origins = BTreeSet::new();
+    for raw in &expectation.expected_server_origins {
+        if let Ok(origin) = normalize_endpoint_origin(raw, "expected_server_origin") {
+            normalized_expected_origins.insert(origin);
+        }
+    }
+    let derived_expected_server_id = expectation.expected_server_id.clone().or_else(|| {
+        expectation.expected_server_origins.iter().find_map(|raw| {
+            normalize_endpoint_origin(raw, "expected_server_origin")
+                .ok()
+                .and_then(|origin| ServerId::from_origin(&origin).ok())
+        })
+    });
+
+    if let Some(actual_server_id) = loaded
+        .server_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match &derived_expected_server_id {
+            Some(expected_id) if expected_id.as_str() == actual_server_id => {}
+            Some(expected_id) => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "reloaded credentials server_id '{actual_server_id}' does not match active server '{}'",
+                        expected_id.as_str()
+                    ),
+                ));
+            }
+            None => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "reloaded credentials declare server_id '{actual_server_id}' without a verified active server binding"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(actual_server_url) = loaded
+        .server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let normalized = normalize_endpoint_origin(actual_server_url, "credentials.serverUrl")
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "reloaded credentials have invalid server URL: {}",
+                        e.message
+                    ),
+                )
+            })?;
+        if normalized_expected_origins.is_empty()
+            || !normalized_expected_origins.contains(&normalized)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "reloaded credentials server '{normalized}' does not match active server endpoints"
+                ),
+            ));
+        }
+    }
+
+    match load_server_profile(data_dir) {
+        Ok(Some(disk_profile)) => {
+            if let Some(expected_id) = &derived_expected_server_id
+                && disk_profile.server_id != *expected_id
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "persisted server profile '{}' does not match active server '{}'",
+                        disk_profile.server_id.as_str(),
+                        expected_id.as_str()
+                    ),
+                ));
+            }
+            let disk_origin =
+                normalize_server_origin(&disk_profile.server_origin).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        format!("persisted server profile origin invalid: {}", e.message),
+                    )
+                })?;
+            if !normalized_expected_origins.is_empty()
+                && !normalized_expected_origins.contains(&disk_origin)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "persisted server profile origin '{disk_origin}' does not match active server endpoints"
+                    ),
+                ));
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "persisted server profile unreadable during credential reload: {}",
+                    err.message
+                ),
+            ));
+        }
+    }
+
+    if loaded.explicit_workspace_conflict {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "reloaded credentials contain conflicting workspace bindings",
+        ));
+    }
+    if let Some(bound_ws) = loaded
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(expected_ws) = expectation
+            .expected_workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if bound_ws != expected_ws {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    format!(
+                        "reloaded credentials workspace '{bound_ws}' does not match active workspace '{expected_ws}'"
+                    ),
+                ));
+            }
+        } else if !expectation.bound_workspaces.is_empty()
+            && !expectation.bound_workspaces.contains(bound_ws)
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "reloaded credentials workspace '{bound_ws}' is not bound to the active workspace catalog"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 impl CloudSessionConfig {
@@ -255,6 +538,110 @@ impl CloudSessionConfig {
             credentials,
             network: self.network.clone(),
         }
+    }
+
+    /// Builds a [`CredentialBindingExpectation`] pinned to this session's server endpoints and
+    /// optional explicit [`ServerProfile`], active user ID, and workspace scope.
+    pub fn binding_expectation(
+        &self,
+        fixed_profile: Option<&ServerProfile>,
+        active_user_id: Option<&str>,
+        target_workspace_id: Option<&str>,
+        bound_workspaces: BTreeSet<String>,
+    ) -> CredentialBindingExpectation {
+        let expected_user_id = active_user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                self.credentials
+                    .user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+        let mut expected_server_origins = vec![
+            self.api_base_url.clone(),
+            self.convex_base_url.clone(),
+            self.auth_base_url.clone(),
+        ];
+        let expected_server_id = fixed_profile.map(|profile| {
+            expected_server_origins.push(profile.server_origin.clone());
+            expected_server_origins.push(profile.discovery.control_api_url.clone());
+            expected_server_origins.push(profile.discovery.auth_issuer_url.clone());
+            if let Some(site) = &profile.discovery.site_origin {
+                expected_server_origins.push(site.clone());
+            }
+            profile.server_id.clone()
+        });
+        CredentialBindingExpectation {
+            expected_user_id,
+            expected_server_id,
+            expected_server_origins,
+            expected_workspace_id: target_workspace_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            bound_workspaces,
+        }
+    }
+
+    /// Reloads credentials from `data_dir` only when account ID, server URL/ID, and workspace
+    /// bindings match the active session.
+    pub fn reload_bound_credentials(
+        &self,
+        data_dir: &Path,
+        env: Option<&CloudEnvConfig>,
+        fixed_profile: Option<&ServerProfile>,
+        expectation: &CredentialBindingExpectation,
+    ) -> PortResult<Option<Self>> {
+        if let Some(env_cfg) = env {
+            if !env_cfg.is_cloud_platform {
+                return Ok(None);
+            }
+            if let Some(profile) = fixed_profile {
+                Self::check_profile_env_conflicts(profile, env_cfg)?;
+            } else {
+                let mut expected_origins = BTreeSet::new();
+                for raw in [
+                    &self.api_base_url,
+                    &self.convex_base_url,
+                    &self.auth_base_url,
+                ] {
+                    if let Ok(origin) = normalize_endpoint_origin(raw, "session_origin") {
+                        expected_origins.insert(origin);
+                    }
+                }
+                for (field, raw_opt) in [
+                    ("LODY_SERVER_URL", env_cfg.server_url.as_deref()),
+                    ("LODY_AUTH_URL", env_cfg.auth_url.as_deref()),
+                    ("LODY_AUTH_SITE_URL", env_cfg.auth_site_url.as_deref()),
+                ] {
+                    if let Some(raw) = raw_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                        let normalized = normalize_endpoint_origin(raw, field).map_err(|e| {
+                            PortError::new(
+                                PortErrorKind::Forbidden,
+                                format!("reload {field} invalid: {}", e.message),
+                            )
+                        })?;
+                        if !expected_origins.contains(&normalized) {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                format!(
+                                    "reload {field} '{normalized}' does not match active server endpoints"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let Some(loaded) = read_cloud_credentials_with_binding(data_dir) else {
+            return Ok(None);
+        };
+        validate_reloaded_credentials(&loaded, data_dir, expectation)?;
+        Ok(Some(self.with_credentials(loaded.credentials)))
     }
 
     pub fn resolve(env: &CloudEnvConfig, data_dir: &Path) -> Option<Self> {
@@ -412,5 +799,139 @@ mod tests {
                 PortErrorKind::InvalidInput
             );
         }
+    }
+
+    #[test]
+    fn reload_bound_credentials_rejects_cross_account_cross_server_and_cross_workspace_creds() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = CloudSessionConfig {
+            auth_base_url: "https://lody.ai".to_string(),
+            convex_base_url: "https://api.lody.ai/api".to_string(),
+            api_base_url: "https://api.lody.ai".to_string(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok_old".to_string(),
+                user_id: Some("user_a".to_string()),
+                machine_id: Some("m_1".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let env = test_env(
+            Some("https://api.lody.ai"),
+            Some("https://api.lody.ai"),
+            Some("https://lody.ai"),
+        );
+        let known_ws: BTreeSet<String> = ["ws_1".to_string()].into_iter().collect();
+        let expectation = active.binding_expectation(None, Some("user_a"), Some("ws_1"), known_ws);
+
+        // 1. Matching account + server + workspace succeeds.
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_new","user":{"id":"user_a"},"serverOrigin":"https://api.lody.ai","workspaceId":"ws_1"}"#,
+        )
+        .unwrap();
+        let reloaded = active
+            .reload_bound_credentials(dir.path(), Some(&env), None, &expectation)
+            .expect("matching credentials allowed")
+            .expect("credentials present");
+        assert_eq!(reloaded.credentials.token, "tok_new");
+
+        // 2. Cross-account credentials rejected (both mismatched user_id and missing user_id).
+        for payload in [
+            r#"{"token":"tok_b","user":{"id":"user_b"},"serverOrigin":"https://api.lody.ai"}"#,
+            r#"{"token":"tok_anon","serverOrigin":"https://api.lody.ai"}"#,
+        ] {
+            fs::write(dir.path().join("credentials.json"), payload).unwrap();
+            let err = active
+                .reload_bound_credentials(dir.path(), Some(&env), None, &expectation)
+                .expect_err("cross-account reload must fail");
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+        }
+
+        // 3. Cross-server credentials rejected (serverOrigin, serverId, or HostEnv mismatch).
+        for payload in [
+            r#"{"token":"tok_other_srv","user":{"id":"user_a"},"serverOrigin":"https://evil.example"}"#,
+            r#"{"token":"tok_other_id","user":{"id":"user_a"},"serverId":"srv-other-env"}"#,
+        ] {
+            fs::write(dir.path().join("credentials.json"), payload).unwrap();
+            let err = active
+                .reload_bound_credentials(dir.path(), Some(&env), None, &expectation)
+                .expect_err("cross-server reload must fail");
+            assert_eq!(err.kind, PortErrorKind::Forbidden);
+        }
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_ok","user":{"id":"user_a"}}"#,
+        )
+        .unwrap();
+        let wrong_env = test_env(Some("https://other.example"), None, None);
+        assert_eq!(
+            active
+                .reload_bound_credentials(dir.path(), Some(&wrong_env), None, &expectation)
+                .expect_err("cross-server env must fail")
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        // 4. Cross-workspace scoped credentials rejected (both explicit workspaceId and svc_ws_*).
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_other_ws","user":{"id":"user_a"},"workspaceId":"ws_2"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            active
+                .reload_bound_credentials(dir.path(), Some(&env), None, &expectation)
+                .expect_err("cross-workspace reload must fail")
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        let svc_expectation = active.binding_expectation(
+            None,
+            Some("svc_ws_ws_2"),
+            Some("ws_1"),
+            ["ws_1".to_string()].into_iter().collect(),
+        );
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_svc_other","user":{"id":"svc_ws_ws_2"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            active
+                .reload_bound_credentials(dir.path(), Some(&env), None, &svc_expectation)
+                .expect_err("service account bound to another workspace must fail")
+                .kind,
+            PortErrorKind::Forbidden
+        );
+
+        // 5. Persisted server-profile.json pointing to another server rejects reload.
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_ok","user":{"id":"user_a"}}"#,
+        )
+        .unwrap();
+        let other_profile = ServerProfile::from_discovery_json(
+            "https://other.example:8443",
+            r#"{
+                "schemaVersion": 1,
+                "instanceId": "inst-other",
+                "controlApiUrl": "https://other.example:8443/api",
+                "authIssuerUrl": "https://other.example:8443/auth",
+                "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+            }"#,
+            BackendNetworkPolicy::default(),
+        )
+        .unwrap();
+        lody_core::profile::save_server_profile(dir.path(), &other_profile).unwrap();
+        assert_eq!(
+            active
+                .reload_bound_credentials(dir.path(), Some(&env), None, &expectation)
+                .expect_err("disk server-profile mismatch must fail")
+                .kind,
+            PortErrorKind::Forbidden
+        );
     }
 }

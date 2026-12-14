@@ -78,6 +78,20 @@ pub trait StreamsTokenPort: Send + Sync {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<StreamsSyncToken>;
+
+    /// Mints a short-lived workspace sync token authenticated with the caller's current host
+    /// bearer token.
+    ///
+    /// Implementations that manage host authentication internally default to
+    /// [`Self::mint_streams_sync_token`]. Implementations must never echo `host_auth_token`
+    /// back as the workspace Streams Sync Token.
+    async fn mint_streams_sync_token_with_host_auth(
+        &self,
+        workspace_id: &WorkspaceId,
+        _host_auth_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        self.mint_streams_sync_token(workspace_id).await
+    }
 }
 
 /// Encrypted-workspace control-plane port (content tokens and Iroh relays).

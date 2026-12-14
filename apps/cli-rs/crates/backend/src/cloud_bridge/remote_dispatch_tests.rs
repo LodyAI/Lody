@@ -170,7 +170,13 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
             clock: Arc::clone(&clock) as Arc<dyn lody_ports::ClockPort>,
             ids: Arc::new(SequentialIdGenerator::new(1)),
         },
-        convex,
+        session: super::super::CloudSessionRuntime::new(
+            convex,
+            cfg.clone(),
+            None,
+            None,
+            PathBuf::from("/nonexistent-synth-dir"),
+        ),
         streams,
         roost,
         monitor: CloudMachineMonitor::new(

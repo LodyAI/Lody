@@ -172,7 +172,11 @@ impl AuthCell {
 
     pub fn mark_auth_healthy(&self, used_gen: u64) {
         let mut guard = self.inner.write();
-        if guard.unverified_401_gen == Some(used_gen) {
+        let matches_current = matches!(
+            &guard.state,
+            AuthState::Valid { generation, .. } if *generation == used_gen
+        );
+        if matches_current && guard.unverified_401_gen == Some(used_gen) {
             guard.unverified_401_gen = None;
             guard.propagation_retry_used = false;
         }
@@ -197,20 +201,43 @@ impl AuthCell {
         fresh: LoroStreamsAuthToken,
         mark_unverified: bool,
     ) -> PortResult<TokenSnapshot> {
+        let trimmed_token = fresh.token.trim().to_string();
+        if trimmed_token.is_empty() || fresh.expires_in_secs == 0 {
+            return Err(self.record_refresh_failure(PortError::retryable(
+                "refreshed workspace token is empty or already expired",
+                None,
+            )));
+        }
         let issued_at = self.clock.now_epoch_ms().as_u64();
         let exp_ms = issued_at.saturating_add(fresh.expires_in_secs.saturating_mul(1_000));
-        let next_gen = base_generation.saturating_add(1);
-        let next_token = SecretString::new(fresh.token);
+        let next_token = SecretString::new(trimmed_token);
+        let mut guard = self.inner.write();
+        let current_gen = match &guard.state {
+            AuthState::Revoked { reason } => {
+                return Err(PortError::auth_revoked(reason.clone()));
+            }
+            AuthState::Valid {
+                token,
+                gateway_base_url,
+                generation,
+                exp_ms: current_exp_ms,
+            } if *generation > base_generation => {
+                return Ok(TokenSnapshot {
+                    token: token.clone(),
+                    gateway_base_url: gateway_base_url.clone(),
+                    generation: *generation,
+                    exp_ms: *current_exp_ms,
+                });
+            }
+            AuthState::Valid { generation, .. } => *generation,
+        };
+        let next_gen = current_gen.saturating_add(1);
         let next_snap = TokenSnapshot {
             token: next_token.clone(),
             gateway_base_url: fresh.gateway_base_url.clone(),
             generation: next_gen,
             exp_ms,
         };
-        let mut guard = self.inner.write();
-        if let AuthState::Revoked { reason } = &guard.state {
-            return Err(PortError::auth_revoked(reason.clone()));
-        }
         guard.state = AuthState::Valid {
             token: next_token,
             gateway_base_url: fresh.gateway_base_url,
@@ -225,9 +252,13 @@ impl AuthCell {
     }
 
     fn record_refresh_failure(&self, err: PortError) -> PortError {
-        if err.disposition.is_auth_revoked() || err.kind == PortErrorKind::Unauthorized {
+        if err.disposition.is_auth_revoked() {
             self.revoke(err.message.clone());
             return PortError::auth_revoked(err.message);
+        }
+        if err.kind == PortErrorKind::Forbidden {
+            // Never cache 403 as a transient cooldown error that degrades to a stale token.
+            return err;
         }
         let now_mono = self.clock.now_monotonic_ms().as_u64();
         let cooldown_ms = err
@@ -264,7 +295,9 @@ impl AuthCell {
         let _gate = self.refresh_gate.lock().await;
         let current = self.current()?;
         let now_after = self.clock.now_epoch_ms().as_u64();
-        if now_after.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < current.exp_ms {
+        if (current.generation != snap.generation && now_after < current.exp_ms)
+            || now_after.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < current.exp_ms
+        {
             return Ok(current);
         }
         if let Some(cooldown_err) = self.active_refresh_cooldown_error() {
@@ -279,7 +312,9 @@ impl AuthCell {
             Ok(fresh) => self.apply_refreshed_token(current.generation, fresh, false),
             Err(err) => {
                 let recorded = self.record_refresh_failure(err);
-                if recorded.disposition.is_auth_revoked() {
+                if recorded.disposition.is_auth_revoked()
+                    || recorded.kind == PortErrorKind::Forbidden
+                {
                     return Err(recorded);
                 }
                 if now_after < current.exp_ms {
@@ -378,10 +413,21 @@ impl AuthCell {
                         generation,
                         exp_ms,
                     } => {
+                        let current_snap = TokenSnapshot {
+                            token: token.clone(),
+                            gateway_base_url: gateway_base_url.clone(),
+                            generation: *generation,
+                            exp_ms: *exp_ms,
+                        };
+                        if *generation != failed_gen
+                            || guard.unverified_401_gen != Some(*generation)
+                        {
+                            return Ok(current_snap);
+                        }
                         let next_gen = generation.saturating_add(1);
-                        let token_clone = token.clone();
-                        let gw_clone = gateway_base_url.clone();
-                        let exp = *exp_ms;
+                        let token_clone = current_snap.token.clone();
+                        let gw_clone = current_snap.gateway_base_url.clone();
+                        let exp = current_snap.exp_ms;
                         guard.state = AuthState::Valid {
                             token: token_clone.clone(),
                             gateway_base_url: gw_clone.clone(),
@@ -560,5 +606,238 @@ impl WorkspaceCloudLink {
     pub async fn wait_closed(&self) {
         self.tasks.close();
         self.tasks.wait().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::VirtualClock;
+    use std::sync::atomic::AtomicU32;
+    use tokio::sync::watch;
+
+    struct BarrierRefresher {
+        calls: AtomicU32,
+        ttl_secs: u64,
+        entered_tx: watch::Sender<bool>,
+        release_rx: watch::Receiver<bool>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceTokenRefresher for BarrierRefresher {
+        async fn fetch_workspace_token(
+            &self,
+            _workspace_id: &str,
+        ) -> PortResult<LoroStreamsAuthToken> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let _entered = self.entered_tx.send(true);
+            let mut rx = self.release_rx.clone();
+            drop(rx.wait_for(|released| *released).await);
+            Ok(LoroStreamsAuthToken {
+                token: format!("tok_short_ttl_{n}"),
+                gateway_base_url: "https://streams.test".to_string(),
+                expires_in_secs: self.ttl_secs,
+            })
+        }
+    }
+
+    struct ScriptedRefresher {
+        calls: AtomicU32,
+        next: parking_lot::Mutex<std::collections::VecDeque<PortResult<LoroStreamsAuthToken>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkspaceTokenRefresher for ScriptedRefresher {
+        async fn fetch_workspace_token(
+            &self,
+            _workspace_id: &str,
+        ) -> PortResult<LoroStreamsAuthToken> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.next
+                .lock()
+                .pop_front()
+                .expect("unexpected extra refresh call")
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_proactive_refreshes_coalesce_even_with_short_ttl_and_never_clobber() {
+        let now = 1_000_000;
+        let clock = Arc::new(VirtualClock::new(now));
+        let cancel = CancellationToken::new();
+        let cell = AuthCell::new(
+            "ws_race",
+            TokenSnapshot {
+                token: SecretString::new("tok_gen_1"),
+                gateway_base_url: "https://streams.test".to_string(),
+                generation: 1,
+                exp_ms: now + 10_000, // within 60s refresh lead
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            cancel,
+        );
+
+        // Short-TTL token (30s < 60s refresh lead): N=8 concurrent proactive refreshes must still
+        // coalesce onto a single mint without second callers overwriting or double-minting.
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        let refresher = Arc::new(BarrierRefresher {
+            calls: AtomicU32::new(0),
+            ttl_secs: 30,
+            entered_tx,
+            release_rx,
+        });
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cell);
+            let r = Arc::clone(&refresher);
+            handles.push(tokio::spawn(async move {
+                c.current_or_proactive_refresh(r.as_ref()).await
+            }));
+        }
+        entered_rx.wait_for(|entered| *entered).await.unwrap();
+        // Let all sibling tasks queue on refresh_gate before releasing.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(true).unwrap();
+
+        for h in handles {
+            let snap = h.await.unwrap().expect("coalesced proactive refresh");
+            assert_eq!(snap.generation, 2);
+            assert_eq!(snap.token.expose_secret(), "tok_short_ttl_1");
+        }
+        assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+
+        // CAS guard: stale base_generation must never overwrite a newer generation.
+        let preserved = cell
+            .apply_refreshed_token(
+                1,
+                LoroStreamsAuthToken {
+                    token: "stale_tok".to_string(),
+                    gateway_base_url: "https://streams.test".to_string(),
+                    expires_in_secs: 3_600,
+                },
+                false,
+            )
+            .expect("returns newer snapshot");
+        assert_eq!(preserved.generation, 2);
+        assert_eq!(preserved.token.expose_secret(), "tok_short_ttl_1");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mark_auth_healthy_during_propagation_grace_is_not_clobbered() {
+        tokio::time::pause();
+        let clock = Arc::new(VirtualClock::new(2_000_000));
+        let cancel = CancellationToken::new();
+        let cell = AuthCell::new(
+            "ws_grace_race",
+            TokenSnapshot {
+                token: SecretString::new("tok_gen_1"),
+                gateway_base_url: "https://streams.test".to_string(),
+                generation: 1,
+                exp_ms: 2_000_000 + 3_600_000,
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            cancel,
+        );
+        let refresher = Arc::new(ScriptedRefresher {
+            calls: AtomicU32::new(0),
+            next: parking_lot::Mutex::new(
+                vec![Ok(LoroStreamsAuthToken {
+                    token: "tok_gen_2".to_string(),
+                    gateway_base_url: "https://streams.test".to_string(),
+                    expires_in_secs: 3_600,
+                })]
+                .into(),
+            ),
+        });
+
+        let g2 = cell
+            .on_gateway_unauthorized(1, "401", refresher.as_ref())
+            .await
+            .expect("gen 2 minted");
+        assert_eq!(g2.generation, 2);
+
+        // Start propagation grace sleep on gen 2, then have a sibling confirm gen 2 healthy.
+        let grace_task = tokio::spawn({
+            let c = Arc::clone(&cell);
+            let r = Arc::clone(&refresher);
+            async move { c.on_gateway_unauthorized(2, "401 lag", r.as_ref()).await }
+        });
+        tokio::task::yield_now().await;
+        cell.mark_auth_healthy(2);
+        tokio::time::advance(Duration::from_millis(AUTH_PROPAGATION_RETRY_DELAY_MS + 10)).await;
+
+        let res = grace_task.await.unwrap().expect("grace completes cleanly");
+        assert_eq!(res.generation, 2);
+        assert!(!cell.is_revoked());
+        // Generation 2 remains verified healthy: unverified_401_gen must NOT be re-armed.
+        assert_eq!(cell.inner.read().unverified_401_gen, None);
+        assert!(!cell.inner.read().propagation_retry_used);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn proactive_refresh_fails_closed_on_403_and_does_not_revoke_on_auth_expired() {
+        let now = 3_000_000;
+        let clock = Arc::new(VirtualClock::new(now));
+        let cancel = CancellationToken::new();
+        let cell = AuthCell::new(
+            "ws_403_and_expired",
+            TokenSnapshot {
+                token: SecretString::new("tok_gen_1"),
+                gateway_base_url: "https://streams.test".to_string(),
+                generation: 1,
+                exp_ms: now + 30_000, // still before exp_ms, but inside proactive refresh lead
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            cancel,
+        );
+
+        let refresher = Arc::new(ScriptedRefresher {
+            calls: AtomicU32::new(0),
+            next: parking_lot::Mutex::new(
+                vec![
+                    Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "403 workspace forbidden",
+                    )),
+                    Err(PortError::auth_expired("transient token expired")),
+                    Ok(LoroStreamsAuthToken {
+                        token: "tok_gen_2".to_string(),
+                        gateway_base_url: "https://streams.test".to_string(),
+                        expires_in_secs: 3_600,
+                    }),
+                ]
+                .into(),
+            ),
+        });
+
+        // 403 MUST fail closed immediately — never degrade to returning Ok(stale_token)!
+        let forbidden = cell
+            .current_or_proactive_refresh(refresher.as_ref())
+            .await
+            .expect_err("403 must never degrade to Ok(current)");
+        assert_eq!(forbidden.kind, PortErrorKind::Forbidden);
+        assert!(!cell.is_revoked());
+
+        // AuthExpired (not AuthRevoked) must NOT permanently revoke the workspace; once cooldown
+        // passes, refresh recovers cleanly.
+        let expired_still_usable = cell
+            .current_or_proactive_refresh(refresher.as_ref())
+            .await
+            .expect("before exp_ms, transient AuthExpired keeps existing token without revoking");
+        assert_eq!(expired_still_usable.generation, 1);
+        assert!(!cell.is_revoked());
+
+        clock.advance_ms(AUTH_REFRESH_FAILURE_COOLDOWN_MS + 1);
+        let recovered = cell
+            .current_or_proactive_refresh(refresher.as_ref())
+            .await
+            .expect("recovers after cooldown");
+        assert_eq!(recovered.generation, 2);
+        assert_eq!(recovered.token.expose_secret(), "tok_gen_2");
+        assert!(!cell.is_revoked());
     }
 }

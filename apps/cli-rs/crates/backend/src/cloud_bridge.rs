@@ -1,22 +1,21 @@
 mod agent_rpc;
+mod auth_reload;
 mod provider;
 mod remote_dispatch;
 mod schedule_sync;
 mod sync_bridge;
-use crate::cloud_config::CloudSessionConfig;
 use crate::cloud_link::{
     SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
 };
 use crate::cloud_monitor::CloudMachineMonitor;
-use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking_for_data_dir,
-};
+use crate::convex_client::LoroStreamsAuthToken;
 use crate::loro_streams::{
     SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url,
     meta_stream_url, presence_stream_url, schedule_doc_stream_url, schedule_registry_stream_url,
     session_doc_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
+use auth_reload::{CatalogRefreshStep, CloudSessionRuntime};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
@@ -28,7 +27,6 @@ use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, e
 use parking_lot::{Condvar, Mutex};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -139,7 +137,7 @@ impl Drop for RoomSyncGenerationGuard {
 
 struct CloudCoordinator {
     ctx: RemoteSyncContext,
-    convex: Arc<ConvexAsyncClient>,
+    session: CloudSessionRuntime,
     streams: StreamsHttpClient,
     roost: Arc<crate::roost_transport::RoostTransportCoordinator>,
     monitor: Arc<CloudMachineMonitor>,
@@ -166,9 +164,7 @@ struct CloudCoordinator {
 #[async_trait::async_trait]
 impl WorkspaceTokenRefresher for CloudCoordinator {
     async fn fetch_workspace_token(&self, workspace_id: &str) -> PortResult<LoroStreamsAuthToken> {
-        self.convex
-            .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id)
-            .await
+        self.fetch_workspace_token_with_reload(workspace_id).await
     }
 }
 
@@ -412,10 +408,22 @@ impl CloudCoordinator {
         self.notify_link_state_changed();
     }
 
-    async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) {
-        if !bootstrap.user_id.trim().is_empty() {
-            *self.cloud_user_id.lock() = bootstrap.user_id;
-            self.auth_revoked.store(false, Ordering::SeqCst);
+    async fn reconcile_cloud_catalog(self: &Arc<Self>, bootstrap: RemoteCatalogBootstrap) -> bool {
+        {
+            let mut current_user = self.cloud_user_id.lock();
+            let incoming_user = bootstrap.user_id.trim();
+            if !incoming_user.is_empty() {
+                if !current_user.trim().is_empty() && current_user.as_str() != incoming_user {
+                    lody_telemetry::tracing::warn!(
+                        expected_user_id = %*current_user,
+                        incoming_user_id = %incoming_user,
+                        "rejecting cloud catalog reconciliation for mismatched account"
+                    );
+                    return false;
+                }
+                *current_user = incoming_user.to_string();
+                self.auth_revoked.store(false, Ordering::SeqCst);
+            }
         }
         let desired: BTreeSet<String> = bootstrap
             .workspaces
@@ -448,6 +456,7 @@ impl CloudCoordinator {
                 });
             }
         }
+        true
     }
 
     fn workspace_link_for(&self, workspace_id: &str) -> Option<Arc<WorkspaceCloudLink>> {
@@ -2238,10 +2247,10 @@ impl CloudCoordinator {
                 (existing, snap.gateway_base_url)
             }
             None => {
+                let convex = self.current_convex();
                 let (server_time_ms, token_result) = tokio::join!(
-                    self.convex.fetch_server_time_ms(),
-                    self.convex
-                        .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id),
+                    convex.fetch_server_time_ms(),
+                    self.fetch_workspace_token_with_reload(workspace_id),
                 );
                 if server_time_ms.is_none() {
                     lody_telemetry::tracing::debug!(
@@ -2270,16 +2279,18 @@ impl CloudCoordinator {
                     .now_epoch_ms()
                     .as_u64()
                     .saturating_add(expires_in_secs.saturating_mul(1_000));
-                self.convex
-                    .upsert_machine_registration(
-                        workspace_id,
-                        &self.ctx.machine_id,
-                        &self.ctx.default_machine_name,
-                        &self.ctx.os,
-                        &self.ctx.cli_version,
-                    )
+                if let Err(err) = self
+                    .upsert_machine_registration_with_reload(workspace_id)
                     .await
-                    .log_warn_if_err("cloud_bridge.upsert_machine_registration");
+                {
+                    if err.kind == PortErrorKind::Forbidden
+                        || err.kind == PortErrorKind::Unauthorized
+                        || err.disposition.is_auth_revoked()
+                    {
+                        return Err(err);
+                    }
+                    Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
+                }
 
                 let link = self.get_or_create_workspace_link(
                     workspace_id,
@@ -2495,6 +2506,11 @@ impl CloudCoordinator {
                             .workspace_link_for(workspace_id)
                             .is_some_and(|l| l.auth.is_revoked());
                     if is_terminal {
+                        if err.kind == PortErrorKind::Forbidden {
+                            // Fail closed for this forbidden workspace so no half-bootstrapped
+                            // link remains reachable, while leaving sibling workspaces intact.
+                            self.remove_workspace(workspace_id);
+                        }
                         self.sync_machines
                             .lock()
                             .entry(workspace_id.to_string())
@@ -2532,70 +2548,39 @@ impl CloudCoordinator {
         }
     }
 
-    async fn refresh_catalog_loop(self: Arc<Self>, cfg: CloudSessionConfig, data_dir: PathBuf) {
+    async fn refresh_catalog_loop(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         ticker.tick().await;
         let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
             0x4341_5441_4C4F_4752,
             &[&self.ctx.machine_id],
         ));
+        let mut consecutive_unauthorized = 0u32;
         loop {
             tokio::select! {
                 _ = self.root_cancel.cancelled() => return,
                 _ = ticker.tick() => {}
             }
-            let cfg_for_query = cfg.clone();
-            let data_dir_for_query = data_dir.clone();
-            let machine_id = self.ctx.machine_id.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                discover_cloud_catalog_blocking_for_data_dir(
-                    &cfg_for_query,
-                    &data_dir_for_query,
-                    &machine_id,
-                )
-            })
-            .await;
-            match result {
-                Ok(Ok(bootstrap)) => {
-                    self.reconcile_cloud_catalog(bootstrap).await;
+            match self
+                .refresh_catalog_once(&mut consecutive_unauthorized)
+                .await
+            {
+                CatalogRefreshStep::Ok => {
+                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                        0x4341_5441_4C4F_4752,
+                        &[&self.ctx.machine_id],
+                    ));
                 }
-                Ok(Err(err))
-                    if err.disposition.is_auth_revoked()
-                        || err.kind == PortErrorKind::Forbidden =>
-                {
-                    if err.disposition.is_auth_revoked() {
-                        self.auth_revoked.store(true, Ordering::SeqCst);
-                    }
-                    lody_telemetry::tracing::warn!(
-                        error_code = err.code.as_str(),
-                        error = %err,
-                        "cloud catalog refresh refused; stopping catalog discovery"
-                    );
-                    return;
-                }
-                Ok(Err(err)) => {
-                    let retry_after = match err.disposition {
-                        ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                        _ => err.retry_after_ms(),
-                    };
+                CatalogRefreshStep::StopRevoked => return,
+                CatalogRefreshStep::Retry { retry_after_ms } => {
                     let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
-                    let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                    lody_telemetry::tracing::debug!(
-                        error_code = err.code.as_str(),
-                        delay_ms = delay.as_millis() as u64,
-                        error = %err,
-                        "cloud catalog refresh failed; retrying with backoff"
-                    );
-                    tokio::select! {
-                        _ = self.root_cancel.cancelled() => return,
-                        _ = tokio::time::sleep(delay) => {}
+                    let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);
+                    if !delay.is_zero() {
+                        tokio::select! {
+                            _ = self.root_cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
-                }
-                Err(err) => {
-                    lody_telemetry::tracing::warn!(
-                        error = %err,
-                        "cloud catalog refresh task failed"
-                    );
                 }
             }
         }
@@ -2891,6 +2876,11 @@ impl DataPlanePushSink for CloudSyncHandle {
                     "on-demand session re-pull timed out waiting for bootstrap"
                 );
             }
+            if let Some(Err(err)) = guard.as_ref()
+                && (err.kind == PortErrorKind::Forbidden || err.disposition.is_auth_revoked())
+            {
+                return Err(err.clone());
+            }
             return Ok(());
         }
         let mut guard = watcher.boot_signal.0.lock();
@@ -2906,6 +2896,11 @@ impl DataPlanePushSink for CloudSyncHandle {
                 session_id = sid,
                 "on-demand initial session sync timed out waiting for bootstrap"
             );
+        }
+        if let Some(Err(err)) = guard.as_ref()
+            && (err.kind == PortErrorKind::Forbidden || err.disposition.is_auth_revoked())
+        {
+            return Err(err.clone());
         }
         Ok(())
     }
