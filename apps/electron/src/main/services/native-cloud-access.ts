@@ -7,6 +7,7 @@ import {
   getLoroStreamsBaseUrl,
   isConvexError,
   isNativeLoroStreamsWebSocketEnabled,
+  isWorkspaceServicePrincipalForWorkspace,
   LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenResponseSchema,
   type MachineId
@@ -274,6 +275,7 @@ interface PersistedPlaintextAdmission {
   readonly visibility?: {
     readonly visibleMachineIds: string[]
     readonly ownedMachineIds: string[]
+    readonly openLocalProjectMachineIds?: string[]
     readonly visibleProjectKeys: string[]
     readonly readSharedSessions: Array<[string, SessionReadGrants]>
   }
@@ -312,6 +314,7 @@ async function writeAdmittedPlaintextMarker(
           visibility: {
             visibleMachineIds: [...visibility.visibleMachineIds],
             ownedMachineIds: [...visibility.ownedMachineIds],
+            openLocalProjectMachineIds: [...(visibility.openLocalProjectMachineIds ?? [])],
             visibleProjectKeys: [...visibility.visibleProjectKeys],
             readSharedSessions: [...visibility.readSharedSessions.entries()]
           }
@@ -335,6 +338,9 @@ function hydrateVisibility(
   return {
     visibleMachineIds: new Set(persisted.visibleMachineIds as MachineId[]),
     ownedMachineIds: new Set(persisted.ownedMachineIds as MachineId[]),
+    openLocalProjectMachineIds: new Set(
+      (persisted.openLocalProjectMachineIds ?? []) as MachineId[]
+    ),
     visibleProjectKeys: new Set(persisted.visibleProjectKeys),
     readSharedSessions: new Map(persisted.readSharedSessions)
   }
@@ -565,7 +571,12 @@ async function fetchWorkspaceVisibility(
     })
     const [machines, projects, sessionAccess] = await Promise.all([
       client.query(api.machines.listVisibleMachines as never, { workspaceId } as never) as Promise<
-        Array<{ machineId: string; ownerUserId: string }>
+        Array<{
+          machineId: string
+          ownerUserId: string
+          sharedWithTeam?: boolean
+          updatedAt?: number
+        }>
       >,
       client.query(
         api.localProjects.listVisibleLocalProjects as never,
@@ -581,10 +592,19 @@ async function fetchWorkspaceVisibility(
     ])
     const visibleMachineIds = new Set<MachineId>()
     const ownedMachineIds = new Set<MachineId>()
+    const openLocalProjectMachineIds = new Set<MachineId>()
     for (const machine of machines) {
       const id = machine.machineId as MachineId
       visibleMachineIds.add(id)
-      if (machine.ownerUserId === accountId) ownedMachineIds.add(id)
+      if (machine.ownerUserId === accountId) {
+        ownedMachineIds.add(id)
+      } else if (
+        isWorkspaceServicePrincipalForWorkspace(machine.ownerUserId, workspaceId) &&
+        machine.sharedWithTeam === true &&
+        (machine.updatedAt ?? 0) > 0
+      ) {
+        openLocalProjectMachineIds.add(id)
+      }
     }
     const visibleProjectKeys = new Set<string>()
     for (const project of projects) {
@@ -605,6 +625,7 @@ async function fetchWorkspaceVisibility(
     const value: NativeCloudVisibility = {
       visibleMachineIds,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       visibleProjectKeys,
       readSharedSessions
     }

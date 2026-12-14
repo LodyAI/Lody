@@ -63,13 +63,17 @@ export function getSessionOwnerAccessReason(
   session: SessionMachineRecord,
   candidateUserId: string,
   machines: ReadonlyMap<MachineId, MachineVisibilityAccess>,
-  projects: ReadonlyMap<string, LocalProjectVisibilityAccess>
+  projects: ReadonlyMap<string, LocalProjectVisibilityAccess>,
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): 'machineUnavailable' | 'machineNotShared' | 'projectNotShared' | null {
   const machine = machines.get(session.machineId as MachineId);
   if (!machine) return 'machineUnavailable';
   if (machine.ownerUserId === candidateUserId) return null;
   if (!machine.sharedWithTeam) return 'machineNotShared';
-  if (isLocalProjectSession(session)) {
+  if (
+    isLocalProjectSession(session) &&
+    !openLocalProjectMachineIds?.has(session.machineId as MachineId)
+  ) {
     const project = projects.get(
       getLocalProjectVisibilityKey(session.machineId!, session.project.localProjectId)
     );

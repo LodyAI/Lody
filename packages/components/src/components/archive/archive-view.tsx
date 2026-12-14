@@ -1717,6 +1717,7 @@ export function ArchiveView() {
     workspaceHistoryReadable,
     historyOnlySessionIds,
     visibleMachineIds,
+    openLocalProjectMachineIds,
     visibleLocalProjectKeys,
   } = useVisibleArchivedSessionMetas();
   const rejectHistoryWrite = useCallback(
@@ -1745,7 +1746,8 @@ export function ArchiveView() {
         ? availableLocalHistoryMachineIds(
             archivedSessions,
             visibleMachineIds,
-            visibleLocalProjectKeys
+            visibleLocalProjectKeys,
+            openLocalProjectMachineIds
           )
         : Array.from(
             new Set(
@@ -1754,7 +1756,13 @@ export function ArchiveView() {
                 .map((session) => session.machineId as MachineId)
             )
           ),
-    [archivedSessions, workspaceHistoryReadable, visibleMachineIds, visibleLocalProjectKeys]
+    [
+      archivedSessions,
+      workspaceHistoryReadable,
+      visibleMachineIds,
+      visibleLocalProjectKeys,
+      openLocalProjectMachineIds,
+    ]
   );
   const machineFlockRowsByMachineId = useMachineFlockRowsByMachineIds(
     archivedLocalSessionMachineIds,
@@ -1818,7 +1826,11 @@ export function ArchiveView() {
       // Always allow local machine sessions (even if machine meta is missing ownerUserId due to older data).
       if (localMachineId && session.machineId === localMachineId) return true;
 
-      if (ownedMachineIds.has(session.machineId)) return true;
+      if (
+        ownedMachineIds.has(session.machineId) ||
+        openLocalProjectMachineIds.has(session.machineId)
+      )
+        return true;
 
       // My scope is already filtered by userId; keep local sessions visible even if owner meta hasn't updated yet.
       if (archiveScope === 'my' && isSessionInMyScope(session, userId)) return true;
@@ -1829,6 +1841,7 @@ export function ArchiveView() {
     archivedSessions,
     archiveScope,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
     localMachineId,
     machineMetaMap,

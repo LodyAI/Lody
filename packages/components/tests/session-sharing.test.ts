@@ -178,6 +178,34 @@ describe('session sharing', () => {
       canManage: true,
     });
   });
+
+  it('reports shared Cloud Machine local-project sessions as team-visible without per-project rows', () => {
+    const cloudAccess = new Map([
+      [
+        machineId,
+        {
+          machineId,
+          ownerUserId: 'svc_ws_workspace-1',
+          sharedWithTeam: true,
+          updatedAt: 100,
+        },
+      ],
+    ]);
+
+    expect(
+      resolveSessionSharingState({
+        ...baseArgs,
+        currentUserId: 'user-1',
+        session: { machineId, project: { kind: 'local', localProjectId } },
+        machineAccessByMachineId: cloudAccess,
+        localProjectAccessByKey: new Map(),
+        openLocalProjectMachineIds: new Set([machineId]),
+      })
+    ).toMatchObject({
+      visibility: 'team',
+      canManage: false,
+    });
+  });
 });
 
 describe('live authoritative session access', () => {
