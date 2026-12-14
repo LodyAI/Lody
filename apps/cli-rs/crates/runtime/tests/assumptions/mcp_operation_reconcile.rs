@@ -409,7 +409,32 @@ fn seed_op(
     });
 }
 
+/// `lody_operation(get)` is read-only, so first deliver the room-changed
+/// notification a real writer of the target session would produce.
 async fn query_op_json(runtime: &DaemonRuntime, ws: &WorkspaceId, op_id: &str) -> Value {
+    let before = read_op_json(runtime, ws, op_id).await;
+    let targets: Vec<String> = before["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.pointer("/target/sessionId").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .collect();
+    if targets.is_empty() {
+        return before;
+    }
+    for sid in targets {
+        runtime.notify_data_plane_room_changed(
+            ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+        );
+    }
+    read_op_json(runtime, ws, op_id).await
+}
+
+async fn read_op_json(runtime: &DaemonRuntime, ws: &WorkspaceId, op_id: &str) -> Value {
     let principal = VerifiedPrincipal::AgentSession {
         workspace_id: ws.clone(),
         session_id: SessionId("sess-caller".to_string()),
@@ -2064,8 +2089,18 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
         .expect("norm user turn id")
         .to_string();
 
-    // Retry while push still fails: neither standalone nor normal promotes/settles from `pending`.
+    // Reconnect retry while push still fails: neither standalone nor normal promotes/settles
+    // from `pending`. `lody_operation(get)` is read-only, so the retry comes from the Meta
+    // reconnect signal.
     let attempts_before_retry = push_attempts.load(Ordering::SeqCst);
+    runtime1.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while push_attempts.load(Ordering::SeqCst) < attempts_before_retry + 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reconnect retried both pending remote pushes");
     let sa_retry = query_e2e_op(&runtime1, &ws, "op-remote-sa-fail").await;
     let norm_retry = query_e2e_op(&runtime1, &ws, "op-remote-norm-fail").await;
     assert_eq!(sa_retry["state"], json!("active"));
@@ -2116,8 +2151,17 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
 
     // Standalone now settles succeeded once remote push succeeded; normal promotes `inputDurable`
     // and continues waiting until remote target finishes matching assistant turn.
-    let sa_done = query_e2e_op(&runtime2, &ws, "op-remote-sa-fail").await;
-    assert_eq!(sa_done["state"], json!("finished"));
+    let sa_done = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snap = query_e2e_op(&runtime2, &ws, "op-remote-sa-fail").await;
+            if snap["state"] == json!("finished") {
+                break snap;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("standalone remote op settles after recovered push");
     assert_eq!(
         sa_done["completion"]["value"]["items"][0]["status"],
         json!("succeeded")
@@ -2178,6 +2222,14 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
             },
         )
         .expect("finish remote e2e assistant");
+    // The remote turn arrives the way sync delivers it: pull the room, then signal the change.
+    let norm_room = DataPlaneRoom::Doc {
+        doc_id: format!("session-{norm_target_sid}"),
+    };
+    handle2
+        .sync_room_from_remote(&ws, &norm_room)
+        .expect("pull remote target room");
+    runtime2.notify_data_plane_room_changed(&ws, &norm_room);
     let norm_done = query_e2e_op(&runtime2, &ws, "op-remote-norm-fail").await;
     assert_eq!(norm_done["state"], json!("finished"));
     assert_eq!(
@@ -2242,6 +2294,12 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
             input_durable: false,
         }],
     });
+    runtime2.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: "session-local-child-pending".to_string(),
+        },
+    );
     let local_done = query_e2e_op(&runtime2, &ws, "op-local-sa-pending").await;
     assert_eq!(local_done["state"], json!("finished"));
     assert_eq!(

@@ -2063,27 +2063,6 @@ impl DaemonRuntime {
         Ok(out)
     }
 
-    /// Ensures SSE observation is attached for an active remote operation's target session.
-    pub(crate) async fn ensure_remote_operation_session_synced(&self, op: &StoredOperationRecord) {
-        if op.state != OperationState::Active {
-            return;
-        }
-        let ws = WorkspaceId(op.workspace_id.clone());
-        let mut synced = BTreeSet::new();
-        for item in &op.items {
-            if let Some(target_sid) = item
-                .target_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && synced.insert(target_sid.to_string())
-            {
-                self.sync_remote_session_for_read(&ws, target_sid, None, None)
-                    .await;
-            }
-        }
-    }
-
     /// Reconciles active MCP operations whose target matches `session_id` after a session room
     /// update arrives (for example from cloud SSE on remote execution completion).
     pub(crate) fn reconcile_active_operations_for_session(
@@ -2265,68 +2244,6 @@ impl DaemonRuntime {
                 }));
             }
         }
-    }
-
-    /// Used by `lody_operation` polls so unpushed Active remote operations recover immediately on
-    /// transient recovery without requiring caller operationId resend or daemon restart, while
-    /// already-durable active operations ensure remote observation sync and settlement check.
-    pub(crate) async fn recover_or_sync_operation_on_get(
-        &self,
-        op: StoredOperationRecord,
-    ) -> StoredOperationRecord {
-        if op.state != OperationState::Active {
-            return op;
-        }
-        let needs_push_recovery = !op.items.first().is_some_and(|it| it.input_durable)
-            && self
-                .data_plane
-                .as_ref()
-                .and_then(|dp| build_remote_op_target_context(dp, &self.deps.machine_id.0, &op))
-                .is_some();
-        if needs_push_recovery {
-            let _op_guard = self
-                .acquire_mcp_op_lock(&op.requester_session_id, &op.operation_id)
-                .await;
-            let current = match self
-                .deps
-                .inbox
-                .get_operation_for_requester(&op.requester_session_id, &op.operation_id)
-            {
-                Ok(Some(found)) => found,
-                Ok(None) => return op,
-                Err(err) => {
-                    Err::<(), _>(err).log_warn_if_err("mcp_remote_dispatch.get_load_op");
-                    return op;
-                }
-            };
-            if current.state != OperationState::Active {
-                return current;
-            }
-            if !current.items.first().is_some_and(|it| it.input_durable) {
-                drop(self.recover_remote_active_operation(&current, true).await);
-                return self
-                    .deps
-                    .inbox
-                    .get_operation_for_requester(
-                        &current.requester_session_id,
-                        &current.operation_id,
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or(current);
-            }
-            return current;
-        }
-
-        self.ensure_remote_operation_session_synced(&op).await;
-        if let Some(dp) = &self.data_plane
-            && let Some(reconciled) = self.reconcile_single_active_operation(dp, &op, false)
-        {
-            self.sync_held_delegated_operation_watches();
-            return reconciled;
-        }
-        self.sync_held_delegated_operation_watches();
-        op
     }
 
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {

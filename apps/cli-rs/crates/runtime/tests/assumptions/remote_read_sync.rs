@@ -1,7 +1,6 @@
 use super::*;
 use lody_app::{
-    ApplicationService as _, McpOperationGetRequest, McpOrchestrationOutcome,
-    McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
+    ApplicationService as _, McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
@@ -335,14 +334,6 @@ impl RemoteSyncMockSink {
     fn recorded_calls(&self) -> Vec<SyncReadCall> {
         self.calls.lock().expect("calls lock").clone()
     }
-
-    fn lease_expiry(&self, ws: &WorkspaceId, sid: &str) -> Option<u64> {
-        self.lease_expires_at_mono_ms
-            .lock()
-            .expect("lease lock")
-            .get(&(ws.0.clone(), format!("session-{sid}")))
-            .copied()
-    }
 }
 
 impl DataPlanePushSink for RemoteSyncMockSink {
@@ -539,15 +530,8 @@ fn unwrap_read_json(resp: AppResponse) -> Value {
     }
 }
 
-fn unwrap_orch_json(resp: AppResponse) -> Value {
-    match resp {
-        AppResponse::McpOrchestration(McpOrchestrationOutcome::Json { payload }) => payload,
-        other => panic!("expected McpOrchestration Json outcome, got {other:?}"),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_session_history_status_and_operation_wait_pull_after_120s_lease_expiry() {
+async fn remote_session_history_and_status_pull_after_120s_lease_expiry() {
     let uid = "u_alice";
     let sid_caller = "sess-caller-a";
     let sid_remote_hist = "sess-remote-hist";
@@ -654,28 +638,12 @@ async fn remote_session_history_status_and_operation_wait_pull_after_120s_lease_
         "McpListSessions must never bulk-pull remote session docs"
     );
 
-    // 2. While turn is still active (<120s, t = 60s), operation wait renews transient lease to 180s.
+    // 2. Time passes while the remote turns run (t = 60s). `lody_operation(get)` is read-only,
+    //    so the operation's transient lease is not renewed here.
     clock.advance_ms(60_000);
-    let mid_op = unwrap_orch_json(
-        runtime
-            .query_async(
-                &caller,
-                AppQuery::McpOperationGet {
-                    req: McpOperationGetRequest {
-                        workspace_id: ws.clone(),
-                        invoking_session_id: SessionId(sid_caller.to_string()),
-                        operation_id: "op-remote-1".to_string(),
-                    },
-                },
-            )
-            .await
-            .expect("mid-flight operation get"),
-    );
-    assert_eq!(mid_op["state"], "active");
-    assert_eq!(sink.lease_expiry(&ws, sid_remote_op), Some(180_000));
 
-    // 3. Advance clock past renewed 120s lease (60_000 + 125_000 = 185_000 > 180_000).
-    // Remote peer finished after 120s; subsequent MCP read, status, and wait must all pull and see it.
+    // 3. Advance clock past the 120s leases (60_000 + 125_000 = 185_000).
+    // Remote peer finished after 120s; subsequent MCP history and status reads must pull and see it.
     clock.advance_ms(125_000);
 
     let hist = unwrap_read_json(
@@ -722,31 +690,6 @@ async fn remote_session_history_status_and_operation_wait_pull_after_120s_lease_
         "idle"
     );
 
-    let settled_op = unwrap_orch_json(
-        runtime
-            .query_async(
-                &caller,
-                AppQuery::McpOperationGet {
-                    req: McpOperationGetRequest {
-                        workspace_id: ws.clone(),
-                        invoking_session_id: SessionId(sid_caller.to_string()),
-                        operation_id: "op-remote-1".to_string(),
-                    },
-                },
-            )
-            .await
-            .expect("settled operation get"),
-    );
-    assert_eq!(settled_op["state"], "finished");
-    assert_eq!(
-        settled_op["completion"]["value"]["items"][0]["status"],
-        "succeeded"
-    );
-    assert_eq!(
-        settled_op["completion"]["value"]["items"][0]["output"]["text"],
-        "remote operation finished after 120s"
-    );
-
     let calls = sink.recorded_calls();
     assert!(
         calls
@@ -754,9 +697,6 @@ async fn remote_session_history_status_and_operation_wait_pull_after_120s_lease_
             .all(|c| c.timeout_ms > 0 && c.timeout_ms <= 8_000 && c.retain_ms == 120_000),
         "all remote sync calls must use bounded timeout and 120s retain: {calls:?}"
     );
-    assert!(calls.iter().any(|c| {
-        c.doc_id == format!("session-{sid_remote_op}") && c.called_at_mono_ms == 185_000
-    }));
     assert!(calls.iter().any(|c| {
         c.doc_id == format!("session-{sid_remote_hist}") && c.called_at_mono_ms == 185_000
     }));
