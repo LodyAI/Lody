@@ -218,10 +218,10 @@ this page is the full text of the rules summarised there.
   - Firefox `cookies.sqlite` stores `expiry` in Unix milliseconds starting at SQLite
     `PRAGMA user_version >= 16` (seconds in older schemas); convert to Unix seconds before expiry
     filtering and `session.cookies.set`.
-  - Async post-import and post-clear reloads MUST be fenced (`captureReloadGuard` /
-    `shouldReloadAfterAsyncSessionOp`) on the original `PublicBrowserRecord` instance,
-    `navigationSequence`, and `committedUrl` captured before the async work starts, so navigating
-    away while an import/clear is in flight never reloads the new page.
+  - Async post-import and post-clear reloads MUST be fenced (`captureReloadGuard`) on the original
+    `PublicBrowserRecord` instance, `navigationSequence`, and `committedUrl` captured before the
+    async work starts, so navigating away while an import/clear is in flight never reloads the new
+    page.
   - Cookie databases are copied alongside `-wal` / `-shm` sidecars into a temporary directory
     snapshot (cleaned in `finally`) and read via `better-sqlite3` (`readonly: true`) so running
     browsers are never locked or mutated.
@@ -229,13 +229,12 @@ this page is the full text of the rules summarised there.
     in memory only, keyed by `service\0account`) verifies and strips the 32-byte `SHA-256(host_key)`
     prefix added in Chrome 130+ (`meta.version >= 24`); hash mismatches return `null`.
   - Electron `session.cookies.set` conversion omits `domain` on host-only cookies (preventing
-    Electron from widening them into `.host` domain cookies), enforces `__Host-` / `__Secure-`
-    prefix contracts, skips expired cookies, and downgrades insecure `no_restriction` to
-    `unspecified`.
+    Electron from widening them into `.host` domain cookies) and skips expired cookies; Chromium's
+    native `cookies.set` validation handles RFC 6265 prefix/SameSite rejection.
   - Deliberate platform boundaries: never probe Safari's TCC-protected `Cookies.binarycookies`
     (avoiding Full Disk Access prompts) and never attempt to bypass Windows Chromium `v20`
-    App-Bound Encryption (`unsupportedNote` / `unsupported_platform`; cross-platform Firefox
-    remains supported and persistent sign-in inside Lody covers all other sites).
+    App-Bound Encryption (cross-platform Firefox remains supported and persistent sign-in inside
+    Lody covers all other sites).
 - **Native view overlay ordering**: `PublicBrowserSurface` passes `{ includeMenus: true }` to
   `observeBlockingOverlay` so opening toolbar menus or `PublicBrowserSessionMenu` hides the
   native `WebContentsView` instead of letting it paint over DOM overlays.

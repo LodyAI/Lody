@@ -37,8 +37,7 @@ import {
   mergePublicBrowserState,
   parsePublicWebUrl,
   sanitizePublicBrowserUserAgent,
-  shouldAllowPublicBrowserPopup,
-  shouldReloadAfterAsyncSessionOp
+  shouldAllowPublicBrowserPopup
 } from './public-browser-state'
 import { observePublicBrowserInteraction } from './public-browser-interaction'
 
@@ -335,18 +334,17 @@ export class PublicBrowserService {
   captureReloadGuard(ownerWindow: BrowserWindow, browserId: string): () => void {
     const record = this.getRecord(ownerWindow, browserId)
     if (!record || record.view.webContents.isDestroyed()) return () => {}
-    const snapshot = {
-      navigationSequence: record.navigationSequence,
-      committedUrl: record.view.webContents.getURL()
-    }
+    const startSeq = record.navigationSequence
+    const startUrl = record.view.webContents.getURL()
     return () => {
-      if (this.getRecord(ownerWindow, browserId) !== record) return
-      if (record.view.webContents.isDestroyed()) return
-      const current = {
-        navigationSequence: record.navigationSequence,
-        committedUrl: record.view.webContents.getURL()
+      if (
+        this.getRecord(ownerWindow, browserId) !== record ||
+        record.view.webContents.isDestroyed() ||
+        record.navigationSequence !== startSeq ||
+        record.view.webContents.getURL() !== startUrl
+      ) {
+        return
       }
-      if (!shouldReloadAfterAsyncSessionOp(snapshot, current)) return
       record.navigationSequence += 1
       record.view.webContents.reload()
     }

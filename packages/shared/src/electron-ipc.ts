@@ -120,12 +120,9 @@ export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserI
 
 export const ElectronPublicBrowserExternalSourceKindSchema = z.enum([
   'chrome',
-  'chrome-canary',
-  'chrome-beta',
   'arc',
   'edge',
   'brave',
-  'vivaldi',
   'firefox',
 ]);
 
@@ -176,19 +173,8 @@ export type ElectronPublicBrowserExternalProfile = {
 };
 
 export type ElectronPublicBrowserListProfilesResult =
-  | {
-      ok: true;
-      profiles: ElectronPublicBrowserExternalProfile[];
-      unsupportedNote?: string;
-    }
+  | { ok: true; profiles: ElectronPublicBrowserExternalProfile[] }
   | { ok: false; error: string };
-
-export type ElectronPublicBrowserImportCookiesErrorCode =
-  | 'unsupported_platform'
-  | 'profile_not_found'
-  | 'keychain_denied'
-  | 'invalid_url'
-  | 'read_failed';
 
 export type ElectronPublicBrowserImportCookiesResult =
   | {
@@ -199,11 +185,7 @@ export type ElectronPublicBrowserImportCookiesResult =
       browserName: string;
       profileName: string;
     }
-  | {
-      ok: false;
-      code: ElectronPublicBrowserImportCookiesErrorCode;
-      error: string;
-    };
+  | { ok: false; error: string };
 
 export type ElectronPublicBrowserClearSiteDataResult =
   | { ok: true; domain: string; clearedCount: number }

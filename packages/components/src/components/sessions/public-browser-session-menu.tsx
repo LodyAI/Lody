@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Globe2, KeyRound, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
@@ -12,16 +12,10 @@ import type { ElectronPublicBrowserExternalProfile } from '@lody/shared/electron
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import { toast } from '@/lib/toast';
 
-const LAST_PROFILE_STORAGE_KEY = 'lody:public-browser:last-cookie-profile';
-
 const styles = stylex.create({
   toolbarButton: { flexShrink: 0 },
   icon: { width: '16px', height: '16px' },
-  content: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: space[2],
-  },
+  content: { display: 'flex', flexDirection: 'column', gap: space[2] },
   list: {
     display: 'flex',
     flexDirection: 'column',
@@ -32,7 +26,6 @@ const styles = stylex.create({
   profileButton: {
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: space[2],
     width: '100%',
     paddingInline: space[2],
@@ -48,23 +41,9 @@ const styles = stylex.create({
     color: colors.label,
     textAlign: 'left',
     cursor: 'pointer',
-    ':disabled': {
-      opacity: 0.6,
-      cursor: 'default',
-    },
+    ':disabled': { opacity: 0.6, cursor: 'default' },
   },
-  profileMeta: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: space[2],
-    minWidth: 0,
-    flex: 1,
-  },
-  profileText: {
-    display: 'flex',
-    flexDirection: 'column',
-    minWidth: 0,
-  },
+  profileText: { display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 },
   profileBrowser: {
     fontSize: '12px',
     lineHeight: '16px',
@@ -82,17 +61,6 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
   },
-  recentBadge: {
-    flexShrink: 0,
-    fontSize: '10px',
-    lineHeight: '14px',
-    paddingInline: '5px',
-    paddingBlock: '1px',
-    borderRadius: '9999px',
-    backgroundColor: 'color-mix(in oklab, hsl(var(--primary)) 12%, transparent)',
-    color: 'hsl(var(--primary))',
-    fontWeight: 500,
-  },
   stateRow: {
     display: 'flex',
     alignItems: 'center',
@@ -102,12 +70,7 @@ const styles = stylex.create({
     lineHeight: '16px',
     color: colors.secondaryLabel,
   },
-  note: {
-    margin: 0,
-    fontSize: '11px',
-    lineHeight: '15px',
-    color: colors.secondaryLabel,
-  },
+  note: { margin: 0, fontSize: '11px', lineHeight: '15px', color: colors.secondaryLabel },
   errorBox: {
     paddingInline: space[2],
     paddingBlock: '6px',
@@ -121,38 +84,9 @@ const styles = stylex.create({
     lineHeight: '16px',
     overflowWrap: 'break-word',
   },
-  divider: {
-    height: '1px',
-    backgroundColor: colors.separator,
-    marginBlock: '2px',
-  },
-  clearButton: {
-    width: '100%',
-    justifyContent: 'flex-start',
-  },
+  divider: { height: '1px', backgroundColor: colors.separator, marginBlock: '2px' },
+  clearButton: { width: '100%', justifyContent: 'flex-start' },
 });
-
-const toProfileKey = (
-  profile: Pick<ElectronPublicBrowserExternalProfile, 'source' | 'profileId'>
-) => `${profile.source}:${profile.profileId}`;
-
-const readLastProfileKey = (): string | null => {
-  try {
-    return typeof window !== 'undefined'
-      ? window.localStorage.getItem(LAST_PROFILE_STORAGE_KEY)
-      : null;
-  } catch {
-    return null;
-  }
-};
-
-const rememberLastProfileKey = (key: string): void => {
-  try {
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(LAST_PROFILE_STORAGE_KEY, key);
-    }
-  } catch {}
-};
 
 const getDisplayHost = (rawUrl: string): string => {
   try {
@@ -177,64 +111,46 @@ export function PublicBrowserSessionMenu({
   const [open, setOpen] = useState(false);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
   const [profiles, setProfiles] = useState<ElectronPublicBrowserExternalProfile[]>([]);
-  const [unsupportedNote, setUnsupportedNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [importingKey, setImportingKey] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
-  const [lastUsedKey, setLastUsedKey] = useState<string | null>(() => readLastProfileKey());
-  const loadSeqRef = useRef(0);
 
   const host = useMemo(() => getDisplayHost(url), [url]);
 
-  const loadProfiles = useCallback(async () => {
+  useEffect(() => {
+    if (!open) return;
     const bridge = getPublicBrowserBridge();
     if (!bridge) return;
-    const seq = ++loadSeqRef.current;
+    let cancelled = false;
     setLoadingProfiles(true);
     setError(null);
-    try {
-      const result = await bridge.listExternalProfiles();
-      if (seq !== loadSeqRef.current) return;
-      if (!result.ok) {
-        setError(result.error);
+    void bridge.listExternalProfiles().then(
+      (result) => {
+        if (cancelled) return;
+        if (result.ok) {
+          setProfiles(result.profiles);
+        } else {
+          setError(result.error);
+          setProfiles([]);
+        }
+        setLoadingProfiles(false);
+      },
+      (err: unknown) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
         setProfiles([]);
-        setUnsupportedNote(null);
-      } else {
-        setProfiles(result.profiles);
-        setUnsupportedNote(result.unsupportedNote ?? null);
-      }
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-      setProfiles([]);
-    } finally {
-      if (seq === loadSeqRef.current) {
         setLoadingProfiles(false);
       }
-    }
-  }, []);
-
-  useEffect(() => {
-    if (open) {
-      void loadProfiles();
-    } else {
-      loadSeqRef.current += 1;
-    }
-  }, [open, loadProfiles]);
-
-  const sortedProfiles = useMemo(() => {
-    if (!lastUsedKey) return profiles;
-    return [...profiles].sort((left, right) => {
-      const leftMatch = toProfileKey(left) === lastUsedKey ? 1 : 0;
-      const rightMatch = toProfileKey(right) === lastUsedKey ? 1 : 0;
-      return rightMatch - leftMatch;
-    });
-  }, [lastUsedKey, profiles]);
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   const handleImport = async (profile: ElectronPublicBrowserExternalProfile) => {
     const bridge = getPublicBrowserBridge();
     if (!bridge) return;
-    const key = toProfileKey(profile);
+    const key = `${profile.source}:${profile.profileId}`;
     setImportingKey(key);
     setError(null);
     try {
@@ -243,18 +159,13 @@ export function PublicBrowserSessionMenu({
         setError(result.error);
         return;
       }
-      rememberLastProfileKey(key);
-      setLastUsedKey(key);
+      const browserLabel = `${result.browserName} (${result.profileName})`;
       if (result.importedCount > 0) {
         toast.success(
           t(
             'sessions.browser.session.importSuccess',
             'Imported {{count}} cookies for {{domain}} from {{browser}}',
-            {
-              count: result.importedCount,
-              domain: result.domain,
-              browser: `${result.browserName} (${result.profileName})`,
-            }
+            { count: result.importedCount, domain: result.domain, browser: browserLabel }
           ),
           {
             description: t(
@@ -269,10 +180,7 @@ export function PublicBrowserSessionMenu({
           t(
             'sessions.browser.session.importEmpty',
             'No cookies found for {{domain}} in {{browser}}',
-            {
-              domain: result.domain,
-              browser: `${result.browserName} (${result.profileName})`,
-            }
+            { domain: result.domain, browser: browserLabel }
           )
         );
       }
@@ -362,12 +270,11 @@ export function PublicBrowserSessionMenu({
                 {t('sessions.browser.session.detecting', 'Detecting local browser profiles…')}
               </span>
             </div>
-          ) : sortedProfiles.length > 0 ? (
+          ) : profiles.length > 0 ? (
             <div {...stylex.props(styles.list)}>
-              {sortedProfiles.map((profile) => {
-                const key = toProfileKey(profile);
+              {profiles.map((profile) => {
+                const key = `${profile.source}:${profile.profileId}`;
                 const isImporting = importingKey === key;
-                const isRecent = lastUsedKey === key;
                 return (
                   <button
                     key={key}
@@ -376,22 +283,15 @@ export function PublicBrowserSessionMenu({
                     onClick={() => void handleImport(profile)}
                     {...stylex.props(styles.profileButton)}
                   >
-                    <span {...stylex.props(styles.profileMeta)}>
-                      {isImporting ? (
-                        <Spinner label={null} size="small" />
-                      ) : (
-                        <Globe2 size={14} aria-hidden />
-                      )}
-                      <span {...stylex.props(styles.profileText)}>
-                        <span {...stylex.props(styles.profileBrowser)}>{profile.browserName}</span>
-                        <span {...stylex.props(styles.profileName)}>{profile.profileName}</span>
-                      </span>
+                    {isImporting ? (
+                      <Spinner label={null} size="small" />
+                    ) : (
+                      <Globe2 size={14} aria-hidden />
+                    )}
+                    <span {...stylex.props(styles.profileText)}>
+                      <span {...stylex.props(styles.profileBrowser)}>{profile.browserName}</span>
+                      <span {...stylex.props(styles.profileName)}>{profile.profileName}</span>
                     </span>
-                    {isRecent ? (
-                      <span {...stylex.props(styles.recentBadge)}>
-                        {t('sessions.browser.session.recent', 'Recent')}
-                      </span>
-                    ) : null}
                   </button>
                 );
               })}
@@ -404,8 +304,6 @@ export function PublicBrowserSessionMenu({
               )}
             </p>
           )}
-
-          {unsupportedNote ? <p {...stylex.props(styles.note)}>{unsupportedNote}</p> : null}
 
           <div {...stylex.props(styles.divider)} />
           <Button

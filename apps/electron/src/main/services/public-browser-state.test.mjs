@@ -2,11 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { EventEmitter } from 'node:events'
 import { observePublicBrowserInteraction } from './public-browser-interaction.ts'
-import {
-  mergePublicBrowserState,
-  shouldAllowPublicBrowserPopup,
-  shouldReloadAfterAsyncSessionOp
-} from './public-browser-state.ts'
+import { mergePublicBrowserState, shouldAllowPublicBrowserPopup } from './public-browser-state.ts'
 
 void test('keeps a requested URL authoritative until Chromium commits the navigation', () => {
   const previous = {
@@ -124,25 +120,6 @@ void test('popup policy allows public OAuth popups while blocking loopback/non-H
     shouldAllowPublicBrowserPopup({
       url: 'javascript:alert(1)',
       disposition: 'new-window'
-    }),
-    false
-  )
-})
-
-void test('async session reload guard skips reloading if the view navigated away or bumped navigationSequence while in flight', () => {
-  const start = { navigationSequence: 3, committedUrl: 'https://github.com/lody' }
-  assert.equal(shouldReloadAfterAsyncSessionOp(start, start), true)
-  assert.equal(
-    shouldReloadAfterAsyncSessionOp(start, {
-      navigationSequence: 4,
-      committedUrl: 'https://github.com/lody'
-    }),
-    false
-  )
-  assert.equal(
-    shouldReloadAfterAsyncSessionOp(start, {
-      navigationSequence: 3,
-      committedUrl: 'https://linear.app/issue'
     }),
     false
   )

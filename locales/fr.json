@@ -3313,7 +3313,6 @@
   "sessions.browser.session.title": "Réutiliser la connexion du navigateur",
   "sessions.browser.session.description": "Importez les cookies de {{host}} depuis un navigateur local. Les connexions dans Lody sont également conservées entre les sessions.",
   "sessions.browser.session.detecting": "Détection des profils de navigateur locaux…",
-  "sessions.browser.session.recent": "Récent",
   "sessions.browser.session.noProfiles": "Aucun profil de navigateur importable trouvé. Connectez-vous ici : Lody conservera votre session.",
   "sessions.browser.session.clearSite": "Effacer les cookies et données de {{host}}",
   "sessions.browser.session.importSuccess": "{{count}} cookies importés pour {{domain}} depuis {{browser}}",

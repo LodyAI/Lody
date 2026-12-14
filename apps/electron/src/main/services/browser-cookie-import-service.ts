@@ -19,8 +19,6 @@ import {
   firefoxExpiryToUnixSeconds,
   hostMatchesDomainScope,
   mapCookieSameSiteCode,
-  parseChromiumLocalStateProfiles,
-  parseFirefoxProfilesIni,
   resolveCookieDomainScope,
   toElectronCookieSetDetails,
   type CookieDomainScope,
@@ -88,27 +86,6 @@ const MAC_CHROMIUM_BROWSERS: readonly MacChromiumBrowserSpec[] = [
     ),
     keychainService: 'Brave Safe Storage',
     keychainAccount: 'Brave'
-  },
-  {
-    source: 'vivaldi',
-    browserName: 'Vivaldi',
-    relativeUserDataDir: path.join('Library', 'Application Support', 'Vivaldi'),
-    keychainService: 'Vivaldi Safe Storage',
-    keychainAccount: 'Vivaldi'
-  },
-  {
-    source: 'chrome-beta',
-    browserName: 'Google Chrome Beta',
-    relativeUserDataDir: path.join('Library', 'Application Support', 'Google', 'Chrome Beta'),
-    keychainService: 'Chrome Safe Storage',
-    keychainAccount: 'Chrome'
-  },
-  {
-    source: 'chrome-canary',
-    browserName: 'Google Chrome Canary',
-    relativeUserDataDir: path.join('Library', 'Application Support', 'Google', 'Chrome Canary'),
-    keychainService: 'Chrome Safe Storage',
-    keychainAccount: 'Chrome'
   }
 ]
 
@@ -136,7 +113,6 @@ type ChromiumCookieRow = {
   is_secure: number
   is_httponly: number
   samesite: number
-  top_frame_site_key?: string | null
 }
 
 type FirefoxCookieRow = {
@@ -148,12 +124,6 @@ type FirefoxCookieRow = {
   isSecure: number
   isHttpOnly: number
   sameSite: number
-  originAttributes?: string | null
-}
-
-type ReadCookiesResult = {
-  readonly cookies: RawImportedCookie[]
-  readonly skippedCount: number
 }
 
 export type CookieTargetSession = {
@@ -167,17 +137,9 @@ export type BrowserCookieImportServiceOptions = {
   readonly platform?: NodeJS.Platform
   readonly homeDir?: string
   readonly appDataDir?: string
-  readonly localAppDataDir?: string
   readonly readMacKeychainPassword?: (service: string, account: string) => Promise<string>
   readonly openSqlite?: (filePath: string) => SqliteDatabase
   readonly nowUnixSeconds?: () => number
-}
-
-class KeychainAccessDeniedError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = 'KeychainAccessDeniedError'
-  }
 }
 
 async function fileExists(targetPath: string): Promise<boolean> {
@@ -189,92 +151,36 @@ async function fileExists(targetPath: string): Promise<boolean> {
   }
 }
 
-function isSafeRelativeProfileDir(name: string): boolean {
-  if (!name || name === '.' || name === '..') return false
-  return !name.includes('/') && !name.includes('\\') && !name.includes('\0')
-}
-
 function buildScopeSqlWhere(
   column: 'host_key' | 'host',
   scope: CookieDomainScope
 ): { sql: string; params: string[] } {
-  if (scope.matchSubdomains) {
-    return {
-      sql: `lower(${column}) = ? OR lower(${column}) = ? OR lower(${column}) LIKE ?`,
-      params: [scope.domain, `.${scope.domain}`, `%.${scope.domain}`]
-    }
-  }
-  return {
-    sql: `lower(${column}) = ? OR lower(${column}) = ?`,
-    params: [scope.domain, `.${scope.domain}`]
-  }
-}
-
-function readTableColumns(db: SqliteDatabase, table: 'cookies' | 'moz_cookies'): Set<string> {
-  try {
-    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name?: unknown }[]
-    const cols = new Set<string>()
-    for (const row of rows) {
-      if (typeof row.name === 'string') cols.add(row.name)
-    }
-    return cols
-  } catch {
-    return new Set()
-  }
-}
-
-function readSqliteUserVersion(db: SqliteDatabase): number {
-  try {
-    const row = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined
-    return typeof row?.user_version === 'number' && Number.isFinite(row.user_version)
-      ? row.user_version
-      : 0
-  } catch {
-    return 0
-  }
-}
-
-function isKeychainDeniedResult(exitCode: number | null, stderr: string): boolean {
-  const text = stderr.toLowerCase()
-  return (
-    exitCode === 128 ||
-    exitCode === 36 ||
-    text.includes('user interaction is not allowed') ||
-    text.includes('canceled') ||
-    text.includes('cancelled') ||
-    text.includes('denied') ||
-    text.includes('authorization') ||
-    text.includes('errsecauthfailed')
-  )
+  return scope.matchSubdomains
+    ? {
+        sql: `(lower(${column}) = ? OR lower(${column}) = ? OR lower(${column}) LIKE ?)`,
+        params: [scope.domain, `.${scope.domain}`, `%.${scope.domain}`]
+      }
+    : {
+        sql: `(lower(${column}) = ? OR lower(${column}) = ?)`,
+        params: [scope.domain, `.${scope.domain}`]
+      }
 }
 
 async function defaultReadMacKeychainPassword(service: string, account: string): Promise<string> {
-  const candidates: string[][] = [
-    ['find-generic-password', '-w', '-s', service, '-a', account],
-    ['find-generic-password', '-w', '-s', service]
-  ]
-
-  for (let index = 0; index < candidates.length; index += 1) {
-    const result = await runCommandTextLegacy({
-      command: '/usr/bin/security',
-      args: candidates[index],
-      timeout: 30_000,
-      maxOutputBytes: 64 * 1024,
-      check: 'none'
-    })
-    if (result.code === 0) return result.stdout.replace(/\r?\n$/, '')
-    if (isKeychainDeniedResult(result.code, result.stderr)) {
-      throw new KeychainAccessDeniedError(
-        'macOS Keychain access was denied. Allow access when prompted, or sign in directly in Lody.'
-      )
-    }
-    const canRetryWithoutAccount =
-      index === 0 && result.stderr.toLowerCase().includes('could not be found')
-    if (!canRetryWithoutAccount) {
-      throw new Error(result.stderr.trim() || `security exited with code ${result.code}`)
-    }
+  const result = await runCommandTextLegacy({
+    command: '/usr/bin/security',
+    args: ['find-generic-password', '-w', '-s', service, '-a', account],
+    timeout: 30_000,
+    maxOutputBytes: 64 * 1024,
+    check: 'none'
+  })
+  if (result.code === 0) return result.stdout.replace(/\r?\n$/, '')
+  if (result.code === 128 || result.code === 36) {
+    throw new Error(
+      'macOS Keychain access was denied. Allow access when prompted, or sign in directly in Lody.'
+    )
   }
-  throw new Error(`Keychain entry not found for ${service}`)
+  throw new Error(result.stderr.trim() || `Keychain lookup failed (exit ${result.code})`)
 }
 
 let cachedSqliteCtor: SqliteDatabaseConstructor | null = null
@@ -297,9 +203,8 @@ async function withSqliteSnapshot<T>(
   try {
     await copyFile(sourceDbPath, snapshotPath)
     for (const suffix of ['-wal', '-shm']) {
-      const sidecarSrc = `${sourceDbPath}${suffix}`
-      if (await fileExists(sidecarSrc)) {
-        await copyFile(sidecarSrc, `${snapshotPath}${suffix}`).catch(() => {})
+      if (await fileExists(`${sourceDbPath}${suffix}`)) {
+        await copyFile(`${sourceDbPath}${suffix}`, `${snapshotPath}${suffix}`).catch(() => {})
       }
     }
     db = openSqlite(snapshotPath)
@@ -312,11 +217,66 @@ async function withSqliteSnapshot<T>(
   }
 }
 
+async function readChromiumProfileNames(userDataDir: string): Promise<Map<string, string>> {
+  const names = new Map<string, string>()
+  try {
+    const parsed = JSON.parse(await readFile(path.join(userDataDir, 'Local State'), 'utf8')) as {
+      profile?: { info_cache?: Record<string, { name?: unknown; user_name?: unknown }> }
+    }
+    for (const [id, info] of Object.entries(parsed?.profile?.info_cache ?? {})) {
+      const primary = typeof info?.name === 'string' && info.name.trim() ? info.name.trim() : id
+      const email =
+        typeof info?.user_name === 'string' && info.user_name.trim() ? info.user_name.trim() : ''
+      names.set(id, email && email !== primary ? `${primary} (${email})` : primary)
+    }
+  } catch {}
+  return names
+}
+
+function parseFirefoxProfilesIni(
+  iniText: string
+): { name: string; path: string; isRelative: boolean; isDefault: boolean }[] {
+  const profiles: { name: string; path: string; isRelative: boolean; isDefault: boolean }[] = []
+  let current: { name?: string; path?: string; isRelative: boolean; isDefault: boolean } | null =
+    null
+  const flush = () => {
+    if (current?.path) {
+      profiles.push({
+        name: current.name || current.path,
+        path: current.path,
+        isRelative: current.isRelative,
+        isDefault: current.isDefault
+      })
+    }
+    current = null
+  }
+  for (const rawLine of iniText.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.startsWith('[') && line.endsWith(']')) {
+      flush()
+      if (/^Profile\d+$/i.test(line.slice(1, -1))) {
+        current = { isRelative: true, isDefault: false }
+      }
+      continue
+    }
+    if (!current) continue
+    const eq = line.indexOf('=')
+    if (eq <= 0) continue
+    const key = line.slice(0, eq).trim()
+    const val = line.slice(eq + 1).trim()
+    if (key === 'Name') current.name = val
+    else if (key === 'Path') current.path = val
+    else if (key === 'IsRelative') current.isRelative = val !== '0'
+    else if (key === 'Default') current.isDefault = val === '1'
+  }
+  flush()
+  return profiles
+}
+
 export class BrowserCookieImportService {
   private readonly platform: NodeJS.Platform
   private readonly homeDir: string
   private readonly appDataDir: string
-  private readonly localAppDataDir: string
   private readonly readMacKeychainPassword: (service: string, account: string) => Promise<string>
   private readonly openSqlite: (filePath: string) => SqliteDatabase
   private readonly nowUnixSeconds: () => number
@@ -327,10 +287,6 @@ export class BrowserCookieImportService {
     this.homeDir = options.homeDir ?? os.homedir()
     this.appDataDir =
       options.appDataDir ?? process.env.APPDATA ?? path.join(this.homeDir, 'AppData', 'Roaming')
-    this.localAppDataDir =
-      options.localAppDataDir ??
-      process.env.LOCALAPPDATA ??
-      path.join(this.homeDir, 'AppData', 'Local')
     this.readMacKeychainPassword = options.readMacKeychainPassword ?? defaultReadMacKeychainPassword
     this.openSqlite = options.openSqlite ?? defaultOpenSqlite
     this.nowUnixSeconds = options.nowUnixSeconds ?? (() => Math.floor(Date.now() / 1000))
@@ -339,17 +295,14 @@ export class BrowserCookieImportService {
   async listProfiles(): Promise<ElectronPublicBrowserListProfilesResult> {
     try {
       const resolved = await this.discoverProfiles()
-      const profiles: ElectronPublicBrowserExternalProfile[] = resolved.map((item) => ({
-        source: item.source,
-        browserName: item.browserName,
-        profileId: item.profileId,
-        profileName: item.profileName
-      }))
-      const unsupportedNote = await this.detectUnsupportedNote()
       return {
         ok: true,
-        profiles,
-        ...(unsupportedNote ? { unsupportedNote } : {})
+        profiles: resolved.map(({ source, browserName, profileId, profileName }) => ({
+          source,
+          browserName,
+          profileId,
+          profileName
+        }))
       }
     } catch (error) {
       return { ok: false, error: formatUnknownError(error) }
@@ -364,72 +317,36 @@ export class BrowserCookieImportService {
     onImported?: () => void
   }): Promise<ElectronPublicBrowserImportCookiesResult> {
     const publicUrl = parsePublicWebUrl(input.url)
-    if (!publicUrl) {
-      return {
-        ok: false,
-        code: 'invalid_url',
-        error: 'Cookie import is only available for public web pages.'
-      }
-    }
-    const targetScope = resolveCookieDomainScope(new URL(publicUrl).hostname)
+    const targetScope = publicUrl ? resolveCookieDomainScope(new URL(publicUrl).hostname) : null
     if (!targetScope) {
-      return {
-        ok: false,
-        code: 'invalid_url',
-        error: 'Could not determine a valid domain for this page.'
-      }
+      return { ok: false, error: 'Cookie import is only available for public web pages.' }
     }
 
-    if (input.source !== 'firefox' && this.platform !== 'darwin') {
-      return {
-        ok: false,
-        code: 'unsupported_platform',
-        error:
-          this.platform === 'win32'
-            ? 'Chrome/Edge on Windows uses App-Bound Encryption and cannot be imported directly. Sign in once here and Lody will save your session.'
-            : 'Direct Chromium cookie import is currently supported on macOS. Sign in once here and Lody will save your session.'
-      }
-    }
-
-    const profiles = await this.discoverProfiles()
-    const profile = profiles.find(
+    const profile = (await this.discoverProfiles()).find(
       (candidate) => candidate.source === input.source && candidate.profileId === input.profileId
     )
     if (!profile) {
-      return {
-        ok: false,
-        code: 'profile_not_found',
-        error: 'The selected browser profile could not be found.'
-      }
+      return { ok: false, error: 'The selected browser profile could not be found.' }
     }
 
-    let readResult: ReadCookiesResult
+    let rawCookies: RawImportedCookie[]
     try {
-      readResult =
+      rawCookies =
         profile.source === 'firefox'
           ? await this.readFirefoxCookies(profile.cookieDbPath, targetScope)
           : await this.readMacChromiumCookies(profile, targetScope)
     } catch (error) {
-      if (error instanceof KeychainAccessDeniedError) {
-        return { ok: false, code: 'keychain_denied', error: error.message }
-      }
-      return {
-        ok: false,
-        code: 'read_failed',
-        error: `Failed to read cookies from ${profile.browserName}: ${formatUnknownError(error)}`
-      }
+      return { ok: false, error: formatUnknownError(error) }
     }
 
     const nowSec = this.nowUnixSeconds()
     let importedCount = 0
-    let skippedCount = readResult.skippedCount
+    let skippedCount = 0
 
-    for (const cookie of readResult.cookies) {
-      if (!hostMatchesDomainScope(cookie.host, targetScope)) {
-        skippedCount += 1
-        continue
-      }
-      const details = toElectronCookieSetDetails(cookie, nowSec)
+    for (const cookie of rawCookies) {
+      const details = hostMatchesDomainScope(cookie.host, targetScope)
+        ? toElectronCookieSetDetails(cookie, nowSec)
+        : null
       if (!details) {
         skippedCount += 1
         continue
@@ -474,45 +391,31 @@ export class BrowserCookieImportService {
     const userDataDir = path.join(this.homeDir, spec.relativeUserDataDir)
     if (!(await fileExists(userDataDir))) return []
 
-    const nameById = new Map<string, string>()
-    try {
-      const rawLocalState = await readFile(path.join(userDataDir, 'Local State'), 'utf8')
-      for (const entry of parseChromiumLocalStateProfiles(rawLocalState)) {
-        if (isSafeRelativeProfileDir(entry.profileId)) {
-          nameById.set(entry.profileId, entry.profileName)
-        }
-      }
-    } catch {}
-
-    const candidateDirs = new Set<string>(nameById.keys())
-    try {
-      const entries = await readdir(userDataDir, { withFileTypes: true })
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue
-        if (entry.name === 'Default' || /^Profile \d+$/.test(entry.name)) {
-          candidateDirs.add(entry.name)
-        }
-      }
-    } catch {
-      return []
-    }
-
-    const orderedIds = [...candidateDirs].sort((left, right) => {
-      if (left === 'Default') return -1
-      if (right === 'Default') return 1
-      return left.localeCompare(right, undefined, { numeric: true })
-    })
+    const names = await readChromiumProfileNames(userDataDir)
+    const entries = await readdir(userDataDir, { withFileTypes: true }).catch(() => [])
+    const profileIds = entries
+      .filter(
+        (entry) =>
+          entry.isDirectory() && (entry.name === 'Default' || /^Profile \d+$/.test(entry.name))
+      )
+      .map((entry) => entry.name)
+      .sort((a, b) =>
+        a === 'Default'
+          ? -1
+          : b === 'Default'
+            ? 1
+            : a.localeCompare(b, undefined, { numeric: true })
+      )
 
     const profiles: ResolvedMacChromiumProfile[] = []
-    for (const profileId of orderedIds) {
-      if (!isSafeRelativeProfileDir(profileId)) continue
+    for (const profileId of profileIds) {
       const cookieDbPath = path.join(userDataDir, profileId, 'Cookies')
       if (!(await fileExists(cookieDbPath))) continue
       profiles.push({
         source: spec.source,
         browserName: spec.browserName,
         profileId,
-        profileName: nameById.get(profileId) ?? profileId,
+        profileName: names.get(profileId) ?? profileId,
         cookieDbPath,
         keychainService: spec.keychainService,
         keychainAccount: spec.keychainAccount
@@ -521,33 +424,25 @@ export class BrowserCookieImportService {
     return profiles
   }
 
-  private getFirefoxBaseDir(): string {
-    if (this.platform === 'darwin') {
-      return path.join(this.homeDir, 'Library', 'Application Support', 'Firefox')
-    }
-    if (this.platform === 'win32') {
-      return path.join(this.appDataDir, 'Mozilla', 'Firefox')
-    }
-    return path.join(this.homeDir, '.mozilla', 'firefox')
-  }
-
   private async discoverFirefoxProfiles(): Promise<ResolvedFirefoxProfile[]> {
-    const baseDir = this.getFirefoxBaseDir()
+    const baseDir =
+      this.platform === 'darwin'
+        ? path.join(this.homeDir, 'Library', 'Application Support', 'Firefox')
+        : this.platform === 'win32'
+          ? path.join(this.appDataDir, 'Mozilla', 'Firefox')
+          : path.join(this.homeDir, '.mozilla', 'firefox')
     if (!(await fileExists(baseDir))) return []
-
-    const profiles: ResolvedFirefoxProfile[] = []
-    const seenPaths = new Set<string>()
 
     try {
       const parsed = parseFirefoxProfilesIni(
         await readFile(path.join(baseDir, 'profiles.ini'), 'utf8')
       )
       parsed.sort((left, right) => Number(right.isDefault) - Number(left.isDefault))
+      const profiles: ResolvedFirefoxProfile[] = []
       for (const entry of parsed) {
         const profileDir = entry.isRelative ? path.resolve(baseDir, entry.path) : entry.path
         const cookieDbPath = path.join(profileDir, 'cookies.sqlite')
-        if (seenPaths.has(cookieDbPath) || !(await fileExists(cookieDbPath))) continue
-        seenPaths.add(cookieDbPath)
+        if (!(await fileExists(cookieDbPath))) continue
         profiles.push({
           source: 'firefox',
           browserName: 'Firefox',
@@ -556,49 +451,17 @@ export class BrowserCookieImportService {
           cookieDbPath
         })
       }
-    } catch {}
-
-    const profilesRoot =
-      this.platform === 'darwin' || this.platform === 'win32'
-        ? path.join(baseDir, 'Profiles')
-        : baseDir
-    try {
-      const entries = await readdir(profilesRoot, { withFileTypes: true })
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue
-        const cookieDbPath = path.join(profilesRoot, entry.name, 'cookies.sqlite')
-        if (seenPaths.has(cookieDbPath) || !(await fileExists(cookieDbPath))) continue
-        seenPaths.add(cookieDbPath)
-        profiles.push({
-          source: 'firefox',
-          browserName: 'Firefox',
-          profileId: entry.name,
-          profileName: entry.name,
-          cookieDbPath
-        })
-      }
-    } catch {}
-
-    return profiles
-  }
-
-  private async detectUnsupportedNote(): Promise<string | undefined> {
-    if (this.platform === 'win32') {
-      const winChrome = path.join(this.localAppDataDir, 'Google', 'Chrome', 'User Data')
-      const winEdge = path.join(this.localAppDataDir, 'Microsoft', 'Edge', 'User Data')
-      if ((await fileExists(winChrome)) || (await fileExists(winEdge))) {
-        return 'Chrome and Edge on Windows use App-Bound Encryption and cannot be imported directly. Sign in once here and Lody will save your session.'
-      }
+      return profiles
+    } catch {
+      return []
     }
-    return undefined
   }
 
   private async getMacChromiumAesKey(service: string, account: string): Promise<Buffer> {
     const cacheKey = `${service}\0${account}`
     const cached = this.macAesKeyCache.get(cacheKey)
     if (cached) return cached
-    const password = await this.readMacKeychainPassword(service, account)
-    const key = deriveMacChromiumAesKey(password)
+    const key = deriveMacChromiumAesKey(await this.readMacKeychainPassword(service, account))
     this.macAesKeyCache.set(cacheKey, key)
     return key
   }
@@ -606,38 +469,26 @@ export class BrowserCookieImportService {
   private async readMacChromiumCookies(
     profile: ResolvedMacChromiumProfile,
     targetScope: CookieDomainScope
-  ): Promise<ReadCookiesResult> {
+  ): Promise<RawImportedCookie[]> {
     const aesKey = await this.getMacChromiumAesKey(profile.keychainService, profile.keychainAccount)
     const where = buildScopeSqlWhere('host_key', targetScope)
 
     return await withSqliteSnapshot(profile.cookieDbPath, this.openSqlite, (db) => {
-      let dbMetaVersion = 0
-      try {
-        const metaRow = db.prepare("SELECT value FROM meta WHERE key = 'version' LIMIT 1").get() as
-          | { value?: string | number }
-          | undefined
-        if (metaRow?.value !== undefined) {
-          dbMetaVersion = Number(metaRow.value) || 0
-        }
-      } catch {}
+      const metaRow = db.prepare("SELECT value FROM meta WHERE key = 'version' LIMIT 1").get() as
+        | { value?: string | number }
+        | undefined
+      const dbMetaVersion = Number(metaRow?.value ?? 0) || 0
 
-      const columns = readTableColumns(db, 'cookies')
-      const selectPartition = columns.has('top_frame_site_key') ? ', top_frame_site_key' : ''
       const rows = db
         .prepare(
-          `SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite${selectPartition}
+          `SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite
            FROM cookies
-           WHERE ${where.sql}`
+           WHERE ${where.sql} AND (top_frame_site_key IS NULL OR top_frame_site_key = '')`
         )
         .all(...where.params) as ChromiumCookieRow[]
 
       const cookies: RawImportedCookie[] = []
-      let skippedCount = 0
       for (const row of rows) {
-        if (typeof row.top_frame_site_key === 'string' && row.top_frame_site_key.trim() !== '') {
-          skippedCount += 1
-          continue
-        }
         const decrypted = decryptMacChromiumCookieValue({
           plainValue: row.value ?? '',
           encryptedValue: row.encrypted_value,
@@ -645,10 +496,7 @@ export class BrowserCookieImportService {
           aesKey,
           dbMetaVersion
         })
-        if (decrypted === null) {
-          skippedCount += 1
-          continue
-        }
+        if (decrypted === null) continue
         cookies.push({
           host: row.host_key,
           name: row.name,
@@ -660,46 +508,39 @@ export class BrowserCookieImportService {
           expirationDate: chromeMicrosToUnixSeconds(row.expires_utc)
         })
       }
-      return { cookies, skippedCount }
+      return cookies
     })
   }
 
   private async readFirefoxCookies(
     cookieDbPath: string,
     targetScope: CookieDomainScope
-  ): Promise<ReadCookiesResult> {
+  ): Promise<RawImportedCookie[]> {
     const where = buildScopeSqlWhere('host', targetScope)
     return await withSqliteSnapshot(cookieDbPath, this.openSqlite, (db) => {
-      const schemaVersion = readSqliteUserVersion(db)
-      const columns = readTableColumns(db, 'moz_cookies')
-      const selectOriginAttrs = columns.has('originAttributes') ? ', originAttributes' : ''
+      const versionRow = db.prepare('PRAGMA user_version').get() as
+        | { user_version?: number }
+        | undefined
+      const schemaVersion = Number(versionRow?.user_version ?? 0) || 0
+
       const rows = db
         .prepare(
-          `SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite${selectOriginAttrs}
+          `SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
            FROM moz_cookies
-           WHERE ${where.sql}`
+           WHERE ${where.sql} AND (originAttributes IS NULL OR originAttributes = '')`
         )
         .all(...where.params) as FirefoxCookieRow[]
 
-      const cookies: RawImportedCookie[] = []
-      let skippedCount = 0
-      for (const row of rows) {
-        if (typeof row.originAttributes === 'string' && row.originAttributes.trim() !== '') {
-          skippedCount += 1
-          continue
-        }
-        cookies.push({
-          host: row.host,
-          name: row.name,
-          value: row.value ?? '',
-          path: row.path || '/',
-          secure: Boolean(row.isSecure),
-          httpOnly: Boolean(row.isHttpOnly),
-          sameSite: mapCookieSameSiteCode(row.sameSite),
-          expirationDate: firefoxExpiryToUnixSeconds(row.expiry, schemaVersion)
-        })
-      }
-      return { cookies, skippedCount }
+      return rows.map((row) => ({
+        host: row.host,
+        name: row.name,
+        value: row.value ?? '',
+        path: row.path || '/',
+        secure: Boolean(row.isSecure),
+        httpOnly: Boolean(row.isHttpOnly),
+        sameSite: mapCookieSameSiteCode(row.sameSite),
+        expirationDate: firefoxExpiryToUnixSeconds(row.expiry, schemaVersion)
+      }))
     })
   }
 }

@@ -3436,7 +3436,6 @@
   "sessions.browser.session.title": "Reuse browser login",
   "sessions.browser.session.description": "Import cookies for {{host}} from a local browser. Logins inside Lody also stay saved across sessions.",
   "sessions.browser.session.detecting": "Detecting local browser profiles…",
-  "sessions.browser.session.recent": "Recent",
   "sessions.browser.session.noProfiles": "No importable browser profiles found. Sign in directly here — Lody keeps your session saved.",
   "sessions.browser.session.clearSite": "Clear cookies & data for {{host}}",
   "sessions.browser.session.importSuccess": "Imported {{count}} cookies for {{domain}} from {{browser}}",

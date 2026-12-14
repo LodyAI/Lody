@@ -3313,7 +3313,6 @@
   "sessions.browser.session.title": "브라우저 로그인 재사용",
   "sessions.browser.session.description": "로컬 브라우저에서 {{host}} 쿠키를 가져옵니다. Lody에서 직접 로그인해도 세션 간에 유지됩니다.",
   "sessions.browser.session.detecting": "로컬 브라우저 프로필 검색 중…",
-  "sessions.browser.session.recent": "최근",
   "sessions.browser.session.noProfiles": "가져올 수 있는 브라우저 프로필을 찾지 못했습니다. 여기서 직접 로그인하면 Lody가 세션을 유지합니다.",
   "sessions.browser.session.clearSite": "{{host}}의 쿠키 및 사이트 데이터 지우기",
   "sessions.browser.session.importSuccess": "{{browser}}에서 {{domain}} 쿠키 {{count}}개를 가져왔습니다",

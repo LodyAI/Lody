@@ -3313,7 +3313,6 @@
   "sessions.browser.session.title": "Использовать вход из браузера",
   "sessions.browser.session.description": "Импортируйте cookie для {{host}} из локального браузера. Вход внутри Lody также сохраняется между сессиями.",
   "sessions.browser.session.detecting": "Поиск локальных профилей браузеров…",
-  "sessions.browser.session.recent": "Недавний",
   "sessions.browser.session.noProfiles": "Подходящие профили браузеров не найдены. Войдите здесь напрямую — Lody сохранит сессию.",
   "sessions.browser.session.clearSite": "Очистить cookie и данные для {{host}}",
   "sessions.browser.session.importSuccess": "Импортировано {{count}} cookie для {{domain}} из {{browser}}",

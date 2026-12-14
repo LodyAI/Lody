@@ -3313,7 +3313,6 @@
   "sessions.browser.session.title": "ブラウザのログイン状態を再利用",
   "sessions.browser.session.description": "ローカルブラウザから {{host}} の Cookie をインポートします。Lody 内でログインした場合もセッションをまたいで保存されます。",
   "sessions.browser.session.detecting": "ローカルブラウザのプロファイルを検出中…",
-  "sessions.browser.session.recent": "最近",
   "sessions.browser.session.noProfiles": "インポート可能なブラウザプロファイルが見つかりません。ここでログインすると Lody がセッションを保持します。",
   "sessions.browser.session.clearSite": "{{host}} の Cookie とサイトデータを消去",
   "sessions.browser.session.importSuccess": "{{browser}} から {{domain}} の Cookie を {{count}} 件インポートしました",

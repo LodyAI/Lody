@@ -111,7 +111,7 @@ void test('macOS Chromium v10 decryption handles legacy rows, strips verified Ch
   )
 })
 
-void test('Electron cookie conversion preserves host-only cookies, enforces __Host- and expiry invariants, converts Firefox v16 ms expiry, and downgrades insecure SameSite=None', () => {
+void test('Electron cookie conversion preserves host-only cookies, filters expired rows, and converts Firefox v16 ms expiry', () => {
   const now = 1_800_000_000
   assert.equal(firefoxExpiryToUnixSeconds((now + 3600) * 1000, 16), now + 3600)
   assert.equal(firefoxExpiryToUnixSeconds(now + 3600, 15), now + 3600)
@@ -148,39 +148,6 @@ void test('Electron cookie conversion preserves host-only cookies, enforces __Ho
   )
   assert.ok(domainCookie)
   assert.equal(domainCookie.domain, '.github.com')
-
-  const downgradedSameSite = toElectronCookieSetDetails(
-    {
-      host: 'example.com',
-      name: 'pref',
-      value: '1',
-      path: '/',
-      secure: false,
-      httpOnly: false,
-      sameSite: 'no_restriction',
-      expirationDate: now + 3600
-    },
-    now
-  )
-  assert.ok(downgradedSameSite)
-  assert.equal(downgradedSameSite.sameSite, 'unspecified')
-
-  assert.equal(
-    toElectronCookieSetDetails(
-      {
-        host: '.github.com',
-        name: '__Host-bad',
-        value: 'xyz',
-        path: '/',
-        secure: true,
-        httpOnly: true,
-        sameSite: 'lax',
-        expirationDate: now + 3600
-      },
-      now
-    ),
-    null
-  )
 
   assert.equal(
     toElectronCookieSetDetails(
@@ -385,7 +352,6 @@ void test('BrowserCookieImportService imports only unpartitioned default-contain
     assert.equal(chromeImport.ok, true)
     assert.equal(chromeImport.domain, 'a.blogspot.com')
     assert.equal(chromeImport.importedCount, 1)
-    assert.equal(chromeImport.skippedCount, 1)
     assert.equal(writtenChrome.length, 1)
     assert.equal(writtenChrome[0].name, 'blog_session')
     assert.equal(writtenChrome[0].value, 'blog-a-secret')
@@ -409,7 +375,7 @@ void test('BrowserCookieImportService imports only unpartitioned default-contain
     })
     assert.equal(ffImport.ok, true)
     assert.equal(ffImport.importedCount, 1)
-    assert.equal(ffImport.skippedCount, 2)
+    assert.equal(ffImport.skippedCount, 1)
     assert.equal(writtenFirefox.length, 1)
     assert.equal(writtenFirefox[0].name, 'lin_sess')
     assert.equal(writtenFirefox[0].value, 'default-container-token')

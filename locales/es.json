@@ -3313,7 +3313,6 @@
   "sessions.browser.session.title": "Reutilizar sesión del navegador",
   "sessions.browser.session.description": "Importa cookies de {{host}} desde un navegador local. Los inicios de sesión en Lody también se conservan entre sesiones.",
   "sessions.browser.session.detecting": "Detectando perfiles de navegadores locales…",
-  "sessions.browser.session.recent": "Reciente",
   "sessions.browser.session.noProfiles": "No se encontraron perfiles de navegador importables. Inicia sesión aquí y Lody guardará tu sesión.",
   "sessions.browser.session.clearSite": "Borrar cookies y datos de {{host}}",
   "sessions.browser.session.importSuccess": "Se importaron {{count}} cookies de {{domain}} desde {{browser}}",

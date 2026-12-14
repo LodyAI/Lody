@@ -87,18 +87,3 @@ export function shouldAllowPublicBrowserPopup(details: {
   if (details.disposition === 'new-window') return true
   return Boolean(details.features && POPUP_FEATURE_PATTERN.test(details.features))
 }
-
-export type PublicBrowserReloadSnapshot = {
-  readonly navigationSequence: number
-  readonly committedUrl: string
-}
-
-export function shouldReloadAfterAsyncSessionOp(
-  snapshot: PublicBrowserReloadSnapshot,
-  current: PublicBrowserReloadSnapshot
-): boolean {
-  return (
-    current.navigationSequence === snapshot.navigationSequence &&
-    current.committedUrl === snapshot.committedUrl
-  )
-}
