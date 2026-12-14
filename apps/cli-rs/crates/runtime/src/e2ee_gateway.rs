@@ -1,3 +1,22 @@
+#[path = "e2ee_realtime_journal.rs"]
+pub mod e2ee_realtime_journal;
+#[path = "e2ee_trust.rs"]
+pub mod e2ee_trust;
+
+pub use e2ee_realtime_journal::{
+    InMemoryRealtimeJournalStore, REALTIME_CLOCK_SKEW_LIMIT_MS, RealtimeClaimPermit,
+    RealtimeClaimResult, RealtimeJournal, RealtimeJournalRecord, RealtimeJournalRequest,
+    RealtimeJournalState, RealtimeJournalStorePort, RealtimeRequestKey,
+};
+pub use e2ee_trust::{
+    ContinuationClaimInput, ContinuationProvenancePort, ContinuationSourceTurn, HumanExecutionRoot,
+    InMemoryMemberDerivationQuotaStore, LedgerE2eeWorkspaceTrust, MachineExecutionIntentAuthority,
+    MachineExecutionIntentPort, MachineKeyProvider, MachineSharingReadPort, MemberDerivationQuota,
+    MemberDerivationQuotaStorePort, MemberDerivationReservation, MemberDerivationRootKey,
+    VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
+    account_id_from_ledger_user_id, ledger_user_id_from_account_id,
+};
+
 use crate::sorbet_bridge::{
     DaemonStoreMirrorSink, execute_sorbet_control_command, unseal_sorbet_rpc_secrets,
     validate_sorbet_config_in_flock,
@@ -25,6 +44,7 @@ use loro_e2ee_core::content::P384_PUBLIC_KEY_BYTES;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
@@ -717,6 +737,15 @@ impl E2eeRemoteRpcGateway {
         &self,
         request: &RemoteE2eeRpcEnvelope,
     ) -> PortResult<AuthorizedRemoteE2eeRequest> {
+        self.authorize_request_with_replay_async(request, true)
+            .await
+    }
+
+    async fn authorize_request_with_replay_async(
+        &self,
+        request: &RemoteE2eeRpcEnvelope,
+        record_signed_replay: bool,
+    ) -> PortResult<AuthorizedRemoteE2eeRequest> {
         if request.machine_id != self.machine_id {
             return Err(PortError::with_code(
                 ErrorCode::MachineIdMismatch,
@@ -925,7 +954,9 @@ impl E2eeRemoteRpcGateway {
         }
 
         // X-04: fail-closed replay protection for verified signed write requests.
-        if policy.lane == E2eeRpcLane::Write || request.e2ee_intent.is_some() {
+        if record_signed_replay
+            && (policy.lane == E2eeRpcLane::Write || request.e2ee_intent.is_some())
+        {
             self.signed_replay_cache.lock().record_or_reject(
                 &request.workspace_id,
                 requester_device_id,
@@ -948,6 +979,64 @@ impl E2eeRemoteRpcGateway {
             sharing_reason,
             sorbet_config_id,
         })
+    }
+
+    /// Authorizes a request, then executes its opaque encrypted frame through the
+    /// shared exact-once journal before either Streams or Iroh can publish a result.
+    ///
+    /// `journal_request` must contain the original sealed request bytes and expiry
+    /// parsed by the authenticated transport. `execute` performs the business side
+    /// effect and returns the exact already-encrypted response frame to retain.
+    pub async fn authorize_and_execute_idempotent_async<F, Fut>(
+        &self,
+        request: RemoteE2eeRpcEnvelope,
+        journal: &RealtimeJournal,
+        journal_request: RealtimeJournalRequest,
+        local_now_ms: u64,
+        authenticated_now_ms: Option<u64>,
+        execute: F,
+    ) -> PortResult<Vec<u8>>
+    where
+        F: FnOnce(AuthorizedRemoteE2eeRequest, RemoteE2eeRpcEnvelope) -> Fut,
+        Fut: Future<Output = PortResult<Vec<u8>>>,
+    {
+        let authorized = self
+            .authorize_request_with_replay_async(&request, false)
+            .await?;
+        let trust = Arc::clone(&self.trust.read());
+        let current = trust
+            .workspace_trust(&request.workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "e2ee_workspace_unavailable: no verified ledger is admitted",
+                )
+            })?;
+        let requester_device_id = hex::decode(&request.requester_device_id_hex).map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("requester_device_id_hex is invalid: {err}"),
+            )
+        })?;
+        if journal_request.key.workspace_id != request.workspace_id
+            || journal_request.key.genesis != current.genesis
+            || journal_request.key.target_machine_id != self.machine_id.0
+            || journal_request.key.request_id != request.request_id
+            || requester_device_id.as_slice() != journal_request.requester_device_id
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "e2ee_realtime_request_mismatch: journal original does not match the authorized RPC envelope",
+            ));
+        }
+        journal
+            .execute_async(
+                journal_request,
+                local_now_ms,
+                authenticated_now_ms,
+                move || execute(authorized, request),
+            )
+            .await
     }
 
     /// Authorizes `request` and executes `sorbet/*` or supported remote E2EE RPCs.
