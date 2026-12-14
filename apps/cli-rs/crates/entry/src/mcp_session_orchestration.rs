@@ -7,85 +7,27 @@ use lody_app::{
     McpErrorEnvelope, McpOperationGetRequest, McpOperationListRequest, McpOrchestrationOutcome,
     PortError, VerifiedPrincipal, parse_lody_operation_cancel_call,
 };
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-fn opt_string_field(args: &Value, key: &str) -> Result<Option<String>, Value> {
+/// Reads an optional typed argument; `null` and absence are both `None`.
+fn field<T: DeserializeOwned>(args: &Value, key: &str) -> Result<Option<T>, Value> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(mcp_structured_error_result(
-            "INVALID_INPUT",
-            format!("{key} must be a string"),
-            false,
-        )),
+        Some(v) => T::deserialize(v).map(Some).map_err(|e| {
+            mcp_structured_error_result("INVALID_INPUT", format!("{key}: {e}"), false)
+        }),
     }
 }
 
-fn opt_bool_field(args: &Value, key: &str) -> Result<Option<bool>, Value> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(mcp_structured_error_result(
-            "INVALID_INPUT",
-            format!("{key} must be a boolean"),
-            false,
-        )),
-    }
-}
-
-fn opt_string_array_field(args: &Value, key: &str) -> Result<Option<Vec<String>>, Value> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(s) = item.as_str() else {
-                    return Err(mcp_structured_error_result(
-                        "INVALID_INPUT",
-                        format!("{key} items must be strings"),
-                        false,
-                    ));
-                };
-                out.push(s.to_string());
-            }
-            Ok(Some(out))
-        }
-        Some(_) => Err(mcp_structured_error_result(
-            "INVALID_INPUT",
-            format!("{key} must be an array of strings"),
-            false,
-        )),
-    }
-}
-
-fn opt_string_map_field(
-    args: &Value,
-    key: &str,
-) -> Result<Option<BTreeMap<String, String>>, Value> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Object(obj)) => {
-            let mut map = BTreeMap::new();
-            for (k, v) in obj {
-                let Some(s) = v.as_str() else {
-                    return Err(mcp_structured_error_result(
-                        "INVALID_INPUT",
-                        format!("{key}.{k} must be a string"),
-                        false,
-                    ));
-                };
-                map.insert(k.clone(), s.to_string());
-            }
-            Ok(Some(map))
-        }
-        Some(_) => Err(mcp_structured_error_result(
-            "INVALID_INPUT",
-            format!("{key} must be an object"),
-            false,
-        )),
-    }
+fn trusted_source_turn_id(ctx: &McpRequestContext) -> Option<String> {
+    ctx.source_turn_id
+        .as_ref()
+        .map(|t| t.0.trim())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 pub(crate) fn render_orchestration_response(
@@ -108,119 +50,85 @@ pub(crate) fn render_orchestration_response(
     }
 }
 
+fn parse_create_request(ctx: &McpRequestContext, args: &Value) -> Result<McpCreateRequest, Value> {
+    Ok(McpCreateRequest {
+        workspace_id: ctx.workspace_id.clone(),
+        invoking_session_id: ctx.session_id.clone(),
+        operation_id: field(args, "operationId")?,
+        prompt: field(args, "prompt")?,
+        resume: field(args, "resume")?,
+        standalone: field(args, "standalone")?,
+        parent_conversation_id: args.get("parentConversationId").cloned(),
+        use_current_session_as_parent: field(args, "useCurrentSessionAsParent")?,
+        work_context: args.get("workContext").cloned(),
+        agent_config_id: field(args, "agentConfigId")?,
+        agent_role_id: field(args, "agentRoleId")?,
+        agent_role_machine_id: field(args, "agentRoleMachineId")?,
+        title: field(args, "title")?,
+        machine_id: field(args, "machineId")?,
+        delivery_mode: field(args, "deliveryMode")?,
+        mode_id: field(args, "modeId")?,
+        model_id: field(args, "modelId")?,
+        config_option_values: field::<BTreeMap<String, String>>(args, "configOptionValues")?,
+        mcp_server_ids: field::<Vec<String>>(args, "mcpServerIds")?,
+        deadline_seconds: args.get("deadlineSeconds").cloned(),
+        attachments: args.get("attachments").cloned(),
+        items: args.get("items").cloned(),
+        defaults: args.get("defaults").cloned(),
+        wait: field(args, "wait")?,
+        session_id: field(args, "sessionId")?,
+        adapter_id: field(args, "adapterId")?,
+        source_turn_id: trusted_source_turn_id(ctx),
+    })
+}
+
+fn parse_chat_request(ctx: &McpRequestContext, args: &Value) -> Result<McpChatRequest, Value> {
+    let Some(session_id) = field::<String>(args, "sessionId")?.filter(|s| !s.trim().is_empty())
+    else {
+        return Err(mcp_structured_error_result(
+            "INVALID_INPUT",
+            "sessionId is required",
+            false,
+        ));
+    };
+    let Some(prompt) = field::<String>(args, "prompt")?.filter(|s| !s.trim().is_empty()) else {
+        return Err(mcp_structured_error_result(
+            "INVALID_INPUT",
+            "prompt must be a non-empty string",
+            false,
+        ));
+    };
+    Ok(McpChatRequest {
+        workspace_id: ctx.workspace_id.clone(),
+        invoking_session_id: ctx.session_id.clone(),
+        session_id,
+        operation_id: field(args, "operationId")?,
+        prompt,
+        delivery_mode: field(args, "deliveryMode")?,
+        steer_active_turn: field(args, "steerActiveTurn")?,
+        quotes: args.get("quotes").cloned(),
+        mode_id: field(args, "modeId")?,
+        model_id: field(args, "modelId")?,
+        config_option_values: field::<BTreeMap<String, String>>(args, "configOptionValues")?,
+        mcp_server_ids: field::<Vec<String>>(args, "mcpServerIds")?,
+        deadline_seconds: args.get("deadlineSeconds").cloned(),
+        attachments: args.get("attachments").cloned(),
+        items: args.get("items").cloned(),
+        defaults: args.get("defaults").cloned(),
+        wait: field(args, "wait")?,
+        source_turn_id: trusted_source_turn_id(ctx),
+    })
+}
+
 pub(crate) async fn handle_lody_session_create(
     service: Arc<dyn ApplicationService>,
     ctx: &McpRequestContext,
     caller: VerifiedPrincipal,
     args: &Value,
 ) -> Value {
-    let operation_id = match opt_string_field(args, "operationId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let prompt = match opt_string_field(args, "prompt") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let resume = match opt_bool_field(args, "resume") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let standalone = match opt_bool_field(args, "standalone") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let use_current_session_as_parent = match opt_bool_field(args, "useCurrentSessionAsParent") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let agent_config_id = match opt_string_field(args, "agentConfigId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let agent_role_id = match opt_string_field(args, "agentRoleId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let agent_role_machine_id = match opt_string_field(args, "agentRoleMachineId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let title = match opt_string_field(args, "title") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let machine_id = match opt_string_field(args, "machineId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let delivery_mode = match opt_string_field(args, "deliveryMode") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let mode_id = match opt_string_field(args, "modeId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let model_id = match opt_string_field(args, "modelId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let config_option_values = match opt_string_map_field(args, "configOptionValues") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let mcp_server_ids = match opt_string_array_field(args, "mcpServerIds") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let wait = match opt_bool_field(args, "wait") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let session_id = match opt_string_field(args, "sessionId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let adapter_id = match opt_string_field(args, "adapterId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-
-    let source_turn_id = ctx
-        .source_turn_id
-        .as_ref()
-        .map(|t| t.0.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let req = McpCreateRequest {
-        workspace_id: ctx.workspace_id.clone(),
-        invoking_session_id: ctx.session_id.clone(),
-        operation_id,
-        prompt,
-        resume,
-        standalone,
-        parent_conversation_id: args.get("parentConversationId").cloned(),
-        use_current_session_as_parent,
-        work_context: args.get("workContext").cloned(),
-        agent_config_id,
-        agent_role_id,
-        agent_role_machine_id,
-        title,
-        machine_id,
-        delivery_mode,
-        mode_id,
-        model_id,
-        config_option_values,
-        mcp_server_ids,
-        deadline_seconds: args.get("deadlineSeconds").cloned(),
-        attachments: args.get("attachments").cloned(),
-        items: args.get("items").cloned(),
-        defaults: args.get("defaults").cloned(),
-        wait,
-        session_id,
-        adapter_id,
-        source_turn_id,
+    let req = match parse_create_request(ctx, args) {
+        Ok(req) => req,
+        Err(err) => return err,
     };
     let cmd = AppCommand::McpSessionCreate { req };
     let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
@@ -233,82 +141,9 @@ pub(crate) async fn handle_lody_session_chat(
     caller: VerifiedPrincipal,
     args: &Value,
 ) -> Value {
-    let Some(session_id) = (match opt_string_field(args, "sessionId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    })
-    .filter(|s| !s.trim().is_empty()) else {
-        return mcp_structured_error_result("INVALID_INPUT", "sessionId is required", false);
-    };
-    let Some(prompt) = (match opt_string_field(args, "prompt") {
-        Ok(v) => v,
-        Err(e) => return e,
-    })
-    .filter(|s| !s.trim().is_empty()) else {
-        return mcp_structured_error_result(
-            "INVALID_INPUT",
-            "prompt must be a non-empty string",
-            false,
-        );
-    };
-    let operation_id = match opt_string_field(args, "operationId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let delivery_mode = match opt_string_field(args, "deliveryMode") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let steer_active_turn = match opt_bool_field(args, "steerActiveTurn") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let mode_id = match opt_string_field(args, "modeId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let model_id = match opt_string_field(args, "modelId") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let config_option_values = match opt_string_map_field(args, "configOptionValues") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let mcp_server_ids = match opt_string_array_field(args, "mcpServerIds") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let wait = match opt_bool_field(args, "wait") {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-
-    let source_turn_id = ctx
-        .source_turn_id
-        .as_ref()
-        .map(|t| t.0.trim())
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let req = McpChatRequest {
-        workspace_id: ctx.workspace_id.clone(),
-        invoking_session_id: ctx.session_id.clone(),
-        session_id,
-        operation_id,
-        prompt,
-        delivery_mode,
-        steer_active_turn,
-        quotes: args.get("quotes").cloned(),
-        mode_id,
-        model_id,
-        config_option_values,
-        mcp_server_ids,
-        deadline_seconds: args.get("deadlineSeconds").cloned(),
-        attachments: args.get("attachments").cloned(),
-        items: args.get("items").cloned(),
-        defaults: args.get("defaults").cloned(),
-        wait,
-        source_turn_id,
+    let req = match parse_chat_request(ctx, args) {
+        Ok(req) => req,
+        Err(err) => return err,
     };
     let cmd = AppCommand::McpSessionChat { req };
     let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
