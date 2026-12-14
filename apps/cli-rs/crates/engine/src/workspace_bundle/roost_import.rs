@@ -12,19 +12,6 @@ use loro_repo_types::FlockOp;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-const VALID_TURN_ROLES: &[&str] = &["user", "assistant", "system"];
-const VALID_TURN_STATUSES: &[&str] = &[
-    "prepared",
-    "pending",
-    "pending_apply",
-    "delivery_unknown",
-    "seen",
-    "processing",
-    "handled",
-    "failed",
-    "canceled",
-];
-
 fn invalid_input(msg: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, msg)
 }
@@ -42,76 +29,8 @@ fn session_root_containers() -> BTreeMap<String, DocRootContainerKind> {
     ])
 }
 
-fn validate_item(room_id: &str, turn_idx: usize, item_idx: usize, item: &Value) -> PortResult<()> {
-    let Some(obj) = item.as_object() else {
-        return Err(invalid_input(format!(
-            "invalid Roost turn item {turn_idx}.{item_idx} in {room_id}: expected object"
-        )));
-    };
-    let Some(item_type) = obj
-        .get("type")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Err(invalid_input(format!(
-            "invalid Roost turn item {turn_idx}.{item_idx} in {room_id}: missing type"
-        )));
-    };
-    match item_type {
-        "text" | "thought" if !obj.get("text").is_some_and(Value::is_string) => {
-            return Err(invalid_input(format!(
-                "invalid Roost {item_type} item {turn_idx}.{item_idx} in {room_id}: missing text"
-            )));
-        }
-        "file" => {
-            let valid_id = obj
-                .get("fileId")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !valid_id {
-                return Err(invalid_input(format!(
-                    "invalid Roost file item {turn_idx}.{item_idx} in {room_id}: missing fileId"
-                )));
-            }
-            if let Some(transport) = obj.get("transport")
-                && !matches!(transport.as_str(), Some("local" | "r2"))
-            {
-                return Err(invalid_input(format!(
-                    "invalid Roost file item {turn_idx}.{item_idx} in {room_id}: invalid transport"
-                )));
-            }
-        }
-        "image_group" if !obj.get("images").is_some_and(Value::is_array) => {
-            return Err(invalid_input(format!(
-                "invalid Roost image_group item {turn_idx}.{item_idx} in {room_id}: missing images"
-            )));
-        }
-        "plan" if !obj.get("entries").is_some_and(Value::is_array) => {
-            return Err(invalid_input(format!(
-                "invalid Roost plan item {turn_idx}.{item_idx} in {room_id}: missing entries"
-            )));
-        }
-        "tool_call" => {
-            let valid_id = obj.get("toolCallId").is_some_and(Value::is_string);
-            let valid_status = obj.get("status").is_some_and(Value::is_string);
-            if !valid_id || !valid_status {
-                return Err(invalid_input(format!(
-                    "invalid Roost tool_call item {turn_idx}.{item_idx} in {room_id}: missing toolCallId or status"
-                )));
-            }
-        }
-        "system_notice" if !obj.get("name").is_some_and(Value::is_string) => {
-            return Err(invalid_input(format!(
-                "invalid Roost system_notice item {turn_idx}.{item_idx} in {room_id}: missing name"
-            )));
-        }
-        "system_notice" => {}
-        _ => {}
-    }
-    Ok(())
-}
-
+/// Structural check only, like TS `rewriteRoostTurns`: unknown fields, statuses and item
+/// types from newer TS versions pass through to the Loro history unchanged.
 fn validate_turn_entry(room_id: &str, idx: usize, entry: &Value) -> PortResult<()> {
     let Some(obj) = entry.as_object() else {
         return Err(invalid_input(format!(
@@ -123,111 +42,21 @@ fn validate_turn_entry(room_id: &str, idx: usize, entry: &Value) -> PortResult<(
             "invalid Roost turn {idx} in {room_id}: unprojected Roost envelope is not supported in bundle"
         )));
     }
-    let has_id = obj
-        .get("id")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_id {
+    for key in ["id", "role", "timestamp"] {
+        let present = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !present {
+            return Err(invalid_input(format!(
+                "invalid Roost turn {idx} in {room_id}: missing non-empty {key}"
+            )));
+        }
+    }
+    if obj.get("items").is_some_and(|items| !items.is_array()) {
         return Err(invalid_input(format!(
-            "invalid Roost turn {idx} in {room_id}: missing non-empty id"
+            "invalid Roost turn {idx} in {room_id}: items must be an array"
         )));
-    }
-    let valid_role = obj
-        .get("role")
-        .and_then(Value::as_str)
-        .is_some_and(|r| VALID_TURN_ROLES.contains(&r));
-    if !valid_role {
-        return Err(invalid_input(format!(
-            "invalid Roost turn {idx} in {room_id}: invalid role"
-        )));
-    }
-    if !obj.get("timestamp").is_some_and(Value::is_string) {
-        return Err(invalid_input(format!(
-            "invalid Roost turn {idx} in {room_id}: missing string timestamp"
-        )));
-    }
-    if let Some(status) = obj.get("status")
-        && !status
-            .as_str()
-            .is_some_and(|s| VALID_TURN_STATUSES.contains(&s))
-    {
-        return Err(invalid_input(format!(
-            "invalid Roost turn {idx} in {room_id}: invalid status"
-        )));
-    }
-    if let Some(items_val) = obj.get("items") {
-        let Some(items) = items_val.as_array() else {
-            return Err(invalid_input(format!(
-                "invalid Roost turn {idx} in {room_id}: items must be an array"
-            )));
-        };
-        for (item_idx, item) in items.iter().enumerate() {
-            validate_item(room_id, idx, item_idx, item)?;
-        }
-    }
-    for array_of_objects_key in ["plan", "fileDiff"] {
-        if let Some(val) = obj.get(array_of_objects_key) {
-            let Some(arr) = val.as_array() else {
-                return Err(invalid_input(format!(
-                    "invalid Roost turn {idx} in {room_id}: {array_of_objects_key} must be an array"
-                )));
-            };
-            if !arr.iter().all(Value::is_object) {
-                return Err(invalid_input(format!(
-                    "invalid Roost turn {idx} in {room_id}: {array_of_objects_key} entries must be objects"
-                )));
-            }
-        }
-    }
-    for object_key in [
-        "inputConfig",
-        "scheduleRun",
-        "derivedFrom",
-        "author",
-        "modelInfo",
-        "tokenUsage",
-    ] {
-        if let Some(val) = obj.get(object_key)
-            && !val.is_object()
-        {
-            return Err(invalid_input(format!(
-                "invalid Roost turn {idx} in {room_id}: {object_key} must be an object"
-            )));
-        }
-    }
-    for number_key in ["startedAt", "endedAt", "permissionWaitMs"] {
-        if let Some(val) = obj.get(number_key)
-            && !val.is_number()
-        {
-            return Err(invalid_input(format!(
-                "invalid Roost turn {idx} in {room_id}: {number_key} must be a number"
-            )));
-        }
-    }
-    for bool_key in ["read", "finished", "queuedInput"] {
-        if let Some(val) = obj.get(bool_key)
-            && !val.is_boolean()
-        {
-            return Err(invalid_input(format!(
-                "invalid Roost turn {idx} in {room_id}: {bool_key} must be a boolean"
-            )));
-        }
-    }
-    for string_key in [
-        "userTurnId",
-        "acpTurnId",
-        "userId",
-        "e2eeIntent",
-        "cancellationReason",
-        "sendStatus",
-    ] {
-        if let Some(val) = obj.get(string_key)
-            && !val.is_string()
-        {
-            return Err(invalid_input(format!(
-                "invalid Roost turn {idx} in {room_id}: {string_key} must be a string"
-            )));
-        }
     }
     Ok(())
 }
@@ -717,17 +546,24 @@ mod tests {
     }
 
     #[test]
-    fn validates_roost_turns_and_rejects_malformed_or_unprojected_envelopes() {
+    fn validates_roost_turns_structurally_and_rejects_unprojected_envelopes() {
         assert!(parse_and_validate_roost_turns("roost:session-s1", b"[]").is_ok());
+        // Fields, statuses and item types this build does not know still import.
+        assert!(
+            parse_and_validate_roost_turns(
+                "roost:session-s1",
+                br#"[{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","status":"future_status","newField":1,"items":[{"type":"future_item"}]}]"#,
+            )
+            .is_ok()
+        );
 
         for bad in [
             b"not-json".as_slice(),
             br#"{"id":"u1"}"#.as_slice(),
             br#"[{"role":"user","timestamp":"2026-11-19T00:00:00.000Z"}]"#.as_slice(),
-            br#"[{"id":"u1","role":"tool","timestamp":"2026-11-19T00:00:00.000Z"}]"#.as_slice(),
+            br#"[{"id":"u1","timestamp":"2026-11-19T00:00:00.000Z"}]"#.as_slice(),
             br#"[{"id":"u1","role":"user"}]"#.as_slice(),
-            br#"[{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","status":"bogus"}]"#.as_slice(),
-            br#"[{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","items":[{"type":"text"}]}]"#.as_slice(),
+            br#"[{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","items":{}}]"#.as_slice(),
             br#"[{"rawEntry":{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z"}}]"#.as_slice(),
             br#"[{"lodyHistory":{"version":"1"},"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z"}]"#.as_slice(),
         ] {

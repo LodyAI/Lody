@@ -204,24 +204,11 @@ struct JournalHeader {
     target_workspace_id: String,
 }
 
-#[derive(Debug, Default)]
-struct ImportJournalState {
-    done: BTreeSet<String>,
-    roost_merges: BTreeSet<String>,
-    has_roost_merges: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JournalRoostMergesLine {
-    roost_merges: Vec<String>,
-}
-
 fn parse_journal_text(
     text: &str,
     digest: &str,
     target_workspace_id: &str,
-) -> PortResult<ImportJournalState> {
+) -> PortResult<BTreeSet<String>> {
     let mut lines = text.split('\n');
     let header_line = lines.next().unwrap_or("");
     let header: JournalHeader = serde_json::from_str(header_line).map_err(|e| {
@@ -239,23 +226,20 @@ fn parse_journal_text(
             "Import journal belongs to another bundle or workspace",
         ));
     }
-    let mut state = ImportJournalState::default();
+    let mut done = BTreeSet::new();
     for line in lines {
         if let Ok(Value::String(id)) = serde_json::from_str::<Value>(line) {
-            state.done.insert(id);
-        } else if let Ok(record) = serde_json::from_str::<JournalRoostMergesLine>(line) {
-            state.has_roost_merges = true;
-            state.roost_merges.extend(record.roost_merges);
+            done.insert(id);
         }
     }
-    Ok(state)
+    Ok(done)
 }
 
 fn read_existing_journal(
     journal_path: &Path,
     digest: &str,
     target_workspace_id: &str,
-) -> PortResult<Option<ImportJournalState>> {
+) -> PortResult<Option<BTreeSet<String>>> {
     match fs::read_to_string(journal_path) {
         Ok(text) => Ok(Some(parse_journal_text(
             &text,
@@ -283,21 +267,9 @@ fn read_or_init_journal(
     journal_path: &Path,
     digest: &str,
     target_workspace_id: &str,
-    planned_roost_merges: &[String],
 ) -> PortResult<BTreeSet<String>> {
     match fs::read_to_string(journal_path) {
-        Ok(text) => {
-            let state = parse_journal_text(&text, digest, target_workspace_id)?;
-            if !state.has_roost_merges && !state.done.contains(BUNDLE_META_ROOM_ID) {
-                append_journal_line(
-                    journal_path,
-                    &JournalRoostMergesLine {
-                        roost_merges: planned_roost_merges.to_vec(),
-                    },
-                )?;
-            }
-            Ok(state.done)
-        }
+        Ok(text) => parse_journal_text(&text, digest, target_workspace_id),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if let Some(parent) = journal_path.parent() {
                 fs::create_dir_all(parent)
@@ -316,11 +288,7 @@ fn read_or_init_journal(
                 target_workspace_id: target_workspace_id.to_string(),
             })
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            let roost_line = serde_json::to_string(&JournalRoostMergesLine {
-                roost_merges: planned_roost_merges.to_vec(),
-            })
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-            let initial_contents = format!("{header}\n{roost_line}");
+            let initial_contents = header;
             let tmp = journal_path.with_extension(format!("{}.tmp", Uuid::new_v4()));
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
@@ -624,13 +592,21 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 workspace_id.0, bundle.manifest.digest
             ))
         });
+        // Roost rooms merge after Meta. A journal that already finished Meta but not a Roost
+        // room is resuming that room, so its own earlier writes must not read as conflicts.
         let resume_roost_room_ids: BTreeSet<String> = match journal_path.as_deref() {
             Some(path) => read_existing_journal(path, &bundle.manifest.digest, &workspace_id.0)?
-                .map(|state| {
-                    state
-                        .roost_merges
-                        .difference(&state.done)
-                        .cloned()
+                .filter(|done| done.contains(BUNDLE_META_ROOM_ID))
+                .map(|done| {
+                    bundle
+                        .manifest
+                        .rooms
+                        .iter()
+                        .filter(|room| {
+                            room.model == WorkspaceBundleRoomModel::Roost
+                                && !done.contains(&room.id)
+                        })
+                        .map(|room| room.id.clone())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -677,21 +653,24 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             });
         }
 
-        let planned_roost_merges: Vec<String> = planned
-            .ordered_rooms
-            .iter()
-            .filter(|room| {
-                room.plan.action == "merge" && room.model == WorkspaceBundleRoomModel::Roost
-            })
-            .map(|room| room.plan.id.clone())
-            .collect();
         let mut done = match journal_path.as_deref() {
-            Some(path) => read_or_init_journal(
-                path,
-                &planned.plan.digest,
-                &workspace_id.0,
-                &planned_roost_merges,
-            )?,
+            Some(path) => {
+                let mut done = read_or_init_journal(path, &planned.plan.digest, &workspace_id.0)?;
+                // Until Meta is merged, record Roost rooms this plan skips as finished room-id
+                // lines (TS v2 format), so a resume after Meta never mistakes them for
+                // interrupted merges.
+                if !done.contains(BUNDLE_META_ROOM_ID) {
+                    for room in &planned.ordered_rooms {
+                        if room.model == WorkspaceBundleRoomModel::Roost
+                            && room.plan.action != "merge"
+                            && done.insert(room.plan.id.clone())
+                        {
+                            append_journal_line(path, &room.plan.id)?;
+                        }
+                    }
+                }
+                done
+            }
             None => BTreeSet::new(),
         };
 

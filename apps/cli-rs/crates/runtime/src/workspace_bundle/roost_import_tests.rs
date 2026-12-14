@@ -671,13 +671,13 @@ mod cases {
             )
             .expect("good");
             w.add_room(
-            "roost:session-bad-roost",
-            WorkspaceBundleRoomModel::Roost,
-            "roost-turns/v1",
-            "json/v1",
-            br#"[{"id":"u1","role":"user","timestamp":"2026-11-19T00:00:00.000Z","items":[{"type":"text"}]}]"#,
-        )
-        .expect("bad roost");
+                "roost:session-bad-roost",
+                WorkspaceBundleRoomModel::Roost,
+                "roost-turns/v1",
+                "json/v1",
+                br#"[{"id":"u1","role":"user","items":[{"type":"text","text":"no timestamp"}]}]"#,
+            )
+            .expect("bad roost");
             w.finish(BundleSource {
                 workspace_id: "ws_abort".to_string(),
                 exporter_user_id: "local-oss".to_string(),
