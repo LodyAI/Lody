@@ -125,6 +125,12 @@ loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "ca24d
 loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "ca24d50d70623662c4cfbbd26c5ff49a6117caa2" }
 zip = { version = "=9.9.0", default-features = false }
 
+# Optimize external dependencies (crypto, CRDT, Roost/Flock, compression, SQLite)
+# in local dev/test builds while keeping workspace crates at opt-level = 0 for
+# fast incremental rebuilds.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"

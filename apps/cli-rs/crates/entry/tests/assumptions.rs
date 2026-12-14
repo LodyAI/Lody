@@ -15,6 +15,24 @@ use std::time::{Duration, Instant};
 #[path = "assumptions/machine_agent_config.rs"]
 mod machine_agent_config;
 
+fn binary_is_fresh(bin_path: &Path, stamp_path: &Path) -> bool {
+    let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(exe_mtime) = std::env::current_exe()
+        .and_then(fs::metadata)
+        .and_then(|m| m.modified())
+    else {
+        return false;
+    };
+    if bin_mtime >= exe_mtime {
+        return true;
+    }
+    fs::metadata(stamp_path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|stamp_mtime| stamp_mtime >= exe_mtime)
+}
+
 fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
     static BUILT: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, PathBuf>>,
@@ -49,13 +67,30 @@ fn build_workspace_binary(pkg: &str, bin_stem: &str) -> PathBuf {
         bin_stem.to_string()
     };
     let bin_path = profile_dir.join(bin_name);
-    let mut cmd = Command::new(env!("CARGO"));
-    cmd.current_dir(&workspace_dir).args(["build", "-p", pkg]);
-    if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
-        cmd.arg("--release");
+    let stamp_path = profile_dir.join(format!(".lody-test-bin-{pkg}.stamp"));
+    if !binary_is_fresh(&bin_path, &stamp_path) {
+        let lock_path = profile_dir.join(format!(".lody-test-bin-{pkg}.lock"));
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open binary build lock");
+        let mut lock = fd_lock::RwLock::new(lock_file);
+        let _lock_guard = lock.write().expect("acquire binary build lock");
+        if !binary_is_fresh(&bin_path, &stamp_path) {
+            let mut cmd = Command::new(env!("CARGO"));
+            cmd.current_dir(&workspace_dir)
+                .args(["build", "--locked", "-p", pkg]);
+            if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
+                cmd.arg("--release");
+            }
+            let status = cmd.status().expect("cargo build");
+            assert!(status.success());
+            drop(fs::write(&stamp_path, b"ok"));
+        }
     }
-    let status = cmd.status().expect("cargo build");
-    assert!(status.success());
     assert!(bin_path.exists(), "expected binary at {:?}", bin_path);
     guard.insert(key, bin_path.clone());
     bin_path

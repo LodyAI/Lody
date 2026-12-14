@@ -1661,22 +1661,29 @@ fn offline_local_cli_binaries_version_and_launch_resolve_smoke() {
             .find(|p| p.is_file())
     };
 
+    // Always exercise offline execution + launch-spec resolution against a fast
+    // deterministic binary (node when available, else a local temp script) so
+    // the test does not depend on slow third-party user CLIs (e.g. cold Node/TS
+    // bundles like `pi`) installed on a developer machine.
+    let fast_exec_bins = ["node", "uvx"];
     for bin in ["claude", "codex", "grok", "pi", "node", "npx", "uvx"] {
         if let Some(resolved_bin) = find_in_path(bin) {
-            let out = Command::new(&resolved_bin)
-                .arg("--version")
-                .env("HOME", &iso_home)
-                .env("LODY_DATA_DIR", &iso_data)
-                .output()
-                .unwrap_or_else(|e| panic!("failed running {bin} --version: {e}"));
-            assert!(
-                out.status.success(),
-                "{bin} --version failed: status={} stderr={}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(!stdout.trim().is_empty(), "{bin} --version empty stdout");
+            if fast_exec_bins.contains(&bin) {
+                let out = Command::new(&resolved_bin)
+                    .arg("--version")
+                    .env("HOME", &iso_home)
+                    .env("LODY_DATA_DIR", &iso_data)
+                    .output()
+                    .unwrap_or_else(|e| panic!("failed running {bin} --version: {e}"));
+                assert!(
+                    out.status.success(),
+                    "{bin} --version failed: status={} stderr={}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(!stdout.trim().is_empty(), "{bin} --version empty stdout");
+            }
 
             let cfg = AgentConfigRecord {
                 id: format!("smoke-{bin}"),
