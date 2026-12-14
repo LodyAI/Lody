@@ -88,6 +88,16 @@ describe('Codex profile ownership and generation publication', () => {
     if (!pending) throw new Error('Missing ChatGPT profile');
     expect(pending.authStore).toBe('codex-default');
     expect(codexProfileConfig(pending)).not.toHaveProperty('cli_auth_credentials_store');
+    const apiProfile = await fixture();
+    expect(codexProfileConfig(apiProfile.resolved, 'http://127.0.0.1:43210')).toMatchObject({
+      model_provider: 'lody',
+      model_providers: {
+        lody: {
+          base_url: 'http://127.0.0.1:43210',
+          model_catalog_url: 'http://127.0.0.1:43210/models',
+        },
+      },
+    });
 
     const recordPath = path.join(root, pending.profile.profileId, 'profile.json');
     const record = JSON.parse(await readFile(recordPath, 'utf8'));

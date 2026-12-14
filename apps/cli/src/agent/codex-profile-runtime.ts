@@ -28,13 +28,15 @@ export function codexProfileConfig(
       model_providers: {},
     };
   }
+  const providerBaseUrl = (baseUrl ?? 'http://127.0.0.1:1').replace(/\/+$/, '');
   return {
     ...base,
     model_provider: 'lody',
     model_providers: {
       lody: {
         name: 'Lody custom endpoint',
-        base_url: baseUrl ?? 'http://127.0.0.1:1',
+        base_url: providerBaseUrl,
+        model_catalog_url: `${providerBaseUrl}/models`,
         env_key: 'LODY_CODEX_API_KEY',
         wire_api: 'responses',
         requires_openai_auth: false,
