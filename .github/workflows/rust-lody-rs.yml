@@ -129,7 +129,7 @@ jobs:
         run: cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
       - name: Run Rust tests and architecture DAG gate
-        run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked --workspace
+        run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --no-fail-fast
 
       - name: Clean up git credential rewrite
         if: always()
