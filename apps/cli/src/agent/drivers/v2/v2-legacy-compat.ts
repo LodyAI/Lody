@@ -293,13 +293,7 @@ interface ExactFileDiffText {
   readonly newText: string;
 }
 
-/**
- * V2 diff content carries operations plus an optional git patch, not the file's
- * full before/after text. A completed edit/write tool result, however, carries
- * exact `details.oldText` / `details.newText`. Prefer those strings over either
- * the patch or the empty change placeholders: projecting the patch as `newText`
- * turns every modified file into a whole-file addition in turn diffs.
- */
+/** V2 diffs carry a patch, not full file text; prefer exact `details.oldText/newText`. */
 const exactFileDiffTextFromToolResult = (rawOutput: unknown): ExactFileDiffText | undefined => {
   if (!isPlainRecord(rawOutput)) return undefined;
   const details = isPlainRecord(rawOutput.details) ? rawOutput.details : undefined;
@@ -333,7 +327,6 @@ const domainToolContentToLegacy = (
   exactDiff?: ExactFileDiffText
 ): Array<Record<string, unknown>> | undefined => {
   if (blocks === undefined && exactDiff === undefined) return undefined;
-  // An explicit empty list is a clear, even when the result carries diff details.
   if (blocks !== undefined && blocks.length === 0) return [];
   const out: Array<Record<string, unknown>> = [];
   let emittedExactDiff = false;
@@ -343,9 +336,6 @@ const domainToolContentToLegacy = (
       const inner = domainContentBlockToLegacy(item.content);
       if (inner) out.push({ type: 'content', content: inner });
     } else if (item.type === 'diff') {
-      // A canonical v2 diff has no full file text. Keep exactly one exact diff
-      // from the tool result; never project a patch or empty placeholder as the
-      // file's newText.
       if (exactDiff !== undefined && !emittedExactDiff) {
         out.push(legacyDiffBlock(exactDiff));
         emittedExactDiff = true;
@@ -359,8 +349,6 @@ const domainToolContentToLegacy = (
   if (exactDiff !== undefined && !emittedExactDiff) {
     out.push(legacyDiffBlock(exactDiff));
   }
-  // Preserve an explicit empty content list (a clear), but a diff we could not
-  // represent leaves the earlier content untouched instead of clearing it.
   if (out.length === 0) return blocks === undefined || skippedUnrepresentableDiff ? undefined : [];
   return out;
 };
