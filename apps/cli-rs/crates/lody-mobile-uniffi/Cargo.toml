@@ -43,7 +43,11 @@ loro.workspace = true
 unused_must_use = "deny"
 
 [lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
+large_futures = "warn"
 let_underscore_must_use = "deny"
+result_large_err = "warn"
 todo = "deny"
 unimplemented = "deny"

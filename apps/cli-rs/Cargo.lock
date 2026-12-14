@@ -2715,6 +2715,7 @@ dependencies = [
  "lody-app",
  "lody-core",
  "lody-engine",
+ "lody-env",
  "lody-kernel",
  "lody-ports",
  "lody-telemetry",

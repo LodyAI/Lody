@@ -53,6 +53,7 @@ pub mod keys {
     pub const LODY_APP_SERVER_HOST_SECRET: &str = "LODY_APP_SERVER_HOST_SECRET";
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
+    pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
 }
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -570,6 +571,29 @@ impl AppServerEnv {
             host_secret: trimmed(keys::LODY_APP_SERVER_HOST_SECRET),
             runner_token: trimmed(keys::LODY_APP_SERVER_RUNNER_TOKEN),
             listen_endpoint: trimmed(keys::LODY_APP_SERVER_SOCKET),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeTestEnv {
+    pub permission_timeout_ms: Option<u64>,
+}
+
+impl RuntimeTestEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let permission_timeout_ms = lookup(keys::LODY_TEST_PERMISSION_TIMEOUT_MS)
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|ms| *ms > 0);
+        Self {
+            permission_timeout_ms,
         }
     }
 }

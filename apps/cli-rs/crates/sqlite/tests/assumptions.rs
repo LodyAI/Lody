@@ -2863,3 +2863,193 @@ fn accept_or_match_operation_enforces_user_workspace_and_source_turn_id() {
         AcceptOperationOutcome::ReusedConflict
     ));
 }
+
+#[test]
+fn erase_workspace_inbox_clears_inbox_modes_preserves_automation_files_retires_operations_and_surfaces_errors()
+ {
+    use lody_ports::{
+        AcceptOperationOutcome, AcceptOperationRequest, OperationItemRecord, OperationItemStatus,
+        OperationKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_erase");
+    let store = SqliteStore::open(layout.clone()).unwrap();
+
+    let ws_target = WorkspaceId("ws-erase-target".to_string());
+    let ws_other = WorkspaceId("ws-erase-other".to_string());
+    let sid_target = SessionId("00000000-0000-4000-8000-000000000401".to_string());
+    let sid_other = SessionId("00000000-0000-4000-8000-000000000402".to_string());
+
+    for (ws, sid, turn_id) in [
+        (&ws_target, &sid_target, "t_target"),
+        (&ws_other, &sid_other, "t_other"),
+    ] {
+        assert_eq!(
+            store
+                .admit_turn(&AdmittedTurnInput {
+                    mcp_server_ids: Vec::new(),
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: TurnId(turn_id.to_string()),
+                    category: InboxCategory::Human,
+                    verified_requester: UserId("u_1".to_string()),
+                    prompt_text: "hello".to_string(),
+                    adapter_id: "codex".to_string(),
+                    custom_acp: None,
+                    signed_intent_verified: true,
+                    signature_hex: None,
+                })
+                .unwrap(),
+            AdmissionVerdict::Admitted
+        );
+    }
+
+    let make_op = |ws: &WorkspaceId, sid: &SessionId, op_id: &str| AcceptOperationRequest {
+        workspace_id: ws.clone(),
+        owner_machine_id: "mach_erase".to_string(),
+        requester_session_id: sid.clone(),
+        requester_user_id: UserId("u_1".to_string()),
+        operation_id: op_id.to_string(),
+        kind: OperationKind::SessionCreate,
+        fingerprint: format!("fp-{op_id}"),
+        canonical_command_json: "{}".to_string(),
+        frozen_config_json: "{}".to_string(),
+        initiator_chain_depth: 0,
+        created_at_ms: 1_000,
+        deadline_at_ms: 61_000,
+        initial_items: vec![OperationItemRecord {
+            index: 0,
+            key: "session".to_string(),
+            status: OperationItemStatus::Accepted,
+            target_session_id: Some("child_1".to_string()),
+            user_turn_id: Some("turn_child".to_string()),
+            assistant_turn_id: None,
+            output_text: None,
+            error: None,
+            standalone: false,
+            input_durable: false,
+        }],
+    };
+
+    assert!(matches!(
+        store
+            .accept_or_match_operation(&make_op(&ws_target, &sid_target, "op_finished_target"))
+            .unwrap(),
+        AcceptOperationOutcome::Created(_)
+    ));
+    store
+        .settle_operation_direct(
+            &sid_target.0,
+            "op_finished_target",
+            OperationItemStatus::Succeeded,
+            Some("child_1"),
+            Some("turn_child"),
+            Some("asst_1"),
+            Some("done"),
+            None,
+            false,
+            false,
+            2_000,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        store
+            .accept_or_match_operation(&make_op(&ws_other, &sid_other, "op_active_other"))
+            .unwrap(),
+        AcceptOperationOutcome::Created(_)
+    ));
+
+    {
+        let raw_conn = Connection::open(layout.operations_db()).unwrap();
+        for ws in [&ws_target, &ws_other] {
+            raw_conn
+                .execute(
+                    "INSERT INTO inbox_modes (workspace_id, owner, protocol) VALUES (?1, 'lodyd', 2)",
+                    rusqlite::params![&ws.0],
+                )
+                .unwrap();
+        }
+    }
+
+    let unhashed_auto_db = layout.automation_workspace_db(&ws_target.0);
+    let hashed_auto_db = layout.automation_db_for_workspace("mach_erase", &ws_target.0);
+    fs::create_dir_all(unhashed_auto_db.parent().unwrap()).unwrap();
+    fs::write(&unhashed_auto_db, b"keep-unhashed-path").unwrap();
+    fs::write(&hashed_auto_db, b"keep-hashed-path").unwrap();
+
+    store.erase_workspace_inbox(&ws_target).unwrap();
+
+    // Unrelated files under automations/ are never deleted by erase_workspace_inbox.
+    assert_eq!(fs::read(&unhashed_auto_db).unwrap(), b"keep-unhashed-path");
+    assert_eq!(fs::read(&hashed_auto_db).unwrap(), b"keep-hashed-path");
+
+    {
+        let raw_conn = Connection::open(layout.operations_db()).unwrap();
+        let count_for = |table: &str, ws: &WorkspaceId| -> i64 {
+            raw_conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE workspace_id = ?1"),
+                    rusqlite::params![&ws.0],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        for table in [
+            "inbox_modes",
+            "inbox_sessions",
+            "inbox_inputs",
+            "inbox_results",
+            "operations",
+        ] {
+            assert_eq!(
+                count_for(table, &ws_target),
+                0,
+                "{table} should be cleared for ws_target"
+            );
+        }
+        assert_eq!(count_for("inbox_modes", &ws_other), 1);
+        assert_eq!(count_for("inbox_inputs", &ws_other), 1);
+        assert_eq!(count_for("operations", &ws_other), 1);
+    }
+
+    // `operations_retire_id` anti-replay protection remains active for deleted finished operations.
+    let replay = store
+        .accept_or_match_operation(&make_op(&ws_target, &sid_target, "op_finished_target"))
+        .unwrap();
+    assert!(matches!(replay, AcceptOperationOutcome::Retired));
+
+    // Real cleanup failures surface as Err and roll back the transaction atomically.
+    {
+        let raw_conn = Connection::open(layout.operations_db()).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER test_abort_inbox_modes_delete
+                 BEFORE DELETE ON inbox_modes
+                 BEGIN
+                   SELECT RAISE(ABORT, 'simulated delete failure');
+                 END;",
+            )
+            .unwrap();
+    }
+    let err = store.erase_workspace_inbox(&ws_other).unwrap_err();
+    assert!(
+        err.message.contains("simulated delete failure"),
+        "expected propagated SQLite error, got: {err:?}"
+    );
+    {
+        let raw_conn = Connection::open(layout.operations_db()).unwrap();
+        let remaining_inputs: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM inbox_inputs WHERE workspace_id = ?1",
+                rusqlite::params![&ws_other.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining_inputs, 1,
+            "failed erase must roll back earlier deletes"
+        );
+    }
+}

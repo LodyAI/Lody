@@ -18,13 +18,13 @@ const MAX_ENTRY_JSON_MACROS: usize = 233;
 const MAX_RUNTIME_MESSAGE_MATCHING: usize = 0;
 
 const DAEMON_CRATES: [&str; 8] = [
-    "lody-daemon",
     "lody-kernel",
     "lody-app",
     "lody-runtime",
     "lody-sqlite",
     "lody-sandbox",
     "lody-worktree",
+    "lody-engine",
     "lody-entry",
 ];
 
@@ -42,6 +42,7 @@ struct DagModel {
     workspace_names: BTreeSet<String>,
     normal_deps: BTreeMap<String, Vec<DepEdge>>,
     dev_deps: BTreeMap<String, Vec<DepEdge>>,
+    default_features: BTreeMap<String, Vec<String>>,
     workspace_pkg_ids: BTreeMap<String, String>,
     resolved_id_to_name: BTreeMap<String, String>,
     resolved_normal_by_id: BTreeMap<String, Vec<String>>,
@@ -51,6 +52,7 @@ impl DagModel {
     fn from_metadata(metadata: &Metadata) -> Self {
         let mut id_to_name: BTreeMap<&PackageId, String> = BTreeMap::new();
         let mut workspace_names = BTreeSet::new();
+        let mut default_features = BTreeMap::new();
         let mut workspace_pkg_ids = BTreeMap::new();
         let mut resolved_id_to_name = BTreeMap::new();
         let workspace_members: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
@@ -61,6 +63,9 @@ impl DagModel {
             if workspace_members.contains(&pkg.id) {
                 workspace_names.insert(pkg.name.to_string());
                 workspace_pkg_ids.insert(pkg.name.to_string(), pkg.id.repr.clone());
+                if let Some(defaults) = pkg.features.get("default") {
+                    default_features.insert(pkg.name.to_string(), defaults.clone());
+                }
             }
         }
 
@@ -147,6 +152,7 @@ impl DagModel {
             workspace_names,
             normal_deps,
             dev_deps,
+            default_features,
             workspace_pkg_ids,
             resolved_id_to_name,
             resolved_normal_by_id,
@@ -255,6 +261,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "lody-agent",
             "lody-app",
             "lody-core",
+            "lody-env",
             "lody-kernel",
             "lody-ports",
             "lody-telemetry",
@@ -307,10 +314,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
     let mut violations = Vec::new();
 
     for (pkg_name, edges) in &model.normal_deps {
-        if !model.workspace_names.contains(pkg_name)
-            && pkg_name != "lody-agent"
-            && pkg_name != "lody-daemon"
-        {
+        if !model.workspace_names.contains(pkg_name) && pkg_name != "lody-agent" {
             continue;
         }
         for edge in edges {
@@ -324,11 +328,13 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                         "rule 4 violation: {pkg_name} must never depend on {dep_name}"
                     ));
                 }
-                if dep_name == "lody-backend" && pkg_name == "lody" && !edge.optional {
-                    violations.push(
-                        "rule 4 violation: bins/lody must keep lody-backend optional under connected feature"
-                            .to_string(),
-                    );
+                if dep_name == "lody-backend"
+                    && matches!(pkg_name.as_str(), "lody" | "lody-app-server")
+                    && !edge.optional
+                {
+                    violations.push(format!(
+                        "rule 4 violation: {pkg_name} must keep lody-backend optional under connected feature"
+                    ));
                 }
             }
 
@@ -418,7 +424,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
         }
     }
 
-    // Rule 3a: `lody-daemon` and its internal crates must not depend on `lody-client`.
+    // Rule 3a: daemon crates must not depend on `lody-client`.
     for daemon_pkg in DAEMON_CRATES {
         if model.normal_deps.contains_key(daemon_pkg) || model.workspace_names.contains(daemon_pkg)
         {
@@ -435,6 +441,7 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
     if model.normal_deps.contains_key("lody-core") || model.workspace_names.contains("lody-core") {
         for dep in model.transitive_normal_closure("lody-core") {
             let forbidden = is_backend_crate(&dep)
+                || DAEMON_CRATES.contains(&dep.as_str())
                 || matches!(
                     dep.as_str(),
                     "lody-entry"
@@ -445,13 +452,6 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                         | "rquickjs"
                         | "axum"
                         | "native-tls"
-                        | "lody-daemon"
-                        | "lody-kernel"
-                        | "lody-app"
-                        | "lody-runtime"
-                        | "lody-sqlite"
-                        | "lody-sandbox"
-                        | "lody-worktree"
                         | "lody-acp"
                         | "lody-agent"
                         | "lody-win-pipe-acl"
@@ -461,6 +461,19 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
                     "rule 3b violation: lody-core transitive tree must not contain {dep}"
                 ));
             }
+        }
+    }
+
+    // Rule 4 (default-feature guard): default features of `lody` and `lody-app-server` must not enable `connected` or `lody-backend`.
+    for bin_pkg in ["lody", "lody-app-server"] {
+        if let Some(defaults) = model.default_features.get(bin_pkg)
+            && defaults.iter().any(|feat| {
+                feat == "connected" || feat == "lody-backend" || feat == "dep:lody-backend"
+            })
+        {
+            violations.push(format!(
+                "rule 4 violation: {bin_pkg} default features must not enable lody-backend/connected ({defaults:?})"
+            ));
         }
     }
 
@@ -771,10 +784,10 @@ fn try_skip_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
-fn try_skip_string_or_char(content: &str, idx: usize) -> Option<usize> {
+fn try_skip_string_or_char_kind(content: &str, idx: usize) -> Option<(bool, usize)> {
     let bytes = content.as_bytes();
     if let Some(end) = try_skip_raw_string(bytes, idx) {
-        return Some(end);
+        return Some((true, end));
     }
     let str_start = if bytes.get(idx) == Some(&b'"') {
         Some(idx + 1)
@@ -792,11 +805,11 @@ fn try_skip_string_or_char(content: &str, idx: usize) -> Option<usize> {
                 continue;
             }
             if bytes[cur] == b'"' {
-                return Some(cur + 1);
+                return Some((true, cur + 1));
             }
             cur += 1;
         }
-        return Some(bytes.len());
+        return Some((true, bytes.len()));
     }
     if bytes.get(idx) == Some(&b'\'')
         || (bytes.get(idx..idx + 2) == Some(b"b'")
@@ -814,7 +827,7 @@ fn try_skip_string_or_char(content: &str, idx: usize) -> Option<usize> {
                 }
             }
             if bytes.get(cur) == Some(&b'\'') {
-                return Some(cur + 1);
+                return Some((false, cur + 1));
             }
         } else if let Some(ch) = content[after..].chars().next()
             && ch != '\''
@@ -822,11 +835,15 @@ fn try_skip_string_or_char(content: &str, idx: usize) -> Option<usize> {
         {
             let next_idx = after + ch.len_utf8();
             if bytes.get(next_idx) == Some(&b'\'') {
-                return Some(next_idx + 1);
+                return Some((false, next_idx + 1));
             }
         }
     }
     None
+}
+
+fn try_skip_string_or_char(content: &str, idx: usize) -> Option<usize> {
+    try_skip_string_or_char_kind(content, idx).map(|(_, end)| end)
 }
 
 fn try_skip_token(content: &str, idx: usize) -> Option<usize> {
@@ -983,11 +1000,193 @@ fn strip_comments_preserve_newlines(content: &str) -> String {
     out
 }
 
+fn is_ascii_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Replaces string/char literals with empty literals and collapses whitespace so
+/// multi-line calls and chained method expressions cannot evade substring gates.
+fn compact_code_for_pattern_matching(code_without_tests_or_comments: &str) -> String {
+    let bytes = code_without_tests_or_comments.as_bytes();
+    let mut out = String::with_capacity(code_without_tests_or_comments.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        if let Some((is_str, end)) =
+            try_skip_string_or_char_kind(code_without_tests_or_comments, idx)
+        {
+            out.push_str(if is_str { "\"\"" } else { "''" });
+            idx = end;
+            continue;
+        }
+        let ch = code_without_tests_or_comments[idx..]
+            .chars()
+            .next()
+            .expect("valid utf8 char");
+        if ch.is_whitespace() {
+            let mut cur = idx + ch.len_utf8();
+            while cur < bytes.len() {
+                let next_ch = code_without_tests_or_comments[cur..]
+                    .chars()
+                    .next()
+                    .expect("valid utf8 char");
+                if next_ch.is_whitespace() {
+                    cur += next_ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if let (Some(prev), Some(next_ch)) = (
+                out.chars().next_back(),
+                code_without_tests_or_comments[cur..].chars().next(),
+            ) && is_ascii_ident_char(prev)
+                && is_ascii_ident_char(next_ch)
+            {
+                out.push(' ');
+            }
+            idx = cur;
+            continue;
+        }
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    out
+}
+
+fn count_map_err_to_string(compacted: &str) -> usize {
+    let prefix = ".map_err(|";
+    let mut count = 0usize;
+    let mut search_from = 0usize;
+    while let Some(rel) = compacted[search_from..].find(prefix) {
+        let start = search_from + rel + prefix.len();
+        let rest = &compacted[start..];
+        let Some(pipe_pos) = rest.find('|') else {
+            break;
+        };
+        let param = &rest[..pipe_pos];
+        if !param.is_empty() && param.chars().all(is_ascii_ident_char) {
+            let after_pipe = &rest[pipe_pos + 1..];
+            let (body, braced) = if let Some(stripped) = after_pipe.strip_prefix('{') {
+                (stripped, true)
+            } else {
+                (after_pipe, false)
+            };
+            let expected = if braced {
+                format!("{param}.to_string()}})")
+            } else {
+                format!("{param}.to_string())")
+            };
+            if body.starts_with(&expected) {
+                count += 1;
+            }
+        }
+        search_from = start;
+    }
+    count
+}
+
+fn contains_ident_bound_pattern(compacted: &str, pat: &str) -> bool {
+    let mut from = 0usize;
+    while let Some(rel) = compacted[from..].find(pat) {
+        let match_idx = from + rel;
+        let prev_is_ident = compacted[..match_idx]
+            .chars()
+            .next_back()
+            .is_some_and(is_ascii_ident_char);
+        if !prev_is_ident {
+            return true;
+        }
+        from = match_idx + pat.len();
+    }
+    false
+}
+
+fn detect_direct_stdio_macros(code_without_tests_or_comments: &str) -> Vec<&'static str> {
+    let compacted = compact_code_for_pattern_matching(code_without_tests_or_comments);
+    ["println!(", "print!(", "eprintln!(", "eprint!("]
+        .into_iter()
+        .filter(|pat| contains_ident_bound_pattern(&compacted, pat))
+        .collect()
+}
+
+fn detect_tracing_subscriber_init(code_without_tests_or_comments: &str) -> Vec<&'static str> {
+    let compacted = compact_code_for_pattern_matching(code_without_tests_or_comments);
+    ["tracing_subscriber", "set_global_default", ".try_init("]
+        .into_iter()
+        .filter(|pat| compacted.contains(pat))
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SideEffectCounts {
+    system_time_now: usize,
+    instant_now: usize,
+    let_underscore: usize,
+    ok_swallow: usize,
+    err_brace_swallow: usize,
+    map_err_to_string: usize,
+    prod_unwrap: usize,
+    prod_expect: usize,
+    json_macros: usize,
+}
+
+impl SideEffectCounts {
+    fn from_code(code_without_tests_or_comments: &str) -> Self {
+        let compacted = compact_code_for_pattern_matching(code_without_tests_or_comments);
+        Self {
+            system_time_now: compacted.matches("SystemTime::now").count(),
+            instant_now: compacted.matches("Instant::now").count(),
+            let_underscore: compacted.matches("let _=").count(),
+            ok_swallow: compacted.matches(".ok();").count(),
+            err_brace_swallow: compacted.matches("Err(_)=>{}").count(),
+            map_err_to_string: count_map_err_to_string(&compacted),
+            prod_unwrap: compacted.matches(".unwrap()").count(),
+            prod_expect: compacted.matches(".expect(").count(),
+            json_macros: compacted.matches("json!(").count(),
+        }
+    }
+}
+
+fn count_i6_error_message_matches(code_without_tests_or_comments: &str) -> usize {
+    let compacted = compact_code_for_pattern_matching(code_without_tests_or_comments);
+    let patterns = [
+        ".message.contains(",
+        ".message.starts_with(",
+        ".message.strip_prefix(",
+        ".message().contains(",
+        ".message().starts_with(",
+        ".message().strip_prefix(",
+    ];
+    patterns
+        .iter()
+        .map(|pat| compacted.matches(pat).count())
+        .sum()
+}
+
 #[test]
 fn crate_dependency_dag_matches_four_layer_and_hexagonal_rules() {
     let metadata = load_workspace_metadata();
     let model = DagModel::from_metadata(&metadata);
-    let violations = validate_architecture_dag(&model);
+    let mut violations = validate_architecture_dag(&model);
+
+    let root = workspace_root();
+    let manifest = root.join("Cargo.toml");
+    let default_metadata = MetadataCommand::new()
+        .manifest_path(&manifest)
+        .other_options(["--locked".to_string()])
+        .exec()
+        .expect("cargo metadata --locked (default features)");
+    let default_model = DagModel::from_metadata(&default_metadata);
+    for bin_pkg in ["lody", "lody-app-server"] {
+        for dep in default_model.transitive_normal_closure(bin_pkg) {
+            if is_backend_crate(&dep) {
+                violations.push(format!(
+                    "rule 4 violation: default build of {bin_pkg} must not link {dep}"
+                ));
+            }
+        }
+    }
 
     assert!(
         violations.is_empty(),
@@ -1015,7 +1214,7 @@ fn negative_rule_1_rejects_lody_agent_forbidden_transitive_deps() {
         "lody-core",
         "loro-repo-engine",
         "lody-e2ee-core",
-        "lody-daemon",
+        "lody-engine",
         "lody-kernel",
         "lody-client",
         "portable-pty",
@@ -1054,7 +1253,7 @@ fn negative_rule_2_rejects_client_and_mobile_uniffi_forbidden_transitive_deps() 
     for client_pkg in ["lody-client", "lody-mobile-uniffi"] {
         for forbidden_target in [
             "lody-kernel",
-            "lody-daemon",
+            "lody-engine",
             "lody-agent",
             "lody-acp",
             "lody-win-pipe-acl",
@@ -1124,6 +1323,7 @@ fn negative_rule_3b_rejects_lody_core_forbidden_deps() {
         "lody-entry",
         "lody-app-server",
         "lody-mobile-uniffi",
+        "lody-engine",
         "portable-pty",
         "rquickjs",
         "axum",
@@ -1160,7 +1360,7 @@ fn negative_rule_4_rejects_lody_backend_outside_l3_assembly_roots() {
     for internal_pkg in [
         "lody-core",
         "lody-client",
-        "lody-daemon",
+        "lody-engine",
         "lody-runtime",
         "lody-app-protocol",
     ] {
@@ -1183,24 +1383,44 @@ fn negative_rule_4_rejects_lody_backend_outside_l3_assembly_roots() {
         );
     }
 
-    // bins/lody must keep lody-backend optional under connected feature.
-    let mut non_optional_lody = DagModel::default();
-    non_optional_lody.workspace_names.insert("lody".to_string());
-    non_optional_lody
-        .workspace_names
-        .insert("lody-backend".to_string());
-    non_optional_lody.normal_deps.insert(
-        "lody".to_string(),
-        vec![DepEdge {
-            target: "lody-backend".to_string(),
-            optional: false,
-        }],
-    );
-    let violations = validate_architecture_dag(&non_optional_lody);
-    assert!(
-        violations.iter().any(|v| v.contains("optional")),
-        "expected rule 4 rejection for non-optional lody -> lody-backend, got: {violations:?}"
-    );
+    // Both bins/lody and bins/lody-app-server must keep lody-backend optional under connected feature
+    // and must not enable connected/lody-backend in default features.
+    for bin_pkg in ["lody", "lody-app-server"] {
+        let mut non_optional_bin = DagModel::default();
+        non_optional_bin.workspace_names.insert(bin_pkg.to_string());
+        non_optional_bin
+            .workspace_names
+            .insert("lody-backend".to_string());
+        non_optional_bin.normal_deps.insert(
+            bin_pkg.to_string(),
+            vec![DepEdge {
+                target: "lody-backend".to_string(),
+                optional: false,
+            }],
+        );
+        let violations = validate_architecture_dag(&non_optional_bin);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains(bin_pkg) && v.contains("optional")),
+            "expected rule 4 rejection for non-optional {bin_pkg} -> lody-backend, got: {violations:?}"
+        );
+
+        let mut default_connected = DagModel::default();
+        default_connected
+            .workspace_names
+            .insert(bin_pkg.to_string());
+        default_connected
+            .default_features
+            .insert(bin_pkg.to_string(), vec!["connected".to_string()]);
+        let default_violations = validate_architecture_dag(&default_connected);
+        assert!(
+            default_violations
+                .iter()
+                .any(|v| v.contains(bin_pkg) && v.contains("default features")),
+            "expected rule 4 rejection for {bin_pkg} default=[connected], got: {default_violations:?}"
+        );
+    }
 }
 
 #[test]
@@ -1282,7 +1502,6 @@ fn workspace_sources_respect_file_line_ceiling() {
 fn library_crates_never_write_directly_to_stdout_or_stderr() {
     let root = workspace_root();
     let mut violations = Vec::new();
-    let forbidden = ["println!(", "print!(", "eprintln!(", "eprint!("];
 
     for (crate_name, file) in production_src_files(&root) {
         if matches!(crate_name.as_str(), "lody" | "lody-app-server")
@@ -1295,17 +1514,12 @@ fn library_crates_never_write_directly_to_stdout_or_stderr() {
             continue;
         }
         let content = fs::read_to_string(&file).expect("read rs file");
-        let prod = strip_cfg_test_items(&content);
-        for (idx, line) in prod.lines().enumerate() {
-            for pat in forbidden {
-                if line.contains(pat) {
-                    violations.push(format!(
-                        "direct stdio macro {pat} in library crate {crate_name} at {}:{}",
-                        file.display(),
-                        idx + 1
-                    ));
-                }
-            }
+        let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
+        for pat in detect_direct_stdio_macros(&prod) {
+            violations.push(format!(
+                "direct stdio macro {pat} in library crate {crate_name} at {}",
+                file.display(),
+            ));
         }
     }
 
@@ -1320,38 +1534,32 @@ fn library_crates_never_write_directly_to_stdout_or_stderr() {
 fn side_effect_and_swallow_ratchet_never_regresses() {
     let root = workspace_root();
     let allowed_clock_file = root.join("crates/runtime/src/system_effects.rs");
-    let mut system_time_now = 0usize;
-    let mut instant_now = 0usize;
-    let mut let_underscore = 0usize;
-    let mut ok_swallow = 0usize;
-    let mut err_brace_swallow = 0usize;
-    let mut map_err_to_string = 0usize;
-    let mut prod_unwrap = 0usize;
-    let mut prod_expect = 0usize;
+    let mut totals = SideEffectCounts::default();
     let mut entry_json_macros = 0usize;
     let mut clock_violations = Vec::new();
 
     for (crate_name, file) in production_src_files(&root) {
         let content = fs::read_to_string(&file).expect("read rs file");
         let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
-        let file_system_time = prod.matches("SystemTime::now").count();
-        let file_instant = prod.matches("Instant::now").count();
-        if (file_system_time > 0 || file_instant > 0) && file != allowed_clock_file {
+        let counts = SideEffectCounts::from_code(&prod);
+        if (counts.system_time_now > 0 || counts.instant_now > 0) && file != allowed_clock_file {
             clock_violations.push(format!(
-                "direct clock call outside system_effects.rs in {} (SystemTime::now={file_system_time}, Instant::now={file_instant})",
-                file.display()
+                "direct clock call outside system_effects.rs in {} (SystemTime::now={}, Instant::now={})",
+                file.display(),
+                counts.system_time_now,
+                counts.instant_now,
             ));
         }
-        system_time_now += file_system_time;
-        instant_now += file_instant;
-        let_underscore += prod.matches("let _ =").count();
-        ok_swallow += prod.matches(".ok();").count();
-        err_brace_swallow += prod.matches("Err(_) => {}").count();
-        map_err_to_string += prod.matches(".map_err(|e| e.to_string())").count();
-        prod_unwrap += prod.matches(".unwrap()").count();
-        prod_expect += prod.matches(".expect(").count();
+        totals.system_time_now += counts.system_time_now;
+        totals.instant_now += counts.instant_now;
+        totals.let_underscore += counts.let_underscore;
+        totals.ok_swallow += counts.ok_swallow;
+        totals.err_brace_swallow += counts.err_brace_swallow;
+        totals.map_err_to_string += counts.map_err_to_string;
+        totals.prod_unwrap += counts.prod_unwrap;
+        totals.prod_expect += counts.prod_expect;
         if crate_name == "entry" {
-            entry_json_macros += prod.matches("json!(").count();
+            entry_json_macros += counts.json_macros;
         }
     }
 
@@ -1361,36 +1569,44 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
         clock_violations.join("\n")
     );
     assert!(
-        system_time_now <= MAX_PRODUCTION_SYSTEM_TIME_NOW,
-        "SystemTime::now ratchet exceeded: {system_time_now} > {MAX_PRODUCTION_SYSTEM_TIME_NOW}"
+        totals.system_time_now <= MAX_PRODUCTION_SYSTEM_TIME_NOW,
+        "SystemTime::now ratchet exceeded: {} > {MAX_PRODUCTION_SYSTEM_TIME_NOW}",
+        totals.system_time_now
     );
     assert!(
-        instant_now <= MAX_PRODUCTION_INSTANT_NOW,
-        "Instant::now ratchet exceeded: {instant_now} > {MAX_PRODUCTION_INSTANT_NOW}"
+        totals.instant_now <= MAX_PRODUCTION_INSTANT_NOW,
+        "Instant::now ratchet exceeded: {} > {MAX_PRODUCTION_INSTANT_NOW}",
+        totals.instant_now
     );
     assert!(
-        let_underscore == MAX_PRODUCTION_LET_UNDERSCORE,
-        "let _ = swallow ratchet exceeded: {let_underscore} > {MAX_PRODUCTION_LET_UNDERSCORE}"
+        totals.let_underscore == MAX_PRODUCTION_LET_UNDERSCORE,
+        "let _ = swallow ratchet exceeded: {} > {MAX_PRODUCTION_LET_UNDERSCORE}",
+        totals.let_underscore
     );
     assert!(
-        ok_swallow <= MAX_PRODUCTION_OK_SWALLOW,
-        ".ok(); swallow ratchet exceeded: {ok_swallow} > {MAX_PRODUCTION_OK_SWALLOW}"
+        totals.ok_swallow <= MAX_PRODUCTION_OK_SWALLOW,
+        ".ok(); swallow ratchet exceeded: {} > {MAX_PRODUCTION_OK_SWALLOW}",
+        totals.ok_swallow
     );
     assert!(
-        err_brace_swallow <= MAX_PRODUCTION_ERR_BRACE_SWALLOW,
-        "Err(_) => {{}} swallow ratchet exceeded: {err_brace_swallow} > {MAX_PRODUCTION_ERR_BRACE_SWALLOW}"
+        totals.err_brace_swallow <= MAX_PRODUCTION_ERR_BRACE_SWALLOW,
+        "Err(_) => {{}} swallow ratchet exceeded: {} > {MAX_PRODUCTION_ERR_BRACE_SWALLOW}",
+        totals.err_brace_swallow
     );
     assert!(
-        map_err_to_string <= MAX_PRODUCTION_MAP_ERR_TO_STRING,
-        ".map_err(|e| e.to_string()) ratchet exceeded: {map_err_to_string} > {MAX_PRODUCTION_MAP_ERR_TO_STRING}"
+        totals.map_err_to_string <= MAX_PRODUCTION_MAP_ERR_TO_STRING,
+        ".map_err(|e| e.to_string()) ratchet exceeded: {} > {MAX_PRODUCTION_MAP_ERR_TO_STRING}",
+        totals.map_err_to_string
     );
     assert!(
-        prod_unwrap == MAX_PRODUCTION_UNWRAP,
-        "production .unwrap() ratchet exceeded: {prod_unwrap} > {MAX_PRODUCTION_UNWRAP}"
+        totals.prod_unwrap == MAX_PRODUCTION_UNWRAP,
+        "production .unwrap() ratchet exceeded: {} > {MAX_PRODUCTION_UNWRAP}",
+        totals.prod_unwrap
     );
     assert!(
-        prod_expect <= MAX_PRODUCTION_EXPECT,
-        "production .expect() ratchet exceeded: {prod_expect} > {MAX_PRODUCTION_EXPECT}"
+        totals.prod_expect <= MAX_PRODUCTION_EXPECT,
+        "production .expect() ratchet exceeded: {} > {MAX_PRODUCTION_EXPECT}",
+        totals.prod_expect
     );
     assert!(
         entry_json_macros <= MAX_ENTRY_JSON_MACROS,
@@ -1402,24 +1618,18 @@ fn side_effect_and_swallow_ratchet_never_regresses() {
 fn tracing_subscriber_initialization_is_isolated_to_telemetry_crate() {
     let root = workspace_root();
     let mut violations = Vec::new();
-    let forbidden = ["tracing_subscriber", "set_global_default", ".try_init("];
 
     for (crate_name, file) in production_src_files(&root) {
         if crate_name == "telemetry" {
             continue;
         }
         let content = fs::read_to_string(&file).expect("read rs file");
-        let prod = strip_cfg_test_items(&content);
-        for (idx, line) in prod.lines().enumerate() {
-            for pat in forbidden {
-                if line.contains(pat) {
-                    violations.push(format!(
-                        "tracing subscriber init pattern '{pat}' outside crates/telemetry in {}:{}",
-                        file.display(),
-                        idx + 1
-                    ));
-                }
-            }
+        let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
+        for pat in detect_tracing_subscriber_init(&prod) {
+            violations.push(format!(
+                "tracing subscriber init pattern '{pat}' outside crates/telemetry in {}",
+                file.display(),
+            ));
         }
     }
 
@@ -1491,20 +1701,12 @@ fn i5_kernel_session_step_is_only_driven_by_actor_and_loro_session_runner() {
 #[test]
 fn i6_error_message_string_matching_ratchet_never_regresses() {
     let root = workspace_root();
-    let patterns = [
-        ".message.contains(",
-        ".message.starts_with(",
-        ".message.strip_prefix(",
-        ".message().contains(",
-        ".message().starts_with(",
-        ".message().strip_prefix(",
-    ];
     let mut counts_by_crate: BTreeMap<String, usize> = BTreeMap::new();
 
     for (crate_name, file) in production_src_files(&root) {
         let content = fs::read_to_string(&file).expect("read rs file");
         let prod = strip_comments_preserve_newlines(&strip_cfg_test_items(&content));
-        let count: usize = patterns.iter().map(|pat| prod.matches(pat).count()).sum();
+        let count = count_i6_error_message_matches(&prod);
         if count > 0 {
             *counts_by_crate.entry(crate_name).or_insert(0) += count;
         }
@@ -1623,6 +1825,50 @@ fn i13_production_normal_dependency_graph_never_enables_test_utils() {
     }
 }
 
+fn validate_member_lint_manifest(
+    dir_name: &str,
+    manifest_path: &Path,
+    manifest_text: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    if matches!(dir_name, "lody-win-pipe-acl" | "lody-mobile-uniffi") {
+        for required in [
+            "unused_must_use = \"deny\"",
+            "await_holding_lock = \"deny\"",
+            "await_holding_refcell_ref = \"deny\"",
+            "dbg_macro = \"deny\"",
+            "large_futures = \"warn\"",
+            "let_underscore_must_use = \"deny\"",
+            "result_large_err = \"warn\"",
+            "todo = \"deny\"",
+            "unimplemented = \"deny\"",
+        ] {
+            if !manifest_text.contains(required) {
+                violations.push(format!(
+                    "{} missing required lint '{required}'",
+                    manifest_path.display()
+                ));
+            }
+        }
+        return violations;
+    }
+
+    let has_workspace_lints = manifest_text
+        .split("[lints]")
+        .nth(1)
+        .is_some_and(|section| {
+            let next_header = section.find("\n[").unwrap_or(section.len());
+            section[..next_header].contains("workspace = true")
+        });
+    if !has_workspace_lints {
+        violations.push(format!(
+            "{} must declare [lints] workspace = true",
+            manifest_path.display()
+        ));
+    }
+    violations
+}
+
 #[test]
 fn all_workspace_members_inherit_workspace_lints() {
     let root = workspace_root();
@@ -1649,36 +1895,11 @@ fn all_workspace_members_inherit_workspace_lints() {
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             let manifest_text = fs::read_to_string(&manifest_path).expect("read member Cargo.toml");
-            if matches!(dir_name, "lody-win-pipe-acl" | "lody-mobile-uniffi") {
-                for required in [
-                    "unused_must_use = \"deny\"",
-                    "dbg_macro = \"deny\"",
-                    "let_underscore_must_use = \"deny\"",
-                    "todo = \"deny\"",
-                ] {
-                    if !manifest_text.contains(required) {
-                        violations.push(format!(
-                            "{} missing required lint '{required}'",
-                            manifest_path.display()
-                        ));
-                    }
-                }
-                continue;
-            }
-            let has_workspace_lints =
-                manifest_text
-                    .split("[lints]")
-                    .nth(1)
-                    .is_some_and(|section| {
-                        let next_header = section.find("\n[").unwrap_or(section.len());
-                        section[..next_header].contains("workspace = true")
-                    });
-            if !has_workspace_lints {
-                violations.push(format!(
-                    "{} must declare [lints] workspace = true",
-                    manifest_path.display()
-                ));
-            }
+            violations.extend(validate_member_lint_manifest(
+                dir_name,
+                &manifest_path,
+                &manifest_text,
+            ));
         }
     }
 
@@ -1686,6 +1907,133 @@ fn all_workspace_members_inherit_workspace_lints() {
         violations.is_empty(),
         "Workspace lint inheritance violations:\n{}",
         violations.join("\n")
+    );
+}
+
+#[test]
+fn negative_member_lints_rejects_missing_await_holding_lock_on_custom_lint_crates() {
+    for crate_dir in ["lody-mobile-uniffi", "lody-win-pipe-acl"] {
+        let missing_lock_lint = r#"
+[lints.rust]
+unused_must_use = "deny"
+
+[lints.clippy]
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
+large_futures = "warn"
+let_underscore_must_use = "deny"
+result_large_err = "warn"
+todo = "deny"
+unimplemented = "deny"
+"#;
+        let violations =
+            validate_member_lint_manifest(crate_dir, Path::new("Cargo.toml"), missing_lock_lint);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("await_holding_lock = \"deny\"")),
+            "expected rejection for {crate_dir} missing await_holding_lock, got: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn multiline_and_comment_bypass_pattern_gates_catch_split_calls_without_string_false_positives() {
+    let i6_multiline = r#"
+fn bad(err: &MyErr) -> bool {
+    err
+        .message()
+        /* split */
+        .contains(
+            "needle"
+        )
+        || err
+            .message
+            .starts_with("prefix")
+        || err
+            .message()
+            .strip_prefix("x")
+            .is_some()
+}
+"#;
+    let i6_cleaned = strip_comments_preserve_newlines(&strip_cfg_test_items(i6_multiline));
+    assert_eq!(count_i6_error_message_matches(&i6_cleaned), 3);
+
+    let i6_strings_only = r##"
+fn ok() -> &'static str {
+    let a = "err.message().contains(\"x\")";
+    let b = r#"err.message.starts_with("y")"#;
+    // err.message().strip_prefix("z")
+    a
+}
+"##;
+    let i6_strings_cleaned =
+        strip_comments_preserve_newlines(&strip_cfg_test_items(i6_strings_only));
+    assert_eq!(count_i6_error_message_matches(&i6_strings_cleaned), 0);
+
+    let swallow_multiline = r#"
+fn bad_swallows() {
+    let _
+        = std::time::SystemTime
+            ::now();
+    let _t = std::time::Instant
+        ::now();
+    foo()
+        .ok()
+        ;
+    match bar() {
+        Ok(v) => drop(v),
+        Err(_) => {
+        }
+    }
+    baz()
+        .map_err(|err|
+            err.to_string()
+        )
+        .unwrap();
+    qux()
+        .expect(
+            "boom"
+        );
+}
+"#;
+    let swallow_cleaned =
+        strip_comments_preserve_newlines(&strip_cfg_test_items(swallow_multiline));
+    let counts = SideEffectCounts::from_code(&swallow_cleaned);
+    assert_eq!(counts.system_time_now, 1);
+    assert_eq!(counts.instant_now, 1);
+    assert_eq!(counts.let_underscore, 1);
+    assert_eq!(counts.ok_swallow, 1);
+    assert_eq!(counts.err_brace_swallow, 1);
+    assert_eq!(counts.map_err_to_string, 1);
+    assert_eq!(counts.prod_unwrap, 1);
+    assert_eq!(counts.prod_expect, 1);
+
+    let stdio_multiline = r#"
+fn noisy() {
+    println!
+        ("hi");
+    fingerprint!("safe");
+}
+"#;
+    let stdio_cleaned = strip_comments_preserve_newlines(&strip_cfg_test_items(stdio_multiline));
+    assert_eq!(
+        detect_direct_stdio_macros(&stdio_cleaned),
+        vec!["println!("]
+    );
+
+    let tracing_multiline = r#"
+fn bad_init(sub: Sub) {
+    sub
+        .try_init()
+        .ok();
+}
+"#;
+    let tracing_cleaned =
+        strip_comments_preserve_newlines(&strip_cfg_test_items(tracing_multiline));
+    assert_eq!(
+        detect_tracing_subscriber_init(&tracing_cleaned),
+        vec![".try_init("]
     );
 }
 

@@ -571,6 +571,7 @@ impl SqliteStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;
              CREATE TABLE IF NOT EXISTS inbox_recoveries(
                  workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, snapshot_token TEXT NOT NULL,
                  execution_id TEXT, recovered_at TEXT NOT NULL,
@@ -1969,6 +1970,7 @@ impl InboxStorePort for SqliteStore {
             "inbox_results",
             "inbox_sessions",
             "inbox_resources",
+            "inbox_modes",
             "inbox_stops",
             "inbox_recoveries",
             "operations",
@@ -1987,13 +1989,6 @@ impl InboxStorePort for SqliteStore {
             }
         }
         tx.commit().map_err(map_sql_err)?;
-        let auto_db = self.layout.automation_workspace_db(&workspace_id.0);
-        if auto_db.exists() {
-            lody_telemetry::ResultObserveExt::log_warn_if_err(
-                fs::remove_file(auto_db),
-                "sqlite.remove_automation_db",
-            );
-        }
         Ok(())
     }
 }
