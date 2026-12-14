@@ -59,6 +59,8 @@ impl ZipStoreWriter {
 /// Store-only ZIP / ZIP64 reader enforcing safe filenames, no duplicate entries, stored-only
 /// entries, a per-entry size cap, and CRC-32 checks (verified by `zip` when an entry is read
 /// to its end).
+const INITIAL_READ_CAPACITY: usize = 64 * 1024;
+
 pub(crate) struct ZipStoreReader {
     archive: ZipArchive<BufReader<File>>,
 }
@@ -81,6 +83,9 @@ impl ZipStoreReader {
                 .name()
                 .map_err(|_| invalid("bundle entry name is not valid UTF-8"))?;
             validate_safe_zip_entry_name(&name)?;
+            if entry.encrypted() {
+                return Err(invalid(format!("Encrypted bundle entry: {name}")));
+            }
             if entry.compression() != CompressionMethod::Stored {
                 return Err(invalid(format!("Compressed bundle entry: {name}")));
             }
@@ -102,17 +107,25 @@ impl ZipStoreReader {
             ZipError::FileNotFound => invalid(format!("Bundle entry missing: {name}")),
             other => invalid(format!("Cannot read bundle entry {name}: {other}")),
         })?;
-        if entry.size() > max_bytes as u64 {
+        let expected = entry.size();
+        if expected > max_bytes as u64 {
             return Err(invalid(format!(
                 "Bundle entry exceeds maximum size: {name}"
             )));
         }
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|e| {
-            invalid(format!(
-                "Bundle entry unreadable or CRC mismatch: {name}: {e}"
-            ))
-        })?;
+        // The header size is untrusted: bound both the allocation and the read.
+        let mut buf = Vec::with_capacity((expected as usize).min(INITIAL_READ_CAPACITY));
+        (&mut entry)
+            .take(max_bytes as u64 + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| {
+                invalid(format!(
+                    "Bundle entry unreadable or CRC mismatch: {name}: {e}"
+                ))
+            })?;
+        if buf.len() > max_bytes || buf.len() as u64 != expected {
+            return Err(invalid(format!("Bundle entry size mismatch: {name}")));
+        }
         Ok(buf)
     }
 }
