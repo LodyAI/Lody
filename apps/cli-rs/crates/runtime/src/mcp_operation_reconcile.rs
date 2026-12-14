@@ -1,5 +1,6 @@
 use crate::DaemonRuntime;
 use crate::mcp_session_read_helpers::assistant_output_text;
+use crate::text::non_empty_trimmed_owned;
 use lody_ports::{
     DataPlaneSyncPort, LoroMetaSessionInfo, OperationItemError, OperationItemRecord,
     OperationItemStatus, OperationKind, OperationState, StoredOperationRecord, WorkspaceId,
@@ -237,12 +238,6 @@ fn has_roost_delivery_unknown(
             && e.get("delivery").and_then(Value::as_str) == Some("unknown")
     });
     ledger_settled_unknown || (on_startup && meta_unknown)
-}
-
-fn non_empty_trimmed_str(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -594,17 +589,17 @@ impl DaemonRuntime {
         let canonical: Value =
             serde_json::from_str(&op.canonical_command_json).unwrap_or(Value::Null);
         let target_machine_id =
-            non_empty_trimmed_str(frozen.get("targetMachineId").and_then(Value::as_str))
+            non_empty_trimmed_owned(frozen.get("targetMachineId").and_then(Value::as_str))
                 .or_else(|| {
-                    non_empty_trimmed_str(canonical.get("machineId").and_then(Value::as_str))
+                    non_empty_trimmed_owned(canonical.get("machineId").and_then(Value::as_str))
                 })
                 .or_else(|| {
                     meta.as_ref()
-                        .and_then(|m| non_empty_trimmed_str(Some(&m.machine_id)))
+                        .and_then(|m| non_empty_trimmed_owned(Some(&m.machine_id)))
                 })
                 .or_else(|| {
                     raw_meta.as_ref().and_then(|rm| {
-                        non_empty_trimmed_str(rm.get("machineId").and_then(Value::as_str))
+                        non_empty_trimmed_owned(rm.get("machineId").and_then(Value::as_str))
                     })
                 });
         let is_remote_target = target_machine_id

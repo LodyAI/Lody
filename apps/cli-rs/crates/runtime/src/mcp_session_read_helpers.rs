@@ -46,6 +46,44 @@ pub(super) struct NormalizedSessionMeta {
     pub(super) missing_history_user_turns: BTreeSet<String>,
 }
 
+impl NormalizedSessionMeta {
+    /// A chat session with only identity fields known; callers override the rest.
+    pub(super) fn minimal(
+        id: String,
+        owner_user_id: String,
+        machine_id: String,
+        now_ms: i64,
+    ) -> Self {
+        Self {
+            id,
+            title: None,
+            created_at_ms: now_ms,
+            last_activity_ms: now_ms,
+            archived: false,
+            owner_user_id,
+            has_explicit_owner: false,
+            machine_id,
+            agent_config_id: None,
+            agent_role_id: None,
+            opened_by_session_id: None,
+            opened_by_root_session_id: None,
+            parent_session_id: None,
+            parent_conversation_id: None,
+            child_session_placement: None,
+            settled_at_ms: None,
+            execution_context: json!({ "kind": "chat" }),
+            branch: None,
+            pull_requests: Vec::new(),
+            history_backend: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            processing_user_msg_id: None,
+            steer_turn_statuses: BTreeMap::new(),
+            missing_history_user_turns: BTreeSet::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct NormalizedPr {
     pub(super) url: String,

@@ -8,6 +8,7 @@ use crate::mcp_session_orchestration::{
 use crate::mcp_session_read_helpers::{
     NormalizedSessionMeta, normalize_meta_from_fields, parse_iso_ms,
 };
+use crate::text::non_empty_trimmed_owned;
 use lody_app::{McpStructuredError, UserId, WorkspaceId};
 use lody_ports::{
     DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck,
@@ -289,12 +290,6 @@ fn verify_remote_local_project_ownership(
     Ok(proj)
 }
 
-fn non_empty_trimmed_str(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 struct RemoteOpTargetContext {
     target_sid: String,
     user_turn_id: String,
@@ -312,8 +307,8 @@ fn build_remote_op_target_context(
     op: &StoredOperationRecord,
 ) -> Option<RemoteOpTargetContext> {
     let item = op.items.first()?;
-    let target_sid = non_empty_trimmed_str(item.target_session_id.as_deref())?;
-    let user_turn_id = non_empty_trimmed_str(item.user_turn_id.as_deref())?;
+    let target_sid = non_empty_trimmed_owned(item.target_session_id.as_deref())?;
+    let user_turn_id = non_empty_trimmed_owned(item.user_turn_id.as_deref())?;
     let frozen: Value = serde_json::from_str(&op.frozen_config_json).unwrap_or(Value::Null);
     let canonical: Value = serde_json::from_str(&op.canonical_command_json).unwrap_or(Value::Null);
     let ws = WorkspaceId(op.workspace_id.clone());
@@ -323,11 +318,11 @@ fn build_remote_op_target_context(
         .flatten();
 
     let expected_machine_id =
-        non_empty_trimmed_str(frozen.get("targetMachineId").and_then(Value::as_str))
-            .or_else(|| non_empty_trimmed_str(canonical.get("machineId").and_then(Value::as_str)))
+        non_empty_trimmed_owned(frozen.get("targetMachineId").and_then(Value::as_str))
+            .or_else(|| non_empty_trimmed_owned(canonical.get("machineId").and_then(Value::as_str)))
             .or_else(|| {
                 meta.as_ref()
-                    .and_then(|m| non_empty_trimmed_str(Some(&m.machine_id)))
+                    .and_then(|m| non_empty_trimmed_owned(Some(&m.machine_id)))
             })?;
 
     if expected_machine_id == local_machine_id {
@@ -346,10 +341,10 @@ fn build_remote_op_target_context(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let cmd_agent_config_id =
-        non_empty_trimmed_str(frozen.get("agentConfigId").and_then(Value::as_str)).or_else(|| {
-            non_empty_trimmed_str(canonical.get("agentConfigId").and_then(Value::as_str))
-        });
+    let cmd_agent_config_id = non_empty_trimmed_owned(
+        frozen.get("agentConfigId").and_then(Value::as_str),
+    )
+    .or_else(|| non_empty_trimmed_owned(canonical.get("agentConfigId").and_then(Value::as_str)));
 
     Some(RemoteOpTargetContext {
         target_sid,
@@ -1212,7 +1207,7 @@ impl DaemonRuntime {
         }
         let local_project_id = meta_local_project_id.or_else(|| ctx.cmd_local_project_id.clone());
 
-        let meta_agent_cfg = non_empty_trimmed_str(normalized_meta.agent_config_id.as_deref());
+        let meta_agent_cfg = non_empty_trimmed_owned(normalized_meta.agent_config_id.as_deref());
         if let (Some(cmd_cfg), Some(meta_cfg)) = (
             ctx.cmd_agent_config_id.as_deref(),
             meta_agent_cfg.as_deref(),

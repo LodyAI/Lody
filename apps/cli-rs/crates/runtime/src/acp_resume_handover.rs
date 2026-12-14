@@ -17,7 +17,7 @@ use crate::McpStdioMountBuilder;
 use crate::agent_switch_handover::{
     AgentSwitchReplayResult, DEFAULT_AGENT_SWITCH_MAX_CHARS,
     DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES, DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
-    build_bounded_replay, non_empty_trimmed,
+    build_bounded_replay,
 };
 use crate::kernel_action_exec::{
     PersistentAcpSink, SessionSlot, WarmAgentSpawnRequest, install_warm_acp_port,
@@ -25,6 +25,7 @@ use crate::kernel_action_exec::{
 };
 use crate::mcp_mounts::build_session_mcp_mounts;
 use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
+use crate::text::non_empty_trimmed;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{Generation, WarmAgentHandle};
 use lody_ports::{

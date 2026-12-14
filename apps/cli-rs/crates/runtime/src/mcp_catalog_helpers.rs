@@ -1,3 +1,4 @@
+use crate::mcp_session_read_helpers::is_hex_id;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::NaiveDate;
@@ -208,10 +209,6 @@ fn hint_to_json(cand: &HintCandidate) -> Value {
 
 fn strip_at(raw: &str) -> &str {
     raw.trim().trim_start_matches('@')
-}
-
-fn is_hex_id(raw: &str) -> bool {
-    raw.len() >= 8 && raw.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
 fn edit_distance(a: &str, b: &str, max_dist: usize) -> Option<usize> {

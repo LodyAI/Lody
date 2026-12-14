@@ -51,6 +51,7 @@ pub mod sorbet_bridge;
 mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
+mod text;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
 pub mod workspace;

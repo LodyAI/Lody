@@ -141,26 +141,12 @@ impl DaemonRuntime {
                 by_id.insert(
                     snap.session_id.0.clone(),
                     NormalizedSessionMeta {
-                        id: snap.session_id.0.clone(),
                         title: snap.title.clone(),
-                        created_at_ms: now_ms,
-                        last_activity_ms: now_ms,
                         archived: snap.status == lody_ports::SessionRunStatus::Archived,
-                        owner_user_id: snap.owner_user_id.0.clone(),
                         has_explicit_owner: snap.owner_user_id.0 != "local-host",
-                        machine_id: snap.owner_machine_id.0.clone(),
                         agent_config_id: snap.agent_config_id.clone(),
-                        agent_role_id: None,
-                        opened_by_session_id: None,
-                        opened_by_root_session_id: None,
-                        parent_session_id: if snap.root_session_id != snap.session_id {
-                            Some(snap.root_session_id.0.clone())
-                        } else {
-                            None
-                        },
-                        parent_conversation_id: None,
-                        child_session_placement: None,
-                        settled_at_ms: None,
+                        parent_session_id: (snap.root_session_id != snap.session_id)
+                            .then(|| snap.root_session_id.0.clone()),
                         execution_context: match &snap.local_project_id {
                             Some(pid) => json!({ "kind": "local", "projectId": pid.0 }),
                             None => json!({ "kind": "chat" }),
@@ -174,12 +160,14 @@ impl DaemonRuntime {
                                 status: pr.status.clone(),
                             })
                             .collect(),
-                        history_backend: None,
                         latest_user_msg_id: snap.latest_user_msg_id.map(|t| t.0),
                         last_handled_user_msg_id: snap.last_handled_user_msg_id.map(|t| t.0),
-                        processing_user_msg_id: None,
-                        steer_turn_statuses: BTreeMap::new(),
-                        missing_history_user_turns: BTreeSet::new(),
+                        ..NormalizedSessionMeta::minimal(
+                            snap.session_id.0.clone(),
+                            snap.owner_user_id.0.clone(),
+                            snap.owner_machine_id.0.clone(),
+                            now_ms,
+                        )
                     },
                 );
             }
@@ -241,31 +229,13 @@ impl DaemonRuntime {
             by_id.insert(
                 sid.0.clone(),
                 NormalizedSessionMeta {
-                    id: sid.0.clone(),
-                    title: None,
-                    created_at_ms: now_ms,
-                    last_activity_ms: now_ms,
                     archived,
-                    owner_user_id: driving_user,
-                    has_explicit_owner: false,
-                    machine_id: self.deps.machine_id.0.clone(),
-                    agent_config_id: None,
-                    agent_role_id: None,
-                    opened_by_session_id: None,
-                    opened_by_root_session_id: None,
-                    parent_session_id: None,
-                    parent_conversation_id: None,
-                    child_session_placement: None,
-                    settled_at_ms: None,
-                    execution_context: json!({ "kind": "chat" }),
-                    branch: None,
-                    pull_requests: Vec::new(),
-                    history_backend: None,
-                    latest_user_msg_id: None,
-                    last_handled_user_msg_id: None,
-                    processing_user_msg_id: None,
-                    steer_turn_statuses: BTreeMap::new(),
-                    missing_history_user_turns: BTreeSet::new(),
+                    ..NormalizedSessionMeta::minimal(
+                        sid.0.clone(),
+                        driving_user,
+                        self.deps.machine_id.0.clone(),
+                        now_ms,
+                    )
                 },
             );
         }
