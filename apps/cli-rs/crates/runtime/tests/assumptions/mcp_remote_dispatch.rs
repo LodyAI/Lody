@@ -759,6 +759,37 @@ impl BridgedRemoteSyncHandle {
             .unwrap_or(0)
     }
 
+    fn wait_for_roost_observer_count(&self, session_id: &str) -> usize {
+        self.retained_observers
+            .lock()
+            .expect("retained_observers")
+            .get(&format!("roost:{session_id}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn sync_roost_to_remote(&self, ws: &WorkspaceId, session_id: &str) -> PortResult<()> {
+        let batch = self
+            .caller_hub
+            .roost_export_local_frames(ws, session_id, 0, 1024 * 1024)?;
+        if !batch.frames.is_empty() {
+            self.remote_hub
+                .roost_import_remote_frames(ws, session_id, &batch.frames)?;
+        }
+        Ok(())
+    }
+
+    fn sync_roost_from_remote(&self, ws: &WorkspaceId, session_id: &str) -> PortResult<()> {
+        let batch = self
+            .remote_hub
+            .roost_export_local_frames(ws, session_id, 0, 1024 * 1024)?;
+        if !batch.frames.is_empty() {
+            self.caller_hub
+                .roost_import_remote_frames(ws, session_id, &batch.frames)?;
+        }
+        Ok(())
+    }
+
     fn set_fail_doc_push_once(&self) {
         *self
             .fail_doc_push_remaining
@@ -791,7 +822,11 @@ impl BridgedRemoteSyncHandle {
 }
 
 impl DataPlanePushSink for BridgedRemoteSyncHandle {
-    fn notify_room_updated(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+    fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+        if let DataPlaneRoom::RoostStream { session_id } = room {
+            drop(self.sync_roost_to_remote(&WorkspaceId(workspace_id.to_string()), &session_id));
+        }
+    }
     fn push_session_presence(
         &self,
         _workspace_id: &str,
@@ -804,9 +839,14 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
         if self.link_torn_down.load(Ordering::SeqCst) {
             return;
         }
-        if let DataPlaneRoom::Doc { doc_id } = room {
+        let key = match room {
+            DataPlaneRoom::Doc { doc_id } => Some(doc_id),
+            DataPlaneRoom::RoostStream { session_id } => Some(format!("roost:{session_id}")),
+            _ => None,
+        };
+        if let Some(key) = key {
             let mut map = self.retained_observers.lock().expect("retained_observers");
-            *map.entry(doc_id).or_insert(0) += 1;
+            *map.entry(key).or_insert(0) += 1;
             drop(map);
             self.observer_tx.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -816,11 +856,16 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
         if self.link_torn_down.load(Ordering::SeqCst) {
             return;
         }
-        if let DataPlaneRoom::Doc { doc_id } = room {
+        let key = match room {
+            DataPlaneRoom::Doc { doc_id } => Some(doc_id),
+            DataPlaneRoom::RoostStream { session_id } => Some(format!("roost:{session_id}")),
+            _ => None,
+        };
+        if let Some(key) = key {
             let mut map = self.retained_observers.lock().expect("retained_observers");
-            if let Some(count) = map.get_mut(&doc_id) {
+            if let Some(count) = map.get_mut(&key) {
                 if *count <= 1 {
-                    map.remove(&doc_id);
+                    map.remove(&key);
                 } else {
                     *count -= 1;
                 }
@@ -838,13 +883,24 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
         if self.link_torn_down.load(Ordering::SeqCst) {
             return RoomObserverGeneration::Inactive;
         }
-        if let DataPlaneRoom::Doc { doc_id } = room
-            && let Some(sid) = doc_id.strip_prefix("session-")
-            && self.observer_count(sid) > 0
-        {
-            RoomObserverGeneration::Active(self.link_gen.load(Ordering::SeqCst))
-        } else {
-            RoomObserverGeneration::Inactive
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                if let Some(sid) = doc_id.strip_prefix("session-")
+                    && self.observer_count(sid) > 0
+                {
+                    RoomObserverGeneration::Active(self.link_gen.load(Ordering::SeqCst))
+                } else {
+                    RoomObserverGeneration::Inactive
+                }
+            }
+            DataPlaneRoom::RoostStream { session_id } => {
+                if self.wait_for_roost_observer_count(session_id) > 0 {
+                    RoomObserverGeneration::Active(self.link_gen.load(Ordering::SeqCst))
+                } else {
+                    RoomObserverGeneration::Inactive
+                }
+            }
+            _ => RoomObserverGeneration::Inactive,
         }
     }
 
@@ -852,13 +908,20 @@ impl DataPlanePushSink for BridgedRemoteSyncHandle {
         &self,
         workspace_id: &str,
         room: DataPlaneRoom,
-        _timeout_ms: u64,
+        timeout_ms: u64,
         _retain_ms: u64,
     ) -> PortResult<()> {
-        if let DataPlaneRoom::Doc { doc_id } = room
-            && let Some(sid) = doc_id.strip_prefix("session-")
-        {
-            return self.ensure_remote_session_synced(workspace_id, sid);
+        match room {
+            DataPlaneRoom::Doc { doc_id } => {
+                if let Some(sid) = doc_id.strip_prefix("session-") {
+                    return self.ensure_remote_session_synced(workspace_id, sid);
+                }
+            }
+            DataPlaneRoom::RoostStream { session_id } if timeout_ms > 0 => {
+                return self
+                    .sync_roost_from_remote(&WorkspaceId(workspace_id.to_string()), &session_id);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1906,17 +1969,19 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
         caller_hub
             .create_loro_session_meta(&ws, "remote-roost-1", &roost_meta)
             .expect("seed roost meta");
-        let (roost_code, _) = extract_err_code(
+        let roost_ok = extract_json_payload(
             runtime
-                .execute(
+                .execute_async(
                     &principal,
                     AppCommand::McpSessionChat {
                         req: make_chat_req("op-roost-chat", "remote-roost-1", "hi"),
                     },
                 )
-                .unwrap(),
+                .await
+                .expect("remote roost chat dispatches cleanly"),
         );
-        assert_eq!(roost_code, "UNSUPPORTED");
+        assert_eq!(roost_ok["state"], json!("active"));
+        assert_eq!(roost_ok["delivery"], json!("dispatched"));
 
         let mut loro_meta = BTreeMap::new();
         loro_meta.insert("id".to_string(), json!("remote-loro-1"));
@@ -3427,4 +3492,282 @@ async fn stale_handle_release_after_rebuild_never_drops_new_subscription() {
         1,
         "releasing old sink hold must not decrement new sink's observer"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_roost_create_and_chat_dispatch_sync_watch_and_reconcile() {
+    use lody_ports::LoroSessionDocMutation;
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let cp = RemoteTestControlPlane {
+        auth_user: Some("user-1".to_string()),
+        denied_machines: BTreeSet::new(),
+        denied_projects: BTreeSet::new(),
+        fail_kind: None,
+    };
+    let (runtime, caller_hub, remote_hub, remote_handle, _inbox, _launches) =
+        setup_remote_env(cp, true, false).await;
+
+    // Promote invoking session to Roost; `machine-remote` was registered with `sessionHistory: 5`
+    // via `register_local_machine`. Register an older sibling machine `machine-legacy` whose
+    // `protocolCapabilities` lacks `sessionHistory >= 5` to verify Loro fallback negotiation.
+    caller_hub
+        .update_loro_session_meta_fields(
+            &ws,
+            "seed-sess-1",
+            &BTreeMap::from([("historyBackend".to_string(), json!("roost"))]),
+        )
+        .unwrap();
+    remote_hub
+        .register_local_machine(
+            &ws,
+            &LocalMachineRegistration {
+                machine_id: "machine-legacy".to_string(),
+                machine_name: "Legacy Machine".to_string(),
+                owner_user_id: "user-1".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "linux".to_string(),
+            },
+        )
+        .unwrap();
+    remote_hub
+        .flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", "machine-machine-legacy", "protocolCapabilities"],
+                &json!({ "sessionHistory": 1 }),
+            )],
+        )
+        .unwrap();
+    remote_hub
+        .flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:machine-legacy", ws.0),
+            },
+            &[(
+                &["agentConfig", "cfg-legacy-1"],
+                &json!({
+                    "id": "cfg-legacy-1",
+                    "machineId": "machine-legacy",
+                    "cliType": "claude",
+                    "agentType": "claude-code",
+                    "name": "Legacy Agent",
+                    "enabled": true,
+                }),
+            )],
+        )
+        .unwrap();
+    remote_handle.set_presence("machine-legacy", RemoteMachinePresence::Online);
+    remote_handle.refresh_workspace_meta(&ws.0).unwrap();
+    remote_handle
+        .ensure_remote_machine_flock_synced(&ws.0, "machine-legacy")
+        .unwrap();
+
+    let principal = caller_principal("user-1");
+
+    // 1. Remote create targeting Roost-capable machine negotiates historyBackend="roost"
+    //    and writes initial turn to `:sh:` stream synced to remote_hub + Meta.
+    let created = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-roost-create-1",
+                        Some("machine-remote"),
+                        Some("remote-proj-1"),
+                    ),
+                },
+            )
+            .await
+            .expect("remote roost create"),
+    );
+    assert_eq!(created["state"], json!("active"));
+    assert_eq!(created["items"][0]["inputDurable"], json!(true));
+    let target_sid = created["items"][0]["target"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let create_turn_id = created["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let meta = caller_hub
+        .read_session_meta_entry(&ws, &target_sid)
+        .unwrap()
+        .expect("created roost meta");
+    assert_eq!(meta.history_backend.as_deref(), Some("roost"));
+    let remote_entries_after_create = remote_hub
+        .roost_read_raw_entries(&ws, &target_sid)
+        .expect("remote roost entries after create");
+    assert_eq!(remote_entries_after_create.len(), 1);
+    assert_eq!(remote_entries_after_create[0]["id"], json!(create_turn_id));
+    assert_eq!(
+        remote_handle.wait_for_roost_observer_count(&target_sid),
+        1,
+        "remote Roost create must retain RoostStream observer"
+    );
+
+    // 2. Older machine without sessionHistory>=5 negotiates fallback "loro".
+    let legacy_created = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: McpCreateRequest {
+                        agent_config_id: Some("cfg-legacy-1".to_string()),
+                        ..make_create_req("op-roost-fallback", Some("machine-legacy"), None)
+                    },
+                },
+            )
+            .await
+            .expect("remote fallback create"),
+    );
+    let legacy_sid = legacy_created["items"][0]["target"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        caller_hub
+            .read_session_meta_entry(&ws, &legacy_sid)
+            .unwrap()
+            .and_then(|m| m.history_backend),
+        Some("loro".to_string())
+    );
+
+    // 3. Remote Roost assistant reply completes create operation and releases RoostStream observer.
+    for mutation in [
+        LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "asst-roost-1".to_string(),
+            user_turn_id: create_turn_id.clone(),
+            timestamp: "2026-01-01T00:00:05.000Z".to_string(),
+            started_at: 1_760_000_005_000,
+            model_info: None,
+        },
+        LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "asst-roost-1".to_string(),
+            text: "Roost create done".to_string(),
+        },
+        LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "asst-roost-1".to_string(),
+            ended_at: 1_760_000_006_000,
+            error_text: None,
+        },
+    ] {
+        remote_hub
+            .mutate_loro_session_doc(&ws, &target_sid, true, &mutation)
+            .unwrap();
+    }
+    remote_handle
+        .refresh_workspace_meta(&ws.0)
+        .expect("sync meta back");
+    remote_handle
+        .sync_roost_from_remote(&ws, &target_sid)
+        .expect("sync roost from remote");
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::RoostStream {
+            session_id: target_sid.clone(),
+        },
+    );
+    let settled = extract_json_payload(
+        runtime
+            .query_async(
+                &principal,
+                AppQuery::McpOperationGet {
+                    req: McpOperationGetRequest {
+                        workspace_id: ws.clone(),
+                        invoking_session_id: SessionId("seed-sess-1".to_string()),
+                        operation_id: "op-roost-create-1".to_string(),
+                    },
+                },
+            )
+            .await
+            .expect("query settled roost create"),
+    );
+    assert_eq!(settled["state"], json!("finished"));
+    assert_eq!(
+        settled["completion"]["value"]["items"][0]["output"]["text"],
+        json!("Roost create done")
+    );
+    assert_eq!(
+        remote_handle.wait_for_roost_observer_count(&target_sid),
+        0,
+        "settling remote Roost operation must release RoostStream observer"
+    );
+
+    // 4. Remote Roost lody_session_chat dispatches when idle, syncs remote `:sh:` turn,
+    //    and settles via remote Roost assistant response.
+    let chat_res = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-roost-chat-follow", &target_sid, "follow up roost"),
+                },
+            )
+            .await
+            .expect("remote roost chat"),
+    );
+    assert_eq!(chat_res["state"], json!("active"));
+    assert_eq!(chat_res["delivery"], json!("dispatched"));
+    let chat_turn_id = chat_res["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let remote_entries_after_chat = remote_hub
+        .roost_read_raw_entries(&ws, &target_sid)
+        .expect("remote roost entries after chat");
+    assert!(remote_entries_after_chat.iter().any(|e| {
+        e["id"] == json!(chat_turn_id)
+            && e["role"] == json!("user")
+            && e["items"][0]["text"] == json!("follow up roost")
+    }));
+    assert_eq!(
+        remote_handle.wait_for_roost_observer_count(&target_sid),
+        1,
+        "remote Roost chat must retain RoostStream observer"
+    );
+
+    // Simulate active remote assistant turn in progress -> busy follow-up enqueues into MQ cleanly.
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &target_sid,
+            true,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst-roost-busy".to_string(),
+                user_turn_id: chat_turn_id.clone(),
+                timestamp: "2026-01-01T00:01:00.000Z".to_string(),
+                started_at: 1_760_000_060_000,
+                model_info: None,
+            },
+        )
+        .unwrap();
+    let busy_res = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-roost-chat-busy", &target_sid, "queued roost prompt"),
+                },
+            )
+            .await
+            .expect("remote roost busy chat"),
+    );
+    assert_eq!(busy_res["delivery"], json!("queued"));
+    let busy_turn_id = busy_res["items"][0]["target"]["userTurnId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let remote_entries_after_busy = remote_hub
+        .roost_read_raw_entries(&ws, &target_sid)
+        .expect("remote roost entries after busy chat");
+    assert!(remote_entries_after_busy.iter().any(|e| {
+        e["id"] == json!(busy_turn_id)
+            && e["role"] == json!("user")
+            && e["items"][0]["text"] == json!("queued roost prompt")
+    }));
 }

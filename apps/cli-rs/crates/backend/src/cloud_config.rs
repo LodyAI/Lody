@@ -106,6 +106,26 @@ fn clean_opt(raw: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn clean_proxy_opt(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn merge_no_proxy_entries(target: &mut Vec<String>, extra: &[String]) {
+    let mut normalized = Vec::with_capacity(target.len() + extra.len());
+    for entry in target.iter().chain(extra.iter()) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty()
+            || normalized
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        normalized.push(trimmed.to_string());
+    }
+    *target = normalized;
+}
+
 fn normalize_endpoint_origin(raw: &str, field_name: &str) -> PortResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control()) || trimmed.contains("..")
@@ -510,12 +530,9 @@ impl CloudSessionConfig {
         let api_base_url = clean_opt(Some(profile.server_origin.clone()))
             .unwrap_or_else(|| convex_base_url.clone());
         let mut network = profile.network.clone();
-        if network.https_proxy.is_none() {
-            network.https_proxy = env.https_proxy.clone();
-        }
-        if network.no_proxy.is_empty() && !env.no_proxy.is_empty() {
-            network.no_proxy = env.no_proxy.clone();
-        }
+        network.https_proxy = clean_proxy_opt(network.https_proxy.take())
+            .or_else(|| clean_proxy_opt(env.https_proxy.clone()));
+        merge_no_proxy_entries(&mut network.no_proxy, &env.no_proxy);
         if network.connect_timeout_ms.is_none() {
             network.connect_timeout_ms = Some(10_000);
         }
@@ -906,6 +923,107 @@ mod tests {
                 .kind,
             PortErrorKind::Forbidden
         );
+    }
+
+    #[test]
+    fn resolve_from_profile_normalizes_empty_proxy_and_merges_env_no_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let creds_dir = dir.path();
+        fs::write(
+            creds_dir.join("credentials.json"),
+            r#"{"token":"tok_net","user":{"id":"user_net"}}"#,
+        )
+        .unwrap();
+
+        let ca_path = dir.path().join("corp-ca.pem");
+        let base_json = r#"{
+            "schemaVersion": 1,
+            "instanceId": "inst-net",
+            "controlApiUrl": "https://selfhost.example/api",
+            "authIssuerUrl": "https://selfhost.example/auth",
+            "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+        }"#;
+
+        // 1. Blank/absent persisted proxy falls back to runtime env HTTPS_PROXY, while NO_PROXY merges without dropping either source.
+        let profile = ServerProfile::from_discovery_json(
+            "https://selfhost.example",
+            base_json,
+            BackendNetworkPolicy {
+                custom_ca_bundle_path: Some(ca_path.clone()),
+                https_proxy: Some("   ".to_string()),
+                no_proxy: vec![".profile.corp".to_string()],
+                connect_timeout_ms: None,
+            },
+        )
+        .unwrap();
+        let mut env = test_env(None, None, None);
+        env.https_proxy = Some("http://live-env-proxy:8080".to_string());
+        env.no_proxy = vec![".env.corp".to_string(), ".PROFILE.CORP".to_string()];
+
+        let resolved = CloudSessionConfig::resolve_from_profile(&profile, &env, creds_dir)
+            .unwrap()
+            .expect("resolved config");
+        assert_eq!(
+            resolved.network.https_proxy.as_deref(),
+            Some("http://live-env-proxy:8080")
+        );
+        assert_eq!(
+            resolved.network.no_proxy,
+            vec![".profile.corp", ".env.corp"]
+        );
+        assert_eq!(resolved.network.custom_ca_bundle_path, Some(ca_path));
+        assert_eq!(resolved.network.connect_timeout_ms, Some(10_000));
+
+        // 2. Explicit persisted proxy still takes precedence over env proxy, while runtime NO_PROXY still merges.
+        let explicit_profile = ServerProfile::from_discovery_json(
+            "https://selfhost.example",
+            base_json,
+            BackendNetworkPolicy {
+                custom_ca_bundle_path: None,
+                https_proxy: Some("http://explicit-proxy:3128".to_string()),
+                no_proxy: vec!["127.0.0.1".to_string()],
+                connect_timeout_ms: Some(15_000),
+            },
+        )
+        .unwrap();
+        let resolved_explicit =
+            CloudSessionConfig::resolve_from_profile(&explicit_profile, &env, creds_dir)
+                .unwrap()
+                .expect("resolved explicit config");
+        assert_eq!(
+            resolved_explicit.network.https_proxy.as_deref(),
+            Some("http://explicit-proxy:3128")
+        );
+        assert_eq!(
+            resolved_explicit.network.no_proxy,
+            vec!["127.0.0.1", ".env.corp", ".PROFILE.CORP"]
+        );
+        assert_eq!(resolved_explicit.network.connect_timeout_ms, Some(15_000));
+    }
+
+    #[test]
+    fn reload_bound_credentials_mismatch_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let active = CloudSessionConfig {
+            auth_base_url: "https://lody.ai".to_string(),
+            convex_base_url: "https://api.lody.ai/api".to_string(),
+            api_base_url: "https://api.lody.ai".to_string(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok_old".to_string(),
+                user_id: Some("user_a".to_string()),
+                machine_id: Some("m_1".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let env = test_env(
+            Some("https://api.lody.ai"),
+            Some("https://api.lody.ai"),
+            Some("https://lody.ai"),
+        );
+        let known_ws: BTreeSet<String> = ["ws_1".to_string()].into_iter().collect();
+        let expectation = active.binding_expectation(None, Some("user_a"), Some("ws_1"), known_ws);
 
         // 5. Persisted server-profile.json pointing to another server rejects reload.
         fs::write(

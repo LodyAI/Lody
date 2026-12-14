@@ -36,10 +36,41 @@ enum HeldWatchGeneration {
 struct HeldRemoteWatch {
     workspace_id: WorkspaceId,
     target_sid: String,
+    is_roost: bool,
     /// The sink the observer was retained on. A `Weak` keeps the allocation alive, so a
     /// replacement sink can never reuse its address and be mistaken for it.
     sink: std::sync::Weak<dyn DataPlanePushSink>,
     generation: HeldWatchGeneration,
+}
+
+impl HeldRemoteWatch {
+    fn room(&self) -> DataPlaneRoom {
+        session_watch_room(&self.target_sid, self.is_roost)
+    }
+}
+
+fn session_watch_room(target_sid: &str, is_roost: bool) -> DataPlaneRoom {
+    if is_roost {
+        DataPlaneRoom::RoostStream {
+            session_id: target_sid.to_string(),
+        }
+    } else {
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{target_sid}"),
+        }
+    }
+}
+
+fn read_session_history_backend(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    ws: &WorkspaceId,
+    target_sid: &str,
+) -> Option<String> {
+    data_plane
+        .read_session_meta_entry(ws, target_sid)
+        .ok()
+        .flatten()
+        .and_then(|m| m.history_backend)
 }
 
 #[derive(Default)]
@@ -986,6 +1017,59 @@ impl DaemonRuntime {
         })
     }
 
+    pub(crate) fn resolve_remote_create_history_backend(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &WorkspaceId,
+        target_machine_id: &str,
+        invoking_history_backend: Option<&str>,
+    ) -> Option<String> {
+        if invoking_history_backend != Some("roost") {
+            return Some("loro".to_string());
+        }
+        let machine_room = format!("machine-{target_machine_id}");
+        let Ok(rows) =
+            data_plane.flock_scan_prefix(workspace_id, &DataPlaneRoom::Meta, &["m", &machine_room])
+        else {
+            return Some("loro".to_string());
+        };
+        let Some(caps) = rows.into_iter().find_map(|(k, v)| {
+            if k.len() >= 3 && k[1] == machine_room && k[2] == "protocolCapabilities" {
+                v.as_object().cloned()
+            } else if k.len() == 2 && k[1] == machine_room {
+                v.get("protocolCapabilities")
+                    .and_then(Value::as_object)
+                    .cloned()
+            } else {
+                None
+            }
+        }) else {
+            return Some("loro".to_string());
+        };
+        let supports_roost = caps
+            .get("sessionHistory")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 5;
+        if !supports_roost {
+            return Some("loro".to_string());
+        }
+        let encrypted = matches!(
+            self.resolve_workspace_mode(workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. })
+        );
+        if encrypted
+            && caps
+                .get("e2eeRoostStreams")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                < 1
+        {
+            return Some("loro".to_string());
+        }
+        Some("roost".to_string())
+    }
+
     /// Validates remote target permissions, presence, session sync, and config ownership for
     /// `lody_session_chat`.
     #[allow(clippy::too_many_arguments)]
@@ -999,13 +1083,6 @@ impl DaemonRuntime {
         delivery_mode: &str,
         req_mcp_server_ids: Option<&[String]>,
     ) -> Result<RemoteChatTarget, McpStructuredError> {
-        if target_meta.history_backend.as_deref() == Some("roost") {
-            return Err(err_struct(
-                "UNSUPPORTED",
-                "Remote lody_session_chat for Roost sessions is not supported yet",
-                false,
-            ));
-        }
         if delivery_mode == "steer" || delivery_mode == "interrupt" {
             return Err(err_struct(
                 "UNSUPPORTED",
@@ -1015,6 +1092,7 @@ impl DaemonRuntime {
                 false,
             ));
         }
+        let is_roost = target_meta.history_backend.as_deref() == Some("roost");
 
         let target_machine_id = target_meta.machine_id.as_str();
         let remote_handle = self
@@ -1032,19 +1110,24 @@ impl DaemonRuntime {
 
         self.sync_remote_machine_flock(&remote_handle, workspace_id, target_machine_id)
             .await?;
-        self.sync_remote_session_for_read(
-            workspace_id,
-            target_sid,
-            Some(target_machine_id),
-            target_meta.history_backend.as_deref(),
-        )
-        .await;
-        if data_plane
-            .read_loro_session_history_entries(workspace_id, target_sid)
-            .is_err()
-        {
-            self.sync_remote_session_doc(&remote_handle, workspace_id, target_sid)
-                .await?;
+        if is_roost {
+            self.sync_remote_roost_history_for_read(workspace_id, target_sid)
+                .await;
+        } else {
+            self.sync_remote_session_for_read(
+                workspace_id,
+                target_sid,
+                Some(target_machine_id),
+                target_meta.history_backend.as_deref(),
+            )
+            .await;
+            if data_plane
+                .read_loro_session_history_entries(workspace_id, target_sid)
+                .is_err()
+            {
+                self.sync_remote_session_doc(&remote_handle, workspace_id, target_sid)
+                    .await?;
+            }
         }
 
         let Some(agent_config_id) = target_meta.agent_config_id.as_deref() else {
@@ -1124,6 +1207,13 @@ impl DaemonRuntime {
                 "Remote machine dispatch requires an active cloud sync handle",
             ));
         };
+        let is_roost = self
+            .data_plane
+            .as_ref()
+            .and_then(|dp| read_session_history_backend(dp, workspace_id, target_sid))
+            .as_deref()
+            == Some("roost");
+        let push_sink = self.push_sink_slot.read().clone();
         let ws = workspace_id.0.clone();
         let sid = target_sid.to_string();
         let clock = Arc::clone(&self.deps.clock);
@@ -1144,6 +1234,19 @@ impl DaemonRuntime {
                     PortErrorKind::Timeout,
                     "Operation deadline elapsed before remote dispatch",
                 ));
+            }
+            if is_roost && let Some(sink) = push_sink.as_ref() {
+                let roost_room = DataPlaneRoom::RoostStream {
+                    session_id: sid.clone(),
+                };
+                sink.notify_room_updated(&ws, roost_room.clone());
+                sink.sync_room_for_read_blocking(
+                    &ws,
+                    roost_room,
+                    0,
+                    crate::remote_read_sync::TRANSIENT_ROOST_ROOM_RETAIN_MS,
+                )
+                .log_warn_if_err("mcp_remote_dispatch.roost_read_wake");
             }
             remote_handle.dispatch_remote_session_rooms(&ws, &sid)
         })
@@ -1283,13 +1386,12 @@ impl DaemonRuntime {
         if !std::sync::Weak::ptr_eq(&entry.sink, &Arc::downgrade(&sink)) {
             return;
         }
-        let room = DataPlaneRoom::Doc {
-            doc_id: format!("session-{}", entry.target_sid),
-        };
+        let room = entry.room();
         let can_release = match entry.generation {
             HeldWatchGeneration::Unsupported => {
-                sink.room_observer_generation(&entry.workspace_id.0, &room)
-                    == RoomObserverGeneration::Unsupported
+                entry.is_roost
+                    || sink.room_observer_generation(&entry.workspace_id.0, &room)
+                        == RoomObserverGeneration::Unsupported
             }
             HeldWatchGeneration::Active(expected_gen) => {
                 sink.room_observer_generation(&entry.workspace_id.0, &room)
@@ -1324,9 +1426,7 @@ impl DaemonRuntime {
         match entry.generation {
             HeldWatchGeneration::Unsupported => true,
             HeldWatchGeneration::Active(expected_gen) => {
-                let room = DataPlaneRoom::Doc {
-                    doc_id: format!("session-{}", entry.target_sid),
-                };
+                let room = entry.room();
                 sink.room_observer_generation(&entry.workspace_id.0, &room)
                     == RoomObserverGeneration::Active(expected_gen)
             }
@@ -1360,9 +1460,13 @@ impl DaemonRuntime {
         let Some(sink) = self.push_sink_slot.read().clone() else {
             return;
         };
-        let room = DataPlaneRoom::Doc {
-            doc_id: format!("session-{target_sid}"),
-        };
+        let is_roost = self
+            .data_plane
+            .as_ref()
+            .and_then(|dp| read_session_history_backend(dp, workspace_id, target_sid))
+            .as_deref()
+            == Some("roost");
+        let room = session_watch_room(target_sid, is_roost);
         let sink_ref = Arc::downgrade(&sink);
         let gen_before = sink.room_observer_generation(&workspace_id.0, &room);
         let key = (requester_session_id.to_string(), operation_id.to_string());
@@ -1370,7 +1474,12 @@ impl DaemonRuntime {
             let held = self.remote_retry_state.held_session_watches.lock();
             held.get(&key).is_some_and(|existing| {
                 std::sync::Weak::ptr_eq(&existing.sink, &sink_ref)
+                    && existing.is_roost == is_roost
                     && match (existing.generation, gen_before) {
+                        (
+                            HeldWatchGeneration::Unsupported,
+                            RoomObserverGeneration::Unsupported | RoomObserverGeneration::Inactive,
+                        ) if is_roost => true,
                         (HeldWatchGeneration::Unsupported, RoomObserverGeneration::Unsupported) => {
                             true
                         }
@@ -1388,6 +1497,7 @@ impl DaemonRuntime {
         let recorded_gen = match sink.room_observer_generation(&workspace_id.0, &room) {
             RoomObserverGeneration::Unsupported => HeldWatchGeneration::Unsupported,
             RoomObserverGeneration::Active(g) => HeldWatchGeneration::Active(g),
+            RoomObserverGeneration::Inactive if is_roost => HeldWatchGeneration::Unsupported,
             RoomObserverGeneration::Inactive => {
                 self.remote_retry_state
                     .held_session_watches
@@ -1401,6 +1511,7 @@ impl DaemonRuntime {
             HeldRemoteWatch {
                 workspace_id: workspace_id.clone(),
                 target_sid: target_sid.to_string(),
+                is_roost,
                 sink: sink_ref,
                 generation: recorded_gen,
             },
@@ -1591,13 +1702,20 @@ impl DaemonRuntime {
                 tokio::task::spawn_blocking(move || rh_meta.refresh_workspace_meta(&ws_meta)).await,
             );
         }
-        self.sync_remote_session_for_read(
-            &ws,
-            &ctx.target_sid,
-            Some(&ctx.expected_machine_id),
-            None,
-        )
-        .await;
+        let initial_roost =
+            read_session_history_backend(&dp, &ws, &ctx.target_sid).as_deref() == Some("roost");
+        if initial_roost {
+            self.sync_remote_roost_history_for_read(&ws, &ctx.target_sid)
+                .await;
+        } else {
+            self.sync_remote_session_for_read(
+                &ws,
+                &ctx.target_sid,
+                Some(&ctx.expected_machine_id),
+                None,
+            )
+            .await;
+        }
 
         let mut latest_op = op.clone();
         let this_rec = self.clone();
@@ -1631,9 +1749,18 @@ impl DaemonRuntime {
                     self.deps.clock.now_epoch_ms().as_i64(),
                 )
             });
-        let entries = dp
-            .read_loro_session_history_entries(&ws, &ctx.target_sid)
-            .unwrap_or_default();
+        let is_roost =
+            meta_opt.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
+        if is_roost && !initial_roost {
+            self.sync_remote_roost_history_for_read(&ws, &ctx.target_sid)
+                .await;
+        }
+        let entries = if is_roost {
+            dp.roost_read_raw_entries(&ws, &ctx.target_sid)
+        } else {
+            dp.read_loro_session_history_entries(&ws, &ctx.target_sid)
+        }
+        .unwrap_or_default();
 
         if remote_turn_already_progressed(meta_opt.as_ref(), &entries, &ctx.user_turn_id) {
             if !ctx.input_durable {
@@ -1990,8 +2117,19 @@ impl DaemonRuntime {
                 .first()
                 .and_then(|it| it.target_session_id.as_deref())
             {
-                self.sync_remote_session_for_read(workspace_id, sid, None, None)
+                let target_backend = read_session_history_backend(data_plane, workspace_id, sid);
+                if target_backend.as_deref() == Some("roost") {
+                    self.sync_remote_roost_history_for_read(workspace_id, sid)
+                        .await;
+                } else {
+                    self.sync_remote_session_for_read(
+                        workspace_id,
+                        sid,
+                        None,
+                        target_backend.as_deref(),
+                    )
                     .await;
+                }
                 if let Some(reconciled) =
                     self.reconcile_single_active_operation(data_plane, &op, false)
                 {
@@ -2365,6 +2503,7 @@ impl DaemonRuntime {
 
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
         *self.remote_sync_handle.write() = Some(handle);
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
         self.request_all_workspaces_remote_reconnect();
         if let Ok(active) = self.deps.inbox.list_active_operations()
@@ -2395,6 +2534,14 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         room: &DataPlaneRoom,
     ) {
+        if workspace_id.0 == "*" && matches!(room, DataPlaneRoom::Meta) {
+            crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        } else {
+            crate::remote_sync_runner::sync_cloud_workspace_mount_state(self, workspace_id);
+            if matches!(room, DataPlaneRoom::Meta) {
+                crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+            }
+        }
         if let DataPlaneRoom::RoostStream { session_id } = room {
             self.roost_history
                 .notify_external_change(workspace_id, &lody_ports::SessionId(session_id.clone()));
@@ -2532,6 +2679,7 @@ mod tests {
         let watch = HeldRemoteWatch {
             workspace_id: WorkspaceId("ws-test".to_string()),
             target_sid: "sess-target-1".to_string(),
+            is_roost: false,
             sink: std::sync::Weak::<NoopSink>::new(),
             generation: HeldWatchGeneration::Unsupported,
         };
