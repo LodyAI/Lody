@@ -156,12 +156,42 @@ it("finalizes only the owning turn's unanswered requests through durable history
     expect(history[1]?.finished).toBeUndefined();
     expect(readStored().content).toEqual(before.content);
     expect(readStored().ids).toEqual(before.ids);
-    // Stop may win while a request is still loading its document. It must not
-    // attach to the finished tool or fall back to the newer active turn.
+    // Finished turns never absorb new permission requests; when a newer active
+    // assistant turn exists and reuses the same toolCallId, the permission
+    // request attaches to the active turn without mutating the finished turn.
     await expect(
       ensurePermissionRequestOnToolCall(
         doc,
-        'late-request',
+        'reused-request',
+        {
+          ...request,
+          toolCall: { ...request.toolCall, toolCallId: 'late-call' },
+        },
+        undefined,
+        doc.sessionData.commands
+      )
+    ).resolves.toBe(true);
+    const afterReused = await doc.sessionData.history.readAll();
+    expect(afterReused[0]).toEqual(history[0]);
+    expect(afterReused[1]?.items).toContainEqual(
+      expect.objectContaining({
+        type: 'tool_call',
+        toolCallId: 'late-call',
+        permissionRequest: expect.objectContaining({ requestId: 'reused-request' }),
+      })
+    );
+
+    // Once the newer assistant turn also finishes, delayed requests no longer attach.
+    await doc.sessionData.commands.applyHistoryAction({
+      kind: 'finish-assistant',
+      turnId: 'next-turn',
+      endedAt: 2000,
+    });
+    const afterAllFinished = await doc.sessionData.history.readAll();
+    await expect(
+      ensurePermissionRequestOnToolCall(
+        doc,
+        'after-finish-request',
         {
           ...request,
           toolCall: { ...request.toolCall, toolCallId: 'late-call' },
@@ -170,7 +200,7 @@ it("finalizes only the owning turn's unanswered requests through durable history
         doc.sessionData.commands
       )
     ).resolves.toBe(false);
-    expect(await doc.sessionData.history.readAll()).toEqual(history);
+    expect(await doc.sessionData.history.readAll()).toEqual(afterAllFinished);
   } finally {
     unsubscribe?.();
   }

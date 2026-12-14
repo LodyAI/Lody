@@ -101,6 +101,7 @@ export type LocalLoroMachineMonitorSource = {
 
 export type LocalLoroDocRoomJoinHandler = (docId: string) => void | Promise<void>;
 export type LocalLoroFlockRoomHandler = (flockDocId: string) => void | Promise<void>;
+export type LocalLoroMetaFlockUpdateHandler = () => void | Promise<void>;
 
 export type LocalLoroDataPlaneServerOptions = {
   workspaceId: string;
@@ -125,6 +126,8 @@ export type LocalLoroDataPlaneServerOptions = {
   onDocRoomLeave?: LocalLoroDocRoomJoinHandler;
   onFlockRoomJoin?: LocalLoroFlockRoomHandler;
   onFlockRoomLeave?: LocalLoroFlockRoomHandler;
+  onMetaFlockUpdate?: LocalLoroMetaFlockUpdateHandler;
+  onFlockRoomUpdate?: LocalLoroFlockRoomHandler;
   onError?: (error: unknown, context: string) => void;
   // Share one scheduler across workspace engines so no workspace's bulk export
   // can monopolize another workspace's local control path.
@@ -178,6 +181,7 @@ type FlockRoomEntry = {
   room: LocalLoroDataPlaneRoom;
   flock: LocalLoroFlockLike;
   unsubscribe: () => void;
+  changeSeq: number;
   subscribers: Map<string, FlockSubscriber>;
 };
 
@@ -237,6 +241,8 @@ export class LocalLoroDataPlaneServerLegacy {
   private docRoomLeaveHandler: LocalLoroDocRoomJoinHandler | null = null;
   private flockRoomJoinHandler: LocalLoroFlockRoomHandler | null = null;
   private flockRoomLeaveHandler: LocalLoroFlockRoomHandler | null = null;
+  private metaFlockUpdateHandler: LocalLoroMetaFlockUpdateHandler | null = null;
+  private flockRoomUpdateHandler: LocalLoroFlockRoomHandler | null = null;
   private readonly writerLegacy: LocalLoroWriterLegacy;
   private disposed = false;
   private disposeReceipt: Promise<void> | null = null;
@@ -248,6 +254,8 @@ export class LocalLoroDataPlaneServerLegacy {
     this.docRoomLeaveHandler = options.onDocRoomLeave ?? null;
     this.flockRoomJoinHandler = options.onFlockRoomJoin ?? null;
     this.flockRoomLeaveHandler = options.onFlockRoomLeave ?? null;
+    this.metaFlockUpdateHandler = options.onMetaFlockUpdate ?? null;
+    this.flockRoomUpdateHandler = options.onFlockRoomUpdate ?? null;
     if (options.presenceSource) {
       this.presenceUnsubscribe = options.presenceSource.subscribeLocalOrigin(() =>
         this.broadcastPresence()
@@ -281,6 +289,14 @@ export class LocalLoroDataPlaneServerLegacy {
 
   setFlockRoomLeaveHandler(handler: LocalLoroFlockRoomHandler | null): void {
     this.flockRoomLeaveHandler = handler;
+  }
+
+  setMetaFlockUpdateHandler(handler: LocalLoroMetaFlockUpdateHandler | null): void {
+    this.metaFlockUpdateHandler = handler;
+  }
+
+  setFlockRoomUpdateHandler(handler: LocalLoroFlockRoomHandler | null): void {
+    this.flockRoomUpdateHandler = handler;
   }
 
   publishRoomStatus(room: LocalLoroDataPlaneRoom, status: TransportRoomStatus): void {
@@ -635,6 +651,32 @@ export class LocalLoroDataPlaneServerLegacy {
     });
   }
 
+  private notifyMetaFlockUpdate(): void {
+    if (!this.metaFlockUpdateHandler) {
+      return;
+    }
+    try {
+      void Promise.resolve(this.metaFlockUpdateHandler()).catch((error) => {
+        this.options.onError?.(error, 'onMetaFlockUpdate');
+      });
+    } catch (error) {
+      this.options.onError?.(error, 'onMetaFlockUpdate');
+    }
+  }
+
+  private notifyFlockRoomUpdate(flockDocId: string): void {
+    if (!this.flockRoomUpdateHandler) {
+      return;
+    }
+    try {
+      void Promise.resolve(this.flockRoomUpdateHandler(flockDocId)).catch((error) => {
+        this.options.onError?.(error, 'onFlockRoomUpdate');
+      });
+    } catch (error) {
+      this.options.onError?.(error, 'onFlockRoomUpdate');
+    }
+  }
+
   private notifyDocRoomLeave(room: LocalLoroDataPlaneRoom): void {
     if (room.scope !== 'doc' || !this.docRoomLeaveHandler) {
       return;
@@ -733,8 +775,16 @@ export class LocalLoroDataPlaneServerLegacy {
     // Dirty-marking is driven solely by the room's flock subscription: an import
     // that actually changes the flock fires it (source 'import'), and a no-op
     // import fires nothing — so subscribers are only synced on real change.
+    const beforeSeq = entry.changeSeq;
     await entry.flock.importJson(message.payload.bundle);
     entry.flock.commit?.();
+    if (entry.changeSeq !== beforeSeq) {
+      if (entry.room.scope === 'meta') {
+        this.notifyMetaFlockUpdate();
+      } else if (entry.room.scope === 'flock-doc') {
+        this.notifyFlockRoomUpdate(entry.room.flockDocId);
+      }
+    }
   }
 
   private async ensureRoom(room: LocalLoroDataPlaneRoom): Promise<RoomEntry> {
@@ -818,9 +868,13 @@ export class LocalLoroDataPlaneServerLegacy {
       room,
       flock,
       unsubscribe: () => {},
+      changeSeq: 0,
       subscribers: new Map(),
     };
-    entry.unsubscribe = flock.subscribe(() => this.markRoomDirty(entry));
+    entry.unsubscribe = flock.subscribe(() => {
+      entry.changeSeq += 1;
+      this.markRoomDirty(entry);
+    });
     return entry;
   }
 

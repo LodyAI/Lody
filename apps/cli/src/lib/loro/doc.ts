@@ -112,6 +112,7 @@ import {
   getMachineFlockProviderSetupCancellations,
   getMachineFlockProviderSetups,
   getMachineFlockDocId,
+  parseMachineFlockDocId,
   machineFlockKeys,
   readMachineFlockRowsFromFlock,
   getMachineFlockAgentConfigs,
@@ -723,6 +724,9 @@ export class LoroDocumentManager {
     { generation: number; promise: Promise<RepoSyncReport> }
   >();
   private detachMachineFlockMetaRoomSyncedListener: (() => void) | null = null;
+  private readonly externalMetadata: boolean;
+  private localDataPlaneMetaCloudDirty = false;
+  private localDataPlaneMetaCloudSyncInFlight: Promise<void> | null = null;
   private initialMetaSyncCompleted = false;
   private readonly initialMetaSyncPromise: Promise<boolean>;
   private presenceRuntime: CliPresenceRuntimeLegacy | null;
@@ -2621,6 +2625,7 @@ export class LoroDocumentManager {
     this.userId = options.userId;
     this.localMachineId = options.localMachineId;
     this.offline = options.offline === true;
+    this.externalMetadata = options.externalMetadata === true;
     this.logger = options.logger;
     this.localLoroDataPlaneServer = options.localLoroDataPlaneServer ?? null;
     this.sqliteRepoStore = options.sqliteRepoStore ?? null;
@@ -2651,6 +2656,12 @@ export class LoroDocumentManager {
     );
     this.localLoroDataPlaneServer?.setFlockRoomLeaveHandler((flockDocId) =>
       this.handleLocalFlockRoomLeave(flockDocId)
+    );
+    this.localLoroDataPlaneServer?.setMetaFlockUpdateHandler(() =>
+      this.handleLocalMetaFlockUpdate()
+    );
+    this.localLoroDataPlaneServer?.setFlockRoomUpdateHandler((flockDocId) =>
+      this.handleLocalFlockRoomUpdate(flockDocId)
     );
     this.initialMetaSyncPromise = initialMetaSyncPromise.then((completed) => {
       if (completed) {
@@ -2683,6 +2694,9 @@ export class LoroDocumentManager {
     this.detachMachineFlockMetaRoomSyncedListener = this.connectionRecovery.onStreamsOnline(
       (reason) => {
         this.machineFlockSync.retryDirtyNow(`streams-online:${reason}`);
+        if (this.localDataPlaneMetaCloudDirty) {
+          this.scheduleLocalDataPlaneMetaCloudSync(`streams-online:${reason}`);
+        }
         void this.encryptedWorkspace?.refresh();
       }
     );
@@ -3610,6 +3624,95 @@ export class LoroDocumentManager {
     }
     bridge.sub?.unsubscribe();
     this.localFlockRoomBridges.delete(flockDocId);
+  }
+
+  private handleLocalMetaFlockUpdate(): void {
+    this.localDataPlaneMetaCloudDirty = true;
+    this.scheduleLocalDataPlaneMetaCloudSync('local-data-plane-update');
+  }
+
+  private scheduleLocalDataPlaneMetaCloudSync(reason: string): void {
+    if (
+      this.cleaningUp ||
+      this.repo.destroyed ||
+      this.externalMetadata ||
+      !this.remoteStreamsAttached
+    ) {
+      return;
+    }
+    if (this.localDataPlaneMetaCloudSyncInFlight) {
+      return;
+    }
+    let hadFailure = false;
+    const syncPromise = (async () => {
+      while (
+        this.localDataPlaneMetaCloudDirty &&
+        !this.cleaningUp &&
+        !this.repo.destroyed &&
+        !this.externalMetadata &&
+        this.remoteStreamsAttached
+      ) {
+        this.localDataPlaneMetaCloudDirty = false;
+        const generation = this.remoteStreamsGeneration;
+        try {
+          const timeoutMs = readTimeoutEnv(
+            'LODY_LORO_SYNC_META_TIMEOUT_MS',
+            SYNC_CONFIRMATION_TIMEOUT_MS
+          );
+          const report = await withTimeout(
+            this.repo.sync({ scope: 'meta' }),
+            timeoutMs,
+            `Timeout waiting for local data-plane metadata cloud sync (workspace=${this.workspaceId})`
+          );
+          const streamsOk =
+            report.ok &&
+            this.remoteStreamsAttached &&
+            generation === this.remoteStreamsGeneration &&
+            report.transports.some(
+              (transport) => transport.transportId === 'streams' && transport.ok
+            );
+          if (!streamsOk) {
+            hadFailure = true;
+            this.localDataPlaneMetaCloudDirty = true;
+            break;
+          }
+        } catch (error) {
+          hadFailure = true;
+          this.localDataPlaneMetaCloudDirty = true;
+          this.logger.debug(
+            `[${this.workspaceId}] Local data-plane metadata cloud sync failed (${reason}): ${formatErrorMessage(
+              error
+            )}`
+          );
+          break;
+        }
+      }
+    })().finally(() => {
+      if (this.localDataPlaneMetaCloudSyncInFlight === syncPromise) {
+        this.localDataPlaneMetaCloudSyncInFlight = null;
+      }
+      if (
+        !hadFailure &&
+        this.localDataPlaneMetaCloudDirty &&
+        !this.cleaningUp &&
+        !this.repo.destroyed &&
+        !this.externalMetadata &&
+        this.remoteStreamsAttached
+      ) {
+        this.scheduleLocalDataPlaneMetaCloudSync('pending-dirty');
+      }
+    });
+    this.localDataPlaneMetaCloudSyncInFlight = syncPromise;
+  }
+
+  private handleLocalFlockRoomUpdate(flockDocId: string): void {
+    if (this.cleaningUp || this.repo.destroyed) {
+      return;
+    }
+    const parsed = parseMachineFlockDocId(flockDocId);
+    if (parsed && parsed.workspaceId === this.workspaceId) {
+      this.markMachineFlockDocDirty(parsed.machineId, { reason: 'local-data-plane-update' });
+    }
   }
 
   // Cloud hydrate for a renderer-joined flock room. Background data relay only:
@@ -4850,6 +4953,13 @@ export class LoroDocumentManager {
       );
     }
     const closeDrain = await stopRoostHistory;
+    if (this.localDataPlaneMetaCloudSyncInFlight) {
+      await withTimeout(
+        this.localDataPlaneMetaCloudSyncInFlight.catch(() => undefined),
+        options.fast ? 1_000 : SYNC_CONFIRMATION_TIMEOUT_MS,
+        `Timeout waiting for local data-plane metadata sync cleanup (workspace=${this.workspaceId})`
+      ).catch(() => undefined);
+    }
     const encryptedRoostDrain = this.encryptedWorkspace
       ? (closeDrain ?? this.roostCloudHistoryDraining)
       : undefined;

@@ -7,6 +7,41 @@ const { WebSocketServer } = cliReq('ws');
 
 const formatOffset = (value: number) => String(value).padStart(20, '0');
 
+function encodeUvarint(value: number): Uint8Array {
+  const out: number[] = [];
+  let n = BigInt(value);
+  do {
+    let b = Number(n & 0x7fn);
+    n >>= 7n;
+    if (n !== 0n) b |= 0x80;
+    out.push(b);
+  } while (n !== 0n);
+  return Uint8Array.from(out);
+}
+
+function parseStreamOffset(offsetParam: string | null, totalBytes: number): number {
+  if (!offsetParam || offsetParam === '-1') return 0;
+  if (offsetParam === 'now') return totalBytes;
+  const head = offsetParam.split('_')[0] ?? '';
+  const parsed = Number(head);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function normalizeDsPathname(pathname: string): string {
+  if (!pathname.startsWith('/ds/')) return pathname;
+  const parts = pathname
+    .slice('/ds/'.length)
+    .split('/')
+    .map((segment) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(segment));
+      } catch {
+        return segment;
+      }
+    });
+  return `/ds/${parts.join('/')}`;
+}
+
 function encodeU64LeBase64(n: bigint): string {
   const buf = Buffer.alloc(8);
   buf.writeBigUInt64LE(n, 0);
@@ -352,11 +387,12 @@ export async function startFakeCloudServer(opts: {
         }
         const isBootstrap = url.pathname.endsWith('/bootstrap');
         const isSnapshot = url.pathname.endsWith('/snapshot');
-        const basePath = isBootstrap
+        const rawBasePath = isBootstrap
           ? url.pathname.slice(0, -'/bootstrap'.length)
           : isSnapshot
             ? url.pathname.slice(0, -'/snapshot'.length)
             : url.pathname;
+        const basePath = normalizeDsPathname(rawBasePath);
         const key = ephemeral ? `${basePath}?ephemeral=${ephemeral}` : basePath;
         requests.push({ method, url: `${url.pathname}${url.search}` });
 
@@ -407,10 +443,17 @@ export async function startFakeCloudServer(opts: {
 
         if (method === 'PUT') {
           const existed = streams.has(key);
-          const ct = req.headers['content-type'] ?? 'application/octet-stream';
-          const entry = ensureStream(key, String(ct));
+          const ctHeader = req.headers['content-type'];
+          const ct =
+            typeof ctHeader === 'string' && ctHeader.length > 0
+              ? ctHeader
+              : 'application/octet-stream';
+          const entry = ensureStream(key, ct);
+          if (entry.totalBytes === 0 && typeof ctHeader === 'string' && ctHeader.length > 0) {
+            entry.contentType = ctHeader;
+          }
           const body = await readBody(req);
-          if (body.length > 0 && !existed) {
+          if (body.length > 0 && entry.totalBytes === 0) {
             entry.bodies.push(new Uint8Array(body));
             entry.offsets.push(0);
             entry.totalBytes = body.byteLength;
@@ -447,14 +490,92 @@ export async function startFakeCloudServer(opts: {
 
         if (method === 'GET') {
           const entry = ensureStream(key);
+          if (url.searchParams.get('direction') === 'backward') {
+            const beforeParam = url.searchParams.get('before');
+            const limitBytesParam = url.searchParams.get('limit_bytes');
+            const requestedLimit =
+              limitBytesParam !== null ? Number(limitBytesParam) : 131_072;
+            const limitBytes =
+              Number.isSafeInteger(requestedLimit) && requestedLimit > 0
+                ? requestedLimit
+                : 131_072;
+            const requestedBefore =
+              beforeParam !== null
+                ? parseStreamOffset(beforeParam, entry.totalBytes)
+                : entry.totalBytes;
+            const endOffset = Math.min(entry.totalBytes, requestedBefore);
+
+            const collected: Array<{
+              startOffset: number;
+              data: Uint8Array;
+              continuesBefore: boolean;
+              continuesAfter: boolean;
+            }> = [];
+            let usedBytes = 0;
+
+            for (let i = entry.bodies.length - 1; i >= 0; i -= 1) {
+              const chunk = entry.bodies[i]!;
+              const chunkStart = entry.offsets[i]!;
+              if (chunk.byteLength === 0 || chunkStart >= endOffset) continue;
+              const chunkEnd = chunkStart + chunk.byteLength;
+              const sliceEnd = Math.min(chunkEnd, endOffset);
+              const fullSliceLen = sliceEnd - chunkStart;
+              const remaining = limitBytes - usedBytes;
+              if (remaining <= 0) break;
+
+              if (fullSliceLen <= remaining) {
+                collected.push({
+                  startOffset: chunkStart,
+                  data: chunk.subarray(0, fullSliceLen),
+                  continuesBefore: false,
+                  continuesAfter: sliceEnd < chunkEnd,
+                });
+                usedBytes += fullSliceLen;
+                if (chunkStart === 0) break;
+              } else if (collected.length === 0) {
+                const sliceStart = sliceEnd - remaining;
+                collected.push({
+                  startOffset: sliceStart,
+                  data: chunk.subarray(sliceStart - chunkStart, sliceEnd - chunkStart),
+                  continuesBefore: sliceStart > chunkStart,
+                  continuesAfter: sliceEnd < chunkEnd,
+                });
+                usedBytes += remaining;
+                break;
+              } else {
+                break;
+              }
+            }
+
+            collected.reverse();
+            const prevOffset = collected.length > 0 ? collected[0]!.startOffset : endOffset;
+            const atStart = prevOffset === 0;
+            const atRetainedStart = collected.length === 0 ? true : atStart;
+            const parts: Uint8Array[] = [Uint8Array.of(1)];
+            for (const frame of collected) {
+              const flags =
+                (frame.continuesBefore ? 1 : 0) | (frame.continuesAfter ? 2 : 0);
+              parts.push(
+                Uint8Array.of(flags),
+                encodeUvarint(frame.data.byteLength),
+                frame.data
+              );
+            }
+            const frameBody = Buffer.concat(parts.map((part) => Buffer.from(part)));
+            res.writeHead(200, {
+              'Content-Type': 'application/vnd.loro-streams.frames',
+              'Stream-Prev-Offset': formatOffset(prevOffset),
+              'Stream-End-Offset': formatOffset(endOffset),
+              'Stream-At-Start': atStart ? 'true' : 'false',
+              'Stream-At-Retained-Start': atRetainedStart ? 'true' : 'false',
+            });
+            res.end(frameBody);
+            return;
+          }
+
           const live = url.searchParams.get('live');
           const offsetParam = url.searchParams.get('offset');
-          const startFrom =
-            offsetParam === 'now'
-              ? entry.totalBytes
-              : offsetParam && offsetParam !== '-1'
-                ? Number(offsetParam)
-                : 0;
+          const startFrom = parseStreamOffset(offsetParam, entry.totalBytes);
 
           if (live === 'sse') {
             const isEphemeral = Boolean(ephemeral);
@@ -512,6 +633,7 @@ export async function startFakeCloudServer(opts: {
                 if (done) return;
                 done = true;
                 clearTimeout(timer);
+                res.off('close', finish);
                 longPollWaiters.get(key)?.delete(finish);
                 resolve();
               };
@@ -526,8 +648,18 @@ export async function startFakeCloudServer(opts: {
             });
           }
 
+          if (res.writableEnded || res.destroyed) return;
           const slice = entry.bodies.filter((_, i) => entry.offsets[i]! >= startFrom);
           const merged = Buffer.concat(slice.map((b) => Buffer.from(b)));
+          if (live === 'long-poll' && merged.byteLength === 0) {
+            res.writeHead(204, {
+              'Content-Type': entry.contentType,
+              'Stream-Next-Offset': formatOffset(entry.totalBytes),
+              'Stream-Up-To-Date': 'true',
+            });
+            res.end();
+            return;
+          }
           res.writeHead(200, {
             'Content-Type': entry.contentType,
             'Stream-Next-Offset': formatOffset(entry.totalBytes),

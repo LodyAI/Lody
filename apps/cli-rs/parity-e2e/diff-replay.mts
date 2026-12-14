@@ -1216,6 +1216,139 @@ if (mode === "crash-once-pre-event" && count === 1) {
   return scriptPath;
 }
 
+function createMcpDelegateCompatWrapperScript(
+  dir: string,
+  name: string,
+  scriptedAcpBin: string,
+): string {
+  const scriptPath = path.join(dir, `${name}.mjs`);
+  const script = `
+import crypto from "node:crypto";
+import http from "node:http";
+import readline from "node:readline";
+import { spawn } from "node:child_process";
+
+const child = spawn(${JSON.stringify(scriptedAcpBin)}, process.argv.slice(2), {
+  stdio: ["pipe", "pipe", "inherit"],
+});
+child.stdout.pipe(process.stdout);
+
+const targets = new Map();
+const server = http.createServer(async (req, res) => {
+  try {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    const m = /^\\/_p\\/(\\d+)(\\/.*)?$/.exec(parsed.pathname);
+    const targetUrl = m ? targets.get(m[1]) : undefined;
+    if (!targetUrl) {
+      res.writeHead(404);
+      res.end("unknown proxy target");
+      return;
+    }
+    const target = new URL(targetUrl);
+    if (m[2] && m[2] !== "/") {
+      target.pathname = target.pathname.replace(/\\/$/, "") + m[2];
+    }
+    target.search = parsed.search;
+
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    let bodyBuf = Buffer.concat(chunks);
+    const ct = String(req.headers["content-type"] ?? "");
+    if (bodyBuf.length > 0 && ct.includes("json")) {
+      try {
+        const rpc = JSON.parse(bodyBuf.toString("utf8"));
+        if (
+          rpc?.method === "tools/call" &&
+          rpc?.params?.name === "lody_session_create" &&
+          rpc?.params?.arguments &&
+          typeof rpc.params.arguments === "object" &&
+          rpc.params.arguments.operationId === undefined &&
+          rpc.params.arguments.wait !== true
+        ) {
+          rpc.params.arguments.operationId = crypto.randomUUID();
+          bodyBuf = Buffer.from(JSON.stringify(rpc), "utf8");
+        }
+      } catch {}
+    }
+
+    const forwardHeaders = {};
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (v === undefined || k === "host" || k === "content-length" || k === "connection") continue;
+      forwardHeaders[k] = v;
+    }
+    const upstream = await fetch(target.toString(), {
+      method: req.method,
+      headers: forwardHeaders,
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : bodyBuf,
+    });
+    const outHeaders = {};
+    upstream.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (lower !== "transfer-encoding" && lower !== "content-length" && lower !== "connection") {
+        outHeaders[key] = value;
+      }
+    });
+    const outBuf = Buffer.from(await upstream.arrayBuffer());
+    res.writeHead(upstream.status, outHeaders);
+    res.end(outBuf);
+  } catch (err) {
+    if (!res.headersSent) {
+      res.writeHead(502);
+      res.end(String(err));
+    }
+  }
+});
+
+const proxyPortPromise = new Promise((resolve, reject) => {
+  server.once("error", reject);
+  server.listen(0, "127.0.0.1", () => {
+    server.off("error", reject);
+    resolve(server.address().port);
+  });
+});
+
+let stdinQueue = Promise.resolve();
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  stdinQueue = stdinQueue.then(async () => {
+    if (!line.trim()) {
+      child.stdin.write(line + "\\n");
+      return;
+    }
+    try {
+      const msg = JSON.parse(line);
+      if (msg?.method === "session/new" && Array.isArray(msg?.params?.mcpServers)) {
+        const port = await proxyPortPromise;
+        msg.params.mcpServers = msg.params.mcpServers.map((srv) => {
+          if (srv?.type === "http" && typeof srv?.url === "string") {
+            const id = String(targets.size);
+            targets.set(id, srv.url);
+            return { ...srv, url: \`http://127.0.0.1:\${port}/_p/\${id}\` };
+          }
+          return srv;
+        });
+        child.stdin.write(JSON.stringify(msg) + "\\n");
+        return;
+      }
+    } catch {}
+    child.stdin.write(line + "\\n");
+  });
+});
+rl.on("close", () => {
+  stdinQueue = stdinQueue.finally(() => child.stdin.end());
+});
+child.on("exit", (code, signal) => {
+  server.close();
+  if (signal) process.kill(process.pid, signal);
+  else process.exit(code ?? 0);
+});
+`;
+  fs.writeFileSync(scriptPath, script.trimStart(), "utf8");
+  return scriptPath;
+}
+
 function getAssistantText(entry: any): string {
   return (entry?.items ?? [])
     .filter((i: any) => i.type === "text")
@@ -1927,7 +2060,7 @@ async function runRustOnlyAuditScenario(
         const oldUser = hist.find((h) => h.id === plainTurnId);
         const contUser = hist.find((h) => h.id === `lody-continue-${plainTurnId}`);
         const contAsst = hist.find((h) => h.role === "assistant" && h.userTurnId === `lody-continue-${plainTurnId}` && h.finished === true);
-        return oldUser?.status === "stopped" && contUser && contAsst ? true : false;
+        return oldUser?.status === "canceled" && contUser && contAsst ? true : false;
       }, "S6 plaintext continuation settles", 25_000);
     } finally {
       dpPlainRestart.close();
@@ -2028,7 +2161,7 @@ async function runRustOnlyAuditScenario(
       rustMs: Math.round(performance.now() - t0),
       nodeMs: null,
       passed: true,
-      detail: "plaintext=stopped+continued, encrypted=failed+no-continue",
+      detail: "plaintext=canceled+continued, encrypted=failed+no-continue",
     };
   }
 
@@ -2038,6 +2171,11 @@ async function runRustOnlyAuditScenario(
       const wsId = daemon.workspaceId;
       const repoDir = createGitFixtureRepo(daemon.tmpRoot);
       const acpLog = path.join(daemon.tmpRoot, "s7.events.jsonl");
+      const s7Wrapper = createMcpDelegateCompatWrapperScript(
+        daemon.tmpRoot,
+        "s7-mcp-delegate-compat",
+        scriptedAcpBin,
+      );
 
       const p1Sid = `s7-parent-ok-${crypto.randomUUID().slice(0, 6)}`;
       await daemon.sessionControl({
@@ -2048,7 +2186,7 @@ async function runRustOnlyAuditScenario(
         acpSessionConfig: {
           cliType: "custom",
           agentType: "scripted",
-          customAcp: { command: scriptedAcpBin, args: ["--event-log", acpLog] },
+          customAcp: { command: process.execPath, args: [s7Wrapper, "--event-log", acpLog] },
         },
       });
       await daemon.sessionControl({
@@ -2060,7 +2198,7 @@ async function runRustOnlyAuditScenario(
           prompt: "[SCRIPTED:MCP_DELEGATE:[SCRIPTED:REPLY:S7 child complete]]",
           cliType: "custom",
           agentType: "scripted",
-          customAcp: { command: scriptedAcpBin, args: ["--event-log", acpLog] },
+          customAcp: { command: process.execPath, args: [s7Wrapper, "--event-log", acpLog] },
         },
       });
       await waitUntil(() => {
@@ -2080,7 +2218,7 @@ async function runRustOnlyAuditScenario(
         acpSessionConfig: {
           cliType: "custom",
           agentType: "scripted",
-          customAcp: { command: scriptedAcpBin, args: ["--event-log", evLog2] },
+          customAcp: { command: process.execPath, args: [s7Wrapper, "--event-log", evLog2] },
         },
       });
       await daemon.sessionControl({
@@ -2092,7 +2230,7 @@ async function runRustOnlyAuditScenario(
           prompt: `[SCRIPTED:MCP_DELEGATE:[SCRIPTED:HOLD:${holdDir}]]`,
           cliType: "custom",
           agentType: "scripted",
-          customAcp: { command: scriptedAcpBin, args: ["--event-log", evLog2] },
+          customAcp: { command: process.execPath, args: [s7Wrapper, "--event-log", evLog2] },
         },
       });
       await waitUntil(() => fs.existsSync(path.join(holdDir, "entered")), "S7 child hold entered", 20_000);
