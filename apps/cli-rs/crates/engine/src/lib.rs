@@ -2,6 +2,7 @@
 
 mod agent_store;
 pub mod data_plane;
+pub mod e2ee_keyring;
 pub mod history;
 pub mod hub;
 pub mod lody_routes;
