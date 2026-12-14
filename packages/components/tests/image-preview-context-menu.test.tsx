@@ -17,6 +17,7 @@ import {
 } from '../src/lib/image-preview-export';
 import { initI18n } from '../src/i18n';
 import { SubagentRunHistory, WorkspaceUserImageBlock } from '../src/components/ai-gui/view';
+import { QueuedImagePreview } from '../src/components/sessions/message-queue/queued-image-preview';
 import { SessionFileImagePreview } from '../src/components/sessions/session-file-image-preview';
 import type { SubagentTask } from '../src/components/ai-gui/subagent-task-state';
 import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
@@ -727,6 +728,144 @@ describe('image preview context menu', () => {
     expect(event.defaultPrevented).toBe(true);
     expect(saveBridge.saveAs.mock.calls[0]![0].fileName).toBe('mock.png');
     expect(new Uint8Array(saveBridge.saveAs.mock.calls[0]![0].bytes)).toEqual(PNG_BYTES);
+  });
+
+  it('QueuedImagePreview exports the current image original bytes across transient failures and reuse', async () => {
+    clearSessionImageCache();
+    const thumbA = new Uint8Array([137, 80, 78, 71, 1, 0, 0, 1]);
+    const origA = new Uint8Array([137, 80, 78, 71, 1, 0, 0, 99, 100]);
+    const thumbB = new Uint8Array([137, 80, 78, 71, 2, 0, 0, 2]);
+    const origB = new Uint8Array([137, 80, 78, 71, 2, 0, 0, 77, 88, 99]);
+    const blobStore = new Map<string, Blob>();
+    let blobSeq = 0;
+    let failFirstOriginalA = true;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    URL.createObjectURL = (blob: Blob | MediaSource) => {
+      const id = `blob:lody/queued-${++blobSeq}`;
+      blobStore.set(id, blob as Blob);
+      return id;
+    };
+    URL.revokeObjectURL = (url: string) => {
+      blobStore.delete(url);
+    };
+
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: string | URL | Request) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          if (url.startsWith('blob:')) {
+            const blob = blobStore.get(url)!;
+            return { ok: true, status: 200, blob: async () => blob } as Response;
+          }
+          if (url.includes('img-a') && !url.includes('/thumbnail') && failFirstOriginalA) {
+            failFirstOriginalA = false;
+            return { ok: false, status: 503 } as Response;
+          }
+          const bytes = url.includes('img-a')
+            ? url.includes('/thumbnail')
+              ? thumbA
+              : origA
+            : url.includes('/thumbnail')
+              ? thumbB
+              : origB;
+          const body = new NodeBlob([bytes], { type: 'image/png' }) as unknown as Blob;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'image/png' }),
+            blob: async () => body,
+            arrayBuffer: async () =>
+              bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+          } as Response;
+        })
+      );
+
+      const store = createStore();
+      store.set(currentWorkspaceIdAtom, 'ws-queued' as WorkspaceId);
+      store.set(authTokenAtom, 'tok-queued');
+
+      const imageA = {
+        type: 'image' as const,
+        imageId: 'img-a',
+        mimeType: 'image/png',
+        sizeBytes: origA.byteLength,
+        fileName: 'first.png',
+      };
+      const imageB = {
+        type: 'image' as const,
+        imageId: 'img-b',
+        mimeType: 'image/png',
+        sizeBytes: origB.byteLength,
+        fileName: 'second.png',
+      };
+
+      root = createRoot(container!);
+      await act(async () => {
+        root!.render(
+          <Provider store={store}>
+            <QueuedImagePreview sessionId={'sess-queued' as SessionId} image={imageA} />
+          </Provider>
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const trigger = container!.querySelector<HTMLButtonElement>('button')!;
+      // Open preview once while original fetch fails transiently (falls back to thumbnail in viewer).
+      await act(async () => {
+        trigger.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const closeBtn = document.querySelector<HTMLButtonElement>(
+        'button[aria-label="Close image preview"]'
+      );
+      if (closeBtn) {
+        await act(async () => closeBtn.click());
+      }
+
+      // Right-clicking must retry original bytes, not export the fallback thumbnail.
+      const saveBridgeA = createBridge('save');
+      installImageIpc(saveBridgeA);
+      await act(async () => {
+        trigger.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        await saveBridgeA.finished;
+      });
+      expect(saveBridgeA.saveAs.mock.calls[0]![0].fileName).toBe('first.png');
+      expect(new Uint8Array(saveBridgeA.saveAs.mock.calls[0]![0].bytes)).toEqual(origA);
+
+      // Re-rendering the same mounted instance with imageB (as with key={index}) must export imageB, not stale imageA.
+      await act(async () => {
+        root!.render(
+          <Provider store={store}>
+            <QueuedImagePreview sessionId={'sess-queued' as SessionId} image={imageB} />
+          </Provider>
+        );
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const saveBridgeB = createBridge('save');
+      installImageIpc(saveBridgeB);
+      await act(async () => {
+        container!
+          .querySelector<HTMLButtonElement>('button')!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+        await saveBridgeB.finished;
+      });
+      expect(saveBridgeB.saveAs.mock.calls[0]![0].fileName).toBe('second.png');
+      expect(new Uint8Array(saveBridgeB.saveAs.mock.calls[0]![0].bytes)).toEqual(origB);
+    } finally {
+      clearSessionImageCache();
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
   });
 });
 

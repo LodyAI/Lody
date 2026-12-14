@@ -75,6 +75,18 @@ export function QueuedImagePreview({
   const [originalUrl, setOriginalUrl] = useState<string | undefined>(undefined);
   const label = image.fileName || t('sessions.uploadedImage', 'Uploaded image');
 
+  useEffect(() => {
+    setOriginalUrl(undefined);
+    setPreviewOpen(false);
+  }, [
+    image.imageId,
+    image.localImageId,
+    image.storageSessionId,
+    sessionId,
+    workspaceId,
+    retryNonce,
+  ]);
+
   // The full-size image loads only once the preview opens (the row itself
   // needs just the thumbnail); the viewer shows its loading state until then.
   useEffect(() => {
@@ -132,7 +144,6 @@ export function QueuedImagePreview({
   );
 
   const resolveOriginalSrc = useCallback(async () => {
-    if (originalUrl) return originalUrl;
     if (!workspaceId || (!authToken && image.transport !== 'local' && !image.localImageId)) {
       throw new Error(t('sessions.imageLoadUnavailable', 'Unable to load image'));
     }
@@ -148,7 +159,7 @@ export function QueuedImagePreview({
       token: authToken ?? '',
       variant: 'original',
     });
-  }, [authToken, image, originalUrl, runtime, sessionId, t, workspaceId]);
+  }, [authToken, image, runtime, sessionId, t, workspaceId]);
 
   const handleContextMenu = useImageExportContextMenu({
     resolveSrc: resolveOriginalSrc,
