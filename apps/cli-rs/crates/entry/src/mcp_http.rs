@@ -71,6 +71,38 @@ impl McpDispatcher {
         }
         process_single_jsonrpc(self, ctx, principal, parsed).await
     }
+
+    /// Built-in MCP tool definitions advertised by `tools/list` (principal-independent).
+    pub fn tool_definitions(&self) -> &'static [Value] {
+        builtin_tool_definitions()
+    }
+
+    /// Whether `name` is one of the built-in tools advertised by `tools/list`.
+    pub fn is_builtin_tool(&self, name: &str) -> bool {
+        builtin_tool_definitions()
+            .iter()
+            .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    }
+
+    /// Executes a built-in tool directly and returns the MCP `tools/call` result object.
+    pub async fn call_tool(
+        &self,
+        ctx: &McpRequestContext,
+        principal: &VerifiedPrincipal,
+        name: &str,
+        args: &Value,
+    ) -> Value {
+        execute_tool_call(self, ctx, principal, name, args).await
+    }
+}
+
+fn builtin_tool_definitions() -> &'static [Value] {
+    static DEFS: std::sync::LazyLock<Vec<Value>> =
+        std::sync::LazyLock::new(|| match builtin_mcp_tool_definitions() {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        });
+    &DEFS
 }
 
 /// Verified identity and workspace/session/turn scope bound to a minted MCP HTTP bearer token.
@@ -1603,7 +1635,7 @@ async fn process_single_jsonrpc(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": builtin_mcp_tool_definitions(),
+                "tools": builtin_tool_definitions(),
             }
         })),
         "tools/call" => {
