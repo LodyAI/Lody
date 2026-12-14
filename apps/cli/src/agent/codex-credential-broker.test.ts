@@ -64,7 +64,13 @@ describe('user-side Codex credential broker', () => {
         })
       ).status
     ).toBe(404);
-    expect(requests).toHaveLength(1);
+    const headers = { authorization: `Bearer ${broker.capability}` };
+    const extra = await fetch(`${broker.baseUrl}/models/extra?client_version=1`, { headers });
+    expect(extra.status).toBe(404);
+    const catalog = await fetch(`${broker.baseUrl}/models?client_version=0.177.1`, { headers });
+    expect(await catalog.text()).toBe('data: synthetic\n\n');
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.url).toBe('https://relay.example.invalid/v1/models?client_version=0.177.1');
   });
 
   it('does not expose upstream error bodies or redirect locations', async () => {
@@ -84,65 +90,6 @@ describe('user-side Codex credential broker', () => {
     expect(response.status).toBe(502);
     expect(response.headers.get('location')).toBeNull();
     expect(await response.text()).not.toContain('synthetic-secret');
-  });
-
-  it('forwards model catalog query parameters and rejects non-Codex catalog payloads', async () => {
-    const requests: Array<{
-      url: string;
-      authorization: string | null;
-      redirect?: RequestRedirect;
-    }> = [];
-    let upstreamPayload = JSON.stringify({
-      models: [{ slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra' }],
-    });
-    const broker = await startCodexCredentialBroker({
-      baseUrl: 'https://relay.example.invalid/v1',
-      apiKey: 'synthetic-upstream',
-      fetch: async (url, init) => {
-        requests.push({
-          url: String(url),
-          authorization: new Headers(init?.headers).get('authorization'),
-          redirect: init?.redirect,
-        });
-        return new Response(upstreamPayload, {
-          headers: { 'content-type': 'application/json' },
-        });
-      },
-    });
-    brokers.push(broker);
-
-    const catalogResponse = await fetch(`${broker.baseUrl}/models?client_version=0.177.1`, {
-      headers: { authorization: `Bearer ${broker.capability}` },
-    });
-    expect(catalogResponse.status).toBe(200);
-    expect(await catalogResponse.json()).toEqual({
-      models: [{ slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra' }],
-    });
-    expect(requests).toEqual([
-      {
-        url: 'https://relay.example.invalid/v1/models?client_version=0.177.1',
-        authorization: 'Bearer synthetic-upstream',
-        redirect: 'error',
-      },
-    ]);
-
-    // Generic OpenAI /models payloads must not be passed through as a Codex catalog
-    // because Codex interprets them as an empty catalog instead of falling back.
-    upstreamPayload = JSON.stringify({ data: [{ id: 'gpt-6.3-astra' }] });
-    const openAiResponse = await fetch(`${broker.baseUrl}/models?client_version=0.177.1`, {
-      headers: { authorization: `Bearer ${broker.capability}` },
-    });
-    expect(openAiResponse.status).toBe(502);
-    expect(await openAiResponse.text()).not.toContain('synthetic-upstream');
-
-    expect(
-      (
-        await fetch(`${broker.baseUrl}/models/extra?client_version=0.177.1`, {
-          headers: { authorization: `Bearer ${broker.capability}` },
-        })
-      ).status
-    ).toBe(404);
-    expect(requests).toHaveLength(2);
   });
 
   it('aborts an in-flight upstream request when its process closes', async () => {

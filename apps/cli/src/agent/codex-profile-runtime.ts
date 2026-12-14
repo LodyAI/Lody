@@ -28,7 +28,7 @@ export function codexProfileConfig(
       model_providers: {},
     };
   }
-  const providerBaseUrl = (baseUrl ?? 'http://127.0.0.1:1').replace(/\/+$/, '');
+  const providerBaseUrl = baseUrl ?? 'http://127.0.0.1:1';
   return {
     ...base,
     model_provider: 'lody',

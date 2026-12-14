@@ -77,6 +77,15 @@ describe('Codex profile ownership and generation publication', () => {
     expect(await store.resolve('workspace-fixture', config, true)).toEqual(resolved);
   });
 
+  it('routes API-key model discovery through the credential broker', async () => {
+    const { resolved } = await fixture();
+    const config = codexProfileConfig(resolved, 'http://127.0.0.1:43210');
+    expect(config).toHaveProperty(
+      'model_providers.lody.model_catalog_url',
+      'http://127.0.0.1:43210/models'
+    );
+  });
+
   it('uses isolated Codex default storage for new and unfinished ChatGPT profiles', async () => {
     const { root, store, config } = await fixture();
     const chatgpt = {
@@ -88,16 +97,6 @@ describe('Codex profile ownership and generation publication', () => {
     if (!pending) throw new Error('Missing ChatGPT profile');
     expect(pending.authStore).toBe('codex-default');
     expect(codexProfileConfig(pending)).not.toHaveProperty('cli_auth_credentials_store');
-    const apiProfile = await fixture();
-    expect(codexProfileConfig(apiProfile.resolved, 'http://127.0.0.1:43210')).toMatchObject({
-      model_provider: 'lody',
-      model_providers: {
-        lody: {
-          base_url: 'http://127.0.0.1:43210',
-          model_catalog_url: 'http://127.0.0.1:43210/models',
-        },
-      },
-    });
 
     const recordPath = path.join(root, pending.profile.profileId, 'profile.json');
     const record = JSON.parse(await readFile(recordPath, 'utf8'));

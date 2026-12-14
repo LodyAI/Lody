@@ -10,80 +10,6 @@ export type CodexCredentialBroker = {
   close(): Promise<void>;
 };
 
-const MAX_MODEL_CATALOG_BYTES = 4 * 1024 * 1024;
-const MAX_MODEL_QUERY_LENGTH = 1024;
-
-function resolveAllowedRequestTarget(
-  method: string | undefined,
-  rawUrl: string | undefined
-): { kind: 'responses' | 'models'; target: string } | null {
-  if (
-    !rawUrl ||
-    !rawUrl.startsWith('/') ||
-    rawUrl.startsWith('//') ||
-    rawUrl.includes('\\') ||
-    rawUrl.includes('#')
-  ) {
-    return null;
-  }
-  if (method === 'POST' && (rawUrl === '/responses' || rawUrl === '/responses/compact')) {
-    return { kind: 'responses', target: rawUrl };
-  }
-  if (method === 'GET') {
-    const queryIndex = rawUrl.indexOf('?');
-    const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
-    if (rawPath !== '/models') return null;
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl, 'http://127.0.0.1');
-    } catch {
-      return null;
-    }
-    if (parsed.origin !== 'http://127.0.0.1' || parsed.pathname !== '/models') return null;
-    if (parsed.search.length > MAX_MODEL_QUERY_LENGTH) return null;
-    return { kind: 'models', target: `/models${parsed.search}` };
-  }
-  return null;
-}
-
-async function readBoundedBody(response: Response, maxBytes: number): Promise<Buffer | null> {
-  if (!response.body) return Buffer.alloc(0);
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        return null;
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total);
-}
-
-function isCodexModelCatalog(body: Buffer): boolean {
-  try {
-    const parsed: unknown = JSON.parse(body.toString('utf8'));
-    return (
-      Boolean(parsed) &&
-      typeof parsed === 'object' &&
-      'models' in (parsed as Record<string, unknown>) &&
-      Array.isArray((parsed as { models?: unknown }).models) &&
-      (parsed as { models: unknown[] }).models.length > 0
-    );
-  } catch {
-    return false;
-  }
-}
-
 /** The native client's redirect policy must never receive the upstream credential. */
 export async function startCodexCredentialBroker(options: {
   baseUrl: string;
@@ -102,8 +28,11 @@ export async function startCodexCredentialBroker(options: {
       response.writeHead(401).end();
       return;
     }
-    const route = resolveAllowedRequestTarget(request.method, request.url);
-    if (!route) {
+    const allowed =
+      (request.method === 'POST' &&
+        (request.url === '/responses' || request.url === '/responses/compact')) ||
+      (request.method === 'GET' && request.url?.split('?', 1)[0] === '/models');
+    if (!allowed) {
       response.writeHead(404).end();
       return;
     }
@@ -121,7 +50,7 @@ export async function startCodexCredentialBroker(options: {
         if (typeof value === 'string' && value.length <= 4096) headers[name] = value;
       }
       // No incoming Host, provider-specific auth headers, cookies, or redirect policy is forwarded.
-      const result = await forward(`${upstream}${route.target}`, {
+      const result = await forward(`${upstream}${request.url}`, {
         method: request.method,
         headers,
         body: request.method === 'POST' ? request : undefined,
@@ -145,18 +74,6 @@ export async function startCodexCredentialBroker(options: {
       for (const name of ['x-codex-turn-state', 'x-request-id', 'openai-processing-ms']) {
         const value = result.headers.get(name);
         if (value && value.length <= 4096) responseHeaders[name] = value;
-      }
-      if (route.kind === 'models') {
-        const catalogBody = await readBoundedBody(result, MAX_MODEL_CATALOG_BYTES);
-        if (!catalogBody || !isCodexModelCatalog(catalogBody)) {
-          response
-            .writeHead(502, { 'content-type': 'application/json', 'cache-control': 'no-store' })
-            .end('{"error":{"message":"Codex endpoint did not return a Codex model catalog"}}');
-          return;
-        }
-        response.writeHead(result.status, responseHeaders);
-        response.end(catalogBody);
-        return;
       }
       response.writeHead(result.status, responseHeaders);
       if (result.body) await pipeline(Readable.fromWeb(result.body as never), response);
