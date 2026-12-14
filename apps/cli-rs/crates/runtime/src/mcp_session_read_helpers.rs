@@ -4,6 +4,7 @@ use lody_app::{
     AppResponse, HistoryBlock, HistoryTurnRecord, McpExecutionContextFilter, McpPullRequestFilter,
     McpSessionReadOutcome, McpStructuredError, TurnId, TurnTerminalOutcome, UserId,
 };
+pub(super) use lody_ports::format_iso_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,12 +102,6 @@ pub(super) fn mcp_err(
     AppResponse::McpSessionRead(McpSessionReadOutcome::Error {
         error: McpStructuredError::new(code, message, retryable),
     })
-}
-
-pub(super) fn iso_from_ms(ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default())
-        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub(super) fn parse_timestamp_ms(val: Option<&Value>) -> Option<i64> {
@@ -765,7 +760,7 @@ pub(super) fn read_last_turn_failure(entries: &[Value], now_ms: i64) -> Option<V
             .get("timestamp")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| iso_from_ms(now_ms));
+            .unwrap_or_else(|| format_iso_millis(now_ms));
         let end = entries.len().min(idx + FAILURE_NOTICE_SCAN_ROWS);
         let mut assistant_turn_id: Option<String> = None;
         let mut notices = Vec::new();

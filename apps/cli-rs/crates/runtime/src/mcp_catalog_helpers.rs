@@ -1,11 +1,12 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::NaiveDate;
 use lody_app::{
     DEFAULT_MCP_CATALOG_LIMIT, McpCatalogOutcome, McpStructuredError, PortError, PortErrorKind,
     PortResult,
 };
 use lody_ports::encode_uri_component;
+use lody_ports::format_iso_millis;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -36,12 +37,6 @@ pub(super) fn catalog_err(
     lody_app::AppResponse::McpCatalog(McpCatalogOutcome::Error {
         error: McpStructuredError::new(code, message, retryable),
     })
-}
-
-pub(super) fn iso_from_ms(ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_default())
-        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 pub(super) fn matches_discovery_query(query: Option<&str>, fields: &[Option<&str>]) -> bool {
@@ -776,7 +771,7 @@ pub(super) fn agent_config_quota_reset_at(
             }
         }
     }
-    latest.map(iso_from_ms)
+    latest.map(format_iso_millis)
 }
 
 pub(super) fn summarize_machine_quota(
@@ -834,7 +829,7 @@ pub(super) fn summarize_machine_quota(
             item.insert("usedPercent".to_string(), json!(used));
             item.insert("exhausted".to_string(), json!(exhausted));
             if let Some(reset_ms) = reset_ms_opt {
-                let iso = iso_from_ms(reset_ms);
+                let iso = format_iso_millis(reset_ms);
                 item.insert("resetsAt".to_string(), json!(iso));
                 if exhausted {
                     item.insert("unavailableUntil".to_string(), json!(iso));
