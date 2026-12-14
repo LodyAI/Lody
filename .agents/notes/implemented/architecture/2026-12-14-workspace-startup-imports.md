@@ -2,6 +2,7 @@
 
 Status: implemented
 Translation: current
+PR: [#4390](https://github.com/LodyAI/Lody/pull/4390)
 
 [中文](2026-12-14-workspace-startup-imports.zh.md)
 
