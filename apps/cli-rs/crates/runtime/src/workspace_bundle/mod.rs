@@ -602,7 +602,6 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 "Bundle has no workspace metadata",
             ));
         };
-        let source_meta_bytes = room_bytes[meta_idx].clone();
 
         let rooms_input: Vec<WorkspaceBundleImportRoomInput> = bundle
             .manifest
@@ -638,17 +637,19 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             None => BTreeSet::new(),
         };
 
-        let planned = dp.plan_workspace_bundle_import(
-            workspace_id,
-            &WorkspaceBundleImportPlanRequest {
-                digest: bundle.manifest.digest.clone(),
-                source_workspace_id: source_ws.clone(),
-                actor_user_id: actor.to_string(),
-                rooms: rooms_input.clone(),
-                gaps: bundle.manifest.gaps.clone(),
-                resume_roost_room_ids,
-            },
-        )?;
+        // The request owns the room bytes only while planning; take them back afterwards so
+        // the bundle is held in memory once.
+        let mut plan_request = WorkspaceBundleImportPlanRequest {
+            digest: bundle.manifest.digest.clone(),
+            source_workspace_id: source_ws.clone(),
+            actor_user_id: actor.to_string(),
+            rooms: rooms_input,
+            gaps: bundle.manifest.gaps.clone(),
+            resume_roost_room_ids,
+        };
+        let planned = dp.plan_workspace_bundle_import(workspace_id, &plan_request)?;
+        let rooms_input = std::mem::take(&mut plan_request.rooms);
+        let source_meta_bytes: &[u8] = &rooms_input[meta_idx].bytes;
 
         let imported_session_ids: BTreeSet<String> = planned
             .ordered_rooms
@@ -713,7 +714,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 continue;
             }
             let bytes = if room.model == WorkspaceBundleRoomModel::Meta {
-                source_meta_bytes.as_slice()
+                source_meta_bytes
             } else {
                 bytes_by_id
                     .get(room.plan.id.as_str())
@@ -735,7 +736,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                     state: room.plan.state.as_deref(),
                     bytes,
                     source_workspace_id: source_ws,
-                    source_meta_bytes: &source_meta_bytes,
+                    source_meta_bytes,
                     withheld_meta_ids: &planned.withheld_meta_ids,
                     actor_user_id: actor,
                 },
