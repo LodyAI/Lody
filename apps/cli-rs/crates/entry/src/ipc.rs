@@ -257,6 +257,7 @@ pub(crate) struct ServerState {
     pub(crate) home_dir: String,
     pub(crate) version: String,
     pub(crate) token: String,
+    pub(crate) supervisor: Option<lody_env::RuntimeSupervisorIdentity>,
     pub(crate) shutdown: CancellationToken,
     pub(crate) task_tracker: TaskTracker,
 }
@@ -552,6 +553,16 @@ async fn handle_probe_state(
     })?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
+        if let Some(ref sup) = st.supervisor {
+            obj.insert(
+                "supervisor".to_string(),
+                json!({
+                    "instanceId": sup.instance_id,
+                    "pid": sup.pid,
+                    "launchMode": sup.launch_mode,
+                }),
+            );
+        }
     }
     Ok(Json(value))
 }
@@ -932,6 +943,26 @@ async fn handle_session_control(
         }
         "session/file-send-local" => {
             crate::attachments_ipc::handle_session_file_send_local(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/file-upload" => {
+            crate::attachments_ipc::handle_session_file_upload(
+                &st,
+                &headers,
+                workspace_id,
+                session_id,
+                &payload,
+            )
+            .await
+        }
+        "session/file-download" => {
+            crate::attachments_ipc::handle_session_file_download(
                 &st,
                 &headers,
                 workspace_id,
@@ -2422,6 +2453,10 @@ async fn serve_local_daemon_inner(
         Arc::clone(&service),
         version,
     ));
+    let host_env = lody_env::HostEnv::from_process().ok();
+    let supervisor = host_env
+        .as_ref()
+        .and_then(|env| env.local_supervisor_identity());
     let shared = Arc::new(ServerState {
         service,
         mcp_dispatcher,
@@ -2432,6 +2467,7 @@ async fn serve_local_daemon_inner(
         home_dir: home_dir.to_string_lossy().into_owned(),
         version: version.to_string(),
         token,
+        supervisor,
         shutdown: entry_scope.cancel.clone(),
         task_tracker: entry_scope.tracker.clone(),
     });
@@ -2482,6 +2518,18 @@ async fn serve_local_daemon_inner(
             }
         }
     }));
+
+    if let Some(env) = host_env
+        && env.e2ee_dev_custody
+        && let Some(barrier_path) = env.e2ee_pre_health_barrier_file
+    {
+        while barrier_path.exists() && !entry_scope.cancel.is_cancelled() {
+            tokio::select! {
+                () = entry_scope.cancel.cancelled() => break,
+                () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+        }
+    }
 
     let probe_srv =
         axum::serve(probe_http_listener, probe_app).with_graceful_shutdown(async move {

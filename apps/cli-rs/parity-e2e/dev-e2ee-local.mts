@@ -201,6 +201,7 @@ async function main() {
             LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
             LODY_ELECTRON_USER_DATA_DIR: profile,
             LODY_E2EE_TEST_ACCOUNT: JSON.stringify(credentials),
+            LODY_E2EE_TEST_WORKSPACE_ID: workspaceId,
             LODY_E2EE_SEED: seed,
             npm_config_offline: 'true',
           });

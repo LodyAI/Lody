@@ -26,8 +26,8 @@ use lody_sqlite::{
 };
 use loro_e2ee::loro_e2ee_core::ProtocolProfile;
 use loro_e2ee::loro_e2ee_core::content::{
-    CONTENT_NONCE_BYTES, ContentPurpose, open_content_v1, parse_p384_signing_key,
-    seal_content_v1_with_nonce,
+    CONTENT_NONCE_BYTES, ContentPurpose, derive_content_key_v1, open_content_v1,
+    parse_p384_signing_key, seal_content_v1_with_nonce,
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::derive_device_p384_key;
 use loro_e2ee::loro_e2ee_core::protocol::epoch::commit_epoch_key;
@@ -929,8 +929,16 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
         parse_p384_signing_key(owner_p384.private_scalar()).expect("owner p384 key");
     let req_nonce = [0x33_u8; CONTENT_NONCE_BYTES];
     let resource = rpc_resource_id(machine_id);
-    let sealed_req = seal_content_v1_with_nonce(
+    let req_content_key = derive_content_key_v1(
         &owner.epoch_keys[&0],
+        &owner.genesis_hash,
+        0,
+        &resource,
+        ContentPurpose::RpcRequest,
+    )
+    .expect("derive rpc request content key");
+    let sealed_req = seal_content_v1_with_nonce(
+        &req_content_key,
         &owner.genesis_hash,
         0,
         &resource,
@@ -1001,7 +1009,15 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
                     })?;
                 Ok(ev.key_bundle.signing_public_key)
             },
-            |ep| Ok(zeroize::Zeroizing::new(owner.epoch_keys[&ep])),
+            |ep| {
+                derive_content_key_v1(
+                    &owner.epoch_keys[&ep],
+                    &owner.genesis_hash,
+                    ep,
+                    &resource,
+                    ContentPurpose::RpcResponse,
+                )
+            },
         )
         .expect("open encrypted response");
     assert_eq!(res_plain[0], 0);

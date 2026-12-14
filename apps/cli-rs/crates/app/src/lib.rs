@@ -1202,6 +1202,41 @@ pub trait LocalE2eeControlPort: Send + Sync {
     fn e2ee_doctor_summary(&self) -> Value {
         json!({ "enabled": false, "workspaces": [] })
     }
+
+    /// Returns whether `workspace_id` is currently managed as an encrypted workspace.
+    fn is_workspace_encrypted(&self, _workspace_id: &str) -> bool {
+        false
+    }
+
+    /// Streams, encrypts (4 MiB AES-256-GCM chunks), and uploads an attachment for an E2EE session.
+    fn upload_encrypted_file(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _kind: &str,
+        _file_path: &std::path::Path,
+        _file_name: &str,
+        _mime_type: &str,
+    ) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
+
+    /// Downloads, AEAD-verifies, and decrypts an encrypted attachment manifest to `dest_path`.
+    fn download_encrypted_file(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _manifest: &Value,
+        _dest_path: &std::path::Path,
+    ) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
 }
 
 pub trait ApplicationService: Send + Sync {
@@ -1408,6 +1443,41 @@ pub trait ApplicationService: Send + Sync {
     /// Summarizes local E2EE custody and workspace state for `lody doctor`.
     fn e2ee_doctor_summary(&self) -> Value {
         json!({ "enabled": false, "workspaces": [] })
+    }
+
+    /// Returns whether `workspace_id` is currently managed as an encrypted workspace.
+    fn is_workspace_encrypted(&self, _workspace_id: &str) -> bool {
+        false
+    }
+
+    /// Streams, encrypts (4 MiB AES-256-GCM chunks), and uploads an attachment for an E2EE session.
+    fn upload_encrypted_file(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _kind: &str,
+        _file_path: &std::path::Path,
+        _file_name: &str,
+        _mime_type: &str,
+    ) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
+
+    /// Downloads, AEAD-verifies, and decrypts an encrypted attachment manifest to `dest_path`.
+    fn download_encrypted_file(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _manifest: &Value,
+        _dest_path: &std::path::Path,
+    ) -> PortResult<Value> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
     }
 
     fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {

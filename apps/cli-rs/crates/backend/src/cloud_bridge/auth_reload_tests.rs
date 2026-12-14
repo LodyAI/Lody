@@ -380,6 +380,7 @@ fn build_coordinator(
         synced_remote_flocks: Mutex::new(BTreeSet::new()),
         session_watchers: Mutex::new(BTreeMap::new()),
         pending_offline_rooms: Mutex::new(BTreeMap::new()),
+        retained_observers: Mutex::new(BTreeMap::new()),
         bootstrap_inflight: Mutex::new(BTreeSet::new()),
         known_cloud_workspaces: Mutex::new(
             initial_workspaces

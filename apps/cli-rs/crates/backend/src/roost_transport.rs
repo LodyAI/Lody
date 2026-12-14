@@ -1,6 +1,6 @@
 use crate::cloud_link::{
-    E2eeWorkspaceAccessProvider, StreamBackoff, WorkspaceCloudLink, WorkspaceStreamMode,
-    WorkspaceTokenRefresher,
+    E2eeStreamsPayloadKind, E2eeStreamsTarget, E2eeWorkspaceAccessProvider, StreamBackoff,
+    WorkspaceCloudLink, WorkspaceStreamMode, WorkspaceTokenRefresher,
 };
 use crate::convex_client::{ConvexAsyncClient, LoroStreamsAuthToken, build_async_http_client};
 use crate::loro_streams::{
@@ -792,6 +792,34 @@ impl RoostTransportCoordinator {
         session_id: &str,
         frames: Vec<Vec<u8>>,
     ) -> PortResult<RoostImportFramesOutcome> {
+        let frames = if !frames.is_empty()
+            && self.resolve_workspace_mode(workspace_id) == WorkspaceStreamMode::Encrypted
+        {
+            let provider = self.e2ee_provider.read().clone().ok_or_else(|| {
+                PortError::capability_unavailable("e2ee provider unavailable for roost open")
+            })?;
+            if !provider.allows_remote_pulls(workspace_id)? {
+                return Err(PortError::capability_unavailable(
+                    "e2ee roost remote pulls held due to workspace mount state",
+                ));
+            }
+            let target = E2eeStreamsTarget::Roost {
+                session_id: session_id.to_string(),
+            };
+            let mut plain = Vec::with_capacity(frames.len());
+            for wire in &frames {
+                plain.extend(provider.open_streams_payload(
+                    workspace_id,
+                    &target,
+                    E2eeStreamsPayloadKind::UpdateBatch,
+                    None,
+                    wire,
+                )?);
+            }
+            plain
+        } else {
+            frames
+        };
         let sync_port = Arc::clone(&self.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let sid = session_id.to_string();
@@ -1210,13 +1238,44 @@ impl RoostTransportCoordinator {
                     return Err(err);
                 }
             };
-            if !batch.frames.is_empty()
-                && let Err(err) = self
-                    .append_items_with_auth_retry(link, &stream_url, &batch.frames)
+            if !batch.frames.is_empty() {
+                let outbound_frames = if self.resolve_workspace_mode(workspace_id)
+                    == WorkspaceStreamMode::Encrypted
+                {
+                    let provider = self.e2ee_provider.read().clone().ok_or_else(|| {
+                        PortError::capability_unavailable(
+                            "e2ee provider unavailable for roost seal",
+                        )
+                    })?;
+                    if !provider.allows_remote_writes(workspace_id)? {
+                        entry.dirty.store(true, Ordering::SeqCst);
+                        return Err(PortError::capability_unavailable(
+                            "e2ee roost writes held due to workspace mount state",
+                        ));
+                    }
+                    match provider.seal_streams_payload(
+                        workspace_id,
+                        &E2eeStreamsTarget::Roost {
+                            session_id: session_id.to_string(),
+                        },
+                        &batch.frames,
+                    ) {
+                        Ok(sealed) => vec![sealed],
+                        Err(err) => {
+                            entry.dirty.store(true, Ordering::SeqCst);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    batch.frames
+                };
+                if let Err(err) = self
+                    .append_items_with_auth_retry(link, &stream_url, &outbound_frames)
                     .await
-            {
-                entry.dirty.store(true, Ordering::SeqCst);
-                return Err(err);
+                {
+                    entry.dirty.store(true, Ordering::SeqCst);
+                    return Err(err);
+                }
             }
             if batch.next_cursor > cursor {
                 if let Err(err) = self

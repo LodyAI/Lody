@@ -1,7 +1,7 @@
 use super::CloudCoordinator;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_blocking_for_data_dir,
+    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, PortError, PortErrorKind, PortResult};
@@ -232,8 +232,21 @@ impl CloudCoordinator {
     ) -> Result<PortResult<lody_ports::RemoteCatalogBootstrap>, tokio::task::JoinError> {
         let data_dir = self.session.data_dir();
         let machine_id = self.ctx.machine_id.clone();
+        let e2ee_provider = Arc::clone(&self.e2ee_provider);
         tokio::task::spawn_blocking(move || {
-            discover_cloud_catalog_blocking_for_data_dir(&cfg, &data_dir, &machine_id)
+            let discovery =
+                discover_cloud_catalog_with_e2ee_blocking(&cfg, Some((&data_dir, &machine_id)))?;
+            if !discovery.downgrade_conflicts.is_empty()
+                && let Some(provider) = e2ee_provider.read().as_ref()
+            {
+                let ids: Vec<String> = discovery
+                    .downgrade_conflicts
+                    .iter()
+                    .map(|c| c.workspace_id.clone())
+                    .collect();
+                provider.record_catalog_downgrade_conflicts(&ids);
+            }
+            Ok(discovery.bootstrap)
         })
         .await
     }

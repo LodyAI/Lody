@@ -154,6 +154,7 @@ struct CloudCoordinator {
     synced_remote_flocks: Mutex<BTreeSet<(String, String)>>,
     session_watchers: Mutex<BTreeMap<(String, String), Arc<SessionWatcherState>>>,
     pending_offline_rooms: Mutex<BTreeMap<String, Vec<DataPlaneRoom>>>,
+    retained_observers: Mutex<BTreeMap<String, BTreeSet<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeSet<String>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
@@ -426,11 +427,12 @@ impl CloudCoordinator {
                 self.auth_revoked.store(false, Ordering::SeqCst);
             }
         }
-        let desired: BTreeSet<String> = bootstrap
+        let mut desired: BTreeSet<String> = bootstrap
             .workspaces
             .into_iter()
             .map(|workspace| workspace.workspace_id)
             .collect();
+        desired.extend(self.e2ee_unlocked_workspace_ids());
         let removed: Vec<String> = {
             let mut known = self.known_cloud_workspaces.lock();
             let removed = known.difference(&desired).cloned().collect();
@@ -733,6 +735,15 @@ impl CloudCoordinator {
             if raw.is_empty() {
                 return Ok(());
             }
+            let wire = match self.seal_outbound_room_delta(workspace_id, room, raw) {
+                Ok(wire) => wire,
+                Err(err) => {
+                    if !err.disposition.is_auth_revoked() && err.kind != PortErrorKind::Forbidden {
+                        entry.dirty.store(true, Ordering::SeqCst);
+                    }
+                    return Err(err);
+                }
+            };
 
             let mut snap = match link.auth.current_or_proactive_refresh(self).await {
                 Ok(s) => s,
@@ -752,7 +763,7 @@ impl CloudCoordinator {
                     .append_items(
                         &entry.stream_url,
                         snap.token.expose_secret(),
-                        std::slice::from_ref(&raw),
+                        std::slice::from_ref(&wire),
                     )
                     .await
                 {
@@ -1068,7 +1079,14 @@ impl CloudCoordinator {
                 None,
             )
         })?;
-        let deltas = Self::decode_deltas(entry.is_flock, boot.snapshot.as_deref(), &boot.items);
+        let (opened_snapshot, opened_items) = self.open_inbound_room_bootstrap(
+            workspace_id,
+            room,
+            boot.snapshot,
+            boot.snapshot_offset.as_deref(),
+            boot.items,
+        )?;
+        let deltas = Self::decode_deltas(entry.is_flock, opened_snapshot.as_deref(), &opened_items);
         if !deltas.is_empty() {
             self.import_deltas_into_local(workspace_id, room, &deltas)
                 .await?;
@@ -1103,7 +1121,8 @@ impl CloudCoordinator {
             {
                 pending_push_err = Some(err);
             }
-            let deltas = Self::decode_deltas(entry.is_flock, None, items);
+            let opened_items = self.open_inbound_room_items(workspace_id, room, items)?;
+            let deltas = Self::decode_deltas(entry.is_flock, None, &opened_items);
             if !deltas.is_empty() {
                 self.import_deltas_into_local(workspace_id, room, &deltas)
                     .await?;
@@ -2507,7 +2526,7 @@ impl CloudCoordinator {
             mf_offset,
         );
         self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url.clone());
-        self.spawn_schedule_registry_sync(Arc::clone(&link), gateway_base_url);
+        self.spawn_schedule_registry_sync(Arc::clone(&link), gateway_base_url.clone());
         let refresher: Arc<dyn WorkspaceTokenRefresher> =
             Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
         self.monitor
@@ -2518,6 +2537,7 @@ impl CloudCoordinator {
             self.spawn_agent_rpc(Arc::clone(&link));
         }
         self.ensure_machine_sessions_synced(workspace_id).await;
+        self.replay_retained_observers(&link, &gateway_base_url);
         self.roost.flush_offline_workspace(Arc::clone(&link));
         let queued_offline = self.take_offline_rooms(workspace_id);
         for offline_room in queued_offline {
@@ -2642,13 +2662,15 @@ impl CloudCoordinator {
     }
 
     async fn bootstrap_all_workspaces(self: &Arc<Self>) {
-        let workspace_ids: Vec<String> = self
+        let mut workspace_ids_set: BTreeSet<String> = self
             .ctx
             .bootstrap
             .workspaces
             .iter()
             .map(|w| w.workspace_id.clone())
             .collect();
+        workspace_ids_set.extend(self.e2ee_unlocked_workspace_ids());
+        let workspace_ids: Vec<String> = workspace_ids_set.into_iter().collect();
         let workspace_count = workspace_ids.len();
         let mut join_set = tokio::task::JoinSet::new();
         for ws_id in workspace_ids {
@@ -2746,6 +2768,8 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
+        self.coordinator
+            .record_retained_observer(workspace_id, &room);
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };
@@ -2780,6 +2804,8 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
+        self.coordinator
+            .remove_retained_observer(workspace_id, &room);
         let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
             return;
         };

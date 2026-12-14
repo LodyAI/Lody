@@ -278,27 +278,73 @@ impl ApplicationService for DaemonRuntime {
         let handler = self
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
-        handler.handle_local_e2ee_pairing(payload)
+        let res = handler.handle_local_e2ee_pairing(payload)?;
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        Ok(res)
     }
 
     fn local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value> {
         let handler = self
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
-        handler.handle_local_e2ee_reset_identity(payload)
+        let res = handler.handle_local_e2ee_reset_identity(payload)?;
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        Ok(res)
     }
 
     fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
         let handler = self
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
-        handler.pair_remote_machine_offer(offer_token, json_output)
+        let res = handler.pair_remote_machine_offer(offer_token, json_output)?;
+        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        Ok(res)
     }
 
     fn e2ee_doctor_summary(&self) -> Value {
         self.local_e2ee_control()
             .map(|handler| handler.e2ee_doctor_summary())
             .unwrap_or_else(|| json!({ "enabled": false, "workspaces": [] }))
+    }
+
+    fn is_workspace_encrypted(&self, workspace_id: &str) -> bool {
+        self.local_e2ee_control()
+            .is_some_and(|handler| handler.is_workspace_encrypted(workspace_id))
+    }
+
+    fn upload_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        kind: &str,
+        file_path: &std::path::Path,
+        file_name: &str,
+        mime_type: &str,
+    ) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.upload_encrypted_file(
+            workspace_id,
+            session_id,
+            kind,
+            file_path,
+            file_name,
+            mime_type,
+        )
+    }
+
+    fn download_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        manifest: &Value,
+        dest_path: &std::path::Path,
+    ) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.download_encrypted_file(workspace_id, session_id, manifest, dest_path)
     }
 
     fn execute_remote_e2ee_rpc(

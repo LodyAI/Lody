@@ -1003,7 +1003,6 @@ impl E2eeBackend for ConvexE2eeBackend {
                     "mailbox fetch returned empty next cursor".into(),
                 ));
             }
-            None if epoch > 0 => Some(format!("ep:{}:", epoch - 1)),
             None => None,
         };
 
