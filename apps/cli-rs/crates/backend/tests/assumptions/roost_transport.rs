@@ -1,4 +1,5 @@
 use super::{advance_virtual, wait_watch_at_least};
+use crate::NoopPushSink;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -39,12 +40,6 @@ struct RoostTestStreamQuery {
 #[derive(Deserialize)]
 struct RoostConvexReq {
     path: String,
-}
-
-struct NoopSink;
-impl DataPlanePushSink for NoopSink {
-    fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-    fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
 }
 
 type TestIndexMap = Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>;
@@ -1209,7 +1204,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
             Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
             clock,
             Arc::new(|_, _| {}),
-            Arc::new(NoopSink),
+            Arc::new(NoopPushSink),
             streams_http,
             &network,
             convex,
@@ -1335,7 +1330,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
             Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
             Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
             Arc::new(|_, _| {}),
-            Arc::new(NoopSink),
+            Arc::new(NoopPushSink),
             streams_conc,
             &network,
             convex_conc,
@@ -1553,7 +1548,7 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
             Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
             Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
             Arc::new(|_, _| {}),
-            Arc::new(NoopSink),
+            Arc::new(NoopPushSink),
             streams_http,
             &network,
             convex,
@@ -1833,12 +1828,6 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
                 latest_cursor: 1,
             })
         }
-    }
-
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
     }
 
     struct BridgeJoinGuard(Arc<BridgeCapServerState>);
@@ -2140,7 +2129,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
             os: "macos".to_string(),
             bootstrap,
             sync_port: sync_port.clone(),
-            local_push_sink: Arc::new(NoopSink),
+            local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(|_, _| {}),
             machine_monitor_sampler: None,
             clock: Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
@@ -2504,7 +2493,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
             Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
             Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
             Arc::new(|_, _| {}),
-            Arc::new(NoopSink),
+            Arc::new(NoopPushSink),
             streams_http,
             &network,
             convex,
@@ -2953,7 +2942,7 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
             Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
             Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
             Arc::new(|_, _| {}),
-            Arc::new(NoopSink),
+            Arc::new(NoopPushSink),
             streams_http,
             &network,
             convex,
