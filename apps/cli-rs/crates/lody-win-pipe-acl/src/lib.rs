@@ -62,10 +62,13 @@ mod win32_acl {
     use core::ffi::c_void;
     use std::io;
     use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, BorrowedHandle};
     use std::ptr;
+    use std::time::Duration;
     use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL,
+        INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -75,9 +78,26 @@ mod win32_acl {
         GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
         TokenUser,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
 
     struct HandleGuard(HANDLE);
+
+    // SAFETY: Win32 kernel process/job/token handles are thread-safe to transfer and
+    // close across threads; `HandleGuard` exclusively owns the underlying handle.
+    unsafe impl Send for HandleGuard {}
+    // SAFETY: `AssignProcessToJobObject` and wait/query syscalls on an immutable handle are
+    // kernel-synchronized and safe across shared references while `HandleGuard` stays alive.
+    unsafe impl Sync for HandleGuard {}
+
+    pub(super) struct JobHandle(HandleGuard);
 
     impl Drop for HandleGuard {
         fn drop(&mut self) {
@@ -230,6 +250,139 @@ mod win32_acl {
             )
         }
     }
+
+    pub(super) fn create_kill_on_close_job_impl() -> io::Result<JobHandle> {
+        // SAFETY: Null security attributes and null name create a private anonymous Job Object.
+        let raw_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if raw_job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = HandleGuard(raw_job);
+
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let info_len = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .map_err(|_| io::Error::other("JOBOBJECT_EXTENDED_LIMIT_INFORMATION size overflow"))?;
+
+        // SAFETY: `job.0` is an owned Job Object handle and `info` is stack-allocated with `info_len`.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                info_len,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(JobHandle(job))
+    }
+
+    pub(super) fn assign_process_to_job_impl(
+        job: &JobHandle,
+        process: BorrowedHandle<'_>,
+    ) -> io::Result<()> {
+        // SAFETY: `job.0.0` is a valid Job Object handle and `process` is a live borrowed process handle.
+        let ok = unsafe { AssignProcessToJobObject(job.0.0, process.as_raw_handle() as HANDLE) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn process_handle_is_alive(handle: HANDLE) -> bool {
+        // SAFETY: `handle` is an open process handle with `SYNCHRONIZE` and query rights.
+        let wait_res = unsafe { WaitForSingleObject(handle, 0) };
+        if wait_res == WAIT_OBJECT_0 {
+            return false;
+        }
+        if wait_res == WAIT_TIMEOUT {
+            return true;
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `exit_code` is a valid out pointer and `handle` has query rights.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+
+    pub(super) fn is_process_alive_impl(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: `OpenProcess` takes plain integer flags and PID; null return is checked below.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if !handle.is_null() {
+            let guard = HandleGuard(handle);
+            return process_handle_is_alive(guard.0);
+        }
+
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            // SAFETY: Retry without `SYNCHRONIZE` for restricted processes.
+            let query_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if !query_handle.is_null() {
+                let guard = HandleGuard(query_handle);
+                let mut exit_code: u32 = 0;
+                // SAFETY: `guard.0` has `PROCESS_QUERY_LIMITED_INFORMATION` and `exit_code` is valid.
+                let ok = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
+                return ok != 0 && exit_code == STILL_ACTIVE as u32;
+            }
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32);
+        }
+        false
+    }
+
+    pub(super) fn wait_for_process_exit_impl(pid: u32, timeout: Duration) -> bool {
+        if pid == 0 {
+            return true;
+        }
+        // SAFETY: `OpenProcess` with `SYNCHRONIZE` returns null if PID no longer exists.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        if !handle.is_null() {
+            let guard = HandleGuard(handle);
+            let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX.saturating_sub(1));
+            // SAFETY: `guard.0` is a valid process handle with `SYNCHRONIZE` and bounded `ms`.
+            let wait_res = unsafe { WaitForSingleObject(guard.0, ms) };
+            if wait_res == WAIT_OBJECT_0 {
+                return true;
+            }
+            if wait_res == WAIT_TIMEOUT {
+                return false;
+            }
+            return !process_handle_is_alive(guard.0);
+        }
+
+        if io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            let steps = u64::try_from(timeout.as_millis())
+                .unwrap_or(40)
+                .div_ceil(15)
+                .max(1);
+            for _ in 0..steps {
+                if !is_process_alive_impl(pid) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            return !is_process_alive_impl(pid);
+        }
+
+        // OpenProcess failed with ERROR_INVALID_PARAMETER (or similar): process is gone.
+        true
+    }
 }
 
 /// Creates a Windows Named Pipe instance secured by `D:P(A;;GA;;;<USER_SID>)(A;;GA;;;SY)`
@@ -242,15 +395,105 @@ pub fn create_owner_only_named_pipe(
     win32_acl::create_owner_only_named_pipe_impl(pipe_name, first_instance)
 }
 
-/// Non-Windows no-op stub returning `ErrorKind::Unsupported` with zero `unsafe`.
-#[cfg(not(windows))]
-pub fn create_owner_only_named_pipe(pipe_name: &str, _first_instance: bool) -> io::Result<()> {
-    let _valid = validate_pipe_name(pipe_name)?;
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Windows Named Pipes are only supported on Windows",
-    ))
+/// RAII handle for a Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+///
+/// Dropping this handle (or abnormal process termination) causes the OS to terminate all
+/// processes assigned to the job and their descendants.
+#[cfg(windows)]
+pub struct JobObject {
+    inner: win32_acl::JobHandle,
 }
+
+#[cfg(windows)]
+impl JobObject {
+    /// Creates an anonymous Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    pub fn new_kill_on_close() -> io::Result<Self> {
+        Ok(Self {
+            inner: win32_acl::create_kill_on_close_job_impl()?,
+        })
+    }
+
+    /// Assigns an owned child process handle to this Job Object.
+    pub fn assign_process(
+        &self,
+        process: std::os::windows::io::BorrowedHandle<'_>,
+    ) -> io::Result<()> {
+        win32_acl::assign_process_to_job_impl(&self.inner, process)
+    }
+
+    /// Assigns an owned [`std::process::Child`] to this Job Object.
+    pub fn assign_child(&self, child: &std::process::Child) -> io::Result<()> {
+        use std::os::windows::io::AsHandle;
+        win32_acl::assign_process_to_job_impl(&self.inner, child.as_handle())
+    }
+}
+
+/// Checks whether a Windows process with `pid` is currently alive via `OpenProcess` +
+/// `WaitForSingleObject` / `GetExitCodeProcess`.
+#[cfg(windows)]
+pub fn is_process_alive(pid: u32) -> bool {
+    win32_acl::is_process_alive_impl(pid)
+}
+
+/// Waits up to `timeout` for `pid` to terminate, returning `true` once exited or absent.
+#[cfg(windows)]
+pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    win32_acl::wait_for_process_exit_impl(pid, timeout)
+}
+
+/// Non-Windows no-op stubs with zero `unsafe`.
+#[cfg(not(windows))]
+mod non_windows {
+    use super::validate_pipe_name;
+    use std::io;
+    use std::time::Duration;
+
+    /// Non-Windows no-op stub returning `ErrorKind::Unsupported` with zero `unsafe`.
+    pub fn create_owner_only_named_pipe(pipe_name: &str, _first_instance: bool) -> io::Result<()> {
+        let _valid = validate_pipe_name(pipe_name)?;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows Named Pipes are only supported on Windows",
+        ))
+    }
+
+    /// Non-Windows no-op stub for [`crate::JobObject`].
+    #[derive(Debug, Default)]
+    pub struct JobObject;
+
+    impl JobObject {
+        /// Non-Windows stub returning `ErrorKind::Unsupported`.
+        pub fn new_kill_on_close() -> io::Result<Self> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows Job Objects are only supported on Windows",
+            ))
+        }
+
+        /// Non-Windows stub returning `ErrorKind::Unsupported`.
+        pub fn assign_child(&self, _child: &std::process::Child) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows Job Objects are only supported on Windows",
+            ))
+        }
+    }
+
+    /// Non-Windows stub; Unix callers use native process checks.
+    pub fn is_process_alive(_pid: u32) -> bool {
+        false
+    }
+
+    /// Non-Windows stub; Unix callers use native process checks.
+    pub fn wait_for_process_exit(_pid: u32, _timeout: Duration) -> bool {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub use non_windows::{
+    JobObject, create_owner_only_named_pipe, is_process_alive, wait_for_process_exit,
+};
 
 #[cfg(test)]
 mod tests {

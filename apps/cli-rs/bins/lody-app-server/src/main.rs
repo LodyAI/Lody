@@ -18,26 +18,40 @@ use lody_runtime::{SystemClock, SystemIdGenerator};
 use lody_telemetry::{TelemetryConfig, append_daily_jsonl_sync, init_telemetry};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufRead};
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
 fn default_socket_path(data_dir: &std::path::Path) -> PathBuf {
     let candidate = data_dir.join("run").join("app-server.sock");
+    if candidate.as_os_str().as_encoded_bytes().len()
+        < lody_app_server::transport::max_sun_path_bytes()
+    {
+        return candidate;
+    }
+    let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
+    let short_dir = std::env::temp_dir().join(format!("lody-{}", &digest[..12]));
+    short_dir.join("app.sock")
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn default_windows_pipe_endpoint(data_dir: &std::path::Path) -> String {
+    let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
+    format!(r"pipe://\\.\pipe\lody-app-server-{}", &digest[..16])
+}
+
+fn default_listen_endpoint(data_dir: &std::path::Path) -> String {
     #[cfg(unix)]
     {
-        if candidate.as_os_str().as_encoded_bytes().len()
-            < lody_app_server::transport::max_sun_path_bytes()
-        {
-            return candidate;
-        }
-        let digest = hex::encode(Sha256::digest(data_dir.as_os_str().as_encoded_bytes()));
-        let short_dir = std::env::temp_dir().join(format!("lody-{}", &digest[..12]));
-        short_dir.join("app.sock")
+        format!("unix://{}", default_socket_path(data_dir).display())
     }
     #[cfg(not(unix))]
-    candidate
+    {
+        default_windows_pipe_endpoint(data_dir)
+    }
 }
 
 fn read_host_secret_from_stdin() -> Result<String, String> {
@@ -238,12 +252,9 @@ async fn main() -> ExitCode {
             };
             let _telemetry_guard = init_telemetry(telemetry_cfg);
 
-            let listen_str = listen.or(app_env.listen_endpoint).unwrap_or_else(|| {
-                format!(
-                    "unix://{}",
-                    default_socket_path(&effective_data_dir).display()
-                )
-            });
+            let listen_str = listen
+                .or(app_env.listen_endpoint)
+                .unwrap_or_else(|| default_listen_endpoint(&effective_data_dir));
             let target = match ListenTarget::parse(&listen_str) {
                 Ok(t) => t,
                 Err(err) => {
@@ -462,6 +473,29 @@ async fn main() -> ExitCode {
                     exit
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_default_listen_endpoint_uses_named_pipe_uri() {
+        let dir = std::path::Path::new("/tmp/lody-win-pipe-test");
+        let uri = default_windows_pipe_endpoint(dir);
+        assert!(
+            uri.starts_with(r"pipe://\\.\pipe\lody-app-server-"),
+            "{uri}"
+        );
+        let target = ListenTarget::parse(&uri).expect("parse pipe uri");
+        match target {
+            ListenTarget::NamedPipe(pipe_name) => {
+                assert!(pipe_name.starts_with(r"\\.\pipe\lody-app-server-"));
+                lody_win_pipe_acl::validate_pipe_name(&pipe_name).expect("valid pipe name");
+            }
+            other => panic!("expected NamedPipe target, got {other:?}"),
         }
     }
 }

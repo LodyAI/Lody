@@ -126,10 +126,26 @@ pub(crate) struct AcpTerminalManager {
     session_env: BTreeMap<String, String>,
     next_seq: AtomicU64,
     registry: parking_lot::Mutex<TerminalRegistry>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    job: Option<lody_win_pipe_acl::JobObject>,
 }
 
 impl AcpTerminalManager {
     pub(crate) fn new(session_workdir: PathBuf, session_env: BTreeMap<String, String>) -> Self {
+        #[cfg(windows)]
+        let job = match lody_win_pipe_acl::JobObject::new_kill_on_close() {
+            Ok(job) => Some(job),
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "failed to create Windows Job Object for ACP terminal manager"
+                );
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let job: Option<lody_win_pipe_acl::JobObject> = None;
+
         Self {
             session_workdir,
             session_env,
@@ -138,6 +154,7 @@ impl AcpTerminalManager {
                 disposed: false,
                 terminals: HashMap::new(),
             }),
+            job,
         }
     }
 
@@ -194,6 +211,17 @@ impl AcpTerminalManager {
 
         let mut child = cmd.spawn().map_err(|e| map_spawn_error(&e, &target_cmd))?;
         let pid = child.id();
+
+        #[cfg(windows)]
+        if let Some(ref job) = self.job
+            && let Err(err) = job.assign_child(&child)
+        {
+            lody_telemetry::tracing::warn!(
+                pid,
+                error = %err,
+                "failed to assign ACP terminal child to Windows Job Object"
+            );
+        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -542,19 +570,11 @@ pub(crate) fn terminate_pid_tree(pid: u32) {
             .status()
             .log_trace_if_err("acp.terminal_taskkill_term");
 
-        let steps = TERMINAL_KILL_WAIT_MS.div_ceil(15).max(1);
-        for _ in 0..steps {
-            let alive = Command::new("taskkill")
-                .args(["/PID", &pid_str, "/T"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !alive {
-                return;
-            }
-            thread::sleep(Duration::from_millis(15));
+        if lody_win_pipe_acl::wait_for_process_exit(
+            pid,
+            Duration::from_millis(TERMINAL_KILL_WAIT_MS),
+        ) {
+            return;
         }
 
         Command::new("taskkill")

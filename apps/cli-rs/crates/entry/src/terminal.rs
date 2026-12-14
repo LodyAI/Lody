@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use crate::socket_paths::{
     MAX_UNIX_SOCKET_PATH_BYTES, ensure_private_dir_entry, path_byte_len,
     resolve_private_short_socket_dir,
@@ -106,23 +107,32 @@ pub fn resolve_terminal_socket_path_with_roots(
 ) -> io::Result<PathBuf> {
     let run_dir = data_dir.join("run");
     #[cfg(unix)]
-    ensure_private_dir_entry(&run_dir)?;
+    {
+        ensure_private_dir_entry(&run_dir)?;
+
+        let primary = run_dir.join(format!("{namespace}-terminal.sock"));
+        if path_byte_len(&primary) <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return Ok(primary);
+        }
+
+        let short_in_run = run_dir.join("t.sock");
+        if path_byte_len(&short_in_run) <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return Ok(short_in_run);
+        }
+
+        let short_dir =
+            resolve_private_short_socket_dir(data_dir, "t.sock", runtime_dir, temp_dir, home_dir)?;
+        Ok(short_dir.join("t.sock"))
+    }
     #[cfg(not(unix))]
-    fs::create_dir_all(&run_dir)?;
-
-    let primary = run_dir.join(format!("{namespace}-terminal.sock"));
-    if path_byte_len(&primary) <= MAX_UNIX_SOCKET_PATH_BYTES {
-        return Ok(primary);
+    {
+        drop((runtime_dir, temp_dir, home_dir));
+        fs::create_dir_all(&run_dir)?;
+        let suffix = crate::socket_paths::short_data_dir_hash(data_dir);
+        Ok(PathBuf::from(format!(
+            r"\\.\pipe\{namespace}-terminal-{suffix}"
+        )))
     }
-
-    let short_in_run = run_dir.join("t.sock");
-    if path_byte_len(&short_in_run) <= MAX_UNIX_SOCKET_PATH_BYTES {
-        return Ok(short_in_run);
-    }
-
-    let short_dir =
-        resolve_private_short_socket_dir(data_dir, "t.sock", runtime_dir, temp_dir, home_dir)?;
-    Ok(short_dir.join("t.sock"))
 }
 
 pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Result<PathBuf> {
@@ -606,16 +616,15 @@ async fn handle_client_message<W: AsyncWriteExt + Unpin>(
     }
 }
 
-#[cfg(unix)]
-async fn run_single_terminal_connection(
-    stream: tokio::net::UnixStream,
-    service: Arc<dyn ApplicationService>,
-) {
+async fn run_single_terminal_connection<S>(stream: S, service: Arc<dyn ApplicationService>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let sink_id = NEXT_TERMINAL_SINK_ID.fetch_add(1, Ordering::SeqCst);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TerminalOutboundEvent>();
     service.register_terminal_sink(sink_id, Arc::new(SocketSinkForwarder { tx: ev_tx }));
 
-    let (mut reader, mut writer) = stream.into_split();
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut state = ConnectionReplayState::default();
     let mut read_buf = [0u8; 4096];
     let mut utf8_pending = Vec::with_capacity(4);
@@ -724,7 +733,6 @@ async fn run_single_terminal_connection(
     service.unregister_terminal_sink(sink_id);
 }
 
-#[cfg(unix)]
 pub async fn start_local_terminal_server(
     data_dir: &Path,
     namespace: &str,
@@ -736,7 +744,6 @@ pub async fn start_local_terminal_server(
         .await
 }
 
-#[cfg(unix)]
 pub(crate) async fn start_local_terminal_server_in_home(
     data_dir: &Path,
     home_dir: Option<&Path>,
@@ -744,9 +751,6 @@ pub(crate) async fn start_local_terminal_server_in_home(
     service: Arc<dyn ApplicationService>,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use tokio::net::UnixListener;
-
     let runtime_dir = lody_env::xdg_runtime_dir();
     let temp_dir = std::env::temp_dir();
     let socket_path = resolve_terminal_socket_path_with_roots(
@@ -756,79 +760,130 @@ pub(crate) async fn start_local_terminal_server_in_home(
         Some(temp_dir.as_path()),
         home_dir,
     )
-    .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "resolve terminal UDS", e))?;
-    lody_telemetry::ResultObserveExt::log_trace_if_err(
-        fs::remove_file(&socket_path),
-        "terminal.remove_stale_socket",
-    );
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "bind terminal UDS", e))?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
-        PortError::from_source(
-            PortErrorKind::Unavailable,
-            format!("enforce 0600 permissions on {}", socket_path.display()),
-            e,
-        )
+    .map_err(|e| {
+        PortError::from_source(PortErrorKind::Unavailable, "resolve terminal endpoint", e)
     })?;
-    let owner_uid = fs::metadata(&socket_path)
-        .map_err(|e| {
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use tokio::net::UnixListener;
+
+        lody_telemetry::ResultObserveExt::log_trace_if_err(
+            fs::remove_file(&socket_path),
+            "terminal.remove_stale_socket",
+        );
+        let listener = UnixListener::bind(&socket_path).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "bind terminal UDS", e)
+        })?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Unavailable,
-                format!("stat bound UDS {}", socket_path.display()),
+                format!("enforce 0600 permissions on {}", socket_path.display()),
                 e,
             )
-        })?
-        .uid();
+        })?;
+        let owner_uid = fs::metadata(&socket_path)
+            .map_err(|e| {
+                PortError::from_source(
+                    PortErrorKind::Unavailable,
+                    format!("stat bound UDS {}", socket_path.display()),
+                    e,
+                )
+            })?
+            .uid();
 
-    let sock_for_cleanup = socket_path.clone();
-    let task = tokio::spawn(async move {
-        let tracker = TaskTracker::new();
+        let sock_for_cleanup = socket_path.clone();
+        let task = tokio::spawn(async move {
+            let tracker = TaskTracker::new();
 
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => {
-                    break;
-                }
-                accept_res = listener.accept() => {
-                    let Ok((stream, _)) = accept_res else { continue };
-                    match stream.peer_cred() {
-                        Ok(cred) if cred.uid() == owner_uid => {}
-                        Ok(cred) => {
-                            lody_telemetry::tracing::warn!(
-                                peer_uid = cred.uid(),
-                                owner_uid,
-                                "rejected terminal UDS connection from foreign UID"
-                            );
-                            continue;
-                        }
-                        Err(err) => {
-                            lody_telemetry::tracing::debug!(
-                                error = %err,
-                                "terminal peer_cred failed; closing connection"
-                            );
-                            continue;
-                        }
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        break;
                     }
-                    let svc = Arc::clone(&service);
-                    let conn_cancel = shutdown.clone();
-                    drop(tracker.spawn(async move {
-                        conn_cancel
-                            .run_until_cancelled(run_single_terminal_connection(stream, svc))
-                            .await;
-                    }));
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _)) = accept_res else { continue };
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == owner_uid => {}
+                            Ok(cred) => {
+                                lody_telemetry::tracing::warn!(
+                                    peer_uid = cred.uid(),
+                                    owner_uid,
+                                    "rejected terminal UDS connection from foreign UID"
+                                );
+                                continue;
+                            }
+                            Err(err) => {
+                                lody_telemetry::tracing::debug!(
+                                    error = %err,
+                                    "terminal peer_cred failed; closing connection"
+                                );
+                                continue;
+                            }
+                        }
+                        let svc = Arc::clone(&service);
+                        let conn_cancel = shutdown.clone();
+                        drop(tracker.spawn(async move {
+                            conn_cancel
+                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                .await;
+                        }));
+                    }
                 }
             }
-        }
 
-        tracker.close();
-        drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
-        lody_telemetry::ResultObserveExt::log_trace_if_err(
-            fs::remove_file(&sock_for_cleanup),
-            "terminal.remove_socket_on_shutdown",
-        );
-    });
+            tracker.close();
+            drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
+            lody_telemetry::ResultObserveExt::log_trace_if_err(
+                fs::remove_file(&sock_for_cleanup),
+                "terminal.remove_socket_on_shutdown",
+            );
+        });
 
-    Ok((socket_path, task))
+        Ok((socket_path, task))
+    }
+
+    #[cfg(windows)]
+    {
+        let pipe_name = socket_path.to_string_lossy().into_owned();
+        let mut listener = crate::named_pipe::NamedPipeListener::bind(&pipe_name).map_err(|e| {
+            PortError::from_source(PortErrorKind::Unavailable, "bind terminal named pipe", e)
+        })?;
+
+        let task = tokio::spawn(async move {
+            let tracker = TaskTracker::new();
+
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {
+                        break;
+                    }
+                    accept_res = listener.accept_stream() => {
+                        let Ok(stream) = accept_res else { continue };
+                        let svc = Arc::clone(&service);
+                        let conn_cancel = shutdown.clone();
+                        drop(tracker.spawn(async move {
+                            conn_cancel
+                                .run_until_cancelled(run_single_terminal_connection(stream, svc))
+                                .await;
+                        }));
+                    }
+                }
+            }
+
+            tracker.close();
+            drop(tokio::time::timeout(std::time::Duration::from_secs(2), tracker.wait()).await);
+        });
+
+        Ok((socket_path, task))
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        drop((service, shutdown));
+        Err(PortError::capability_unavailable("local-terminal"))
+    }
 }
 
 #[cfg(test)]

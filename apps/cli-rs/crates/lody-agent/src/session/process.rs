@@ -118,6 +118,8 @@ pub(crate) struct ProcessSupervisor {
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_done: Arc<(Mutex<bool>, Condvar)>,
     stderr_join: Mutex<Option<JoinHandle<()>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    _job: Option<lody_win_pipe_acl::JobObject>,
 }
 
 pub(crate) type V2SessionCloseHook<'a> = (&'a dyn Fn(Duration) -> Result<(), AcpFailure>, Duration);
@@ -161,6 +163,34 @@ impl ProcessSupervisor {
         })?;
 
         let pid = child.id();
+        #[cfg(windows)]
+        let job = match lody_win_pipe_acl::JobObject::new_kill_on_close() {
+            Ok(job) => {
+                if let Err(err) = job.assign_child(&child) {
+                    lody_telemetry::tracing::warn!(
+                        adapter_id = %adapter_id,
+                        pid = pid,
+                        error = %err,
+                        "failed to assign acp process to Windows Job Object"
+                    );
+                    None
+                } else {
+                    Some(job)
+                }
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %adapter_id,
+                    pid = pid,
+                    error = %err,
+                    "failed to create Windows Job Object for acp process"
+                );
+                None
+            }
+        };
+        #[cfg(not(windows))]
+        let job: Option<lody_win_pipe_acl::JobObject> = None;
+
         lody_telemetry::tracing::debug!(
             adapter_id = %adapter_id,
             command = %command.display(),
@@ -231,6 +261,7 @@ impl ProcessSupervisor {
             stderr_tail: Arc::clone(&stderr_tail),
             stderr_done: Arc::clone(&stderr_done),
             stderr_join: Mutex::new(None),
+            _job: job,
         });
 
         if let Some(stderr_pipe) = stderr {

@@ -8,7 +8,9 @@ use lody_telemetry::{
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::ExitCode;
 use std::time::{Duration, UNIX_EPOCH};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -323,6 +325,11 @@ struct EndpointProbe {
 fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
     let sock = Path::new(&meta.socket_path);
     let token = meta.token.as_deref();
+    let transport = if looks_like_windows_pipe(&meta.socket_path) {
+        "named_pipe".to_string()
+    } else {
+        "uds".to_string()
+    };
     let health = send_unix_http(sock, "GET", "/healthz", token, None);
     let state = send_unix_http(sock, "GET", "/state", token, None);
     match (health, state) {
@@ -331,7 +338,7 @@ fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
             let state_val = serde_json::from_str::<Value>(&s_body).unwrap_or(Value::String(s_body));
             EndpointProbe {
                 reachable: true,
-                transport: "uds".to_string(),
+                transport,
                 error: None,
                 snapshot: Some(json!({
                     "healthz": healthz,
@@ -343,7 +350,7 @@ fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
         }
         (Ok((401, body)), _) | (_, Ok((401, body))) => EndpointProbe {
             reachable: true,
-            transport: "uds".to_string(),
+            transport,
             error: Some(redact_log_text(&body)),
             snapshot: None,
             snapshot_status: "unauthorized".to_string(),
@@ -351,7 +358,7 @@ fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
         },
         (Err(err), _) | (_, Err(err)) => EndpointProbe {
             reachable: false,
-            transport: "uds".to_string(),
+            transport,
             error: Some(format!("connect failed: {err}")),
             snapshot: None,
             snapshot_status: "offline".to_string(),
@@ -359,7 +366,7 @@ fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
         },
         (Ok((200, _)), Ok((status, body))) | (Ok((status, body)), Ok(_)) => EndpointProbe {
             reachable: true,
-            transport: "uds".to_string(),
+            transport,
             error: Some(format!("HTTP {status}: {}", redact_log_text(&body))),
             snapshot: None,
             snapshot_status: "http_error".to_string(),
@@ -404,7 +411,9 @@ fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointP
 }
 
 fn looks_like_windows_pipe(endpoint: &str) -> bool {
-    endpoint.starts_with(r"\\.\pipe\") || endpoint.starts_with("//./pipe/")
+    endpoint.starts_with(r"\\.\pipe\")
+        || endpoint.starts_with("//./pipe/")
+        || endpoint.starts_with("pipe://")
 }
 
 #[cfg(unix)]
@@ -992,11 +1001,33 @@ fn is_pid_alive(pid: u32) -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        lody_win_pipe_acl::is_process_alive(pid)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         drop(pid);
         false
     }
+}
+
+fn format_human_process_line(proc_info: &Value) -> String {
+    let app_pid = proc_info
+        .get("appServerPid")
+        .and_then(Value::as_u64)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let daemon_pid = proc_info
+        .get("daemonPid")
+        .and_then(Value::as_u64)
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    let daemon_live = proc_info
+        .get("daemonLive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    format!("Process: daemonPid={daemon_pid}, appServerPid={app_pid}, daemonLive={daemon_live}")
 }
 
 fn print_human_report(report: &Value) {
@@ -1028,16 +1059,7 @@ fn print_human_report(report: &Value) {
     }
 
     if let Some(proc_info) = report.get("process") {
-        let app_pid = proc_info
-            .get("appServerPid")
-            .and_then(Value::as_u64)
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let daemon_live = proc_info
-            .get("daemonLive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        println!("Process: appServerPid={app_pid}, daemonLive={daemon_live}");
+        println!("{}", format_human_process_line(proc_info));
     }
 
     if let Some(locks) = report.get("locks").and_then(Value::as_array) {
@@ -1218,5 +1240,19 @@ mod tests {
         );
         assert!(parse_doctor_args(&["status".to_string()]).is_none());
         drop(TempDirGuard::new("unit-smoke"));
+    }
+
+    #[test]
+    fn human_process_line_displays_both_daemon_and_app_server_pids() {
+        let proc_info = json!({
+            "appServerPid": 12345,
+            "daemonPid": 67890,
+            "daemonLive": true,
+        });
+        let line = format_human_process_line(&proc_info);
+        assert!(line.contains("daemonPid=67890"), "{line}");
+        assert!(line.contains("appServerPid=12345"), "{line}");
+        assert!(line.contains("daemonLive=true"), "{line}");
+        assert!(!is_pid_alive(0));
     }
 }

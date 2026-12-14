@@ -11,9 +11,15 @@ pub(crate) fn path_byte_len(path: &Path) -> usize {
     path.as_os_str().as_encoded_bytes().len()
 }
 
-fn short_data_dir_hash(data_dir: &Path) -> String {
+pub(crate) fn short_data_dir_hash(data_dir: &Path) -> String {
     let digest = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
     hex::encode(&digest[..6])
+}
+
+#[cfg(windows)]
+pub(crate) fn full_data_dir_hash(data_dir: &Path) -> String {
+    let digest = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
+    hex::encode(digest)
 }
 
 #[cfg(unix)]

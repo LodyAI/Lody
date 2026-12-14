@@ -17,6 +17,7 @@ lody-app.workspace = true
 lody-env.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
+lody-win-pipe-acl.workspace = true
 lody-wire.workspace = true
 loro.workspace = true
 parking_lot.workspace = true

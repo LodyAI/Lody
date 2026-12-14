@@ -1,22 +1,13 @@
-#[cfg(unix)]
 use crate::ipc::DaemonRunMetadata;
-#[cfg(unix)]
 use lody_app::ApplicationService;
-#[cfg(unix)]
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
-#[cfg(unix)]
 use std::fs;
-#[cfg(unix)]
 use std::future::Future;
-#[cfg(unix)]
 use std::io::{self, Read};
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-#[cfg(unix)]
 use tokio_util::task::TaskTracker;
 
 /// Default total shutdown budget for a foreground local daemon (HTTP graceful
@@ -36,13 +27,11 @@ pub struct LocalDaemonOptions {
     pub external_shutdown: Option<CancellationToken>,
 }
 
-#[cfg(unix)]
 pub(crate) struct EntryTaskScope {
     pub(crate) cancel: CancellationToken,
     pub(crate) tracker: TaskTracker,
 }
 
-#[cfg(unix)]
 impl EntryTaskScope {
     pub(crate) fn new() -> Self {
         Self::with_token(CancellationToken::new())
@@ -56,7 +45,6 @@ impl EntryTaskScope {
     }
 }
 
-#[cfg(unix)]
 impl Drop for EntryTaskScope {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -67,7 +55,6 @@ impl Drop for EntryTaskScope {
 /// `shutdown` once the managing parent process closes the pipe or exits.
 /// Runs outside the Tokio blocking pool so a normal SIGTERM exit while stdin
 /// remains open never blocks runtime teardown.
-#[cfg(unix)]
 pub(crate) fn spawn_parent_stdin_eof_watcher(shutdown: CancellationToken) {
     let spawn_res = std::thread::Builder::new()
         .name("lody-parent-eof".to_string())
@@ -102,7 +89,6 @@ pub(crate) fn spawn_parent_stdin_eof_watcher(shutdown: CancellationToken) {
 /// Runs the probe and control HTTP servers until `cancel` triggers (or either
 /// server exits unexpectedly), then bounds their graceful drain to `http_grace`
 /// before aborting any stalled keep-alive or streaming connections.
-#[cfg(unix)]
 pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
     probe_srv: PF,
     control_srv: CF,
@@ -184,7 +170,6 @@ pub(crate) async fn run_http_servers_with_bounded_shutdown<PF, CF>(
     }
 }
 
-#[cfg(unix)]
 pub(crate) struct DaemonCleanupState {
     pub(crate) data_dir: PathBuf,
     pub(crate) my_pid: u32,
@@ -202,7 +187,6 @@ pub(crate) struct DaemonCleanupState {
     pub(crate) remote_handle: Option<Arc<dyn lody_app::RemoteSyncHandle>>,
 }
 
-#[cfg(unix)]
 impl DaemonCleanupState {
     pub(crate) fn new(data_dir: &Path, my_pid: u32, service: Arc<dyn ApplicationService>) -> Self {
         Self {
@@ -298,17 +282,19 @@ impl DaemonCleanupState {
             {
                 fs::remove_file(run_file).log_trace_if_err("ipc.rm_run_file");
             }
-            if let Some(ref probe_path) = self.probe_path {
-                fs::remove_file(probe_path).log_trace_if_err("ipc.rm_probe_file");
-            }
-            if let Some(ref control_path) = self.control_path {
-                fs::remove_file(control_path).log_trace_if_err("ipc.rm_control_file");
-            }
-            if let Some(ref dp_path) = self.dp_path {
-                fs::remove_file(dp_path).log_trace_if_err("ipc.rm_dp_file");
-            }
-            if let Some(ref term_path) = self.term_path {
-                fs::remove_file(term_path).log_trace_if_err("ipc.rm_term_file");
+            for endpoint_path in [
+                self.probe_path.as_ref(),
+                self.control_path.as_ref(),
+                self.dp_path.as_ref(),
+                self.term_path.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let text = endpoint_path.to_string_lossy();
+                if !text.starts_with(r"\\.\pipe\") && !text.starts_with("//./pipe/") {
+                    fs::remove_file(endpoint_path).log_trace_if_err("ipc.rm_endpoint_file");
+                }
             }
         }
         if self.run_file_written

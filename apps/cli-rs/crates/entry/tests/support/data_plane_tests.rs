@@ -179,17 +179,27 @@ impl DataPlaneSyncPort for StubDataPlaneSync {
     }
 }
 
+#[cfg(unix)]
+type DpStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type DpStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
 async fn connect_and_auth_dp(
     sock_path: &Path,
     token: &str,
 ) -> (
-    BufReader<tokio::net::unix::OwnedReadHalf>,
-    tokio::net::unix::OwnedWriteHalf,
+    BufReader<tokio::io::ReadHalf<DpStream>>,
+    tokio::io::WriteHalf<DpStream>,
 ) {
+    #[cfg(unix)]
     let stream = tokio::net::UnixStream::connect(sock_path)
         .await
         .expect("connect dp uds");
-    let (read_half, mut write_half) = stream.into_split();
+    #[cfg(windows)]
+    let stream = connect_local_loro_data_plane_pipe(&sock_path.to_string_lossy())
+        .await
+        .expect("connect dp named pipe");
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let auth = format!("{}\n", json!({ "type": "authenticate", "token": token }));
     write_half
@@ -205,7 +215,7 @@ async fn connect_and_auth_dp(
     (reader, write_half)
 }
 
-async fn read_dp_json(reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>) -> Value {
+async fn read_dp_json(reader: &mut BufReader<tokio::io::ReadHalf<DpStream>>) -> Value {
     let mut line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
         .await
@@ -549,4 +559,99 @@ async fn ephemeral_monitor_burst_is_bounded_and_preserves_ordered_room_sync() {
 
     shutdown.cancel();
     server_task.await.expect("dp server join");
+}
+
+#[cfg(unix)]
+#[test]
+fn long_path_data_plane_uds_enforces_s1_and_rejects_shared_tmp() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = tempfile::tempdir().expect("tempdir");
+    let shared_tmp = sandbox.path().join("shared-tmp");
+    fs::create_dir_all(&shared_tmp).expect("mkdir shared-tmp");
+    fs::set_permissions(&shared_tmp, fs::Permissions::from_mode(0o777))
+        .expect("chmod shared-tmp 0777");
+
+    let private_runtime = sandbox.path().join("rt");
+    fs::create_dir_all(&private_runtime).expect("mkdir runtime");
+    fs::set_permissions(&private_runtime, fs::Permissions::from_mode(0o700))
+        .expect("chmod runtime 0700");
+
+    let private_home = sandbox.path().join("home");
+    fs::create_dir_all(&private_home).expect("mkdir home");
+    fs::set_permissions(&private_home, fs::Permissions::from_mode(0o755)).expect("chmod home 0755");
+
+    let deep_data_dir = sandbox
+        .path()
+        .join("deep-e2e-directory-segment-aaaaaaaaaaaaaaaaaaaaaaaa")
+        .join("nested-segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    fs::create_dir_all(&deep_data_dir).expect("mkdir deep_data_dir");
+    assert!(
+        deep_data_dir
+            .join("run")
+            .join("dp.sock")
+            .as_os_str()
+            .as_encoded_bytes()
+            .len()
+            > MAX_UNIX_SOCKET_PATH_BYTES,
+        "test fixture data_dir must exceed sun_path limit"
+    );
+
+    // 1. Private 0700 XDG_RUNTIME_DIR is preferred over shared 0777 /tmp.
+    let sock_rt = resolve_data_plane_socket_path_with_roots(
+        &deep_data_dir,
+        "lody-oss",
+        Some(&private_runtime),
+        Some(&shared_tmp),
+        Some(&private_home),
+    )
+    .expect("resolve via private runtime_dir");
+    assert!(sock_rt.starts_with(&private_runtime));
+    assert!(sock_rt.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+    assert!(
+        fs::read_dir(&shared_tmp)
+            .expect("read shared_tmp")
+            .next()
+            .is_none(),
+        "must never touch shared world-writable tmp"
+    );
+
+    // 2. Without XDG_RUNTIME_DIR and with shared 0777 temp_dir, skips shared temp_dir and uses $HOME/.lody-run (0700).
+    let sock_home = resolve_data_plane_socket_path_with_roots(
+        &deep_data_dir,
+        "lody-oss",
+        None,
+        Some(&shared_tmp),
+        Some(&private_home),
+    )
+    .expect("resolve via private home_dir");
+    assert!(sock_home.starts_with(private_home.join(".lody-run")));
+    assert!(sock_home.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+    assert_eq!(
+        fs::metadata(private_home.join(".lody-run"))
+            .expect("stat .lody-run")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // 3. With only shared 0777 temp_dir and no safe runtime/home dir, fails closed.
+    let err = resolve_data_plane_socket_path_with_roots(
+        &deep_data_dir,
+        "lody-oss",
+        None,
+        Some(&shared_tmp),
+        None,
+    )
+    .expect_err("must fail closed when no private short root exists");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("local_ipc_socket_path_too_long"));
+    assert!(
+        fs::read_dir(&shared_tmp)
+            .expect("read shared_tmp")
+            .next()
+            .is_none(),
+        "fail-closed path must not touch shared tmp"
+    );
 }
