@@ -2,7 +2,7 @@ use super::admission::Admission;
 use super::{
     append_json_streaming_text, append_streaming_text_item, commit_session_doc_delta,
     json_to_loro_value, load_session_doc, loro_to_json, read_session_meta_fields,
-    roost_append_raw_entry, roost_find_queued_turn_status, update_loro_session_meta_fields,
+    roost_append_raw_entry_locked, roost_find_queued_turn_status, update_loro_session_meta_fields,
 };
 use crate::hub::LoroEngineHub;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
@@ -621,7 +621,13 @@ pub(super) fn promote_first_queued_message(
                 );
                 if is_roost {
                     let entry = build_queued_user_entry(&head.value, &queued_turn_id, timestamp);
-                    roost_append_raw_entry(hub, workspace_id, session_id, &entry)?;
+                    roost_append_raw_entry_locked(
+                        hub,
+                        workspace_id,
+                        session_id,
+                        &entry,
+                        &_doc_guard,
+                    )?;
                     prepared_res?;
                     update_queue_promotion_meta(
                         hub,
@@ -684,8 +690,8 @@ pub(super) fn promote_first_queued_message(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        mutate_loro_session_doc, read_loro_session_history_entries, roost_read_raw_entries,
-        write_session_meta_entry,
+        mutate_loro_session_doc, read_loro_session_history_entries, roost_append_raw_entry,
+        roost_read_raw_entries, write_session_meta_entry,
     };
     use super::*;
     use lody_ports::{LoroSessionDocMutation, MachineId};

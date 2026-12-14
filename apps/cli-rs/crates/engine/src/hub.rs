@@ -11,7 +11,9 @@ use loro_repo_engine::{
     ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
     LodyKeyringProtector, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind, RpcResult,
 };
-use loro_repo_types::{FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, WireValue};
+use loro_repo_types::{
+    FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind, WireValue,
+};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -42,7 +44,38 @@ pub(crate) fn map_v2_err(err: RepoError) -> PortError {
                 expected.0, actual.0
             ),
         ),
-        other => PortError::new(PortErrorKind::Unavailable, other.to_string()),
+        RepoError::WriterNotBound { namespace, writer } => PortError::new(
+            PortErrorKind::Conflict,
+            format!("writer '{writer}' is not bound in namespace '{namespace}'"),
+        ),
+        RepoError::EngineHandingOff => {
+            PortError::new(PortErrorKind::Unavailable, "repo engine is handing off")
+        }
+        RepoError::Suspended => PortError::new(PortErrorKind::Unavailable, "repo engine suspended"),
+        RepoError::ReceiveHalted { namespace } => PortError::new(
+            PortErrorKind::Unavailable,
+            format!("receiving halted for workspace '{namespace}'"),
+        ),
+        RepoError::RoostError { kind, message } => {
+            let port_kind = match kind {
+                RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed => {
+                    PortErrorKind::Conflict
+                }
+                RoostErrorKind::Pending => PortErrorKind::Unavailable,
+                RoostErrorKind::Unauthorized => PortErrorKind::Forbidden,
+                RoostErrorKind::Invalid => PortErrorKind::InvalidInput,
+            };
+            PortError::new(port_kind, message)
+        }
+        RepoError::Unsupported(msg) | RepoError::UnsupportedAnalyzer(msg) => {
+            PortError::new(PortErrorKind::CapabilityUnavailable, msg)
+        }
+        RepoError::BudgetExceeded(msg)
+        | RepoError::CursorStale(msg)
+        | RepoError::Cancelled(msg) => PortError::new(PortErrorKind::Conflict, msg),
+        RepoError::Storage(msg) | RepoError::Protocol(msg) => {
+            PortError::new(PortErrorKind::Internal, msg)
+        }
     }
 }
 

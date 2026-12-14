@@ -86,6 +86,7 @@ pub(crate) struct FinalizationReport {
     pub executed_stages: Vec<FinalizationStage>,
     pub cancelled_mid_flight: bool,
     pub native_work_interrupted: bool,
+    pub history_persist_failed: bool,
 }
 
 /// Logs a single structured transition event for `kernel::session::step()`.
@@ -131,6 +132,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
     let mut executed_stages = Vec::with_capacity(planned.len());
     let mut cancelled_mid_flight = false;
     let mut native_work_interrupted = false;
+    let mut history_persist_failed = false;
 
     let mut idx = 0usize;
     let mut active_plan = planned;
@@ -187,26 +189,46 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                     Ok(())
                 }
             }
-            FinalizationStage::PersistCancelOutcome => tokio::time::timeout(
+            FinalizationStage::PersistCancelOutcome => match tokio::time::timeout(
                 budget,
                 input
                     .sink
                     .persist_user_turn_outcome(input.turn_id, "canceled", false),
             )
             .await
-            .map_err(|_| "stage_timeout"),
-            FinalizationStage::PersistFailedOutcome => tokio::time::timeout(
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    history_persist_failed = true;
+                    Err("history_persist_failed")
+                }
+                Err(_) => {
+                    history_persist_failed = true;
+                    Err("stage_timeout")
+                }
+            },
+            FinalizationStage::PersistFailedOutcome => match tokio::time::timeout(
                 budget,
                 input
                     .sink
                     .persist_user_turn_outcome(input.turn_id, "failed", true),
             )
             .await
-            .map_err(|_| "stage_timeout"),
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    history_persist_failed = true;
+                    Err("history_persist_failed")
+                }
+                Err(_) => {
+                    history_persist_failed = true;
+                    Err("stage_timeout")
+                }
+            },
             FinalizationStage::RecordSilentFailure => {
                 let notice_id = format!("system-notice-{}-agent_no_output", input.turn_id);
                 let fut = async {
-                    input
+                    let notice_ok = input
                         .sink
                         .record_chat_failed_notice(
                             input.turn_id,
@@ -216,23 +238,42 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                             SILENT_TURN_FAILURE_MESSAGE,
                         )
                         .await;
-                    input
+                    let outcome_ok = input
                         .sink
                         .persist_user_turn_outcome(input.turn_id, "failed", true)
                         .await;
+                    notice_ok && outcome_ok
                 };
-                tokio::time::timeout(budget, fut)
-                    .await
-                    .map_err(|_| "stage_timeout")
+                match tokio::time::timeout(budget, fut).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        history_persist_failed = true;
+                        Err("history_persist_failed")
+                    }
+                    Err(_) => {
+                        history_persist_failed = true;
+                        Err("stage_timeout")
+                    }
+                }
             }
-            FinalizationStage::RecoverInterruptedTurn => tokio::time::timeout(
+            FinalizationStage::RecoverInterruptedTurn => match tokio::time::timeout(
                 budget,
                 input
                     .sink
                     .persist_user_turn_outcome(input.turn_id, "failed", true),
             )
             .await
-            .map_err(|_| "stage_timeout"),
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => {
+                    history_persist_failed = true;
+                    Err("history_persist_failed")
+                }
+                Err(_) => {
+                    history_persist_failed = true;
+                    Err("stage_timeout")
+                }
+            },
             FinalizationStage::DrainAcpTurn => {
                 if let Some(cb) = hooks.drain_acp_turn.as_mut() {
                     tokio::time::timeout(budget, cb())
@@ -243,26 +284,29 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 }
             }
             FinalizationStage::EndAcpState => {
-                input.sink.flush().await;
+                let mut persist_ok = input.sink.flush().await;
                 let ended_ms = input.clock.now_epoch_ms().as_u64();
                 let mut err_to_write = input.error_text.clone();
                 if matches!(input.outcome, TurnOutcome::Completed)
                     && input.finalization_ctx.has_visible_output
                 {
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         budget,
                         input
                             .sink
                             .persist_user_turn_outcome(input.turn_id, "handled", false),
                     )
                     .await
-                    .ok();
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => persist_ok = false,
+                    }
                 } else if matches!(input.outcome, TurnOutcome::Failed)
                     && let Some(msg) = err_to_write.as_deref()
                     && !msg.trim().is_empty()
                 {
                     let notice_id = format!("system-notice-{}-failed", input.turn_id);
-                    tokio::time::timeout(
+                    match tokio::time::timeout(
                         budget,
                         input.sink.record_chat_failed_notice(
                             input.turn_id,
@@ -273,12 +317,15 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                         ),
                     )
                     .await
-                    .ok();
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => persist_ok = false,
+                    }
                 }
                 if matches!(input.outcome, TurnOutcome::Silent | TurnOutcome::Canceled) {
                     err_to_write = None;
                 }
-                tokio::time::timeout(
+                match tokio::time::timeout(
                     budget,
                     input.sink.end_assistant_turn(
                         input.turn_id,
@@ -288,7 +335,17 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                     ),
                 )
                 .await
-                .map_err(|_| "stage_timeout")
+                {
+                    Ok(true) if persist_ok => Ok(()),
+                    Ok(_) => {
+                        history_persist_failed = true;
+                        Err("history_persist_failed")
+                    }
+                    Err(_) => {
+                        history_persist_failed = true;
+                        Err("stage_timeout")
+                    }
+                }
             }
             FinalizationStage::CaptureTurnDiff => {
                 if let Some(dir) = input.workdir.clone() {
@@ -427,6 +484,7 @@ pub(crate) async fn run_finalization_pipeline<'a>(
         executed_stages,
         cancelled_mid_flight,
         native_work_interrupted,
+        history_persist_failed,
     }
 }
 
@@ -463,9 +521,22 @@ mod tests {
             _: u64,
         ) {
         }
-        async fn persist_user_turn_outcome(&self, _: &str, _: &str, _: bool) {}
-        async fn record_chat_failed_notice(&self, _: &str, _: &str, _: &str, _: &str, _: &str) {}
-        async fn end_assistant_turn(&self, _: &str, _: &str, _: u64, _: Option<String>) {}
+        async fn persist_user_turn_outcome(&self, _: &str, _: &str, _: bool) -> bool {
+            true
+        }
+        async fn record_chat_failed_notice(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> bool {
+            true
+        }
+        async fn end_assistant_turn(&self, _: &str, _: &str, _: u64, _: Option<String>) -> bool {
+            true
+        }
         async fn set_idle_meta_and_presence(&self, _: u64, _: bool) {}
         async fn publish_last_message_at(&self, _: u64) {}
         async fn persist_runtime_config(&self, _: Option<Value>, _: Option<Value>) {}
@@ -477,7 +548,9 @@ mod tests {
             _: &str,
         ) {
         }
-        async fn flush(&self) {}
+        async fn flush(&self) -> bool {
+            true
+        }
     }
 
     struct NoopDiffStore;

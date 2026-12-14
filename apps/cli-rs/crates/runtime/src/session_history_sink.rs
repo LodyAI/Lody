@@ -128,7 +128,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         now_ms: u64,
     );
 
-    async fn persist_user_turn_outcome(&self, turn_id: &str, status: &str, failed: bool);
+    async fn persist_user_turn_outcome(&self, turn_id: &str, status: &str, failed: bool) -> bool;
 
     async fn record_chat_failed_notice(
         &self,
@@ -137,7 +137,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         notice_id: &str,
         reason: &str,
         message: &str,
-    );
+    ) -> bool;
 
     async fn end_assistant_turn(
         &self,
@@ -145,7 +145,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         assistant_id: &str,
         ended_at_ms: u64,
         error_text: Option<String>,
-    );
+    ) -> bool;
 
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool);
 
@@ -165,7 +165,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         now_iso: &str,
     );
 
-    async fn flush(&self);
+    async fn flush(&self) -> bool;
 }
 
 pub(crate) type RoostMutatedCallback = Arc<dyn Fn(&WorkspaceId, &str) + Send + Sync>;
@@ -180,6 +180,9 @@ pub(crate) struct LoroHistorySink {
     pub session_id: String,
     pub is_roost: bool,
     pub writer: Option<Arc<lody_ports::LoroSessionWriter>>,
+    /// Records the first unconfirmed history write failure observed during this
+    /// turn so finalization never silently settles a turn with lost output.
+    pub unconfirmed_write_error: Arc<Mutex<Option<String>>>,
 }
 
 impl LoroHistorySink {
@@ -215,11 +218,26 @@ impl LoroHistorySink {
         }
     }
 
-    async fn mutate_doc(&self, mutation: LoroSessionDocMutation) {
-        let _ok = self.mutate_doc_checked(mutation).await;
+    pub(crate) fn has_unconfirmed_write_error(&self) -> bool {
+        self.unconfirmed_write_error.lock().is_some()
+    }
+
+    pub(crate) fn unconfirmed_write_error(&self) -> Option<String> {
+        self.unconfirmed_write_error.lock().clone()
+    }
+
+    fn record_unconfirmed_write_error(&self, op: &'static str, detail: String) {
+        let mut guard = self.unconfirmed_write_error.lock();
+        if guard.is_none() {
+            *guard = Some(format!("{op}: {detail}"));
+        }
     }
 
     async fn mutate_doc_checked(&self, mutation: LoroSessionDocMutation) -> bool {
+        self.mutate_doc_result(mutation).await.is_ok()
+    }
+
+    async fn mutate_doc_result(&self, mutation: LoroSessionDocMutation) -> Result<(), String> {
         let expect_append = matches!(
             mutation,
             LoroSessionDocMutation::AppendInterruptedContinuation { .. }
@@ -239,31 +257,43 @@ impl LoroHistorySink {
         match res {
             Ok(Ok(result)) => {
                 if expect_append && result.is_none() {
-                    return false;
+                    return Err("interrupted continuation was not appended".to_string());
                 }
                 if self.is_roost
                     && let Some(cb) = self.roost_mutated.read().clone()
                 {
                     cb(&self.workspace_id, &self.session_id);
                 }
-                true
+                Ok(())
             }
             Ok(Err(err)) => {
+                let msg = err.to_string();
                 lody_telemetry::tracing::warn!(
                     workspace_id = %self.workspace_id.0,
                     session_id = %self.session_id,
-                    error = %err,
+                    error = %msg,
                     "loro_history_sink.mutate_doc failed"
                 );
-                false
+                Err(msg)
             }
             Err(err) => {
+                let msg = err.to_string();
                 lody_telemetry::tracing::warn!(
                     workspace_id = %self.workspace_id.0,
                     session_id = %self.session_id,
-                    error = %err,
+                    error = %msg,
                     "loro_history_sink.mutate_doc join failed"
                 );
+                Err(msg)
+            }
+        }
+    }
+
+    async fn mutate_output_doc(&self, op: &'static str, mutation: LoroSessionDocMutation) -> bool {
+        match self.mutate_doc_result(mutation).await {
+            Ok(()) => true,
+            Err(detail) => {
+                self.record_unconfirmed_write_error(op, detail);
                 false
             }
         }
@@ -381,19 +411,40 @@ impl LoroHistorySink {
     }
 
     async fn update_meta(&self, fields: BTreeMap<String, Value>) {
+        let _ok = self.update_meta_checked(fields).await;
+    }
+
+    async fn update_meta_checked(&self, fields: BTreeMap<String, Value>) -> bool {
         if fields.is_empty() {
-            return;
+            return true;
         }
         let dp = Arc::clone(&self.data_plane);
         let ws = self.workspace_id.clone();
         let sid = self.session_id.clone();
-        if let Some(res) = tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             dp.update_loro_session_meta_fields(&ws, &sid, &fields)
         })
         .await
-        .warn_on_err("loro_history_sink.update_meta_join")
         {
-            res.log_warn_if_err("loro_history_sink.update_meta");
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.workspace_id.0,
+                    session_id = %self.session_id,
+                    error = %err,
+                    "loro_history_sink.update_meta failed"
+                );
+                false
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.workspace_id.0,
+                    session_id = %self.session_id,
+                    error = %err,
+                    "loro_history_sink.update_meta join failed"
+                );
+                false
+            }
         }
     }
 
@@ -452,24 +503,36 @@ impl SessionHistorySink for LoroHistorySink {
         if text.is_empty() {
             return;
         }
-        self.mutate_doc(LoroSessionDocMutation::AppendAssistantText {
-            assistant_id: assistant_id.to_string(),
-            text: text.to_string(),
-        })
-        .await;
-        self.notify_doc_room();
+        if self
+            .mutate_output_doc(
+                "append_assistant_text",
+                LoroSessionDocMutation::AppendAssistantText {
+                    assistant_id: assistant_id.to_string(),
+                    text: text.to_string(),
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
     }
 
     async fn append_assistant_thought(&self, _turn_id: &str, assistant_id: &str, text: &str) {
         if text.is_empty() {
             return;
         }
-        self.mutate_doc(LoroSessionDocMutation::AppendAssistantThought {
-            assistant_id: assistant_id.to_string(),
-            text: text.to_string(),
-        })
-        .await;
-        self.notify_doc_room();
+        if self
+            .mutate_output_doc(
+                "append_assistant_thought",
+                LoroSessionDocMutation::AppendAssistantThought {
+                    assistant_id: assistant_id.to_string(),
+                    text: text.to_string(),
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
     }
 
     async fn upsert_tool_status(
@@ -481,23 +544,29 @@ impl SessionHistorySink for LoroHistorySink {
         status: &str,
         now_ms: u64,
     ) {
-        self.mutate_doc(LoroSessionDocMutation::UpsertAssistantToolCall {
-            assistant_id: assistant_id.to_string(),
-            tool_call_id: tool_call_id.to_string(),
-            title: (!title.is_empty()).then(|| title.to_string()),
-            status: status.to_string(),
-            kind: None,
-            raw_input: None,
-            raw_output: None,
-            content: None,
-            meta: None,
-            locations: Vec::new(),
-            tool_name: None,
-            permission_request: None,
-            now_ms,
-        })
-        .await;
-        self.notify_doc_room();
+        if self
+            .mutate_output_doc(
+                "upsert_tool_status",
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant_id.to_string(),
+                    tool_call_id: tool_call_id.to_string(),
+                    title: (!title.is_empty()).then(|| title.to_string()),
+                    status: status.to_string(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
+                    permission_request: None,
+                    now_ms,
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
     }
 
     async fn upsert_tool_detail(
@@ -506,32 +575,44 @@ impl SessionHistorySink for LoroHistorySink {
         assistant_id: &str,
         detail: ToolCallDetailInput,
     ) {
-        self.mutate_doc(LoroSessionDocMutation::UpsertAssistantToolCall {
-            assistant_id: assistant_id.to_string(),
-            tool_call_id: detail.tool_call_id,
-            title: detail.title,
-            status: detail.status,
-            kind: detail.kind,
-            raw_input: detail.raw_input,
-            raw_output: detail.raw_output,
-            content: detail.content,
-            meta: detail.meta,
-            locations: detail.locations,
-            tool_name: detail.tool_name,
-            permission_request: None,
-            now_ms: detail.now_ms,
-        })
-        .await;
-        self.notify_doc_room();
+        if self
+            .mutate_output_doc(
+                "upsert_tool_detail",
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant_id.to_string(),
+                    tool_call_id: detail.tool_call_id,
+                    title: detail.title,
+                    status: detail.status,
+                    kind: detail.kind,
+                    raw_input: detail.raw_input,
+                    raw_output: detail.raw_output,
+                    content: detail.content,
+                    meta: detail.meta,
+                    locations: detail.locations,
+                    tool_name: detail.tool_name,
+                    permission_request: None,
+                    now_ms: detail.now_ms,
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
     }
 
     async fn upsert_plan(&self, _turn_id: &str, assistant_id: &str, entries: Vec<Value>) {
-        self.mutate_doc(LoroSessionDocMutation::UpsertAssistantPlan {
-            assistant_id: assistant_id.to_string(),
-            entries,
-        })
-        .await;
-        self.notify_doc_room();
+        if self
+            .mutate_output_doc(
+                "upsert_plan",
+                LoroSessionDocMutation::UpsertAssistantPlan {
+                    assistant_id: assistant_id.to_string(),
+                    entries,
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
     }
 
     async fn publish_permission_prompt(
@@ -544,22 +625,29 @@ impl SessionHistorySink for LoroHistorySink {
             "requestId": req.request_id,
             "options": req.options,
         });
-        self.mutate_doc(LoroSessionDocMutation::UpsertAssistantToolCall {
-            assistant_id: assistant_id.to_string(),
-            tool_call_id: req.tool_call_id,
-            title: req.title,
-            status: "pending".to_string(),
-            kind: None,
-            raw_input: None,
-            raw_output: None,
-            content: None,
-            meta: None,
-            locations: Vec::new(),
-            tool_name: None,
-            permission_request: Some(pr),
-            now_ms: req.now_ms,
-        })
-        .await;
+        if !self
+            .mutate_output_doc(
+                "publish_permission_prompt",
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant_id.to_string(),
+                    tool_call_id: req.tool_call_id,
+                    title: req.title,
+                    status: "pending".to_string(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
+                    permission_request: Some(pr),
+                    now_ms: req.now_ms,
+                },
+            )
+            .await
+        {
+            return;
+        }
         let perm_status = json!({ "type": "requestPermission" });
         let mut perm_meta = BTreeMap::new();
         perm_meta.insert("status".to_string(), perm_status.clone());
@@ -597,43 +685,83 @@ impl SessionHistorySink for LoroHistorySink {
             "outcome": outcome,
         });
         let status = if cancelled { "failed" } else { "pending" };
-        self.mutate_doc(LoroSessionDocMutation::UpsertAssistantToolCall {
-            assistant_id: assistant_id.to_string(),
-            tool_call_id: tc_id.to_string(),
-            title: None,
-            status: status.to_string(),
-            kind: None,
-            raw_input: None,
-            raw_output: None,
-            content: None,
-            meta: None,
-            locations: Vec::new(),
-            tool_name: None,
-            permission_request: Some(pr),
-            now_ms,
-        })
-        .await;
-        self.notify_doc_room();
+        if self
+            .mutate_output_doc(
+                "resolve_permission_outcome",
+                LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: assistant_id.to_string(),
+                    tool_call_id: tc_id.to_string(),
+                    title: None,
+                    status: status.to_string(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
+                    permission_request: Some(pr),
+                    now_ms,
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
     }
 
-    async fn persist_user_turn_outcome(&self, turn_id: &str, status: &str, failed: bool) {
-        self.mutate_doc(LoroSessionDocMutation::SetUserTurnStatus {
-            turn_id: turn_id.to_string(),
-            status: status.to_string(),
-            mark_read: true,
-        })
-        .await;
+    async fn persist_user_turn_outcome(&self, turn_id: &str, status: &str, failed: bool) -> bool {
+        if status == "handled"
+            && let Some(prev_err) = self.unconfirmed_write_error()
+        {
+            lody_telemetry::tracing::error!(
+                workspace_id = %self.workspace_id.0,
+                session_id = %self.session_id,
+                turn_id = %turn_id,
+                error = %prev_err,
+                "loro_history_sink.persist_user_turn_outcome withheld handled settlement after prior output write failure"
+            );
+            return false;
+        }
+        if let Err(detail) = self
+            .mutate_doc_result(LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: turn_id.to_string(),
+                status: status.to_string(),
+                mark_read: true,
+            })
+            .await
+        {
+            self.record_unconfirmed_write_error("persist_user_turn_outcome", detail.clone());
+            lody_telemetry::tracing::error!(
+                workspace_id = %self.workspace_id.0,
+                session_id = %self.session_id,
+                turn_id = %turn_id,
+                status = %status,
+                error = %detail,
+                "loro_history_sink.persist_user_turn_outcome failed; withholding meta settlement"
+            );
+            return false;
+        }
         let mut meta = BTreeMap::new();
         meta.insert("processingUserMsgId".to_string(), Value::Null);
         meta.insert("lastHandledUserMsgId".to_string(), json!(turn_id));
         if failed {
             meta.insert("lastFailedUserMsgId".to_string(), json!(turn_id));
         }
-        self.update_meta(meta).await;
+        let meta_ok = self.update_meta_checked(meta).await;
+        if !meta_ok {
+            self.record_unconfirmed_write_error(
+                "persist_user_turn_outcome_meta",
+                "failed to update session meta".to_string(),
+            );
+        }
         self.sync_steer_meta_status(turn_id, status, "settled")
             .await;
         self.notify_doc_room();
-        self.notify_meta_room();
+        if meta_ok {
+            self.notify_meta_room();
+        }
+        meta_ok
     }
 
     async fn record_chat_failed_notice(
@@ -643,7 +771,7 @@ impl SessionHistorySink for LoroHistorySink {
         notice_id: &str,
         reason: &str,
         message: &str,
-    ) {
+    ) -> bool {
         if self.is_roost {
             let dp = Arc::clone(&self.data_plane);
             let ws = self.workspace_id.clone();
@@ -663,32 +791,60 @@ impl SessionHistorySink for LoroHistorySink {
                     }
                 }]
             });
-            if let Some(res) =
-                tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
-                    .await
-                    .warn_on_err("loro_history_sink.roost_chat_failed_join")
+            match tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
+                .await
             {
-                res.log_warn_if_err("loro_history_sink.roost_chat_failed");
+                Ok(Ok(())) => {
+                    if let Some(cb) = self.roost_mutated.read().clone() {
+                        cb(&self.workspace_id, &self.session_id);
+                    }
+                    self.notify_doc_room();
+                    return true;
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %self.workspace_id.0,
+                        session_id = %self.session_id,
+                        error = %msg,
+                        "loro_history_sink.roost_chat_failed"
+                    );
+                    self.record_unconfirmed_write_error("record_chat_failed_notice", msg);
+                    return false;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %self.workspace_id.0,
+                        session_id = %self.session_id,
+                        error = %msg,
+                        "loro_history_sink.roost_chat_failed_join"
+                    );
+                    self.record_unconfirmed_write_error("record_chat_failed_notice", msg);
+                    return false;
+                }
             }
-            if let Some(cb) = self.roost_mutated.read().clone() {
-                cb(&self.workspace_id, &self.session_id);
-            }
-            self.notify_doc_room();
-            return;
         }
         let user_turn_id = non_empty_trimmed(Some(turn_id)).map(ToOwned::to_owned);
-        self.mutate_doc(LoroSessionDocMutation::UpsertTurnSystemNotice {
-            notice_id: notice_id.to_string(),
-            user_turn_id,
-            timestamp: self.clock.now_iso_utc(),
-            name: "chat_failed".to_string(),
-            meta: json!({
-                "reason": reason,
-                "message": message,
-            }),
-        })
-        .await;
-        self.notify_doc_room();
+        let ok = self
+            .mutate_output_doc(
+                "record_chat_failed_notice",
+                LoroSessionDocMutation::UpsertTurnSystemNotice {
+                    notice_id: notice_id.to_string(),
+                    user_turn_id,
+                    timestamp: self.clock.now_iso_utc(),
+                    name: "chat_failed".to_string(),
+                    meta: json!({
+                        "reason": reason,
+                        "message": message,
+                    }),
+                },
+            )
+            .await;
+        if ok {
+            self.notify_doc_room();
+        }
+        ok
     }
 
     async fn end_assistant_turn(
@@ -697,17 +853,24 @@ impl SessionHistorySink for LoroHistorySink {
         assistant_id: &str,
         ended_at_ms: u64,
         error_text: Option<String>,
-    ) {
+    ) -> bool {
         if assistant_id.is_empty() {
-            return;
+            return !self.has_unconfirmed_write_error();
         }
-        self.mutate_doc(LoroSessionDocMutation::FinishAssistantTurn {
-            assistant_id: assistant_id.to_string(),
-            ended_at: ended_at_ms,
-            error_text,
-        })
-        .await;
-        self.notify_doc_room();
+        let ok = self
+            .mutate_output_doc(
+                "end_assistant_turn",
+                LoroSessionDocMutation::FinishAssistantTurn {
+                    assistant_id: assistant_id.to_string(),
+                    ended_at: ended_at_ms,
+                    error_text,
+                },
+            )
+            .await;
+        if ok {
+            self.notify_doc_room();
+        }
+        ok && !self.has_unconfirmed_write_error()
     }
 
     async fn set_idle_meta_and_presence(&self, ended_ms: u64, publish_last_message_at: bool) {
@@ -782,13 +945,60 @@ impl SessionHistorySink for LoroHistorySink {
         self.notify_meta_room();
     }
 
-    async fn flush(&self) {}
+    async fn flush(&self) -> bool {
+        !self.has_unconfirmed_write_error()
+    }
+}
+
+/// Snapshot of an active turn buffer whose latest history write has not been
+/// confirmed durable by the underlying `HistoryPort`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedTurnSummary {
+    pub turn_id: TurnId,
+    pub unflushed_bytes: usize,
+    pub last_error: Option<String>,
+}
+
+/// Explicit outcome of a bounded terminal history flush (e.g. actor shutdown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BoundedFlushOutcome {
+    Clean,
+    Flushed,
+    Failed(UnsavedTurnSummary),
+    TimedOut(UnsavedTurnSummary),
 }
 
 pub(crate) struct BufferedPortTurn {
     pub record: HistoryTurnRecord,
     pub dirty: bool,
     pub unflushed_bytes: usize,
+    pub revision: u64,
+    pub last_flush_error: Option<String>,
+}
+
+impl BufferedPortTurn {
+    pub(crate) fn new(record: HistoryTurnRecord) -> Self {
+        Self {
+            record,
+            dirty: false,
+            unflushed_bytes: 0,
+            revision: 0,
+            last_flush_error: None,
+        }
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub(crate) fn unsaved_summary(&self) -> Option<UnsavedTurnSummary> {
+        self.dirty.then(|| UnsavedTurnSummary {
+            turn_id: self.record.turn_id.clone(),
+            unflushed_bytes: self.unflushed_bytes,
+            last_error: self.last_flush_error.clone(),
+        })
+    }
 }
 
 pub(crate) struct PortHistorySink {
@@ -813,14 +1023,33 @@ impl PortHistorySink {
         }
     }
 
+    pub fn unsaved_turn_summary(&self) -> Option<UnsavedTurnSummary> {
+        self.active_turn
+            .lock()
+            .as_ref()
+            .and_then(BufferedPortTurn::unsaved_summary)
+    }
+
     pub fn flush_sync(&self) -> bool {
-        let record_to_write = {
+        let (record_to_write, written_revision) = {
             let guard = self.active_turn.lock();
             match &*guard {
-                Some(buf) if buf.dirty => buf.record.clone(),
+                Some(buf) if buf.dirty => (buf.record.clone(), buf.revision),
                 _ => return true,
             }
         };
+        if !self.deps.history.is_wired() {
+            let mut guard = self.active_turn.lock();
+            if let Some(buf) = &mut *guard
+                && buf.record.turn_id == record_to_write.turn_id
+                && buf.revision == written_revision
+            {
+                buf.dirty = false;
+                buf.unflushed_bytes = 0;
+                buf.last_flush_error = None;
+            }
+            return true;
+        }
         match self.deps.history.upsert_turn_record(
             &self.workspace_id,
             &self.session_id,
@@ -831,22 +1060,96 @@ impl PortHistorySink {
                 if let Some(buf) = &mut *guard
                     && buf.record.turn_id == record_to_write.turn_id
                 {
-                    buf.dirty = false;
-                    buf.unflushed_bytes = 0;
+                    buf.last_flush_error = None;
+                    if buf.revision == written_revision {
+                        buf.dirty = false;
+                        buf.unflushed_bytes = 0;
+                        return true;
+                    }
+                    // Newer streaming writes arrived while upsert_turn_record was in flight.
+                    return false;
                 }
                 true
             }
-            Err(err) if err.kind == PortErrorKind::Unavailable => {
+            Err(err) => {
+                let err_text = err.to_string();
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.workspace_id.0,
+                    session_id = %self.session_id.0,
+                    turn_id = %record_to_write.turn_id.0,
+                    error_kind = ?err.kind,
+                    error = %err_text,
+                    "port_history_sink.flush_sync failed; preserving dirty turn buffer"
+                );
                 let mut guard = self.active_turn.lock();
                 if let Some(buf) = &mut *guard
                     && buf.record.turn_id == record_to_write.turn_id
                 {
-                    buf.dirty = false;
-                    buf.unflushed_bytes = 0;
+                    buf.dirty = true;
+                    buf.last_flush_error = Some(err_text);
                 }
-                true
+                false
             }
-            Err(_) => false,
+        }
+    }
+
+    pub(crate) async fn flush_with_budget(
+        self: &Arc<Self>,
+        budget: std::time::Duration,
+    ) -> BoundedFlushOutcome {
+        let Some(before) = self.unsaved_turn_summary() else {
+            return BoundedFlushOutcome::Clean;
+        };
+        let sink = Arc::clone(self);
+        match tokio::time::timeout(
+            budget,
+            tokio::task::spawn_blocking(move || sink.flush_sync()),
+        )
+        .await
+        {
+            Ok(Ok(true)) => BoundedFlushOutcome::Flushed,
+            Ok(Ok(false)) => {
+                BoundedFlushOutcome::Failed(self.unsaved_turn_summary().unwrap_or(before))
+            }
+            Ok(Err(join_err)) => {
+                let msg = format!("flush task failed: {join_err}");
+                {
+                    let mut guard = self.active_turn.lock();
+                    if let Some(buf) = &mut *guard
+                        && buf.record.turn_id == before.turn_id
+                    {
+                        buf.dirty = true;
+                        buf.last_flush_error = Some(msg.clone());
+                    }
+                }
+                BoundedFlushOutcome::Failed(self.unsaved_turn_summary().unwrap_or(
+                    UnsavedTurnSummary {
+                        last_error: Some(msg),
+                        ..before
+                    },
+                ))
+            }
+            Err(_elapsed) => {
+                let msg = format!(
+                    "final history flush timed out after {}ms",
+                    budget.as_millis()
+                );
+                {
+                    let mut guard = self.active_turn.lock();
+                    if let Some(buf) = &mut *guard
+                        && buf.record.turn_id == before.turn_id
+                    {
+                        buf.dirty = true;
+                        buf.last_flush_error = Some(msg.clone());
+                    }
+                }
+                BoundedFlushOutcome::TimedOut(self.unsaved_turn_summary().unwrap_or(
+                    UnsavedTurnSummary {
+                        last_error: Some(msg),
+                        ..before
+                    },
+                ))
+            }
         }
     }
 
@@ -910,14 +1213,14 @@ impl SessionHistorySink for PortHistorySink {
                         text: text.to_string(),
                     });
                 }
-                buf.dirty = true;
+                buf.mark_dirty();
                 buf.unflushed_bytes >= STREAM_FLUSH_BYTES
             } else {
                 false
             }
         };
         if should_flush {
-            self.flush_sync();
+            let _flushed = self.flush_sync();
         }
     }
 
@@ -938,7 +1241,7 @@ impl SessionHistorySink for PortHistorySink {
                     text: text.to_string(),
                 });
             }
-            buf.dirty = true;
+            buf.mark_dirty();
         }
     }
 
@@ -976,7 +1279,7 @@ impl SessionHistorySink for PortHistorySink {
                     tool_name: None,
                 });
             }
-            buf.dirty = true;
+            buf.mark_dirty();
         }
     }
 
@@ -991,7 +1294,7 @@ impl SessionHistorySink for PortHistorySink {
             && buf.record.turn_id.0 == turn_id
         {
             apply_tool_detail_to_blocks(&mut buf.record.assistant_blocks, detail);
-            buf.dirty = true;
+            buf.mark_dirty();
         }
     }
 
@@ -1015,10 +1318,10 @@ impl SessionHistorySink for PortHistorySink {
                         tool_call_id: req.tool_call_id,
                         resolved_option_id: None,
                     });
-                buf.dirty = true;
+                buf.mark_dirty();
             }
         }
-        self.flush_sync();
+        let _flushed = self.flush_sync();
     }
 
     async fn resolve_permission_outcome(
@@ -1042,6 +1345,7 @@ impl SessionHistorySink for PortHistorySink {
                 } else {
                     selected_option_id.map(ToOwned::to_owned)
                 };
+                let mut changed = false;
                 for block in &mut buf.record.assistant_blocks {
                     if let HistoryBlock::PermissionRequest {
                         request_id: rid,
@@ -1051,15 +1355,18 @@ impl SessionHistorySink for PortHistorySink {
                         && rid == request_id
                     {
                         *resolved_option_id = resolved.clone();
-                        buf.dirty = true;
+                        changed = true;
                     }
+                }
+                if changed {
+                    buf.mark_dirty();
                 }
             }
         }
-        self.flush_sync();
+        let _flushed = self.flush_sync();
     }
 
-    async fn persist_user_turn_outcome(&self, turn_id: &str, status: &str, _failed: bool) {
+    async fn persist_user_turn_outcome(&self, turn_id: &str, status: &str, _failed: bool) -> bool {
         let outcome = match status {
             "handled" => TurnTerminalOutcome::Finished,
             "canceled" => TurnTerminalOutcome::Canceled,
@@ -1071,11 +1378,14 @@ impl SessionHistorySink for PortHistorySink {
                 && buf.record.turn_id.0 == turn_id
             {
                 buf.record.outcome = Some(outcome);
-                buf.dirty = true;
+                buf.mark_dirty();
             }
         }
-        self.flush_sync();
-        self.update_engine_meta_pointer(turn_id, false);
+        let flushed = self.flush_sync();
+        if flushed {
+            self.update_engine_meta_pointer(turn_id, false);
+        }
+        flushed
     }
 
     async fn record_chat_failed_notice(
@@ -1085,7 +1395,7 @@ impl SessionHistorySink for PortHistorySink {
         _notice_id: &str,
         reason: &str,
         message: &str,
-    ) {
+    ) -> bool {
         {
             let mut guard = self.active_turn.lock();
             if let Some(buf) = &mut *guard
@@ -1095,10 +1405,10 @@ impl SessionHistorySink for PortHistorySink {
                     text: format!("[chat_failed:{reason}] {message}"),
                 });
                 buf.record.outcome = Some(TurnTerminalOutcome::Failed);
-                buf.dirty = true;
+                buf.mark_dirty();
             }
         }
-        self.flush_sync();
+        self.flush_sync()
     }
 
     async fn end_assistant_turn(
@@ -1107,7 +1417,7 @@ impl SessionHistorySink for PortHistorySink {
         _assistant_id: &str,
         _ended_at_ms: u64,
         error_text: Option<String>,
-    ) {
+    ) -> bool {
         if let Some(err) = error_text
             && !err.trim().is_empty()
         {
@@ -1118,10 +1428,10 @@ impl SessionHistorySink for PortHistorySink {
                 buf.record
                     .assistant_blocks
                     .push(HistoryBlock::Text { text: err });
-                buf.dirty = true;
+                buf.mark_dirty();
             }
         }
-        self.flush_sync();
+        self.flush_sync()
     }
 
     async fn set_idle_meta_and_presence(&self, _ended_ms: u64, _publish_last_message_at: bool) {
@@ -1171,8 +1481,8 @@ impl SessionHistorySink for PortHistorySink {
             .log_warn_if_err("port_history_sink.append_continuation");
     }
 
-    async fn flush(&self) {
-        self.flush_sync();
+    async fn flush(&self) -> bool {
+        self.flush_sync()
     }
 }
 
@@ -1395,15 +1705,20 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             turn_id: tid,
             continuation_turn_id,
         } => {
-            sink.persist_user_turn_outcome(&tid, "canceled", false)
+            let outcome_ok = sink
+                .persist_user_turn_outcome(&tid, "canceled", false)
                 .await;
-            sink.end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+            let end_ok = sink
+                .end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
                 .await;
             if let Some(cont_id) = continuation_turn_id {
                 sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
                     .await;
             }
-            sink.set_idle_meta_and_presence(now_ms, false).await;
+            if outcome_ok {
+                sink.set_idle_meta_and_presence(now_ms, false).await;
+            }
+            outcome_ok && end_ok
         }
         StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
             turn_id: tid,
@@ -1411,26 +1726,30 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             reason_code,
             message,
         } => {
-            sink.persist_user_turn_outcome(&tid, "failed", true).await;
-            sink.end_assistant_turn(
-                &tid,
-                &format!("assistant-{tid}"),
-                now_ms,
-                Some("Session interrupted by daemon restart.".to_string()),
-            )
-            .await;
-            sink.record_chat_failed_notice(
-                &tid,
-                &format!("assistant-{tid}"),
-                &notice_id,
-                reason_code,
-                &message,
-            )
-            .await;
-            sink.set_idle_meta_and_presence(now_ms, false).await;
+            let outcome_ok = sink.persist_user_turn_outcome(&tid, "failed", true).await;
+            let end_ok = sink
+                .end_assistant_turn(
+                    &tid,
+                    &format!("assistant-{tid}"),
+                    now_ms,
+                    Some("Session interrupted by daemon restart.".to_string()),
+                )
+                .await;
+            let notice_ok = sink
+                .record_chat_failed_notice(
+                    &tid,
+                    &format!("assistant-{tid}"),
+                    &notice_id,
+                    reason_code,
+                    &message,
+                )
+                .await;
+            if outcome_ok {
+                sink.set_idle_meta_and_presence(now_ms, false).await;
+            }
+            outcome_ok && end_ok && notice_ok
         }
     }
-    true
 }
 
 pub(crate) fn resolve_explicit_turn_agent_config_id(
@@ -1659,13 +1978,16 @@ pub(crate) async fn finish_loro_simple_failure(
     turn_id: &str,
     assistant_id: &str,
     msg: &str,
-) {
+) -> bool {
     let now_ms = clock.now_epoch_ms().as_u64();
-    sink.persist_user_turn_outcome(turn_id, "failed", true)
+    let outcome_ok = sink
+        .persist_user_turn_outcome(turn_id, "failed", true)
         .await;
-    sink.end_assistant_turn(turn_id, assistant_id, now_ms, Some(msg.to_string()))
+    let end_ok = sink
+        .end_assistant_turn(turn_id, assistant_id, now_ms, Some(msg.to_string()))
         .await;
-    sink.set_idle_meta_and_presence(now_ms, true).await;
+    sink.set_idle_meta_and_presence(now_ms, outcome_ok).await;
+    outcome_ok && end_ok
 }
 
 pub(crate) async fn fail_loro_agent_config_resolution(
@@ -1688,15 +2010,16 @@ pub(crate) async fn fail_loro_agent_config_resolution(
     );
     // Persist the durable chat_failed notice before stamping failed/idle state so
     // history readers observing the settled turn never miss the explanation.
-    sink.record_chat_failed_notice(
-        turn_id,
-        assistant_id,
-        &format!("agent-config-resolution-failed-{turn_id}"),
-        "turn_pre_prompt_failed",
-        &message,
-    )
-    .await;
-    finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
+    let _notice_ok = sink
+        .record_chat_failed_notice(
+            turn_id,
+            assistant_id,
+            &format!("agent-config-resolution-failed-{turn_id}"),
+            "turn_pre_prompt_failed",
+            &message,
+        )
+        .await;
+    let _finished = finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
     slot.lock().resolve_cancel_waiters();
 }
 
@@ -1707,14 +2030,15 @@ pub(crate) async fn execute_native_completion_sink(
     interrupted: bool,
 ) {
     if interrupted {
-        sink.record_chat_failed_notice(
-            turn_id,
-            &format!("assistant-{turn_id}"),
-            &format!("native-work-interrupted-{turn_id}"),
-            "native_work_interrupted",
-            "Background agent work ended before returning to idle; result is unknown.",
-        )
-        .await;
+        let _notice_ok = sink
+            .record_chat_failed_notice(
+                turn_id,
+                &format!("assistant-{turn_id}"),
+                &format!("native-work-interrupted-{turn_id}"),
+                "native_work_interrupted",
+                "Background agent work ended before returning to idle; result is unknown.",
+            )
+            .await;
     } else {
         let now_ms = clock.now_epoch_ms().as_u64();
         sink.publish_last_message_at(now_ms).await;
@@ -1964,6 +2288,7 @@ mod tests {
             workspace_id: ws.clone(),
             session_id: sid.to_string(),
             is_roost: true,
+            unconfirmed_write_error: Arc::new(Mutex::new(None)),
         };
         assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started").await);
         let updated = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
@@ -2206,6 +2531,7 @@ rl.on("line", (line) => {
                 session_id: sid.to_string(),
                 is_roost,
                 writer: None,
+                unconfirmed_write_error: Arc::new(Mutex::new(None)),
             };
             sink.mark_turn_processing(turn_id, assistant_id, 2_000, "2026-12-12T00:00:00Z", None)
                 .await;
