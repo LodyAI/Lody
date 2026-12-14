@@ -433,6 +433,7 @@ mod moved_tests {
                 Some(Arc::new(EmptyCatalogSyncPort)),
                 Some(bridge_for_server),
                 my_pid,
+                Duration::from_secs(1),
                 &entry_scope,
                 &mut cleanup,
             )
@@ -1524,5 +1525,299 @@ mod moved_tests {
                 .unwrap_or("")
                 .contains("unavailable until local TS schedule execution is supported")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_shutdown_budget_aborts_stalled_http_connections_and_cleans_up() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+        use tokio::io::AsyncWriteExt;
+
+        struct MinimalShutdownService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+        }
+
+        impl ApplicationService for MinimalShutdownService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::TerminalAck)
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::MachineIdentity => Ok(AppResponse::MachineIdentity {
+                        machine_id: lody_ports::MachineId("m-shutdown-budget".to_string()),
+                    }),
+                    AppQuery::ListAttachedWorkspaces => Ok(AppResponse::AttachedWorkspacesListed {
+                        workspaces: Vec::new(),
+                    }),
+                    AppQuery::ListTerminals { session_id } => Ok(AppResponse::TerminalsListed {
+                        session_id,
+                        terminals: Vec::new(),
+                    }),
+                    _ => Ok(AppResponse::TerminalAck),
+                }
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let home_dir = dir.path().join("home");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let svc: Arc<dyn ApplicationService> = Arc::new(MinimalShutdownService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+        });
+
+        let external_shutdown = CancellationToken::new();
+        let data_dir_srv = data_dir.clone();
+        let home_dir_srv = home_dir.clone();
+        let ext_srv = external_shutdown.clone();
+        let serve_task = tokio::spawn(async move {
+            serve_local_daemon_with_options(
+                &data_dir_srv,
+                &home_dir_srv,
+                "lody-oss",
+                "0.1.0",
+                false,
+                svc,
+                None,
+                None,
+                LocalDaemonOptions {
+                    exit_on_stdin_eof: false,
+                    shutdown_budget: Some(Duration::from_millis(300)),
+                    external_shutdown: Some(ext_srv),
+                },
+            )
+            .await
+        });
+
+        let meta = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(m) = DaemonRunMetadata::read(&data_dir) {
+                    return m;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon metadata published");
+        assert!(
+            meta.terminal_socket_path.is_some(),
+            "daemon.json must publish terminalSocketPath"
+        );
+
+        // Hold an incomplete HTTP/1.1 connection open against the control socket so
+        // axum's graceful shutdown would hang forever without the bounded budget.
+        let mut stalled_conn = tokio::net::UnixStream::connect(&meta.control_socket_path)
+            .await
+            .expect("connect control uds");
+        stalled_conn
+            .write_all(b"POST /session-control HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n")
+            .await
+            .expect("write partial request");
+
+        external_shutdown.cancel();
+
+        let result = tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .expect("daemon shutdown must finish within bounded budget despite stalled HTTP client")
+            .expect("serve task join");
+        result.expect("daemon exits cleanly");
+        drop(stalled_conn);
+
+        assert!(
+            !DaemonRunMetadata::file_path(&data_dir).exists(),
+            "daemon.json must be removed on bounded shutdown"
+        );
+        assert!(
+            !Path::new(&meta.control_socket_path).exists(),
+            "control socket must be removed on bounded shutdown"
+        );
+        assert!(
+            !Path::new(meta.terminal_socket_path.as_deref().expect("term path")).exists(),
+            "terminal socket must be removed on bounded shutdown"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_path_daemon_publishes_working_terminal_socket_in_daemon_json() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct TerminalListService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+            sinks: parking_lot::Mutex<BTreeMap<u64, Arc<dyn lody_app::TerminalEventSink>>>,
+        }
+
+        impl ApplicationService for TerminalListService {
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _cmd: AppCommand,
+            ) -> PortResult<AppResponse> {
+                Ok(AppResponse::TerminalAck)
+            }
+
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::MachineIdentity => Ok(AppResponse::MachineIdentity {
+                        machine_id: lody_ports::MachineId("m-long-term".to_string()),
+                    }),
+                    AppQuery::ListAttachedWorkspaces => Ok(AppResponse::AttachedWorkspacesListed {
+                        workspaces: Vec::new(),
+                    }),
+                    AppQuery::ListTerminals { session_id } => Ok(AppResponse::TerminalsListed {
+                        session_id,
+                        terminals: Vec::new(),
+                    }),
+                    _ => Ok(AppResponse::TerminalAck),
+                }
+            }
+
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+
+            fn register_terminal_sink(
+                &self,
+                sink_id: u64,
+                sink: Arc<dyn lody_app::TerminalEventSink>,
+            ) {
+                self.sinks.lock().insert(sink_id, sink);
+            }
+
+            fn unregister_terminal_sink(&self, sink_id: u64) {
+                self.sinks.lock().remove(&sink_id);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_dir = dir.path().join("h");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o755)).expect("chmod home");
+        let data_dir = dir
+            .path()
+            .join("very-long-e2e-data-dir-segment-aaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("nested-segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        fs::create_dir_all(&data_dir).expect("mkdir deep data_dir");
+
+        let svc: Arc<dyn ApplicationService> = Arc::new(TerminalListService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+            sinks: parking_lot::Mutex::new(BTreeMap::new()),
+        });
+        let external_shutdown = CancellationToken::new();
+        let data_dir_srv = data_dir.clone();
+        let home_dir_srv = home_dir.clone();
+        let ext_srv = external_shutdown.clone();
+        let serve_task = tokio::spawn(async move {
+            serve_local_daemon_with_options(
+                &data_dir_srv,
+                &home_dir_srv,
+                "lody-oss",
+                "0.1.0",
+                false,
+                svc,
+                None,
+                None,
+                LocalDaemonOptions {
+                    exit_on_stdin_eof: false,
+                    shutdown_budget: Some(Duration::from_secs(2)),
+                    external_shutdown: Some(ext_srv),
+                },
+            )
+            .await
+        });
+
+        let meta = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(m) = DaemonRunMetadata::read(&data_dir) {
+                    return m;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon metadata published");
+        let term_path = meta
+            .terminal_socket_path
+            .clone()
+            .expect("daemon.json must publish terminalSocketPath for deep data_dir");
+        assert!(
+            term_path.len() <= 103,
+            "published terminal socket path must fit sun_path: {term_path}"
+        );
+        let term_parent = Path::new(&term_path).parent().expect("term parent");
+        assert_eq!(
+            fs::metadata(term_parent)
+                .expect("stat term parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "terminal socket parent directory must be 0700"
+        );
+        assert_eq!(
+            fs::metadata(&term_path)
+                .expect("stat term sock")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "terminal socket must be 0600"
+        );
+
+        let stream = tokio::net::UnixStream::connect(&term_path)
+            .await
+            .expect("connect published terminal socket");
+        let (read_half, mut write_half) = stream.into_split();
+        write_half
+            .write_all(b"{\"type\":\"list\",\"requestId\":\"req-long-1\",\"sessionId\":\"s1\"}\n")
+            .await
+            .expect("write list frame");
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("read terminal reply timeout")
+            .expect("read terminal reply");
+        let reply: Value = serde_json::from_str(&line).expect("parse terminal reply");
+        assert_eq!(reply["type"], "terminals");
+        assert_eq!(reply["requestId"], "req-long-1");
+
+        external_shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(3), serve_task)
+            .await
+            .expect("shutdown join")
+            .expect("task join")
+            .expect("daemon exit ok");
     }
 }

@@ -307,6 +307,11 @@ rl.on("line", (line) => {
     return;
   }
 
+  if (msg.method === "session/close") {
+    reply(msg.id, {});
+    return;
+  }
+
   if (msg.method === "session/prompt") {
     const sid = msg.params?.sessionId;
     const text = Array.isArray(msg.params?.content)
@@ -1138,7 +1143,50 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
         LoroEngineHub::open_dir(temp.path().join("engine"), mid.clone()).expect("open engine");
     let push_sig = Arc::new(WatchSignal::default());
     let acp_state = Arc::new(SyncBarrierAcpState::default());
-    let vclock = Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000));
+    struct NotifyingVirtualClock {
+        inner: lody_ports::VirtualClock,
+        mono_reads_tx: tokio::sync::watch::Sender<u64>,
+    }
+
+    impl NotifyingVirtualClock {
+        fn new(initial_epoch_ms: u64) -> (Self, tokio::sync::watch::Receiver<u64>) {
+            let (mono_reads_tx, mono_reads_rx) = tokio::sync::watch::channel(0u64);
+            (
+                Self {
+                    inner: lody_ports::VirtualClock::new(initial_epoch_ms),
+                    mono_reads_tx,
+                },
+                mono_reads_rx,
+            )
+        }
+
+        fn advance_ms(&self, delta_ms: u64) {
+            self.inner.advance_ms(delta_ms);
+        }
+
+        fn mono_reads(&self) -> u64 {
+            *self.mono_reads_tx.borrow()
+        }
+    }
+
+    impl lody_ports::ClockPort for NotifyingVirtualClock {
+        fn now_epoch_ms(&self) -> lody_ports::EpochMs {
+            self.inner.now_epoch_ms()
+        }
+
+        fn now_monotonic_ms(&self) -> lody_ports::MonotonicMs {
+            let next = self.mono_reads_tx.borrow().saturating_add(1);
+            let _ok = self.mono_reads_tx.send(next).is_ok();
+            self.inner.now_monotonic_ms()
+        }
+
+        fn now_iso_utc(&self) -> String {
+            self.inner.now_iso_utc()
+        }
+    }
+
+    let (vclock, mut mono_reads_rx) = NotifyingVirtualClock::new(1_760_000_000_000);
+    let vclock = Arc::new(vclock);
 
     register_config(
         &hub,
@@ -1213,6 +1261,7 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     )
     .expect("trailing t3 steer row");
     let mut resume_rx = acp_state.strict_resume_hit.subscribe();
+    let reads_before_timeout = vclock.mono_reads();
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
     tokio::time::timeout(Duration::from_secs(3), async {
         while acp_state.strict_resumes.lock().expect("strict").is_empty() {
@@ -1221,6 +1270,17 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     })
     .await
     .expect("strict resume hit");
+    // Wait until `wait_for_replayable_history` has armed its deadline and subscribed
+    // to `history_sync_tx` (it performs 2 monotonic clock reads before entering select!),
+    // then advance the virtual clock past the 5s sync timeout with zero real-time wait.
+    let target_reads_after_resume = vclock.mono_reads().max(reads_before_timeout) + 2;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *mono_reads_rx.borrow_and_update() < target_reads_after_resume {
+            mono_reads_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("history barrier armed");
 
     assert_eq!(
         acp_state.new_launches.load(Ordering::SeqCst),
@@ -1301,6 +1361,14 @@ async fn acp_resume_waits_on_history_barrier_and_refuses_context_free_fallback_o
     })
     .await
     .expect("strict resume hit for 32603 timeout");
+    let target_reads_32603 = vclock.mono_reads() + 2;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while *mono_reads_rx.borrow_and_update() < target_reads_32603 {
+            mono_reads_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("history barrier armed for 32603 timeout");
     assert_eq!(acp_state.new_launches.load(Ordering::SeqCst), 0);
     vclock.advance_ms(6_000);
     runtime.notify_data_plane_room_changed(

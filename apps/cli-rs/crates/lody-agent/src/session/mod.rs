@@ -1258,7 +1258,15 @@ impl StdioAcpSession {
 
 impl Drop for StdioAcpSession {
     fn drop(&mut self) {
-        self.rpc.shutdown();
+        if self.rpc.is_shutdown_completed() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let rpc = Arc::clone(&self.rpc);
+            drop(handle.spawn_blocking(move || rpc.shutdown()));
+        } else {
+            self.rpc.shutdown();
+        }
     }
 }
 
@@ -1949,5 +1957,102 @@ mod tests {
                 .any(|e| matches!(e, AcpInboundEvent::PlanUpdated { .. })),
             "A-07: Antigravity tracker leaked across turn boundary and dropped Turn 2 plan"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stdio_acp_session_with_initialized_mcp_bridge_drops_in_async_context_without_panic() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                drop(stream.read(&mut buf));
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("v2-mcp-drop.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 2, info: { name: "mock-v2", version: "1.0" }, capabilities: { mcpTransports: { acp: true } } } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-async-drop" } });
+  } else if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { accepted: true } });
+    send({ jsonrpc: "2.0", id: "mcp-1", method: "mcp/message", params: { serverId: "lody", method: "tools/list", requestId: 1, params: {} } });
+  } else if (msg.id === "mcp-1") {
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-async-drop", update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" } } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        struct ChanSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+        impl AcpEventSink for ChanSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                drop(self.0.send(event));
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:async-drop".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![lody_ports::McpServerMount {
+                    name: "lody".to_string(),
+                    transport: lody_ports::McpServerTransport::Http {
+                        url: format!("http://{addr}/mcp"),
+                        bearer_token: None,
+                        headers: Vec::new(),
+                    },
+                }],
+                resume_session_id: None,
+            },
+            Arc::new(ChanSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn session");
+
+        AcpSessionPort::send_prompt(&session, "trigger mcp").unwrap();
+        let mut finished = false;
+        for _ in 0..50 {
+            if let Ok(AcpInboundEvent::PromptFinished { .. }) =
+                rx.recv_timeout(Duration::from_millis(100))
+            {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "prompt did not finish after mcp bridge call");
+
+        // Drop directly in Tokio current_thread async context without explicit terminate():
+        // must neither block indefinitely nor panic on nested Runtime drop.
+        drop(session);
+        drop(server.join());
     }
 }

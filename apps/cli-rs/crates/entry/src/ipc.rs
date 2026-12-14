@@ -3,6 +3,16 @@ use crate::acp_ipc::{
     format_acp_binary_install_response, format_acp_binary_progress_response,
     format_acp_capabilities_refresh_response,
 };
+pub use crate::daemon_lifecycle::{DEFAULT_DAEMON_SHUTDOWN_BUDGET, LocalDaemonOptions};
+#[cfg(unix)]
+use crate::daemon_lifecycle::{
+    DaemonCleanupState, EntryTaskScope, run_http_servers_with_bounded_shutdown,
+    spawn_parent_stdin_eof_watcher,
+};
+pub(crate) use crate::socket_paths::ensure_private_dir_entry;
+use crate::socket_paths::{
+    MAX_UNIX_SOCKET_PATH_BYTES, path_byte_len, resolve_private_short_socket_dir,
+};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -23,9 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -162,6 +170,8 @@ pub struct DaemonRunMetadata {
     pub token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_plane_socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_socket_path: Option<String>,
 }
 
 impl DaemonRunMetadata {
@@ -173,38 +183,6 @@ impl DaemonRunMetadata {
         let raw = fs::read_to_string(Self::file_path(data_dir)).ok()?;
         serde_json::from_str(&raw).ok()
     }
-}
-
-fn hash_path(path: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    path.hash(&mut hasher);
-    hasher.finish()
-}
-
-#[cfg(unix)]
-pub(crate) fn ensure_private_dir_entry(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    if !dir.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-    }
-    let meta = fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "private directory path is not a regular directory: {}",
-                dir.display()
-            ),
-        ));
-    }
-    if meta.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -242,7 +220,7 @@ pub(crate) fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result
     Ok(())
 }
 
-fn resolve_socket_paths(data_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
+fn resolve_socket_paths(data_dir: &Path, home_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let run_dir = data_dir.join("run");
     #[cfg(unix)]
     ensure_private_dir_entry(&run_dir)?;
@@ -251,15 +229,20 @@ fn resolve_socket_paths(data_dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
 
     let probe = run_dir.join("p.sock");
     let control = run_dir.join("c.sock");
-    if probe.to_string_lossy().len() <= 96 && control.to_string_lossy().len() <= 96 {
+    if path_byte_len(&probe) <= MAX_UNIX_SOCKET_PATH_BYTES
+        && path_byte_len(&control) <= MAX_UNIX_SOCKET_PATH_BYTES
+    {
         return Ok((probe, control));
     }
-    let short_hash = hash_path(data_dir);
-    let short_dir = std::env::temp_dir().join(format!("lody-{short_hash:x}"));
-    #[cfg(unix)]
-    ensure_private_dir_entry(&short_dir)?;
-    #[cfg(not(unix))]
-    fs::create_dir_all(&short_dir)?;
+    let runtime_dir = lody_env::xdg_runtime_dir();
+    let temp_dir = std::env::temp_dir();
+    let short_dir = resolve_private_short_socket_dir(
+        data_dir,
+        "c.sock",
+        runtime_dir.as_deref(),
+        Some(temp_dir.as_path()),
+        Some(home_dir),
+    )?;
     Ok((short_dir.join("p.sock"), short_dir.join("c.sock")))
 }
 
@@ -570,6 +553,16 @@ async fn handle_daemon_shutdown(
     Ok(Json(lody_wire::DaemonShutdownResponse { ok: true }))
 }
 
+fn optional_workspace_id(payload: &Value) -> WorkspaceId {
+    payload
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| WorkspaceId(s.to_string()))
+        .unwrap_or_else(|| WorkspaceId("*".to_string()))
+}
+
 async fn handle_session_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -820,12 +813,7 @@ async fn handle_session_control(
             }
         }
         "session/archive" => {
-            let archive_ws = payload
-                .get("workspaceId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| WorkspaceId(s.to_string()))
-                .unwrap_or_else(|| WorkspaceId("*".to_string()));
+            let archive_ws = optional_workspace_id(&payload);
             let cmd = AppCommand::ArchiveSession {
                 workspace_id: archive_ws,
                 session_id,
@@ -852,8 +840,9 @@ async fn handle_session_control(
             session_control_ok(&headers, &[val])
         }
         "session/history" => {
+            let history_ws = optional_workspace_id(&payload);
             let q = AppQuery::GetSessionHistory {
-                workspace_id: WorkspaceId("*".to_string()),
+                workspace_id: history_ws,
                 session_id,
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
@@ -1455,6 +1444,7 @@ async fn handle_session_control(
             }
         }
         "session/turn_diff" => {
+            let diff_ws = optional_workspace_id(&payload);
             let turn_id = TurnId(
                 payload
                     .get("turnId")
@@ -1463,7 +1453,7 @@ async fn handle_session_control(
                     .to_string(),
             );
             let q = AppQuery::GetTurnDiff {
-                workspace_id,
+                workspace_id: diff_ws,
                 session_id,
                 turn_id,
             };
@@ -1842,131 +1832,6 @@ impl Drop for DaemonDataDirLock {
 }
 
 #[cfg(unix)]
-struct EntryTaskScope {
-    cancel: CancellationToken,
-    tracker: TaskTracker,
-}
-
-#[cfg(unix)]
-impl EntryTaskScope {
-    fn new() -> Self {
-        Self {
-            cancel: CancellationToken::new(),
-            tracker: TaskTracker::new(),
-        }
-    }
-
-    async fn shutdown(self, budget: Duration) {
-        self.cancel.cancel();
-        self.tracker.close();
-        if tokio::time::timeout(budget, self.tracker.wait())
-            .await
-            .is_err()
-        {
-            lody_telemetry::tracing::warn!(
-                budget_ms = budget.as_millis() as u64,
-                "entry task scope shutdown timed out"
-            );
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EntryTaskScope {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
-#[cfg(unix)]
-struct DaemonCleanupState {
-    data_dir: PathBuf,
-    my_pid: u32,
-    service: Arc<dyn ApplicationService>,
-    machine_id: Option<String>,
-    probe_path: Option<PathBuf>,
-    control_path: Option<PathBuf>,
-    dp_path: Option<PathBuf>,
-    run_file: Option<PathBuf>,
-    run_file_written: bool,
-    mcp_task: Option<tokio::task::JoinHandle<()>>,
-    term_task: Option<tokio::task::JoinHandle<()>>,
-    dp_task: Option<tokio::task::JoinHandle<()>>,
-    remote_handle: Option<Arc<dyn lody_app::RemoteSyncHandle>>,
-}
-
-#[cfg(unix)]
-impl DaemonCleanupState {
-    fn new(data_dir: &Path, my_pid: u32, service: Arc<dyn ApplicationService>) -> Self {
-        Self {
-            data_dir: data_dir.to_path_buf(),
-            my_pid,
-            service,
-            machine_id: None,
-            probe_path: None,
-            control_path: None,
-            dp_path: None,
-            run_file: None,
-            run_file_written: false,
-            mcp_task: None,
-            term_task: None,
-            dp_task: None,
-            remote_handle: None,
-        }
-    }
-
-    async fn shutdown(mut self, entry_scope: EntryTaskScope, budget: Duration) {
-        entry_scope.cancel.cancel();
-        if let Some(task) = self.term_task.take() {
-            task.await.log_warn_if_err("ipc.terminal_task_join");
-        }
-        if let Some(rh) = self.remote_handle.take() {
-            rh.shutdown();
-        }
-        if let Some(task) = self.dp_task.take() {
-            task.await.log_warn_if_err("ipc.data_plane_task_join");
-        }
-        if let Some(task) = self.mcp_task.take() {
-            task.await.log_warn_if_err("ipc.mcp_task_join");
-        }
-        entry_scope.shutdown(budget).await;
-
-        let svc_for_drain = Arc::clone(&self.service);
-        tokio::task::spawn_blocking(move || svc_for_drain.drain_for_shutdown())
-            .await
-            .log_warn_if_err("ipc.drain_shutdown_join");
-
-        let owns_run_file = DaemonRunMetadata::read(&self.data_dir)
-            .is_some_and(|m| m.pid == self.my_pid)
-            || !self.run_file_written;
-        if owns_run_file {
-            if self.run_file_written
-                && let Some(ref run_file) = self.run_file
-            {
-                fs::remove_file(run_file).log_trace_if_err("ipc.rm_run_file");
-            }
-            if let Some(ref probe_path) = self.probe_path {
-                fs::remove_file(probe_path).log_trace_if_err("ipc.rm_probe_file");
-            }
-            if let Some(ref control_path) = self.control_path {
-                fs::remove_file(control_path).log_trace_if_err("ipc.rm_control_file");
-            }
-            if let Some(ref dp_path) = self.dp_path {
-                fs::remove_file(dp_path).log_trace_if_err("ipc.rm_dp_file");
-            }
-        }
-        if self.run_file_written
-            && let Some(machine_id) = self.machine_id.take()
-        {
-            emit_parity_event(&ParityTraceEvent::DaemonStopped {
-                machine_id,
-                pid: self.my_pid,
-            });
-        }
-    }
-}
-
-#[cfg(unix)]
 struct PeerCredUnixListener {
     inner: tokio::net::UnixListener,
     owner_uid: u32,
@@ -2024,6 +1889,33 @@ pub async fn serve_local_daemon_with_remote_sync(
     data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 ) -> PortResult<()> {
+    serve_local_daemon_with_options(
+        data_dir,
+        home_dir,
+        namespace,
+        version,
+        enable_mcp_http,
+        service,
+        data_plane,
+        remote_sync,
+        LocalDaemonOptions::default(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_local_daemon_with_options(
+    data_dir: &Path,
+    home_dir: &Path,
+    namespace: &str,
+    version: &str,
+    enable_mcp_http: bool,
+    service: Arc<dyn ApplicationService>,
+    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
+    options: LocalDaemonOptions,
+) -> PortResult<()> {
     if probe_live_daemon(data_dir).is_some() {
         return Err(PortError::new(
             PortErrorKind::Conflict,
@@ -2033,7 +1925,20 @@ pub async fn serve_local_daemon_with_remote_sync(
 
     let _data_dir_lock = DaemonDataDirLock::acquire(data_dir)?;
     let my_pid = std::process::id();
-    let entry_scope = EntryTaskScope::new();
+    let entry_scope = match options.external_shutdown {
+        Some(parent) => EntryTaskScope::with_token(parent.child_token()),
+        None => EntryTaskScope::new(),
+    };
+    if options.exit_on_stdin_eof {
+        spawn_parent_stdin_eof_watcher(entry_scope.cancel.clone());
+    }
+    let total_budget = options
+        .shutdown_budget
+        .unwrap_or(DEFAULT_DAEMON_SHUTDOWN_BUDGET);
+    let http_grace = (total_budget / 3)
+        .max(Duration::from_millis(25))
+        .min(total_budget);
+    let cleanup_budget = total_budget.saturating_sub(http_grace);
     let mut cleanup = DaemonCleanupState::new(data_dir, my_pid, Arc::clone(&service));
 
     let res = serve_local_daemon_inner(
@@ -2046,12 +1951,13 @@ pub async fn serve_local_daemon_with_remote_sync(
         data_plane,
         remote_sync,
         my_pid,
+        http_grace,
         &entry_scope,
         &mut cleanup,
     )
     .await;
 
-    cleanup.shutdown(entry_scope, Duration::from_secs(5)).await;
+    cleanup.shutdown(entry_scope, cleanup_budget).await;
     drop(_data_dir_lock);
     res
 }
@@ -2068,6 +1974,7 @@ async fn serve_local_daemon_inner(
     data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
     my_pid: u32,
+    http_grace: Duration,
     entry_scope: &EntryTaskScope,
     cleanup: &mut DaemonCleanupState,
 ) -> PortResult<()> {
@@ -2090,7 +1997,7 @@ async fn serve_local_daemon_inner(
     };
     cleanup.machine_id = Some(machine_id.clone());
 
-    let (probe_path, control_path) = resolve_socket_paths(data_dir)
+    let (probe_path, control_path) = resolve_socket_paths(data_dir, home_dir)
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     fs::remove_file(&probe_path).log_trace_if_err("ipc.rm_probe");
     fs::remove_file(&control_path).log_trace_if_err("ipc.rm_control");
@@ -2154,13 +2061,15 @@ async fn serve_local_daemon_inner(
         cleanup.mcp_task = Some(task);
     }
 
-    let (_term_sock, term_task) = crate::terminal::start_local_terminal_server(
+    let (term_sock, term_task) = crate::terminal::start_local_terminal_server_in_home(
         data_dir,
+        Some(home_dir),
         namespace,
         Arc::clone(&service),
         entry_scope.cancel.clone(),
     )
     .await?;
+    cleanup.term_path = Some(term_sock.clone());
     cleanup.term_task = Some(term_task);
 
     let default_machine_name = resolve_local_machine_name(&machine_id);
@@ -2423,6 +2332,7 @@ async fn serve_local_daemon_inner(
         started_at: lody_telemetry::format_iso_utc_timestamp(now_ms as i64),
         token: Some(token.clone()),
         data_plane_socket_path: dp_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        terminal_socket_path: Some(term_sock.to_string_lossy().into_owned()),
     };
     let run_file = DaemonRunMetadata::file_path(data_dir);
     let raw_meta = serde_json::to_vec_pretty(&meta)
@@ -2517,9 +2427,13 @@ async fn serve_local_daemon_inner(
         control_shutdown.cancelled().await;
     });
 
-    let (probe_res, control_res) = tokio::join!(probe_srv, control_srv);
-    probe_res.log_warn_if_err("ipc.probe_serve");
-    control_res.log_warn_if_err("ipc.control_serve");
+    run_http_servers_with_bounded_shutdown(
+        async move { probe_srv.await },
+        async move { control_srv.await },
+        entry_scope.cancel.clone(),
+        http_grace,
+    )
+    .await;
     Ok(())
 }
 
@@ -2597,6 +2511,32 @@ pub async fn serve_local_daemon_with_data_plane(
 #[cfg(not(unix))]
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_local_daemon_with_remote_sync(
+    data_dir: &Path,
+    home_dir: &Path,
+    namespace: &str,
+    version: &str,
+    enable_mcp_http: bool,
+    service: Arc<dyn ApplicationService>,
+    data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
+    remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
+) -> PortResult<()> {
+    serve_local_daemon_with_options(
+        data_dir,
+        home_dir,
+        namespace,
+        version,
+        enable_mcp_http,
+        service,
+        data_plane,
+        remote_sync,
+        LocalDaemonOptions::default(),
+    )
+    .await
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_local_daemon_with_options(
     _data_dir: &Path,
     _home_dir: &Path,
     _namespace: &str,
@@ -2605,6 +2545,7 @@ pub async fn serve_local_daemon_with_remote_sync(
     _service: Arc<dyn ApplicationService>,
     _data_plane: Option<Arc<dyn lody_app::DataPlaneSyncPort>>,
     _remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
+    _options: LocalDaemonOptions,
 ) -> PortResult<()> {
     Err(PortError::new(
         PortErrorKind::Unavailable,

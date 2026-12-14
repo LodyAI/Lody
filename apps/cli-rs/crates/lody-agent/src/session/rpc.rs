@@ -8,7 +8,7 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -16,6 +16,7 @@ pub(crate) const STEER_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const JSONRPC_INVALID_REQUEST_CODE: i64 = -32600;
 pub(crate) const JSONRPC_METHOD_NOT_FOUND_CODE: i64 = -32601;
 pub(crate) const JSONRPC_INVALID_PARAMS_CODE: i64 = -32602;
+pub(crate) const JSONRPC_UNAVAILABLE_CODE: i64 = -32005;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RpcId {
@@ -113,36 +114,110 @@ pub(crate) struct HttpMcpBridgeTarget {
 
 /// Session-scoped reusable HTTP client & runtime for V2 `mcp/message` bridging.
 pub(crate) struct McpBridgeClient {
+    external_handle: Option<tokio::runtime::Handle>,
     inner: OnceLock<Result<SharedMcpHttp, String>>,
 }
 
+enum McpBridgeRuntime {
+    External(tokio::runtime::Handle),
+    Owned(tokio::runtime::Runtime),
+}
+
+/// Ensures an owned Tokio runtime falls back to non-blocking `shutdown_background()`
+/// if its blocking-pool cleanup task is dropped unexecuted during outer shutdown.
+struct BgRuntimeDrop(Option<tokio::runtime::Runtime>);
+
+impl Drop for BgRuntimeDrop {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
 struct SharedMcpHttp {
-    rt: tokio::runtime::Runtime,
-    client: reqwest::Client,
+    runtime: Option<McpBridgeRuntime>,
+    client: Option<reqwest::Client>,
+}
+
+impl Drop for SharedMcpHttp {
+    fn drop(&mut self) {
+        drop(self.client.take());
+        if let Some(McpBridgeRuntime::Owned(rt)) = self.runtime.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let mut guard = BgRuntimeDrop(Some(rt));
+                drop(handle.spawn_blocking(move || {
+                    let owned = guard.0.take();
+                    drop(owned);
+                }));
+            } else {
+                drop(rt);
+            }
+        }
+    }
 }
 
 impl McpBridgeClient {
     pub(crate) fn new() -> Self {
+        Self::with_runtime_handle(tokio::runtime::Handle::try_current().ok())
+    }
+
+    pub(crate) fn with_runtime_handle(external_handle: Option<tokio::runtime::Handle>) -> Self {
         Self {
+            external_handle,
             inner: OnceLock::new(),
         }
     }
 
     fn get_or_init(&self) -> Result<&SharedMcpHttp, String> {
         match self.inner.get_or_init(|| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("mcp bridge runtime: {e}"))?;
+            // Only reuse an external multi-thread Handle: calling Handle::block_on
+            // from a worker thread onto a current-thread runtime deadlocks if the
+            // runtime's main thread is blocked on synchronous session calls.
+            let runtime = match self
+                .external_handle
+                .as_ref()
+                .cloned()
+                .or_else(|| tokio::runtime::Handle::try_current().ok())
+            {
+                Some(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    McpBridgeRuntime::External(handle)
+                }
+                _ => {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| format!("mcp bridge runtime: {e}"))?;
+                    McpBridgeRuntime::Owned(rt)
+                }
+            };
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| format!("mcp bridge client: {e}"))?;
-            Ok(SharedMcpHttp { rt, client })
+            Ok(SharedMcpHttp {
+                runtime: Some(runtime),
+                client: Some(client),
+            })
         }) {
             Ok(shared) => Ok(shared),
             Err(err) => Err(err.clone()),
+        }
+    }
+
+    fn block_on<F: std::future::Future>(&self, runtime: &McpBridgeRuntime, fut: F) -> F::Output {
+        match runtime {
+            McpBridgeRuntime::External(handle) => {
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    tokio::task::block_in_place(|| handle.block_on(fut))
+                } else {
+                    handle.block_on(fut)
+                }
+            }
+            McpBridgeRuntime::Owned(rt) => rt.block_on(fut),
         }
     }
 
@@ -151,9 +226,15 @@ impl McpBridgeClient {
             Ok(s) => s,
             Err(msg) => {
                 return json!({
-                    "error": { "code": -32603, "message": msg }
+                    "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": msg }
                 });
             }
+        };
+        let (Some(runtime), Some(client)) = (shared.runtime.as_ref(), shared.client.as_ref())
+        else {
+            return json!({
+                "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": "mcp bridge client closed" }
+            });
         };
 
         let method = params
@@ -174,9 +255,8 @@ impl McpBridgeClient {
             "params": mcp_params,
         });
 
-        shared.rt.block_on(async {
-            let mut req = shared
-                .client
+        self.block_on(runtime, async {
+            let mut req = client
                 .post(&target.url)
                 .header("accept", "application/json, text/event-stream")
                 .header("content-type", "application/json")
@@ -198,14 +278,19 @@ impl McpBridgeClient {
                 Ok(r) => r,
                 Err(e) => {
                     return json!({
-                        "error": { "code": -32603, "message": format!("mcp bridge http error: {e}") }
+                        "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": format!("mcp bridge http error: {e}") }
                     });
                 }
             };
             if !resp.status().is_success() {
+                let code = if resp.status().is_server_error() {
+                    JSONRPC_UNAVAILABLE_CODE
+                } else {
+                    -32603
+                };
                 return json!({
                     "error": {
-                        "code": -32603,
+                        "code": code,
                         "message": format!("mcp bridge returned HTTP {}", resp.status().as_u16()),
                     }
                 });
@@ -220,7 +305,7 @@ impl McpBridgeClient {
                 Ok(t) => t,
                 Err(e) => {
                     return json!({
-                        "error": { "code": -32603, "message": format!("mcp bridge body read: {e}") }
+                        "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": format!("mcp bridge body read: {e}") }
                     });
                 }
             };
@@ -288,6 +373,7 @@ pub(crate) struct RpcChannel {
     pub next_rpc_id: AtomicU64,
     pub mcp_client: McpBridgeClient,
     pub terminal_manager: Option<Arc<AcpTerminalManager>>,
+    shutdown_completed: AtomicBool,
 }
 
 impl RpcChannel {
@@ -312,7 +398,12 @@ impl RpcChannel {
             next_rpc_id: AtomicU64::new(1),
             mcp_client: McpBridgeClient::new(),
             terminal_manager,
+            shutdown_completed: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn is_shutdown_completed(&self) -> bool {
+        self.shutdown_completed.load(Ordering::Acquire)
     }
 
     pub(crate) fn allocate_id(&self) -> u64 {
@@ -497,6 +588,9 @@ impl RpcChannel {
     }
 
     pub(crate) fn shutdown(&self) {
+        if self.shutdown_completed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let close_target = {
             let mut st = self.state.lock();
             let target = match &st.phase {
@@ -549,5 +643,71 @@ impl RpcChannel {
             execute_effects(&self.supervisor, self.sink.as_ref(), effects);
         }
         self.supervisor.notify_watchdog_stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    #[test]
+    fn mcp_bridge_client_initializes_and_drops_inside_current_thread_tokio_without_panic() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = McpBridgeClient::new();
+            let shared = client.get_or_init().expect("init owned fallback runtime");
+            assert!(matches!(shared.runtime, Some(McpBridgeRuntime::Owned(_))));
+            drop(client);
+        });
+    }
+
+    #[test]
+    fn mcp_bridge_client_reuses_external_multithread_handle_and_drops_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                drop(stream.read(&mut buf));
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":{"bridgeOk":true}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client =
+                McpBridgeClient::with_runtime_handle(Some(tokio::runtime::Handle::current()));
+            let shared = client.get_or_init().expect("reuse external handle");
+            assert!(matches!(
+                shared.runtime,
+                Some(McpBridgeRuntime::External(_))
+            ));
+            let out = client.forward(
+                &HttpMcpBridgeTarget {
+                    url: format!("http://{addr}/mcp"),
+                    bearer_token: None,
+                    headers: Vec::new(),
+                },
+                &json!({ "method": "tools/list", "requestId": 1, "params": {} }),
+            );
+            assert_eq!(out["result"]["bridgeOk"], true);
+            drop(client);
+        });
+        drop(server.join());
     }
 }

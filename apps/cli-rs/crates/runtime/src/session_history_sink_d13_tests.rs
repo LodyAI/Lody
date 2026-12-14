@@ -987,4 +987,279 @@ mod cases {
             ErrorCode::Conflict
         );
     }
+
+    #[tokio::test]
+    async fn loro_history_sink_write_failure_blocks_handled_settlement_and_surfaces_in_finalization()
+     {
+        use crate::finalize_runner::{
+            FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
+            run_finalization_pipeline,
+        };
+        use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
+        use lody_engine::LoroEngineHub;
+        use lody_kernel::{FinalizationContext, TurnOutcome, TurnTerminalReason};
+        use lody_ports::{
+            ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneSyncResult, DiffCaptureScope,
+            DiffStorePort, LoroSessionDocMutation, MachineId, PortError, PortErrorKind, PortResult,
+            SessionId, TurnDiffSummary, TurnId, VirtualClock,
+        };
+        use parking_lot::{Mutex, RwLock};
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingPushSink(AtomicUsize);
+        impl DataPlanePushSink for CountingPushSink {
+            fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+        }
+
+        struct FailingRoostDataPlane {
+            inner: Arc<LoroEngineHub>,
+            fail_doc_writes: AtomicBool,
+        }
+        impl DataPlaneSyncPort for FailingRoostDataPlane {
+            fn export_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &DataPlaneRoom,
+                from_version: Option<&str>,
+            ) -> PortResult<DataPlaneSyncResult> {
+                self.inner.export_room_delta(ws, room, from_version)
+            }
+            fn import_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &DataPlaneRoom,
+                delta: DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                self.inner.import_room_delta(ws, room, delta)
+            }
+            fn mutate_loro_session_doc(
+                &self,
+                ws: &WorkspaceId,
+                sid: &str,
+                is_roost: bool,
+                mutation: &LoroSessionDocMutation,
+            ) -> PortResult<Option<String>> {
+                if self.fail_doc_writes.load(Ordering::SeqCst) {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "injected roost storage write failure",
+                    ));
+                }
+                self.inner
+                    .mutate_loro_session_doc(ws, sid, is_roost, mutation)
+            }
+            fn roost_upsert_raw_entry(
+                &self,
+                ws: &WorkspaceId,
+                sid: &str,
+                entry: &Value,
+            ) -> PortResult<()> {
+                if self.fail_doc_writes.load(Ordering::SeqCst) {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "injected roost raw upsert failure",
+                    ));
+                }
+                self.inner.roost_upsert_raw_entry(ws, sid, entry)
+            }
+            fn update_loro_session_meta_fields(
+                &self,
+                ws: &WorkspaceId,
+                sid: &str,
+                fields: &BTreeMap<String, Value>,
+            ) -> PortResult<()> {
+                self.inner.update_loro_session_meta_fields(ws, sid, fields)
+            }
+            fn read_session_meta_fields_map(
+                &self,
+                ws: &WorkspaceId,
+                sid: &str,
+            ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+                self.inner.read_session_meta_fields_map(ws, sid)
+            }
+            fn roost_read_raw_entries(
+                &self,
+                ws: &WorkspaceId,
+                sid: &str,
+            ) -> PortResult<Vec<Value>> {
+                self.inner.roost_read_raw_entries(ws, sid)
+            }
+        }
+
+        struct NoopDiff;
+        impl DiffStorePort for NoopDiff {
+            fn capture_turn_snapshot(
+                &self,
+                _: &WorkspaceId,
+                sid: &SessionId,
+                tid: &TurnId,
+                _: &Path,
+                _: &DiffCaptureScope,
+                _: i64,
+            ) -> PortResult<TurnDiffSummary> {
+                Ok(TurnDiffSummary {
+                    session_id: sid.clone(),
+                    turn_id: tid.clone(),
+                    files: Vec::new(),
+                })
+            }
+            fn read_turn_diff(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+                _: &TurnId,
+                _: i64,
+            ) -> PortResult<Option<TurnDiffSummary>> {
+                Ok(None)
+            }
+        }
+
+        let hub = LoroEngineHub::in_memory(MachineId("m_sink_fail".to_string()));
+        let ws = WorkspaceId("ws-sink-fail".to_string());
+        let sid = "sess-sink-fail";
+        let room = format!("session-{sid}");
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &room][..], &json!(true)),
+                (&["m", &room, "machineId"][..], &json!("m_sink_fail")),
+                (&["m", &room, "historyBackend"][..], &json!("roost")),
+            ],
+        )
+        .expect("seed meta");
+        hub.roost_append_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id": "turn-fail-1",
+                "role": "user",
+                "status": "processing",
+                "items": [{ "type": "text", "text": "hi" }],
+            }),
+        )
+        .expect("seed user turn");
+        hub.roost_append_raw_entry(
+            &ws,
+            sid,
+            &json!({
+                "id": "assistant-turn-fail-1",
+                "userTurnId": "turn-fail-1",
+                "role": "assistant",
+                "finished": false,
+                "items": [],
+            }),
+        )
+        .expect("seed assistant turn");
+
+        let dp = Arc::new(FailingRoostDataPlane {
+            inner: Arc::clone(&hub),
+            fail_doc_writes: AtomicBool::new(true),
+        });
+        let push_counter = Arc::new(CountingPushSink(AtomicUsize::new(0)));
+        let roost_cb_count = Arc::new(AtomicUsize::new(0));
+        let roost_cb_flag = Arc::clone(&roost_cb_count);
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(5_000));
+        let sink = LoroHistorySink {
+            data_plane: Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>,
+            push_sink: Arc::new(RwLock::new(Some(
+                Arc::clone(&push_counter) as Arc<dyn DataPlanePushSink>
+            ))),
+            roost_mutated: Arc::new(RwLock::new(Some(Arc::new(move |_, _| {
+                roost_cb_flag.fetch_add(1, Ordering::SeqCst);
+            })))),
+            clock: Arc::clone(&clock),
+            workspace_id: ws.clone(),
+            session_id: sid.to_string(),
+            is_roost: true,
+            writer: None,
+            unconfirmed_write_error: Arc::new(Mutex::new(None)),
+        };
+
+        // Failed assistant output write must record unconfirmed error and skip false room notifications.
+        sink.append_assistant_text("turn-fail-1", "assistant-turn-fail-1", "important reply")
+            .await;
+        assert!(sink.has_unconfirmed_write_error());
+        assert!(!sink.flush().await);
+        assert_eq!(push_counter.0.load(Ordering::SeqCst), 0);
+        assert_eq!(roost_cb_count.load(Ordering::SeqCst), 0);
+
+        // Even if subsequent writes succeed, a turn with lost assistant output must NOT be marked handled.
+        dp.fail_doc_writes.store(false, Ordering::SeqCst);
+        let diff_store: Arc<dyn DiffStorePort> = Arc::new(NoopDiff);
+        let report = run_finalization_pipeline(
+            FinalizationRunnerInput {
+                workspace_id: &ws,
+                session_id: sid,
+                turn_id: "turn-fail-1",
+                assistant_id: "assistant-turn-fail-1",
+                outcome: TurnOutcome::Completed,
+                reason: &TurnTerminalReason::Completed,
+                finalization_ctx: FinalizationContext {
+                    has_visible_output: true,
+                    prompt_started: true,
+                    has_pending_permissions: false,
+                    has_native_background_work: false,
+                    has_worktree_or_project: false,
+                    is_delegated_child: false,
+                    is_encrypted_workspace: false,
+                    cancel_outcome_already_persisted: false,
+                },
+                error_text: None,
+                workdir: None,
+                diff_scope: DiffCaptureScope::UncommittedOnly,
+                diff_store: &diff_store,
+                clock: &clock,
+                sink: &sink,
+                cancel_signal: None,
+                phase_before: "settling",
+                phase_after: "idle",
+                budgets: FinalizationStageBudgets::default(),
+            },
+            FinalizationHooks::default(),
+        )
+        .await;
+        assert!(
+            report.history_persist_failed,
+            "finalization report must surface history persistence failure"
+        );
+        let entries = hub.roost_read_raw_entries(&ws, sid).expect("read entries");
+        let user_row = entries
+            .iter()
+            .find(|e| e["id"] == "turn-fail-1")
+            .expect("user row");
+        assert_ne!(
+            user_row["status"], "handled",
+            "user turn must not be marked handled when assistant reply write failed"
+        );
+        let meta = hub
+            .read_session_meta_entry(&ws, sid)
+            .expect("read meta")
+            .expect("meta exists");
+        assert_ne!(
+            meta.last_handled_user_msg_id.as_deref(),
+            Some("turn-fail-1"),
+            "meta lastHandledUserMsgId must not advance when output write failed"
+        );
+
+        // Failed record_chat_failed_notice on Roost must return false and not invoke roost_mutated.
+        dp.fail_doc_writes.store(true, Ordering::SeqCst);
+        let cb_before = roost_cb_count.load(Ordering::SeqCst);
+        let notice_ok = sink
+            .record_chat_failed_notice(
+                "turn-fail-1",
+                "assistant-turn-fail-1",
+                "notice-fail-1",
+                "chat_failed",
+                "err",
+            )
+            .await;
+        assert!(!notice_ok);
+        assert_eq!(roost_cb_count.load(Ordering::SeqCst), cb_before);
+    }
 }

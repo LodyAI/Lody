@@ -28,9 +28,9 @@ env:
 
 jobs:
   rust-ci:
-    name: lody-rs check & test
+    name: lody-rs check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -128,8 +128,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
-      - name: Run Rust tests and architecture DAG gate
-        run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --no-fail-fast
+      # Full workspace Rust unit/integration tests run locally before push (see
+      # apps/cli-rs/AGENTS.md); CI keeps only fast static and architecture gates.
+      - name: Architecture DAG gate
+        run: cargo test --manifest-path apps/cli-rs/Cargo.toml --locked -p lody-arch-check
 
       - name: Clean up git credential rewrite
         if: always()

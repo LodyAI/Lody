@@ -16,11 +16,19 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
+#[path = "roost_cas.rs"]
+mod roost_cas;
 #[path = "roost_index.rs"]
 mod roost_index;
 #[path = "roost_repair.rs"]
 mod roost_repair;
 
+#[cfg(test)]
+pub(in crate::session_loro) use roost_cas::roost_test_update_entry_with_after_read_hook;
+pub(in crate::session_loro) use roost_cas::{
+    retry_roost_locked_write, roost_promote_pending_apply_user_turn_locked,
+    roost_update_entry_by_id_locked,
+};
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{
@@ -34,7 +42,7 @@ pub(crate) struct RoostStoredEntry {
     pub(crate) entry: Value,
 }
 
-const ROOST_READ_PAGE_LIMIT: usize = 256;
+pub(super) const ROOST_READ_PAGE_LIMIT: usize = 256;
 const MAX_STREAM_ID_BYTES: usize = 512;
 const MAX_IDENTITY_TEXT_BYTES: usize = 1024;
 const MAX_SUPERSESSION_TARGETS: usize = 4096;
@@ -2105,7 +2113,7 @@ enum ConditionalTurnEdit {
 
 fn is_roost_precondition_err(err: &RepoError) -> bool {
     match err {
-        RepoError::PreconditionFailed { .. } => true,
+        RepoError::PreconditionFailed { .. } | RepoError::CursorStale(_) => true,
         RepoError::RoostError {
             kind: RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed,
             ..
@@ -2393,7 +2401,21 @@ fn append_with_projection(
     })
 }
 
-pub(super) fn roost_append_raw_entry_with_seal(
+pub(super) fn roost_append_raw_entry_with_seal_locked(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    seal: bool,
+    doc_guard: &parking_lot::MutexGuard<'_, ()>,
+) -> PortResult<RoostStoredEntry> {
+    roost_cas::retry_roost_locked_write(
+        || roost_append_raw_entry_with_seal_once(hub, workspace_id, session_id, entry, seal),
+        doc_guard,
+    )
+}
+
+fn roost_append_raw_entry_with_seal_once(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
@@ -2446,6 +2468,36 @@ pub(super) fn roost_append_raw_entry_with_seal(
     )
 }
 
+pub(super) fn roost_append_raw_entry_with_seal(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    seal: bool,
+) -> PortResult<RoostStoredEntry> {
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let doc_guard = doc_lock.lock();
+    roost_append_raw_entry_with_seal_locked(hub, workspace_id, session_id, entry, seal, &doc_guard)
+}
+
+pub(super) fn roost_append_raw_entry_locked(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    doc_guard: &parking_lot::MutexGuard<'_, ()>,
+) -> PortResult<()> {
+    let _stored = roost_append_raw_entry_with_seal_locked(
+        hub,
+        workspace_id,
+        session_id,
+        entry,
+        false,
+        doc_guard,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn roost_append_raw_entry(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -2456,7 +2508,55 @@ pub(crate) fn roost_append_raw_entry(
     Ok(())
 }
 
-pub(crate) fn roost_upsert_raw_entry_with_seal(
+#[cfg(test)]
+pub(super) fn roost_seed_raw_entries_batch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entries: &[Value],
+) -> PortResult<()> {
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
+    let seed = hub.roost_writer_seed_b64().to_string();
+    for chunk in entries.chunks(512) {
+        let mut writes = Vec::with_capacity(chunk.len());
+        for entry in chunk {
+            let business_id = entry_business_id(entry).ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "roost_seed_raw_entries_batch requires entry id",
+                )
+            })?;
+            let envelope = build_lody_message_envelope(business_id, "primary", entry);
+            let key_b64 = lody_message_binding_key_b64("message", business_id, "primary");
+            let content_json = serde_json::to_string(&envelope)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            writes.push(RoostBatchWrite::CreateOnce {
+                key_b64,
+                parents: Vec::new(),
+                content_json,
+            });
+        }
+        execute_batch(hub, workspace_id, &room, &seed, writes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn roost_upsert_raw_entry_with_seal_locked(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    seal: bool,
+    doc_guard: &parking_lot::MutexGuard<'_, ()>,
+) -> PortResult<RoostStoredEntry> {
+    roost_cas::retry_roost_locked_write(
+        || roost_upsert_raw_entry_with_seal_once(hub, workspace_id, session_id, entry, seal),
+        doc_guard,
+    )
+}
+
+fn roost_upsert_raw_entry_with_seal_once(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
@@ -2686,6 +2786,36 @@ pub(crate) fn roost_upsert_raw_entry_with_seal(
     })
 }
 
+pub(crate) fn roost_upsert_raw_entry_with_seal(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    seal: bool,
+) -> PortResult<RoostStoredEntry> {
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let doc_guard = doc_lock.lock();
+    roost_upsert_raw_entry_with_seal_locked(hub, workspace_id, session_id, entry, seal, &doc_guard)
+}
+
+pub(super) fn roost_upsert_raw_entry_locked(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entry: &Value,
+    doc_guard: &parking_lot::MutexGuard<'_, ()>,
+) -> PortResult<()> {
+    let _stored = roost_upsert_raw_entry_with_seal_locked(
+        hub,
+        workspace_id,
+        session_id,
+        entry,
+        false,
+        doc_guard,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn roost_upsert_raw_entry(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
@@ -2702,8 +2832,10 @@ pub(crate) fn roost_replace_raw_entries(
     session_id: &str,
     entries: &[Value],
 ) -> PortResult<()> {
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let doc_guard = doc_lock.lock();
     for entry in entries {
-        roost_upsert_raw_entry(hub, workspace_id, session_id, entry)?;
+        roost_upsert_raw_entry_locked(hub, workspace_id, session_id, entry, &doc_guard)?;
     }
     Ok(())
 }

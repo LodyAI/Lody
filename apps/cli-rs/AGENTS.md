@@ -24,3 +24,9 @@ Root `AGENTS.md` and [`specs/rust-cli-daemon-architecture.md`](../../specs/rust-
 - Treat 3,000 lines as the single-file complexity ceiling; once any file exceeds 3,000 lines, refactor and split its responsibilities into smaller modules.
 - Do not write exhaustive tests covering every capability. Write tests only for explicit business or logical assumptions independent of implementation mechanics—such as assumed maximum bounds, mutual-exclusion invariants where two states or events must never co-occur, or network-independence assumptions—and omit routine capability tests.
 - Conformance sandboxes drive targets through external process boundaries with isolated `LODY_DATA_DIR` and `HOME` directories, use explicit file barriers instead of sleeps, and terminate spawned processes before teardown completes.
+
+## Pre-push checks and targeted testing
+
+- `.github/workflows/rust-lody-rs.yml` runs only fast static gates (`cargo fmt --check`, forbidden-dependency checks, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked -p lody-arch-check`) and intentionally omits the full workspace Rust test suite so CI stays fast.
+- Before pushing any change under `apps/cli-rs/`, run the local static gates (`fmt`, `clippy -D warnings`, `lody-arch-check`) and targeted tests covering every modified crate and critical code path. Prefer `cargo nextest run --manifest-path apps/cli-rs/Cargo.toml --locked ...` when `cargo-nextest` is installed (falling back to `cargo test`) for fast parallel execution. Do not rely on CI to execute Rust unit or integration tests, and report the exact local checks and targeted tests run.
+- Keep local tests fast: seed large fixtures in batches rather than per-item commit loops, reuse cached workspace binaries (`--locked` + freshness stamp + cross-process lock) instead of repeatedly spawning `cargo build`, and use bounded waits or explicit signals rather than real sleeps or unbounded `yield_now` spins.

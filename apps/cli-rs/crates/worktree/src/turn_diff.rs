@@ -1898,6 +1898,48 @@ impl DiffStorePort for LocalTurnDiffStore {
         }
     }
 
+    fn read_turn_diff_by_session_id(
+        &self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        now_ms: i64,
+    ) -> PortResult<Option<TurnDiffSummary>> {
+        let cached_stores: Vec<Arc<SqliteTurnDiffStore>> =
+            self.stores.lock().values().cloned().collect();
+        for store in cached_stores {
+            let files = store.list_turn_files(&session_id.0, &turn_id.0, now_ms)?;
+            if !files.is_empty() {
+                return Ok(Some(TurnDiffSummary {
+                    session_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    files,
+                }));
+            }
+        }
+        let root = self.data_dir.join("code-collab-v2");
+        let Ok(entries) = fs::read_dir(root) else {
+            return Ok(None);
+        };
+        let mut db_paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path().join("diff-store.sqlite3"))
+            .filter(|p| p.is_file())
+            .collect();
+        db_paths.sort();
+        for db_path in db_paths {
+            let store = SqliteTurnDiffStore::open(TurnDiffStoreConfig::new(db_path))?;
+            let files = store.list_turn_files(&session_id.0, &turn_id.0, now_ms)?;
+            if !files.is_empty() {
+                return Ok(Some(TurnDiffSummary {
+                    session_id: session_id.clone(),
+                    turn_id: turn_id.clone(),
+                    files,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn erase_workspace_diffs(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         drop(self.stores.lock().remove(&workspace_id.0));
         let dir = self

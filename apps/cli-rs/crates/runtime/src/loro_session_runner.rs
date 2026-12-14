@@ -243,6 +243,7 @@ impl LoroSessionRunner {
             session_id: session_id.to_string(),
             is_roost,
             writer: None,
+            unconfirmed_write_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -2673,40 +2674,59 @@ impl LoroSessionRunner {
         };
 
         let settled_error_text = error_text.clone();
-        drop(
-            run_finalization_pipeline(
-                FinalizationRunnerInput {
-                    workspace_id,
-                    session_id,
-                    turn_id,
-                    assistant_id,
-                    outcome,
-                    reason: &reason,
-                    finalization_ctx,
-                    error_text,
-                    workdir,
-                    diff_scope: DiffCaptureScopeFallback::default_scope(),
-                    diff_store: &self.deps.diff_store,
-                    clock: &self.deps.clock,
-                    sink: sink_ref,
-                    cancel_signal: Some(&turn_cancel),
-                    phase_before: "settling",
-                    phase_after: "idle",
-                    budgets,
-                },
-                hooks,
-            )
-            .await,
-        );
-        self.emit_settling_outcome(
-            workspace_id,
-            session_id,
-            turn_id,
-            assistant_id,
-            outcome,
-            settled_error_text,
-            slot,
-        );
+        let report = run_finalization_pipeline(
+            FinalizationRunnerInput {
+                workspace_id,
+                session_id,
+                turn_id,
+                assistant_id,
+                outcome,
+                reason: &reason,
+                finalization_ctx,
+                error_text,
+                workdir,
+                diff_scope: DiffCaptureScopeFallback::default_scope(),
+                diff_store: &self.deps.diff_store,
+                clock: &self.deps.clock,
+                sink: sink_ref,
+                cancel_signal: Some(&turn_cancel),
+                phase_before: "settling",
+                phase_after: "idle",
+                budgets,
+            },
+            hooks,
+        )
+        .await;
+        if report.history_persist_failed {
+            let persist_err = sink.unconfirmed_write_error().unwrap_or_else(|| {
+                "history persistence failed during turn finalization".to_string()
+            });
+            lody_telemetry::tracing::error!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id,
+                turn_id = %turn_id,
+                error = %persist_err,
+                "loro_session_runner: history persistence failed; withholding handled turn settlement"
+            );
+            let turn_ids = take_settled_turn_ids(slot, turn_id);
+            self.emit_turn_settlement(LoroTurnSettlement::failed(
+                workspace_id,
+                session_id,
+                turn_ids,
+                assistant_id,
+                persist_err,
+            ));
+        } else {
+            self.emit_settling_outcome(
+                workspace_id,
+                session_id,
+                turn_id,
+                assistant_id,
+                outcome,
+                settled_error_text,
+                slot,
+            );
+        }
         notify_supervisor_wake(&self.supervisor_wake, workspace_id);
     }
 

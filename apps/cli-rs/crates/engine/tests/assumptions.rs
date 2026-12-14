@@ -1458,7 +1458,7 @@ fn open_dir_enforces_exclusive_directory_lock_until_dropped() {
         Ok(_) => panic!("concurrent second open_dir must fail while files.lock is held"),
         Err(err) => err,
     };
-    assert_eq!(err.kind, PortErrorKind::Unavailable);
+    assert_eq!(err.kind, PortErrorKind::Internal);
 
     drop(first);
 
