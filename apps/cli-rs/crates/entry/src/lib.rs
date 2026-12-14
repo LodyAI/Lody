@@ -939,7 +939,7 @@ pub fn execute_offline_oneshot(
             let resp = service.query(
                 &caller,
                 AppQuery::GetTurnDiff {
-                    workspace_id: WorkspaceId("local".to_string()),
+                    workspace_id: WorkspaceId("*".to_string()),
                     session_id: SessionId(session_id),
                     turn_id: TurnId(turn_id),
                 },
@@ -951,7 +951,7 @@ pub fn execute_offline_oneshot(
             drop(service.execute(
                 &caller,
                 AppCommand::ArchiveSession {
-                    workspace_id: WorkspaceId("local".to_string()),
+                    workspace_id: WorkspaceId("*".to_string()),
                     session_id: SessionId(session_id.clone()),
                 },
             )?);

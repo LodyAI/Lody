@@ -337,6 +337,10 @@ pub trait InboxStorePort: Send + Sync {
     fn list_active_operations(&self) -> PortResult<Vec<crate::operations::StoredOperationRecord>> {
         Ok(Vec::new())
     }
+    /// Looks up the owning workspace for `session_id` if recorded in the inbox store.
+    fn find_session_workspace(&self, _session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {
+        Ok(None)
+    }
     fn erase_workspace_inbox(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }
@@ -399,6 +403,20 @@ pub trait DiffStorePort: Send + Sync {
         turn_id: &TurnId,
         now_ms: i64,
     ) -> PortResult<Option<TurnDiffSummary>>;
+    /// Reads a turn diff by globally unique `session_id` when the caller has no workspace hint.
+    fn read_turn_diff_by_session_id(
+        &self,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        now_ms: i64,
+    ) -> PortResult<Option<TurnDiffSummary>> {
+        self.read_turn_diff(
+            &WorkspaceId("local".to_string()),
+            session_id,
+            turn_id,
+            now_ms,
+        )
+    }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }

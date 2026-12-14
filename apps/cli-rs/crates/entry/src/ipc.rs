@@ -553,6 +553,16 @@ async fn handle_daemon_shutdown(
     Ok(Json(lody_wire::DaemonShutdownResponse { ok: true }))
 }
 
+fn optional_workspace_id(payload: &Value) -> WorkspaceId {
+    payload
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| WorkspaceId(s.to_string()))
+        .unwrap_or_else(|| WorkspaceId("*".to_string()))
+}
+
 async fn handle_session_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -803,12 +813,7 @@ async fn handle_session_control(
             }
         }
         "session/archive" => {
-            let archive_ws = payload
-                .get("workspaceId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| WorkspaceId(s.to_string()))
-                .unwrap_or_else(|| WorkspaceId("*".to_string()));
+            let archive_ws = optional_workspace_id(&payload);
             let cmd = AppCommand::ArchiveSession {
                 workspace_id: archive_ws,
                 session_id,
@@ -835,8 +840,9 @@ async fn handle_session_control(
             session_control_ok(&headers, &[val])
         }
         "session/history" => {
+            let history_ws = optional_workspace_id(&payload);
             let q = AppQuery::GetSessionHistory {
-                workspace_id: WorkspaceId("*".to_string()),
+                workspace_id: history_ws,
                 session_id,
             };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
@@ -1438,6 +1444,7 @@ async fn handle_session_control(
             }
         }
         "session/turn_diff" => {
+            let diff_ws = optional_workspace_id(&payload);
             let turn_id = TurnId(
                 payload
                     .get("turnId")
@@ -1446,7 +1453,7 @@ async fn handle_session_control(
                     .to_string(),
             );
             let q = AppQuery::GetTurnDiff {
-                workspace_id,
+                workspace_id: diff_ws,
                 session_id,
                 turn_id,
             };

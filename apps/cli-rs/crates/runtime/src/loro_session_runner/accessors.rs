@@ -52,6 +52,34 @@ impl LoroSessionRunner {
         self.known_workspaces.lock().iter().cloned().collect()
     }
 
+    pub(crate) fn find_session_workspace(&self, session_id: &str) -> Option<WorkspaceId> {
+        {
+            let slots = self.slots.lock();
+            for (ws, sid) in slots.keys() {
+                if sid == session_id && !ws.trim().is_empty() && ws != "*" {
+                    return Some(WorkspaceId(ws.clone()));
+                }
+            }
+        }
+        {
+            let pending = self.rpc_pending_turns.lock();
+            for (ws, sid) in pending.keys() {
+                if sid == session_id && !ws.trim().is_empty() && ws != "*" {
+                    return Some(WorkspaceId(ws.clone()));
+                }
+            }
+        }
+        {
+            let recovered = self.startup_recovered_sessions.lock();
+            for (ws, sid, _) in recovered.iter() {
+                if sid == session_id && !ws.trim().is_empty() && ws != "*" {
+                    return Some(WorkspaceId(ws.clone()));
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn is_session_archived(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
         self.slots
             .lock()
