@@ -1090,6 +1090,58 @@ fn ts_pause_rejects_stale_or_syncing_doc_and_publishes_atomic_pause_across_resta
             .unwrap()
             .enabled
     );
+
+    // An edit on a canonical TS Schedule is only a pending proposal against the current
+    // revision: it is owner-only, idempotent per request, and never rewrites the Schedule.
+    let before_edit = repo.get_schedule(&ws, "sched_pause_1").unwrap().unwrap();
+    let patch = lody_ports::ScheduleEditPatch {
+        title: Some("Renamed by proposal".to_string()),
+        prompt_text: None,
+        rule: None,
+    };
+    let foreign = repo
+        .propose_schedule_edit(
+            &ws,
+            &session_a,
+            &other_user,
+            "sched_pause_1",
+            "req_edit_1",
+            &patch,
+        )
+        .unwrap_err();
+    assert_eq!(foreign.kind, PortErrorKind::Forbidden);
+    let proposal = repo
+        .propose_schedule_edit(
+            &ws,
+            &session_a,
+            &owner,
+            "sched_pause_1",
+            "req_edit_1",
+            &patch,
+        )
+        .unwrap();
+    assert_eq!(proposal.status, "pending_confirmation");
+    assert_eq!(proposal.schedule_id.as_deref(), Some("sched_pause_1"));
+    assert_eq!(proposal.base_revision, Some(before_edit.content_revision));
+    let replayed = repo
+        .propose_schedule_edit(
+            &ws,
+            &session_a,
+            &owner,
+            "sched_pause_1",
+            "req_edit_1",
+            &lody_ports::ScheduleEditPatch {
+                title: Some("Different retry title".to_string()),
+                prompt_text: None,
+                rule: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(replayed, proposal);
+    assert_eq!(
+        repo.get_schedule(&ws, "sched_pause_1").unwrap().unwrap(),
+        before_edit
+    );
     assert!(
         !data_dir.join("schedules.sqlite").exists(),
         "test must not create or trigger schedule execution ledger"
