@@ -29,13 +29,39 @@ fn project_control_err_json(kind: &str, err: &PortError) -> Json<Value> {
     }))
 }
 
-fn invalid_request_json(kind: &str, message: &str) -> Json<Value> {
-    Json(json!({
-        "ok": false,
-        "type": kind,
-        "error": "invalid_request",
-        "message": message,
-    }))
+type ProjectControlError = (StatusCode, Json<Value>);
+
+fn invalid_request_error(kind: &str, message: &str) -> ProjectControlError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "ok": false,
+            "type": kind,
+            "error": "invalid_request",
+            "message": message,
+        })),
+    )
+}
+
+fn internal_error(message: impl Into<String>) -> ProjectControlError {
+    #[derive(serde::Serialize)]
+    struct InternalErr<'a> {
+        ok: bool,
+        error: &'static str,
+        message: &'a str,
+    }
+    let msg = message.into();
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(
+            serde_json::to_value(InternalErr {
+                ok: false,
+                error: "execution_failed",
+                message: &msg,
+            })
+            .unwrap_or(Value::Null),
+        ),
+    )
 }
 
 fn project_workspace_selector(payload: &Value) -> PortResult<Option<WorkspaceId>> {
@@ -227,16 +253,29 @@ pub(crate) async fn handle_project_control(
 async fn handle_project_control_inner(
     st: Arc<ServerState>,
     payload: Value,
-) -> Result<Json<Value>, (StatusCode, String)> {
+) -> Result<Json<Value>, ProjectControlError> {
+    if !payload.is_object() {
+        return Err(invalid_request_error(
+            "local-project/add",
+            "request body must be a JSON object",
+        ));
+    }
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: None,
     };
-    let kind = payload
+    let Some(kind) = payload
         .get("type")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Err(invalid_request_error(
+            "local-project/add",
+            "type is required",
+        ));
+    };
     if let Some(req_machine_id) = payload
         .get("machineId")
         .and_then(Value::as_str)
@@ -258,7 +297,8 @@ async fn handle_project_control_inner(
             let root_str = payload
                 .get("rootPath")
                 .and_then(Value::as_str)
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "missing rootPath".to_string()))?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| invalid_request_error("local-project/add", "rootPath is required"))?
                 .to_string();
             let root_path = PathBuf::from(&root_str);
             let name = root_path
@@ -279,7 +319,7 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             let resp = match resp {
                 Ok(resp) => resp,
                 Err(err) => return Ok(project_control_err_json("local-project/add", &err)),
@@ -296,10 +336,7 @@ async fn handle_project_control_inner(
                     }
                 })))
             } else {
-                Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                ))
+                Err(internal_error("unexpected response"))
             }
         }
         "local-project/prepare-add" => {
@@ -308,7 +345,7 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "local-project/prepare-add",
                     "rootPath is required",
                 ));
@@ -323,27 +360,18 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectAddPrepared(prep)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/prepare-add",
                     "result": prep,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/prepare-add", &err)),
             }
         }
         "local-project/delete" => {
-            let (workspace_id, _) =
-                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
-                {
-                    Ok(scope) => scope,
-                    Err(err) => return Ok(project_control_err_json("local-project/delete", &err)),
-                };
             let Some(project_id_str) = payload
                 .get("localProjectId")
                 .and_then(Value::as_str)
@@ -351,11 +379,17 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "local-project/delete",
                     "localProjectId is required",
                 ));
             };
+            let (workspace_id, _) =
+                match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
+                {
+                    Ok(scope) => scope,
+                    Err(err) => return Ok(project_control_err_json("local-project/delete", &err)),
+                };
             let ws_out = workspace_id.0.clone();
             let pid_for_cleanup = project_id_str.clone();
             // The setup directory is machine-local and may still be used in
@@ -370,7 +404,7 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectDeleted(rec)) => {
                     if cleanup_local_setup {
@@ -387,14 +421,23 @@ async fn handle_project_control_inner(
                         }
                     })))
                 }
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/delete", &err)),
             }
         }
         "local-project/removal-preflight" => {
+            let Some(project_id_str) = payload
+                .get("localProjectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                return Err(invalid_request_error(
+                    "local-project/removal-preflight",
+                    "localProjectId is required",
+                ));
+            };
             let (workspace_id, _) =
                 match resolve_project_catalog(Arc::clone(&service), caller.clone(), &payload).await
                 {
@@ -406,35 +449,20 @@ async fn handle_project_control_inner(
                         ));
                     }
                 };
-            let Some(project_id_str) = payload
-                .get("localProjectId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-            else {
-                return Ok(invalid_request_json(
-                    "local-project/removal-preflight",
-                    "localProjectId is required",
-                ));
-            };
             let q = AppQuery::PreflightProjectRemoval {
                 workspace_id,
                 local_project_id: LocalProjectId(project_id_str),
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectRemovalPreflight(preflight)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/removal-preflight",
                     "result": preflight,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json(
                     "local-project/removal-preflight",
                     &err,
@@ -454,7 +482,7 @@ async fn handle_project_control_inner(
                 .filter(|s| is_safe_project_id_segment(s))
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     &kind,
                     "valid localProjectId is required",
                 ));
@@ -464,7 +492,7 @@ async fn handle_project_control_inner(
                 read_worktree_script_config(&data_dir, &project_id_str, phase)
             })
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| internal_error(e.to_string()))?;
             match res {
                 Ok(cfg) => Ok(Json(json!({
                     "ok": true,
@@ -487,16 +515,16 @@ async fn handle_project_control_inner(
                 .filter(|s| is_safe_project_id_segment(s))
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     &kind,
                     "valid localProjectId is required",
                 ));
             };
             let Some(config) = payload.get("config").cloned() else {
-                return Ok(invalid_request_json(&kind, "config is required"));
+                return Err(invalid_request_error(&kind, "config is required"));
             };
             if !is_valid_worktree_script_config(&config) {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     &kind,
                     "config does not match worktree script schema",
                 ));
@@ -507,7 +535,7 @@ async fn handle_project_control_inner(
                 write_worktree_script_config(&data_dir, &project_id_str, phase, &config_to_write)
             })
             .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .map_err(|e| internal_error(e.to_string()))?;
             match res {
                 Ok(()) => Ok(Json(json!({
                     "ok": true,
@@ -522,17 +550,14 @@ async fn handle_project_control_inner(
             let q = AppQuery::ListBrowseRoots { home_dir };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::BrowseRootsListed(info)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/list-roots",
                     "result": info,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list-roots", &err)),
             }
         }
@@ -576,29 +601,34 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::LocalDirectoryBrowsed(page)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/browse-dir",
                     "result": page,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/browse-dir", &err)),
             }
         }
         "local-project/create-directory" => {
-            let Some(parent_str) = payload.get("parentPath").and_then(Value::as_str) else {
-                return Ok(invalid_request_json(
+            let Some(parent_str) = payload
+                .get("parentPath")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err(invalid_request_error(
                     "local-project/create-directory",
                     "parentPath is required",
                 ));
             };
-            let Some(name_str) = payload.get("name").and_then(Value::as_str) else {
-                return Ok(invalid_request_json(
+            let Some(name_str) = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            else {
+                return Err(invalid_request_error(
                     "local-project/create-directory",
                     "name is required",
                 ));
@@ -609,17 +639,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::LocalDirectoryCreated { path }) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/create-directory",
                     "result": { "path": path },
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json(
                     "local-project/create-directory",
                     &err,
@@ -652,7 +679,7 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectBranchesListed(page)) => {
                     let result = if page.git {
@@ -666,10 +693,7 @@ async fn handle_project_control_inner(
                         "result": result,
                     })))
                 }
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json(
                     "local-project/list-branches",
                     &err,
@@ -697,17 +721,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectFilesSearched(res)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/search-files",
                     "result": res,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/search-files", &err)),
             }
         }
@@ -726,17 +747,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectFilesListed(res)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/list-files",
                     "result": res,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list-files", &err)),
             }
         }
@@ -744,22 +762,22 @@ async fn handle_project_control_inner(
             let root_path = payload
                 .get("rootPath")
                 .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
                 .map(PathBuf::from)
-                .ok_or_else(|| (StatusCode::BAD_REQUEST, "rootPath is required".to_string()))?;
+                .ok_or_else(|| {
+                    invalid_request_error("local-project/scan", "rootPath is required")
+                })?;
             let q = AppQuery::ScanProjectFiles { root_path };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectFilesScanned { index }) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/scan",
                     "result": index,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/scan", &err)),
             }
         }
@@ -784,17 +802,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectDirectoryListed(page)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/list-dir",
                     "result": page,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list-dir", &err)),
             }
         }
@@ -806,7 +821,7 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "local-project/read-file",
                     "relativePath is required",
                 ));
@@ -825,17 +840,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectFileRead { file }) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/read-file",
                     "result": file,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/read-file", &err)),
             }
         }
@@ -847,7 +859,7 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "local-project/checkout-branch",
                     "branchName is required",
                 ));
@@ -860,17 +872,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.execute(&caller, cmd))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectBranchCheckedOut(out)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/checkout-branch",
                     "result": out,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json(
                     "local-project/checkout-branch",
                     &err,
@@ -880,16 +889,21 @@ async fn handle_project_control_inner(
         "local-project/list-skills" => {
             let (workspace_id, local_project_id, root_path) = extract_project_scope(&payload);
             let Some(skill_dirs_arr) = payload.get("skillDirs").and_then(Value::as_array) else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "local-project/list-skills",
                     "skillDirs is required",
                 ));
             };
-            let skill_dirs: Vec<String> = skill_dirs_arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
+            let mut skill_dirs = Vec::with_capacity(skill_dirs_arr.len());
+            for item in skill_dirs_arr {
+                let Some(dir) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(invalid_request_error(
+                        "local-project/list-skills",
+                        "skillDirs entries must be non-empty strings",
+                    ));
+                };
+                skill_dirs.push(dir.to_string());
+            }
             let known_fingerprint = payload
                 .get("knownFingerprint")
                 .and_then(Value::as_str)
@@ -904,17 +918,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectSkillsListed(listing)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/list-skills",
                     "result": listing,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list-skills", &err)),
             }
         }
@@ -931,17 +942,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectSkillsListed(listing)) => Ok(Json(json!({
                     "ok": true,
                     "type": "local-project/list-global-skills",
                     "result": listing,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json(
                     "local-project/list-global-skills",
                     &err,
@@ -963,7 +971,7 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "worktree/list-files",
                     "repoKey is required",
                 ));
@@ -973,7 +981,7 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "worktree/list-files",
                     "sessionId is required",
                 ));
@@ -991,17 +999,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectFilesListed(res)) => Ok(Json(json!({
                     "ok": true,
                     "type": "worktree/list-files",
                     "result": res,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("worktree/list-files", &err)),
             }
         }
@@ -1020,7 +1025,7 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "worktree/read-file",
                     "repoKey is required",
                 ));
@@ -1030,7 +1035,7 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "worktree/read-file",
                     "sessionId is required",
                 ));
@@ -1041,7 +1046,7 @@ async fn handle_project_control_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned)
             else {
-                return Ok(invalid_request_json(
+                return Err(invalid_request_error(
                     "worktree/read-file",
                     "relativePath is required",
                 ));
@@ -1060,17 +1065,14 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectFileRead { file }) => Ok(Json(json!({
                     "ok": true,
                     "type": "worktree/read-file",
                     "result": file,
                 }))),
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("worktree/read-file", &err)),
             }
         }
@@ -1083,7 +1085,7 @@ async fn handle_project_control_inner(
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectGitSummary(summary)) => {
                     let result = if summary.git {
@@ -1112,14 +1114,11 @@ async fn handle_project_control_inner(
                         "result": result,
                     })))
                 }
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/git-state", &err)),
             }
         }
-        "local-project/list" | "project/list" | "" => {
+        "local-project/list" | "project/list" => {
             let requested = match project_workspace_selector(&payload) {
                 Ok(scope) => scope,
                 Err(err) => return Ok(project_control_err_json("local-project/list", &err)),
@@ -1127,7 +1126,7 @@ async fn handle_project_control_inner(
             let q = AppQuery::ListProjectCatalog { requested };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                .map_err(|e| internal_error(e.to_string()))?;
             match resp {
                 Ok(AppResponse::ProjectCatalogListed { workspaces }) => {
                     let groups: Vec<_> =
@@ -1138,14 +1137,11 @@ async fn handle_project_control_inner(
                         "result": { "workspaces": groups }
                     })))
                 }
-                Ok(_) => Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "unexpected response".to_string(),
-                )),
+                Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list", &err)),
             }
         }
-        other => Ok(invalid_request_json(
+        other => Err(invalid_request_error(
             other,
             &format!("Unsupported project-control request type '{other}'"),
         )),

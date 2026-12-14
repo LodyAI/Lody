@@ -28,6 +28,7 @@ mod preview_ipc;
 mod project_ipc;
 pub mod runner;
 mod session_call_tool;
+pub mod session_cli;
 mod socket_paths;
 mod startup_workspaces;
 pub mod terminal;
@@ -84,7 +85,7 @@ pub use terminal::{
 #[derive(Debug, Parser)]
 #[command(name = "lody", disable_version_flag = true)]
 struct CliRoot {
-    #[arg(short = 'V', long = "version")]
+    #[arg(short = 'V', short_alias = 'v', long = "version")]
     version: bool,
     #[command(subcommand)]
     command: Option<CliCommand>,
@@ -93,7 +94,10 @@ struct CliRoot {
 #[derive(Debug, Subcommand)]
 enum CliCommand {
     Version,
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
     Start {
         #[arg(long)]
         debug: bool,
@@ -148,7 +152,10 @@ enum DaemonSubcommand {
     },
     Runner,
     Stop,
-    Status,
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -186,6 +193,12 @@ enum ProjectSubcommand {
 
 #[derive(Debug, Subcommand)]
 enum SessionSubcommand {
+    List(session_cli::SessionListArgs),
+    Create(session_cli::SessionCreateArgs),
+    Chat(session_cli::SessionChatArgs),
+    Status(session_cli::SessionStatusArgs),
+    #[command(visible_alias = "cancel")]
+    Stop(session_cli::SessionStopArgs),
     History {
         session_id: String,
         #[arg(long)]
@@ -220,8 +233,12 @@ pub enum DispatchPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneShotAction {
+    Help {
+        text: String,
+    },
     Pair(pair_cli::PairArgs),
     Status,
+    StatusJson,
     McpStdio,
     MachineRestoreId {
         machine_id: String,
@@ -254,6 +271,11 @@ pub enum OneShotAction {
         session_id: String,
         json: bool,
     },
+    SessionList(Box<session_cli::SessionListArgs>),
+    SessionCreate(Box<session_cli::SessionCreateArgs>),
+    SessionChat(Box<session_cli::SessionChatArgs>),
+    SessionStatus(session_cli::SessionStatusArgs),
+    SessionStop(session_cli::SessionStopArgs),
 }
 
 pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
@@ -261,30 +283,50 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
     full.push("lody".to_string());
     full.extend(args.iter().cloned());
 
-    let parsed = CliRoot::try_parse_from(full).map_err(|err| {
-        let mut command = args
-            .iter()
-            .map(String::as_str)
-            .skip_while(|arg| matches!(*arg, "-V" | "--version"));
-        let is_pair = match command.next() {
-            Some("pair") => true,
-            Some("machine") => command.next() == Some("pair"),
-            _ => false,
-        };
-        let has_offer = args
-            .iter()
-            .any(|arg| arg == "--offer" || arg.starts_with("--offer="));
-        if (is_pair || has_offer) && err.kind() != clap::error::ErrorKind::DisplayHelp {
-            return pair_cli::invalid_offer_input();
+    let parsed = match CliRoot::try_parse_from(full) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if err.kind() == clap::error::ErrorKind::DisplayHelp {
+                return Ok(DispatchPlan::OneShot(OneShotAction::Help {
+                    text: err.to_string().trim_end_matches('\n').to_string(),
+                }));
+            }
+            if err.kind() == clap::error::ErrorKind::DisplayVersion {
+                return Ok(DispatchPlan::PrintVersion);
+            }
+            let mut command = args
+                .iter()
+                .map(String::as_str)
+                .skip_while(|arg| matches!(*arg, "-v" | "-V" | "--version"));
+            let is_pair = match command.next() {
+                Some("pair") => true,
+                Some("machine") => command.next() == Some("pair"),
+                _ => false,
+            };
+            let has_offer = args
+                .iter()
+                .any(|arg| arg == "--offer" || arg.starts_with("--offer="));
+            if is_pair || has_offer {
+                return Err(pair_cli::invalid_offer_input());
+            }
+            return Err(PortError::from_source(
+                PortErrorKind::InvalidInput,
+                err.to_string(),
+                err,
+            ));
         }
-        PortError::from_source(PortErrorKind::InvalidInput, err.to_string(), err)
-    })?;
+    };
     if parsed.version {
         return Ok(DispatchPlan::PrintVersion);
     }
 
     match parsed.command {
-        None | Some(CliCommand::Status) => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
+        None => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
+        Some(CliCommand::Status { json }) => Ok(DispatchPlan::OneShot(if json {
+            OneShotAction::StatusJson
+        } else {
+            OneShotAction::Status
+        })),
         Some(CliCommand::Start {
             exit_on_stdin_eof, ..
         }) => Ok(DispatchPlan::RunDaemonForeground { exit_on_stdin_eof }),
@@ -300,9 +342,12 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
             ) => Ok(DispatchPlan::RunDaemonForeground { exit_on_stdin_eof }),
             Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),
-            Some(DaemonSubcommand::Status) | None => {
-                Ok(DispatchPlan::OneShot(OneShotAction::Status))
-            }
+            Some(DaemonSubcommand::Status { json }) => Ok(DispatchPlan::OneShot(if json {
+                OneShotAction::StatusJson
+            } else {
+                OneShotAction::Status
+            })),
+            None => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
         },
         Some(CliCommand::Pair(args)) => Ok(DispatchPlan::OneShot(OneShotAction::Pair(args))),
         Some(CliCommand::Machine { action }) => match action {
@@ -338,6 +383,34 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
             }
         },
         Some(CliCommand::Session { action }) => match action {
+            SessionSubcommand::List(list_args) => {
+                session_cli::validate_list_args(&list_args)?;
+                Ok(DispatchPlan::OneShot(OneShotAction::SessionList(Box::new(
+                    list_args,
+                ))))
+            }
+            SessionSubcommand::Create(create_args) => {
+                session_cli::validate_create_args(&create_args)?;
+                Ok(DispatchPlan::OneShot(OneShotAction::SessionCreate(
+                    Box::new(create_args),
+                )))
+            }
+            SessionSubcommand::Chat(chat_args) => {
+                session_cli::validate_chat_args(&chat_args)?;
+                Ok(DispatchPlan::OneShot(OneShotAction::SessionChat(Box::new(
+                    chat_args,
+                ))))
+            }
+            SessionSubcommand::Status(status_args) => {
+                session_cli::validate_status_args(&status_args)?;
+                Ok(DispatchPlan::OneShot(OneShotAction::SessionStatus(
+                    status_args,
+                )))
+            }
+            SessionSubcommand::Stop(stop_args) => {
+                session_cli::validate_stop_args(&stop_args)?;
+                Ok(DispatchPlan::OneShot(OneShotAction::SessionStop(stop_args)))
+            }
             SessionSubcommand::History {
                 session_id,
                 offline,
@@ -615,6 +688,7 @@ fn unix_http_status_checked(res: std::io::Result<(u16, String)>) -> PortResult<S
     match res {
         Ok((status, body)) if (200..300).contains(&status) => Ok(body),
         Ok((401, body)) => Err(PortError::new(PortErrorKind::Unauthorized, body)),
+        Ok((400, body)) => Err(PortError::new(PortErrorKind::InvalidInput, body)),
         Ok((_, body)) => Err(PortError::new(PortErrorKind::Internal, body)),
         Err(e) => Err(PortError::from_source(
             PortErrorKind::Unavailable,
@@ -629,6 +703,9 @@ fn ipc_json_err(err: serde_json::Error) -> PortError {
 }
 
 fn daemon_control_port_err(code: Option<&str>, message: &str) -> PortError {
+    if code == Some("invalid_request") {
+        return PortError::new(PortErrorKind::InvalidInput, message);
+    }
     let parsed = code
         .and_then(|raw| serde_json::from_value::<ErrorCode>(Value::String(raw.to_string())).ok());
     match parsed {
@@ -638,19 +715,21 @@ fn daemon_control_port_err(code: Option<&str>, message: &str) -> PortError {
 }
 
 fn project_control_cli(control: &Path, token: Option<&str>, payload: Value) -> PortResult<String> {
-    let body = unix_http_status_checked(send_unix_http(
-        control,
-        "POST",
-        "/project-control",
-        token,
-        Some(&payload),
-    ))?;
-    let reply: Value = serde_json::from_str(&body).map_err(ipc_json_err)?;
-    if reply["ok"] != true {
+    let (status, body) = send_unix_http(control, "POST", "/project-control", token, Some(&payload))
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, e.to_string(), e))?;
+    if status == 401 {
+        return Err(PortError::new(PortErrorKind::Unauthorized, body));
+    }
+    if let Ok(reply) = serde_json::from_str::<Value>(&body)
+        && reply["ok"] != true
+    {
         let message = reply["message"]
             .as_str()
             .unwrap_or("Project request failed");
         return Err(daemon_control_port_err(reply["error"].as_str(), message));
+    }
+    if !(200..300).contains(&status) {
+        return Err(PortError::new(PortErrorKind::Internal, body));
     }
     Ok(body)
 }
@@ -700,10 +779,73 @@ pub(crate) fn resolve_project_workspace(
     }
 }
 
+fn format_live_status_json(meta: &ipc::DaemonRunMetadata) -> PortResult<String> {
+    let health_body = unix_http_status_checked(send_unix_http(
+        Path::new(&meta.socket_path),
+        "GET",
+        "/healthz",
+        meta.token.as_deref(),
+        None,
+    ))?;
+    let mut obj = serde_json::from_str::<serde_json::Map<String, Value>>(&health_body)
+        .map_err(ipc_json_err)?;
+    obj.insert("running".to_string(), Value::Bool(true));
+    if let Ok(state_body) = unix_http_status_checked(send_unix_http(
+        Path::new(&meta.socket_path),
+        "GET",
+        "/state",
+        meta.token.as_deref(),
+        None,
+    )) && let Ok(state_val) = serde_json::from_str::<Value>(&state_body)
+    {
+        for key in [
+            "phase",
+            "startupStage",
+            "userId",
+            "mountedWorkspaces",
+            "issues",
+        ] {
+            if let Some(val) = state_val.get(key) {
+                obj.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+    serde_json::to_string_pretty(&Value::Object(obj)).map_err(ipc_json_err)
+}
+
+fn format_offline_status_json(view: &lody_app::DaemonStatusView) -> PortResult<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OfflineStatus<'a> {
+        ok: bool,
+        running: bool,
+        machine_id: &'a str,
+        connected: bool,
+        active_profile_id: &'a lody_app::ProfileId,
+        server_origin: &'a Option<String>,
+        storage_lease_mode: lody_app::StorageLeaseMode,
+        capabilities: &'a lody_app::CapabilitySet,
+    }
+    serde_json::to_string_pretty(&OfflineStatus {
+        ok: true,
+        running: false,
+        machine_id: &view.machine_id.0,
+        connected: view.connected,
+        active_profile_id: &view.active_profile_id,
+        server_origin: &view.server_origin,
+        storage_lease_mode: view.storage_lease_mode,
+        capabilities: &view.capabilities,
+    })
+    .map_err(ipc_json_err)
+}
+
 pub fn try_execute_via_live_daemon(
     data_dir: &Path,
     action: &OneShotAction,
 ) -> Option<PortResult<String>> {
+    if let OneShotAction::Help { text } = action {
+        return Some(Ok(text.clone()));
+    }
     if matches!(
         action,
         OneShotAction::MachineRestoreId { .. } | OneShotAction::Pair(_)
@@ -720,6 +862,7 @@ pub fn try_execute_via_live_daemon(
             let res = send_unix_http(Path::new(&meta.socket_path), "GET", "/healthz", tok, None);
             Some(unix_http_status_checked(res))
         }
+        OneShotAction::StatusJson => Some(format_live_status_json(&meta)),
         OneShotAction::ProjectAdd {
             path, workspace, ..
         } => Some(project_control_cli(
@@ -799,6 +942,11 @@ pub fn try_execute_via_live_daemon(
             );
             Some(unix_http_body(res).and_then(|body| extract_first_ndjson_response(&body)))
         }
+        OneShotAction::SessionList(args) => Some(session_cli::execute_live_list(&meta, args)),
+        OneShotAction::SessionCreate(args) => Some(session_cli::execute_live_create(&meta, args)),
+        OneShotAction::SessionChat(args) => Some(session_cli::execute_live_chat(&meta, args)),
+        OneShotAction::SessionStatus(args) => Some(session_cli::execute_live_status(&meta, args)),
+        OneShotAction::SessionStop(args) => Some(session_cli::execute_live_stop(&meta, args)),
         _ => None,
     }
 }
@@ -859,10 +1007,22 @@ pub fn execute_offline_oneshot(
         account_id: None,
     };
     match action {
+        OneShotAction::Help { text } => Ok(text),
         OneShotAction::Pair(args) => args.execute(service),
         OneShotAction::Status | OneShotAction::McpStdio => {
             let resp = service.query(&caller, AppQuery::DaemonStatus)?;
             Ok(format!("{resp:?}"))
+        }
+        OneShotAction::StatusJson => {
+            let resp = service.query(&caller, AppQuery::DaemonStatus)?;
+            if let AppResponse::DaemonStatus(view) = resp {
+                format_offline_status_json(&view)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "unexpected daemon status response",
+                ))
+            }
         }
         OneShotAction::MachineRestoreId { machine_id, json } => {
             let resp = service.execute(
@@ -990,6 +1150,15 @@ pub fn execute_offline_oneshot(
             }))
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
         }
+        OneShotAction::SessionList(args) => {
+            session_cli::execute_offline_list(service, &caller, &args)
+        }
+        OneShotAction::SessionStatus(args) => {
+            session_cli::execute_offline_status(service, &caller, &args)
+        }
+        OneShotAction::SessionCreate(_) => Err(session_cli::daemon_required_error("create")),
+        OneShotAction::SessionChat(_) => Err(session_cli::daemon_required_error("chat")),
+        OneShotAction::SessionStop(_) => Err(session_cli::daemon_required_error("stop")),
     }
 }
 
@@ -1004,5 +1173,105 @@ mod child_env_blocklist_tests {
         from_env.sort_unstable();
         from_ports.sort_unstable();
         assert_eq!(from_env, from_ports);
+    }
+
+    #[test]
+    fn parse_cli_args_handles_help_version_status_and_session_subcommands() {
+        use super::{DispatchPlan, OneShotAction, parse_cli_args, try_execute_via_live_daemon};
+        use lody_app::PortErrorKind;
+        let to_vec = |slice: &[&str]| slice.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        for help_args in [
+            &["--help"][..],
+            &["-h"][..],
+            &["login", "--help"][..],
+            &["session", "--help"][..],
+            &["session", "create", "--help"][..],
+            &["pair", "--offer", "tok-secret", "--help"][..],
+        ] {
+            let plan = parse_cli_args(&to_vec(help_args)).expect("help should not error");
+            let DispatchPlan::OneShot(ref action @ OneShotAction::Help { ref text }) = plan else {
+                panic!("expected OneShotAction::Help for {help_args:?}, got {plan:?}");
+            };
+            assert!(text.contains("Usage:"), "missing Usage in {text}");
+            assert!(!text.contains("tok-secret"));
+            let out = try_execute_via_live_daemon(std::path::Path::new("/nonexistent"), action)
+                .expect("help should execute without daemon or runtime")
+                .expect("help should succeed");
+            assert_eq!(out, *text);
+        }
+
+        for ver_args in [
+            &["--version"][..],
+            &["-V"][..],
+            &["-v"][..],
+            &["version"][..],
+        ] {
+            assert_eq!(
+                parse_cli_args(&to_vec(ver_args)).unwrap(),
+                DispatchPlan::PrintVersion
+            );
+        }
+
+        let bad = parse_cli_args(&to_vec(&["--definitely-invalid-flag"])).unwrap_err();
+        assert_eq!(bad.kind, PortErrorKind::InvalidInput);
+
+        assert_eq!(
+            parse_cli_args(&to_vec(&["status"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::Status)
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["status", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::StatusJson)
+        );
+        assert_eq!(
+            parse_cli_args(&to_vec(&["daemon", "status", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::StatusJson)
+        );
+
+        assert!(matches!(
+            parse_cli_args(&to_vec(&["session", "list", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::SessionList(_))
+        ));
+        assert!(matches!(
+            parse_cli_args(&to_vec(&["session", "create", "--json", "hello"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::SessionCreate(_))
+        ));
+        assert!(matches!(
+            parse_cli_args(&to_vec(&["session", "chat", "s1", "hello", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::SessionChat(_))
+        ));
+        assert!(matches!(
+            parse_cli_args(&to_vec(&["session", "status", "s1", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::SessionStatus(_))
+        ));
+        assert!(matches!(
+            parse_cli_args(&to_vec(&["session", "stop", "s1", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::SessionStop(_))
+        ));
+        assert!(matches!(
+            parse_cli_args(&to_vec(&["session", "cancel", "s1", "--json"])).unwrap(),
+            DispatchPlan::OneShot(OneShotAction::SessionStop(_))
+        ));
+
+        let conflicting =
+            parse_cli_args(&to_vec(&["session", "list", "--archived", "--all"])).unwrap_err();
+        assert_eq!(conflicting.kind, PortErrorKind::InvalidInput);
+
+        let zero_limit = parse_cli_args(&to_vec(&["session", "list", "--limit", "0"])).unwrap_err();
+        assert_eq!(zero_limit.kind, PortErrorKind::InvalidInput);
+
+        let missing_prompt = parse_cli_args(&to_vec(&["session", "create"])).unwrap_err();
+        assert_eq!(missing_prompt.kind, PortErrorKind::InvalidInput);
+
+        let bad_mcp = parse_cli_args(&to_vec(&[
+            "session",
+            "create",
+            "--mcp-server-ids",
+            "not-json",
+            "hi",
+        ]))
+        .unwrap_err();
+        assert_eq!(bad_mcp.kind, PortErrorKind::InvalidInput);
     }
 }
