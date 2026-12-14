@@ -532,14 +532,6 @@ pub fn discover_cloud_catalog_blocking(
     Ok(discover_cloud_catalog_with_e2ee_blocking(cfg, None)?.bootstrap)
 }
 
-pub(crate) fn discover_cloud_catalog_blocking_for_data_dir(
-    cfg: &CloudSessionConfig,
-    data_dir: &Path,
-    machine_id: &str,
-) -> PortResult<RemoteCatalogBootstrap> {
-    Ok(discover_cloud_catalog_with_e2ee_blocking(cfg, Some((data_dir, machine_id)))?.bootstrap)
-}
-
 pub(crate) fn build_convex_rpc_url(base_url: &str, kind: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
     let kind = kind.trim_start_matches('/');

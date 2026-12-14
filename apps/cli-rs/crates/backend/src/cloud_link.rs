@@ -108,6 +108,22 @@ impl WorkspaceStreamMode {
     }
 }
 
+/// Streams target identity for `lody-ec` LSCE v2 payload protection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum E2eeStreamsTarget {
+    Meta,
+    Doc { doc_id: String },
+    Flock { flock_doc_id: String },
+    Roost { session_id: String },
+}
+
+/// LSCE v2 payload frame kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E2eeStreamsPayloadKind {
+    UpdateBatch,
+    Snapshot,
+}
+
 /// Coordinates E2EE bucket routing, `e2eeContent:contentStreamsToken` minting, and mount-state pull/write gating
 /// for [`crate::cloud_bridge::CloudSyncBridge`] and [`crate::roost_transport::RoostTransportCoordinator`].
 #[async_trait::async_trait]
@@ -128,10 +144,49 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
         workspace_id: &str,
     ) -> PortResult<LoroStreamsAuthToken>;
 
+    /// Seals one or more plaintext CRDT/Roost items into an LSCE v2 `update_batch` envelope.
+    fn seal_streams_payload(
+        &self,
+        _workspace_id: &str,
+        _target: &E2eeStreamsTarget,
+        _items: &[Vec<u8>],
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::capability_unavailable(
+            "e2ee stream payload sealing is not configured",
+        ))
+    }
+
+    /// Opens an inbound LSCE v2 `lody-ec` envelope (refusing plaintext payloads fail-closed).
+    fn open_streams_payload(
+        &self,
+        _workspace_id: &str,
+        _target: &E2eeStreamsTarget,
+        _kind: E2eeStreamsPayloadKind,
+        _snapshot_offset: Option<&str>,
+        _wire: &[u8],
+    ) -> PortResult<Vec<Vec<u8>>> {
+        Err(PortError::capability_unavailable(
+            "e2ee stream payload opening is not configured",
+        ))
+    }
+
     /// Optional reactive watch notified whenever any workspace's mount state or pull gate changes.
     fn subscribe_state_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         None
     }
+
+    /// Returns all currently unlocked E2EE workspace IDs so CloudCoordinator mounts their streams.
+    fn list_unlocked_e2ee_workspace_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Returns true if an E2EE workspace has reached terminal `Removed` / wiped state.
+    fn is_e2ee_workspace_removed(&self, _workspace_id: &str) -> bool {
+        false
+    }
+
+    /// Records workspace IDs rejected by catalog discovery due to `binding.json` downgrade conflicts.
+    fn record_catalog_downgrade_conflicts(&self, _workspace_ids: &[String]) {}
 }
 
 /// Single-flight authentication cell shared across all streams for one workspace.

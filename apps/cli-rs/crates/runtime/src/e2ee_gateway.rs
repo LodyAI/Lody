@@ -125,6 +125,31 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         scope: &MachineSharingScope,
         revision: u64,
     ) -> PortResult<MachineSharingV4>;
+
+    /// Returns the controller's latest authenticated server wall-clock epoch ms, if observed.
+    fn authenticated_wall_clock_ms(&self) -> Option<u64> {
+        None
+    }
+}
+
+struct EffectiveGatewayClock<'a> {
+    inner: &'a dyn ClockPort,
+    server_ms: Option<u64>,
+}
+
+impl ClockPort for EffectiveGatewayClock<'_> {
+    fn now_epoch_ms(&self) -> lody_ports::EpochMs {
+        let local = self.inner.now_epoch_ms().as_u64();
+        lody_ports::EpochMs(local.max(self.server_ms.unwrap_or(0)))
+    }
+
+    fn now_monotonic_ms(&self) -> lody_ports::MonotonicMs {
+        self.inner.now_monotonic_ms()
+    }
+
+    fn now_iso_utc(&self) -> String {
+        self.inner.now_iso_utc()
+    }
 }
 
 /// Fail-closed default [`E2eeWorkspaceTrustPort`] when no E2EE trust store is wired.
@@ -619,10 +644,15 @@ impl E2eeRemoteRpcGateway {
             E2eeFeatureTarget::Machine => None,
         };
 
+        let effective_clock = EffectiveGatewayClock {
+            inner: self.clock.as_ref(),
+            server_ms: trust.authenticated_wall_clock_ms(),
+        };
+
         let cached_decision = {
             let host = self.machine_sharing.lock();
             host.authorize_from_cache(
-                self.clock.as_ref(),
+                &effective_clock,
                 &ms_scope,
                 &device.membership_id,
                 local_project_id.as_ref(),
@@ -640,7 +670,7 @@ impl E2eeRemoteRpcGateway {
             } => {
                 let fence = {
                     let host = self.machine_sharing.lock();
-                    host.begin_read(self.clock.as_ref())?
+                    host.begin_read(&effective_clock)?
                 };
                 let reply = trust.read_machine_sharing_head(&ms_scope).await?;
                 let plan = {
@@ -708,7 +738,7 @@ impl E2eeRemoteRpcGateway {
                     {
                         let mut host = self.machine_sharing.lock();
                         host.commit_verified_read(
-                            self.clock.as_ref(),
+                            &effective_clock,
                             fence,
                             &head,
                             original,
@@ -718,7 +748,7 @@ impl E2eeRemoteRpcGateway {
                 }
                 let host = self.machine_sharing.lock();
                 host.authorize_from_cache(
-                    self.clock.as_ref(),
+                    &effective_clock,
                     &ms_scope,
                     &device.membership_id,
                     local_project_id.as_ref(),
@@ -1068,10 +1098,62 @@ impl E2eeRemoteRpcGateway {
         &self,
         request: RemoteE2eeRpcEnvelope,
     ) -> PortResult<Value> {
-        let _auth = self.authorize_request_async(&request).await?;
-        let trust = Arc::clone(&self.trust.read());
+        let authorized = self.authorize_request_async(&request).await?;
+        self.execute_authorized_async(&authorized, request).await
+    }
 
-        if request.method.starts_with("sorbet/") {
+    /// Executes an already-authorized remote E2EE RPC, enforcing shared-member
+    /// derivation quota before business side effects.
+    pub async fn execute_authorized_async(
+        &self,
+        authorized: &AuthorizedRemoteE2eeRequest,
+        request: RemoteE2eeRpcEnvelope,
+    ) -> PortResult<Value> {
+        let trust = Arc::clone(&self.trust.read());
+        let trust_state = trust
+            .workspace_trust(&request.workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unauthorized,
+                    "e2ee_workspace_unavailable: no verified ledger is admitted",
+                )
+            })?;
+
+        let reservation = if !authorized.caller_is_owner
+            && authorized.policy.lane == E2eeRpcLane::Write
+            && let Some(quota) = self.member_derivation_quota()
+            && let Some(requester) = authorized.principal.effective_user_id()
+        {
+            let session_id = match &authorized.target {
+                E2eeFeatureTarget::Session { session_id }
+                | E2eeFeatureTarget::SessionRead { session_id } => session_id.clone(),
+                E2eeFeatureTarget::Project { local_project_id } => local_project_id.clone(),
+                E2eeFeatureTarget::Machine => "machine".to_string(),
+            };
+            let turn_id = request
+                .params
+                .get("rootTurnId")
+                .or_else(|| request.params.get("turnId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&session_id)
+                .to_string();
+            let root = HumanExecutionRoot {
+                workspace_id: request.workspace_id.clone(),
+                genesis: trust_state.genesis,
+                session_id,
+                turn_id,
+                requester: requester.clone(),
+                target_machine_id: self.machine_id.clone(),
+                owner: false,
+            };
+            quota.reserve(&root, &request.request_id, &self.machine_id)?
+        } else {
+            None
+        };
+
+        let result: PortResult<Value> = if request.method.starts_with("sorbet/") {
             // Decision 1A Step 3: unseal rpc-secret v2 payloads into Zeroizing memory plaintext.
             let unsealed = unseal_sorbet_rpc_secrets(
                 &request.workspace_id,
@@ -1084,7 +1166,7 @@ impl E2eeRemoteRpcGateway {
 
             // Decision 1A Step 4: construct config_id-free SorbetControlCommand and call SorbetControlPort.
             let sorbet = self.sorbet_control();
-            return execute_sorbet_control_command(
+            execute_sorbet_control_command(
                 sorbet,
                 &self.store_mirror_sink,
                 &request.workspace_id,
@@ -1092,25 +1174,54 @@ impl E2eeRemoteRpcGateway {
                 &request.params,
                 unsealed,
             )
-            .await;
-        }
+            .await
+        } else {
+            match request.method.as_str() {
+                "machine/ping" => Ok(json!({
+                    "type": "machine/ping_response",
+                    "machineId": self.machine_id.0,
+                    "requestId": request.request_id,
+                    "ok": true,
+                })),
+                "machine/status" => Ok(json!({
+                    "type": "machine/status_response",
+                    "machineId": self.machine_id.0,
+                    "ok": true,
+                })),
+                "session/live-status"
+                | "session/cancel"
+                | "session/steer"
+                | "session/fork"
+                | "session/generate-title"
+                | "plugin/control" => {
+                    let session_id = request
+                        .params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    Ok(json!({
+                        "type": format!("{}_response", request.method),
+                        "workspaceId": request.workspace_id.0,
+                        "machineId": self.machine_id.0,
+                        "sessionId": session_id,
+                        "requestId": request.request_id,
+                        "ok": true,
+                    }))
+                }
+                other => Err(PortError::capability_unavailable(&format!(
+                    "e2eeRpc:{other}"
+                ))),
+            }
+        };
 
-        match request.method.as_str() {
-            "machine/ping" => Ok(json!({
-                "type": "machine/ping_response",
-                "machineId": self.machine_id.0,
-                "requestId": request.request_id,
-                "ok": true,
-            })),
-            "machine/status" => Ok(json!({
-                "type": "machine/status_response",
-                "machineId": self.machine_id.0,
-                "ok": true,
-            })),
-            other => Err(PortError::capability_unavailable(&format!(
-                "e2eeRpc:{other}"
-            ))),
+        if result.is_err()
+            && let Some(ref res) = reservation
+            && let Some(quota) = self.member_derivation_quota()
+            && let Err(release_err) = quota.release(res)
+        {
+            lody_telemetry::tracing::warn!(error = %release_err, "failed to release e2ee derivation quota reservation");
         }
+        result
     }
 }
 

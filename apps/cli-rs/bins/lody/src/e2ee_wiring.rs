@@ -42,8 +42,8 @@ use lody_telemetry::ResultObserveExt as _;
 use lody_telemetry::serde_json::{self, Value, json};
 use loro_e2ee::NamespaceKeyringState;
 use loro_e2ee::loro_e2ee_core::content::{
-    CONTENT_NONCE_BYTES, ContentError, ContentErrorKind, ContentPurpose, open_content_v1,
-    parse_p384_signing_key, seal_content_v1_with_nonce,
+    CONTENT_NONCE_BYTES, ContentError, ContentErrorKind, ContentPurpose, derive_content_key_v1,
+    open_content_v1, parse_p384_signing_key, seal_content_v1_with_nonce,
 };
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
@@ -105,6 +105,9 @@ impl WiredE2eeBundle {
         cfg.auth_token = auth_token;
         cfg.keyring_bridge = Arc::clone(&keyring_bridge) as Arc<dyn E2eeKeyringBridgePort>;
         cfg.wipe_fence = wipe_fence;
+        if host_env.e2ee_dev_custody {
+            cfg.e2ee_wiping_barrier_file = host_env.e2ee_wiping_barrier_file.clone();
+        }
 
         let controller = Arc::new(E2eeMachineLifecycleController::new(cfg)?);
         let trust_adapter = Arc::new(ControllerLedgerTrustAdapter::new(Arc::clone(&controller)));
@@ -130,8 +133,9 @@ impl WiredE2eeBundle {
             provenance,
         ));
 
-        let local_control: Arc<dyn LocalE2eeControlPort> =
-            Arc::new(ControllerLocalControlAdapter::new(Arc::clone(&controller)));
+        let local_control: Arc<dyn LocalE2eeControlPort> = Arc::new(
+            ControllerLocalControlAdapter::new(Arc::clone(&controller), Arc::clone(&clock)),
+        );
 
         Ok(Self {
             controller,
@@ -200,13 +204,41 @@ impl WiredE2eeBundle {
             clock: Arc::clone(&self.clock),
         });
         let controller = Arc::clone(&self.controller);
+        let sync_controller = Arc::clone(&self.controller);
+        let sync_shutdown = shutdown.clone();
         let machine_id = self.machine_id.clone();
 
         Ok(tokio::spawn(async move {
+            let sync_handle = tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(1500));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        () = sync_shutdown.cancelled() => break,
+                        _ = interval.tick() => {
+                            let ws_ids = sync_controller.list_managed_workspace_ids();
+                            for ws_id in ws_ids {
+                                if sync_shutdown.is_cancelled() {
+                                    break;
+                                }
+                                let state = sync_controller.mount_state(&ws_id);
+                                if !state.is_fail_closed()
+                                    && let Err(sync_err) = sync_controller.sync_workspace_e2ee(&ws_id).await
+                                {
+                                    lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %sync_err, "e2ee periodic workspace sync failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            });
             run_streams_supervisor(
                 controller, transport, handler, machine_id, live_mode, shutdown,
             )
             .await;
+            if let Err(join_err) = sync_handle.await {
+                lody_telemetry::tracing::debug!(error = %join_err, "e2ee workspace sync supervisor join failed");
+            }
         }))
     }
 }
@@ -794,15 +826,23 @@ impl MachineSharingReadPort for ControllerLedgerTrustAdapter {
             .read_machine_sharing_version(scope, revision)
             .await
     }
+
+    fn authenticated_wall_clock_ms(&self) -> Option<u64> {
+        self.controller.authenticated_server_time_ms()
+    }
 }
 
 pub struct ControllerLocalControlAdapter {
     controller: Arc<E2eeMachineLifecycleController>,
+    clock: Arc<dyn lody_ports::ClockPort>,
 }
 
 impl ControllerLocalControlAdapter {
-    pub fn new(controller: Arc<E2eeMachineLifecycleController>) -> Self {
-        Self { controller }
+    pub fn new(
+        controller: Arc<E2eeMachineLifecycleController>,
+        clock: Arc<dyn lody_ports::ClockPort>,
+    ) -> Self {
+        Self { controller, clock }
     }
 }
 
@@ -830,6 +870,95 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
 
     fn e2ee_doctor_summary(&self) -> Value {
         self.controller.doctor_summary()
+    }
+
+    fn is_workspace_encrypted(&self, workspace_id: &str) -> bool {
+        matches!(
+            self.controller.workspace_stream_mode(workspace_id),
+            lody_backend::WorkspaceStreamMode::Encrypted
+        )
+    }
+
+    fn upload_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        kind: &str,
+        file_path: &std::path::Path,
+        file_name: &str,
+        mime_type: &str,
+    ) -> PortResult<Value> {
+        let controller = Arc::clone(&self.controller);
+        let ws = workspace_id.to_string();
+        let sid = session_id.to_string();
+        let path_owned = file_path.to_path_buf();
+        let name_owned = file_name.to_string();
+        let mime_owned = mime_type.to_string();
+        let att_kind = match kind {
+            "image" => lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image,
+            _ => lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::File,
+        };
+        let clock = Arc::clone(&self.clock);
+        block_on_controller_fut(async move {
+            let (manifest, sha256, size_bytes) = controller
+                .upload_encrypted_attachment_file(
+                    &ws,
+                    &sid,
+                    att_kind,
+                    &path_owned,
+                    &name_owned,
+                    &mime_owned,
+                )
+                .await?;
+            let file_id = manifest
+                .parts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| manifest.resource_id.clone());
+            let uploaded_at = clock.now_epoch_ms().as_u64();
+            Ok(json!({
+                "type": if att_kind == lody_core::e2ee::encrypted_attachment::EncryptedAttachmentKind::Image { "image" } else { "file" },
+                "fileId": file_id,
+                "fileName": manifest.file_name,
+                "mimeType": manifest.mime_type,
+                "sizeBytes": size_bytes,
+                "sha256": sha256,
+                "textPreview": false,
+                "transport": "e2ee",
+                "uploadedAt": uploaded_at,
+                "encryption": manifest,
+            }))
+        })
+    }
+
+    fn download_encrypted_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        manifest: &Value,
+        dest_path: &std::path::Path,
+    ) -> PortResult<Value> {
+        let parsed: lody_core::e2ee::encrypted_attachment::EncryptedAttachmentManifest =
+            serde_json::from_value(manifest.clone()).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("invalid encrypted attachment manifest: {err}"),
+                )
+            })?;
+        let controller = Arc::clone(&self.controller);
+        let ws = workspace_id.to_string();
+        let sid = session_id.to_string();
+        let dest = dest_path.to_path_buf();
+        block_on_controller_fut(async move {
+            let (size_bytes, sha256) = controller
+                .download_encrypted_attachment_file(&ws, &sid, &parsed, &dest)
+                .await?;
+            Ok(json!({
+                "sizeBytes": size_bytes,
+                "sha256": sha256,
+                "path": dest.to_string_lossy(),
+            }))
+        })
     }
 }
 
@@ -921,7 +1050,7 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
         let resource = rpc_resource_id(&inbound.machine_id);
         let controller = &self.controller;
         let ws_id_str = inbound.workspace_id.as_str();
-        let (plaintext, meta) = open_content_v1(
+        let opened = open_content_v1(
             &raw_frame,
             &genesis,
             &resource,
@@ -945,24 +1074,51 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                 })
             },
             |epoch| {
-                controller
+                let epoch_key = controller
                     .workspace_epoch_key(ws_id_str, epoch)
                     .map_err(|_| ContentError {
-                        kind: ContentErrorKind::CryptoAuthFailed,
+                        kind: ContentErrorKind::UnknownKey,
                         message: "epoch key lookup failed".to_string(),
                     })?
                     .ok_or_else(|| ContentError {
-                        kind: ContentErrorKind::CryptoAuthFailed,
+                        kind: ContentErrorKind::UnknownKey,
                         message: "missing workspace epoch key".to_string(),
-                    })
+                    })?;
+                derive_content_key_v1(
+                    &epoch_key,
+                    &genesis,
+                    epoch,
+                    &resource,
+                    ContentPurpose::RpcRequest,
+                )
             },
-        )
-        .map_err(|err| {
-            PortError::new(
-                PortErrorKind::Unauthorized,
-                format!("e2ee_rpc_open_failed: {err}"),
-            )
-        })?;
+        );
+        let (plaintext, meta) = match opened {
+            Ok(pair) => pair,
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ContentErrorKind::CryptoAuthFailed
+                        | ContentErrorKind::Protocol
+                        | ContentErrorKind::PolicyMismatch
+                        | ContentErrorKind::Unsupported
+                ) =>
+            {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %inbound.workspace_id,
+                    request_id = %inbound.envelope.id,
+                    error = %err,
+                    "discarding malformed or tampered e2ee rpc request frame"
+                );
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(PortError::new(
+                    PortErrorKind::Unauthorized,
+                    format!("e2ee_rpc_open_failed: {err}"),
+                ));
+            }
+        };
 
         let req_body = decode_rpc_request_body(&plaintext)?;
         if hex::encode(req_body.request_id) != inbound.envelope.id {
@@ -1004,6 +1160,10 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
         let ws_seal = inbound.workspace_id.clone();
 
         let local_now_ms = self.clock.now_epoch_ms().as_u64();
+        if let Some(auth_ms) = inbound.authenticated_now_ms {
+            self.controller
+                .observe_authenticated_server_time_ms(auth_ms);
+        }
         let sealed_response = self
             .runtime
             .e2ee_gateway()
@@ -1013,13 +1173,16 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                 journal_request,
                 local_now_ms,
                 inbound.authenticated_now_ms,
-                move |_authorized, req_env| async move {
+                move |authorized, req_env| async move {
                     let exec_res = if req_env.method == "machine/prepare-rpc-secret" {
                         controller_exec
                             .prepare_rpc_secret(&req_env.workspace_id.0)
                             .map(|pk| json!({ "publicKey": pk }))
                     } else {
-                        runtime_exec.execute_remote_e2ee_rpc_async(req_env).await
+                        runtime_exec
+                            .e2ee_gateway()
+                            .execute_authorized_async(&authorized, req_env)
+                            .await
                     };
 
                     let (kind, payload_val) = match exec_res {
@@ -1042,7 +1205,7 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                         0,
                         &payload_bytes,
                     )?;
-                    let seal_key = controller_exec
+                    let epoch_key = controller_exec
                         .workspace_epoch_key(&ws_seal, active_epoch)?
                         .ok_or_else(|| {
                             PortError::new(
@@ -1050,6 +1213,19 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                                 "missing workspace seal epoch key",
                             )
                         })?;
+                    let seal_key = derive_content_key_v1(
+                        &epoch_key,
+                        &genesis,
+                        active_epoch,
+                        &resource_seal,
+                        ContentPurpose::RpcResponse,
+                    )
+                    .map_err(|err| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            format!("derive rpc response key failed: {err}"),
+                        )
+                    })?;
                     let scalar =
                         controller_exec
                             .p384_private_scalar(&ws_seal)?

@@ -441,6 +441,20 @@ impl E2eeMachineBackend {
         &self.convex_base_url
     }
 
+    /// Queries `{convex_base_url}/api/time` for authenticated server time in epoch milliseconds.
+    pub async fn fetch_server_time_ms(&self) -> Option<u64> {
+        let url = build_convex_rpc_url(&self.convex_base_url, "time");
+        let resp = self.http.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let val: Value = resp.json().await.ok()?;
+        val.get("serverTimeMs")
+            .or_else(|| val.get("now"))
+            .or_else(|| val.get("timestamp"))
+            .and_then(Value::as_u64)
+    }
+
     /// Resolves the default attachment HTTP base URL from `blob_service_url`,
     /// `streams_sync_url`, or `control_api_url`.
     #[must_use]

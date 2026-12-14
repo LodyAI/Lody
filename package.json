@@ -25,6 +25,7 @@
     "test:coverage": "pnpm -r --filter \"!{**/acp-extension-*}\" run test:coverage",
     "dev:e2ee-local": "node --no-use-env-proxy --import ./apps/electron/scripts/node-test-ts-resolve.mjs ./apps/cli-rs/parity-e2e/dev-e2ee-local.mts",
     "e2e:e2ee-rust-headless": "node --no-use-env-proxy --import ./apps/electron/scripts/node-test-ts-resolve.mjs ./apps/cli-rs/parity-e2e/dev-e2ee-local.mts --headless",
+    "e2e:e2ee-track-a": "node --no-use-env-proxy --import ./apps/electron/scripts/node-test-ts-resolve.mjs ./apps/cli-rs/parity-e2e/run-e2ee-e2e.mts",
     "e2e:build": "pnpm --dir apps/electron build:e2e",
     "e2e:build:full": "pnpm --dir apps/electron build",
     "e2e:check": "pnpm --filter @lody/e2e check",

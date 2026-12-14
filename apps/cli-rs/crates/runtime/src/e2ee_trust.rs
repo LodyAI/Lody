@@ -102,6 +102,11 @@ pub trait MachineSharingReadPort: Send + Sync {
         scope: &MachineSharingScope,
         revision: u64,
     ) -> PortResult<MachineSharingV4>;
+
+    /// Returns the controller's latest authenticated server wall-clock epoch ms, if observed.
+    fn authenticated_wall_clock_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Live production implementation of [`E2eeWorkspaceTrustPort`].
@@ -367,6 +372,12 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         let version = reader.read_machine_sharing_version(scope, revision).await?;
         self.validate_sharing_scope(scope)?;
         Ok(version)
+    }
+
+    fn authenticated_wall_clock_ms(&self) -> Option<u64> {
+        self.sharing_reader()
+            .ok()
+            .and_then(|reader| reader.authenticated_wall_clock_ms())
     }
 }
 

@@ -191,6 +191,13 @@ export async function startFakeE2eeCloud(options: {
   };
   const failures: { pattern: string | RegExp; status: number }[] = [];
   const modifications: (string | RegExp)[] = [];
+  const holds: {
+    pattern: string | RegExp;
+    remainingMatches: number;
+    onHit: () => void;
+    gate: Promise<void>;
+    release: () => void;
+  }[] = [];
   const revoked = new Set<string>();
   const signedRevocations = new Set<string>();
   const credentialHashes = new Map<string, string>();
@@ -483,6 +490,67 @@ export async function startFakeE2eeCloud(options: {
         }
         if (url.pathname === '/__audit/violations' && req.method === 'GET')
           return json(200, audit.getViolations());
+        if (url.pathname === '/__control/upgrade-record' && req.method === 'POST') {
+          const input = JSON.parse(body.toString('utf8')) as {
+            workspaceId: string;
+            recordHex: string;
+          };
+          if (input.workspaceId !== workspaceId)
+            return json(404, { code: 'e2ee_workspace_missing' });
+          upgradeRecord = Buffer.from(raw(input.recordHex));
+          for (const socket of controlSockets) socket.destroy();
+          return json(200, { ok: true });
+        }
+        if (url.pathname === '/__control/revoke-record' && req.method === 'POST') {
+          const input = JSON.parse(body.toString('utf8')) as {
+            workspaceId: string;
+            deviceId: string;
+            recordHex: string;
+          };
+          if (input.workspaceId !== workspaceId)
+            return json(404, { code: 'e2ee_workspace_missing' });
+          const record = Buffer.from(raw(input.recordHex));
+          if (upgradeRecord) return json(409, { code: 'e2ee_conflict' });
+          const { body: decoded } = Result.getOrThrow(decodeRecord(record));
+          if (decoded.type !== 'ordinary') return json(400, { code: 'e2ee_invalid_record' });
+          const { operation } = decoded;
+          if (
+            (operation.type !== 'revokeCloudMachineAndPublishEpoch' &&
+              operation.type !== 'revokeDeviceAndPublishEpoch' &&
+              operation.type !== 'revokeDevice') ||
+            hex(operation.target.toBytes()) !== input.deviceId
+          )
+            return json(400, { code: 'e2ee_invalid_revocation' });
+          const anchor = Result.getOrThrow(Bytes.genesisHash(raw(current().genesisHash)));
+          Result.getOrThrow(
+            extendLedger(Result.getOrThrow(viewOf(anchor)), [record], {
+              length: records.length + 1,
+              head: hashRecordBytes(record),
+            })
+          );
+          records.push(record);
+          revoked.add(input.deviceId);
+          signedRevocations.add(input.deviceId);
+          for (const socket of streamsSockets) socket.terminate();
+          for (const socket of controlSockets) socket.destroy();
+          return json(200, { ok: true, length: records.length });
+        }
+        if (url.pathname === '/__control/reset-workspace' && req.method === 'POST') {
+          records.length = 0;
+          appended.clear();
+          credentialHashes.clear();
+          machines.clear();
+          revoked.clear();
+          signedRevocations.clear();
+          pairings.clear();
+          groups.clear();
+          listingOverride = undefined;
+          upgradeRecord = undefined;
+          creation = undefined;
+          for (const socket of streamsSockets) socket.terminate();
+          for (const socket of controlSockets) socket.destroy();
+          return json(200, { ok: true });
+        }
         audit.scanRequest(req, url);
         let convexPath = '';
         if (/^\/api\/(query|mutation|action)$/.test(url.pathname)) {
@@ -497,8 +565,25 @@ export async function startFakeE2eeCloud(options: {
         const faultIndex = failures.findIndex(
           ({ pattern }) => matches(pattern, url.pathname) || matches(pattern, convexPath)
         );
+        const holdIndex = holds.findIndex(
+          ({ pattern }) => matches(pattern, url.pathname) || matches(pattern, convexPath)
+        );
+        if (holdIndex >= 0) {
+          const entry = holds[holdIndex]!;
+          entry.remainingMatches -= 1;
+          if (entry.remainingMatches <= 0) {
+            holds.splice(holdIndex, 1);
+            entry.onHit();
+            await entry.gate;
+            if (res.destroyed || req.destroyed) return null;
+          }
+        }
         if (faultIndex >= 0)
           return json(failures.splice(faultIndex, 1)[0]!.status, { error: 'injected_failure' });
+        if (url.pathname === '/api/time' && req.method === 'GET') {
+          const t = now();
+          return json(200, { now: t, timestamp: t, serverTimeMs: t });
+        }
         if (url.pathname === '/api/e2ee/machine-pairing/claim' && req.method === 'POST') {
           const input = JSON.parse(body.toString('utf8')) as E2eeMachinePairingRequests['claim'];
           const session = pairings.get(input.pairingSessionId);
@@ -556,6 +641,16 @@ export async function startFakeE2eeCloud(options: {
           if (legacyFault || takeStreamsFault('tamper_ciphertext_1byte')) {
             if (legacyFault) modifications.splice(index, 1);
             const changed = Buffer.from(body);
+            if (req.headers['content-type']?.includes('application/json')) {
+              const marker = Buffer.from('"frame":"');
+              const pos = changed.indexOf(marker);
+              if (pos >= 0 && pos + marker.length + 10 < changed.length) {
+                const targetIdx = pos + marker.length + 80;
+                const idx = targetIdx < changed.length - 4 ? targetIdx : pos + marker.length + 2;
+                changed[idx] = changed[idx] === 0x30 ? 0x31 : 0x30;
+                return changed;
+              }
+            }
             changed[changed.length - 1] = changed.at(-1)! ^ 1;
             return changed;
           }
@@ -599,7 +694,7 @@ export async function startFakeE2eeCloud(options: {
             );
             const create = Effect.runPromise(
               makeSqliteKeyMailbox({
-                path: join(options.directory, 'mailbox.sqlite'),
+                path: join(options.directory, `mailbox-${randomBytes(6).toString('hex')}.sqlite`),
                 mode: 'create',
                 genesis: anchor,
                 ledger: () => Effect.fromResult(viewOf(anchor)),
@@ -671,6 +766,13 @@ export async function startFakeE2eeCloud(options: {
             }
             records.push(original);
             appended.set(input.requestId, input);
+            const nextState = next.inspectState();
+            for (const [cloudDeviceHex, cm] of nextState.cloudMachines) {
+              machines.set(cm.machineId, cloudDeviceHex);
+            }
+            for (const [devHex, dev] of nextState.devices) {
+              if (dev.machineId) machines.set(dev.machineId, devHex);
+            }
             if (session) {
               session.state = { ...session.state, status: 'admitted' };
               const material = session.state.material;
@@ -805,6 +907,7 @@ export async function startFakeE2eeCloud(options: {
         sockets: streamsSockets,
         takeFault: takeStreamsFault,
         authorize: (token) => authorizeToken(tokens, token),
+        now,
       });
     }
   } catch (error) {
@@ -818,6 +921,19 @@ export async function startFakeE2eeCloud(options: {
     baseUrl,
     registerCanary: audit.registerCanary,
     getViolations: audit.getViolations,
+    listAttachments: () => [...attachments.keys()],
+    holdNextRequest(pattern: string | RegExp, matchNumber = 1) {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let onHit!: () => void;
+      const hit = new Promise<void>((resolve) => {
+        onHit = resolve;
+      });
+      holds.push({ pattern, remainingMatches: matchNumber, onHit, gate, release });
+      return { hit, release };
+    },
     setClockOffsetMs(delta: number) {
       offsetMs = delta;
     },
@@ -930,6 +1046,7 @@ async function startStreamsGateway(
     sockets: Set<Ws>;
     takeFault: (status: StreamFault) => boolean;
     authorize: (token: string) => boolean;
+    now: () => number;
   }
 ) {
   const upstream = new URL(riverrunUrl);
@@ -963,7 +1080,10 @@ async function startStreamsGateway(
         agent: false,
       },
       (response) => {
-        res.writeHead(response.statusCode ?? 502, response.headers);
+        res.writeHead(response.statusCode ?? 502, {
+          ...response.headers,
+          'stream-server-time-ms': String(options.now()),
+        });
         response.on('error', () => res.destroy());
         response.pipe(res);
       }

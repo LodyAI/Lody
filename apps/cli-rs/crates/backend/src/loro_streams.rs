@@ -472,6 +472,7 @@ fn parse_imf_fixdate_epoch_ms(raw: &str) -> Option<u64> {
 #[derive(Debug, Clone)]
 pub struct BootstrapResult {
     pub snapshot: Option<Vec<u8>>,
+    pub snapshot_offset: Option<String>,
     pub items: Vec<Vec<u8>>,
     pub next_offset: String,
 }
@@ -588,6 +589,7 @@ impl StreamsHttpClient {
             );
             return Ok(BootstrapResult {
                 snapshot: None,
+                snapshot_offset: None,
                 items: Vec::new(),
                 next_offset: "00000000000000000000".to_string(),
             });
@@ -656,6 +658,7 @@ impl StreamsHttpClient {
         }
         Ok(BootstrapResult {
             snapshot,
+            snapshot_offset,
             items,
             next_offset,
         })

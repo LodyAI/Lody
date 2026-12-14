@@ -1,18 +1,25 @@
 //! Restart recovery, legacy TS layout fail-closed gating, and narrow
 //! key / policy accessors for [`E2eeMachineLifecycleController`].
 
-use super::store::{FileE2eeStore, PENDING_WIPE_FILE, RUNTIME_STATE_FILE, random_32, sha256_hex};
+use super::store::{
+    FileE2eeStore, PENDING_WIPE_FILE, RUNTIME_STATE_FILE, atomic_write_private_file,
+    ensure_private_dir, map_io_err, random_32, sha256_hex,
+};
 use super::{
-    ACTIVATION_FILE, CUSTODY_SUBDIR_NAME, E2EE_DIR_NAME, E2eeMachineLifecycleController,
-    IncompatibleWorkspaceRecord, ManagedWorkspace, PREPARED_DIR_NAME, PersistedWorkspaceIndexEntry,
-    VerifiedWorkspaceLedgerSnapshot, derive_mount_state_from_snapshot, open_device_credential,
-    open_device_secrets, open_installed_epoch, wipe_reason_to_str,
+    ACTIVATION_FILE, CONTROLLER_INDEX_FILE, CUSTODY_SUBDIR_NAME, ControllerIndexDisk,
+    E2EE_DIR_NAME, E2eeMachineLifecycleController, IncompatibleWorkspaceRecord, ManagedWorkspace,
+    MembershipId, PREPARED_DIR_NAME, PersistedWorkspaceIndexEntry, VerifiedWorkspaceLedgerSnapshot,
+    derive_mount_state_from_snapshot, open_device_credential, open_device_secrets,
+    open_installed_epoch, wipe_reason_to_str,
 };
 use crate::cloud_link::SecretString;
 use crate::e2ee_machine_backend::{E2eeDeviceAccessArgs, MachineSharingReadResult};
 use crate::e2ee_mount_fsm::E2eeWorkspaceMountState;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_core::e2ee::encrypted_attachment::{
+    AttachmentContext, EncryptedAttachmentKind, EncryptedAttachmentManifest,
+};
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
 use lody_core::e2ee::retained_binding::{
     RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory,
@@ -32,6 +39,7 @@ use loro_e2ee::{
     LedgerVerifier as _, RuntimeError, custody_kek_aad, from_hex, to_lower_hex,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -866,11 +874,21 @@ impl E2eeMachineLifecycleController {
         }))
     }
 
+    pub fn authenticated_server_time_ms(&self) -> Option<u64> {
+        let v = self
+            .authenticated_server_time_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
     /// Reads the current signed `MachineSharingV4` head (inlining version) via device-scoped backend access.
     pub async fn read_machine_sharing_policy(
         &self,
         scope: &MachineSharingScope,
     ) -> PortResult<MachineSharingReadHeadReply> {
+        if let Some(server_ms) = self.machine_backend.fetch_server_time_ms().await {
+            self.observe_authenticated_server_time_ms(server_ms);
+        }
         let access = self.device_access_for_workspace(&scope.workspace_id.0)?;
         self.machine_backend
             .sharing_read_head(&access, scope, true)
@@ -925,6 +943,129 @@ impl E2eeMachineLifecycleController {
             SecretString::new(hex::encode(*guard.device_credential)),
         )
         .with_cli_token(cli_token))
+    }
+
+    async fn resolve_attachment_endpoint(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<(String, SecretString)> {
+        let access = self.device_access_for_workspace(workspace_id)?;
+        let token_reply = self
+            .machine_backend
+            .content_streams_token(&access, None, false)
+            .await?;
+        let base_url = self
+            .machine_backend
+            .default_attachment_base_url()
+            .to_string();
+        let attachment_token = token_reply.attachment_token.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unauthorized,
+                "e2ee attachmentToken missing from contentStreamsToken reply",
+            )
+        })?;
+        Ok((base_url, attachment_token))
+    }
+
+    /// Streams, encrypts (4 MiB AES-256-GCM chunks), and uploads `file_path` to the cloud relay.
+    pub async fn upload_encrypted_attachment_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        kind: EncryptedAttachmentKind,
+        file_path: &Path,
+        file_name: &str,
+        mime_type: &str,
+    ) -> PortResult<(EncryptedAttachmentManifest, String, u64)> {
+        let (base_url, attachment_token) = self.resolve_attachment_endpoint(workspace_id).await?;
+        let mut file = fs::File::open(file_path).map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("failed to open attachment '{}': {err}", file_path.display()),
+            )
+        })?;
+        let size_bytes = file
+            .metadata()
+            .map_err(|err| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("failed to stat attachment '{}': {err}", file_path.display()),
+                )
+            })?
+            .len();
+        let ctx = AttachmentContext {
+            workspace_id: workspace_id.to_string(),
+            session_id: session_id.to_string(),
+        };
+        let (manifest, sha256) = self
+            .machine_backend
+            .upload_encrypted_attachment_from_reader(
+                &base_url,
+                &attachment_token,
+                ctx,
+                kind,
+                file_name,
+                mime_type,
+                size_bytes,
+                &mut file,
+            )
+            .await?;
+        Ok((manifest, sha256, size_bytes))
+    }
+
+    /// Downloads, AEAD-authenticates, and decrypts an attachment described by `manifest` into `dest_path`.
+    pub async fn download_encrypted_attachment_file(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        manifest: &EncryptedAttachmentManifest,
+        dest_path: &Path,
+    ) -> PortResult<(u64, String)> {
+        let (base_url, attachment_token) = self.resolve_attachment_endpoint(workspace_id).await?;
+        if let Some(parent) = dest_path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let tmp_path = dest_path.with_extension("tmp.download");
+        let ctx = AttachmentContext {
+            workspace_id: workspace_id.to_string(),
+            session_id: session_id.to_string(),
+        };
+        let result: PortResult<(u64, String)> = async {
+            let mut out = fs::File::create(&tmp_path).map_err(map_io_err)?;
+            self.machine_backend
+                .download_encrypted_attachment_to_writer(
+                    &base_url,
+                    &attachment_token,
+                    ctx,
+                    manifest,
+                    &mut out,
+                )
+                .await?;
+            drop(out);
+            let mut check = fs::File::open(&tmp_path).map_err(map_io_err)?;
+            let mut hasher = Sha256::new();
+            let mut total = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = std::io::Read::read(&mut check, &mut buf).map_err(map_io_err)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            let sha = hex::encode(hasher.finalize());
+            fs::rename(&tmp_path, dest_path).map_err(map_io_err)?;
+            Ok((total, sha))
+        }
+        .await;
+        if result.is_err()
+            && let Err(rm_err) = fs::remove_file(&tmp_path)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            lody_telemetry::tracing::debug!(error = %rm_err, "e2ee attachment cleanup failed");
+        }
+        result
     }
 }
 
@@ -1058,4 +1199,71 @@ fn detect_legacy_or_corrupt_ws_dir(ws_dir: &Path) -> Option<String> {
         }
     }
     None
+}
+
+impl E2eeMachineLifecycleController {
+    pub(super) fn read_controller_index(&self) -> ControllerIndexDisk {
+        let path = self
+            .cfg
+            .data_dir
+            .join(E2EE_DIR_NAME)
+            .join(CONTROLLER_INDEX_FILE);
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn persist_workspace_index_entry(
+        &self,
+        account_id: &str,
+        workspace_id: &str,
+        genesis_hash: [u8; 32],
+        membership_id: MembershipId,
+        user_id: [u8; 32],
+        device_id: DeviceId,
+        activated: bool,
+    ) -> PortResult<()> {
+        let mut idx = self.read_controller_index();
+        idx.workspaces.insert(
+            workspace_id.to_string(),
+            PersistedWorkspaceIndexEntry {
+                account_id: account_id.to_string(),
+                workspace_id: workspace_id.to_string(),
+                genesis_hex: hex::encode(genesis_hash),
+                membership_hex: hex::encode(membership_id),
+                user_id_hex: hex::encode(user_id),
+                device_id_hex: hex::encode(device_id),
+                active_pairing_session_hex: None,
+                superseded_sessions_hex: Vec::new(),
+                activated,
+            },
+        );
+        let dir = self.cfg.data_dir.join(E2EE_DIR_NAME);
+        ensure_private_dir(&dir)?;
+        let bytes = serde_json::to_vec_pretty(&idx).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("encode controller index: {e}"),
+            )
+        })?;
+        atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)
+    }
+
+    pub(super) fn remove_workspace_index_entry(&self, workspace_id: &str) -> PortResult<()> {
+        let mut idx = self.read_controller_index();
+        if idx.workspaces.remove(workspace_id).is_some() {
+            let dir = self.cfg.data_dir.join(E2EE_DIR_NAME);
+            ensure_private_dir(&dir)?;
+            let bytes = serde_json::to_vec_pretty(&idx).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("encode controller index: {e}"),
+                )
+            })?;
+            atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)?;
+        }
+        Ok(())
+    }
 }

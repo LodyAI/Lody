@@ -2,7 +2,7 @@ use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
 use crate::cloud_monitor::CloudMachineMonitor;
-use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_blocking_for_data_dir};
+use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_with_e2ee_blocking};
 use crate::loro_streams::StreamsHttpClient;
 use lody_ports::{
     PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
@@ -23,6 +23,7 @@ pub struct CloudSyncBridge {
     convex: Arc<ConvexAsyncClient>,
     auth_revoked: Arc<AtomicBool>,
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
+    pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
 }
 
 impl CloudSyncBridge {
@@ -37,6 +38,7 @@ impl CloudSyncBridge {
             convex,
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
         }))
     }
 
@@ -60,6 +62,7 @@ impl CloudSyncBridge {
             convex,
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
         })))
     }
 
@@ -67,6 +70,15 @@ impl CloudSyncBridge {
     /// streams strictly onto the `"lody-ec"` bucket, mint tokens via `e2eeContent:contentStreamsToken`,
     /// and immediately halt remote pulls when mount safety states require it.
     pub fn set_e2ee_provider(&self, provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>) {
+        if let Some(ref p) = provider {
+            let pending: Vec<String> = {
+                let mut guard = self.pending_downgrade_conflicts.write();
+                std::mem::take(&mut *guard)
+            };
+            if !pending.is_empty() {
+                p.record_catalog_downgrade_conflicts(&pending);
+            }
+        }
         *self.e2ee_provider.write() = provider;
     }
 
@@ -145,8 +157,21 @@ impl RemoteSyncBridge for CloudSyncBridge {
         let Some(cfg) = self.resolve_current_session(data_dir)? else {
             return Ok(None);
         };
-        match discover_cloud_catalog_blocking_for_data_dir(&cfg, data_dir, machine_id) {
-            Ok(bootstrap) => {
+        match discover_cloud_catalog_with_e2ee_blocking(&cfg, Some((data_dir, machine_id))) {
+            Ok(discovery) => {
+                if !discovery.downgrade_conflicts.is_empty() {
+                    let conflict_ids: Vec<String> = discovery
+                        .downgrade_conflicts
+                        .iter()
+                        .map(|c| c.workspace_id.clone())
+                        .collect();
+                    if let Some(provider) = self.e2ee_provider.read().as_ref() {
+                        provider.record_catalog_downgrade_conflicts(&conflict_ids);
+                    } else {
+                        *self.pending_downgrade_conflicts.write() = conflict_ids;
+                    }
+                }
+                let bootstrap = discovery.bootstrap;
                 if let Some(expected_user) = self
                     .cfg
                     .credentials
@@ -256,6 +281,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             synced_remote_flocks: Mutex::new(BTreeSet::new()),
             session_watchers: Mutex::new(BTreeMap::new()),
             pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             active_session_presence: Mutex::new(BTreeMap::new()),
@@ -268,6 +294,10 @@ impl RemoteSyncBridge for CloudSyncBridge {
         rt.spawn(async move {
             boot_coord.bootstrap_all_workspaces().await;
         });
+        let e2ee_watch_coord = Arc::clone(&coordinator);
+        rt.spawn(async move {
+            e2ee_watch_coord.watch_e2ee_state_loop().await;
+        });
         let refresh_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
             refresh_coord.refresh_catalog_loop().await;
@@ -277,5 +307,73 @@ impl RemoteSyncBridge for CloudSyncBridge {
             root_cancel,
             rt,
         }))
+    }
+}
+
+impl CloudCoordinator {
+    pub(super) fn e2ee_unlocked_workspace_ids(&self) -> Vec<String> {
+        self.e2ee_provider
+            .read()
+            .as_ref()
+            .map(|provider| provider.list_unlocked_e2ee_workspace_ids())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn watch_e2ee_state_loop(self: Arc<Self>) {
+        let mut rx = loop {
+            if self.root_cancel.is_cancelled() {
+                return;
+            }
+            if let Some(rx) = self
+                .e2ee_provider
+                .read()
+                .as_ref()
+                .and_then(|provider| provider.subscribe_state_changes())
+            {
+                break rx;
+            }
+            tokio::select! {
+                () = self.root_cancel.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+        };
+
+        loop {
+            let provider = self.e2ee_provider.read().clone();
+            if let Some(provider) = provider {
+                let unlocked = provider.list_unlocked_e2ee_workspace_ids();
+                for ws_id in unlocked {
+                    let existing = self.workspace_link_for(&ws_id);
+                    if existing
+                        .as_ref()
+                        .is_some_and(|link| link.cancel.is_cancelled() || link.auth.is_revoked())
+                    {
+                        self.remove_workspace(&ws_id);
+                    }
+                    if self.workspace_link_for(&ws_id).is_none()
+                        && self.reserve_workspace_bootstrap(&ws_id)
+                    {
+                        let coord = Arc::clone(&self);
+                        tokio::spawn(async move {
+                            coord.bootstrap_workspace_reserved(ws_id).await;
+                        });
+                    }
+                }
+                let linked_ws: Vec<String> = self.workspace_links.lock().keys().cloned().collect();
+                for ws_id in linked_ws {
+                    if provider.is_e2ee_workspace_removed(&ws_id) {
+                        self.remove_workspace(&ws_id);
+                    }
+                }
+            }
+            tokio::select! {
+                () = self.root_cancel.cancelled() => return,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }

@@ -57,10 +57,20 @@ pub mod keys {
     pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
+    pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
+    pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
 }
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 pub const DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS: usize = 2;
+
+/// Resolved host supervisor identity passed by Electron or daemon runner via `LODY_SUPERVISOR_*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSupervisorIdentity {
+    pub instance_id: String,
+    pub pid: u32,
+    pub launch_mode: String,
+}
 
 /// Mirrors `lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST` (checked by a lody-entry test).
 pub const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
@@ -225,6 +235,8 @@ pub struct HostEnv {
     pub no_proxy: Vec<String>,
     pub e2ee_dev_custody: bool,
     pub e2ee_offer_env: Option<String>,
+    pub e2ee_pre_health_barrier_file: Option<PathBuf>,
+    pub e2ee_wiping_barrier_file: Option<PathBuf>,
     inherited_env: BTreeMap<String, String>,
 }
 
@@ -353,6 +365,10 @@ impl HostEnv {
         let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
             .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
         let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
+        let e2ee_pre_health_barrier_file =
+            trimmed(keys::LODY_E2EE_PRE_HEALTH_BARRIER_FILE).map(PathBuf::from);
+        let e2ee_wiping_barrier_file =
+            trimmed(keys::LODY_E2EE_WIPING_BARRIER_FILE).map(PathBuf::from);
 
         let https_proxy = trimmed(keys::HTTPS_PROXY)
             .or_else(|| trimmed(keys::HTTPS_PROXY_LOWER))
@@ -419,6 +435,8 @@ impl HostEnv {
             no_proxy,
             e2ee_dev_custody,
             e2ee_offer_env,
+            e2ee_pre_health_barrier_file,
+            e2ee_wiping_barrier_file,
             inherited_env,
         })
     }
@@ -477,6 +495,58 @@ impl HostEnv {
         }
         apply_loopback_no_proxy(&mut env);
         env
+    }
+
+    /// Parses validated supervisor metadata matching TS `resolveLocalSupervisorIdentity`.
+    pub fn local_supervisor_identity(&self) -> Option<RuntimeSupervisorIdentity> {
+        let daemon_supervised = self
+            .inherited_env
+            .get("LODY_DAEMON_SUPERVISED")
+            .is_some_and(|v| v == "1");
+        let electron_supervised = self
+            .inherited_env
+            .get("LODY_ELECTRON_BOOTSTRAP")
+            .is_some_and(|v| v == "1");
+        if daemon_supervised == electron_supervised {
+            return None;
+        }
+        let launch_mode = if daemon_supervised {
+            "daemon"
+        } else {
+            "electron"
+        };
+        if self
+            .inherited_env
+            .get("LODY_SUPERVISOR_CONTRACT")
+            .map(String::as_str)
+            != Some("3")
+        {
+            return None;
+        }
+        let instance_id = self
+            .inherited_env
+            .get("LODY_SUPERVISOR_INSTANCE_ID")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let pid = self
+            .inherited_env
+            .get("LODY_SUPERVISOR_PID")
+            .map(|s| s.trim())
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&p| p > 0)?;
+        let token = self
+            .inherited_env
+            .get("LODY_SUPERVISOR_TOKEN")
+            .map(|s| s.trim())?;
+        if token.len() < 32 {
+            return None;
+        }
+        Some(RuntimeSupervisorIdentity {
+            instance_id,
+            pid,
+            launch_mode: launch_mode.to_string(),
+        })
     }
 
     pub fn automation_command_env(&self) -> BTreeMap<String, String> {

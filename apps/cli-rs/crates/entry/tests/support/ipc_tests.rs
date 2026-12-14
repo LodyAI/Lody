@@ -153,6 +153,7 @@ mod moved_tests {
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
             token: token.clone(),
+            supervisor: None,
             shutdown: shutdown.clone(),
             task_tracker: tracker.clone(),
         });
@@ -606,6 +607,7 @@ mod moved_tests {
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
             token: token.clone(),
+            supervisor: None,
             shutdown: shutdown.clone(),
             task_tracker: tracker.clone(),
         });
@@ -923,6 +925,7 @@ mod moved_tests {
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
             token: token.clone(),
+            supervisor: None,
             shutdown: shutdown.clone(),
             task_tracker: tracker.clone(),
         });
@@ -1220,6 +1223,7 @@ mod moved_tests {
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
             token: token.clone(),
+            supervisor: None,
             shutdown: shutdown.clone(),
             task_tracker: tracker,
         });
@@ -1425,6 +1429,7 @@ mod moved_tests {
             home_dir: dir.path().to_string_lossy().into_owned(),
             version: "0.1.0".to_string(),
             token: "tok-sched".to_string(),
+            supervisor: None,
             shutdown: CancellationToken::new(),
             task_tracker: TaskTracker::new(),
         });

@@ -198,6 +198,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
         synced_remote_flocks: Mutex::new(BTreeSet::new()),
         session_watchers: Mutex::new(BTreeMap::new()),
         pending_offline_rooms: Mutex::new(BTreeMap::new()),
+        retained_observers: Mutex::new(BTreeMap::new()),
         bootstrap_inflight: Mutex::new(BTreeSet::new()),
         known_cloud_workspaces: Mutex::new(BTreeSet::new()),
         active_session_presence: Mutex::new(BTreeMap::new()),

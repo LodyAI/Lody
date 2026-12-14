@@ -74,6 +74,7 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -266,6 +267,8 @@ pub struct E2eeMachineControllerConfig {
     pub remote_pair_poll_interval_ms: u64,
     /// Maximum poll attempts in `pair_remote_offer`.
     pub remote_pair_max_polls: usize,
+    /// Optional E2E barrier held after `pending_wipe.json` is written (dev-custody only).
+    pub e2ee_wiping_barrier_file: Option<PathBuf>,
 }
 
 impl E2eeMachineControllerConfig {
@@ -290,6 +293,7 @@ impl E2eeMachineControllerConfig {
             wipe_fence,
             remote_pair_poll_interval_ms: REMOTE_PAIR_POLL_INTERVAL_MS,
             remote_pair_max_polls: REMOTE_PAIR_MAX_POLL_ATTEMPTS,
+            e2ee_wiping_barrier_file: None,
         }
     }
 }
@@ -414,12 +418,15 @@ impl NamespaceWiper for KeyringBridgeSyncAdapter {
 
 struct ClockPortE2eeClock {
     clock: Arc<dyn ClockPort>,
+    authenticated_server_time_ms: Arc<AtomicU64>,
 }
 
 impl E2eeClock for ClockPortE2eeClock {
     fn sample(&self) -> Result<ClockSample, RuntimeError> {
+        let local_wall = self.clock.now_epoch_ms().as_u64();
+        let observed_server = self.authenticated_server_time_ms.load(Ordering::Acquire);
         Ok(ClockSample {
-            wall_ms: self.clock.now_epoch_ms().as_u64(),
+            wall_ms: local_wall.max(observed_server),
             monotonic_ms: self.clock.now_monotonic_ms().as_u64(),
         })
     }
@@ -538,6 +545,8 @@ pub struct E2eeMachineLifecycleController {
     cli_token: RwLock<Option<SecretString>>,
     workspaces: RwLock<BTreeMap<String, Arc<Mutex<ManagedWorkspace>>>>,
     incompatible_workspaces: RwLock<BTreeMap<String, IncompatibleWorkspaceRecord>>,
+    catalog_downgrade_conflicts: RwLock<BTreeSet<String>>,
+    pub(super) authenticated_server_time_ms: Arc<AtomicU64>,
     rpc_secret_seeds: Mutex<RpcSecretSeedMap>,
     prepared: Mutex<BTreeMap<String, PreparedSessionRecord>>,
     reset_cache: Mutex<BTreeMap<String, LocalE2eeResetResponse>>,
@@ -583,6 +592,8 @@ impl E2eeMachineLifecycleController {
             cli_token,
             workspaces: RwLock::new(BTreeMap::new()),
             incompatible_workspaces: RwLock::new(BTreeMap::new()),
+            catalog_downgrade_conflicts: RwLock::new(BTreeSet::new()),
+            authenticated_server_time_ms: Arc::new(AtomicU64::new(0)),
             rpc_secret_seeds: Mutex::new(BTreeMap::new()),
             prepared: Mutex::new(BTreeMap::new()),
             reset_cache: Mutex::new(BTreeMap::new()),
@@ -597,6 +608,14 @@ impl E2eeMachineLifecycleController {
     #[must_use]
     pub fn machine_backend(&self) -> &Arc<E2eeMachineBackend> {
         &self.machine_backend
+    }
+
+    /// Records a monotonic high-water authenticated server timestamp in epoch milliseconds.
+    pub fn observe_authenticated_server_time_ms(&self, server_ms: u64) {
+        if server_ms > 0 {
+            self.authenticated_server_time_ms
+                .fetch_max(server_ms, Ordering::SeqCst);
+        }
     }
 
     /// Updates the user auth token used for local pairing & ledger bootstrap calls.
@@ -769,6 +788,7 @@ impl E2eeMachineLifecycleController {
         rt_cfg.wiper = keyring_adapter;
         rt_cfg.clock = Arc::new(ClockPortE2eeClock {
             clock: Arc::clone(&self.cfg.clock),
+            authenticated_server_time_ms: Arc::clone(&self.authenticated_server_time_ms),
         });
         rt_cfg.verifier = Arc::new(CoreLedgerVerifier::default());
         let runtime = Arc::new(E2eeRuntime::for_group(rt_cfg, genesis_hash));
@@ -1766,6 +1786,10 @@ impl E2eeMachineLifecycleController {
             return self.finalize_removed_state(&slot).await;
         }
 
+        if let Some(server_ms) = self.machine_backend.fetch_server_time_ms().await {
+            self.observe_authenticated_server_time_ms(server_ms);
+        }
+
         // Anti-downgrade verification on retained binding.json.
         let verdict = classify_retained_e2ee_mode(
             &self.cfg.data_dir,
@@ -2055,6 +2079,17 @@ impl E2eeMachineLifecycleController {
             guard.mount_state = next;
         }
         self.bump_state_watch();
+
+        #[cfg(feature = "dev-custody")]
+        if matches!(
+            self.cfg.custody_mode,
+            ControllerCustodyMode::DeterministicDev
+        ) && let Some(ref barrier_path) = self.cfg.e2ee_wiping_barrier_file
+        {
+            while barrier_path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        }
 
         // Step 3: Fail-closed engine namespace drop. If this errors, return Err IMMEDIATELY so
         // custody, binding.json, and pending_wipe.json stay intact for resume_pending_wipes().
@@ -2454,6 +2489,11 @@ impl E2eeMachineLifecycleController {
                 "isFailClosed": true,
             }));
         }
+        for ws_id in self.catalog_downgrade_conflicts.read().iter() {
+            if !downgrade_conflicts.contains(ws_id) {
+                downgrade_conflicts.push(ws_id.clone());
+            }
+        }
         let pending_wipes = self.collect_pending_wipe_workspace_ids();
         json!({
             "enabled": true,
@@ -2466,71 +2506,6 @@ impl E2eeMachineLifecycleController {
             "pendingWipes": pending_wipes,
         })
     }
-
-    fn read_controller_index(&self) -> ControllerIndexDisk {
-        let path = self
-            .cfg
-            .data_dir
-            .join(E2EE_DIR_NAME)
-            .join(CONTROLLER_INDEX_FILE);
-        fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn persist_workspace_index_entry(
-        &self,
-        account_id: &str,
-        workspace_id: &str,
-        genesis_hash: [u8; 32],
-        membership_id: MembershipId,
-        user_id: [u8; 32],
-        device_id: DeviceId,
-        activated: bool,
-    ) -> PortResult<()> {
-        let mut idx = self.read_controller_index();
-        idx.workspaces.insert(
-            workspace_id.to_string(),
-            PersistedWorkspaceIndexEntry {
-                account_id: account_id.to_string(),
-                workspace_id: workspace_id.to_string(),
-                genesis_hex: hex::encode(genesis_hash),
-                membership_hex: hex::encode(membership_id),
-                user_id_hex: hex::encode(user_id),
-                device_id_hex: hex::encode(device_id),
-                active_pairing_session_hex: None,
-                superseded_sessions_hex: Vec::new(),
-                activated,
-            },
-        );
-        let dir = self.cfg.data_dir.join(E2EE_DIR_NAME);
-        ensure_private_dir(&dir)?;
-        let bytes = serde_json::to_vec_pretty(&idx).map_err(|e| {
-            PortError::new(
-                PortErrorKind::Internal,
-                format!("encode controller index: {e}"),
-            )
-        })?;
-        atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)
-    }
-
-    fn remove_workspace_index_entry(&self, workspace_id: &str) -> PortResult<()> {
-        let mut idx = self.read_controller_index();
-        if idx.workspaces.remove(workspace_id).is_some() {
-            let dir = self.cfg.data_dir.join(E2EE_DIR_NAME);
-            ensure_private_dir(&dir)?;
-            let bytes = serde_json::to_vec_pretty(&idx).map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("encode controller index: {e}"),
-                )
-            })?;
-            atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)?;
-        }
-        Ok(())
-    }
 }
 
 #[async_trait]
@@ -2542,6 +2517,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
                 .incompatible_workspaces
                 .read()
                 .contains_key(workspace_id)
+            || self
+                .catalog_downgrade_conflicts
+                .read()
+                .contains(workspace_id)
         {
             WorkspaceStreamMode::Encrypted
         } else {
@@ -2554,6 +2533,10 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
             .incompatible_workspaces
             .read()
             .contains_key(workspace_id)
+            || self
+                .catalog_downgrade_conflicts
+                .read()
+                .contains(workspace_id)
         {
             return Ok(false);
         }
@@ -2564,10 +2547,39 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
     }
 
     fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool> {
+        if self
+            .catalog_downgrade_conflicts
+            .read()
+            .contains(workspace_id)
+        {
+            return Ok(false);
+        }
         let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
             return Ok(false);
         };
         Ok(slot.lock().mount_state.allows_writes())
+    }
+
+    fn seal_streams_payload(
+        &self,
+        ws: &str,
+        target: &crate::cloud_link::E2eeStreamsTarget,
+        items: &[Vec<u8>],
+    ) -> PortResult<Vec<u8>> {
+        crate::e2ee_streams_crypto::seal_streams_payload_for_controller(self, ws, target, items)
+    }
+
+    fn open_streams_payload(
+        &self,
+        ws: &str,
+        target: &crate::cloud_link::E2eeStreamsTarget,
+        kind: crate::cloud_link::E2eeStreamsPayloadKind,
+        off: Option<&str>,
+        wire: &[u8],
+    ) -> PortResult<Vec<Vec<u8>>> {
+        crate::e2ee_streams_crypto::open_streams_payload_for_controller(
+            self, ws, target, kind, off, wire,
+        )
     }
 
     async fn fetch_e2ee_content_streams_token(
@@ -2598,6 +2610,7 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
                 workspace_id.to_string(),
                 SecretString::new(hex::encode(*guard.device_credential)),
             )
+            .with_cli_token(self.cli_token.read().clone())
         };
         let token = self
             .machine_backend
@@ -2612,6 +2625,78 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
 
     fn subscribe_state_changes(&self) -> Option<watch::Receiver<u64>> {
         Some(self.state_tx.subscribe())
+    }
+
+    fn list_unlocked_e2ee_workspace_ids(&self) -> Vec<String> {
+        let downgrade = self.catalog_downgrade_conflicts.read();
+        self.workspaces
+            .read()
+            .iter()
+            .filter_map(|(ws_id, slot)| {
+                if downgrade.contains(ws_id) {
+                    return None;
+                }
+                if slot.lock().mount_state.allows_sync_pulls() {
+                    Some(ws_id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn is_e2ee_workspace_removed(&self, workspace_id: &str) -> bool {
+        self.workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|slot| {
+                matches!(
+                    slot.lock().mount_state,
+                    E2eeWorkspaceMountState::Removed
+                        | E2eeWorkspaceMountState::RevokedWiping { .. }
+                )
+            })
+    }
+
+    fn record_catalog_downgrade_conflicts(&self, workspace_ids: &[String]) {
+        if workspace_ids.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut conflicts = self.catalog_downgrade_conflicts.write();
+            for ws_id in workspace_ids {
+                if conflicts.insert(ws_id.clone()) {
+                    changed = true;
+                }
+            }
+        }
+        let slots = self.workspaces.read();
+        for ws_id in workspace_ids {
+            if let Some(slot) = slots.get(ws_id) {
+                let mut guard = slot.lock();
+                if !matches!(
+                    guard.mount_state,
+                    E2eeWorkspaceMountState::DowngradeBlocked { .. }
+                        | E2eeWorkspaceMountState::Removed
+                        | E2eeWorkspaceMountState::RevokedWiping { .. }
+                ) {
+                    let genesis = guard.genesis_hash;
+                    let (next_state, _effects) = transition_mount(
+                        guard.mount_state.clone(),
+                        E2eeMountEvent::DowngradeDetected {
+                            retained_genesis: genesis,
+                        },
+                    );
+                    guard.mount_state = next_state;
+                    changed = true;
+                }
+            }
+        }
+        drop(slots);
+        if changed {
+            self.bump_state_watch();
+        }
     }
 }
 

@@ -356,6 +356,24 @@ pub(crate) async fn handle_session_file_send_local(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    if st.service.is_workspace_encrypted(&workspace_id.0) {
+        return wire_response(
+            headers,
+            &SessionFileSendLocalResponse {
+                kind: "session/file-send-local_response".to_string(),
+                session_id: session_id_str,
+                workspace_id: ws_opt,
+                success: false,
+                files: None,
+                code: None,
+                error: Some(
+                    "Local file attachment preparation is unavailable for encrypted workspaces"
+                        .to_string(),
+                ),
+                message: None,
+            },
+        );
+    }
     let Some(store) = st.service.session_attachments() else {
         return wire_response(
             headers,
@@ -438,6 +456,245 @@ pub(crate) async fn handle_session_file_send_local(
                 error: Some(err.to_string()),
                 message: None,
             },
+        ),
+    }
+}
+
+pub(crate) async fn handle_session_file_upload(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    workspace_id: WorkspaceId,
+    session_id: SessionId,
+    payload: &Value,
+) -> Response {
+    let session_id_str = session_id.0.clone();
+    let ws_opt = payload
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| Some(workspace_id.0.clone()));
+    if !st.service.is_workspace_encrypted(&workspace_id.0) {
+        return wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-upload_response",
+                "sessionId": session_id_str,
+                "workspaceId": ws_opt,
+                "success": false,
+                "error": "upload_failed",
+                "message": "Plaintext remote file upload is unsupported in local daemon; use session/file-send-local",
+            }),
+        );
+    }
+    let paths: Vec<PathBuf> = payload
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-upload_response",
+                "sessionId": session_id_str,
+                "workspaceId": ws_opt,
+                "success": false,
+                "error": "invalid_file",
+                "message": "missing paths",
+            }),
+        );
+    }
+    if paths.len() > lody_app::SESSION_FILE_MAX_COUNT {
+        return wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-upload_response",
+                "sessionId": session_id_str,
+                "workspaceId": ws_opt,
+                "success": false,
+                "error": "too_many_files",
+                "message": format!("At most {} files are allowed per upload", lody_app::SESSION_FILE_MAX_COUNT),
+            }),
+        );
+    }
+    let mime_override = payload
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let kind_str = payload
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| matches!(*s, "image" | "file"))
+        .unwrap_or("file")
+        .to_string();
+
+    let service = Arc::clone(&st.service);
+    let ws_id = workspace_id.0.clone();
+    let sid = session_id_str.clone();
+    let upload_res = tokio::task::spawn_blocking(move || {
+        let mut uploaded = Vec::new();
+        for path in paths {
+            let meta = std::fs::metadata(&path).map_err(|err| {
+                lody_app::PortError::new(
+                    lody_app::PortErrorKind::InvalidInput,
+                    format!("cannot read attachment '{}': {err}", path.display()),
+                )
+            })?;
+            if !meta.is_file()
+                || meta.len() == 0
+                || meta.len() > lody_app::SESSION_FILE_MAX_SIZE_BYTES
+            {
+                return Err(lody_app::PortError::new(
+                    lody_app::PortErrorKind::InvalidInput,
+                    format!("invalid attachment size or type for '{}'", path.display()),
+                ));
+            }
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let mime = mime_override
+                .clone()
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let record =
+                service.upload_encrypted_file(&ws_id, &sid, &kind_str, &path, &file_name, &mime)?;
+            uploaded.push(record);
+        }
+        Ok::<Vec<Value>, lody_app::PortError>(uploaded)
+    })
+    .await;
+
+    match upload_res {
+        Ok(Ok(files)) => wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-upload_response",
+                "sessionId": session_id_str,
+                "workspaceId": ws_opt,
+                "success": true,
+                "files": files,
+            }),
+        ),
+        Ok(Err(err)) => wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-upload_response",
+                "sessionId": session_id_str,
+                "workspaceId": ws_opt,
+                "success": false,
+                "error": "upload_failed",
+                "message": err.message,
+            }),
+        ),
+        Err(err) => wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-upload_response",
+                "sessionId": session_id_str,
+                "workspaceId": ws_opt,
+                "success": false,
+                "error": "upload_failed",
+                "message": err.to_string(),
+            }),
+        ),
+    }
+}
+
+pub(crate) async fn handle_session_file_download(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    workspace_id: WorkspaceId,
+    session_id: SessionId,
+    payload: &Value,
+) -> Response {
+    let session_id_str = session_id.0.clone();
+    let Some(manifest) = payload.get("encryption").cloned() else {
+        return wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-download_response",
+                "sessionId": session_id_str,
+                "workspaceId": workspace_id.0,
+                "success": false,
+                "error": "invalid_request",
+                "message": "missing encryption manifest",
+            }),
+        );
+    };
+    let Some(dest_str) = payload
+        .get("destPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-download_response",
+                "sessionId": session_id_str,
+                "workspaceId": workspace_id.0,
+                "success": false,
+                "error": "invalid_request",
+                "message": "missing destPath",
+            }),
+        );
+    };
+    let dest_path = PathBuf::from(dest_str);
+    let service = Arc::clone(&st.service);
+    let ws_id = workspace_id.0.clone();
+    let sid = session_id_str.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        service.download_encrypted_file(&ws_id, &sid, &manifest, &dest_path)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-download_response",
+                "sessionId": session_id_str,
+                "workspaceId": workspace_id.0,
+                "success": true,
+                "sizeBytes": val.get("sizeBytes"),
+                "sha256": val.get("sha256"),
+                "path": val.get("path"),
+            }),
+        ),
+        Ok(Err(err)) => wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-download_response",
+                "sessionId": session_id_str,
+                "workspaceId": workspace_id.0,
+                "success": false,
+                "error": "download_failed",
+                "message": err.message,
+            }),
+        ),
+        Err(err) => wire_response(
+            headers,
+            &serde_json::json!({
+                "type": "session/file-download_response",
+                "sessionId": session_id_str,
+                "workspaceId": workspace_id.0,
+                "success": false,
+                "error": "download_failed",
+                "message": err.to_string(),
+            }),
         ),
     }
 }
