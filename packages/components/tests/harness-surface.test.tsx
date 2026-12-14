@@ -36,6 +36,10 @@ vi.mock('../src/components/harness/device-capabilities', () => ({
   useDeviceCapabilities: () => capabilities.current,
 }));
 
+/** Machines whose Agent store refuses a patch, and how; empty means every write lands. */
+const agentStore = vi.hoisted(() => ({
+  refused: new Map<string, 'conflict' | 'not-found' | 'invalid' | 'unavailable'>(),
+}));
 const machine = vi.hoisted(() => ({
   supportsEdit: true,
   discovered: [] as Array<{
@@ -135,7 +139,12 @@ vi.mock('../src/atoms/agents', async () => {
       return Promise.resolve();
     }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
-    cmdPatchAgentConfigAtom: atom(null, (get, set, input: AgentConfigPatchInput) => {
+    cmdPatchAgentConfigAtom: atom(null, async (get, set, input: AgentConfigPatchInput) => {
+      const refused = agentStore.refused.get(input.config.machineId);
+      if (refused) {
+        const { MachineAgentError } = await import('../src/lib/machine-agent-control');
+        throw new MachineAgentError(refused, 'The machine did not answer.');
+      }
       const config = { ...input.config, ...input.patch(input.config) } as AgentConfigMeta;
       set(
         __agentConfigs,
@@ -151,26 +160,27 @@ vi.mock('../src/hooks/use-refresh-machine-acp-capabilities', () => ({
     return { success: true };
   },
 }));
+/** The device rows the pages read; a case can add a second machine with its own name. */
+const deviceRows = vi.hoisted(() => ({
+  rows: [
+    {
+      id: 'machine-a',
+      name: 'MyMac',
+      kind: 'laptop',
+      status: 'online',
+      os: 'macOS',
+      host: 'MyMac.local',
+      version: '0.76.0',
+    },
+  ],
+}));
 vi.mock('../src/components/harness/machines', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/components/harness/machines')>()),
-  useActiveDevice: () => ({
-    device: { id: 'machine-a', name: 'MyMac', kind: 'laptop', status: 'online' },
-    devices: [{ id: 'machine-a', name: 'MyMac', kind: 'laptop', status: 'online' }],
-  }),
+  useActiveDevice: () => ({ device: deviceRows.rows[0], devices: deviceRows.rows }),
   useHarnessDevices: () => ({
-    devices: [
-      {
-        id: 'machine-a',
-        name: 'MyMac',
-        kind: 'laptop',
-        status: 'online',
-        os: 'macOS',
-        host: 'MyMac.local',
-        version: '0.76.0',
-      },
-    ],
+    devices: deviceRows.rows,
     machines: new Map(),
-    activeDevice: 'machine-a',
+    activeDevice: deviceRows.rows[0].id,
     select: () => {},
     isLoading: false,
   }),
@@ -754,6 +764,8 @@ describe('harness permissions and plugins pages', () => {
     harness.reset();
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
+    agentStore.refused.clear();
+    deviceRows.rows.length = 1;
     capabilities.current = {
       status: 'ready',
       models: [],
@@ -811,6 +823,50 @@ describe('harness permissions and plugins pages', () => {
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
     for (const chip of container.querySelectorAll('[aria-pressed]'))
       expect((chip as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('names the device and the reason when a profile write misses one machine', async () => {
+    deviceRows.rows.push({
+      id: 'machine-b',
+      name: 'Travel Mac',
+      kind: 'laptop',
+      status: 'offline',
+      os: 'macOS',
+      host: 'Travel.local',
+      version: '0.76.0',
+    });
+    agentStore.refused.set('machine-b', 'unavailable');
+    await act(async () => {
+      root.render(<PermissionsPanel scope="profile" />);
+    });
+
+    await act(async () => {
+      card('Full access').click();
+    });
+
+    // The machine that answered keeps the setting; the notice names the one that did
+    // not and why, instead of a device count the reader cannot act on.
+    expect(defaultsOn('machine-a')).toEqual({
+      configOptionValues: { permission_mode: 'agent-full-access' },
+    });
+    expect(defaultsOn('machine-b')).toBeUndefined();
+    expect(container.textContent).toContain('Saved everywhere except Travel Mac.');
+    expect(container.textContent).toContain('The machine did not answer.');
+    expect(reprobed).toEqual(['machine-a']);
+
+    // Retry reaches the device that missed it, not the one that already saved.
+    agentStore.refused.clear();
+    const retry = [...container.querySelectorAll('button')].find(
+      (button) => button.textContent === 'Retry'
+    ) as HTMLButtonElement;
+    await act(async () => {
+      retry.click();
+    });
+    expect(defaultsOn('machine-b')).toEqual({
+      configOptionValues: { permission_mode: 'agent-full-access' },
+    });
+    expect(reprobed).toEqual(['machine-a', 'machine-b']);
+    expect(container.textContent).not.toContain('Saved everywhere except');
   });
 
   it('still reads the internal full-access name runtimes before the rename stored', async () => {

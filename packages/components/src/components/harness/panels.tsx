@@ -74,6 +74,8 @@ import {
   useSessionDefaults,
   type SessionDefaultKey,
   type SessionDefaults,
+  type SessionDefaultsWriteFailureCode,
+  type SessionDefaultsWriteFailureReport,
 } from './session-defaults';
 import { parts } from './parts';
 import { panelStyles as ps } from './panels.styles';
@@ -1436,6 +1438,90 @@ function DefaultsOverride({
   );
 }
 
+/** Why one device did not take a write, in the words the Agent editor already uses. */
+function writeFailureReason(code: SessionDefaultsWriteFailureCode | undefined, t: TFunction) {
+  switch (code) {
+    case 'conflict':
+      return t(
+        'harness.defaults.writeConflict',
+        'Another device changed this Agent at the same time. Retry to write the setting to it.'
+      );
+    case 'not-found':
+      return t('settings.agent.machineOwned.notFound', 'This Agent no longer exists.');
+    case 'invalid':
+      return t(
+        'settings.agent.machineOwned.invalid',
+        'The machine did not accept these settings. Check the values and try again.'
+      );
+    case 'unavailable':
+      return t(
+        'settings.agent.machineOwned.unavailable',
+        'The machine did not answer. Check that it is online and runs a current version of Lody, then try again.'
+      );
+    default:
+      return t('harness.defaults.writeUnknown', 'The change did not reach it. Try again.');
+  }
+}
+
+/**
+ * A write that some machines took and others did not. Which devices missed it and
+ * why is the whole message: a device count alone leaves the reader with no machine
+ * to look at and nothing to fix.
+ */
+function WriteFailureNotice({
+  failure,
+  onRetry,
+}: {
+  failure: SessionDefaultsWriteFailureReport;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+  const count = failure.devices.length;
+  const names = failure.devices.map((entry) => entry.device).join(', ');
+  const title = failure.savedAnywhere
+    ? count === 1
+      ? t('harness.defaults.savePartialOne', 'Saved everywhere except {{device}}.', {
+          device: names,
+        })
+      : t(
+          'harness.defaults.savePartialMany',
+          'Saved everywhere except {{count}} devices: {{devices}}.',
+          { count, devices: names }
+        )
+    : count === 1
+      ? t('harness.defaults.saveFailedOne', 'Could not save this setting on {{device}}.', {
+          device: names,
+        })
+      : t(
+          'harness.defaults.saveFailedMany',
+          'Could not save this setting on {{count}} devices: {{devices}}.',
+          { count, devices: names }
+        );
+  return (
+    <NoticeBanner
+      tone={failure.savedAnywhere ? 'warning' : 'danger'}
+      role="alert"
+      title={title}
+      action={
+        <Button size="sm" variant="secondary" onClick={onRetry}>
+          {t('common.retry', 'Retry')}
+        </Button>
+      }
+    >
+      {failure.devices.map((entry) => (
+        <div key={entry.machineId}>
+          {count === 1
+            ? writeFailureReason(entry.code, t)
+            : t('harness.defaults.writeFailureOn', '{{device}}: {{reason}}', {
+                device: entry.device,
+                reason: writeFailureReason(entry.code, t),
+              })}
+        </div>
+      ))}
+    </NoticeBanner>
+  );
+}
+
 /** Where a write stands: nothing to say once it landed. */
 function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; loading?: boolean }) {
   const { t } = useTranslation();
@@ -1450,12 +1536,8 @@ function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; load
       </NoticeBanner>
     );
   }
-  if (defaults.error) {
-    return (
-      <NoticeBanner tone="danger" role="alert">
-        {defaults.error}
-      </NoticeBanner>
-    );
+  if (defaults.writeFailure) {
+    return <WriteFailureNotice failure={defaults.writeFailure} onRetry={defaults.retry} />;
   }
   if (defaults.saving) {
     return (
