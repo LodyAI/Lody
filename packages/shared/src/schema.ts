@@ -8,6 +8,7 @@ import {
   AgentConfigId,
   AgentConfigCliType,
   AgentRoleId,
+  BotId,
   AgentType,
   AcpCapabilityCacheEntry,
   AcpCommandSummary,
@@ -17,7 +18,6 @@ import {
   LocalProjectId,
   LocalProjectMeta,
   MachineId,
-  McpServerId,
   MessageContent,
   ProjectRef,
   PreviewCandidate,
@@ -569,46 +569,19 @@ export type PendingScheduledTask = {
 
 export type SessionHistoryBackendKind = 'loro' | 'roost';
 
-export type SessionBotKind = 'primary' | 'specialist';
-export type SessionBotVisibility = 'private' | 'workspace';
-
 /**
- * Slim Bot identity & discovery marker stored in Workspace Meta (`SessionMeta.coordinator`).
- * Heavy / private runtime configuration (`customPrompt`, `mcpServerIds`, `skillNames`)
- * lives in the Bot's own Session Doc (`SessionDoc.botConfig`) so Workspace Meta stays small
- * and private instructions are not broadcast to every workspace client.
+ * Ultra-slim link stored in Workspace Meta (`SessionMeta.coordinator`) tying an
+ * underlying conversation session to its first-class `WorkspaceBot` entity in
+ * Workspace Flock (`['bot', botId]`).
  */
 export type SessionCoordinatorMarker = {
   version: 1;
-  mode?: 'bot';
-  botId?: string;
-  botKind?: SessionBotKind;
-  name?: string;
-  description?: string;
-  avatarUrl?: string;
-  visibility?: SessionBotVisibility;
+  /** First-class Bot entity ID in Workspace Flock (`['bot', botId]`). */
+  botId?: BotId;
   /** Timestamp (ms) of the latest decision/action card emitted by this Bot for cross-view alerts. */
   pendingDecisionAt?: number;
   /** Bounded single-line title of that pending decision card (<= 80 chars). */
   pendingDecisionTitle?: string;
-  /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
-  customPrompt?: string;
-  /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
-  mcpServerIds?: McpServerId[];
-  /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
-  skillNames?: string[];
-};
-
-/** Per-Bot runtime configuration stored inside the Bot's own Session Doc (`SessionDoc.botConfig`). */
-export type SessionBotConfigDoc = {
-  /** User-editable voice & persona; replaces the built-in default Bot voice when set. */
-  tone?: string;
-  /** User-editable working instructions appended alongside the hidden coordinator protocol. */
-  instructions?: string;
-  /** @deprecated Legacy pre-split field kept read-only for older sessions; prefer `instructions`. */
-  customPrompt?: string;
-  mcpServerIds?: McpServerId[];
-  skillNames?: string[];
 };
 
 /** Missing discriminator means a legacy session and must remain pinned to Loro. */

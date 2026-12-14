@@ -8,11 +8,11 @@ import {
   isAgentSwitchedEntry,
   isHumanOrLegacyMessageAuthor,
   readMessageAuthor,
-  readSessionBotProfile,
   type AgentSwitchedMeta,
-  type SessionBotProfile,
+  type BotProfile,
   type SessionLocalAttachment,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { AgentRoleProposalNotice } from './agent-role-proposal-notice';
 import type { AgentRoleProposalMeta } from '@lody/shared';
 import {
@@ -6129,24 +6129,11 @@ function getDefaultOpenWorktreeScriptStepIndexes(
 const selectSourceSessionTitle = (session: SessionMeta | null | undefined): string | null =>
   session?.title?.trim() || null;
 
-const selectSourceSessionBotProfile = (
-  session: SessionMeta | null | undefined
-): SessionBotProfile | null => readSessionBotProfile(session);
-
-const isSameBotProfile = (a: SessionBotProfile | null, b: SessionBotProfile | null): boolean =>
-  a === b || (a !== null && b !== null && a.name === b.name && a.avatarUrl === b.avatarUrl);
-
-function useSourceSessionBotProfile(sourceSessionId: SessionId | null): SessionBotProfile | null {
-  const botProfileAtom = useMemo(
-    () =>
-      selectAtom(
-        sessionMetaAtomFamily(sourceSessionId ? getSessionRoomId(sourceSessionId) : ''),
-        selectSourceSessionBotProfile,
-        isSameBotProfile
-      ),
-    [sourceSessionId]
+function useSourceSessionBotProfile(sourceSessionId: SessionId | null): BotProfile | null {
+  const sourceMeta = useAtomValue(
+    sessionMetaAtomFamily(sourceSessionId ? getSessionRoomId(sourceSessionId) : '')
   );
-  return useAtomValue(botProfileAtom);
+  return useBotProfileForSession(sourceMeta, sourceSessionId);
 }
 
 const MessageAuthorSourceLink = memo(function MessageAuthorSourceLink({

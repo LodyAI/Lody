@@ -1,4 +1,4 @@
-import type { SessionId } from '@lody/shared';
+import type { BotId } from '@lody/shared';
 import * as stylex from '@stylexjs/stylex';
 import { createFileRoute } from '@tanstack/react-router';
 import { AppThemeShell } from '@/components/app-theme-shell';
@@ -17,7 +17,7 @@ function BotDetailRoute() {
   return (
     <AppThemeShell>
       <div {...stylex.props(styles.root)} data-window-workspace-ready={workspaceName}>
-        <BotDetail botSessionId={botId as SessionId} />
+        <BotDetail botId={botId as BotId} />
       </div>
     </AppThemeShell>
   );

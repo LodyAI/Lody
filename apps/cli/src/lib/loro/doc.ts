@@ -5985,7 +5985,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       acpRuntimeConfig: state.acpRuntimeConfig as SessionDocMeta['acpRuntimeConfig'],
       workItems: state.workItems as SessionDocMeta['workItems'],
       triggers: state.triggers as SessionDocMeta['triggers'],
-      botConfig: state.botConfig as SessionDocMeta['botConfig'],
     };
   }
 
@@ -6025,21 +6024,6 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
       if (draft.triggers) {
         delete draft.triggers[triggerId];
       }
-    });
-  }
-
-  setBotConfig(botConfig: import('@lody/shared').SessionBotConfigDoc | undefined): void {
-    if (!this.mirror) throw new Error('SessionDocument not initialized');
-    this.mirror.setState((draft) => {
-      draft.botConfig = botConfig
-        ? {
-            tone: botConfig.tone,
-            instructions: botConfig.instructions,
-            customPrompt: botConfig.customPrompt,
-            mcpServerIds: botConfig.mcpServerIds,
-            skillNames: botConfig.skillNames,
-          }
-        : undefined;
     });
   }
 

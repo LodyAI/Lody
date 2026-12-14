@@ -15,7 +15,6 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudQuery, useCloudMutation } from '@lody/platform/react';
 import type {
   Session,
-  SessionBotConfigDoc,
   SessionStatus,
   SessionHistory,
   SessionHistoryInput,
@@ -30,14 +29,12 @@ import type {
   SessionGoalResponse,
 } from '@lody/shared';
 import {
-  createSessionBotConfigDoc,
   getMachineRoomId,
   getMachineFlockDocId,
   getMachineFlockDeleteLocalProjectIds,
   getMachineFlockLocalProjects,
   getSessionRoomId,
   machineFlockKeys,
-  readSessionBotConfigDoc,
   SessionStatusFactory,
   getLocalProjectHistoryProviderKey,
   getServerNow,
@@ -65,11 +62,7 @@ import { usePostHog } from '@/lib/posthog-context';
 // Default import: `debug` is CJS. Named `{ debug }` breaks Vite 8 / TanStack
 // module-runner interop used by site-docs SSR (UNEXPECTED named-export error).
 import debug from 'debug';
-import {
-  activeWorkspaceRuntimeAtom,
-  type SessionDocDraft,
-  type WorkspaceRuntime,
-} from '@/atoms/runtime';
+import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runtime';
 import {
   clearSessionRunConfigDraftsAtom,
   sessionRunConfigDraftAccountAtom,
@@ -318,8 +311,6 @@ export type SessionActions = {
   updateSessionStatus: (sessionId: SessionId, status: SessionStatus) => Promise<void>;
   updateSessionTitle: (sessionId: SessionId, title: string) => Promise<void>;
   updateSessionMetadata: (sessionId: SessionId, patch: Record<string, unknown>) => Promise<void>;
-  readSessionBotConfig: (sessionId: SessionId) => Promise<SessionBotConfigDoc | undefined>;
-  updateSessionBotConfig: (sessionId: SessionId, config: SessionBotConfigDoc) => Promise<void>;
   /** Reassign `SessionMeta.userId` to another workspace member. */
   transferSessionOwner: (sessionId: SessionId, nextUserId: string) => Promise<void>;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
@@ -621,36 +612,6 @@ export function useSessionActions(): SessionActions {
       if (!runtime) throw new Error('Runtime not ready');
       await assertCanManageSessions([sessionId]);
       await runtime.writer.upsertDocMeta(getSessionRoomId(sessionId), patch);
-    },
-    [runtime, assertCanManageSessions]
-  );
-
-  const readSessionBotConfig = useCallback(
-    async (sessionId: SessionId): Promise<SessionBotConfigDoc | undefined> => {
-      if (!runtime) return undefined;
-      return await runtime.sendResources.withSessionStore(sessionId, (sessionStore) =>
-        readSessionBotConfigDoc(sessionStore.getState().botConfig)
-      );
-    },
-    [runtime]
-  );
-
-  const updateSessionBotConfig = useCallback(
-    async (sessionId: SessionId, config: SessionBotConfigDoc) => {
-      if (!runtime) throw new Error('Runtime not ready');
-      await assertCanManageSessions([sessionId]);
-      const normalized = createSessionBotConfigDoc(config);
-      await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
-        sessionStore.setState((draft: SessionDocDraft) => {
-          draft.botConfig = {
-            tone: normalized.tone,
-            instructions: normalized.instructions,
-            customPrompt: undefined,
-            mcpServerIds: normalized.mcpServerIds,
-            skillNames: normalized.skillNames,
-          };
-        });
-      });
     },
     [runtime, assertCanManageSessions]
   );
@@ -1480,8 +1441,6 @@ export function useSessionActions(): SessionActions {
     touchSessionActivity,
     updateSessionStatus,
     updateSessionMetadata,
-    readSessionBotConfig,
-    updateSessionBotConfig,
     acknowledgeSessionFailure,
     setSessionTabClosed,
     transferSessionOwner,

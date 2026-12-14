@@ -21,18 +21,19 @@ import {
   CoordinatorActionIntentSchema,
   CoordinatorActionToneSchema,
   CoordinatorCardKindSchema,
-  derivePrimaryBotId,
+  createSessionCoordinatorMarker,
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   isContainedSession,
   isCoordinatorSession,
   normalizeCoordinatorActionSpecs,
   normalizeCoordinatorProactiveCard,
-  readSessionBotProfile,
+  readSessionBotId,
   type CoordinatorActionSpec,
   type CoordinatorProactiveCardSpec,
   type ScheduleCommand,
 } from '@lody/shared';
+import { readWorkspaceBotsFromRepo } from '@/bot/bot-catalog';
 import {
   resolveCoordinatorOperationOriginThreadId,
   resolveCoordinatorOutboundReplyRef,
@@ -7102,11 +7103,11 @@ export function buildSessionToolServer(
           const decisionTitle = decisionRawTitle.slice(0, 80).trim();
           await daemon.manager.repo
             .upsertDocMeta(getSessionRoomId(ctx.sessionId), {
-              coordinator: {
-                ...meta.coordinator,
+              coordinator: createSessionCoordinatorMarker({
+                botId: readSessionBotId(meta) ?? undefined,
                 pendingDecisionAt: now,
                 ...(decisionTitle ? { pendingDecisionTitle: decisionTitle } : {}),
-              },
+              }),
             })
             .catch(() => {});
         }
@@ -7657,28 +7658,26 @@ export function buildSessionToolServer(
       run: (args) =>
         withMcpWorkspace('mcp-bots-catalog', async ({ ctx, source, workspace, manager }) => {
           try {
-            const aliveSessions = await listAliveSessionMetas(manager);
+            const allBots = await readWorkspaceBotsFromRepo(
+              manager.repo,
+              workspace.id as WorkspaceId
+            );
             const queryLower = args.query?.toLowerCase();
             const kindFilter = args.kind ?? 'all';
             const includeArchived = args.includeArchived ?? false;
             const limit = args.limit ?? 50;
 
-            const matching = aliveSessions
-              .map((entry) => entry.meta)
-              .filter((meta) => {
-                if (!meta || meta.parentSessionId) return false;
-                if (!isCoordinatorSession(meta)) return false;
-                if (meta.userId !== source.userId) return false;
-                if (!includeArchived && meta.isArchived) return false;
-                const profile = readSessionBotProfile(meta);
-                const botKind = profile?.botKind ?? 'primary';
-                if (kindFilter !== 'all' && botKind !== kindFilter) return false;
+            const matching = allBots
+              .filter((bot) => {
+                if (bot.ownerUserId !== source.userId) return false;
+                if (!includeArchived && bot.isArchived) return false;
+                if (kindFilter !== 'all' && bot.kind !== kindFilter) return false;
                 if (queryLower) {
                   const haystack = [
-                    profile?.name ?? meta.title ?? '',
-                    profile?.description ?? '',
-                    profile?.botId ?? '',
-                    meta.id,
+                    bot.name,
+                    bot.description ?? '',
+                    bot.id,
+                    bot.activeSessionId ?? '',
                   ]
                     .join('\n')
                     .toLowerCase();
@@ -7687,34 +7686,22 @@ export function buildSessionToolServer(
                 return true;
               })
               .sort((a, b) => {
-                const aKind = readSessionBotProfile(a)?.botKind ?? 'primary';
-                const bKind = readSessionBotProfile(b)?.botKind ?? 'primary';
-                if (aKind !== bKind) return aKind === 'primary' ? -1 : 1;
-                return Date.parse(a.createdAt ?? '') - Date.parse(b.createdAt ?? '');
+                if (a.kind !== b.kind) return a.kind === 'primary' ? -1 : 1;
+                return a.createdAt - b.createdAt;
               });
 
-            const items = matching.slice(0, limit).map((meta) => {
-              const profile = readSessionBotProfile(meta);
-              const botKind = profile?.botKind ?? 'primary';
-              const botId =
-                profile?.botId ??
-                (botKind === 'primary'
-                  ? derivePrimaryBotId(workspace.id, source.userId)
-                  : undefined);
-              return {
-                ...(botId ? { botId } : {}),
-                botKind,
-                sessionId: meta.id,
-                name: profile?.name ?? meta.title ?? 'Lody',
-                ...(profile?.description ? { description: profile.description } : {}),
-                visibility:
-                  profile?.visibility ?? (botKind === 'primary' ? 'workspace' : 'private'),
-                ...(meta.machineId ? { machineId: meta.machineId } : {}),
-                isCurrent: meta.id === ctx.sessionId,
-                isArchived: Boolean(meta.isArchived),
-                ...(meta.createdAt ? { createdAt: meta.createdAt } : {}),
-              };
-            });
+            const items = matching.slice(0, limit).map((bot) => ({
+              botId: bot.id,
+              botKind: bot.kind,
+              ...(bot.activeSessionId ? { sessionId: bot.activeSessionId } : {}),
+              name: bot.name,
+              ...(bot.description ? { description: bot.description } : {}),
+              visibility: bot.visibility,
+              ...(bot.machineId ? { machineId: bot.machineId } : {}),
+              isCurrent: Boolean(bot.activeSessionId && bot.activeSessionId === ctx.sessionId),
+              isArchived: Boolean(bot.isArchived),
+              createdAt: new Date(bot.createdAt).toISOString(),
+            }));
 
             return {
               content: [

@@ -2,12 +2,12 @@ import * as stylex from '@stylexjs/stylex';
 import {
   DEFAULT_BOT_NAME,
   getSessionRoomId,
-  readSessionBotProfile,
   type CoordinatorReplyRef,
   type GitHubMergeMethod,
   type SessionId,
   type SessionPullRequestView,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Button } from '@lody/ui/button';
@@ -107,7 +107,7 @@ export function CoordinatorConversationProvider({
   const sessionMeta = useAtomValue(
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId as SessionId))
   );
-  const botProfile = readSessionBotProfile(sessionMeta);
+  const botProfile = useBotProfileForSession(sessionMeta, coordinatorSessionId);
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
   const tasks = useCoordinatorTasksData(coordinatorSessionId);

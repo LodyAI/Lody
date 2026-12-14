@@ -10,18 +10,15 @@ import {
 import { File as FileIcon, Pencil } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAtomValue } from 'jotai';
-import { selectAtom } from 'jotai/utils';
 import {
   getSessionRoomId,
   readMessageAuthor,
-  readSessionBotProfile,
   type MessageQueueItem,
-  type SessionBotProfile,
   type SessionId,
   type SessionInputBlock,
-  type SessionMeta,
 } from '@lody/shared';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
 import {
   BotAuthorAvatar,
@@ -185,18 +182,10 @@ export function QueuedMessageDetails({
   const author = readMessageAuthor(item.author);
   const agentSourceSessionId =
     author?.kind === 'agent' && author.sessionId ? (author.sessionId as SessionId) : null;
-  const botProfileAtom = useMemo(
-    () =>
-      selectAtom(
-        sessionMetaAtomFamily(agentSourceSessionId ? getSessionRoomId(agentSourceSessionId) : ''),
-        (meta: SessionMeta | null | undefined): SessionBotProfile | null =>
-          readSessionBotProfile(meta),
-        (a, b) =>
-          a === b || (a !== null && b !== null && a.name === b.name && a.avatarUrl === b.avatarUrl)
-      ),
-    [agentSourceSessionId]
+  const agentSourceMeta = useAtomValue(
+    sessionMetaAtomFamily(agentSourceSessionId ? getSessionRoomId(agentSourceSessionId) : '')
   );
-  const botProfile = useAtomValue(botProfileAtom);
+  const botProfile = useBotProfileForSession(agentSourceMeta, agentSourceSessionId);
   const rows: { term: string; value: ReactNode }[] = [];
   if (author?.kind === 'external') {
     rows.push({

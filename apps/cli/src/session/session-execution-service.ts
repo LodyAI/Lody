@@ -2,10 +2,9 @@ import { machineTurnInterruptionReason, reserveMachineTurn } from './machine-tur
 import {
   isMissingHistoryUserTurn,
   mergeThreadRootsScalar,
-  readSessionBotProfile,
-  readSessionCoordinatorKind,
   resolveProjectFromSessionMeta,
 } from '@lody/shared';
+import { resolveBotSessionBootstrap } from '@/bot/bot-catalog';
 import { verifyAutomationWorktreeHeads } from './automation-worktree';
 import { classifyCapacityFailure } from './acp-error-classification';
 import {
@@ -7998,15 +7997,13 @@ export class SessionExecutionService {
       // and for an existing session worktree: the user's current branch is
       // part of the workspace state being resumed.
       const restoreBranch = project?.branch?.trim() || meta?.baseBranch?.trim() || undefined;
-      const restoreBotConfig =
-        readSessionCoordinatorKind(meta) === 'v1'
-          ? (yield* self.tryPromise(() => sessionDoc.getDocState()))?.botConfig
-          : undefined;
-      const restoreBotProfile = readSessionBotProfile(meta, restoreBotConfig);
+      const restoreBotBootstrap = yield* self.tryPromise(() =>
+        resolveBotSessionBootstrap(self.deps.workspaceDocument.repo, message.workspaceId, meta)
+      );
       const restoreConfig: SessionConfig = {
         projectRun: meta?.projectRun,
-        coordinator: readSessionCoordinatorKind(meta),
-        coordinatorProfile: restoreBotProfile ?? undefined,
+        systemPrompt: restoreBotBootstrap.systemPrompt,
+        exposeCoordinatorTools: restoreBotBootstrap.exposeCoordinatorTools,
         sessionId,
         agentConfigId: restoreTarget.agentConfigId,
         codexAuth: restoreTarget.codexAuth,
@@ -8018,9 +8015,7 @@ export class SessionExecutionService {
         modelId: acpSessionConfig.modelId,
         configOptionValues: acpSessionConfig.configOptionValues,
         memory: acpSessionConfig.memory,
-        mcpServerIds:
-          acpSessionConfig.mcpServerIds ??
-          (restoreBotProfile?.mcpServerIds ? [...restoreBotProfile.mcpServerIds] : []),
+        mcpServerIds: acpSessionConfig.mcpServerIds ?? [...restoreBotBootstrap.defaultMcpServerIds],
         customAcp: restoreTarget.customAcp,
         runtimeOverrides: restoreTarget.runtimeOverrides,
         magpieGatewayUrl: restoreTarget.magpieGatewayUrl,
@@ -9074,24 +9069,22 @@ export class SessionExecutionService {
       fromFeedbackPostId,
     };
     this.deps.logger.debug(`[${sessionId}] session/create summary`, configForLog);
-    const createBotConfig =
-      readSessionCoordinatorKind(existingMeta) === 'v1'
-        ? (await sessionDoc.getDocState())?.botConfig
-        : undefined;
-    const createBotProfile = readSessionBotProfile(existingMeta, createBotConfig);
+    const createBotBootstrap = await resolveBotSessionBootstrap(
+      this.deps.workspaceDocument.repo,
+      workspaceId,
+      existingMeta
+    );
     const sessionConfig: SessionConfig = {
       sessionId,
       workspaceId,
-      coordinator: readSessionCoordinatorKind(existingMeta),
-      coordinatorProfile: createBotProfile ?? undefined,
+      systemPrompt: createBotBootstrap.systemPrompt,
+      exposeCoordinatorTools: createBotBootstrap.exposeCoordinatorTools,
       agentCliType: acpSessionConfig.cliType,
       agentType: acpSessionConfig.agentType,
       modelId: acpSessionConfig.modelId,
       configOptionValues: acpSessionConfig.configOptionValues,
       memory: acpSessionConfig.memory,
-      mcpServerIds:
-        acpSessionConfig.mcpServerIds ??
-        (createBotProfile?.mcpServerIds ? [...createBotProfile.mcpServerIds] : []),
+      mcpServerIds: acpSessionConfig.mcpServerIds ?? [...createBotBootstrap.defaultMcpServerIds],
       agentConfigId: acpSessionConfig.agentConfigId ?? existingMeta?.agentConfigId,
       customAcp: acpSessionConfig.customAcp,
       runtimeOverrides: acpSessionConfig.runtimeOverrides,

@@ -42,13 +42,10 @@ export interface SessionConfig {
   magpieGatewayUrl?: string;
   project?: ProjectRef;
   projectRun?: import('@lody/shared').SessionProjectRun;
-  /**
-   * From `SessionMeta.coordinator`. A coordinator sends its system prompt over ACP on
-   * every session establishment; absent or `none` leaves the conversation unchanged.
-   */
-  coordinator?: import('@lody/shared').SessionCoordinatorKind;
-  /** Optional Bot name and custom instructions from `SessionMeta.coordinator`. */
-  coordinatorProfile?: import('@lody/shared').SessionBotProfile;
+  /** Optional client system prompt appended over ACP on every session establishment. */
+  systemPrompt?: string;
+  /** When true, exposes Bot/coordinator MCP tools (`lody_coordinator_*`) to the agent. */
+  exposeCoordinatorTools?: boolean;
   /**
    * Encrypted turns: rejects execution inputs outside the authorized project scope.
    * Called on every Project group or parent project read from synced metadata,

@@ -4,6 +4,7 @@ import {
   getWorkspaceFlockDocId,
   getWorkspaceMemberGitIdentities,
   listWorkspaceAgentRoles,
+  listWorkspaceBots,
   listWorkspaceMcpServers,
   listWorkspacePinSections,
   listWorkspaceProjects,
@@ -12,6 +13,7 @@ import {
   type MemberGitIdentityPreference,
   type PinSection,
   type ProjectMcpDefault,
+  type WorkspaceBot,
   type WorkspaceFlockEvent,
   type WorkspaceFlockRowMap,
   type WorkspaceMcpServerMeta,
@@ -30,6 +32,8 @@ import type { WorkspaceRuntime } from '@/atoms/runtime';
 export type WorkspaceCatalogSnapshot = {
   servers: WorkspaceMcpServerMeta[];
   roles: AgentRole[];
+  /** First-class Bots in this workspace (primary and specialist). */
+  bots: WorkspaceBot[];
   /** Multi-repository Project groups, sorted by name. */
   projects: WorkspaceProject[];
   /** User pin sections in display order. */
@@ -56,6 +60,7 @@ const EMPTY_ROWS = Object.freeze({}) as WorkspaceFlockRowMap;
 export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   servers: Object.freeze([]) as unknown as WorkspaceMcpServerMeta[],
   roles: Object.freeze([]) as unknown as AgentRole[],
+  bots: Object.freeze([]) as unknown as WorkspaceBot[],
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
   pinSections: Object.freeze([]) as unknown as PinSection[],
   projectMcpDefaults: Object.freeze({}),
@@ -136,6 +141,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   room.rows = rows;
   const servers = reuseUnchanged(previous.servers, listWorkspaceMcpServers(rows));
   const roles = reuseUnchanged(previous.roles, listWorkspaceAgentRoles(rows));
+  const bots = reuseUnchanged(previous.bots, listWorkspaceBots(rows));
   const projects = reuseUnchanged(previous.projects, listWorkspaceProjects(rows));
   const pinSections = reuseUnchanged(previous.pinSections, listWorkspacePinSections(rows));
   const projectMcpDefaults = reuseUnchangedRecord(
@@ -149,6 +155,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   if (
     servers === previous.servers &&
     roles === previous.roles &&
+    bots === previous.bots &&
     projects === previous.projects &&
     pinSections === previous.pinSections &&
     projectMcpDefaults === previous.projectMcpDefaults &&
@@ -161,6 +168,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
   emit(room, {
     servers,
     roles,
+    bots,
     projects,
     pinSections,
     projectMcpDefaults,

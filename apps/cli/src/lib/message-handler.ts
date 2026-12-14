@@ -8,7 +8,6 @@ import {
 import type { MachineStatusResponse } from '@lody/shared';
 import { noopTonboHoldHandle, type TonboHoldHandle } from './tonbo-hold';
 import { readManagedOperation } from './managed-daemon-release';
-import { resolveCoordinatorPromptReplyHeader } from './coordinator-reply-context';
 import type { ManagedDaemonUpgradeOptions } from '@lody/shared';
 import type { SessionDirectoryListRequest } from '@lody/shared';
 import {
@@ -21,7 +20,6 @@ import {
   type SessionHistorySubscription,
   type SessionHistorySubscriptionRequest,
   isContainedSession,
-  isCoordinatorSession,
   resolveProjectFromSessionMeta,
   withAgentSessionDefaults,
 } from '@lody/shared';
@@ -314,10 +312,6 @@ import {
 import { getHostMachineProtocolCapabilities } from '../agent/managed-agent-runtime';
 import { ISession, SessionManager } from '../session/session-manager';
 import { getDefaultSessionWorkdir } from '../session/session';
-import {
-  extractChildDirectTailSummary,
-  resolveCoordinatorProjectFactsDelta,
-} from './coordinator-project-delta';
 import { captureCli } from '@/lib/analytics/posthog';
 import { LoroDocumentManager, SessionDocument, subscribeSessionChanges } from './loro/doc';
 import {
@@ -465,11 +459,7 @@ import {
 } from '@/session/session-edit-and-resend-service';
 import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
-import {
-  buildChildTurnWatchdogSnapshot,
-  CoordinatorChildWatchdog,
-} from '@/orchestration/coordinator-child-watchdog';
-import { classifyMachinePresence } from '@/commands/session-machine-presence';
+import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -480,7 +470,6 @@ import {
 import { getLodyOperationStorePath, LodyOperationStore } from '@/orchestration/operation-store';
 import {
   createSessionResult,
-  resolveTurnDispatchDefaultsFromHistory,
   sendSessionChatResult,
   type CreateOptions,
   type ResolvedTurnDispatchConfig,
@@ -1163,7 +1152,7 @@ export class MessageHandler {
   private sessionForkService: SessionForkService;
   private sessionEditAndResendService: SessionEditAndResendService;
   private operationCoordinator: LodyOperationCoordinator;
-  private coordinatorChildWatchdog: CoordinatorChildWatchdog;
+  private botRuntime: BotRuntimeService;
   private turnPostProcessingService: TurnPostProcessingService;
   private localProjectControlService: LocalProjectControlService;
   /** The session's own workspace (its worktree), shared by `file/preview` and `file/list-dir`. */
@@ -2991,111 +2980,14 @@ export class MessageHandler {
     }
   }
 
-  private async readReplyContextHeader(
-    workspaceId: WorkspaceId,
-    sessionId: SessionId,
-    userTurnId: string | undefined
-  ): Promise<string | undefined> {
-    if (!userTurnId) return undefined;
-    try {
-      const ownMetaRow = await this.workspaceDocument.repo
-        .getDocMeta(getSessionRoomId(sessionId))
-        .catch(() => undefined);
-      const isCoordinator = isCoordinatorSession(ownMetaRow?.meta as SessionMeta | undefined);
-      const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
-      const backend = await this.getSessionBackend(sessionDoc);
-      return await resolveCoordinatorPromptReplyHeader({
-        history: backend.history,
-        workspaceId,
-        userTurnId,
-        isCoordinator,
-        readSessionTitle: async (targetId) => {
-          const targetRow = await this.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(targetId))
-            .catch(() => undefined);
-          return (targetRow?.meta as SessionMeta | undefined)?.title;
-        },
-        readSessionLatestUserMsgId: async (targetId) => {
-          const targetRow = await this.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(targetId))
-            .catch(() => undefined);
-          return (targetRow?.meta as SessionMeta | undefined)?.latestUserMsgId;
-        },
-      });
-    } catch (error) {
-      this.logger.warn(
-        `[${sessionId}] Omitting reply context for ${userTurnId}: ${formatErrorMessage(error)}`
-      );
-      return undefined;
-    }
-  }
-
-  private coordinatorTriggers?: import('@/automations/connectors/service').CoordinatorTriggerService;
-
   setCoordinatorTriggers(
     service: import('@/automations/connectors/service').CoordinatorTriggerService | undefined
   ): void {
-    this.coordinatorTriggers = service;
+    this.botRuntime.setTriggers(service);
   }
 
   readCoordinatorStoreDiagnostics(sessionId: SessionId) {
-    return this.operationCoordinator.readCoordinatorStoreDiagnostics(sessionId);
-  }
-
-  private async readProjectFactsDeltaHeader(
-    workspaceId: WorkspaceId,
-    sessionId: SessionId,
-    userTurnId: string | undefined
-  ): Promise<string | undefined> {
-    if (!userTurnId) return undefined;
-    try {
-      const ownMetaRow = await this.workspaceDocument.repo
-        .getDocMeta(getSessionRoomId(sessionId))
-        .catch(() => undefined);
-      const ownMeta = ownMetaRow?.meta as SessionMeta | undefined;
-      if (!isCoordinatorSession(ownMeta) || !ownMeta?.userId) return undefined;
-      const cursorStore = this.operationCoordinator.getCoordinatorCursorStore();
-      if (!cursorStore) return undefined;
-      const [sessionDoc, aliveSessions] = await Promise.all([
-        this.workspaceDocument.getOrCreateSessionDoc(sessionId),
-        listAliveSessionMetas(this.workspaceDocument),
-      ]);
-      const docState = await sessionDoc.getDocState();
-      return await resolveCoordinatorProjectFactsDelta({
-        workspaceId,
-        coordinatorSessionId: sessionId,
-        coordinatorUserId: ownMeta.userId,
-        userTurnId,
-        allSessionMetas: aliveSessions.map((entry) => entry.meta),
-        rawWorkItems: docState?.workItems,
-        cursorStore,
-        readChildTail: async (childSessionId, previousLatestUserMsgId) => {
-          const childMetaRow = await this.workspaceDocument.repo
-            .getDocMeta(getSessionRoomId(childSessionId))
-            .catch(() => undefined);
-          const childMeta = childMetaRow?.meta as SessionMeta | undefined;
-          const remoteTimeout =
-            childMeta?.machineId && childMeta.machineId !== this.machineId ? 800 : 0;
-          return await this.workspaceDocument.readSessionDocTransiently(
-            childSessionId,
-            async (childDoc) => {
-              const childBackend = await this.getSessionBackend(childDoc);
-              return await extractChildDirectTailSummary({
-                history: childBackend.history,
-                coordinatorSessionId: sessionId,
-                previousLatestUserMsgId,
-              });
-            },
-            { remoteSyncTimeoutMs: remoteTimeout }
-          );
-        },
-      });
-    } catch (error) {
-      this.logger.warn(
-        `[${sessionId}] Omitting project facts delta for ${userTurnId}: ${formatErrorMessage(error)}`
-      );
-      return undefined;
-    }
+    return this.botRuntime.readDiagnostics(sessionId);
   }
 
   private async buildAcpPromptBlocks(args: {
@@ -3265,11 +3157,15 @@ export class MessageHandler {
     });
 
     // Build the full text prompt: comment references first, then user text
-    const [senderHeader, replyContextHeader, projectFactsDeltaHeader] = await Promise.all([
+    const [senderHeader, botPromptHeaders] = await Promise.all([
       this.readSenderHeader(args.sessionId, args.userTurnId),
-      this.readReplyContextHeader(args.workspaceId, args.sessionId, args.userTurnId),
-      this.readProjectFactsDeltaHeader(args.workspaceId, args.sessionId, args.userTurnId),
+      this.botRuntime.resolveTurnPromptHeaders({
+        workspaceId: args.workspaceId,
+        sessionId: args.sessionId,
+        userTurnId: args.userTurnId,
+      }),
     ]);
+    const { replyContextHeader, projectFactsDeltaHeader } = botPromptHeaders;
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
       ...(projectFactsDeltaHeader ? [projectFactsDeltaHeader] : []),
@@ -5352,119 +5248,16 @@ export class MessageHandler {
         return state?.workItems;
       },
     });
-    this.coordinatorChildWatchdog = new CoordinatorChildWatchdog({
+    this.botRuntime = new BotRuntimeService({
       machineId: this.machineId,
+      workspaceId: this.workspaceId,
+      workspaceDocument: this.workspaceDocument,
+      operationCoordinator: this.operationCoordinator,
       logger: this.logger,
-      now: getServerNow,
-      listSessionMetas: async () =>
-        (await listAliveSessionMetas(this.workspaceDocument)).map((row) => row.meta),
-      readSessionMeta: async (sessionId) => {
-        const row = await this.workspaceDocument.repo.getDocMeta(getSessionRoomId(sessionId));
-        return row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
-      },
-      readCoordinatorWorkItems: async (coordinatorSessionId) => {
-        const doc = await this.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId);
-        const state = await doc.getDocState();
-        return state?.workItems;
-      },
       hasLocalActiveTurn: (sessionId) =>
         this.executionService.getExecutionSnapshot(sessionId).hasActiveTurn,
-      readMachinePresence: async (targetMachineId) =>
-        classifyMachinePresence(
-          await this.workspaceDocument.getMachinePresenceView(),
-          targetMachineId
-        ),
-      isOwnerViewingSession: (sessionId, userId) => {
-        try {
-          const states = this.workspaceDocument.getPresenceStates?.() ?? {};
-          const nowMs = getServerNow();
-          for (const state of Object.values(states)) {
-            if (
-              state.kind === 'session-viewing' &&
-              state.sessionId === sessionId &&
-              state.userId === userId &&
-              isFreshLodyPresenceState(state, nowMs)
-            ) {
-              return true;
-            }
-          }
-        } catch (error) {
-          reportIfWasmFault(error);
-        }
-        return false;
-      },
-      readChildTurnSnapshot: async (sessionId, userTurnId, meta) => {
-        if (meta.machineId !== this.machineId) {
-          return undefined;
-        }
-        const doc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
-        const backend = await createSessionBackend(doc, meta);
-        const read = await backend.readTurn(`assistant:${userTurnId}`);
-        const assistantTurn = read.state === 'ready' ? read.turn : undefined;
-        return buildChildTurnWatchdogSnapshot(assistantTurn, meta);
-      },
-      dispatchWake: async ({ coordinator, payload, prompt }) => {
-        const cliType = coordinator.cliType;
-        const agentType = coordinator.agentType;
-        if (!cliType || !agentType || !coordinator.userId) return;
-
-        const doc = await this.workspaceDocument.getOrCreateSessionDoc(coordinator.id);
-        const backend = await createSessionBackend(doc, coordinator);
-        const historyCount = await backend.readHistoryCount();
-        const recentRows = await backend.readHistoryDirectory(
-          Math.max(0, historyCount - 12),
-          historyCount
-        );
-        const defaults = resolveTurnDispatchDefaultsFromHistory(
-          recentRows.flatMap((entry) =>
-            entry.scalars?.role === 'user'
-              ? [
-                  {
-                    role: 'user' as const,
-                    inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
-                  },
-                ]
-              : []
-          ),
-          coordinator
-        );
-        const now = getServerNow();
-        const wakeUserTurnId = crypto.randomUUID();
-        const acpSessionConfig = {
-          ...normalizeSessionTurnInputConfig(defaults),
-          prompt,
-          inputBlocks: [{ type: 'text' as const, text: prompt }],
-          cliType,
-          agentType,
-          ...(coordinator.acpSessionId ? { resume: coordinator.acpSessionId } : {}),
-        };
-        const e2eeIntent = this.workspaceDocument.isEncryptedWorkspace()
-          ? await this.workspaceDocument.signMachineInput({
-              sessionId: coordinator.id,
-              targetMachineId: this.machineId,
-              userTurnId: wakeUserTurnId,
-              inputConfig: acpSessionConfig,
-            })
-          : undefined;
-        await doc.pushMessageQueue({
-          task: prompt,
-          userId: coordinator.userId,
-          userTurnId: wakeUserTurnId,
-          operationId: `watchdog:${payload.childSessionId}:${payload.userTurnId}:${payload.reason}`,
-          timestamp: new Date(now).toISOString(),
-          isEditing: false,
-          editingStartedAt: undefined,
-          project: coordinator.project,
-          acpSessionConfig,
-          e2eeIntent,
-        });
-        if (doc.handle) {
-          const updatedAt = Math.max(now, (coordinator.messageQueueUpdatedAt ?? 0) + 1);
-          await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(coordinator.id), {
-            messageQueueUpdatedAt: updatedAt,
-          } as Partial<SessionMeta>);
-        }
-        void this.sessionDispatchWatcher.enqueueSessionCheck(coordinator.id);
+      enqueueSessionCheck: (sessionId) => {
+        void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
       },
     });
 
@@ -9185,7 +8978,9 @@ export class MessageHandler {
           manager: this.workspaceDocument,
           readInvocation: (sessionId) => this.readActiveInvocation(sessionId),
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
-          ...(this.coordinatorTriggers ? { coordinatorTriggers: this.coordinatorTriggers } : {}),
+          ...(this.botRuntime.getTriggers()
+            ? { coordinatorTriggers: this.botRuntime.getTriggers() }
+            : {}),
           host: localSessionHost,
           wakeOperations: () => {
             void this.operationCoordinator.wake('mcp-handoff');
@@ -9242,7 +9037,9 @@ export class MessageHandler {
             );
           },
           readActiveAssistantTurnId: (sessionId) => this.store.getTurnId(sessionId),
-          ...(this.coordinatorTriggers ? { coordinatorTriggers: this.coordinatorTriggers } : {}),
+          ...(this.botRuntime.getTriggers()
+            ? { coordinatorTriggers: this.botRuntime.getTriggers() }
+            : {}),
           withdrawQueuedInput: async (args) => await this.withdrawQueuedInput(args),
           ...localSessionHost,
         },
@@ -14293,7 +14090,7 @@ export class MessageHandler {
   async startSessionDispatchWatcher(): Promise<void> {
     await this.sessionDispatchWatcher.start();
     this.operationCoordinator.start();
-    this.coordinatorChildWatchdog.start();
+    this.botRuntime.start();
   }
 
   startMachineRpcServer(): void {
@@ -14975,7 +14772,7 @@ export class MessageHandler {
   stopNewIdentityRestoreDispatch(): void {
     this.executionService.stopNewIdentityRestoreExecutions();
     this.sessionDispatchWatcher.stop();
-    void this.coordinatorChildWatchdog.stop();
+    void this.botRuntime.stop();
     void this.operationCoordinator
       .stop()
       .catch((cause) =>
@@ -14989,7 +14786,7 @@ export class MessageHandler {
     this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
     this.sessionDispatchWatcher.stop();
-    await this.coordinatorChildWatchdog.stop();
+    await this.botRuntime.stop();
     this.executionService.stopCompletionPublication();
     void this.operationCoordinator
       .recoverStop()
@@ -15001,7 +14798,7 @@ export class MessageHandler {
     this.acpInteractionStopping = true;
     this.agentConfigExchanges?.close();
     await (await this.acpInteractionOwner)?.close();
-    await this.coordinatorChildWatchdog.stop();
+    await this.botRuntime.stop();
     this.executionService.stopCompletionPublication();
     const inboxShutdown = this.operationCoordinator.recoverStop();
     void inboxShutdown.catch((cause) =>

@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  MachineId,
-  SessionCoordinatorDiagnosticsResponse,
-  SessionHistoryParsed,
-  SessionId,
-  SessionMeta,
-  SessionStatus,
-  WorkspaceId,
+import {
+  WORKSPACE_BOT_VERSION,
+  findPrimaryWorkspaceBot,
+  listSpecialistWorkspaceBots,
+  type BotId,
+  type MachineId,
+  type SessionCoordinatorDiagnosticsResponse,
+  type SessionHistoryParsed,
+  type SessionId,
+  type SessionMeta,
+  type SessionStatus,
+  type WorkspaceBot,
+  type WorkspaceId,
 } from '@lody/shared';
 import { buildCoordinatorObservabilitySnapshot } from '../src/components/project-mode/coordinator-observability-model';
 import {
@@ -15,9 +20,7 @@ import {
   buildProjectBoard,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
-  findWorkspaceBotSession,
   hasMultiplePullRequestRepos,
-  listWorkspaceSpecialistBotSessions,
   resolveBotSidebarBadgeCount,
   resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
@@ -205,129 +208,102 @@ describe('project board', () => {
     expect(Object.values(result).flat()).toEqual([]);
   });
 
-  it('resolves one primary workspace Bot preferring unbound Bot sessions over legacy project-bound coordinators', () => {
-    const created = (minute: number) => `2026-11-12T00:${String(minute).padStart(2, '0')}:00.000Z`;
-    const legacyBound = session('legacy-bound', {
-      coordinator: { version: 1 },
-      createdAt: created(10),
-      lastMessageAt: 999,
-      project: { kind: 'local', localProjectId: 'proj-a' },
-    });
-    const preOnboardingUnbound = session('pre-onboarding', {
-      coordinator: { version: 1 },
-      createdAt: created(10),
-      project: undefined,
-    });
-    const unboundOriginal = session('unbound-original', {
-      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
-      createdAt: created(1),
-      lastMessageAt: 999,
-      project: undefined,
-    });
-    const unboundReplacement = session('unbound-replacement', {
-      coordinator: { version: 1, mode: 'bot', name: '小水母' },
-      createdAt: created(5),
-      lastMessageAt: 1,
-      project: undefined,
-    });
-    const theirs = session('theirs', {
-      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
-      createdAt: created(9),
-      userId: 'user-2',
-      project: undefined,
-    });
-    const archived = session('archived', {
-      coordinator: { version: 1, mode: 'bot', name: 'Lody' },
-      createdAt: created(8),
+  it('finds primary and specialist WorkspaceBot entities for the current user while filtering archived and other-owner bots', () => {
+    const primaryMine: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:primary:ws-1:user-1' as BotId,
+      ownerUserId: 'user-1',
+      kind: 'primary',
+      visibility: 'workspace',
+      name: '塞尔达',
+      machineId,
+      activeSessionId: 'sess-primary' as SessionId,
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const primaryTheirs: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:primary:ws-1:user-2' as BotId,
+      ownerUserId: 'user-2',
+      kind: 'primary',
+      visibility: 'workspace',
+      name: 'Teammate Primary',
+      machineId,
+      activeSessionId: 'sess-theirs' as SessionId,
+      createdAt: 110,
+      updatedAt: 110,
+      revision: 1,
+    };
+    const specialistLate: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:spec:user-1:late' as BotId,
+      ownerUserId: 'user-1',
+      kind: 'specialist',
+      visibility: 'workspace',
+      name: 'Release Bot',
+      machineId,
+      activeSessionId: 'spec-late' as SessionId,
+      createdAt: 300,
+      updatedAt: 300,
+      revision: 1,
+    };
+    const specialistEarly: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:spec:user-1:early' as BotId,
+      ownerUserId: 'user-1',
+      kind: 'specialist',
+      visibility: 'private',
+      name: 'Issue Triage Bot',
+      machineId,
+      activeSessionId: 'spec-early' as SessionId,
+      createdAt: 200,
+      updatedAt: 200,
+      revision: 1,
+    };
+    const specialistArchived: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:spec:user-1:arch' as BotId,
+      ownerUserId: 'user-1',
+      kind: 'specialist',
+      visibility: 'private',
+      name: 'Old Bot',
+      machineId,
+      activeSessionId: 'spec-archived' as SessionId,
       isArchived: true,
-      project: undefined,
-    });
-    const plain = session('plain', { createdAt: created(7), project: undefined });
-
-    expect(
-      findWorkspaceBotSession(
-        [
-          legacyBound,
-          preOnboardingUnbound,
-          unboundOriginal,
-          unboundReplacement,
-          theirs,
-          archived,
-          plain,
-        ],
-        'user-1'
-      )?.id
-    ).toBe('unbound-replacement');
-    expect(
-      findWorkspaceBotSession([legacyBound, preOnboardingUnbound, theirs], 'user-1')
-    ).toBeNull();
-    expect(findWorkspaceBotSession([unboundOriginal], null)).toBeNull();
-
-    const specialistLate = session('spec-late', {
-      coordinator: {
-        version: 1,
-        mode: 'bot',
-        botKind: 'specialist',
-        botId: 'bot:spec:user-1:late',
-        name: 'Release Bot',
-        visibility: 'workspace',
-      },
-      createdAt: created(12),
-      project: undefined,
-    });
-    const specialistEarly = session('spec-early', {
-      coordinator: {
-        version: 1,
-        mode: 'bot',
-        botKind: 'specialist',
-        botId: 'bot:spec:user-1:early',
-        name: 'Issue Triage Bot',
-        visibility: 'private',
-      },
-      createdAt: created(3),
-      project: undefined,
-    });
-    const specialistArchived = session('spec-archived', {
-      coordinator: {
-        version: 1,
-        mode: 'bot',
-        botKind: 'specialist',
-        botId: 'bot:spec:user-1:arch',
-        name: 'Old Bot',
-        visibility: 'private',
-      },
-      createdAt: created(2),
-      isArchived: true,
-      project: undefined,
-    });
-    const specialistTheirs = session('spec-theirs', {
-      coordinator: {
-        version: 1,
-        mode: 'bot',
-        botKind: 'specialist',
-        botId: 'bot:spec:user-2:a',
-        name: 'Teammate Bot',
-        visibility: 'workspace',
-      },
-      createdAt: created(4),
-      userId: 'user-2',
-      project: undefined,
-    });
+      createdAt: 150,
+      updatedAt: 150,
+      revision: 1,
+    };
+    const specialistTheirs: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:spec:user-2:a' as BotId,
+      ownerUserId: 'user-2',
+      kind: 'specialist',
+      visibility: 'workspace',
+      name: 'Teammate Bot',
+      machineId,
+      activeSessionId: 'spec-theirs' as SessionId,
+      createdAt: 250,
+      updatedAt: 250,
+      revision: 1,
+    };
 
     const mixed = [
-      unboundOriginal,
+      primaryMine,
+      primaryTheirs,
       specialistLate,
       specialistEarly,
       specialistArchived,
       specialistTheirs,
-      plain,
     ];
-    expect(findWorkspaceBotSession(mixed, 'user-1')?.id).toBe('unbound-original');
-    expect(listWorkspaceSpecialistBotSessions(mixed, 'user-1').map((s) => s.id)).toEqual([
-      'spec-early',
-      'spec-late',
+    expect(findPrimaryWorkspaceBot(mixed, 'user-1')?.id).toBe(primaryMine.id);
+    expect(findPrimaryWorkspaceBot(mixed, null)).toBeNull();
+    expect(listSpecialistWorkspaceBots(mixed, 'user-1').map((b) => b.id)).toEqual([
+      'bot:spec:user-1:early',
+      'bot:spec:user-1:late',
     ]);
-    expect(listWorkspaceSpecialistBotSessions(mixed, null)).toEqual([]);
+    expect(listSpecialistWorkspaceBots(mixed, null)).toEqual([]);
   });
 
   it('derives cross-project and cross-machine origin badges and counts Bot needs-you child tasks', () => {
@@ -987,13 +963,13 @@ describe('project board', () => {
 
   it('tracks independent unread counters across multiple specialist Bots and prunes removed sessions', () => {
     const specA = session('spec-a', {
-      coordinator: { version: 1, mode: 'bot', botKind: 'specialist', name: 'Release Bot' },
+      coordinator: { version: 1, botId: 'bot:spec:user-1:a' as BotId },
       project: undefined,
       lastMessageAt: 100,
       lastReadAt: 100,
     });
     const specB = session('spec-b', {
-      coordinator: { version: 1, mode: 'bot', botKind: 'specialist', name: 'Triage Bot' },
+      coordinator: { version: 1, botId: 'bot:spec:user-1:b' as BotId },
       project: undefined,
       lastMessageAt: 150,
       lastReadAt: 50,
@@ -1025,11 +1001,40 @@ describe('project board', () => {
     expect(extractActiveSessionIdFromPathname('/acme/sessions/sess-123')).toBe('sess-123');
     expect(extractActiveSessionIdFromPathname('/acme/today')).toBeNull();
 
+    const primaryBotId = 'bot:primary:ws-1:user-1' as BotId;
+    const specialistBotId = 'bot:spec:user-1:release' as BotId;
+    const bots: WorkspaceBot[] = [
+      {
+        v: WORKSPACE_BOT_VERSION,
+        id: primaryBotId,
+        ownerUserId: 'user-1',
+        kind: 'primary',
+        visibility: 'workspace',
+        name: '塞尔达',
+        machineId,
+        activeSessionId: 'bot-primary' as SessionId,
+        createdAt: 100,
+        updatedAt: 100,
+        revision: 1,
+      },
+      {
+        v: WORKSPACE_BOT_VERSION,
+        id: specialistBotId,
+        ownerUserId: 'user-1',
+        kind: 'specialist',
+        visibility: 'private',
+        name: '发布助手',
+        machineId,
+        activeSessionId: 'bot-release' as SessionId,
+        createdAt: 200,
+        updatedAt: 200,
+        revision: 1,
+      },
+    ];
     const primaryBot = session('bot-primary', {
       coordinator: {
         version: 1,
-        mode: 'bot',
-        name: '塞尔达',
+        botId: primaryBotId,
         pendingDecisionAt: 500,
         pendingDecisionTitle: '发布分支已切好，是否推送 TestFlight？',
       },
@@ -1038,7 +1043,7 @@ describe('project board', () => {
       lastReadAt: 200,
     });
     const specialistBot = session('bot-release', {
-      coordinator: { version: 1, mode: 'bot', botKind: 'specialist', name: '发布助手' },
+      coordinator: { version: 1, botId: specialistBotId },
       project: undefined,
       lastMessageAt: 300,
       lastReadAt: 300,
@@ -1062,6 +1067,7 @@ describe('project board', () => {
     // On Today (no active session): all 3 items are visible (unsuppressed), newest first.
     const onToday = collectGlobalNeedsYouItems({
       sessions: all,
+      bots,
       childSessionsByParent: childMap,
       currentUserId: 'user-1',
       liveSessionStatuses: liveStatuses,
@@ -1077,11 +1083,12 @@ describe('project board', () => {
     ]);
     expect(onToday[0]?.botName).toBe('发布助手');
     expect(onToday[1]?.botName).toBe('塞尔达');
+    expect(onToday[1]?.botId).toBe(primaryBotId);
 
-    // Inside specialistBot: waitingChild is suppressed because specialistBot's Dynamic Island handles it,
-    // while primaryBot's decision card still surfaces!
+    // Inside specialistBot (by botId or activeSessionId): waitingChild is suppressed while primaryBot surfaces.
     const inSpecialist = collectGlobalNeedsYouItems({
       sessions: all,
+      bots,
       childSessionsByParent: childMap,
       currentUserId: 'user-1',
       liveSessionStatuses: liveStatuses,
@@ -1099,6 +1106,7 @@ describe('project board', () => {
     const readPrimary = session('bot-primary', { ...primaryBot, lastReadAt: 500 });
     const afterRead = collectGlobalNeedsYouItems({
       sessions: [readPrimary, specialistBot, waitingChild, standaloneFailed],
+      bots,
       childSessionsByParent: childMap,
       currentUserId: 'user-1',
       liveSessionStatuses: liveStatuses,

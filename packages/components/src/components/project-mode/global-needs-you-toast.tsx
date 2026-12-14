@@ -1,12 +1,13 @@
 import * as stylex from '@stylexjs/stylex';
 import {
   isSessionOwnedByCoordinatorWorkItems,
-  isStandaloneBotSession,
-  readSessionBotProfile,
-  type SessionBotProfile,
+  readSessionPendingDecision,
+  type BotId,
   type SessionMeta,
   type SessionStatus,
+  type WorkspaceBot,
 } from '@lody/shared';
+import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useLocation, useRouter } from '@tanstack/react-router';
@@ -205,6 +206,7 @@ export interface GlobalNeedsYouItem {
   readonly key: string;
   readonly kind: GlobalNeedsYouKind;
   readonly targetSessionId: string;
+  readonly botId: BotId | null;
   readonly botSessionId: string | null;
   readonly botName: string | null;
   readonly botAvatarUrl: string | null;
@@ -230,6 +232,7 @@ export function extractActiveSessionIdFromPathname(pathname: string): string | n
  */
 export function collectGlobalNeedsYouItems(options: {
   sessions: readonly SessionMeta[];
+  bots?: readonly WorkspaceBot[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
@@ -238,6 +241,7 @@ export function collectGlobalNeedsYouItems(options: {
 }): GlobalNeedsYouItem[] {
   const {
     sessions,
+    bots = [],
     childSessionsByParent,
     currentUserId,
     liveSessionStatuses,
@@ -245,37 +249,40 @@ export function collectGlobalNeedsYouItems(options: {
     currentSessionId,
   } = options;
 
-  const botsById = new Map<string, { session: SessionMeta; profile: SessionBotProfile }>();
+  const sessionsById = new Map<string, SessionMeta>();
+  for (const session of sessions) {
+    sessionsById.set(session.id, session);
+  }
+
+  const botsByActiveSessionId = new Map<string, { bot: WorkspaceBot; session: SessionMeta }>();
   if (currentUserId) {
-    for (const session of sessions) {
-      if (session.isArchived || session.parentSessionId) continue;
-      if (session.userId !== currentUserId) continue;
-      if (!isStandaloneBotSession(session)) continue;
-      const profile = readSessionBotProfile(session);
-      if (profile) {
-        botsById.set(session.id, { session, profile });
-      }
+    for (const bot of bots) {
+      if (bot.isArchived || bot.ownerUserId !== currentUserId) continue;
+      const session = sessionsById.get(bot.activeSessionId);
+      if (!session || session.isArchived) continue;
+      botsByActiveSessionId.set(session.id, { bot, session });
     }
   }
 
   const out: GlobalNeedsYouItem[] = [];
 
   // 1. Bot decision cards emitted since the user last read that Bot.
-  for (const { session: botSession, profile } of botsById.values()) {
-    const decisionAt = profile.pendingDecisionAt;
-    if (typeof decisionAt !== 'number' || decisionAt <= 0) continue;
+  for (const { bot, session: botSession } of botsByActiveSessionId.values()) {
+    const pendingDecision = readSessionPendingDecision(botSession);
+    if (!pendingDecision) continue;
     const lastReadAt = typeof botSession.lastReadAt === 'number' ? botSession.lastReadAt : 0;
-    if (decisionAt <= lastReadAt) continue;
+    if (pendingDecision.at <= lastReadAt) continue;
     out.push({
-      key: `decision:${botSession.id}:${decisionAt}`,
+      key: `decision:${botSession.id}:${pendingDecision.at}`,
       kind: 'decision',
       targetSessionId: botSession.id,
+      botId: bot.id,
       botSessionId: botSession.id,
-      botName: profile.name,
-      botAvatarUrl: profile.avatarUrl ?? null,
-      title: profile.pendingDecisionTitle?.trim() || botSession.title?.trim() || profile.name,
-      createdAt: decisionAt,
-      suppressedOnCurrentView: currentSessionId === botSession.id,
+      botName: bot.name,
+      botAvatarUrl: bot.avatarUrl ?? null,
+      title: pendingDecision.title || botSession.title?.trim() || bot.name,
+      createdAt: pendingDecision.at,
+      suppressedOnCurrentView: currentSessionId === bot.id || currentSessionId === botSession.id,
     });
   }
 
@@ -285,12 +292,12 @@ export function collectGlobalNeedsYouItems(options: {
     if (!isSessionInMyScope(session, currentUserId)) continue;
 
     // Identify owning Bot (if any) so we show its identity and suppress when already viewing that Bot.
-    let ownerBot: { session: SessionMeta; profile: SessionBotProfile } | null = null;
+    let ownerBot: { bot: WorkspaceBot; session: SessionMeta } | null = null;
     const directOwnerId = session.openedBySessionId ?? session.parentSessionId;
-    if (directOwnerId && botsById.has(directOwnerId)) {
-      ownerBot = botsById.get(directOwnerId)!;
-    } else if (botsById.size > 0) {
-      for (const candidate of botsById.values()) {
+    if (directOwnerId && botsByActiveSessionId.has(directOwnerId)) {
+      ownerBot = botsByActiveSessionId.get(directOwnerId)!;
+    } else if (botsByActiveSessionId.size > 0) {
+      for (const candidate of botsByActiveSessionId.values()) {
         if (isSessionOwnedByCoordinatorWorkItems(session, candidate.session.id)) {
           ownerBot = candidate;
           break;
@@ -323,15 +330,17 @@ export function collectGlobalNeedsYouItems(options: {
       awaitingUserSince ?? activity.latestMessageAt ?? (Date.parse(session.createdAt) || 0);
     const suppressedOnCurrentView =
       currentSessionId === session.id ||
-      (ownerBot !== null && currentSessionId === ownerBot.session.id);
+      (ownerBot !== null &&
+        (currentSessionId === ownerBot.bot.id || currentSessionId === ownerBot.session.id));
 
     out.push({
       key,
       kind,
       targetSessionId: session.id,
+      botId: ownerBot?.bot.id ?? null,
       botSessionId: ownerBot?.session.id ?? null,
-      botName: ownerBot?.profile.name ?? null,
-      botAvatarUrl: ownerBot?.profile.avatarUrl ?? null,
+      botName: ownerBot?.bot.name ?? null,
+      botAvatarUrl: ownerBot?.bot.avatarUrl ?? null,
       title: session.title?.trim() || '',
       createdAt,
       suppressedOnCurrentView,
@@ -513,6 +522,7 @@ export function GlobalNeedsYouToastHost() {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { allActiveSessions } = useVisibleSessionMetas();
+  const { bots } = useWorkspaceBotsCatalog();
   const { currentUserId } = useMySessionScope();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
   const sendStates = useAtomValue(sessionSendStatesAtom);
@@ -534,6 +544,7 @@ export function GlobalNeedsYouToastHost() {
     () =>
       collectGlobalNeedsYouItems({
         sessions: allActiveSessions,
+        bots,
         childSessionsByParent,
         currentUserId,
         liveSessionStatuses,
@@ -542,6 +553,7 @@ export function GlobalNeedsYouToastHost() {
       }),
     [
       allActiveSessions,
+      bots,
       childSessionsByParent,
       currentSessionId,
       currentUserId,
@@ -559,10 +571,10 @@ export function GlobalNeedsYouToastHost() {
     (item: GlobalNeedsYouItem) => {
       dismiss();
       if (!workspaceSlug) return;
-      if (item.botSessionId && item.targetSessionId === item.botSessionId) {
+      if (item.botId && item.botSessionId && item.targetSessionId === item.botSessionId) {
         void router.navigate({
           to: '/$workspaceName/bots/$botId',
-          params: { workspaceName: workspaceSlug, botId: item.targetSessionId },
+          params: { workspaceName: workspaceSlug, botId: item.botId },
         });
         return;
       }

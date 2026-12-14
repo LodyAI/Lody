@@ -14,6 +14,7 @@ export type {
   AbsolutePath,
   AgentConfigId,
   AgentRoleId,
+  BotId,
   BindingId,
   ClientId,
   MachineId,
@@ -158,6 +159,7 @@ export * from './mcp-readiness';
 export * from './official-mcp-catalog';
 export * from './agent-role';
 export * from './agent-role-proposal';
+export * from './workspace-bot';
 export * from './workspace-flock';
 export * from './pinned-sections';
 export * from './status-view';

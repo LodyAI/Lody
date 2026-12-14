@@ -6,13 +6,13 @@ import {
   getSessionRoomId,
   parseCoordinatorAnchorId,
   parseThreadRootsScalar,
-  readSessionBotProfile,
   type CoordinatorReplyRef,
   type GitHubMergeMethod,
   type SessionHistoryParsed,
   type SessionId,
   type SessionPullRequestView,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -631,7 +631,7 @@ export function CoordinatorThreadPanel({
   const coordinatorMeta = useAtomValue(
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))
   );
-  const botProfile = readSessionBotProfile(coordinatorMeta);
+  const botProfile = useBotProfileForSession(coordinatorMeta, coordinatorSessionId);
   const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
   const botAvatarUrl = botProfile?.avatarUrl ?? null;
   const { readBubbleKeys, toggleBubbleRead } = useCoordinatorReadBubbles(coordinatorSessionId);

@@ -1,12 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import {
-  createSessionBotConfigDoc,
-  createSessionCoordinatorMarker,
-  DEFAULT_BOT_NAME,
-  DEFAULT_BOT_TONE,
-  readSessionBotProfile,
-  type SessionId,
-} from '@lody/shared';
+import { DEFAULT_BOT_NAME, DEFAULT_BOT_TONE } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
@@ -20,14 +13,15 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceSlugAtom, getAllAgentConfigAtom, settingsDialogOpenAtom } from '@/atoms';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { useSessionDoc } from '@/hooks/use-session-doc';
+import {
+  useWorkspaceBotActions,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
-import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { toast } from '@/lib/toast';
 import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
 import { useResetBotConversation } from '@/components/project-mode/bot-onboarding';
 import { LodyBotMascot, readLocalBotAvatarDataUrl } from '@/components/project-mode/lody-bot-icon';
-import { findWorkspaceBotSession } from '@/components/project-mode/project-board-model';
 import { settingContainerClass } from '.';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
@@ -517,34 +511,21 @@ export function BotSetting() {
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const setSettingsOpen = useSetAtom(settingsDialogOpenAtom);
-  const { allActiveSessions } = useVisibleSessionMetas();
-  const { currentUserId } = useMySessionScope();
+  const { primaryBot } = useWorkspaceBotsCatalog();
+  const { upsert: upsertBot } = useWorkspaceBotActions();
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const allAgentConfigs = useAtomValue(getAllAgentConfigAtom);
-  const { updateSessionMetadata, updateSessionBotConfig } = useSessionActions();
+  const { updateSessionMetadata } = useSessionActions();
   const { resetBotConversation, creating: creatingNewConversation } = useResetBotConversation();
   const [saving, setSaving] = useState(false);
 
-  const botSession = useMemo(
-    () => findWorkspaceBotSession(allActiveSessions, currentUserId),
-    [allActiveSessions, currentUserId]
-  );
-  const { doc: botSessionDoc } = useSessionDoc(botSession?.id ?? ('' as SessionId), {
-    enabled: Boolean(botSession),
-    syncEnabled: false,
-  });
-  const profile = useMemo(
-    () => readSessionBotProfile(botSession, botSessionDoc.botConfig),
-    [botSession, botSessionDoc.botConfig]
-  );
-
-  const machineName = botSession
-    ? machines.get(botSession.machineId)?.name?.trim() || botSession.machineId
+  const machineName = primaryBot
+    ? machines.get(primaryBot.machineId)?.name?.trim() || primaryBot.machineId
     : null;
   const agentName = useMemo(() => {
-    if (!botSession?.agentConfigId) return null;
-    return allAgentConfigs.find((cfg) => cfg.id === botSession.agentConfigId)?.name ?? null;
-  }, [allAgentConfigs, botSession?.agentConfigId]);
+    if (!primaryBot?.agentConfigId) return null;
+    return allAgentConfigs.find((cfg) => cfg.id === primaryBot.agentConfigId)?.name ?? null;
+  }, [allAgentConfigs, primaryBot?.agentConfigId]);
 
   const handleSave = async ({
     name,
@@ -557,32 +538,19 @@ export function BotSetting() {
     instructions: string;
     avatarUrl: string | null;
   }) => {
-    if (!botSession || saving) return;
+    if (!primaryBot || saving) return;
     setSaving(true);
     try {
-      const nextMarker = createSessionCoordinatorMarker({
-        botId: profile?.botId,
-        botKind: profile?.botKind,
+      await upsertBot({
+        ...primaryBot,
         name,
-        description: profile?.description,
-        avatarUrl,
-        visibility: profile?.visibility,
+        avatarUrl: avatarUrl ?? undefined,
+        tone: tone.trim() || undefined,
+        instructions: instructions.trim() || undefined,
+        updatedAt: Date.now(),
+        revision: primaryBot.revision + 1,
       });
-      await Promise.all([
-        updateSessionMetadata(botSession.id, {
-          title: name,
-          coordinator: nextMarker,
-        }),
-        updateSessionBotConfig(
-          botSession.id,
-          createSessionBotConfigDoc({
-            tone,
-            instructions,
-            mcpServerIds: profile?.mcpServerIds,
-            skillNames: profile?.skillNames,
-          })
-        ),
-      ]);
+      void updateSessionMetadata(primaryBot.activeSessionId, { title: name }).catch(() => {});
       toast.success(t('settings.bot.saved', 'Assistant settings saved'));
     } catch (error) {
       toast.error(
@@ -596,11 +564,11 @@ export function BotSetting() {
   };
 
   const handleOpenBot = () => {
-    if (!workspaceSlug || !botSession) return;
+    if (!workspaceSlug || !primaryBot) return;
     setSettingsOpen(false);
     void router.navigate({
       to: '/$workspaceName/bots/$botId',
-      params: { workspaceName: workspaceSlug, botId: botSession.id },
+      params: { workspaceName: workspaceSlug, botId: primaryBot.id },
     });
   };
 
@@ -614,8 +582,8 @@ export function BotSetting() {
   };
 
   const handleNewConversation = () => {
-    if (!botSession || !workspaceSlug) return;
-    void resetBotConversation(botSession, {
+    if (!primaryBot || !workspaceSlug) return;
+    void resetBotConversation(primaryBot, {
       onCreated: (botId) => {
         setSettingsOpen(false);
         void router.navigate({
@@ -628,18 +596,18 @@ export function BotSetting() {
 
   return (
     <BotSettingView
-      hasBot={Boolean(botSession)}
-      initialName={profile?.name ?? DEFAULT_BOT_NAME}
-      initialTone={profile?.tone ?? ''}
-      initialInstructions={profile?.instructions ?? profile?.customPrompt ?? ''}
-      initialAvatarUrl={profile?.avatarUrl ?? null}
+      hasBot={Boolean(primaryBot)}
+      initialName={primaryBot?.name ?? DEFAULT_BOT_NAME}
+      initialTone={primaryBot?.tone ?? ''}
+      initialInstructions={primaryBot?.instructions ?? ''}
+      initialAvatarUrl={primaryBot?.avatarUrl ?? null}
       machineName={machineName}
       agentName={agentName}
       saving={saving}
       creatingNewConversation={creatingNewConversation}
       onSave={handleSave}
-      onNewConversation={botSession ? handleNewConversation : undefined}
-      onOpenBot={botSession ? handleOpenBot : undefined}
+      onNewConversation={primaryBot ? handleNewConversation : undefined}
+      onOpenBot={primaryBot ? handleOpenBot : undefined}
       onStartOnboarding={handleStartOnboarding}
     />
   );

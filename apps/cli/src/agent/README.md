@@ -596,7 +596,7 @@ conversation that sends a client system prompt. `AgentClient` receives it as the
 `session/new`, `session/load`, `session/resume` and `session/fork`, including
 edit-and-resend replacements, because adapters persist it only on some paths. Append
 keeps the provider's own instructions, tools and permissions. The prompt text is
-[`session/coordinator-system-prompt.md`](../session/coordinator-system-prompt.md),
+[`bot/bot-system-prompt.md`](../bot/bot-system-prompt.md),
 sent verbatim.
 
 Support is read from `initialize`: an object at

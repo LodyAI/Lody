@@ -10,7 +10,7 @@ import {
   getAgentRoleEmoji,
   type AgentMessageAuthor,
   type ExternalMessageAuthor,
-  type SessionBotProfile,
+  type BotProfile,
   type SessionId,
 } from '@lody/shared';
 import { MessageSquare } from 'lucide-react';
@@ -135,7 +135,7 @@ export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
   onNavigateSession,
 }: {
   author: AgentMessageAuthor;
-  botProfile?: SessionBotProfile | null;
+  botProfile?: BotProfile | null;
   onNavigateSession?: (target: SessionNavigationTarget) => void;
 }) {
   const { t } = useTranslation();
@@ -148,9 +148,7 @@ export const MessageAuthorIdentity = memo(function MessageAuthorIdentity({
   const BrandIcon = author.brandId ? AGENT_BRAND_ICONS[author.brandId] : undefined;
   const unknownIcon = <span>{Array.from(author.name)[0] ?? '?'}</span>;
   const agentGlyph = BrandIcon ? (
-    <BrandIcon
-      className={stylex.props(botProfile ? styles.inlineGlyph : styles.glyph).className}
-    />
+    <BrandIcon className={stylex.props(botProfile ? styles.inlineGlyph : styles.glyph).className} />
   ) : author.cliType && author.agentType ? (
     <AgentIcon
       cliType={author.cliType}

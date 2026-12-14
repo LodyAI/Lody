@@ -3,11 +3,11 @@ import {
   buildSessionTurnInputConfig,
   getAcpCapabilityCacheKey,
   normalizeSessionInputBlocks,
-  readSessionBotProfile,
   resolveActiveAssistantTurnId,
   resolveSessionAcpRuntimeConfig,
   resolveSessionConversationConfig,
   resolveSessionConversationSourceFence,
+  toBotProfile,
   type CoordinatorReplyRef,
   type McpServerId,
   type MessageQueueItem,
@@ -16,7 +16,9 @@ import {
   type SessionInputBlock,
   type SessionMeta,
   type SessionStatus,
+  type WorkspaceBot,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
@@ -169,6 +171,7 @@ export interface BotChatSurfaceHandle {
 
 export interface BotChatSurfaceProps {
   session: SessionMeta;
+  bot?: WorkspaceBot | null;
   isVisible?: boolean;
   syncEnabled?: boolean;
   replyDraft?: CoordinatorReplyRef | null;
@@ -259,6 +262,7 @@ export const BotChatSurface = memo(
   forwardRef<BotChatSurfaceHandle, BotChatSurfaceProps>(function BotChatSurface(
     {
       session,
+      bot = null,
       isVisible = true,
       syncEnabled = true,
       replyDraft = null,
@@ -514,9 +518,10 @@ export const BotChatSurface = memo(
       provider: null,
     });
 
+    const catalogBotProfile = useBotProfileForSession(session);
     const botProfile = useMemo(
-      () => readSessionBotProfile(session, sessionDoc?.botConfig),
-      [session, sessionDoc?.botConfig]
+      () => (bot ? toBotProfile(bot) : catalogBotProfile),
+      [bot, catalogBotProfile]
     );
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
       existingSession: true,

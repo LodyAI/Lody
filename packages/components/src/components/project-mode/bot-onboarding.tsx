@@ -1,19 +1,18 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
   DEFAULT_BOT_TONE,
   derivePrimaryBotId,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
-  readSessionBotProfile,
-  stripArchivedBotCoordinatorMarker,
   type AgentConfigMeta,
+  type BotId,
   type MachineId,
   type SessionId,
-  type SessionMeta,
+  type WorkspaceBot,
 } from '@lody/shared';
+import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
@@ -958,102 +957,65 @@ export function BotOnboardingView({
 }
 
 /**
- * Creates a fresh underlying Bot conversation carrying over the existing Bot's
- * name, avatar, tone, instructions, machine, and agent configuration, best-effort
- * archives the previous Bot shell (leaving child worker tasks untouched), and
- * navigates straight to the new conversation (which renders a UI-only empty state).
+ * Creates a fresh underlying conversation for an existing `WorkspaceBot`, updates
+ * `bot.activeSessionId` in Workspace Flock (keeping the Bot's identity, persona,
+ * and permanent `/bots/$botId` URL intact), and archives the previous shell.
  */
 export function useResetBotConversation() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const userId = useWorkspaceLocalAccountId();
-  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
-  const {
-    createSession,
-    archiveSession,
-    readSessionBotConfig,
-    updateSessionBotConfig,
-    updateSessionMetadata,
-  } = useSessionActions();
+  const { createSession, archiveSession } = useSessionActions();
+  const { upsert: upsertBot } = useWorkspaceBotActions();
   const [creating, setCreating] = useState(false);
 
   const resetBotConversation = useCallback(
     async (
-      currentSession: SessionMeta,
-      options?: { workspaceSlug?: string | null; onCreated?: (sessionId: SessionId) => void }
+      bot: WorkspaceBot,
+      options?: { workspaceSlug?: string | null; onCreated?: (botId: BotId) => void }
     ): Promise<SessionId | null> => {
       if (creating || !userId) return null;
       setCreating(true);
       try {
-        const existingBotConfig = await readSessionBotConfig(currentSession.id).catch(
-          () => undefined
-        );
-        const profile = readSessionBotProfile(currentSession, existingBotConfig);
-        const name = profile?.name ?? DEFAULT_BOT_NAME;
         const matchedConfig =
-          (currentSession.agentConfigId
-            ? allExecutorConfigs.find((cfg) => cfg.id === currentSession.agentConfigId)
+          (bot.agentConfigId
+            ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
             : undefined) ??
           allExecutorConfigs.find(
-            (cfg) => cfg.machineId === currentSession.machineId && isSupportedBotAgentConfig(cfg)
+            (cfg) => cfg.machineId === bot.machineId && isSupportedBotAgentConfig(cfg)
           );
-        const coordinator = createSessionCoordinatorMarker({
-          botId:
-            profile?.botId ??
-            (profile?.botKind !== 'specialist' && workspaceId
-              ? derivePrimaryBotId(workspaceId, userId)
-              : undefined),
-          botKind: profile?.botKind,
-          name,
-          description: profile?.description,
-          avatarUrl: profile?.avatarUrl,
-          visibility: profile?.visibility,
-        });
         const created = await createSession({
           userId,
-          machineId: currentSession.machineId,
-          agentConfigId: matchedConfig?.id ?? currentSession.agentConfigId,
-          cliType: matchedConfig?.cliType ?? currentSession.cliType,
-          agentType: matchedConfig?.agentType ?? currentSession.agentType,
+          machineId: bot.machineId,
+          agentConfigId: matchedConfig?.id ?? bot.agentConfigId,
+          cliType: matchedConfig?.cliType ?? 'builtin',
+          agentType: matchedConfig?.agentType ?? 'sorbet',
           ...(matchedConfig?.customAcp ? { customAcp: matchedConfig.customAcp } : {}),
           ...(matchedConfig?.runtimeOverrides
             ? { runtimeOverrides: matchedConfig.runtimeOverrides }
             : {}),
           ...(matchedConfig?.env ? { env: matchedConfig.env } : {}),
-          title: name,
-          coordinator,
+          title: bot.name,
+          coordinator: createSessionCoordinatorMarker({ botId: bot.id }),
         });
 
-        const nextBotConfig = createSessionBotConfigDoc({
-          tone: profile?.tone,
-          instructions: profile?.instructions ?? profile?.customPrompt,
-          mcpServerIds: profile?.mcpServerIds,
-          skillNames: profile?.skillNames,
+        await upsertBot({
+          ...bot,
+          activeSessionId: created.sessionId,
+          agentConfigId: matchedConfig?.id ?? bot.agentConfigId,
+          updatedAt: Date.now(),
+          revision: bot.revision + 1,
         });
-        if (
-          nextBotConfig.tone ||
-          nextBotConfig.instructions ||
-          nextBotConfig.mcpServerIds?.length ||
-          nextBotConfig.skillNames?.length
-        ) {
-          await updateSessionBotConfig(created.sessionId, nextBotConfig);
-        }
 
-        const strippedPrevMarker = stripArchivedBotCoordinatorMarker(currentSession);
-        if (strippedPrevMarker) {
-          void updateSessionMetadata(currentSession.id, {
-            coordinator: strippedPrevMarker,
-          }).catch(() => {});
-        }
-        void archiveSession(currentSession.id, { includeOpenedSessions: false }).catch(() => {});
+        void archiveSession(bot.activeSessionId, { includeOpenedSessions: false }).catch(() => {});
 
         if (options?.onCreated) {
-          options.onCreated(created.sessionId);
+          options.onCreated(bot.id);
         } else if (options?.workspaceSlug) {
           void navigate({
             to: '/$workspaceName/bots/$botId',
-            params: { workspaceName: options.workspaceSlug, botId: created.sessionId },
+            params: { workspaceName: options.workspaceSlug, botId: bot.id },
           });
         }
         return created.sessionId;
@@ -1068,35 +1030,23 @@ export function useResetBotConversation() {
         setCreating(false);
       }
     },
-    [
-      allExecutorConfigs,
-      archiveSession,
-      createSession,
-      creating,
-      navigate,
-      readSessionBotConfig,
-      t,
-      updateSessionBotConfig,
-      updateSessionMetadata,
-      userId,
-      workspaceId,
-    ]
+    [allExecutorConfigs, archiveSession, createSession, creating, navigate, t, upsertBot, userId]
   );
 
   return { resetBotConversation, creating };
 }
 
 /**
- * Connected workspace Bot onboarding host. Creates the unbound Bot session on
- * the chosen agent and navigates straight into the Bot conversation (which
- * displays a UI-only empty state before the first user turn).
+ * Connected workspace Bot onboarding host. Creates the Bot's initial underlying
+ * session + first-class `WorkspaceBot` entity in Workspace Flock, and navigates
+ * straight to `/$workspaceName/bots/$botId`.
  */
 export function BotOnboarding({
   workspaceSlug,
   onCreated,
 }: {
   workspaceSlug: string;
-  onCreated?: (sessionId: SessionId) => void;
+  onCreated?: (botId: BotId) => void;
 }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -1106,7 +1056,8 @@ export function BotOnboarding({
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
-  const { createSession, updateSessionBotConfig } = useSessionActions();
+  const { createSession } = useSessionActions();
+  const { upsert: upsertBot } = useWorkspaceBotActions();
   const [submitting, setSubmitting] = useState(false);
 
   const onlineIdSet = useMemo(() => new Set(onlineMachines.map((m) => m.id)), [onlineMachines]);
@@ -1141,15 +1092,10 @@ export function BotOnboarding({
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
   }) => {
-    if (submitting || !userId) return;
+    if (submitting || !userId || !workspaceId) return;
     setSubmitting(true);
     try {
-      const coordinator = createSessionCoordinatorMarker({
-        ...(workspaceId ? { botId: derivePrimaryBotId(workspaceId, userId) } : {}),
-        botKind: 'primary',
-        name,
-        avatarUrl,
-      });
+      const botId = derivePrimaryBotId(workspaceId, userId);
       const created = await createSession({
         userId,
         machineId,
@@ -1160,20 +1106,34 @@ export function BotOnboarding({
         runtimeOverrides: agentConfig.runtimeOverrides,
         env: agentConfig.env,
         title: name,
-        coordinator,
+        coordinator: createSessionCoordinatorMarker({ botId }),
       });
 
-      const initialBotConfig = createSessionBotConfigDoc({ tone, instructions });
-      if (initialBotConfig.tone || initialBotConfig.instructions) {
-        await updateSessionBotConfig(created.sessionId, initialBotConfig);
-      }
+      const now = Date.now();
+      await upsertBot({
+        v: 1,
+        id: botId,
+        kind: 'primary',
+        ownerUserId: userId,
+        visibility: 'workspace',
+        name,
+        ...(avatarUrl ? { avatarUrl } : {}),
+        activeSessionId: created.sessionId,
+        machineId,
+        agentConfigId: agentConfig.id,
+        ...(tone.trim() ? { tone: tone.trim() } : {}),
+        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+        createdAt: now,
+        updatedAt: now,
+        revision: 1,
+      });
 
       if (onCreated) {
-        onCreated(created.sessionId);
+        onCreated(botId);
       } else {
         void navigate({
           to: '/$workspaceName/bots/$botId',
-          params: { workspaceName: workspaceSlug, botId: created.sessionId },
+          params: { workspaceName: workspaceSlug, botId },
         });
       }
     } catch (error) {

@@ -3,7 +3,7 @@ import {
   DEFAULT_BOT_NAME,
   getSessionRoomId,
   parseBrowserAddress,
-  readSessionBotProfile,
+  type BotId,
   type CoordinatorReplyRef,
   type SessionId,
   type SessionMeta,
@@ -43,6 +43,7 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { useResolvedMachineMeta } from '@/hooks/use-resolved-machine-meta';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useWorkspaceBotById, useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { isMacOSElectronRenderer, useElectronFullscreen } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
 import type { SessionNavigationTarget } from '@/lib/session-navigation';
@@ -213,10 +214,11 @@ const styles = stylex.create({
 });
 
 export interface BotDetailProps {
-  botSessionId: SessionId;
+  /** First-class `BotId` from `/$workspaceName/bots/$botId` (also falls back to `activeSessionId`). */
+  botId: BotId | string;
 }
 
-export function BotDetail({ botSessionId }: BotDetailProps) {
+export function BotDetail({ botId }: BotDetailProps) {
   const { t } = useTranslation();
   const router = useRouter();
   const isMobile = useIsMobile();
@@ -228,8 +230,13 @@ export function BotDetail({ botSessionId }: BotDetailProps) {
   const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const metaCacheReady = useAtomValue(docMetaCacheReadyAtom);
+  const { loaded: botsCatalogLoaded } = useWorkspaceBotsCatalog();
+  const bot = useWorkspaceBotById(botId);
+  const botSessionId = (bot?.activeSessionId ?? botId) as SessionId;
   const activeSession = useAtomValue(sessionMetaAtomFamily(getSessionRoomId(botSessionId)));
-  const { machine: sessionMachine } = useResolvedMachineMeta(activeSession?.machineId);
+  const { machine: sessionMachine } = useResolvedMachineMeta(
+    bot?.machineId ?? activeSession?.machineId
+  );
   const isLeftSidebarHidden = useAtomValue(mainPageAtWindowEdgeAtom);
   const showNavigationSidebar = useSetAtom(showNavigationSidebarAtom);
 
@@ -628,8 +635,8 @@ export function BotDetail({ botSessionId }: BotDetailProps) {
     }
   }, [activePanelTabId, sidePanelTabs]);
 
-  if (!activeSession) {
-    if (!metaCacheReady) {
+  if (!activeSession || (botsCatalogLoaded && bot?.isArchived)) {
+    if (!metaCacheReady || !botsCatalogLoaded) {
       return (
         <div {...stylex.props(styles.centerState)}>
           <Spinner />
@@ -665,9 +672,8 @@ export function BotDetail({ botSessionId }: BotDetailProps) {
     );
   }
 
-  const botProfile = readSessionBotProfile(activeSession);
-  const botName = botProfile?.name ?? DEFAULT_BOT_NAME;
-  const botAvatarUrl = botProfile?.avatarUrl ?? null;
+  const botName = bot?.name ?? activeSession.title?.trim() ?? DEFAULT_BOT_NAME;
+  const botAvatarUrl = bot?.avatarUrl ?? null;
 
   const panelToggleLabel = isPanelOpen
     ? t('sessions.sidebar.hide', 'Hide sidebar')
@@ -705,20 +711,24 @@ export function BotDetail({ botSessionId }: BotDetailProps) {
       avatarUrl={botAvatarUrl}
       machineName={sessionMachine?.name ?? null}
       onIdentityClick={() => {
-        if (botProfile?.botKind === 'specialist') {
+        if (bot?.kind === 'specialist') {
           setSpecialistSettingsOpen(true);
           return;
         }
         openSettings('bot');
       }}
       identityTitle={
-        botProfile?.botKind === 'specialist'
+        bot?.kind === 'specialist'
           ? t('bot.specialist.editTitle', 'Specialist Bot Settings')
           : t('settings.tabs.bot', 'Assistant')
       }
-      onNewConversation={() => {
-        void resetBotConversation(activeSession, { workspaceSlug });
-      }}
+      onNewConversation={
+        bot
+          ? () => {
+              void resetBotConversation(bot, { workspaceSlug });
+            }
+          : undefined
+      }
       newConversationLabel={t('bot.newConversation', 'New chat')}
       newConversationTitle={t(
         'bot.newConversationTooltip',
@@ -741,6 +751,7 @@ export function BotDetail({ botSessionId }: BotDetailProps) {
     <BotChatSurface
       ref={botChatRef}
       session={activeSession}
+      bot={bot}
       isVisible={true}
       syncEnabled={true}
       replyDraft={replyDraft}
@@ -1010,12 +1021,12 @@ export function BotDetail({ botSessionId }: BotDetailProps) {
           </div>
         )}
 
-        {botProfile?.botKind === 'specialist' ? (
+        {bot?.kind === 'specialist' ? (
           <SpecialistBotDialog
             open={specialistSettingsOpen}
             onOpenChange={setSpecialistSettingsOpen}
             mode="edit"
-            editSession={activeSession}
+            editBot={bot}
             onArchived={() => {
               if (workspaceSlug) {
                 void router.navigate({

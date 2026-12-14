@@ -1,9 +1,9 @@
 import {
-  readSessionBotProfile,
-  readSessionCoordinatorKind,
   resolveSessionConversationConfig,
   type MemoryBinding,
+  type WorkspaceId,
 } from '@lody/shared';
+import { resolveBotSessionBootstrap } from '@/bot/bot-catalog';
 import {
   areConcreteAgentIdentitiesEqual,
   buildPendingUserHistoryEntry,
@@ -619,16 +619,14 @@ export class SessionEditAndResendService {
     if (options.requireResume && !meta.acpSessionId) {
       throw new Error('The session has no resumable ACP runtime identity.');
     }
-    const [agentConfig, user, botConfig] = await Promise.all([
+    const [agentConfig, user, botBootstrap] = await Promise.all([
       this.deps.workspaceDocument.getAgentConfigById(meta.agentConfigId, meta.machineId),
       this.deps.userResolver.resolve(requestedByUserId),
-      readSessionCoordinatorKind(meta) === 'v1'
-        ? this.deps.workspaceDocument
-            .getOrCreateSessionDoc(meta.id)
-            .then((doc) => doc.getDocState())
-            .then((state) => state?.botConfig)
-            .catch(() => undefined)
-        : Promise.resolve(undefined),
+      resolveBotSessionBootstrap(
+        this.deps.workspaceDocument.repo,
+        this.deps.workspaceId as WorkspaceId,
+        meta
+      ),
     ]);
     if (!agentConfig) {
       throw new Error('The session agent configuration is unavailable.');
@@ -646,8 +644,8 @@ export class SessionEditAndResendService {
         agentConfigId: meta.agentConfigId,
         agentCliType: meta.cliType,
         agentType: meta.agentType,
-        coordinator: readSessionCoordinatorKind(meta),
-        coordinatorProfile: readSessionBotProfile(meta, botConfig) ?? undefined,
+        systemPrompt: botBootstrap.systemPrompt,
+        exposeCoordinatorTools: botBootstrap.exposeCoordinatorTools,
         memory,
         mcpServerIds,
         customAcp: agentConfig.customAcp,

@@ -1,16 +1,29 @@
 import { describe, expect, it } from 'vitest';
 
 import { AGENT_ROLE_VERSION, type AgentRole } from '../src/agent-role';
-import type { AgentConfigId, AgentRoleId, MachineId, McpServerId } from '../src/ids';
+import type {
+  AgentConfigId,
+  AgentRoleId,
+  BotId,
+  MachineId,
+  McpServerId,
+  SessionId,
+  WorkspaceId,
+} from '../src/ids';
 import {
   applyWorkspaceFlockRowEvents,
+  deleteWorkspaceBotFromFlock,
   deleteWorkspaceMemberGitIdentityFromFlock,
   getProjectMcpDefaults,
+  getWorkspaceBot,
   getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
+  listWorkspaceBots,
   listWorkspacePinSections,
+  readWorkspaceBotFromFlock,
   readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
+  writeWorkspaceBotToFlock,
   writeWorkspaceMemberGitIdentityToFlock,
   listWorkspaceMcpServers,
   readWorkspaceFlockRowsFromFlock,
@@ -19,6 +32,19 @@ import {
   type WorkspaceFlockKey,
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
+import {
+  BOT_AVATAR_URL_MAX_CHARS,
+  BOT_DESCRIPTION_MAX_CHARS,
+  WORKSPACE_BOT_VERSION,
+  canManageWorkspaceBot,
+  canReadWorkspaceBot,
+  derivePrimaryBotId,
+  findPrimaryWorkspaceBot,
+  findWorkspaceBotBySessionId,
+  listSpecialistWorkspaceBots,
+  toBotProfile,
+  type WorkspaceBot,
+} from '../src/workspace-bot';
 import {
   buildGitHubNoreplyEmail,
   resolveConfiguredLodyGitIdentity,
@@ -386,5 +412,108 @@ describe('member git commit identity preferences', () => {
       email: 'ada@work.example',
       kind: 'custom',
     });
+  });
+});
+
+describe('WorkspaceBot first-class catalog rows', () => {
+  it('stores, normalizes, lists, updates, and deletes Bot entities in Workspace Flock', () => {
+    const flock = new FakeWorkspaceFlock();
+    const wsId = 'ws-bot-1' as WorkspaceId;
+    const primaryId = derivePrimaryBotId(wsId, 'user-1');
+    const releaseId = 'bot:spec:user-1:rel' as BotId;
+    const teammateId = 'bot:spec:user-2:ops' as BotId;
+
+    const primaryBot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: primaryId,
+      ownerUserId: 'user-1',
+      kind: 'primary',
+      visibility: 'workspace',
+      name: '塞尔达',
+      tone: '你是塞尔达公主，简洁直接。',
+      instructions: '主动同步关键进展。',
+      machineId: 'machine-1' as MachineId,
+      agentConfigId: 'config-1' as AgentConfigId,
+      activeSessionId: 'sess-primary-1' as SessionId,
+      mcpServerIds: [id('mcp-github')],
+      skillNames: ['release-checklist'],
+      createdAt: 100,
+      updatedAt: 100,
+      revision: 1,
+    };
+    const releaseBot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: releaseId,
+      ownerUserId: 'user-1',
+      kind: 'specialist',
+      visibility: 'private',
+      name: 'Release Bot',
+      description: 'x'.repeat(BOT_DESCRIPTION_MAX_CHARS + 40),
+      avatarUrl: `data:image/png;base64,${'A'.repeat(BOT_AVATAR_URL_MAX_CHARS + 20)}`,
+      machineId: 'machine-1' as MachineId,
+      agentConfigId: 'config-1' as AgentConfigId,
+      activeSessionId: 'sess-release-1' as SessionId,
+      createdAt: 200,
+      updatedAt: 200,
+      revision: 1,
+    };
+    const teammateBot: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: teammateId,
+      ownerUserId: 'user-2',
+      kind: 'specialist',
+      visibility: 'workspace',
+      name: 'Ops Bot',
+      machineId: 'machine-2' as MachineId,
+      activeSessionId: 'sess-teammate-1' as SessionId,
+      createdAt: 150,
+      updatedAt: 150,
+      revision: 1,
+    };
+
+    expect(writeWorkspaceBotToFlock(flock, primaryBot)).toBe(true);
+    expect(writeWorkspaceBotToFlock(flock, primaryBot)).toBe(false);
+    expect(writeWorkspaceBotToFlock(flock, releaseBot)).toBe(true);
+    expect(writeWorkspaceBotToFlock(flock, teammateBot)).toBe(true);
+
+    const rows = readWorkspaceFlockRowsFromFlock(flock);
+    const listed = listWorkspaceBots(rows);
+    expect(listed.map((b) => b.id)).toEqual([primaryId, teammateId, releaseId]);
+
+    const storedRelease = getWorkspaceBot(rows, releaseId)!;
+    expect(storedRelease.description?.length).toBe(BOT_DESCRIPTION_MAX_CHARS);
+    expect(storedRelease.avatarUrl).toBeUndefined();
+    expect(readWorkspaceBotFromFlock(flock, primaryId)).toEqual(primaryBot);
+
+    expect(canReadWorkspaceBot(releaseBot, 'user-1')).toBe(true);
+    expect(canReadWorkspaceBot(releaseBot, 'user-2')).toBe(false);
+    expect(canReadWorkspaceBot(teammateBot, 'user-1')).toBe(true);
+    expect(canManageWorkspaceBot(teammateBot, 'user-1')).toBe(false);
+    expect(canManageWorkspaceBot(teammateBot, 'user-2')).toBe(true);
+
+    expect(findPrimaryWorkspaceBot(listed, 'user-1')?.id).toBe(primaryId);
+    expect(findPrimaryWorkspaceBot(listed, 'user-2')).toBeNull();
+    expect(listSpecialistWorkspaceBots(listed, 'user-1').map((b) => b.id)).toEqual([releaseId]);
+    expect(findWorkspaceBotBySessionId(listed, 'sess-primary-1' as SessionId)?.id).toBe(primaryId);
+
+    const profile = toBotProfile(primaryBot);
+    expect(profile).toMatchObject({
+      botId: primaryId,
+      botKind: 'primary',
+      name: '塞尔达',
+      tone: '你是塞尔达公主，简洁直接。',
+      instructions: '主动同步关键进展。',
+      mcpServerIds: ['mcp-github'],
+      skillNames: ['release-checklist'],
+    });
+
+    expect(deleteWorkspaceBotFromFlock(flock, releaseId)).toBe(true);
+    expect(deleteWorkspaceBotFromFlock(flock, releaseId)).toBe(false);
+    expect(readWorkspaceBotFromFlock(flock, releaseId)).toBeUndefined();
+
+    const afterRemoteDelete = applyWorkspaceFlockRowEvents(rows, [
+      { key: workspaceFlockKeys.bot(teammateId) },
+    ]);
+    expect(getWorkspaceBot(afterRemoteDelete, teammateId)).toBeUndefined();
   });
 });

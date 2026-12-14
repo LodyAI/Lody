@@ -1,20 +1,18 @@
 import * as stylex from '@stylexjs/stylex';
 import {
-  createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   createSpecialistBotId,
   DEFAULT_BOT_TONE,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
-  readSessionBotProfile,
-  stripArchivedBotCoordinatorMarker,
   type AgentConfigMeta,
+  type BotId,
+  type BotVisibility,
   type MachineId,
   type McpServerId,
-  type SessionBotVisibility,
-  type SessionId,
-  type SessionMeta,
+  type WorkspaceBot,
 } from '@lody/shared';
+import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
@@ -43,7 +41,6 @@ import { currentWorkspaceIdAtom, getAllAgentConfigAtom } from '@/atoms';
 import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { useProjectSkills } from '@/hooks/use-project-skills';
 import { useSessionActions } from '@/hooks/use-session-actions';
-import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
@@ -466,17 +463,17 @@ export interface SpecialistBotDialogProps {
   readonly open: boolean;
   readonly onOpenChange: (next: boolean) => void;
   readonly mode: 'create' | 'edit';
-  readonly editSession?: SessionMeta | null;
+  readonly editBot?: WorkspaceBot | null;
   readonly preferredMachineId?: MachineId | null;
-  readonly onCreated?: (sessionId: SessionId) => void;
-  readonly onArchived?: (sessionId: SessionId) => void;
+  readonly onCreated?: (botId: BotId) => void;
+  readonly onArchived?: (botId: BotId) => void;
 }
 
 export function SpecialistBotDialog({
   open,
   onOpenChange,
   mode,
-  editSession,
+  editBot,
   preferredMachineId,
   onCreated,
   onArchived,
@@ -488,25 +485,11 @@ export function SpecialistBotDialog({
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
   const { servers: workspaceMcpServers } = useWorkspaceCatalog();
-  const { createSession, updateSessionMetadata, updateSessionBotConfig, archiveSession } =
-    useSessionActions();
+  const { createSession, updateSessionMetadata, archiveSession } = useSessionActions();
+  const { upsert: upsertBot } = useWorkspaceBotActions();
   const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const { doc: editSessionDoc } = useSessionDoc(
-    open && mode === 'edit' && editSession ? editSession.id : ('' as SessionId),
-    {
-      enabled: open && mode === 'edit' && Boolean(editSession),
-      syncEnabled: false,
-    }
-  );
-  const editProfile = useMemo(
-    () =>
-      mode === 'edit' && editSession
-        ? readSessionBotProfile(editSession, editSessionDoc.botConfig)
-        : null,
-    [editSession, editSessionDoc.botConfig, mode]
-  );
 
   const supportedBotAgentConfigs = useMemo(
     () => allExecutorConfigs.filter((config) => isSupportedBotAgentConfig(config)),
@@ -549,7 +532,7 @@ export function SpecialistBotDialog({
   const [tone, setTone] = useState(defaultToneText);
   const [instructions, setInstructions] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
-  const [visibility, setVisibility] = useState<SessionBotVisibility>('private');
+  const [visibility, setVisibility] = useState<BotVisibility>('private');
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
@@ -557,35 +540,29 @@ export function SpecialistBotDialog({
   const [customSkillInput, setCustomSkillInput] = useState('');
   const [saving, setSaving] = useState(false);
   const initializedKeyRef = useRef<string | null>(null);
-  const hydratedBotConfigKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!open) {
       initializedKeyRef.current = null;
-      hydratedBotConfigKeyRef.current = null;
       return;
     }
-    const initKey = `${mode}:${editSession?.id ?? 'new'}`;
+    const initKey = `${mode}:${editBot?.id ?? 'new'}`;
     if (initializedKeyRef.current === initKey) return;
     initializedKeyRef.current = initKey;
-    hydratedBotConfigKeyRef.current = null;
 
     setActiveTab('general');
     setCustomSkillInput('');
-    if (mode === 'edit' && editSession && editProfile) {
-      setName(editProfile.name);
-      setDescription(editProfile.description ?? '');
-      setTone(editProfile.tone?.trim() || defaultToneText);
-      setInstructions(editProfile.instructions ?? editProfile.customPrompt ?? '');
-      setAvatarUrl(editProfile.avatarUrl ?? null);
-      setVisibility(editProfile.visibility);
-      setSelectedMachineId(editSession.machineId ?? null);
-      setSelectedAgentId(editSession.agentConfigId ?? null);
-      setMcpServerIds(editProfile.mcpServerIds ? [...editProfile.mcpServerIds] : []);
-      setSkillNames(editProfile.skillNames ? [...editProfile.skillNames] : []);
-      if (editSessionDoc.botConfig !== undefined) {
-        hydratedBotConfigKeyRef.current = editSession.id;
-      }
+    if (mode === 'edit' && editBot) {
+      setName(editBot.name);
+      setDescription(editBot.description ?? '');
+      setTone(editBot.tone?.trim() || defaultToneText);
+      setInstructions(editBot.instructions ?? '');
+      setAvatarUrl(editBot.avatarUrl ?? null);
+      setVisibility(editBot.visibility);
+      setSelectedMachineId(editBot.machineId ?? null);
+      setSelectedAgentId(editBot.agentConfigId ?? null);
+      setMcpServerIds(editBot.mcpServerIds ? [...editBot.mcpServerIds] : []);
+      setSkillNames(editBot.skillNames ? [...editBot.skillNames] : []);
     } else {
       setName('');
       setDescription('');
@@ -602,29 +579,7 @@ export function SpecialistBotDialog({
       setMcpServerIds([]);
       setSkillNames([]);
     }
-  }, [
-    defaultToneText,
-    editProfile,
-    editSession,
-    editSessionDoc.botConfig,
-    machineCandidates,
-    mode,
-    open,
-    preferredMachineId,
-  ]);
-
-  useEffect(() => {
-    if (!open || mode !== 'edit' || !editSession) return;
-    if (editSessionDoc.botConfig === undefined) return;
-    if (hydratedBotConfigKeyRef.current === editSession.id) return;
-    hydratedBotConfigKeyRef.current = editSession.id;
-    const merged = readSessionBotProfile(editSession, editSessionDoc.botConfig);
-    if (!merged) return;
-    setTone(merged.tone?.trim() || defaultToneText);
-    setInstructions(merged.instructions ?? merged.customPrompt ?? '');
-    setMcpServerIds(merged.mcpServerIds ? [...merged.mcpServerIds] : []);
-    setSkillNames(merged.skillNames ? [...merged.skillNames] : []);
-  }, [defaultToneText, editSession, editSessionDoc.botConfig, mode, open]);
+  }, [defaultToneText, editBot, machineCandidates, mode, open, preferredMachineId]);
 
   const selectedMachineAgents = useMemo(
     () => machineCandidates.find((m) => m.id === selectedMachineId)?.agents ?? [],
@@ -712,30 +667,21 @@ export function SpecialistBotDialog({
 
     setSaving(true);
     try {
-      if (mode === 'edit' && editSession) {
-        const nextMarker = createSessionCoordinatorMarker({
-          botId: editProfile?.botId ?? createSpecialistBotId(userId, uuid()),
-          botKind: 'specialist',
+      if (mode === 'edit' && editBot) {
+        await upsertBot({
+          ...editBot,
           name: cleanName,
-          description,
-          avatarUrl,
+          description: description.trim() || undefined,
+          avatarUrl: avatarUrl ?? undefined,
           visibility,
+          tone: tone.trim() || undefined,
+          instructions: instructions.trim() || undefined,
+          mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
+          skillNames: skillNames.length > 0 ? skillNames : undefined,
+          updatedAt: Date.now(),
+          revision: editBot.revision + 1,
         });
-        await Promise.all([
-          updateSessionMetadata(editSession.id, {
-            title: cleanName,
-            coordinator: nextMarker,
-          }),
-          updateSessionBotConfig(
-            editSession.id,
-            createSessionBotConfigDoc({
-              tone,
-              instructions,
-              mcpServerIds,
-              skillNames,
-            })
-          ),
-        ]);
+        void updateSessionMetadata(editBot.activeSessionId, { title: cleanName }).catch(() => {});
         toast.success(
           t('bot.specialist.savedToast', 'Specialist Bot “{{name}}” updated', { name: cleanName })
         );
@@ -760,14 +706,6 @@ export function SpecialistBotDialog({
       }
 
       const botId = createSpecialistBotId(userId, uuid());
-      const coordinator = createSessionCoordinatorMarker({
-        botId,
-        botKind: 'specialist',
-        name: cleanName,
-        description,
-        avatarUrl,
-        visibility,
-      });
       const created = await createSession({
         userId,
         machineId: candidate.id,
@@ -780,29 +718,36 @@ export function SpecialistBotDialog({
           : {}),
         ...(selectedAgent.env ? { env: selectedAgent.env } : {}),
         title: cleanName,
-        coordinator,
+        coordinator: createSessionCoordinatorMarker({ botId }),
       });
 
-      const botConfigDoc = createSessionBotConfigDoc({
-        tone,
-        instructions,
-        mcpServerIds,
-        skillNames,
+      const now = Date.now();
+      await upsertBot({
+        v: 1,
+        id: botId,
+        kind: 'specialist',
+        ownerUserId: userId,
+        visibility,
+        name: cleanName,
+        ...(description.trim() ? { description: description.trim() } : {}),
+        ...(avatarUrl ? { avatarUrl } : {}),
+        activeSessionId: created.sessionId,
+        machineId: candidate.id,
+        agentConfigId: selectedAgent.id,
+        ...(tone.trim() ? { tone: tone.trim() } : {}),
+        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
+        ...(mcpServerIds.length > 0 ? { mcpServerIds } : {}),
+        ...(skillNames.length > 0 ? { skillNames } : {}),
+        createdAt: now,
+        updatedAt: now,
+        revision: 1,
       });
-      if (
-        botConfigDoc.tone ||
-        botConfigDoc.instructions ||
-        botConfigDoc.mcpServerIds?.length ||
-        botConfigDoc.skillNames?.length
-      ) {
-        await updateSessionBotConfig(created.sessionId, botConfigDoc);
-      }
 
       toast.success(
         t('bot.specialist.createdToast', 'Specialist Bot “{{name}}” created', { name: cleanName })
       );
       onOpenChange(false);
-      onCreated?.(created.sessionId);
+      onCreated?.(botId);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -811,23 +756,23 @@ export function SpecialistBotDialog({
   };
 
   const handleArchive = async () => {
-    if (mode !== 'edit' || !editSession || saving) return;
+    if (mode !== 'edit' || !editBot || saving) return;
     setSaving(true);
     try {
-      const strippedMarker = stripArchivedBotCoordinatorMarker(editSession);
-      if (strippedMarker) {
-        await updateSessionMetadata(editSession.id, { coordinator: strippedMarker }).catch(
-          () => {}
-        );
-      }
-      await archiveSession(editSession.id);
+      await upsertBot({
+        ...editBot,
+        isArchived: true,
+        updatedAt: Date.now(),
+        revision: editBot.revision + 1,
+      });
+      await archiveSession(editBot.activeSessionId).catch(() => {});
       toast.success(
         t('bot.specialist.archivedToast', 'Specialist Bot “{{name}}” archived', {
-          name: editProfile?.name ?? editSession.title ?? '',
+          name: editBot.name,
         })
       );
       onOpenChange(false);
-      onArchived?.(editSession.id);
+      onArchived?.(editBot.id);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
@@ -836,12 +781,14 @@ export function SpecialistBotDialog({
   };
 
   const toolsCount = mcpServerIds.length + skillNames.length;
-  const editMachineName = editSession?.machineId
-    ? machines.get(editSession.machineId)?.name?.trim() || editSession.machineId
+  const editMachineName = editBot?.machineId
+    ? machines.get(editBot.machineId)?.name?.trim() || editBot.machineId
     : null;
-  const editAgentLabel = editSession
-    ? (allExecutorConfigs.find((cfg) => cfg.id === editSession.agentConfigId)?.name ??
-      getBotAgentProviderLabel(editSession))
+  const editAgentConfig = editBot?.agentConfigId
+    ? allExecutorConfigs.find((cfg) => cfg.id === editBot.agentConfigId)
+    : undefined;
+  const editAgentLabel = editBot
+    ? (editAgentConfig?.name ?? getBotAgentProviderLabel(editAgentConfig))
     : null;
 
   return (
@@ -1258,7 +1205,7 @@ export function SpecialistBotDialog({
           </div>
 
           <div {...stylex.props(styles.footerBar)}>
-            {mode === 'edit' && editSession ? (
+            {mode === 'edit' && editBot ? (
               <button
                 type="button"
                 disabled={saving}

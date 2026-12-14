@@ -1,8 +1,6 @@
 import {
   deriveCoordinatorWorkItemState,
-  isPrimaryBotSession,
   isSessionOwnedByCoordinatorWorkItems,
-  isSpecialistBotSession,
   normalizeCoordinatorWorkItemsMap,
   resolveCoordinatorWorkItemNumbers,
   resolveEffectiveWorkItemId,
@@ -69,45 +67,6 @@ export function resolveBotTaskOrigin(
     };
   }
   return null;
-}
-
-/**
- * The user's standalone Bot conversation for this workspace: one primary Bot
- * per person per workspace, created through Bot onboarding and unbound from any
- * project. Legacy project-bound or pre-onboarding coordinator sessions are
- * ignored so users cleanly go through Bot onboarding.
- */
-export function findWorkspaceBotSession(
-  sessions: readonly SessionMeta[],
-  userId: string | null | undefined
-): SessionMeta | null {
-  if (!userId) return null;
-  let best: SessionMeta | null = null;
-  for (const session of sessions) {
-    if (session.isArchived || session.parentSessionId) continue;
-    if (!isPrimaryBotSession(session)) continue;
-    if (session.userId !== userId) continue;
-    if (!best || createdTime(session) > createdTime(best)) {
-      best = session;
-    }
-  }
-  return best;
-}
-
-export function listWorkspaceSpecialistBotSessions(
-  sessions: readonly SessionMeta[],
-  userId: string | null | undefined
-): SessionMeta[] {
-  if (!userId) return [];
-  const specialists: SessionMeta[] = [];
-  for (const session of sessions) {
-    if (session.isArchived || session.parentSessionId) continue;
-    if (!isSpecialistBotSession(session)) continue;
-    if (session.userId !== userId) continue;
-    specialists.push(session);
-  }
-  specialists.sort((a, b) => createdTime(a) - createdTime(b));
-  return specialists;
 }
 
 /** Count of active Bot child tasks currently waiting on the user's attention. */

@@ -17,7 +17,6 @@ import {
   MachineId,
   SessionId,
 } from '@lody/shared';
-import { resolveSessionSystemPrompt } from './coordinator-system-prompt';
 import type { CreateAgentConfig, ISession, SessionMonitorRuntimeInfo } from './session-manager';
 import {
   SessionConfig,
@@ -878,11 +877,8 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           },
           modelId: this.config.modelId,
           configOptionValues: this.config.configOptionValues,
-          systemPrompt: resolveSessionSystemPrompt(
-            this.config.coordinator,
-            this.config.coordinatorProfile
-          ),
-          coordinator: this.config.coordinator === 'v1',
+          systemPrompt: this.config.systemPrompt,
+          coordinator: this.config.exposeCoordinatorTools === true,
           launcher,
           workspaceId: this.config.workspaceId,
           machineId: this.config.machineId as MachineId,

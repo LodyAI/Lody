@@ -2,7 +2,6 @@ import { Immer, type Draft } from 'immer';
 import { Mirror } from 'loro-mirror';
 import type { LoroDoc } from 'loro-crdt';
 import {
-  type SessionBotConfigDoc,
   type SessionDocMeta,
   type SessionHistory,
   type SessionPreviewDocState,
@@ -25,7 +24,6 @@ export type SessionWriteState = Omit<
   | 'acpRuntimeConfig'
   | 'workItems'
   | 'triggers'
-  | 'botConfig'
 > & {
   forkOperation?: SessionForkOperation;
   preview?: SessionPreviewDocState;
@@ -33,7 +31,6 @@ export type SessionWriteState = Omit<
   acpRuntimeConfig?: SessionAcpRuntimeConfigSnapshot;
   workItems?: Record<string, CoordinatorWorkItemDoc>;
   triggers?: Record<string, CoordinatorTriggerDoc>;
-  botConfig?: SessionBotConfigDoc;
 };
 export type SessionWriteUpdater =
   | Partial<SessionWriteState>

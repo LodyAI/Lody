@@ -8,11 +8,14 @@ import {
   DEFAULT_BOT_NAME,
   getServerNow,
   LODY_PRESENCE_TTL_MS,
-  readSessionBotProfile,
   type SessionId,
   type SessionPullRequestView,
   type SessionStatus,
 } from '@lody/shared';
+import {
+  useBotProfileForSession,
+  useWorkspaceBotsCatalog,
+} from '@/hooks/use-workspace-bots-catalog';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
 import {
@@ -47,7 +50,6 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import {
   buildProjectBoard,
-  findWorkspaceBotSession,
   PROJECT_BOARD_BUCKETS,
   type ProjectBoard as ProjectBoardData,
   type ProjectBoardBucket,
@@ -542,10 +544,10 @@ function useProjectBoardDataInternal(
     return map;
   }, [visibleLocalProjects]);
 
+  const { primaryBot } = useWorkspaceBotsCatalog();
   const resolvedCoordinatorSessionId = useMemo(
-    () =>
-      coordinatorSessionId ?? findWorkspaceBotSession(allActiveSessions, currentUserId)?.id ?? null,
-    [allActiveSessions, coordinatorSessionId, currentUserId]
+    () => coordinatorSessionId ?? primaryBot?.activeSessionId ?? null,
+    [coordinatorSessionId, primaryBot?.activeSessionId]
   );
 
   const { doc: coordinatorDoc } = useSessionDoc(
@@ -673,17 +675,19 @@ export function ProjectBoard({
   const router = useRouter();
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { allActiveSessions } = useVisibleSessionMetas();
-  const { currentUserId } = useMySessionScope();
+  const { primaryBot } = useWorkspaceBotsCatalog();
   const botSession = useMemo(
     () =>
       (coordinatorSessionId
         ? allActiveSessions.find((session) => session.id === coordinatorSessionId)
         : null) ??
-      findWorkspaceBotSession(allActiveSessions, currentUserId) ??
-      null,
-    [allActiveSessions, coordinatorSessionId, currentUserId]
+      (primaryBot
+        ? (allActiveSessions.find((session) => session.id === primaryBot.activeSessionId) ?? null)
+        : null),
+    [allActiveSessions, coordinatorSessionId, primaryBot]
   );
-  const botDisplayName = readSessionBotProfile(botSession)?.name ?? DEFAULT_BOT_NAME;
+  const botProfile = useBotProfileForSession(botSession, coordinatorSessionId);
+  const botDisplayName = botProfile?.name ?? primaryBot?.name ?? DEFAULT_BOT_NAME;
   const board = useProjectBoardData(coordinatorSessionId);
   const acceptTasks = useAcceptCoordinatorTasks();
   const completeStandalone = useCompleteStandaloneWorkItem(coordinatorSessionId);

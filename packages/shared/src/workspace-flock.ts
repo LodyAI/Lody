@@ -4,7 +4,12 @@ import {
   type ProjectId,
 } from './workspace-project';
 import { normalizeAgentRole, serializeAgentRoleRow, type AgentRole } from './agent-role';
-import type { AgentRoleId, McpServerId, WorkspaceId } from './ids';
+import type { AgentRoleId, BotId, McpServerId, WorkspaceId } from './ids';
+import {
+  normalizeWorkspaceBot,
+  serializeWorkspaceBotRow,
+  type WorkspaceBot,
+} from './workspace-bot';
 import {
   isWorkspaceMcpServerMeta,
   isProjectMcpKey,
@@ -32,13 +37,15 @@ export type WorkspaceFlockProjectKey = ['project', ProjectId];
 export type WorkspaceFlockProjectMcpDefaultKey = ['projectMcpDefault', string];
 export type WorkspaceFlockPinSectionKey = ['pinSection', string];
 export type WorkspaceFlockGitIdentityKey = ['gitId', string];
+export type WorkspaceFlockBotKey = ['bot', BotId];
 export type WorkspaceFlockKey =
   | WorkspaceFlockPinSectionKey
   | WorkspaceFlockProjectKey
   | WorkspaceFlockMcpServerKey
   | WorkspaceFlockAgentRoleKey
   | WorkspaceFlockProjectMcpDefaultKey
-  | WorkspaceFlockGitIdentityKey;
+  | WorkspaceFlockGitIdentityKey
+  | WorkspaceFlockBotKey;
 
 /**
  * Every family stored in the one workspace document.
@@ -56,6 +63,7 @@ export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'projectMcpDefault',
   'pinSection',
   'gitId',
+  'bot',
 ] as const;
 
 export const workspaceFlockKeys = {
@@ -68,6 +76,7 @@ export const workspaceFlockKeys = {
   agentRole: (id: AgentRoleId): WorkspaceFlockAgentRoleKey => ['agentRole', id],
   pinSection: (id: string): WorkspaceFlockPinSectionKey => ['pinSection', id],
   gitId: (userId: string): WorkspaceFlockGitIdentityKey => ['gitId', userId],
+  bot: (id: BotId): WorkspaceFlockBotKey => ['bot', id],
 } as const;
 
 export type ParsedWorkspaceFlockKey =
@@ -88,6 +97,11 @@ export type ParsedWorkspaceFlockKey =
       kind: 'gitId';
       key: WorkspaceFlockGitIdentityKey;
       userId: string;
+    }
+  | {
+      kind: 'bot';
+      key: WorkspaceFlockBotKey;
+      botId: BotId;
     };
 
 export const parseWorkspaceFlockKey = (
@@ -125,6 +139,10 @@ export const parseWorkspaceFlockKey = (
   if (key[0] === 'gitId') {
     return { kind: 'gitId', key: workspaceFlockKeys.gitId(id), userId: id };
   }
+  if (key[0] === 'bot') {
+    const botId = id as BotId;
+    return { kind: 'bot', key: workspaceFlockKeys.bot(botId), botId };
+  }
   return undefined;
 };
 
@@ -146,13 +164,18 @@ export type WorkspaceFlockGitIdentityRow = {
   key: WorkspaceFlockGitIdentityKey;
   value: MemberGitIdentityPreference;
 };
+export type WorkspaceFlockBotRow = {
+  key: WorkspaceFlockBotKey;
+  value: WorkspaceBot;
+};
 export type WorkspaceFlockRow =
   | WorkspaceFlockPinSectionRow
   | WorkspaceFlockProjectRow
   | WorkspaceFlockMcpServerRow
   | WorkspaceFlockAgentRoleRow
   | WorkspaceFlockProjectMcpDefaultRow
-  | WorkspaceFlockGitIdentityRow;
+  | WorkspaceFlockGitIdentityRow
+  | WorkspaceFlockBotRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
 
@@ -204,6 +227,10 @@ export const parseWorkspaceFlockRow = (
     const preference = normalizeMemberGitIdentityPreference(value);
     return preference ? { key: parsedKey.key, value: preference } : undefined;
   }
+  if (parsedKey.kind === 'bot') {
+    const bot = normalizeWorkspaceBot(value);
+    return bot?.id === parsedKey.botId ? { key: parsedKey.key, value: bot } : undefined;
+  }
   // Normalized rather than merely validated: an option key an older client
   // should never have written must not survive into a Session config just
   // because it is already in the document.
@@ -222,6 +249,8 @@ const isAgentRoleRow = (row: WorkspaceFlockRow): row is WorkspaceFlockAgentRoleR
 
 const isGitIdentityRow = (row: WorkspaceFlockRow): row is WorkspaceFlockGitIdentityRow =>
   row.key[0] === 'gitId';
+
+const isBotRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRow => row.key[0] === 'bot';
 
 export const readWorkspaceFlockRowsFromFlock = (
   flock: WorkspaceFlockReadableFlock
@@ -314,7 +343,9 @@ const writeWorkspaceFlockRow = (
       ? serializeAgentRoleRow(row.value)
       : isGitIdentityRow(row)
         ? serializeMemberGitIdentityRow(row.value)
-        : row.value
+        : isBotRow(row)
+          ? serializeWorkspaceBotRow(row.value)
+          : row.value
   );
   flock.commit();
   return true;
@@ -468,3 +499,35 @@ export const deleteWorkspaceMemberGitIdentityFromFlock = (
   if (!normalizedUserId) return false;
   return deleteWorkspaceFlockRow(flock, workspaceFlockKeys.gitId(normalizedUserId));
 };
+
+export const listWorkspaceBots = (rows: WorkspaceFlockRowMap): WorkspaceBot[] =>
+  Object.values(rows)
+    .filter(isBotRow)
+    .map((row) => row.value)
+    .sort((left, right) => left.createdAt - right.createdAt || left.name.localeCompare(right.name));
+
+export const getWorkspaceBot = (
+  rows: WorkspaceFlockRowMap,
+  botId: BotId
+): WorkspaceBot | undefined => {
+  const row = rows[serializeWorkspaceFlockKey(workspaceFlockKeys.bot(botId))];
+  return row && isBotRow(row) ? row.value : undefined;
+};
+
+export const readWorkspaceBotFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  botId: BotId
+): WorkspaceBot | undefined => {
+  const key = workspaceFlockKeys.bot(botId);
+  return getWorkspaceBot(readSingleRow(flock, key), botId);
+};
+
+export const writeWorkspaceBotToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  bot: WorkspaceBot
+): boolean => writeWorkspaceFlockRow(flock, workspaceFlockKeys.bot(bot.id), bot);
+
+export const deleteWorkspaceBotFromFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  botId: BotId
+): boolean => deleteWorkspaceFlockRow(flock, workspaceFlockKeys.bot(botId));

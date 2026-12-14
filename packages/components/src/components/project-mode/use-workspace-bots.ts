@@ -1,18 +1,12 @@
-import {
-  readSessionBotProfile,
-  type SessionBotProfile,
-  type SessionMeta,
-  type SessionStatus,
-} from '@lody/shared';
+import type { SessionMeta, SessionStatus, WorkspaceBot } from '@lody/shared';
 import { useEffect, useMemo, useState } from 'react';
+import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import type { SessionSendState } from '@/lib/session-send-status';
 import {
   advanceBotUnreadTracker,
   advanceBotUnreadTrackers,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
-  findWorkspaceBotSession,
-  listWorkspaceSpecialistBotSessions,
   resolveBotSidebarBadgeCount,
   type BotUnreadTrackerMap,
   type BotUnreadTrackerState,
@@ -20,17 +14,16 @@ import {
 import type { SidebarSpecialistBotItem } from './sidebar-specialist-bots-section';
 
 export interface WorkspaceBotsState {
+  primaryBot: WorkspaceBot | null;
   primaryBotSession: SessionMeta | null;
-  primaryBotProfile: SessionBotProfile | null;
   primaryBotBadgeCount: number;
-  specialistBotSessions: SessionMeta[];
+  specialistBots: WorkspaceBot[];
   specialistBotItems: SidebarSpecialistBotItem[];
 }
 
 /**
- * Discovers the current user's primary Bot and specialist Bots in the workspace
- * and computes their unread + Needs-You sidebar badges outside the generic
- * session sidebar.
+ * Combines first-class `WorkspaceBot` entities from Workspace Flock with their
+ * active underlying `SessionMeta` rows to compute unread + Needs-You sidebar badges.
  */
 export function useWorkspaceBots({
   enabled,
@@ -47,19 +40,33 @@ export function useWorkspaceBots({
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): WorkspaceBotsState {
-  const primaryBotSession = useMemo(
-    () => (enabled ? findWorkspaceBotSession(allActiveSessions, currentUserId) : null),
-    [allActiveSessions, currentUserId, enabled]
+  const { primaryBot: catalogPrimaryBot, specialistBots: catalogSpecialistBots } =
+    useWorkspaceBotsCatalog();
+
+  const primaryBot = enabled ? catalogPrimaryBot : null;
+  const specialistBots = useMemo(
+    () => (enabled ? catalogSpecialistBots : []),
+    [catalogSpecialistBots, enabled]
   );
 
-  const primaryBotProfile = useMemo(
-    () => (primaryBotSession ? readSessionBotProfile(primaryBotSession) : null),
-    [primaryBotSession]
-  );
+  const sessionsById = useMemo(() => {
+    const map = new Map<string, SessionMeta>();
+    for (const session of allActiveSessions) {
+      map.set(session.id, session);
+    }
+    return map;
+  }, [allActiveSessions]);
 
-  const specialistBotSessions = useMemo(
-    () => (enabled ? listWorkspaceSpecialistBotSessions(allActiveSessions, currentUserId) : []),
-    [allActiveSessions, currentUserId, enabled]
+  const primaryBotSession = primaryBot
+    ? (sessionsById.get(primaryBot.activeSessionId) ?? null)
+    : null;
+
+  const specialistActiveSessions = useMemo(
+    () =>
+      specialistBots
+        .map((bot) => sessionsById.get(bot.activeSessionId))
+        .filter((s): s is SessionMeta => s != null),
+    [sessionsById, specialistBots]
   );
 
   const [primaryTracker, setPrimaryTracker] =
@@ -70,16 +77,16 @@ export function useWorkspaceBots({
 
   const [specialistTrackers, setSpecialistTrackers] = useState<BotUnreadTrackerMap>({});
   useEffect(() => {
-    setSpecialistTrackers((prev) => advanceBotUnreadTrackers(prev, specialistBotSessions));
-  }, [specialistBotSessions]);
+    setSpecialistTrackers((prev) => advanceBotUnreadTrackers(prev, specialistActiveSessions));
+  }, [specialistActiveSessions]);
 
   const primaryNeedsYouBadge = useMemo(
     () =>
-      enabled
+      enabled && primaryBot
         ? countBotNeedsYouTasks({
             sessions: allActiveSessions,
             childSessionsByParent,
-            botSessionId: primaryBotSession?.id ?? null,
+            botSessionId: primaryBot.activeSessionId,
             currentUserId,
             liveSessionStatuses,
             sendStates,
@@ -91,7 +98,7 @@ export function useWorkspaceBots({
       currentUserId,
       enabled,
       liveSessionStatuses,
-      primaryBotSession?.id,
+      primaryBot,
       sendStates,
     ]
   );
@@ -110,27 +117,27 @@ export function useWorkspaceBots({
 
   const specialistBotItems = useMemo<SidebarSpecialistBotItem[]>(
     () =>
-      specialistBotSessions.map((session) => {
-        const profile = readSessionBotProfile(session);
+      specialistBots.map((bot) => {
+        const activeSession = sessionsById.get(bot.activeSessionId) ?? null;
         const needsYou = countBotNeedsYouTasks({
           sessions: allActiveSessions,
           childSessionsByParent,
-          botSessionId: session.id,
+          botSessionId: bot.activeSessionId,
           currentUserId,
           liveSessionStatuses,
           sendStates,
         });
         const badgeCount = resolveBotSidebarBadgeCount({
-          session,
-          tracker: specialistTrackers[session.id] ?? EMPTY_BOT_UNREAD_TRACKER,
+          session: activeSession,
+          tracker: specialistTrackers[bot.activeSessionId] ?? EMPTY_BOT_UNREAD_TRACKER,
           needsYouCount: needsYou,
         });
         return {
-          id: session.id,
-          name: profile?.name ?? session.title ?? 'Bot',
-          description: profile?.description,
-          avatarUrl: profile?.avatarUrl ?? null,
-          isPublic: profile?.visibility === 'workspace',
+          id: bot.id,
+          name: bot.name,
+          description: bot.description,
+          avatarUrl: bot.avatarUrl ?? null,
+          isPublic: bot.visibility === 'workspace',
           badgeCount: badgeCount > 0 ? badgeCount : undefined,
         };
       }),
@@ -140,16 +147,17 @@ export function useWorkspaceBots({
       currentUserId,
       liveSessionStatuses,
       sendStates,
-      specialistBotSessions,
+      sessionsById,
+      specialistBots,
       specialistTrackers,
     ]
   );
 
   return {
+    primaryBot,
     primaryBotSession,
-    primaryBotProfile,
     primaryBotBadgeCount,
-    specialistBotSessions,
+    specialistBots,
     specialistBotItems,
   };
 }

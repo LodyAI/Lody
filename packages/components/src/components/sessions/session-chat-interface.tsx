@@ -181,7 +181,6 @@ import type {
 import {
   buildConversationMarkdown,
   buildSessionTurnInputConfig,
-  readSessionBotProfile,
   countPendingQueuedUserTurns,
   collectConversationMessages,
   type ConversationMessage,
@@ -350,6 +349,7 @@ import { useSessionPendingConfig } from '@/hooks/use-session-pending-config';
 import { getSessionRunConfigDraftTargetKey } from '@/atoms/session-run-config-drafts';
 import { sessionProjectMemberSelectionAtomFamily } from '@/atoms/session-project-member-selection';
 import { useSessionActions } from '@/hooks/use-session-actions';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
 import type { WorkspaceMember } from '@/hooks/use-workspace-members';
 import { useWorkspaceSenderProfile } from '@/hooks/use-workspace-sender-profile';
@@ -7034,10 +7034,7 @@ export const SessionChatInterface = memo(
       },
       [onNavigateSession, workspaceId]
     );
-    const openerBotProfile = useMemo(
-      () => readSessionBotProfile(openerSessionMeta),
-      [openerSessionMeta]
-    );
+    const openerBotProfile = useBotProfileForSession(openerSessionMeta, openerSessionId);
     const openedByRelations = useMemo<SessionOpenedByMenuState | undefined>(() => {
       const opened = openedSessions.map((item) => ({
         sessionId: item.id,

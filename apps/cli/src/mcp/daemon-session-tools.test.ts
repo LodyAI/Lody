@@ -28,10 +28,14 @@ import {
   readWorkspaceFlockRowsFromFlock,
   readMachineFlockRowsFromFlock,
   SessionStatusFactory,
+  WORKSPACE_BOT_VERSION,
+  derivePrimaryBotId,
   writeWorkspaceAgentRoleToFlock,
+  writeWorkspaceBotToFlock,
   writeWorkspaceMcpServerToFlock,
   type AgentConfigId,
   type AgentRoleId,
+  type BotId,
   type LocalProjectId,
   type MachineId,
   type McpServerId,
@@ -4531,103 +4535,103 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       workspace: { id: workspaceId, name: 'Synthetic', slug: 'synthetic', role: 'owner' },
     });
 
-    const primaryBotId = 'bot-primary-catalog-1' as SessionId;
-    const releaseBotId = 'bot-spec-release-1' as SessionId;
-    const triageBotId = 'bot-spec-triage-1' as SessionId;
-    const archivedBotId = 'bot-spec-archived-1' as SessionId;
-    const otherUserBotId = 'bot-other-user-1' as SessionId;
-    const ordinaryId = 'ordinary-session-catalog-1' as SessionId;
+    const primarySessionId = 'bot-primary-catalog-1' as SessionId;
+    const releaseSessionId = 'bot-spec-release-1' as SessionId;
+    const triageSessionId = 'bot-spec-triage-1' as SessionId;
+    const archivedSessionId = 'bot-spec-archived-1' as SessionId;
+    const otherUserSessionId = 'bot-other-user-1' as SessionId;
+    const primaryBotId = derivePrimaryBotId(workspaceId, ownerUserId);
 
-    for (const meta of [
+    const workspaceFlockHandle = await manager.repo.openFlockDoc(
+      getWorkspaceFlockDocId(workspaceId)
+    );
+    await manager.repo.upsertDocMeta(getSessionRoomId(primarySessionId), {
+      id: primarySessionId,
+      machineId,
+      userId: ownerUserId,
+      title: '小水母',
+      coordinator: { version: 1, botId: primaryBotId },
+    } as never);
+    for (const bot of [
       {
+        v: WORKSPACE_BOT_VERSION,
         id: primaryBotId,
+        ownerUserId,
+        kind: 'primary' as const,
+        visibility: 'workspace' as const,
+        name: '小水母',
         machineId,
-        userId: ownerUserId,
-        title: '小水母',
+        activeSessionId: primarySessionId,
         isArchived: false,
-        createdAt: '2026-12-01T00:00:00.000Z',
-        coordinator: { version: 1, mode: 'bot', botKind: 'primary', name: '小水母' },
+        createdAt: Date.parse('2026-12-01T00:00:00.000Z'),
+        updatedAt: Date.parse('2026-12-01T00:00:00.000Z'),
+        revision: 1,
       },
       {
-        id: releaseBotId,
+        v: WORKSPACE_BOT_VERSION,
+        id: 'bot:spec:owner:rel' as BotId,
+        ownerUserId,
+        kind: 'specialist' as const,
+        visibility: 'workspace' as const,
+        name: 'Release Bot',
+        description: 'Own version releases and changelogs',
         machineId,
-        userId: ownerUserId,
-        title: 'Release Bot',
+        activeSessionId: releaseSessionId,
         isArchived: false,
-        createdAt: '2026-12-02T00:00:00.000Z',
-        coordinator: {
-          version: 1,
-          mode: 'bot',
-          botId: 'bot:spec:owner:rel',
-          botKind: 'specialist',
-          name: 'Release Bot',
-          description: 'Own version releases and changelogs',
-          visibility: 'workspace',
-        },
+        createdAt: Date.parse('2026-12-02T00:00:00.000Z'),
+        updatedAt: Date.parse('2026-12-02T00:00:00.000Z'),
+        revision: 1,
       },
       {
-        id: triageBotId,
+        v: WORKSPACE_BOT_VERSION,
+        id: 'bot:spec:owner:triage' as BotId,
+        ownerUserId,
+        kind: 'specialist' as const,
+        visibility: 'private' as const,
+        name: 'Issue Triage',
+        description: 'Monitor GitHub issues and bugs',
         machineId,
-        userId: ownerUserId,
-        title: 'Issue Triage',
+        activeSessionId: triageSessionId,
         isArchived: false,
-        createdAt: '2026-12-03T00:00:00.000Z',
-        coordinator: {
-          version: 1,
-          mode: 'bot',
-          botId: 'bot:spec:owner:triage',
-          botKind: 'specialist',
-          name: 'Issue Triage',
-          description: 'Monitor GitHub issues and bugs',
-          visibility: 'private',
-        },
+        createdAt: Date.parse('2026-12-03T00:00:00.000Z'),
+        updatedAt: Date.parse('2026-12-03T00:00:00.000Z'),
+        revision: 1,
       },
       {
-        id: archivedBotId,
+        v: WORKSPACE_BOT_VERSION,
+        id: 'bot:spec:owner:old' as BotId,
+        ownerUserId,
+        kind: 'specialist' as const,
+        visibility: 'private' as const,
+        name: 'Retired Bot',
         machineId,
-        userId: ownerUserId,
-        title: 'Retired Bot',
+        activeSessionId: archivedSessionId,
         isArchived: true,
-        createdAt: '2026-12-04T00:00:00.000Z',
-        coordinator: {
-          version: 1,
-          mode: 'bot',
-          botId: 'bot:spec:owner:old',
-          botKind: 'specialist',
-          name: 'Retired Bot',
-        },
+        createdAt: Date.parse('2026-12-04T00:00:00.000Z'),
+        updatedAt: Date.parse('2026-12-04T00:00:00.000Z'),
+        revision: 1,
       },
       {
-        id: otherUserBotId,
+        v: WORKSPACE_BOT_VERSION,
+        id: 'bot:spec:other:1' as BotId,
+        ownerUserId: 'other-member',
+        kind: 'specialist' as const,
+        visibility: 'workspace' as const,
+        name: 'Teammate Bot',
         machineId,
-        userId: 'other-member',
-        title: 'Teammate Bot',
+        activeSessionId: otherUserSessionId,
         isArchived: false,
-        createdAt: '2026-12-05T00:00:00.000Z',
-        coordinator: {
-          version: 1,
-          mode: 'bot',
-          botId: 'bot:spec:other:1',
-          botKind: 'specialist',
-          name: 'Teammate Bot',
-          visibility: 'workspace',
-        },
-      },
-      {
-        id: ordinaryId,
-        machineId,
-        userId: ownerUserId,
-        title: 'Regular chat',
-        isArchived: false,
-        createdAt: '2026-12-06T00:00:00.000Z',
+        createdAt: Date.parse('2026-12-05T00:00:00.000Z'),
+        updatedAt: Date.parse('2026-12-05T00:00:00.000Z'),
+        revision: 1,
       },
     ]) {
-      await manager.repo.upsertDocMeta(getSessionRoomId(meta.id), meta as never);
+      writeWorkspaceBotToFlock(workspaceFlockHandle.flock, bot);
     }
 
     const callBots = (args: Record<string, unknown>) =>
       runWithDaemonWorkspace(daemon, () =>
-        executeDaemonSessionTool({ ...context(), sessionId: primaryBotId }, 'lody_catalog', {
+        executeDaemonSessionTool({ ...context(), sessionId: primarySessionId }, 'lody_catalog', {
           action: 'bots',
           arguments: args,
         })
@@ -4638,11 +4642,12 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     const allParsed = JSON.parse(allRes.content[0]?.text ?? '{}');
     expect(allParsed.total).toBe(3);
     expect(allParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
-      primaryBotId,
-      releaseBotId,
-      triageBotId,
+      primarySessionId,
+      releaseSessionId,
+      triageSessionId,
     ]);
     expect(allParsed.items[0]).toMatchObject({
+      botId: primaryBotId,
       botKind: 'primary',
       isCurrent: true,
     });
@@ -4659,16 +4664,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(specQueryRes.isError).not.toBe(true);
     const specQueryParsed = JSON.parse(specQueryRes.content[0]?.text ?? '{}');
     expect(specQueryParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
-      releaseBotId,
+      releaseSessionId,
     ]);
 
     const withArchivedRes = await callBots({ kind: 'specialist', includeArchived: true });
     expect(withArchivedRes.isError).not.toBe(true);
     const withArchivedParsed = JSON.parse(withArchivedRes.content[0]?.text ?? '{}');
     expect(withArchivedParsed.items.map((item: { sessionId: string }) => item.sessionId)).toEqual([
-      releaseBotId,
-      triageBotId,
-      archivedBotId,
+      releaseSessionId,
+      triageSessionId,
+      archivedSessionId,
     ]);
   });
 });

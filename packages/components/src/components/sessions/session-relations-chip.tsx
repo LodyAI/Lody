@@ -21,10 +21,10 @@ import { useTranslation } from 'react-i18next';
 import {
   getSessionLaunchConfigLegacyFields,
   hasUnseenFailedLatestTurn,
-  readSessionBotProfile,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { allActiveSessionsAtom } from '@/atoms/doc-meta';
@@ -531,7 +531,7 @@ function RelationPill({
   const { t } = useTranslation();
   const liveStatus = useAtomValue(sessionLiveStatusAtomFamily(session.id));
   const agentConfig = useAtomValue(getAgentMetaByIdAtomFamily(session.agentConfigId));
-  const botProfile = readSessionBotProfile(session);
+  const botProfile = useBotProfileForSession(session);
   const title =
     botProfile?.name || session.title?.trim() || t('sessions.untitled', 'Untitled session');
   const unread = !isCurrent && sessionHasUnreadMessages(session);

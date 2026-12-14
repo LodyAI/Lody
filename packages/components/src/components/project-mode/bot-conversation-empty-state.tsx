@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import type { SessionBotProfile } from '@lody/shared';
+import type { BotProfile } from '@lody/shared';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useTranslation } from 'react-i18next';
@@ -77,7 +77,7 @@ const styles = stylex.create({
  * the first user turn. Keeps conversation history clean so no synthetic
  * assistant greeting biases the model's voice.
  */
-export function BotConversationEmptyState({ profile }: { profile: SessionBotProfile }) {
+export function BotConversationEmptyState({ profile }: { profile: BotProfile }) {
   const { t } = useTranslation();
   const isSpecialist = profile.botKind === 'specialist';
   const subtitle = isSpecialist

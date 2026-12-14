@@ -64,10 +64,9 @@ import { Effect } from 'effect';
 import { McpAuthenticationLegacy } from '@/mcp/authentication/legacy';
 import { makeMcpAuthenticationIO } from '@/mcp/authentication/io';
 import { applyAcpSessionRunConfig } from '@/session/acp-session-config-applier';
-import {
-  COORDINATOR_SYSTEM_PROMPT,
-  resolveSessionSystemPrompt,
-} from '@/session/coordinator-system-prompt';
+import { BOT_SYSTEM_PROMPT, resolveBotSystemPrompt } from '@/bot/bot-system-prompt';
+import { resolveBotSessionBootstrap } from '@/bot/bot-catalog';
+import { WORKSPACE_BOT_VERSION, writeWorkspaceBotToFlock, type BotId } from '@lody/shared';
 
 function deferred<T>() {
   let resolvePromise!: (value: T) => void;
@@ -1005,19 +1004,19 @@ describe('AgentClient session startup', () => {
     });
     connectionMocks.resumeSession.mockResolvedValue({});
     connectionMocks.forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
-    const systemPrompt = resolveSessionSystemPrompt('v1');
-    expect(systemPrompt).toContain(COORDINATOR_SYSTEM_PROMPT);
+    const systemPrompt = resolveBotSystemPrompt('v1');
+    expect(systemPrompt).toContain(BOT_SYSTEM_PROMPT);
     expect(systemPrompt).not.toContain('You are Lody Bot');
     expect(systemPrompt).toContain('peer-level teammate');
 
-    const customizedPrompt = resolveSessionSystemPrompt('v1', {
+    const customizedPrompt = resolveBotSystemPrompt('v1', {
       botKind: 'primary',
       visibility: 'workspace',
       name: '塞尔达',
       tone: '你是塞尔达公主，称呼我为林克，用海拉鲁王国的口吻与我对话。',
       instructions: 'Always respond with concise bullet points.',
     });
-    expect(customizedPrompt).toContain(COORDINATOR_SYSTEM_PROMPT);
+    expect(customizedPrompt).toContain(BOT_SYSTEM_PROMPT);
     expect(customizedPrompt).toContain('Your name is "塞尔达"');
     expect(customizedPrompt).toContain(
       '你是塞尔达公主，称呼我为林克，用海拉鲁王国的口吻与我对话。'
@@ -1027,14 +1026,14 @@ describe('AgentClient session startup', () => {
     expect(customizedPrompt).not.toContain('You are Lody Bot');
     expect(customizedPrompt).toContain('Voice reminder:');
 
-    const specialistPrompt = resolveSessionSystemPrompt('v1', {
-      botId: 'bot:spec:user-1:abc',
+    const specialistPrompt = resolveBotSystemPrompt('v1', {
+      botId: 'bot:spec:user-1:abc' as BotId,
       botKind: 'specialist',
       visibility: 'private',
       name: 'Release Bot',
       description: 'Own release branches and publish checklists.',
       skillNames: ['release-checklist', 'changelog-sync'],
-      customPrompt: 'Confirm tag versions before dispatching.',
+      instructions: 'Confirm tag versions before dispatching.',
     });
     expect(specialistPrompt).toContain('Your name is "Release Bot"');
     expect(specialistPrompt).toContain('Dedicated specialist role');
@@ -1042,6 +1041,42 @@ describe('AgentClient session startup', () => {
     expect(specialistPrompt).toContain('Own release branches and publish checklists.');
     expect(specialistPrompt).toContain('release-checklist, changelog-sync');
     expect(specialistPrompt).toContain('Confirm tag versions before dispatching.');
+
+    // Verify first-class Bot bootstrap reads WorkspaceBot from Workspace Flock.
+    const wsId = 'ws-bot-bootstrap' as WorkspaceId;
+    const repo = await LoroRepo.create({});
+    const flockHandle = await repo.openFlockDoc(getWorkspaceFlockDocId(wsId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: 'bot:spec:user-1:rel' as BotId,
+      ownerUserId: 'user-1',
+      kind: 'specialist',
+      visibility: 'private',
+      name: 'Release Bot',
+      description: 'Own release branches and publish checklists.',
+      instructions: 'Confirm tag versions before dispatching.',
+      machineId: 'machine-1' as MachineId,
+      mcpServerIds: ['mcp-release' as McpServerId],
+      skillNames: ['release-checklist'],
+      activeSessionId: 'session-coordinator' as SessionId,
+      createdAt: 1,
+      updatedAt: 1,
+      revision: 1,
+    });
+    const bootstrap = await resolveBotSessionBootstrap(repo, wsId, {
+      id: 'session-coordinator' as SessionId,
+      coordinator: { version: 1, botId: 'bot:spec:user-1:rel' as BotId },
+    });
+    expect(bootstrap.exposeCoordinatorTools).toBe(true);
+    expect(bootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
+    expect(bootstrap.systemPrompt).toContain('Your name is "Release Bot"');
+    expect(bootstrap.systemPrompt).toContain('Confirm tag versions before dispatching.');
+    const ordinaryBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
+      id: 'session-plain' as SessionId,
+    });
+    expect(ordinaryBootstrap.exposeCoordinatorTools).toBe(false);
+    expect(ordinaryBootstrap.systemPrompt).toBeUndefined();
+    expect(ordinaryBootstrap.defaultMcpServerIds).toEqual([]);
     const expected = {
       mode: 'append',
       content: [{ type: 'text', text: systemPrompt! }],
@@ -1084,7 +1119,7 @@ describe('AgentClient session startup', () => {
       logger: createLogger(),
       sessionId: 'session-coordinator-unsupported' as SessionId,
       terminalManager: {} as never,
-      systemPrompt: COORDINATOR_SYSTEM_PROMPT,
+      systemPrompt: BOT_SYSTEM_PROMPT,
       onUpdateMessage: vi.fn(),
       onRequestPermission: vi.fn(),
     });
@@ -1094,8 +1129,8 @@ describe('AgentClient session startup', () => {
     );
     expect(connectionMocks.newSession).not.toHaveBeenCalled();
     expect(client.supportsSystemPrompt()).toBe(false);
-    expect(() => resolveSessionSystemPrompt('unsupported')).toThrow('[COORDINATOR_UNSUPPORTED]');
-    expect(resolveSessionSystemPrompt('none')).toBeUndefined();
+    expect(() => resolveBotSystemPrompt('unsupported')).toThrow('[COORDINATOR_UNSUPPORTED]');
+    expect(resolveBotSystemPrompt('none')).toBeUndefined();
   });
 
   it('keeps the live MCP mount until an edit-and-resend candidate is adopted', async () => {

@@ -8,16 +8,19 @@ import {
   normalizePinSection,
   serializeAgentRoleRow,
   serializeMemberGitIdentityRow,
+  serializeWorkspaceBotRow,
   assertPublicMcpServer,
   workspaceFlockKeys,
   type AgentRole,
   type AgentRoleId,
+  type BotId,
   type MachineId,
   type McpServerId,
   type MemberGitIdentityPreference,
   type PinSection,
   type ProjectId,
   type ProjectRef,
+  type WorkspaceBot,
   type WorkspaceId,
   type WorkspaceMcpServerMeta,
   type WorkspaceProject,
@@ -130,6 +133,15 @@ export const deleteWorkspaceAgentRole = (
   deps: WorkspaceCatalogWriteDeps,
   id: AgentRoleId
 ): Promise<void> => deleteRow(deps, workspaceFlockKeys.agentRole(id));
+
+/** Write a first-class Bot entity — created, edited, reset (`activeSessionId`), or archived. */
+export const writeWorkspaceBot = (
+  deps: WorkspaceCatalogWriteDeps,
+  bot: WorkspaceBot
+): Promise<void> => putRow(deps, workspaceFlockKeys.bot(bot.id), serializeWorkspaceBotRow(bot));
+
+export const deleteWorkspaceBot = (deps: WorkspaceCatalogWriteDeps, id: BotId): Promise<void> =>
+  deleteRow(deps, workspaceFlockKeys.bot(id));
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */
 export const writeWorkspaceProject = (
