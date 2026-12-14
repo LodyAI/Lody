@@ -72,3 +72,29 @@ export function useAppActionLinkNavigator(): ((target: AppActionLink) => void) |
 export function useTodayLinkNavigator(): ((target: TodayLink) => void) | null {
   return useContext(ResourceLinksEnabledContext) ? openTodayDeepLink : null;
 }
+
+export type ExternalLinkHandler = (href: string, label?: string) => boolean;
+
+const ExternalLinkHandlerContext = createContext<ExternalLinkHandler | null>(null);
+
+/**
+ * Allows host shells (e.g. a split-pane Bot workspace) to intercept external
+ * markdown link clicks into an in-app tab before falling back to a new browser tab.
+ */
+export function ExternalLinkHandlerProvider({
+  handler,
+  children,
+}: {
+  handler?: ExternalLinkHandler | null;
+  children: ReactNode;
+}) {
+  return (
+    <ExternalLinkHandlerContext.Provider value={handler ?? null}>
+      {children}
+    </ExternalLinkHandlerContext.Provider>
+  );
+}
+
+export function useExternalLinkHandler(): ExternalLinkHandler | null {
+  return useContext(ExternalLinkHandlerContext);
+}

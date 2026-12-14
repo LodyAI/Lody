@@ -7,12 +7,16 @@ import { getSessionRoomId, type SessionHistoryParsed, type SessionId } from '@lo
 
 import { setDocMetaByRoomIdAtom } from '../src/atoms/doc-meta';
 import {
-  CoordinatorUserReactionsContext,
   MessageRowView,
   buildChatVirtualRows,
   type ChatStreamItem,
-  type CoordinatorUserReaction,
 } from '../src/components/ai-gui/view';
+import {
+  BotSystemMessageRow,
+  BotUserMessageRow,
+  CoordinatorUserReactionsContext,
+  type CoordinatorUserReaction,
+} from '../src/components/project-mode/bot-message-stream';
 import { CoordinatorConversationPreviewProvider } from '../src/components/project-mode/coordinator-conversation';
 
 import { SessionInfoBar } from '../src/components/sessions/session-info-bar';
@@ -610,9 +614,9 @@ describe('Session relation cards', () => {
     await act(async () => sentToggle.click());
     expect(sentToggle.getAttribute('aria-expanded')).toBe('true');
     expect(sentToggle.textContent).toContain('Collapse · 6 sent messages');
-    expect(container.querySelector('[data-operation-reply-card="succeeded"]')?.textContent).toContain(
-      'Finished reviewing the follow-up task.'
-    );
+    expect(
+      container.querySelector('[data-operation-reply-card="succeeded"]')?.textContent
+    ).toContain('Finished reviewing the follow-up task.');
 
     await act(async () =>
       root.render(
@@ -658,9 +662,9 @@ describe('Session relation cards', () => {
     );
     expect(container.querySelectorAll('[data-created-session-list]')).toHaveLength(1);
     expect(container.querySelectorAll('[data-sent-message-list]')).toHaveLength(1);
-    expect(
-      container.querySelector('[data-sent-message-list] [role="status"]')?.textContent
-    ).toBe('Sent');
+    expect(container.querySelector('[data-sent-message-list] [role="status"]')?.textContent).toBe(
+      'Sent'
+    );
   });
 
   it('renders a compact clickable Created row and user bubble reaction pill inside coordinator conversations', async () => {
@@ -691,7 +695,7 @@ describe('Session relation cards', () => {
             }}
           >
             <CoordinatorUserReactionsContext.Provider value={reactions}>
-              <MessageRowView
+              <BotUserMessageRow
                 sessionId={openerSessionId}
                 message={{
                   id: 'u-coord-1',
@@ -701,7 +705,7 @@ describe('Session relation cards', () => {
                   items: [{ type: 'text', text: '让 Neo 移除手动刷新按钮' }],
                 }}
               />
-              <MessageRowView
+              <BotSystemMessageRow
                 sessionId={openerSessionId}
                 message={{
                   id: 'coord-progress-1',

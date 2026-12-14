@@ -85,6 +85,7 @@ import {
   memo,
   forwardRef,
   useImperativeHandle,
+  type ReactNode,
 } from 'react';
 import { useAtomValue } from 'jotai';
 import {
@@ -173,7 +174,6 @@ import {
 } from '@/components/chat/visual-annotation-reference-state';
 import { SESSION_IMAGE_MAX_COUNT } from '@lody/shared';
 import { ConversationColumn } from '@/components/shared/conversation-column';
-import { CoordinatorComposerReplyBanner } from '@/components/project-mode/coordinator-reply-ui';
 import { useIsMobile } from '@/hooks/use-mobile';
 import type {
   AcpConfigOptionSelector,
@@ -860,9 +860,12 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
-  coordinatorReplyDraft?: CoordinatorReplyRef | null;
-  onClearCoordinatorReplyDraft?: () => void;
-  onOpenCoordinatorReplyThread?: (threadRootId: string, previewHint?: string) => void;
+  /** Optional banner rendered above the prompt input (e.g. a reply target chip). */
+  replyBanner?: ReactNode;
+  /** Optional reply reference forwarded into the submitted turn options. */
+  replyTo?: CoordinatorReplyRef | null;
+  /** Called after an immediate send carrying `replyTo` is accepted. */
+  onReplySubmitted?: (submittedReplyTo: CoordinatorReplyRef) => void;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -974,17 +977,17 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
-      coordinatorReplyDraft = null,
-      onClearCoordinatorReplyDraft,
-      onOpenCoordinatorReplyThread,
+      replyBanner = null,
+      replyTo = null,
+      onReplySubmitted,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
     const { t, i18n } = useTranslation();
     const [restoring, setRestoring] = useState(false);
     const restoringRef = useRef(false);
-    const coordinatorReplyDraftRef = useRef(coordinatorReplyDraft);
-    coordinatorReplyDraftRef.current = coordinatorReplyDraft;
+    const replyToRef = useRef(replyTo);
+    replyToRef.current = replyTo;
     const handleRestore = useCallback(async () => {
       if (!onRestoreSession || restoringRef.current) return;
       restoringRef.current = true;
@@ -2637,7 +2640,7 @@ export const SessionChatInputArea = memo(
           // Use the committed callback and Role after waiting: routing and run
           // config must come from the same current composer state.
           const role = agentRoleTurnSelectionRef.current;
-          const submittedReplyTo = coordinatorReplyDraftRef.current ?? undefined;
+          const submittedReplyTo = replyToRef.current ?? undefined;
           accepted = scheduledAt
             ? await scheduledSaveRef.current({
                 inputBlocks,
@@ -2669,12 +2672,8 @@ export const SessionChatInputArea = memo(
                 ...(submittedReplyTo ? { replyTo: submittedReplyTo } : {}),
               });
           if (accepted) {
-            if (
-              !scheduled.at &&
-              submittedReplyTo &&
-              coordinatorReplyDraftRef.current === submittedReplyTo
-            ) {
-              onClearCoordinatorReplyDraft?.();
+            if (!scheduled.at && submittedReplyTo && replyToRef.current === submittedReplyTo) {
+              onReplySubmitted?.(submittedReplyTo);
             }
             if (scheduledAt && composerAgentModeRef.current.kind === 'switch-only') {
               composerAgentModeRef.current.pendingSwitch?.onRevert();
@@ -2783,7 +2782,7 @@ export const SessionChatInputArea = memo(
         isExternalHistoryRefreshing,
         isMachineRemoved,
         isVisible,
-        onClearCoordinatorReplyDraft,
+        onReplySubmitted,
         onVisualAnnotationReferencesSubmitted,
         pendingFiles,
         pendingImages,
@@ -3392,15 +3391,7 @@ export const SessionChatInputArea = memo(
         preservePromptFocus={usesMobileKeyboardAction && submissionPending && !isArchived}
         promptRows={2}
         promptEnterKeyHint={promptEnterKeyHint}
-        replyBanner={
-          !submissionPending && coordinatorReplyDraft ? (
-            <CoordinatorComposerReplyBanner
-              reply={coordinatorReplyDraft}
-              onClear={isArchived ? undefined : onClearCoordinatorReplyDraft}
-              onOpenThread={onOpenCoordinatorReplyThread}
-            />
-          ) : null
-        }
+        replyBanner={!submissionPending ? replyBanner : null}
         commentReferenceItems={submissionPending ? [] : commentReferences}
         onCommentReferenceRemove={
           submissionPending || isArchived ? undefined : removeCommentReference

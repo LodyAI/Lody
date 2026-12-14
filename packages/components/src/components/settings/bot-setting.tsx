@@ -599,8 +599,8 @@ export function BotSetting() {
     if (!workspaceSlug || !botSession) return;
     setSettingsOpen(false);
     void router.navigate({
-      to: '/$workspaceName/sessions/$sessionId',
-      params: { workspaceName: workspaceSlug, sessionId: botSession.id },
+      to: '/$workspaceName/bots/$botId',
+      params: { workspaceName: workspaceSlug, botId: botSession.id },
     });
   };
 
@@ -608,20 +608,19 @@ export function BotSetting() {
     if (!workspaceSlug) return;
     setSettingsOpen(false);
     void router.navigate({
-      to: '/$workspaceName/chat',
+      to: '/$workspaceName/bots/new',
       params: { workspaceName: workspaceSlug },
-      search: { context: 'chat', coordinator: true },
     });
   };
 
   const handleNewConversation = () => {
     if (!botSession || !workspaceSlug) return;
     void resetBotConversation(botSession, {
-      onCreated: (sessionId) => {
+      onCreated: (botId) => {
         setSettingsOpen(false);
         void router.navigate({
-          to: '/$workspaceName/sessions/$sessionId',
-          params: { workspaceName: workspaceSlug, sessionId },
+          to: '/$workspaceName/bots/$botId',
+          params: { workspaceName: workspaceSlug, botId },
         });
       },
     });

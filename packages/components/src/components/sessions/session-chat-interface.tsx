@@ -8,22 +8,6 @@ import { usePluginTurnEvents } from '../../plugins/use-session-events';
 import { clientPluginEvents } from '../../plugins/client-events';
 import { eventRefs, pluginInteractionOutcome } from '../../plugins/session-events';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
-import {
-  DEFAULT_BOT_NAME,
-  isCoordinatorSession,
-  readSessionBotProfile,
-  type CoordinatorReplyRef,
-} from '@lody/shared';
-import { LodyBotIcon } from '@/components/project-mode/lody-bot-icon';
-import {
-  buildCoordinatorThreadDirectoryIndex,
-  type CoordinatorThreadDirectoryIndex,
-} from '@/components/project-mode/coordinator-thread-model';
-import {
-  CoordinatorNeedsYouIslandBanner,
-  useCoordinatorNeedsYouController,
-} from '@/components/project-mode/coordinator-needs-you-island';
-import { CoordinatorObservabilityHeaderButton } from '@/components/project-mode/coordinator-observability-panel';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
 import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
 import { MessageQuoteAction } from '../ai-gui/message-quote-action';
@@ -87,7 +71,6 @@ import { useOpenSettings } from '../../hooks/use-open-settings';
 import { v4 as uuidv4 } from 'uuid';
 import {
   AlarmClock,
-  Network,
   ArrowDown,
   ArrowUp,
   ArrowUpCircle,
@@ -130,7 +113,6 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useChangeCoordinatorAction } from '@/components/project-mode/use-change-coordinator';
 import {
   buildSnoozePresets,
   expiredSnoozeTimestamp,
@@ -199,6 +181,7 @@ import type {
 import {
   buildConversationMarkdown,
   buildSessionTurnInputConfig,
+  readSessionBotProfile,
   countPendingQueuedUserTurns,
   collectConversationMessages,
   type ConversationMessage,
@@ -317,7 +300,6 @@ import { getDateFnsLocale } from '@/lib/date-fns-locale';
 import { buildSessionLink } from '@lody/shared/session-link';
 import { buildAppSessionUrl } from '@/lib/session-app-url';
 import { openSessionDeepLink } from '@/lib/session-deep-link';
-import { useCoordinatorConversation } from '@/components/project-mode/coordinator-conversation';
 import { resolveSessionOpenInIdePathTarget } from '@/lib/session-open-in-ide-path';
 import {
   normalizeSessionFileActionPlatform,
@@ -512,7 +494,6 @@ import { sessionUnsentNewConversationAtomFamily } from '@/atoms/session-send-sta
 import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
 import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
 import { ChildTabEmptyState } from './child-tab-empty-state';
-import { BotConversationEmptyState } from '@/components/project-mode/bot-conversation-empty-state';
 import {
   SessionConversationPage,
   SessionConversationPageHeader,
@@ -558,7 +539,6 @@ import {
   isLatestAssistantForkBlockedByAgentSwitch,
   resolveInFlightTurnAgentConfigId,
   resolveLastAssistantTurnIds,
-  type TurnIndexRow,
 } from '@/lib/conversation-view';
 import {
   useOptimisticForkChatSurface,
@@ -1469,34 +1449,13 @@ export function SessionProjectInfo({
   const hasProjectInfo = !!(projectLabel || localProjectName || branch);
 
   if (!hasProjectInfo) {
-    const isBot = isCoordinatorSession(session);
-    const botProfile = isBot ? readSessionBotProfile(session) : null;
-    const botName = isBot ? (botProfile?.name ?? DEFAULT_BOT_NAME) : null;
-    const botAvatarUrl = botProfile?.avatarUrl ?? null;
     return (
       <div {...stylex.props(styles.projectRoot)}>
         <div {...stylex.props(styles.projectLine)}>
           <span {...stylex.props(styles.projectIcon)}>
-            {isBot ? (
-              botAvatarUrl ? (
-                <img
-                  src={botAvatarUrl}
-                  alt=""
-                  width={16}
-                  height={16}
-                  draggable={false}
-                  {...stylex.props(styles.projectIconAvatar)}
-                />
-              ) : (
-                <LodyBotIcon {...stylex.props(styles.projectIconGlyph)} strokeWidth={1.5} />
-              )
-            ) : (
-              <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
-            )}
+            <MessageCircle {...stylex.props(styles.projectIconGlyph)} />
           </span>
-          <span {...stylex.props(styles.projectTitle)}>
-            {botName ?? t('sessions.chat', 'Chat')}
-          </span>
+          <span {...stylex.props(styles.projectTitle)}>{t('sessions.chat', 'Chat')}</span>
           {isLoading && (
             <span {...stylex.props(styles.projectStatus)}>{t('common.loading', 'Loading')}</span>
           )}
@@ -1599,7 +1558,6 @@ export function SessionHeaderMenu({
   forkWorktreeAvailability = 'hidden',
   onForkMenuOpen,
   onRename,
-  onChangeCoordinator,
   onSetParentConversation,
   onSnooze,
   onSettle,
@@ -1642,8 +1600,6 @@ export function SessionHeaderMenu({
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkMenuOpen?: () => void;
   onRename?: () => void | Promise<void>;
-  /** Project mode (Developer mode): leave this coordinator and start a new one for the project. */
-  onChangeCoordinator?: () => void;
   /** Attach, reparent, or detach (`null`) a root conversation's logical parent. */
   onSetParentConversation?: (parentConversationId: SessionId | null) => void | Promise<void>;
   onSnooze?: (snoozedUntil: number) => void | Promise<void>;
@@ -2111,17 +2067,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          {onChangeCoordinator && !isArchived ? (
-            <Menu.Item icon={Network} onClick={onChangeCoordinator}>
-              {t('projectMode.changeCoordinator', 'Change coordinator')}
-            </Menu.Item>
-          ) : null}
-
-          {!readOnly ||
-          onTogglePin ||
-          onMarkUnread ||
-          openedByRelationRows ||
-          onChangeCoordinator ? (
+          {!readOnly || onTogglePin || onMarkUnread || openedByRelationRows ? (
             <Menu.Separator />
           ) : null}
 
@@ -2726,10 +2672,6 @@ export interface SessionChatInterfaceProps {
   forkingAssistantMessageId?: string | null;
   /** Opens another session from an in-conversation link (e.g. a fork's origin). */
   onNavigateSession?: (target: SessionNavigationTarget) => void;
-  coordinatorReplyDraft?: CoordinatorReplyRef | null;
-  onClearCoordinatorReplyDraft?: () => void;
-  onOpenCoordinatorThread?: (threadRootId: string, previewHint?: string) => void;
-  onCoordinatorThreadHostStateChange?: (state: CoordinatorThreadHostState) => void;
   onRetryOptimisticFork?: (targetSessionId: SessionId) => void;
   onDismissOptimisticFork?: (targetSessionId: SessionId) => void;
 }
@@ -2765,18 +2707,10 @@ export type SessionChatToolbar = {
   };
 };
 
-export type CoordinatorThreadHostState = {
-  readonly conversationView: import('@/lib/conversation-view').ConversationView | null;
-  readonly threadIndex: CoordinatorThreadDirectoryIndex;
-  readonly agentActivityLabel: string | null;
-  readonly agentActivityTone: 'primary' | 'warning';
-};
-
 export type SessionChatInterfaceHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   focusInput: () => void;
   setInputText: (text: string) => void;
-  sendCoordinatorThreadReply: (prompt: string, replyTo?: CoordinatorReplyRef) => Promise<boolean>;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -2826,7 +2760,6 @@ export type DispatchInputBlocksOptions = {
   /** The MCP selection captured when the user pressed send. */
   mcpServerIds?: readonly McpServerId[];
   skipMcpOnce?: boolean;
-  replyTo?: CoordinatorReplyRef;
 };
 
 const EMPTY_CONFIG_OPTION_VALUES: Record<string, AcpConfigOptionValue> = {};
@@ -2889,10 +2822,6 @@ export const SessionChatInterface = memo(
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
       onNavigateSession,
-      coordinatorReplyDraft = null,
-      onClearCoordinatorReplyDraft,
-      onOpenCoordinatorThread,
-      onCoordinatorThreadHostStateChange,
       onRetryOptimisticFork,
       onDismissOptimisticFork,
     },
@@ -3829,7 +3758,6 @@ export const SessionChatInterface = memo(
       [session.id, t, transferSessionOwner, workspaceMembers]
     );
     const getOwnerAccessReason = useSessionOwnerAccess();
-    const changeCoordinator = useChangeCoordinatorAction(session);
     const ownerMenuState = useMemo<SessionOwnerMenuState | undefined>(
       () =>
         isMultiMember
@@ -3918,17 +3846,11 @@ export const SessionChatInterface = memo(
       })
     );
 
-    const sessionBotProfile = useMemo(
-      () =>
-        isCoordinatorSession(session) ? readSessionBotProfile(session, sessionDoc.botConfig) : null,
-      [session, sessionDoc.botConfig]
-    );
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
       existingSession: true,
       disabled: isArchivedSession,
       scopeKey: session.id,
       defaultsTarget: { project: session.project, machineId: session.machineId },
-      botDefaultMcpIds: sessionBotProfile?.mcpServerIds,
     });
     const {
       send: sendWithMcpSelection,
@@ -4752,9 +4674,7 @@ export const SessionChatInterface = memo(
         t,
       ]
     );
-    const searchBlocks = useIncrementalSearchBlocks(conversationView, isSearchOpen, {
-      coordinator: isCoordinatorSession(session),
-    });
+    const searchBlocks = useIncrementalSearchBlocks(conversationView, isSearchOpen);
     const normalizedSearchQuery = useMemo(
       () => normalizeSessionSearchQuery(deferredSearchQuery),
       [deferredSearchQuery]
@@ -5433,101 +5353,45 @@ export const SessionChatInterface = memo(
       liveSessionStatus ?? undefined,
       permissionSessionHistory
     );
-    const isCoordinatorConversation = isCoordinatorSession(session);
-    const coordinatorDefaultStatusLabel = t(
-      'projectMode.coordinator.defaultStatus',
-      'Looking into it…'
-    );
     const agentActivityLabel = forkSurface.isWaitingForSend
       ? t('sessions.forkFinishing', 'Finishing fork…')
-      : isCoordinatorConversation
-        ? isSessionActive
+      : initStatusLabel && !isEmptyConversation
+        ? initStatusLabel
+        : isSessionActive
           ? isAwaitingQuestion
             ? t('sessions.statusIndicator.waitingForAnswer')
             : liveSessionStatus?.type === 'requestPermission'
               ? t('sessions.statusIndicator.requestPermission')
               : isFinalizing
-                ? null
-                : coordinatorDefaultStatusLabel
-          : (hasPendingDispatch || pendingMessages.isSending) && statusStripState == null
-            ? coordinatorDefaultStatusLabel
-            : null
-        : initStatusLabel && !isEmptyConversation
-          ? initStatusLabel
-          : isSessionActive
-            ? isAwaitingQuestion
-              ? t('sessions.statusIndicator.waitingForAnswer')
-              : liveSessionStatus?.type === 'requestPermission'
-                ? t('sessions.statusIndicator.requestPermission')
-                : isFinalizing
-                  ? t('sessions.statusIndicator.finalizing')
-                  : runningActivity === 'imageGenerating'
-                    ? t('sessions.statusIndicator.imageGenerating')
-                    : // Reading, running and editing all read as "Working"; the
-                      // collapsed tool groups above already say which.
-                      runningActivity === 'exploring' || runningActivity === 'writing'
-                      ? t('sessions.working', 'Working')
-                      : t('sessions.statusIndicator.thinking')
-            : hasPendingDispatch && statusStripState == null
-              ? // Pre-start only while the turn can actually start: any
-                // connection/machine problem (browser offline, machine removed or
-                // offline) hands the story to the status chip instead.
-                t('sessions.statusIndicator.pendingDispatch')
-              : pendingMessages.isSending && statusStripState == null
-                ? t('sessions.sendStatus.sendingWithoutSize')
-                : null;
+                ? t('sessions.statusIndicator.finalizing')
+                : runningActivity === 'imageGenerating'
+                  ? t('sessions.statusIndicator.imageGenerating')
+                  : // Reading, running and editing all read as "Working"; the
+                    // collapsed tool groups above already say which.
+                    runningActivity === 'exploring' || runningActivity === 'writing'
+                    ? t('sessions.working', 'Working')
+                    : t('sessions.statusIndicator.thinking')
+          : hasPendingDispatch && statusStripState == null
+            ? // Pre-start only while the turn can actually start: any
+              // connection/machine problem (browser offline, machine removed or
+              // offline) hands the story to the status chip instead.
+              t('sessions.statusIndicator.pendingDispatch')
+            : pendingMessages.isSending && statusStripState == null
+              ? t('sessions.sendStatus.sendingWithoutSize')
+              : null;
     const agentActivityTone =
       isSessionActive && (isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission')
         ? 'warning'
         : 'primary';
-    const coordinatorThreadIndex = useMemo(() => {
-      if (!isCoordinatorConversation) return null;
-      const rows: TurnIndexRow[] = [];
-      if (conversationView) {
-        for (let i = 0; i < conversationView.turnCount; i += 1) {
-          const row = conversationView.index(i);
-          if (row) rows.push(row);
-        }
-      }
-      return buildCoordinatorThreadDirectoryIndex(rows);
-    }, [conversationVersion, conversationView, isCoordinatorConversation]);
-    useEffect(() => {
-      if (
-        !isCoordinatorConversation ||
-        !coordinatorThreadIndex ||
-        !onCoordinatorThreadHostStateChange
-      ) {
-        return;
-      }
-      onCoordinatorThreadHostStateChange({
-        conversationView: conversationView ?? null,
-        threadIndex: coordinatorThreadIndex,
-        agentActivityLabel: agentActivityLabel ?? null,
-        agentActivityTone,
-      });
-    }, [
-      agentActivityLabel,
-      agentActivityTone,
-      conversationView,
-      coordinatorThreadIndex,
-      isCoordinatorConversation,
-      onCoordinatorThreadHostStateChange,
-    ]);
     // Waiting on the user is not work in progress: that status does not shimmer.
     const agentActivityShimmer = agentActivityTone !== 'warning';
     // Presence, not the history's `finished` flag: a turn whose daemon died
     // before finalizing stays unfinished forever but is not running.
-    const liveTurnActivity: LiveTurnActivity | null = isCoordinatorConversation
-      ? isSessionActive && !isFinalizing && liveSessionStatus?.type !== 'initializing'
-        ? isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission'
-          ? 'awaitingUser'
-          : 'working'
-        : null
-      : isSessionActive
-        ? isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission'
-          ? 'awaitingUser'
-          : 'working'
-        : null;
+    const liveTurnActivity: LiveTurnActivity | null = isSessionActive
+      ? isAwaitingQuestion || liveSessionStatus?.type === 'requestPermission'
+        ? 'awaitingUser'
+        : 'working'
+      : null;
     const historyLive = useHistoryLiveWindow(
       resolveHistoryLiveSync(sessionDocSyncState, browserOnline),
       session.id
@@ -5609,7 +5473,6 @@ export const SessionChatInterface = memo(
           | 'agentConfigOverride'
           | 'agentRole'
           | 'mcpServerIds'
-          | 'replyTo'
         >
       ) => {
         const turnModeId =
@@ -5634,7 +5497,6 @@ export const SessionChatInterface = memo(
           modelId: turnModelId,
           configOptionValues: turnConfigOptionValues,
           issuePRMentions,
-          replyTo: options?.replyTo,
           mcpServerIds: mcpIds,
           agentRoleId:
             options?.agentRole?.agentRoleId ?? (options?.agentRole === null ? null : undefined),
@@ -5671,7 +5533,6 @@ export const SessionChatInterface = memo(
           memory: inputConfig.memory,
           agentRoleSnapshot: inputConfig.agentRoleSnapshot,
           resume: inputConfig.resume ?? undefined,
-          ...(inputConfig.replyTo ? { replyTo: inputConfig.replyTo } : {}),
           chainDepth: 0,
         };
         return { inputConfig, queuedInputConfig, onAccepted };
@@ -5701,7 +5562,6 @@ export const SessionChatInterface = memo(
           agentConfigOverride?: SessionTurnAgentOverride;
           agentRole?: SessionTurnAgentRoleSelection;
           mcpServerIds?: readonly McpServerId[];
-          replyTo?: CoordinatorReplyRef;
         }
       ): Promise<boolean> => {
         try {
@@ -5844,7 +5704,6 @@ export const SessionChatInterface = memo(
           | 'agentRole'
           | 'attachments'
           | 'mcpServerIds'
-          | 'replyTo'
         >
       ): Promise<boolean> => {
         try {
@@ -5964,7 +5823,6 @@ export const SessionChatInterface = memo(
           agentRole: options?.agentRole,
           attachments: options?.attachments,
           mcpServerIds: options?.mcpServerIds,
-          replyTo: options?.replyTo,
         };
         if (submitRoute.type === 'queue') {
           const accepted = await queueInputBlocks(normalized, sharedTurnOptions);
@@ -6490,8 +6348,6 @@ export const SessionChatInterface = memo(
           pendingMessages.trailingContent
         ) : contentSyncState === 'cold' ? (
           <ConversationSkeleton />
-        ) : sessionBotProfile ? (
-          <BotConversationEmptyState profile={sessionBotProfile} />
         ) : isChildSession ? (
           <ChildTabEmptyState onSuggest={handleChildEmptyStateSuggest} />
         ) : (
@@ -6502,7 +6358,6 @@ export const SessionChatInterface = memo(
         handleChildEmptyStateSuggest,
         isChildSession,
         pendingMessages.trailingContent,
-        sessionBotProfile,
         unsentFirstMessage,
       ]
     );
@@ -7169,23 +7024,6 @@ export const SessionChatInterface = memo(
         }),
       [docMetaCacheReady, openerRootSessionMeta, openerSessionMeta, session]
     );
-    const coordinatorConversation = useCoordinatorConversation();
-    const handleSessionLinkNavigate = useCallback(
-      (target: SessionNavigationTarget & { workspaceId?: string }) => {
-        if (
-          !coordinatorConversation ||
-          (target.workspaceId && target.workspaceId !== workspaceId)
-        ) {
-          openSessionDeepLink(target);
-          return;
-        }
-        const targetId = target.tabSessionId ?? target.sessionId;
-        if (targetId && targetId !== session.id) {
-          coordinatorConversation.openTask(targetId);
-        }
-      },
-      [coordinatorConversation, session.id, workspaceId]
-    );
     const handleOpenRelatedSession = useCallback(
       (target: SessionNavigationTarget & { workspaceId?: string }) => {
         if (target.workspaceId && target.workspaceId !== workspaceId) {
@@ -7571,11 +7409,6 @@ export const SessionChatInterface = memo(
         setInputText: (text) => {
           inputAreaRef.current?.setInputText(text);
           inputAreaRef.current?.focusInput();
-        },
-        sendCoordinatorThreadReply: async (prompt, replyTo) => {
-          const trimmed = prompt.trim();
-          if (!trimmed) return false;
-          return await dispatchPrompt(trimmed, { replyTo });
         },
         addCommentReference: (reference) => {
           return inputAreaRef.current?.addCommentReference(reference) ?? false;
@@ -8547,7 +8380,6 @@ export const SessionChatInterface = memo(
                   });
                 }
         }
-        onChangeCoordinator={changeCoordinator}
         onSetParentConversation={
           headerSharing?.access !== 'read' && !session.parentSessionId && !session.isArchived
             ? (parentConversationId) =>
@@ -8673,34 +8505,14 @@ export const SessionChatInterface = memo(
         </div>
       ) : null;
     const headerArchivedNode = session.isArchived === true ? <SessionArchivedBadge /> : null;
-    const isCoordinatorHeader = Boolean(coordinatorConversation || isCoordinatorSession(session));
-    const coordinatorNeedsYouController = useCoordinatorNeedsYouController({
-      enabled: Boolean(coordinatorConversation),
-      sessionId: session.id,
-      history: sessionHistory,
-      hasPendingLocalUserMessage: pendingMessages.localUserMessages.length > 0,
-    });
-    const coordinatorObservabilityNode = isCoordinatorHeader ? (
-      <CoordinatorObservabilityHeaderButton
-        coordinatorSessionId={session.id}
-        machineId={session.machineId}
-        history={sessionHistory}
-        conversationView={conversationView ?? null}
-      />
-    ) : null;
 
     const toolbarNode = (
       <ErrorBoundary name="SessionChatHeader" variant="inline" resetKeys={[session.id]}>
         <div {...stylex.props(styles.toolbarHeader)}>
-          {coordinatorObservabilityNode}
-          {!isCoordinatorHeader ? (
-            <>
-              {headerLauncherActions}
-              {headerArchivedNode}
-              {headerAccessNode}
-              {headerMenuNode}
-            </>
-          ) : null}
+          {headerLauncherActions}
+          {headerArchivedNode}
+          {headerAccessNode}
+          {headerMenuNode}
           {toolbar ? toolbar.endSlot : headerEndSlot}
         </div>
       </ErrorBoundary>
@@ -8708,10 +8520,7 @@ export const SessionChatInterface = memo(
 
     return (
       <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
-        <SessionLinkProvider
-          enabled={!!onNavigateSession}
-          onNavigate={coordinatorConversation ? handleSessionLinkNavigate : undefined}
-        >
+        <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (
             <AutoDeliveryDialog
@@ -8793,18 +8602,13 @@ export const SessionChatInterface = memo(
                           isMobile && styles.hiddenHeaderActions
                         )}
                       >
-                        {coordinatorObservabilityNode}
-                        {!isCoordinatorHeader ? (
-                          <>
-                            {headerLauncherActions}
-                            {headerGitHubActions}
-                            {headerArchivedNode}
-                            {headerAccessNode}
-                          </>
-                        ) : null}
+                        {headerLauncherActions}
+                        {headerGitHubActions}
+                        {headerArchivedNode}
+                        {headerAccessNode}
                       </div>
                     }
-                    menuSlot={isCoordinatorHeader ? null : headerMenuNode}
+                    menuSlot={headerMenuNode}
                     endSlot={headerEndSlot}
                     nativeApp={isNativeApp}
                     reserveMacTrafficLightInset={
@@ -8845,12 +8649,6 @@ export const SessionChatInterface = memo(
                         horizontalFold ? { maxHeight: horizontalFold.messageHeight } : undefined
                       }
                     >
-                      {coordinatorConversation ? (
-                        <CoordinatorNeedsYouIslandBanner
-                          controller={coordinatorNeedsYouController}
-                          onJumpToTurn={handleScrollToMessage}
-                        />
-                      ) : null}
                       {isSearchOpen ? (
                         <SessionSearchBar
                           query={searchQuery}
@@ -9112,20 +8910,17 @@ export const SessionChatInterface = memo(
                             : null
                         }
                         compactMachineInfo={isMobile}
-                        goal={isCoordinatorHeader ? null : latestGoal}
-                        goalCommands={isCoordinatorHeader ? undefined : goalCommands}
+                        goal={latestGoal}
+                        goalCommands={goalCommands}
                         goalPendingCommand={
-                          isCoordinatorHeader
-                            ? null
-                            : pendingGoalCommand &&
-                                pendingGoalCommand.threadId === latestGoal?.threadId
-                              ? pendingGoalCommand.command
-                              : null
+                          pendingGoalCommand && pendingGoalCommand.threadId === latestGoal?.threadId
+                            ? pendingGoalCommand.command
+                            : null
                         }
-                        onGoalCommand={isCoordinatorHeader ? undefined : handleGoalCardCommand}
-                        onGoalDismiss={isCoordinatorHeader ? undefined : handleDismissGoalBanner}
+                        onGoalCommand={handleGoalCardCommand}
+                        onGoalDismiss={handleDismissGoalBanner}
                         scheduleSource={
-                          !isCoordinatorHeader && session.scheduleId
+                          session.scheduleId
                             ? {
                                 title:
                                   scheduleRegistry.rows.find(
@@ -9145,31 +8940,23 @@ export const SessionChatInterface = memo(
                             : null
                         }
                         scheduledTasks={pendingScheduledTasks}
-                        prCiRuns={isCoordinatorHeader ? undefined : infoBarPrCiRuns}
-                        onOpenPrCiRun={isCoordinatorHeader ? undefined : handleOpenPrCiRun}
-                        prCiState={isCoordinatorHeader ? undefined : latestPrState?.s}
-                        projectName={isCoordinatorHeader ? null : infoBarProjectName}
-                        branch={isCoordinatorHeader || isMobile ? null : infoBarBranch}
-                        workspaceLocation={isCoordinatorHeader ? null : infoBarWorkspaceLocation}
-                        pr={isCoordinatorHeader ? null : latestPr}
-                        onOpenPr={isCoordinatorHeader ? undefined : prLinkHandler}
-                        prHistory={
-                          !isCoordinatorHeader && pullRequestHistory.length > 0
-                            ? pullRequestHistory
-                            : undefined
-                        }
-                        onOpenHistoryPr={isCoordinatorHeader ? undefined : openHistoryPr}
-                        prLinks={
-                          !isCoordinatorHeader && prLinkItems.length > 0 ? prLinks : undefined
-                        }
-                        contextActions={isCoordinatorHeader ? undefined : infoBarContextActions}
-                        onOpenAllChanges={isCoordinatorHeader ? undefined : onOpenAllChanges}
+                        prCiRuns={infoBarPrCiRuns}
+                        onOpenPrCiRun={handleOpenPrCiRun}
+                        prCiState={latestPrState?.s}
+                        projectName={infoBarProjectName}
+                        branch={isMobile ? null : infoBarBranch}
+                        workspaceLocation={infoBarWorkspaceLocation}
+                        pr={latestPr}
+                        onOpenPr={prLinkHandler}
+                        prHistory={pullRequestHistory.length > 0 ? pullRequestHistory : undefined}
+                        onOpenHistoryPr={openHistoryPr}
+                        prLinks={prLinkItems.length > 0 ? prLinks : undefined}
+                        contextActions={infoBarContextActions}
+                        onOpenAllChanges={onOpenAllChanges}
                         // Opener + every Session/Tab created here: the in-stream
                         // creation cards scroll away with the conversation.
                         projectMembers={
-                          !isCoordinatorHeader &&
-                          sessionProjectRun &&
-                          projectMemberRows.length > 0 ? (
+                          sessionProjectRun && projectMemberRows.length > 0 ? (
                             <SessionProjectMembersChip
                               groupName={sessionProjectRun.name}
                               rows={projectMemberRows}
@@ -9187,7 +8974,7 @@ export const SessionChatInterface = memo(
                           ) : undefined
                         }
                         relations={
-                          !isCoordinatorHeader && hasSessionRelations ? (
+                          hasSessionRelations ? (
                             <CurrentSessionRelationsChip
                               sessionId={session.id}
                               readOnly={headerSharing?.access === 'read'}
@@ -9195,23 +8982,17 @@ export const SessionChatInterface = memo(
                             />
                           ) : undefined
                         }
-                        onOpenBrowser={
-                          !isCoordinatorHeader && browserActionAvailable
-                            ? handleOpenBrowser
-                            : undefined
-                        }
+                        onOpenBrowser={browserActionAvailable ? handleOpenBrowser : undefined}
                         onOpenIosSimulator={
-                          !isCoordinatorHeader && session.iosSimulatorPreviewRequestId
-                            ? onOpenIosSimulator
-                            : undefined
+                          session.iosSimulatorPreviewRequestId ? onOpenIosSimulator : undefined
                         }
                         onOpenAndroidEmulator={
-                          !isCoordinatorHeader && session.androidEmulatorPreviewRequestId
+                          session.androidEmulatorPreviewRequestId
                             ? onOpenAndroidEmulator
                             : undefined
                         }
                         privateAccessStatus={
-                          !isCoordinatorHeader && isMobile && sharing?.visibility === 'private'
+                          isMobile && sharing?.visibility === 'private'
                             ? {
                                 label: t('sharing.privateOnlyYou', 'Private · Only you'),
                                 description: getSessionSharingDescription(t, sharing),
@@ -9224,7 +9005,7 @@ export const SessionChatInterface = memo(
                               }
                             : undefined
                         }
-                        diffStat={isCoordinatorHeader ? null : infoBarDiffStat}
+                        diffStat={infoBarDiffStat}
                         historySync={historySync}
                         // Desktop only: mobile already shows catch-up in its header.
                         syncStatus={
@@ -9455,9 +9236,6 @@ export const SessionChatInterface = memo(
                             onVisualAnnotationReferencesSubmitted={
                               onVisualAnnotationReferencesSubmitted
                             }
-                            coordinatorReplyDraft={coordinatorReplyDraft}
-                            onClearCoordinatorReplyDraft={onClearCoordinatorReplyDraft}
-                            onOpenCoordinatorReplyThread={onOpenCoordinatorThread}
                           />
                         )}
                       </div>

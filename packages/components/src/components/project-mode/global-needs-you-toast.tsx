@@ -214,10 +214,13 @@ export interface GlobalNeedsYouItem {
   readonly suppressedOnCurrentView: boolean;
 }
 
-/** Extracts the active session ID from a workspace session route pathname. */
+/** Extracts the active session or Bot ID from a workspace route pathname. */
 export function extractActiveSessionIdFromPathname(pathname: string): string | null {
-  const match = pathname.match(/\/sessions\/([^/?#]+)/);
-  return match?.[1] ? decodeURIComponent(match[1]) : null;
+  const sessionMatch = pathname.match(/\/sessions\/([^/?#]+)/);
+  if (sessionMatch?.[1]) return decodeURIComponent(sessionMatch[1]);
+  const botMatch = pathname.match(/\/bots\/([^/?#]+)/);
+  if (botMatch?.[1] && botMatch[1] !== 'new') return decodeURIComponent(botMatch[1]);
+  return null;
 }
 
 /**
@@ -556,6 +559,13 @@ export function GlobalNeedsYouToastHost() {
     (item: GlobalNeedsYouItem) => {
       dismiss();
       if (!workspaceSlug) return;
+      if (item.botSessionId && item.targetSessionId === item.botSessionId) {
+        void router.navigate({
+          to: '/$workspaceName/bots/$botId',
+          params: { workspaceName: workspaceSlug, botId: item.targetSessionId },
+        });
+        return;
+      }
       void router.navigate({
         to: '/$workspaceName/sessions/$sessionId',
         params: { workspaceName: workspaceSlug, sessionId: item.targetSessionId },

@@ -1107,4 +1107,11 @@ describe('project board', () => {
     });
     expect(afterRead.some((i) => i.targetSessionId === primaryBot.id)).toBe(false);
   });
+
+  it('extracts active session or Bot IDs from both /sessions and /bots routes (excluding /bots/new)', () => {
+    expect(extractActiveSessionIdFromPathname('/my-ws/sessions/sess-123')).toBe('sess-123');
+    expect(extractActiveSessionIdFromPathname('/my-ws/bots/bot-456')).toBe('bot-456');
+    expect(extractActiveSessionIdFromPathname('/my-ws/bots/new')).toBeNull();
+    expect(extractActiveSessionIdFromPathname('/my-ws/chat')).toBeNull();
+  });
 });

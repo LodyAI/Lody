@@ -5,14 +5,14 @@ import {
   getCoordinatorMessageSearchBlockId,
   getMessageItemPrefix,
 } from '../src/lib/session-chat-search';
+import { buildChatVirtualRows, type ChatStreamItem } from '../src/components/ai-gui/view';
 import {
-  areAssistantChatVirtualRowsEqual,
-  buildChatVirtualRows,
+  areBotAssistantVirtualRowsEqual,
+  buildBotVirtualRows,
   buildCoordinatorUserReactionsByTurnId,
   resolveActiveCoordinatorStatus,
-  type AssistantChatVirtualRow,
-  type ChatStreamItem,
-} from '../src/components/ai-gui/view';
+  type BotAssistantVirtualRow,
+} from '../src/components/project-mode/bot-message-stream';
 import {
   collectStickyWorkGroups,
   resolveActiveStickyWorkGroup,
@@ -313,11 +313,8 @@ describe('coordinator conversation bubbles and search', () => {
       )
     );
 
-    const rows = buildChatVirtualRows({
+    const rows = buildBotVirtualRows({
       items: [turnWithBubbles, turnWithoutBubbles],
-      lastAssistantMessageId: 'coord-turn-2',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
     });
 
     expect(rows).toHaveLength(3);
@@ -452,11 +449,8 @@ describe('coordinator conversation bubbles and search', () => {
       )
     );
 
-    const rows = buildChatVirtualRows({
+    const rows = buildBotVirtualRows({
       items: [progressSys, completionSys, createdSessionSys, scheduleProposalSys, bubbleTurn],
-      lastAssistantMessageId: 'coord-turn-clean',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
     });
 
     expect(rows.map((row) => row.key)).toEqual([
@@ -577,15 +571,18 @@ describe('coordinator conversation bubbles and search', () => {
       makeMessage(
         'assistant:u-watchdog-1',
         'assistant',
-        [{ type: 'coordinator_message', id: 'b-watchdog', body: '子对话进程已停止，请确认是否重试。' }],
+        [
+          {
+            type: 'coordinator_message',
+            id: 'b-watchdog',
+            body: '子对话进程已停止，请确认是否重试。',
+          },
+        ],
         true
       )
     );
-    const watchdogRows = buildChatVirtualRows({
+    const watchdogRows = buildBotVirtualRows({
       items: [watchdogWakeUser, watchdogReply],
-      lastAssistantMessageId: 'assistant:u-watchdog-1',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
     });
     expect(watchdogRows.map((row) => row.key)).toEqual([
       'assistant:assistant:u-watchdog-1:bubble:b-watchdog',
@@ -1368,11 +1365,8 @@ describe('coordinator conversation bubbles and search', () => {
         true
       )
     );
-    const rowsA = buildChatVirtualRows({
+    const rowsA = buildBotVirtualRows({
       items: [turnA],
-      lastAssistantMessageId: 'assistant:card-turn',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
     });
     expect(rowsA.map((r) => r.key)).toEqual([
       'assistant:assistant:card-turn:bubble:b-plain',
@@ -1459,15 +1453,12 @@ describe('coordinator conversation bubbles and search', () => {
         true
       )
     );
-    const rowsB = buildChatVirtualRows({
+    const rowsB = buildBotVirtualRows({
       items: [turnB],
-      lastAssistantMessageId: 'assistant:card-turn',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
     });
-    const cardRowA = rowsA[2] as AssistantChatVirtualRow;
-    const cardRowB = rowsB[2] as AssistantChatVirtualRow;
-    expect(areAssistantChatVirtualRowsEqual({ ...cardRowB, item: cardRowA.item }, cardRowA)).toBe(
+    const cardRowA = rowsA[2] as BotAssistantVirtualRow;
+    const cardRowB = rowsB[2] as BotAssistantVirtualRow;
+    expect(areBotAssistantVirtualRowsEqual({ ...cardRowB, item: cardRowA.item }, cardRowA)).toBe(
       false
     );
 
@@ -2149,11 +2140,8 @@ describe('Sticky work-group summary resolution', () => {
     const k5 = formatCoordinatorBubbleKey('bot-turn-4', 'b5');
 
     const readKeys = new Set([k1, k2, k3, k5]);
-    const collapsed = buildChatVirtualRows({
+    const collapsed = buildBotVirtualRows({
       items,
-      lastAssistantMessageId: 'bot-turn-4',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
       readCoordinatorBubbleKeys: readKeys,
     });
 
@@ -2167,14 +2155,11 @@ describe('Sticky work-group summary resolution', () => {
               : row.content.kind
           : row.type
       )
-    ).toEqual(['group:3:closed', 'bubble:b4:start=true:read=false', 'standard', 'group:1:closed']);
+    ).toEqual(['group:3:closed', 'bubble:b4:start=true:read=false', 'message', 'group:1:closed']);
 
     const expandedKeys = toggleCoordinatorReadGroupExpanded(new Set(), [k1, k2, k3], true);
-    const expanded = buildChatVirtualRows({
+    const expanded = buildBotVirtualRows({
       items,
-      lastAssistantMessageId: 'bot-turn-4',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
       readCoordinatorBubbleKeys: readKeys,
       expandedReadCoordinatorBubbleKeys: expandedKeys,
     });
@@ -2196,15 +2181,12 @@ describe('Sticky work-group summary resolution', () => {
       'bubble:b2:start=false:read=true',
       'bubble:b3:start=true:read=true',
       'bubble:b4:start=true:read=false',
-      'standard',
+      'message',
       'group:1:closed',
     ]);
 
-    const afterUnreadMiddle = buildChatVirtualRows({
+    const afterUnreadMiddle = buildBotVirtualRows({
       items,
-      lastAssistantMessageId: 'bot-turn-4',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
       readCoordinatorBubbleKeys: new Set([k1, k3, k5]),
       expandedReadCoordinatorBubbleKeys: new Set([k1, k3]),
     });
@@ -2227,15 +2209,12 @@ describe('Sticky work-group summary resolution', () => {
       'group:1:open',
       'bubble:b3:read=true',
       'bubble:b4:read=false',
-      'standard',
+      'message',
       'group:1:closed',
     ]);
 
-    const openedBySearch = buildChatVirtualRows({
+    const openedBySearch = buildBotVirtualRows({
       items,
-      lastAssistantMessageId: 'bot-turn-4',
-      expansionVersion: 0,
-      coordinatorBubbles: true,
       readCoordinatorBubbleKeys: readKeys,
       activeSearchBlockId: getCoordinatorMessageSearchBlockId('bot-turn-1', 1),
     });
@@ -2245,9 +2224,9 @@ describe('Sticky work-group summary resolution', () => {
         openedBySearch[0].content.expanded
     ).toBe(true);
 
-    const collapsedHeader = collapsed[0] as AssistantChatVirtualRow;
-    const expandedHeader = expanded[0] as AssistantChatVirtualRow;
-    expect(areAssistantChatVirtualRowsEqual(collapsedHeader, expandedHeader)).toBe(false);
+    const collapsedHeader = collapsed[0] as BotAssistantVirtualRow;
+    const expandedHeader = expanded[0] as BotAssistantVirtualRow;
+    expect(areBotAssistantVirtualRowsEqual(collapsedHeader, expandedHeader)).toBe(false);
 
     resetCoordinatorReadBubblesCacheForTest();
     expect(readCoordinatorReadBubbleKeys('bot-session-1').size).toBe(0);

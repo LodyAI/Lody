@@ -25,12 +25,7 @@ import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
 import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
-import {
-  bindAgentRoleTarget,
-  canStartCoordinatorSession,
-  SESSION_COORDINATOR_MARKER,
-  snapshotAgentRole,
-} from '@lody/shared';
+import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -119,7 +114,6 @@ import {
   bugReportDialogOpenAtom,
   chatLandingSessionStateAtomFamily,
   cmdPatchAgentConfigAtom,
-  developerModeEnabledAtom,
   getRunnableAgentConfigsAtom,
   inboxFeatureEnabledAtom,
   mobileKeyboardActionAtom,
@@ -752,12 +746,6 @@ interface ChatLandingProps {
   pinSectionId?: string;
   onClearPinSection?: () => void;
   /**
-   * Developer mode only: start a coordinator conversation. The agent list holds only
-   * configurations whose machine supports coordinators and whose runtime accepts
-   * an ACP system prompt.
-   */
-  coordinator?: boolean;
-  /**
    * Mirrors the composer's effective selection back into the chat-route URL
    * (with `replace`) once the URL names a selection. Passed by the desktop
    * chat route only; mobile keeps its base-context model.
@@ -959,7 +947,6 @@ function WorkspaceChatLanding({
   preSelectedProject,
   preSelectedRepo,
   preSelectedGroup,
-  coordinator: coordinatorRequested = false,
   pinSectionId: pinSectionIdProp,
   onClearPinSection,
   onSelectionUrlSync,
@@ -1075,7 +1062,6 @@ function WorkspaceChatLanding({
     controlConnectionState === 'connecting' ||
     controlConnectionState === 'syncing';
   const allExecutorConfigs = useAtomValue(getRunnableAgentConfigsAtom);
-  const coordinatorMode = useAtomValue(developerModeEnabledAtom) && coordinatorRequested;
   const { workspaceId } = useResolvedWorkspaceScope();
   const { access: cloudMachineWorkspaceAccess } = useCloudMachineCreateEntry({
     enabled: machinePairingDialogOpen,
@@ -1102,16 +1088,7 @@ function WorkspaceChatLanding({
     isLoading: visibleMachinesLoading,
   } = visibleMachineIndex;
   const visibleMachineIds = useMemo(() => Array.from(machines.keys()), [machines]);
-  const executorConfigs = useMemo(
-    () =>
-      coordinatorMode
-        ? allExecutorConfigs.filter((config) => {
-            const machine = machines.get(config.machineId);
-            return canStartCoordinatorSession(machine, machine?.acpCapabilities?.[config.id]);
-          })
-        : allExecutorConfigs,
-    [allExecutorConfigs, coordinatorMode, machines]
-  );
+  const executorConfigs = allExecutorConfigs;
   const pendingLocalProjectRemovals = usePendingLocalProjectRemovals(visibleMachineIds);
   useLocalProjectRemovalResultNotifications(visibleMachineIds);
   const visibleLocalProjects = useVisibleLocalProjectsFromMachineIndex(visibleMachineIndex);
@@ -1417,12 +1394,11 @@ function WorkspaceChatLanding({
   const hasLocalProjects = visibleLocalProjectMap.size > 0;
   const localProjectCount = visibleLocalProjectMap.size;
 
-  const [contextType, setContextType] = useState<SessionContextType>(() =>
-    coordinatorRequested
-      ? 'chat'
-      : (preSelectedContext ??
-        readChatLandingDefaults(workspaceId)?.contextType ??
-        (isMobile ? 'github' : 'chat'))
+  const [contextType, setContextType] = useState<SessionContextType>(
+    () =>
+      preSelectedContext ??
+      readChatLandingDefaults(workspaceId)?.contextType ??
+      (isMobile ? 'github' : 'chat')
   );
   const analyticsProjectKind = contextType === 'chat' ? null : contextType;
 
@@ -3864,19 +3840,6 @@ function WorkspaceChatLanding({
       setComposerError(t('chat.validation.missingMachine'));
       return;
     }
-    if (
-      coordinatorMode &&
-      !canStartCoordinatorSession(machine, machine.acpCapabilities?.[selectedConfig.id])
-    ) {
-      captureSessionInputBlocked('missing_agent_config');
-      setComposerError(
-        t(
-          'chat.coordinator.unsupportedAgent',
-          'This agent cannot run a coordinator conversation: it must accept a system prompt, and its machine must run a recent Lody.'
-        )
-      );
-      return;
-    }
     if (!machineSupportsInlineAttachments(machine)) {
       inputBlocks = stripInlineAttachmentSpansFromInputBlocks(inputBlocks);
       promptText = extractPromptPreviewFromInputBlocks(inputBlocks);
@@ -4119,7 +4082,6 @@ function WorkspaceChatLanding({
           ...(activeAgentRole
             ? { agentRoleId: activeAgentRole.id, agentRoleRevision: activeAgentRole.revision }
             : {}),
-          ...(coordinatorMode ? { coordinator: SESSION_COORDINATOR_MARKER } : {}),
           ...(pinSectionId ? { isPinned: true, pinSectionId } : {}),
         },
         pendingHistoryEntry,
@@ -5212,12 +5174,6 @@ function WorkspaceChatLanding({
     ]
   );
 
-  useEffect(() => {
-    if (!coordinatorMode) return;
-    if (contextType !== 'chat') setContextType('chat');
-    if (selectedProjectGroupId !== null) selectProjectGroup(null);
-  }, [contextType, coordinatorMode, selectProjectGroup, selectedProjectGroupId]);
-
   const topSelectorNode = (
     <ErrorBoundary
       name="ChatLandingTopSelector"
@@ -5264,43 +5220,37 @@ function WorkspaceChatLanding({
               : handleAddMachine
           }
         />
-        {!coordinatorMode ? (
-          <>
-            {/* Embedded, the project label is the one that gives way first, but
+        {/* Embedded, the project label is the one that gives way first, but
                 never below its icon and a few characters. */}
-            <div
-              {...stylex.props(
-                isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot
-              )}
-            >
-              <UnifiedProjectSelectorView
-                value={desktopProjectSelection}
-                onChange={handleDesktopProjectChange}
-                localProjects={desktopLocalProjectOptions}
-                gitlabRepositories={gitlabMachineRepos.repos}
-                gitlabMachineId={gitlabMachineRepos.supported ? scopedMachineId : null}
-                latestMessageAtByGitLabRepo={mobileSheetRecency.byGitLabRepo}
-                onGitLabQueryChange={setGitLabRepoQuery}
-                projectGroups={desktopProjectGroupOptions}
-                repositories={repositories}
-                latestMessageAtByRepo={mobileSheetRecency.byRepo}
-                onConnectGitRepo={handleConnectGitRepo}
-                onAddLocalProject={handleAddLocalProject}
-                onCreateProject={handleCreateProject}
-                onEditProjectGroup={handleEditProjectGroup}
-                onShareLocalProjectWithTeam={
-                  showProjectSharing ? handleShareLocalProjectWithTeam : undefined
-                }
-                getShareErrorMessage={getProjectShareErrorMessage}
-                renderLimit={UNIFIED_PROJECT_OPTION_RENDER_LIMIT}
-              />
-            </div>
-            {localGitStateRetryNode}
-            {branchWorktreePill}
-            {pinSectionId ? (
-              <PinSectionTarget sectionId={pinSectionId} onClear={onClearPinSection} />
-            ) : null}
-          </>
+        <div
+          {...stylex.props(isEmbedded ? landingStyles.embeddedPinTarget : landingStyles.footerSlot)}
+        >
+          <UnifiedProjectSelectorView
+            value={desktopProjectSelection}
+            onChange={handleDesktopProjectChange}
+            localProjects={desktopLocalProjectOptions}
+            gitlabRepositories={gitlabMachineRepos.repos}
+            gitlabMachineId={gitlabMachineRepos.supported ? scopedMachineId : null}
+            latestMessageAtByGitLabRepo={mobileSheetRecency.byGitLabRepo}
+            onGitLabQueryChange={setGitLabRepoQuery}
+            projectGroups={desktopProjectGroupOptions}
+            repositories={repositories}
+            latestMessageAtByRepo={mobileSheetRecency.byRepo}
+            onConnectGitRepo={handleConnectGitRepo}
+            onAddLocalProject={handleAddLocalProject}
+            onCreateProject={handleCreateProject}
+            onEditProjectGroup={handleEditProjectGroup}
+            onShareLocalProjectWithTeam={
+              showProjectSharing ? handleShareLocalProjectWithTeam : undefined
+            }
+            getShareErrorMessage={getProjectShareErrorMessage}
+            renderLimit={UNIFIED_PROJECT_OPTION_RENDER_LIMIT}
+          />
+        </div>
+        {localGitStateRetryNode}
+        {branchWorktreePill}
+        {pinSectionId ? (
+          <PinSectionTarget sectionId={pinSectionId} onClear={onClearPinSection} />
         ) : null}
       </div>
     </ErrorBoundary>
@@ -5795,16 +5745,6 @@ function WorkspaceChatLanding({
                   'Update Lody on this machine to use its copies of these repositories.'
                 )
               : null;
-  const coordinatorAgentStatus =
-    coordinatorMode && !selectedConfig
-      ? {
-          message: t(
-            'chat.coordinator.noAgent',
-            'No agent here can run a coordinator conversation. It needs an agent that accepts a system prompt; an agent reports this after it has started a conversation or been refreshed in Settings.'
-          ),
-          tone: 'warning' as const,
-        }
-      : null;
   const selectedCloudMachine = selectedMachineId
     ? cloudMachinesById.get(selectedMachineId)
     : undefined;
@@ -5818,8 +5758,7 @@ function WorkspaceChatLanding({
       : null;
   const visibleComposerStatus = projectGroupStatusMessage
     ? { message: projectGroupStatusMessage, tone: 'warning' as const }
-    : (coordinatorAgentStatus ??
-      getChatLandingVisibleComposerStatus({
+    : (getChatLandingVisibleComposerStatus({
         contextType,
         composerStatus,
         localGitStateError,
@@ -5853,9 +5792,7 @@ function WorkspaceChatLanding({
   // Rotate the landing heading once per (UTC) day: stable within a day, no
   // flicker across re-renders, no Math.random().
   const headings = [t('chat.heading'), t('chat.heading2')];
-  const title = coordinatorMode
-    ? t('bot.startHeading', 'Start your Lody Bot')
-    : headings[Math.floor(getServerNow() / 86_400_000) % headings.length];
+  const title = headings[Math.floor(getServerNow() / 86_400_000) % headings.length];
   const mobileHomeMachines = useMemo<MobileHomeMachine[]>(() => {
     if (!isMobile) return [];
     return Array.from(machines.entries())

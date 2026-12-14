@@ -1,15 +1,14 @@
 import * as stylex from '@stylexjs/stylex';
 import { createFileRoute } from '@tanstack/react-router';
 import { useCallback, useEffect } from 'react';
-import { useAtomValue, useSetAtom } from 'jotai';
+import { useSetAtom } from 'jotai';
 import { ChatLanding } from '@/components/chat/chat-landing';
 import {
   parseChatLandingSearch,
   type ChatLandingSearch,
 } from '@/components/chat/chat-landing-derived';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { botModeFeatureEnabledAtom, mobileWorkspaceBaseContextAtom } from '@/atoms';
-import { BotOnboarding } from '@/components/project-mode/bot-onboarding';
+import { mobileWorkspaceBaseContextAtom } from '@/atoms';
 
 const styles = stylex.create({
   root: { height: '100%' },
@@ -28,7 +27,6 @@ function ChatRoute() {
   const navigate = Route.useNavigate();
   const isMobile = useIsMobile();
   const setMobileBaseContext = useSetAtom(mobileWorkspaceBaseContextAtom);
-  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
 
   // Selection steering is an in-place correction of the current address, not
   // a visit to a new page, so the mirror always replaces.
@@ -37,7 +35,6 @@ function ChatRoute() {
       void navigate({
         search: (previous) => ({
           ...selectionSearch,
-          ...(previous.coordinator ? { coordinator: true as const } : {}),
           ...(previous.pinSection ? { pinSection: previous.pinSection } : {}),
         }),
         replace: true,
@@ -66,15 +63,6 @@ function ChatRoute() {
     });
   }, [isMobile, search.context, search.machine, search.project, search.repo, setMobileBaseContext]);
 
-  const isBotStart = botModeEnabled && search.coordinator === true;
-  if (isBotStart) {
-    return (
-      <div {...stylex.props(styles.root)} data-window-workspace-ready={workspaceName}>
-        <BotOnboarding workspaceSlug={workspaceName} />
-      </div>
-    );
-  }
-
   // The stack renders the landing on mobile; this route is just the context
   // publisher there. Desktop renders the landing inline.
   if (isMobile) {
@@ -89,7 +77,6 @@ function ChatRoute() {
       preSelectedProject={search.project}
       preSelectedRepo={search.repo}
       preSelectedGroup={search.group}
-      coordinator={false}
       pinSectionId={search.pinSection}
       onClearPinSection={handleClearPinSection}
       onSelectionUrlSync={handleSelectionUrlSync}

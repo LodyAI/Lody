@@ -34,12 +34,8 @@ import {
   type ConversationFontSize,
 } from '@/atoms/settings';
 import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
-import {
-  MessageRowView,
-  SessionChatStreamView,
-  type AgentActivityTone,
-  type ChatStreamItem,
-} from '@/components/ai-gui/view';
+import type { AgentActivityTone, ChatStreamItem } from '@/components/ai-gui/view';
+import { BotMessageStream } from './bot-message-stream';
 import { ChatComposer } from '@/components/chat/chat-composer';
 import {
   SessionConversationPage,
@@ -711,24 +707,17 @@ export function CoordinatorThreadPanel({
         bodySlot={
           <SessionConversationPageBody
             streamSlot={
-              <SessionChatStreamView
-                sessionId={threadStreamSessionId}
+              <BotMessageStream
+                sessionId={coordinatorSessionId}
+                streamKey={threadStreamSessionId}
                 items={filteredItems}
                 emptyState={emptyStateNode}
                 isVisible={isVisible}
                 agentActivityLabel={threadActivityLabel}
                 agentActivityTone={agentActivityTone}
-                agentActivityShimmer={agentActivityTone !== 'warning'}
                 conversationFontSize={conversationFontSize}
+                onNavigateSession={onNavigateSession}
                 className={stylex.props(styles.fullHeight).className}
-                renderMessageRow={({ message }) => (
-                  <MessageRowView
-                    message={message}
-                    sessionId={coordinatorSessionId}
-                    onNavigateSession={onNavigateSession}
-                    conversationFontSize={conversationFontSize}
-                  />
-                )}
               />
             }
             composerSlot={

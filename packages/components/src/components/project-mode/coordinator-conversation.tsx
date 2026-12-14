@@ -16,6 +16,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { createContext, useContext, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { ExternalLinkHandlerProvider } from '@/components/ai-gui/session-link-context';
 import {
   formatTaskNumber,
   useAcceptCoordinatorTasks,
@@ -172,7 +173,9 @@ export function CoordinatorConversationProvider({
   );
   return (
     <CoordinatorConversationContext.Provider value={value}>
-      {children}
+      <ExternalLinkHandlerProvider handler={onOpenExternalLink}>
+        {children}
+      </ExternalLinkHandlerProvider>
     </CoordinatorConversationContext.Provider>
   );
 }
@@ -189,7 +192,9 @@ export function CoordinatorConversationPreviewProvider({
 }) {
   return (
     <CoordinatorConversationContext.Provider value={value}>
-      {children}
+      <ExternalLinkHandlerProvider handler={value.openExternalLink}>
+        {children}
+      </ExternalLinkHandlerProvider>
     </CoordinatorConversationContext.Provider>
   );
 }

@@ -1052,8 +1052,8 @@ export function useResetBotConversation() {
           options.onCreated(created.sessionId);
         } else if (options?.workspaceSlug) {
           void navigate({
-            to: '/$workspaceName/sessions/$sessionId',
-            params: { workspaceName: options.workspaceSlug, sessionId: created.sessionId },
+            to: '/$workspaceName/bots/$botId',
+            params: { workspaceName: options.workspaceSlug, botId: created.sessionId },
           });
         }
         return created.sessionId;
@@ -1172,8 +1172,8 @@ export function BotOnboarding({
         onCreated(created.sessionId);
       } else {
         void navigate({
-          to: '/$workspaceName/sessions/$sessionId',
-          params: { workspaceName: workspaceSlug, sessionId: created.sessionId },
+          to: '/$workspaceName/bots/$botId',
+          params: { workspaceName: workspaceSlug, botId: created.sessionId },
         });
       }
     } catch (error) {
