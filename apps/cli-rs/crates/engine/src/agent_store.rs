@@ -72,7 +72,7 @@ fn valid_migrated_agent_config(c: &Value, id: &str, mid: &str) -> bool {
                     .is_some_and(|s| !s.trim().is_empty())
             })
         } else {
-            !c.get("customAcp").is_some_and(|v| !v.is_null())
+            c.get("customAcp").is_none_or(|v| v.is_null())
         }
         && c["env"].as_object().is_some_and(|env| {
             env.iter().all(|(k, v)| {

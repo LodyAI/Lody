@@ -1867,13 +1867,6 @@ fn reconcile_receipt_before_dispatch(
     }
 
     match inbox_res {
-        Ok(Some(InboxInputPresence::Canceled)) => {
-            return ReconcileReceiptOutcome::Resolve {
-                state: AutomationReceiptState::Cancelled,
-                reason: Some("session_input_cancelled".to_string()),
-                retry_at: None,
-            };
-        }
         Ok(Some(InboxInputPresence::Finished)) => {
             let (state, reason, next_retry) = reconcile_inbox_finished_turn(
                 runtime,
@@ -1924,7 +1917,7 @@ fn reconcile_receipt_before_dispatch(
                 retry_at,
             };
         }
-        Ok(None) => {}
+        Ok(None | Some(InboxInputPresence::Canceled)) => {}
     }
 
     if history_turn.is_some() {

@@ -613,23 +613,6 @@ pub(crate) async fn dispatch_machine_rpc_op(
             )
             .await,
         ),
-        "machine/agent-config" => {
-            let action = params
-                .get("action")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if action == "prepare" || action == "execute" {
-                Some(Ok(MachineRpcOpOutcome::Err200(
-                    "e2ee_feature_unavailable".to_string(),
-                )))
-            } else {
-                Some(Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "unsupported machine/agent-config action",
-                )))
-            }
-        }
         other if is_sorbet_rpc_method(other) => {
             if owner_session_id.is_some() {
                 Some(Err(PortError::new(

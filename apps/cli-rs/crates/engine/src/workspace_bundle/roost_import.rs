@@ -59,12 +59,10 @@ fn validate_item(room_id: &str, turn_idx: usize, item_idx: usize, item: &Value) 
         )));
     };
     match item_type {
-        "text" | "thought" => {
-            if !obj.get("text").is_some_and(Value::is_string) {
-                return Err(invalid_input(format!(
-                    "invalid Roost {item_type} item {turn_idx}.{item_idx} in {room_id}: missing text"
-                )));
-            }
+        "text" | "thought" if !obj.get("text").is_some_and(Value::is_string) => {
+            return Err(invalid_input(format!(
+                "invalid Roost {item_type} item {turn_idx}.{item_idx} in {room_id}: missing text"
+            )));
         }
         "file" => {
             let valid_id = obj
@@ -84,19 +82,15 @@ fn validate_item(room_id: &str, turn_idx: usize, item_idx: usize, item: &Value) 
                 )));
             }
         }
-        "image_group" => {
-            if !obj.get("images").is_some_and(Value::is_array) {
-                return Err(invalid_input(format!(
-                    "invalid Roost image_group item {turn_idx}.{item_idx} in {room_id}: missing images"
-                )));
-            }
+        "image_group" if !obj.get("images").is_some_and(Value::is_array) => {
+            return Err(invalid_input(format!(
+                "invalid Roost image_group item {turn_idx}.{item_idx} in {room_id}: missing images"
+            )));
         }
-        "plan" => {
-            if !obj.get("entries").is_some_and(Value::is_array) {
-                return Err(invalid_input(format!(
-                    "invalid Roost plan item {turn_idx}.{item_idx} in {room_id}: missing entries"
-                )));
-            }
+        "plan" if !obj.get("entries").is_some_and(Value::is_array) => {
+            return Err(invalid_input(format!(
+                "invalid Roost plan item {turn_idx}.{item_idx} in {room_id}: missing entries"
+            )));
         }
         "tool_call" => {
             let valid_id = obj.get("toolCallId").is_some_and(Value::is_string);
@@ -829,7 +823,6 @@ mod tests {
             )
             .expect("plan");
 
-        assert!(!plan_res.has_unsupported_roost_writes);
         assert!(plan_res.plan.gaps.is_empty());
         assert_eq!(plan_res.ordered_rooms.len(), 2);
         // Meta (rank 2) must run before Roost (rank 3).

@@ -61,7 +61,7 @@ fn validate_outer_envelope(
         }
     }
     if let Some(timeout_val) = obj.get("timeoutMs")
-        && !timeout_val.as_u64().is_some_and(|n| n > 0)
+        && timeout_val.as_u64().is_none_or(|n| n == 0)
     {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,

@@ -197,7 +197,6 @@ pub struct WorkspaceBundleImportPlanResult {
     pub plan: WorkspaceBundlePlan,
     pub ordered_rooms: Vec<WorkspaceBundlePlannedRoom>,
     pub withheld_meta_ids: Vec<String>,
-    pub has_unsupported_roost_writes: bool,
 }
 
 /// Single room apply request executed against the data plane after preflight.

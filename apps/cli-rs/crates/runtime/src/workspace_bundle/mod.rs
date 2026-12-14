@@ -1,4 +1,3 @@
-mod legacy_json;
 mod manifest;
 mod zip;
 
@@ -441,17 +440,6 @@ fn restore_session_file_blobs(
     Ok(())
 }
 
-fn is_zip_bundle_bytes(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06")
-}
-
-fn is_json_bundle_bytes(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| *b == b'{')
-}
-
 impl WorkspaceBundlePort for LocalWorkspaceBundleService {
     fn export_bundle(
         &self,
@@ -555,25 +543,6 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
-            ));
-        }
-
-        let raw_bytes = fs::read(file_path).map_err(|e| {
-            PortError::new(PortErrorKind::NotFound, format!("cannot read bundle: {e}"))
-        })?;
-
-        if is_json_bundle_bytes(&raw_bytes) && !is_zip_bundle_bytes(&raw_bytes) {
-            return legacy_json::import_legacy_json_bundle(
-                dp.as_ref(),
-                workspace_id,
-                &raw_bytes,
-                dry_run,
-            );
-        }
-        if !is_zip_bundle_bytes(&raw_bytes) {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "Not a Lody workspace bundle",
             ));
         }
 
@@ -692,12 +661,6 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             .collect();
         let needs_unrestorable_blobs =
             data_dir.is_none() && bundle_has_restorable_blobs(&bundle, &imported_session_ids);
-        if planned.has_unsupported_roost_writes {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "cannot import bundle: Roost turn rewrite into Loro history is not supported in Rust daemon yet",
-            ));
-        }
         if needs_unrestorable_blobs {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -1525,56 +1488,20 @@ mod tests {
     }
 
     #[test]
-    fn preserves_legacy_rust_json_read_and_conservatively_handles_unsupported_roost() {
+    fn rejects_non_zip_input_and_malformed_roost_turns() {
         let dir = TempDir::new().expect("dir");
         let out_dir = TempDir::new().expect("out");
         let (hub, svc) = setup_service(dir.path(), "m-1");
         let ws = WorkspaceId("ws_leg".to_string());
-
-        // 1. Legacy Rust formatVersion: 1 JSON bundle still reads and imports cleanly.
-        let legacy_path = out_dir.path().join("legacy.json");
-        let legacy_json = json!({
-            "formatVersion": 1,
-            "workspaceId": "ws_leg",
-            "machineId": "m-old",
-            "exportedAtMs": 1000,
-            "rooms": [
-                {
-                    "id": "meta",
-                    "kind": "catalog",
-                    "room": { "scope": "meta" },
-                    "payload": {
-                        "kind": "flock-json",
-                        "bundle": {
-                            "version": 0,
-                            "entries": {
-                                "[\"e\",\"session-leg1\"]": { "c": "1000,0,p1", "d": true },
-                                "[\"m\",\"session-leg1\",\"title\"]": { "c": "1000,1,p1", "d": "Legacy Title" }
-                            }
-                        }
-                    }
-                }
-            ]
-        });
-        fs::write(
-            &legacy_path,
-            serde_json::to_vec_pretty(&legacy_json).expect("json"),
-        )
-        .expect("write legacy");
-        let dry_leg = svc
-            .import_bundle(&ws, &legacy_path, true)
-            .expect("legacy dryRun");
-        assert_eq!(dry_leg.plan.rooms.len(), 1);
-        let real_leg = svc
-            .import_bundle(&ws, &legacy_path, false)
-            .expect("legacy real import");
-        assert_eq!(real_leg.result.expect("counts").imported, 1);
         let dp: &dyn DataPlaneSyncPort = hub.as_ref();
-        assert!(
-            dp.read_session_meta_entry(&ws, "leg1")
-                .expect("read")
-                .is_some()
-        );
+
+        // 1. Plain JSON is not a Lody workspace bundle.
+        let json_path = out_dir.path().join("not-a-bundle.json");
+        fs::write(&json_path, br#"{"formatVersion":1,"rooms":[]}"#).expect("write json");
+        let json_err = svc
+            .import_bundle(&ws, &json_path, true)
+            .expect_err("json input rejected");
+        assert_eq!(json_err.kind, lody_ports::PortErrorKind::InvalidInput);
 
         // 2. Malformed roost-turns/v1 must fail preflight in both dryRun and real import without mutating target.
         let bad_roost_path = out_dir.path().join("bad-roost.lodybundle");

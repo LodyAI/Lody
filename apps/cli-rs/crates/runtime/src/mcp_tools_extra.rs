@@ -947,11 +947,6 @@ impl DaemonRuntime {
             .collect();
 
         match req.action {
-            McpSessionManageAction::Share { .. } => Ok(err_resp(
-                "UNAVAILABLE",
-                "Session sharing is unavailable in this daemon",
-                false,
-            )),
             McpSessionManageAction::RenameSingle { session_id, title } => {
                 let resolved_sid = match self.resolve_session_selector(
                     session_id.as_deref(),

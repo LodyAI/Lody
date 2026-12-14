@@ -409,7 +409,6 @@ async fn wait_for_replayable_history(
             &filtered_entries,
             Some(session_id),
             Some(trigger_turn_id),
-            true,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -460,7 +459,6 @@ async fn wait_for_replayable_history(
                     &filtered_final,
                     Some(session_id),
                     Some(trigger_turn_id),
-                    true,
                     DEFAULT_AGENT_SWITCH_MAX_CHARS,
                     DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
                     DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -559,8 +557,8 @@ pub(crate) async fn spawn_or_resume_acp_agent(
     );
     let resume_owned = non_empty_trimmed(req.resume_session_id).map(ToOwned::to_owned);
     let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
-    let active_generation = Arc::new(AtomicU64Fallback::new(req.generation.0));
-    let acp_sink = PersistentAcpSink::new(ev_tx, active_generation.inner())
+    let active_generation = Arc::new(std::sync::atomic::AtomicU64::new(req.generation.0));
+    let acp_sink = PersistentAcpSink::new(ev_tx, Arc::clone(&active_generation))
         as Arc<dyn lody_ports::AcpEventSink>;
 
     let (is_roost, history_sync_tx) = {
@@ -599,8 +597,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
 
     match first_attempt {
         Ok(port) => {
-            let handle =
-                install_warm_acp_port(&req, port, active_generation.inner(), ev_rx).await?;
+            let handle = install_warm_acp_port(&req, port, active_generation, ev_rx).await?;
             Ok(PreparedResumeAgentOutcome {
                 handle,
                 resume_handover: create_replay_plan,
@@ -611,7 +608,6 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 && resume_owned.is_some()
                 && is_resumable_session_fallback_error(&err) =>
         {
-            let _prior_sid = meta.acp_session_id.as_deref().unwrap_or("");
             let assistant_id = format!("assistant-{trigger_turn_id}");
 
             let waited = wait_for_replayable_history(
@@ -806,18 +802,6 @@ pub(crate) async fn commit_resume_handover_notice(
     .await;
 }
 
-struct AtomicU64Fallback(Arc<std::sync::atomic::AtomicU64>);
-
-impl AtomicU64Fallback {
-    fn new(val: u64) -> Self {
-        Self(Arc::new(std::sync::atomic::AtomicU64::new(val)))
-    }
-
-    fn inner(&self) -> Arc<std::sync::atomic::AtomicU64> {
-        Arc::clone(&self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,7 +930,7 @@ mod tests {
 
     #[test]
     fn resume_replay_excludes_current_turn_thoughts_and_stale_inflight_tools() {
-        use crate::agent_switch_handover::build_agent_switch_replay;
+        use crate::agent_switch_handover::build_bounded_replay;
 
         let entries = vec![
             json!({
@@ -985,7 +969,7 @@ mod tests {
             }),
         ];
 
-        let replay = build_agent_switch_replay(
+        let replay = build_bounded_replay(
             &entries,
             Some("s-resume"),
             Some("t2"),
@@ -1039,7 +1023,6 @@ mod tests {
             &multi_request,
             Some("s-multi"),
             Some("u1"),
-            false,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -1081,7 +1064,6 @@ mod tests {
             &filtered,
             Some("s-multi"),
             Some("u1"),
-            false,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -1138,7 +1120,6 @@ mod tests {
             &rows,
             Some("s-stop"),
             Some("t2"),
-            true,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -1167,7 +1148,6 @@ mod tests {
             &empty_before_t2,
             Some("s-empty-before"),
             Some("t2"),
-            true,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,
@@ -1190,7 +1170,6 @@ mod tests {
             &with_leading_assistant_stub,
             Some("s-stub"),
             Some("t2"),
-            true,
             DEFAULT_AGENT_SWITCH_MAX_CHARS,
             DEFAULT_AGENT_SWITCH_MAX_SOURCE_MESSAGES,
             DEFAULT_AGENT_SWITCH_TOOL_EVIDENCE_MAX_CHARS,

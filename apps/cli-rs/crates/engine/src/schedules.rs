@@ -522,7 +522,7 @@ pub(super) fn json_as_u64(val: &Value) -> Option<u64> {
         u64::try_from(i).ok()
     } else {
         let f = val.as_f64()?;
-        if !f.is_finite() || f.fract() != 0.0 || f < 0.0 || f > 9_007_199_254_740_991.0 {
+        if !f.is_finite() || f.fract() != 0.0 || !(0.0..=9_007_199_254_740_991.0).contains(&f) {
             return None;
         }
         Some(f as u64)

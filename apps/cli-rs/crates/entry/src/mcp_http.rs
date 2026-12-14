@@ -1901,9 +1901,7 @@ mod tests {
             self.recorded_calls
                 .lock()
                 .push((caller.clone(), format!("{query:?}")));
-            Ok(AppResponse::OperationsListed {
-                operations: Vec::new(),
-            })
+            Ok(AppResponse::TerminalAck)
         }
 
         fn clock(&self) -> Arc<dyn ClockPort> {
@@ -2163,9 +2161,7 @@ mod tests {
                 _caller: &VerifiedPrincipal,
                 _query: AppQuery,
             ) -> PortResult<AppResponse> {
-                Ok(AppResponse::OperationsListed {
-                    operations: Vec::new(),
-                })
+                Ok(AppResponse::TerminalAck)
             }
 
             fn clock(&self) -> Arc<dyn ClockPort> {

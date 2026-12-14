@@ -665,49 +665,16 @@ fn select_anchored_tail_blocks(
     (selected_anchor, selected_tail, any_middle_truncated)
 }
 
+fn is_queued_user_entry(entry: &Value) -> bool {
+    entry.get("role").and_then(Value::as_str) == Some("user")
+        && entry.get("status").and_then(Value::as_str) == Some("queued")
+}
+
 /// Build bounded cross-agent replay prompt from raw history entries preceding `exclude_turn_id`.
-pub(crate) fn build_agent_switch_replay(
-    entries: &[Value],
-    session_id: Option<&str>,
-    exclude_turn_id: Option<&str>,
-    max_chars: usize,
-    max_source_messages: usize,
-    tool_evidence_max_chars: usize,
-) -> AgentSwitchReplayResult {
-    build_bounded_replay(
-        entries,
-        session_id,
-        exclude_turn_id,
-        true,
-        max_chars,
-        max_source_messages,
-        tool_evidence_max_chars,
-    )
-}
-
-fn is_undispatched_user_entry(entry: &Value, saw_exclude: bool) -> bool {
-    if entry.get("role").and_then(Value::as_str) != Some("user") {
-        return false;
-    }
-    let status = entry.get("status").and_then(Value::as_str);
-    if status == Some("queued") {
-        return true;
-    }
-    if !saw_exclude {
-        return false;
-    }
-    matches!(
-        status,
-        Some("pending" | "seen" | "prepared" | "pending_apply")
-    ) || (status.is_none() && entry.get("read").and_then(Value::as_bool) == Some(false))
-}
-
-/// Build bounded replay prompt from raw history entries with configurable exclusion boundary.
 pub(crate) fn build_bounded_replay(
     entries: &[Value],
     session_id: Option<&str>,
     exclude_turn_id: Option<&str>,
-    stop_at_exclude: bool,
     max_chars: usize,
     max_source_messages: usize,
     tool_evidence_max_chars: usize,
@@ -722,20 +689,15 @@ pub(crate) fn build_bounded_replay(
     let mut raw_tool_content_omitted = false;
     let has_exact_exclude_entry = exclude_turn_id
         .is_some_and(|exclude_id| entries.iter().any(|e| entry_id(e) == Some(exclude_id)));
-    let mut saw_exclude = false;
 
     for entry in entries {
         if is_replay_entry_excluded(entry, exclude_turn_id) {
-            let is_exact_user_turn = entry_id(entry) == exclude_turn_id;
-            if stop_at_exclude && (is_exact_user_turn || !has_exact_exclude_entry) {
+            if !has_exact_exclude_entry || entry_id(entry) == exclude_turn_id {
                 break;
-            }
-            if is_exact_user_turn || !has_exact_exclude_entry {
-                saw_exclude = true;
             }
             continue;
         }
-        if is_undispatched_user_entry(entry, saw_exclude) {
+        if is_queued_user_entry(entry) {
             continue;
         }
         let Some((raw_prose, raw_tool, raw_omitted)) =
@@ -1071,7 +1033,7 @@ pub(crate) async fn prepare_agent_switch_handover(
         )
     })??;
 
-    let replay = build_agent_switch_replay(
+    let replay = build_bounded_replay(
         &entries,
         Some(session_id),
         Some(trigger_turn_id),
@@ -1169,7 +1131,7 @@ mod tests {
             }),
         ];
 
-        let res = build_agent_switch_replay(
+        let res = build_bounded_replay(
             &entries,
             Some("s1"),
             Some("t2"),
@@ -1214,8 +1176,7 @@ mod tests {
         }
         entries.push(user_turn("t_cur", "switch now"));
 
-        let res =
-            build_agent_switch_replay(&entries, Some("s-bound"), Some("t_cur"), 2_000, 256, 512);
+        let res = build_bounded_replay(&entries, Some("s-bound"), Some("t_cur"), 2_000, 256, 512);
         assert!(char_len(&res.prompt_text) <= 2_000);
         assert!(res.truncated);
         assert!(res.messages_omitted > 0);

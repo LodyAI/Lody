@@ -3,8 +3,7 @@ use crate::mcp_http::McpRequestContext;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, McpChatRequest, McpCreateRequest,
     McpErrorEnvelope, McpOperationGetRequest, McpOperationListRequest, McpOrchestrationOutcome,
-    McpStructuredError, PortError, PortErrorKind, VerifiedPrincipal,
-    parse_lody_operation_cancel_call,
+    McpStructuredError, PortError, VerifiedPrincipal, parse_lody_operation_cancel_call,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -371,44 +370,13 @@ pub(crate) async fn handle_lody_operation(
                     false,
                 );
             };
-            let op_id = operation_id.to_string();
             let req = McpOperationGetRequest {
                 workspace_id: ctx.workspace_id.clone(),
                 invoking_session_id: ctx.session_id.clone(),
-                operation_id: op_id.clone(),
+                operation_id: operation_id.to_string(),
             };
             let q = AppQuery::McpOperationGet { req };
-            let svc = Arc::clone(&service);
-            let caller_c = caller.clone();
-            let res = tokio::task::spawn_blocking(move || svc.query(&caller_c, q)).await;
-            if let Ok(Err(ref err)) = res
-                && err.kind() == PortErrorKind::Unavailable
-                && err.message() == "stub"
-            {
-                let legacy_q = AppQuery::GetOperation {
-                    workspace_id: ctx.workspace_id.clone(),
-                    operation_id: op_id,
-                };
-                return match tokio::task::spawn_blocking(move || service.query(&caller, legacy_q))
-                    .await
-                {
-                    Ok(Ok(AppResponse::OperationRead {
-                        operation: Some(op),
-                    })) => mcp_envelope_result(&json!({ "ok": true, "operation": op }), false),
-                    Ok(Ok(AppResponse::OperationRead { operation: None })) => {
-                        mcp_structured_error_result(
-                            "OPERATION_NOT_FOUND",
-                            "Operation not found",
-                            false,
-                        )
-                    }
-                    Ok(Ok(_)) => {
-                        mcp_structured_error_result("INTERNAL_ERROR", "unexpected response", false)
-                    }
-                    Ok(Err(e)) => port_error_to_mcp_result(&e),
-                    Err(e) => mcp_structured_error_result("INTERNAL_ERROR", e.to_string(), false),
-                };
-            }
+            let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             render_orchestration_response(res)
         }
         "list" => {
@@ -435,31 +403,7 @@ pub(crate) async fn handle_lody_operation(
                 cursor,
             };
             let q = AppQuery::McpOperationList { req };
-            let svc = Arc::clone(&service);
-            let caller_c = caller.clone();
-            let res = tokio::task::spawn_blocking(move || svc.query(&caller_c, q)).await;
-            if let Ok(Err(ref err)) = res
-                && err.kind() == PortErrorKind::Unavailable
-                && err.message() == "stub"
-            {
-                let legacy_q = AppQuery::ListOperations {
-                    workspace_id: ctx.workspace_id.clone(),
-                    parent_session_id: Some(ctx.session_id.clone()),
-                    limit: limit.unwrap_or(20),
-                };
-                return match tokio::task::spawn_blocking(move || service.query(&caller, legacy_q))
-                    .await
-                {
-                    Ok(Ok(AppResponse::OperationsListed { operations })) => {
-                        mcp_envelope_result(&json!({ "ok": true, "operations": operations }), false)
-                    }
-                    Ok(Ok(_)) => {
-                        mcp_structured_error_result("INTERNAL_ERROR", "unexpected response", false)
-                    }
-                    Ok(Err(e)) => port_error_to_mcp_result(&e),
-                    Err(e) => mcp_structured_error_result("INTERNAL_ERROR", e.to_string(), false),
-                };
-            }
+            let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
             render_orchestration_response(res)
         }
         other => mcp_structured_error_result(
