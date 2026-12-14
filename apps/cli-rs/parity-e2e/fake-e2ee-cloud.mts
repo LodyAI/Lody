@@ -1,0 +1,761 @@
+import { createHash, randomBytes } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
+import { join } from 'node:path';
+import type {
+  E2eeAppendRecordRequest,
+  E2eeContentTokenRequest,
+  E2eeDeviceAccess,
+  E2eeMachinePairingRequests,
+  E2eeMachinePairingStatus,
+  E2eeMachineSharingRequests,
+  E2eeMachineSharingVersion,
+  E2eeMailboxRequests,
+  E2eeWorkspaceCreateRequest,
+  E2eeWorkspaceHistoryRequest,
+  ReadEpochGroupRequest,
+  StageEpochGroupRequest,
+} from '../../../packages/cloud-api/src/index.ts';
+import { startFakeCloudServer } from './fake-cloud.mts';
+
+import { Effect, Exit, Result, Scope } from '../../cli/node_modules/effect/dist/index.js';
+import { makeSqliteKeyMailbox } from '../../../packages/e2ee-core/src/adapters/node-sqlite/index.ts';
+import {
+  Bytes,
+  decodeRecord,
+  envelopeRouting,
+  extendLedger,
+  hashRecordBytes,
+  verifyLedger,
+} from '../../../packages/e2ee-core/src/protocol/index.ts';
+
+const bucketId = 'lody-ec';
+const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+const raw = (value: string) => Buffer.from(value, 'hex');
+const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+const recordHash = (bytes: Uint8Array) => hex(hashRecordBytes(bytes).toBytes());
+const fail = (code: string): never => {
+  throw new Error(code);
+};
+const matches = (pattern: string | RegExp, path: string) =>
+  typeof pattern === 'string'
+    ? path.includes(pattern)
+    : new RegExp(pattern.source, pattern.flags).test(path);
+
+type Violation = {
+  label: string;
+  route: string;
+  surface: 'body' | 'headers' | 'query' | 'websocket';
+  encoding: string;
+  offset: number;
+};
+
+function makeCanaryAudit() {
+  const canaries = new Map<string, Buffer>();
+  const violations: Violation[] = [];
+  function registerCanary(label: string, value: string | Uint8Array) {
+    if (
+      typeof label !== 'string' ||
+      !label ||
+      (typeof value !== 'string' && !(value instanceof Uint8Array))
+    ) {
+      fail('invalid_canary');
+    }
+    const bytes = typeof value === 'string' ? Buffer.from(value, 'utf8') : Buffer.from(value);
+    if (bytes.length === 0 || canaries.has(label)) fail('invalid_canary');
+    canaries.set(label, bytes);
+  }
+  function scan(route: string, surface: Violation['surface'], bytes: Buffer) {
+    if (canaries.size === 0 || bytes.length === 0) return;
+    const text = bytes.toString('latin1');
+    for (const [label, canary] of canaries) {
+      const found = new Map<number, string>();
+      function match(
+        haystack: Buffer,
+        needle: Buffer,
+        encoding: string,
+        at = (offset: number) => offset
+      ) {
+        for (
+          let offset = haystack.indexOf(needle);
+          offset >= 0;
+          offset = haystack.indexOf(needle, offset + 1)
+        ) {
+          const wireOffset = at(offset);
+          if (!found.has(wireOffset)) found.set(wireOffset, encoding);
+        }
+      }
+      match(bytes, canary, 'raw');
+      const b64Minimum = Math.max(4, Math.floor((canary.length * 4) / 3));
+      for (const token of text.matchAll(/[A-Za-z0-9+/_-]{4,}={0,2}/g)) {
+        if (token[0].length < b64Minimum) continue;
+        match(
+          Buffer.from(token[0], 'base64'),
+          canary,
+          'base64',
+          (offset) => token.index + Math.floor((offset * 4) / 3)
+        );
+      }
+      if (/%[0-9a-f]{2}/i.test(text) || surface === 'query') {
+        const offsets: number[] = [];
+        const decoded = Buffer.allocUnsafe(bytes.length);
+        for (let i = 0; i < bytes.length; i++) {
+          offsets.push(i);
+          const escape = text.slice(i + 1, i + 3);
+          if (text[i] === '%' && /^[0-9a-f]{2}$/i.test(escape)) {
+            decoded[offsets.length - 1] = Number.parseInt(escape, 16);
+            i += 2;
+          } else {
+            decoded[offsets.length - 1] = surface === 'query' && text[i] === '+' ? 32 : bytes[i]!;
+          }
+        }
+        match(
+          decoded.subarray(0, offsets.length),
+          canary,
+          'url-encoded',
+          (offset) => offsets[offset]!
+        );
+      }
+      for (const [offset, encoding] of found)
+        violations.push({ label, route, surface, encoding, offset });
+    }
+  }
+  function scanRequest(req: IncomingMessage, url: URL) {
+    scan(url.pathname, 'headers', Buffer.from(req.rawHeaders.join('\r\n'), 'latin1'));
+    scan(url.pathname, 'query', Buffer.from(url.search.slice(1)));
+  }
+  return {
+    registerCanary,
+    getViolations: () => violations.map((violation) => ({ ...violation })),
+    scan,
+    scanRequest,
+  };
+}
+
+type Mailbox = Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>;
+
+/** Start an isolated loopback relay. Callers own the temporary directory; the
+ * relay owns its HTTP listener and SQLite connections. Stored content is opaque. */
+export async function startFakeE2eeCloud(options: {
+  directory: string;
+  workspaceId: string;
+  userId: string;
+  cliToken: string;
+  durableStreamsUpstreamUrl?: string;
+  now?: () => number;
+}) {
+  const { workspaceId, userId, cliToken } = options;
+  const scope = Scope.makeUnsafe();
+  const audit = makeCanaryAudit();
+  let offsetMs = 0;
+  const now = () => (options.now ?? Date.now)() + offsetMs;
+  let dropped = false;
+  const failures: { pattern: string | RegExp; status: number }[] = [];
+  const modifications: (string | RegExp)[] = [];
+  const revoked = new Set<string>();
+  const credentialHashes = new Map<string, string>();
+  const tokens = new Map<string, { device: string; expiresAt: number }>();
+  const attachmentTokens = new Map<string, { device: string; expiresAt: number }>();
+  const attachments = new Map<string, Buffer>();
+  const groups = new Map<string, { group: StageEpochGroupRequest['group']; committed: boolean }>();
+  const sharing = new Map<string, E2eeMachineSharingVersion[]>();
+  const pairings = new Map<
+    string,
+    {
+      offer: E2eeMachinePairingRequests['begin']['offer'];
+      state: E2eeMachinePairingStatus;
+    }
+  >();
+  const records: Buffer[] = [];
+  const appended = new Map<string, E2eeAppendRecordRequest>();
+  let upgradeRecord: Buffer | undefined;
+  let creating: Promise<unknown> | undefined;
+  let creation:
+    | { request: E2eeWorkspaceCreateRequest; mailbox: Mailbox; genesisHash: string }
+    | undefined;
+  let baseUrl = '';
+  const current = () => creation ?? fail('e2ee_workspace_missing');
+  const describe = () => ({
+    workspaceId,
+    contentMode: 'e2ee' as const,
+    contentModeVersion: 1 as const,
+    cryptoOrgId: current().genesisHash,
+    genesisHash: current().genesisHash,
+    activation: 'control-only' as const,
+  });
+  const catalog = () => ({
+    id: workspaceId,
+    name: current().request.name,
+    slug: current().request.slug,
+    role: 'owner',
+    contentMode: 'e2ee' as const,
+    genesisHash: current().genesisHash,
+  });
+  const identify = (access: E2eeDeviceAccess) => {
+    if (
+      access.workspaceId !== workspaceId ||
+      (access.cliToken !== undefined && access.cliToken !== cliToken)
+    ) {
+      fail('e2ee_unauthorized');
+    }
+    if (!/^[a-f0-9]{64}$/.test(access.credential)) fail('e2ee_unauthorized');
+    const id = credentialHashes.get(sha256(raw(access.credential))) ?? fail('e2ee_unauthorized');
+    if (revoked.has(id)) fail('e2ee_device_revoked');
+    return id;
+  };
+  const authorizeToken = (grants: typeof tokens, authorization: string | undefined) => {
+    const grant = grants.get(authorization?.replace(/^Bearer /i, '') ?? '');
+    return grant !== undefined && now() < grant.expiresAt && !revoked.has(grant.device);
+  };
+  const viewOf = (anchor: Bytes.GenesisHash) =>
+    verifyLedger({
+      anchor,
+      records,
+      checkpoint: { length: records.length, head: hashRecordBytes(records.at(-1)!) },
+    });
+  const history = (input: E2eeWorkspaceHistoryRequest) => {
+    if (input.workspaceId !== workspaceId) fail('e2ee_workspace_missing');
+    if (input.credential) identify(input as E2eeDeviceAccess);
+    if (input.cliToken !== undefined && input.cliToken !== cliToken) fail('e2ee_unauthorized');
+    const originals = upgradeRecord ? [...records, upgradeRecord] : records;
+    const pinned = input.cursor?.split(':')[5];
+    const length = input.checkpoint?.length ?? (pinned ? Number(pinned) : originals.length);
+    const headHash = recordHash(originals[length - 1] ?? fail('e2ee_invalid_checkpoint'));
+    if (input.checkpoint && headHash !== input.checkpoint.headHash) fail('e2ee_invalid_checkpoint');
+    const position = (index: number) => `p1:${workspaceId}:${index}:offset-${index}:0`;
+    const cursor = input.cursor ?? input.after;
+    const startIndex = cursor ? Number(cursor.split(':')[2]) : (input.fromIndex ?? 0);
+    if (!Number.isSafeInteger(startIndex) || startIndex < 0 || startIndex > length)
+      fail('e2ee_invalid_cursor');
+    const limit = input.limit ?? 64;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 129) fail('e2ee_invalid_page');
+    const end = Math.min(length, startIndex + limit);
+    return {
+      workspaceId,
+      genesisHash: current().genesisHash,
+      checkpoint: { length, headHash },
+      startIndex,
+      recordsHex: originals.slice(startIndex, end).map(hex),
+      position: position(end),
+      nextCursor: end === length ? null : `${position(end)}:${length}`,
+    };
+  };
+
+  async function mailbox(method: string, input: E2eeMailboxRequests[keyof E2eeMailboxRequests]) {
+    const device = identify(input);
+    const bound = Result.getOrThrow(
+      current().mailbox.bind(Result.getOrThrow(Bytes.deviceId(raw(device))))
+    );
+    switch (method) {
+      case 'put': {
+        const { id, frameHex, includeReceipt } = input as E2eeMailboxRequests['put'];
+        const frame = raw(frameHex);
+        await Effect.runPromise(bound.put(id, frame));
+        if (!includeReceipt) return null;
+        const { epoch, recipient } = Result.getOrThrow(envelopeRouting(frame));
+        const slot = { genesis: current().genesisHash, epoch, recipient };
+        return { frameHex, slot: await Effect.runPromise(bound.status(slot)) };
+      }
+      case 'read': {
+        const frame = await Effect.runPromise(
+          bound.read((input as E2eeMailboxRequests['read']).id)
+        );
+        return frame && hex(frame);
+      }
+      case 'fetch': {
+        const { epoch, cursor, limit, includeSlot } = input as E2eeMailboxRequests['fetch'];
+        const page = dropped
+          ? { items: [], next: null }
+          : await Effect.runPromise(bound.fetch(epoch, cursor, limit));
+        return {
+          items: page.items.map(({ sender, frame }) => ({ sender, frameHex: hex(frame) })),
+          next: page.next,
+          ...(includeSlot && {
+            slot: await Effect.runPromise(
+              bound.status({
+                genesis: current().genesisHash,
+                epoch,
+                recipient: device,
+              })
+            ),
+          }),
+        };
+      }
+      case 'status':
+        return Effect.runPromise(bound.status((input as E2eeMailboxRequests['status']).slot));
+      case 'batchStatus':
+        return Promise.all(
+          (input as E2eeMailboxRequests['batchStatus']).slots.map((slot) =>
+            Effect.runPromise(bound.status(slot))
+          )
+        );
+      case 'report': {
+        const { reportHex, publicationHex } = input as E2eeMailboxRequests['report'];
+        await Effect.runPromise(
+          bound.report(raw(reportHex), publicationHex ? raw(publicationHex) : undefined)
+        );
+        return null;
+      }
+      case 'repair': {
+        const { slot, id, rejectedDigest } = input as E2eeMailboxRequests['repair'];
+        await Effect.runPromise(bound.repair(slot, id, rejectedDigest));
+        return null;
+      }
+      default:
+        return fail('e2ee_unknown_mailbox_method');
+    }
+  }
+
+  function sharingCall(
+    method: string,
+    input: E2eeMachineSharingRequests[keyof E2eeMachineSharingRequests]
+  ) {
+    identify(input);
+    const { genesisHash, machineId, ownerMembershipId, generation } = input;
+    const identity = { workspaceId, genesisHash, machineId, ownerMembershipId, generation };
+    const key = JSON.stringify(identity);
+    const versions = sharing.get(key) ?? [];
+    const latest = versions.at(-1);
+    const head = latest
+      ? { ...identity, status: 'active' as const, revision: latest.revision, digest: latest.digest }
+      : null;
+    switch (method) {
+      case 'readHead':
+        return (
+          head &&
+          ('includeVersion' in input && input.includeVersion ? { ...head, version: latest } : head)
+        );
+      case 'readVersion':
+        return (
+          versions.find(
+            (version) =>
+              version.revision === (input as E2eeMachineSharingRequests['readVersion']).revision
+          ) ?? null
+        );
+      case 'readRequest':
+        return (
+          versions.find(
+            (version) =>
+              version.requestId === (input as E2eeMachineSharingRequests['readRequest']).requestId
+          ) ?? null
+        );
+      case 'commit': {
+        const { requestId, revision, previousDigest, frameHex, expectedHead } =
+          input as E2eeMachineSharingRequests['commit'];
+        const old = versions.find((version) => version.requestId === requestId);
+        if (old) {
+          if (
+            old.frameHex !== frameHex ||
+            old.revision !== revision ||
+            old.previousDigest !== previousDigest
+          )
+            fail('e2ee_conflict');
+          return { status: 'committed', version: old };
+        }
+        if (
+          (head === null) !== (expectedHead === null) ||
+          (head &&
+            expectedHead &&
+            Object.entries(head).some(
+              ([key, value]) => expectedHead[key as keyof typeof expectedHead] !== value
+            )) ||
+          revision !== (latest?.revision ?? 0) + 1 ||
+          previousDigest !== (latest?.digest ?? null)
+        ) {
+          return { status: 'conflict', head };
+        }
+        const version = {
+          ...identity,
+          requestId,
+          revision,
+          previousDigest,
+          frameHex,
+          digest: sha256(raw(frameHex)),
+        };
+        sharing.set(key, [...versions, version]);
+        return { status: 'committed', version };
+      }
+      default:
+        return fail('e2ee_unknown_sharing_method');
+    }
+  }
+
+  const bootstrap = (input: E2eeDeviceAccess) => {
+    identify(input);
+    return { status: 'authorized', userId, workspaces: [catalog()] };
+  };
+  function pairingState(id: string) {
+    const session = pairings.get(id) ?? fail('e2ee_pairing_unavailable');
+    if (
+      (session.state.status === 'pending' || session.state.status === 'claimed') &&
+      now() >= session.offer.expiresAt
+    ) {
+      session.state = { ...session.state, status: 'expired' };
+    }
+    return session;
+  }
+
+  const cloud = await startFakeCloudServer({
+    ...options,
+    onAuthorizeDsRequest: ({ url, authorization }) =>
+      !url.startsWith(`/ds/${bucketId}/`) || authorizeToken(tokens, authorization)
+        ? 'allow'
+        : 'unauthorized',
+    hooks: {
+      now,
+      websocket: (req, frame) => {
+        const url = new URL(req.url ?? '/', baseUrl);
+        if (frame === undefined) audit.scanRequest(req, url);
+        else audit.scan(url.pathname, 'websocket', Buffer.from(frame));
+      },
+      http: async ({ req, res, url, body }) => {
+        const json = (status: number, value: unknown) => {
+          res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+          return null;
+        };
+        if (url.pathname === '/__audit/canaries' && req.method === 'POST') {
+          const { label, text, bytesBase64 } = JSON.parse(body.toString('utf8'));
+          audit.registerCanary(
+            label,
+            bytesBase64 === undefined ? text : Buffer.from(bytesBase64, 'base64')
+          );
+          return json(201, { ok: true });
+        }
+        if (url.pathname === '/__audit/violations' && req.method === 'GET')
+          return json(200, audit.getViolations());
+        audit.scanRequest(req, url);
+        let convexPath = '';
+        if (/^\/api\/(query|mutation|action)$/.test(url.pathname)) {
+          try {
+            convexPath = String(JSON.parse(body.toString('utf8')).path ?? '');
+          } catch {}
+        }
+        audit.scan(convexPath || url.pathname, 'body', body);
+        const faultIndex = failures.findIndex(
+          ({ pattern }) => matches(pattern, url.pathname) || matches(pattern, convexPath)
+        );
+        if (faultIndex >= 0)
+          return json(failures.splice(faultIndex, 1)[0]!.status, { error: 'injected_failure' });
+        if (url.pathname === '/api/e2ee/machine-pairing/claim' && req.method === 'POST') {
+          const input = JSON.parse(body.toString('utf8')) as E2eeMachinePairingRequests['claim'];
+          const session = pairings.get(input.pairingSessionId);
+          if (!session || input.workspaceId !== workspaceId || input.token !== session.offer.token)
+            return json(403, { code: 'e2ee_pairing_unavailable' });
+          const { state } = pairingState(input.pairingSessionId);
+          if (state.status === 'expired')
+            return json(410, { code: 'e2ee_pairing_expired_create_new_command' });
+          if (state.status === 'cancelled')
+            return json(409, { code: 'e2ee_pairing_conflict_create_new_command' });
+          if (state.status === 'pending')
+            session.state = { ...state, status: 'claimed', material: input.material };
+          else if (JSON.stringify(state.material) !== JSON.stringify(input.material))
+            return json(409, { code: 'e2ee_conflict' });
+          return json(200, session.state);
+        }
+        if (/\/session-encrypted-(files|images)\//.test(url.pathname)) {
+          if (!authorizeToken(attachmentTokens, req.headers.authorization))
+            return json(401, { error: 'unauthorized' });
+          if (url.pathname.endsWith('/upload') && req.method === 'POST') {
+            if (body.length > 4 * 1024 * 1024 + 16) return json(413, { error: 'chunk_too_large' });
+            const fileId = sha256(body);
+            attachments.set(fileId, body);
+            const file = {
+              type: 'file',
+              fileId,
+              fileName: 'attachment.bin',
+              mimeType: 'application/octet-stream',
+              sizeBytes: body.length,
+              sha256: fileId,
+              textPreview: false,
+              transport: 'r2',
+              uploadedAt: now(),
+            };
+            return json(200, { file });
+          }
+          const file = attachments.get(url.pathname.split('/').at(-1)!);
+          if (!file || req.method !== 'GET') return json(404, { error: 'not_found' });
+          res
+            .writeHead(200, {
+              'content-type': 'application/octet-stream',
+              'content-length': file.length,
+            })
+            .end(file);
+          return null;
+        }
+        if (
+          url.pathname.startsWith(`/ds/${bucketId}/`) &&
+          (req.method === 'PUT' || req.method === 'POST') &&
+          body.length > 0 &&
+          authorizeToken(tokens, req.headers.authorization)
+        ) {
+          const index = modifications.findIndex((pattern) => matches(pattern, url.pathname));
+          if (index >= 0) {
+            modifications.splice(index, 1);
+            const changed = Buffer.from(body);
+            changed[changed.length - 1] = changed.at(-1)! ^ 1;
+            return changed;
+          }
+        }
+        return body;
+      },
+      convex: async (path, wire) => {
+        if (path.includes('listMyWorkspacesForCliToken')) {
+          const input = wire as { includeEncrypted?: boolean; token?: string };
+          if (input.token !== cliToken) return { valid: false, userId: null, workspaces: [] };
+          return {
+            valid: true,
+            userId,
+            workspaces: creation && input.includeEncrypted ? [catalog()] : [],
+          };
+        }
+        switch (path) {
+          case 'e2eeWorkspaces:create': {
+            const input = wire as E2eeWorkspaceCreateRequest;
+            if (input.accountId !== userId || input.developerMode !== true)
+              fail('e2ee_unauthorized');
+            if (creating) await creating;
+            if (creation) {
+              if (JSON.stringify(input) !== JSON.stringify(creation.request)) fail('e2ee_conflict');
+              return { ...describe(), name: input.name, slug: input.slug };
+            }
+            const original = raw(input.genesisRecordHex);
+            const genesisHash = recordHash(original);
+            const anchor = Result.getOrThrow(Bytes.genesisHash(raw(genesisHash)));
+            const { body } = Result.getOrThrow(decodeRecord(original));
+            if (body.type !== 'genesis') return fail('e2ee_invalid_genesis');
+            Result.getOrThrow(
+              verifyLedger({
+                anchor,
+                records: [original],
+                checkpoint: { length: 1, head: hashRecordBytes(original) },
+              })
+            );
+            const create = Effect.runPromise(
+              makeSqliteKeyMailbox({
+                path: join(options.directory, 'mailbox.sqlite'),
+                mode: 'create',
+                genesis: anchor,
+                ledger: () => Effect.fromResult(viewOf(anchor)),
+              }).pipe(Scope.provide(scope))
+            ).then((mailbox) => {
+              records.push(original);
+              credentialHashes.set(input.deviceCredentialHash, hex(body.signer.toBytes()));
+              creation = { request: input, mailbox, genesisHash };
+              return { ...describe(), name: input.name, slug: input.slug };
+            });
+            creating = create;
+            try {
+              return await create;
+            } finally {
+              creating = undefined;
+            }
+          }
+          case 'e2eeWorkspaces:describe':
+            return creation && (wire as { workspaceId: string }).workspaceId === workspaceId
+              ? describe()
+              : null;
+          case 'e2eeWorkspaces:history':
+            return history(wire as E2eeWorkspaceHistoryRequest);
+          case 'e2eeWorkspaces:ledgerHead': {
+            const { checkpoint, genesisHash } = history({ workspaceId });
+            return { workspaceId, genesisHash, checkpoint };
+          }
+          case 'e2eeWorkspaces:reportDeviceProfile':
+            identify(wire as E2eeDeviceAccess);
+            return null;
+          case 'e2eeWorkspaces:appendRecord': {
+            const input = wire as E2eeAppendRecordRequest;
+            if (input.workspaceId !== workspaceId) fail('e2ee_workspace_missing');
+            const original = raw(input.recordHex);
+            const hash = recordHash(original);
+            const old = appended.get(input.requestId);
+            if (old) {
+              if (JSON.stringify(input) !== JSON.stringify(old)) fail('e2ee_conflict');
+              return { status: 'committed', recordHash: hash };
+            }
+            const { body } = Result.getOrThrow(decodeRecord(original));
+            if (body.type !== 'ordinary') return fail('e2ee_invalid_record');
+            if (hex(body.previousHash.toBytes()) !== recordHash(records.at(-1)!))
+              return { status: 'conflict', recordHash: hash };
+            const anchor = Result.getOrThrow(Bytes.genesisHash(raw(current().genesisHash)));
+            const previous = Result.getOrThrow(viewOf(anchor));
+            const next = Result.getOrThrow(
+              extendLedger(previous, [original], {
+                length: records.length + 1,
+                head: hashRecordBytes(original),
+              })
+            );
+            const session = input.machinePairingSessionId
+              ? pairingState(input.machinePairingSessionId)
+              : undefined;
+            if (session && session.state.status !== 'claimed') fail('e2ee_pairing_unavailable');
+            if (input.credentialHash) {
+              const devices = [...next.inspectState().devices.keys()].filter(
+                (id) => !previous.inspectState().devices.has(id)
+              );
+              if (devices.length !== 1) fail('e2ee_invalid_device');
+              if (
+                session &&
+                (session.state.material?.deviceId !== devices[0] ||
+                  session.state.material?.credentialHash !== input.credentialHash)
+              )
+                fail('e2ee_invalid_device');
+              credentialHashes.set(input.credentialHash, devices[0]!);
+            }
+            records.push(original);
+            appended.set(input.requestId, input);
+            if (session) session.state = { ...session.state, status: 'admitted' };
+            return { status: 'committed', recordHash: hash };
+          }
+          case 'e2eeContent:contentStreamsToken': {
+            const device = identify(wire as E2eeContentTokenRequest);
+            const expiresIn = 300;
+            const expiresAt = now() + expiresIn * 1000;
+            const token = randomBytes(32).toString('hex');
+            const attachmentToken = randomBytes(32).toString('hex');
+            tokens.set(token, { device, expiresAt });
+            attachmentTokens.set(attachmentToken, { device, expiresAt });
+            return {
+              token,
+              attachmentToken,
+              bucketId,
+              gatewayBaseUrl: baseUrl,
+              expiresIn,
+              expiresAt,
+            };
+          }
+          case 'e2eeEpochStaging:stage':
+          case 'e2eeEpochStaging:stageGroup': {
+            const input = wire as StageEpochGroupRequest;
+            identify(input);
+            const key = epochGroupKey(input.group);
+            const old = groups.get(key);
+            if (old && JSON.stringify(old.group) !== JSON.stringify(input.group))
+              fail('e2ee_conflict');
+            if (!old) groups.set(key, { group: input.group, committed: false });
+            return { ok: true, ...(input.includeReadback && { group: input.group }) };
+          }
+          case 'e2eeEpochStaging:readGroup':
+          case 'e2eeEpochStaging:commit':
+          case 'e2eeEpochStaging:abort':
+          case 'e2eeEpochStaging:deleteGroup': {
+            const input = wire as ReadEpochGroupRequest;
+            identify(input);
+            const key = epochGroupKey(input.key);
+            const staged = groups.get(key);
+            if (path.endsWith(':readGroup')) return staged?.group ?? null;
+            if (path.endsWith(':commit')) {
+              if (!staged) return fail('e2ee_missing_group');
+              staged.committed = true;
+              return { ok: true, group: staged.group };
+            }
+            if (path.endsWith(':abort') && staged?.committed) return fail('e2ee_conflict');
+            groups.delete(key);
+            return { ok: true, done: true };
+          }
+          case 'e2eeMachinePairing:begin': {
+            const input = wire as E2eeMachinePairingRequests['begin'];
+            identify(input);
+            const { offer } = input;
+            const old = pairings.get(offer.pairingSessionId);
+            if (old) {
+              if (JSON.stringify(old.offer) !== JSON.stringify(offer)) fail('e2ee_conflict');
+              return pairingState(offer.pairingSessionId).state;
+            }
+            const state: E2eeMachinePairingStatus = {
+              pairingSessionId: offer.pairingSessionId,
+              status: 'pending',
+              expiresAt: offer.expiresAt,
+              location: null,
+              material: null,
+            };
+            pairings.set(offer.pairingSessionId, { offer, state });
+            return pairingState(offer.pairingSessionId).state;
+          }
+          case 'e2eeMachinePairing:inspect':
+          case 'e2eeMachinePairing:authorizeExisting':
+          case 'e2eeMachinePairing:cancel':
+          case 'e2eeMachinePairing:complete': {
+            const input = wire as E2eeMachinePairingRequests['complete'];
+            const device = identify(input);
+            const session = pairingState(input.pairingSessionId);
+            const state = session.state;
+            if (path.endsWith(':cancel') && ['pending', 'claimed'].includes(state.status)) {
+              session.state = { ...state, status: 'cancelled', noAdmissionReserved: true };
+            }
+            if (
+              path.endsWith(':authorizeExisting') &&
+              state.status === 'claimed' &&
+              state.material &&
+              [...credentialHashes.entries()].some(
+                ([hash, id]) =>
+                  id === state.material?.deviceId && hash === state.material.credentialHash
+              )
+            ) {
+              session.state = { ...state, status: 'admitted' };
+            }
+            if (path.endsWith(':complete')) {
+              if (
+                state.material?.deviceId !== device ||
+                !['admitted', 'ready'].includes(state.status)
+              )
+                fail('e2ee_pairing_unavailable');
+              session.state = { ...state, status: 'ready' };
+              if (input.includeBootstrap) return { ...session.state, bootstrap: bootstrap(input) };
+            }
+            return session.state;
+          }
+          case 'e2eeMachinePairing:bootstrap':
+            return bootstrap(wire as E2eeDeviceAccess);
+        }
+        if (path.startsWith('e2eeMailbox:'))
+          return mailbox(
+            path.slice('e2eeMailbox:'.length),
+            wire as E2eeMailboxRequests[keyof E2eeMailboxRequests]
+          );
+        if (path.startsWith('e2eeMachineSharing:'))
+          return sharingCall(
+            path.slice('e2eeMachineSharing:'.length),
+            wire as E2eeMachineSharingRequests[keyof E2eeMachineSharingRequests]
+          );
+        return undefined;
+      },
+    },
+  });
+  baseUrl = cloud.baseUrl;
+  return {
+    ...cloud,
+    registerCanary: audit.registerCanary,
+    getViolations: audit.getViolations,
+    setClockOffsetMs(delta: number) {
+      offsetMs = delta;
+    },
+    failOnce(pathPattern: string | RegExp, status: number) {
+      failures.push({ pattern: pathPattern, status });
+    },
+    tamperNextCiphertext(streamPattern: string | RegExp) {
+      modifications.push(streamPattern);
+    },
+    dropMailboxDelivery(drop: boolean) {
+      dropped = drop;
+    },
+    injectUpgradeRequired(id: string, record: Uint8Array) {
+      if (id !== workspaceId) fail('e2ee_workspace_missing');
+      upgradeRecord = Buffer.from(record);
+    },
+    revokeDevice(id: string, deviceId: string) {
+      if (id !== workspaceId) fail('e2ee_workspace_missing');
+      revoked.add(deviceId);
+    },
+    async close() {
+      try {
+        await cloud.close();
+      } finally {
+        await Effect.runPromise(Scope.close(scope, Exit.void));
+      }
+    },
+  };
+}
+
+function epochGroupKey({ genesis, epoch, commitment, recordHash }: ReadEpochGroupRequest['key']) {
+  return JSON.stringify([genesis, epoch, commitment, recordHash]);
+}

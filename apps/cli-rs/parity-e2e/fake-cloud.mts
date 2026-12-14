@@ -43,7 +43,22 @@ export interface FakeCloudServer {
   close: () => Promise<void>;
 }
 
+export type FakeCloudHooks = {
+  now?: () => number;
+  /** Observe or replace raw request bytes. Return null after writing a response. */
+  http?: (input: {
+    req: http.IncomingMessage;
+    res: http.ServerResponse;
+    url: URL;
+    body: Buffer;
+  }) => Promise<Buffer | null>;
+  websocket?: (req: http.IncomingMessage, frame?: Buffer | string) => void;
+  /** Return undefined to use the ordinary fake cloud's response. */
+  convex?: (path: string, args: unknown) => unknown | Promise<unknown>;
+};
+
 export async function startFakeCloudServer(opts: {
+  hooks?: FakeCloudHooks;
   workspaceId: string;
   userId: string;
   cliToken: string;
@@ -71,7 +86,9 @@ export async function startFakeCloudServer(opts: {
     return entry;
   };
 
-  const resolveConvexFunction = (convexPath: string): unknown => {
+  const resolveConvexFunction = async (convexPath: string, args: unknown): Promise<unknown> => {
+    const custom = await opts.hooks?.convex?.(convexPath, Array.isArray(args) ? args[0] : args);
+    if (custom !== undefined) return custom;
     if (convexPath.includes('listMyWorkspacesForCliToken')) {
       return {
         valid: true,
@@ -163,7 +180,7 @@ export async function startFakeCloudServer(opts: {
     return { prev, next: entry.totalBytes };
   };
 
-  const readBody = async (req: http.IncomingMessage): Promise<Buffer> => {
+  const collectBody = async (req: http.IncomingMessage): Promise<Buffer> => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -181,9 +198,16 @@ export async function startFakeCloudServer(opts: {
         res.setHeader('Connection', 'close');
       }
 
+      const intercepted = opts.hooks?.http
+        ? await opts.hooks.http({ req, res, url, body: await collectBody(req) })
+        : undefined;
+      if (intercepted === null) return;
+      const readBody = (request: http.IncomingMessage) =>
+        intercepted === undefined ? collectBody(request) : Promise.resolve(intercepted);
+
       if (url.pathname === '/api/time') {
         requests.push({ method, url: req.url ?? '/' });
-        const now = Date.now();
+        const now = opts.hooks?.now?.() ?? Date.now();
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ now, timestamp: now, serverTimeMs: now }));
         return;
@@ -217,7 +241,17 @@ export async function startFakeCloudServer(opts: {
         const body = raw.length > 0 ? JSON.parse(raw.toString('utf8')) : {};
         const convexPath: string = String(body.path ?? '');
         requests.push({ method, url: url.pathname, convexPath });
-        const value = resolveConvexFunction(convexPath);
+        let value: unknown;
+        try {
+          value = await resolveConvexFunction(convexPath, body.args);
+        } catch (error) {
+          const errorMessage = error instanceof Error ? error.message : 'fixture_error';
+          res.writeHead(560, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({ status: 'error', errorMessage, errorData: { code: errorMessage } })
+          );
+          return;
+        }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ status: 'success', value }));
         return;
@@ -255,6 +289,9 @@ export async function startFakeCloudServer(opts: {
             'if-none-match',
             'stream-ttl',
             'stream-seq',
+            'producer-id',
+            'producer-epoch',
+            'producer-seq',
           ]) {
             const val = req.headers[key];
             if (typeof val === 'string') forwardHeaders.set(key, val);
@@ -262,13 +299,12 @@ export async function startFakeCloudServer(opts: {
           const controller = new AbortController();
           upstreamAbortControllers.add(controller);
           const onClose = () => controller.abort();
-          req.on('close', onClose);
           res.on('close', onClose);
           try {
             const upstreamResp = await fetch(upstreamUrl, {
               method,
               headers: forwardHeaders,
-              body: reqBody,
+              body: reqBody && Uint8Array.from(reqBody),
               signal: controller.signal,
             });
             requests.push({
@@ -463,7 +499,7 @@ export async function startFakeCloudServer(opts: {
               sseSubscribers.set(key, set);
             }
             set.add(sub);
-            req.once('close', () => {
+            res.once('close', () => {
               sseSubscribers.get(key)?.delete(sub);
             });
             return;
@@ -486,7 +522,7 @@ export async function startFakeCloudServer(opts: {
                 longPollWaiters.set(key, set);
               }
               set.add(finish);
-              req.once('close', finish);
+              res.once('close', finish);
             });
           }
 
@@ -518,6 +554,7 @@ export async function startFakeCloudServer(opts: {
 
   server.on('upgrade', (req, socket, head) => {
     const url = req.url ?? '';
+    opts.hooks?.websocket?.(req);
     if (/^\/api\/[^/]+\/sync(\?|$)/.test(url)) {
       wss.handleUpgrade(req, socket, head, (ws: any) => {
         wsSockets.add(ws);
@@ -526,8 +563,10 @@ export async function startFakeCloudServer(opts: {
         let identityVersion = 0;
         let ts = 0n;
 
-        ws.on('message', (data: Buffer | string) => {
+        let pending = Promise.resolve();
+        async function handleFrame(data: Buffer | string) {
           try {
+            opts.hooks?.websocket?.(req, data);
             const msg = JSON.parse(data.toString('utf8'));
             if (msg.type === 'Connect') {
               requests.push({ method: 'WS', url, convexPath: 'Connect' });
@@ -567,7 +606,7 @@ export async function startFakeCloudServer(opts: {
                 if (m.type === 'Add') {
                   const udfPath = String(m.udfPath ?? '');
                   requests.push({ method: 'WS', url, convexPath: udfPath });
-                  const value = resolveConvexFunction(udfPath);
+                  const value = await resolveConvexFunction(udfPath, m.args);
                   outMods.push({
                     type: 'QueryUpdated',
                     queryId: m.queryId,
@@ -602,14 +641,16 @@ export async function startFakeCloudServer(opts: {
             if (msg.type === 'Mutation') {
               const udfPath = String(msg.udfPath ?? '');
               requests.push({ method: 'WS', url, convexPath: udfPath });
-              const result = resolveConvexFunction(udfPath);
+              const reply = await resolveConvexFunction(udfPath, msg.args).then(
+                (result) => ({ success: true, result }),
+                (error) => ({ success: false, result: String(error) })
+              );
               ts += 1n;
               ws.send(
                 JSON.stringify({
                   type: 'MutationResponse',
                   requestId: msg.requestId,
-                  success: true,
-                  result,
+                  ...reply,
                   ts: encodeU64LeBase64(ts),
                   logLines: [],
                 })
@@ -619,19 +660,24 @@ export async function startFakeCloudServer(opts: {
             if (msg.type === 'Action') {
               const udfPath = String(msg.udfPath ?? '');
               requests.push({ method: 'WS', url, convexPath: udfPath });
-              const result = resolveConvexFunction(udfPath);
+              const reply = await resolveConvexFunction(udfPath, msg.args).then(
+                (result) => ({ success: true, result }),
+                (error) => ({ success: false, result: String(error) })
+              );
               ws.send(
                 JSON.stringify({
                   type: 'ActionResponse',
                   requestId: msg.requestId,
-                  success: true,
-                  result,
+                  ...reply,
                   logLines: [],
                 })
               );
               return;
             }
           } catch {}
+        }
+        ws.on('message', (data: Buffer | string) => {
+          pending = pending.then(() => handleFrame(data));
         });
       });
       return;
@@ -639,7 +685,13 @@ export async function startFakeCloudServer(opts: {
     socket.destroy();
   });
 
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
   const port = (server.address() as net.AddressInfo).port;
   baseUrl = `http://127.0.0.1:${port}`;
 
