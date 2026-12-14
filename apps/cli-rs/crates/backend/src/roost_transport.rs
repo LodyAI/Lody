@@ -9,7 +9,7 @@ use lody_ports::{
     ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult, RoomChangedNotifier,
     RoostImportFramesOutcome, WorkspaceId, encode_uri_component,
 };
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use reqwest::StatusCode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -336,7 +336,7 @@ pub struct RoostTransportCoordinator {
     local_push_sink: Arc<dyn DataPlanePushSink>,
     streams: StreamsHttpClient,
     catchup_http: reqwest::Client,
-    refresher: Arc<ConvexTokenRefresher>,
+    refresher: RwLock<Arc<dyn WorkspaceTokenRefresher>>,
     machine_id: String,
     sessions: Mutex<BTreeMap<(String, String), Arc<RoostSessionEntry>>>,
     sse_watchers: Mutex<RoostWatcherPool>,
@@ -390,7 +390,7 @@ impl RoostTransportCoordinator {
         max_concurrent_joins: usize,
     ) -> PortResult<Self> {
         let catchup_http = build_async_http_client(network, Some(Duration::from_secs(20)))?;
-        let refresher = Arc::new(ConvexTokenRefresher {
+        let refresher: Arc<dyn WorkspaceTokenRefresher> = Arc::new(ConvexTokenRefresher {
             convex,
             machine_id: machine_id.clone(),
         });
@@ -401,7 +401,7 @@ impl RoostTransportCoordinator {
             local_push_sink,
             streams,
             catchup_http,
-            refresher,
+            refresher: RwLock::new(refresher),
             machine_id,
             sessions: Mutex::new(BTreeMap::new()),
             sse_watchers: Mutex::new(RoostWatcherPool::default()),
@@ -417,6 +417,14 @@ impl RoostTransportCoordinator {
     pub fn with_hole_repair_limit(mut self, max_hole_repairs: u32) -> Self {
         self.max_hole_repairs = max_hole_repairs;
         self
+    }
+
+    pub fn set_token_refresher(&self, refresher: Arc<dyn WorkspaceTokenRefresher>) {
+        *self.refresher.write() = refresher;
+    }
+
+    pub(crate) fn current_token_refresher(&self) -> Arc<dyn WorkspaceTokenRefresher> {
+        Arc::clone(&self.refresher.read())
     }
 
     pub fn hole_repairs_triggered(&self) -> u64 {
@@ -687,9 +695,10 @@ impl RoostTransportCoordinator {
         if items.is_empty() {
             return Ok(());
         }
+        let refresher = self.current_token_refresher();
         let mut snap = link
             .auth
-            .current_or_proactive_refresh(self.refresher.as_ref())
+            .current_or_proactive_refresh(refresher.as_ref())
             .await?;
         for _attempt in 0..3 {
             match self
@@ -702,13 +711,10 @@ impl RoostTransportCoordinator {
                     return Ok(());
                 }
                 Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                    let refresher = self.current_token_refresher();
                     snap = link
                         .auth
-                        .on_gateway_unauthorized(
-                            snap.generation,
-                            &err.message,
-                            self.refresher.as_ref(),
-                        )
+                        .on_gateway_unauthorized(snap.generation, &err.message, refresher.as_ref())
                         .await?;
                 }
                 Err(err) => return Err(err),
@@ -725,9 +731,10 @@ impl RoostTransportCoordinator {
         link: &WorkspaceCloudLink,
         stream_url: &str,
     ) -> PortResult<()> {
+        let refresher = self.current_token_refresher();
         let mut snap = link
             .auth
-            .current_or_proactive_refresh(self.refresher.as_ref())
+            .current_or_proactive_refresh(refresher.as_ref())
             .await?;
         for _attempt in 0..3 {
             match self
@@ -740,13 +747,10 @@ impl RoostTransportCoordinator {
                     return Ok(());
                 }
                 Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                    let refresher = self.current_token_refresher();
                     snap = link
                         .auth
-                        .on_gateway_unauthorized(
-                            snap.generation,
-                            &err.message,
-                            self.refresher.as_ref(),
-                        )
+                        .on_gateway_unauthorized(snap.generation, &err.message, refresher.as_ref())
                         .await?;
                 }
                 Err(err) => return Err(err),
@@ -765,9 +769,10 @@ impl RoostTransportCoordinator {
         offset: &str,
     ) -> PortResult<CatchupHttpPage> {
         let url = format!("{stream_url}?offset={}", encode_uri_component(offset));
+        let refresher = self.current_token_refresher();
         let mut snap = link
             .auth
-            .current_or_proactive_refresh(self.refresher.as_ref())
+            .current_or_proactive_refresh(refresher.as_ref())
             .await?;
         for _attempt in 0..3 {
             let resp = self
@@ -779,12 +784,13 @@ impl RoostTransportCoordinator {
                 .map_err(|err| classify_transport_error("roost stream GET failed", err))?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED {
+                let refresher = self.current_token_refresher();
                 snap = link
                     .auth
                     .on_gateway_unauthorized(
                         snap.generation,
                         "roost stream GET HTTP 401",
-                        self.refresher.as_ref(),
+                        refresher.as_ref(),
                     )
                     .await?;
                 continue;
@@ -2038,9 +2044,10 @@ impl RoostTransportCoordinator {
                     Ok(true) => {}
                     Ok(false) | Err(_) => return,
                 }
+                let refresher = coord.current_token_refresher();
                 let snap = match link
                     .auth
-                    .current_or_proactive_refresh(coord.refresher.as_ref())
+                    .current_or_proactive_refresh(refresher.as_ref())
                     .await
                 {
                     Ok(s) => s,
@@ -2342,12 +2349,13 @@ impl RoostTransportCoordinator {
                         return;
                     }
                     Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                        let refresher = coord.current_token_refresher();
                         match link
                             .auth
                             .on_gateway_unauthorized(
                                 snap.generation,
                                 &err.message,
-                                coord.refresher.as_ref(),
+                                refresher.as_ref(),
                             )
                             .await
                         {

@@ -240,6 +240,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             link_ready_tx,
             _link_ready_rx,
         });
+        coordinator.bind_roost_token_refresher();
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
             boot_coord.bootstrap_all_workspaces().await;

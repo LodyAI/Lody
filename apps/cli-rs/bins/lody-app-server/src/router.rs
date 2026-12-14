@@ -603,20 +603,21 @@ impl ConnectionSession {
         let host_preempted = work.context().host_preempted.clone();
         scope.spawner().spawn(async move {
             let _permit = permit;
+            let work_fut = Box::pin(work.execute());
             match (lane, host_preempted) {
                 (DispatchLane::Business, Some(preempted)) => {
                     business_cancel
-                        .run_until_cancelled(preempted.run_until_cancelled(work.execute()))
+                        .run_until_cancelled(preempted.run_until_cancelled(work_fut))
                         .await;
                 }
                 (DispatchLane::Business, None) => {
-                    business_cancel.run_until_cancelled(work.execute()).await;
+                    business_cancel.run_until_cancelled(work_fut).await;
                 }
                 (DispatchLane::Control, Some(preempted)) => {
-                    preempted.run_until_cancelled(work.execute()).await;
+                    preempted.run_until_cancelled(work_fut).await;
                 }
                 (DispatchLane::Control, None) => {
-                    work.execute().await;
+                    work_fut.await;
                 }
             }
         });

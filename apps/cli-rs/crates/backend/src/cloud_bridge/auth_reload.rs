@@ -7,8 +7,8 @@ use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, PortError, PortErrorKind, PortResult};
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 pub(super) struct CloudSessionRuntime {
     convex: RwLock<Arc<ConvexAsyncClient>>,
@@ -63,7 +63,29 @@ pub(super) enum CatalogRefreshStep {
     StopRevoked,
 }
 
+pub(super) struct WeakCoordinatorTokenRefresher(pub(super) Weak<CloudCoordinator>);
+
+#[async_trait::async_trait]
+impl crate::cloud_link::WorkspaceTokenRefresher for WeakCoordinatorTokenRefresher {
+    async fn fetch_workspace_token(&self, workspace_id: &str) -> PortResult<LoroStreamsAuthToken> {
+        let Some(coord) = self.0.upgrade() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "cloud coordinator shut down before workspace token refresh",
+            ));
+        };
+        coord.fetch_workspace_token_with_reload(workspace_id).await
+    }
+}
+
 impl CloudCoordinator {
+    pub(super) fn bind_roost_token_refresher(self: &Arc<Self>) {
+        self.roost
+            .set_token_refresher(Arc::new(WeakCoordinatorTokenRefresher(Arc::downgrade(
+                self,
+            ))));
+    }
+
     pub(super) fn current_convex(&self) -> Arc<ConvexAsyncClient> {
         self.session.current_convex()
     }

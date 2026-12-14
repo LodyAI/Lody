@@ -722,3 +722,59 @@ async fn credential_reload_rejects_mismatched_account_server_or_workspace_and_pr
     root_cancel.cancel();
     server.abort();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn roost_refresher_reloads_bound_credentials_and_drops_without_arc_cycle() {
+    let st = Arc::new(MockAuthServerState::default());
+    st.expired_cli_tokens
+        .lock()
+        .insert("cli_tok_old".to_string());
+    st.valid_cli_tokens.lock().insert("cli_tok_new".to_string());
+    *st.catalog_user_id.lock() = "user_a".to_string();
+    *st.catalog_workspaces.lock() = vec!["ws_alpha".to_string()];
+
+    let (origin, server) = spawn_mock_server(Arc::clone(&st)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("credentials.json"),
+        json!({
+            "token": "cli_tok_new",
+            "user": { "id": "user_a" },
+            "serverOrigin": origin,
+            "workspaceId": "ws_alpha"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (coord, root_cancel, _clock) =
+        build_coordinator(&origin, dir.path(), "cli_tok_old", "user_a", &["ws_alpha"]);
+    coord.bind_roost_token_refresher();
+
+    let refresher = coord.roost.current_token_refresher();
+    let minted = refresher
+        .fetch_workspace_token("ws_alpha")
+        .await
+        .expect("roost token refresh should reload bound credentials after 401");
+    assert_eq!(minted.token, "streams_tok_ws_alpha");
+    assert_eq!(
+        coord.current_convex().config().credentials.token,
+        "cli_tok_new"
+    );
+
+    // Ensure binding the refresher does not create an Arc<CloudCoordinator> reference cycle.
+    let weak_coord = Arc::downgrade(&coord);
+    root_cancel.cancel();
+    drop(coord);
+    assert!(
+        weak_coord.upgrade().is_none(),
+        "CloudCoordinator must drop cleanly without an Arc cycle through RoostTransportCoordinator"
+    );
+    let err = refresher
+        .fetch_workspace_token("ws_alpha")
+        .await
+        .expect_err("dropped coordinator refresher should fail cleanly");
+    assert_eq!(err.kind, PortErrorKind::Unavailable);
+
+    server.abort();
+}
