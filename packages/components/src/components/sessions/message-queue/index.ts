@@ -6,9 +6,11 @@ export { MessageQueueRow } from './message-queue-row';
 export type { MessageQueueRowProps } from './message-queue-row';
 export {
   resolveNativeSteerSupport,
+  resolveQueuedItemPrimaryAction,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
   type NativeSteerSupport,
+  type QueuedItemPrimaryAction,
 } from './queued-message-steer';
 export { QueuedImagePreview } from './queued-image-preview';
 export { PendingQueueRow } from './pending-queue-row';

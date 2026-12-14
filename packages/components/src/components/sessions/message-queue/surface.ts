@@ -185,6 +185,7 @@ export const queueSurface = stylex.create({
     fontSize: text.captionSize,
     fontWeight: 500,
     letterSpacing: text.controlTracking,
+    whiteSpace: 'nowrap',
     cursor: 'pointer',
     transitionProperty: 'background-color, color',
     transitionDuration: duration.fast,

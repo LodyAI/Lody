@@ -104,6 +104,141 @@ describe('queued message editing commits', () => {
     for (const name of ['B', 'D', 'E', 'F']) expect(container!.textContent).toContain(name);
   });
 
+  it('labels interrupt-fallback rows as Interrupt & send when native steer is unavailable and Steer when available', async () => {
+    const clicked: string[] = [];
+    const items: MessageQueueItem[] = [
+      { ...makeItem(), $cid: 'cid-1', task: 'First follow-up' },
+      { ...makeItem(), $cid: 'cid-2', task: 'Second follow-up' },
+      { ...makeItem(), $cid: 'cid-3', task: 'Paused follow-up', paused: true },
+    ];
+
+    await act(async () => {
+      root?.render(
+        createElement(MessageQueueDisplay, {
+          sessionId: 'session-test' as SessionId,
+          items,
+          showSteerAction: true,
+          nativeSteerAvailable: false,
+          sendWhileIdle: false,
+          onRemove: () => {},
+          onReorder: () => {},
+          onEditStart: () => {},
+          onSteer: (item) => {
+            clicked.push(item.$cid);
+          },
+        })
+      );
+    });
+
+    const interruptButtons = [
+      ...container!.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Interrupt the active response and send this message"]'
+      ),
+    ];
+    expect(interruptButtons).toHaveLength(2);
+    expect(interruptButtons.map((btn) => btn.textContent)).toEqual([
+      'Interrupt & send',
+      'Interrupt & send',
+    ]);
+    expect(
+      container!.querySelector('[aria-label="Steer the active response with this message"]')
+    ).toBeNull();
+
+    await act(async () => interruptButtons[0]!.click());
+    await act(async () => interruptButtons[1]!.click());
+    expect(clicked).toEqual(['cid-1', 'cid-3']);
+
+    await act(async () => {
+      root?.render(
+        createElement(MessageQueueDisplay, {
+          sessionId: 'session-test' as SessionId,
+          items,
+          showSteerAction: true,
+          nativeSteerAvailable: true,
+          sendWhileIdle: false,
+          onRemove: () => {},
+          onReorder: () => {},
+          onEditStart: () => {},
+          onSteer: (item) => {
+            clicked.push(item.$cid);
+          },
+        })
+      );
+    });
+
+    const steerButtons = [
+      ...container!.querySelectorAll<HTMLButtonElement>(
+        '[aria-label="Steer the active response with this message"]'
+      ),
+    ];
+    expect(steerButtons).toHaveLength(3);
+    expect(steerButtons.map((btn) => btn.textContent)).toEqual(['Steer', 'Steer', 'Steer']);
+    expect(
+      container!.querySelector('[aria-label="Interrupt the active response and send this message"]')
+    ).toBeNull();
+  });
+
+  it('uses Interrupt & send in the touch More menu when native steer is unavailable', async () => {
+    const win = window as unknown as {
+      Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
+    };
+    const previousCapacitor = win.Capacitor;
+    win.Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    };
+    try {
+      const items: MessageQueueItem[] = [
+        { ...makeItem(), $cid: 'cid-1', task: 'First follow-up' },
+        { ...makeItem(), $cid: 'cid-2', task: 'Second follow-up' },
+      ];
+      await act(async () => {
+        root?.render(
+          createElement(MessageQueueDisplay, {
+            sessionId: 'session-test' as SessionId,
+            items,
+            showSteerAction: true,
+            nativeSteerAvailable: false,
+            sendWhileIdle: false,
+            roomy: false,
+            onRemove: () => {},
+            onReorder: () => {},
+            onEditStart: () => {},
+            onSteer: () => {},
+          })
+        );
+      });
+
+      const moreButtons = [
+        ...container!.querySelectorAll<HTMLButtonElement>('[aria-label="More"]'),
+      ];
+      await act(async () => moreButtons[0]!.click());
+      const firstMenuLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map(
+        (el) => el.textContent?.trim()
+      );
+      expect(firstMenuLabels).toContain('Interrupt & send');
+      expect(firstMenuLabels).not.toContain('Steer');
+
+      // Close the first menu before opening the second row's menu.
+      await act(async () => moreButtons[0]!.click());
+
+      // Second unpaused row has no Steer or Interrupt & send item when native steer is unavailable.
+      await act(async () => moreButtons[1]!.click());
+      const secondMenuLabels = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map(
+        (el) => el.textContent?.trim()
+      );
+      expect(secondMenuLabels).toContain('Move to top');
+      expect(secondMenuLabels).not.toContain('Interrupt & send');
+      expect(secondMenuLabels).not.toContain('Steer');
+    } finally {
+      if (previousCapacitor === undefined) {
+        delete win.Capacitor;
+      } else {
+        win.Capacitor = previousCapacitor;
+      }
+    }
+  });
+
   it('renders dedicated scheduled rows in a final section without queue affordances', async () => {
     const opened: string[] = [];
     const cancelledRows: string[] = [];

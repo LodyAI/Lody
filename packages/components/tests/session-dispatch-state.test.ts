@@ -5,6 +5,7 @@ import {
   UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS,
 } from '../src/lib/session-dispatch-state';
 import {
+  resolveQueuedItemPrimaryAction,
   shouldRequestNativeQueueSteer,
   shouldShowQueuedItemSteer,
 } from '../src/components/sessions/message-queue/queued-message-steer';
@@ -97,6 +98,76 @@ describe('queued-message-steer', () => {
       ['later row, native unavailable', { isFirst: false, nativeSteerAvailable: false }, false],
     ] as const)('shows steer for %s: %s', (_label, row, expected) => {
       expect(shouldShowQueuedItemSteer({ showSteerAction: true, ...row })).toBe(expected);
+    });
+  });
+
+  describe('resolveQueuedItemPrimaryAction', () => {
+    it.each([
+      [
+        'hidden when showSteerAction is false',
+        { showSteerAction: false, isFirst: true, nativeSteerAvailable: true, sendWhileIdle: true },
+        null,
+      ],
+      [
+        'idle first row',
+        { showSteerAction: true, isFirst: true, nativeSteerAvailable: false, sendWhileIdle: true },
+        'send',
+      ],
+      [
+        'idle later row even when native steer is unavailable',
+        { showSteerAction: true, isFirst: false, nativeSteerAvailable: false, sendWhileIdle: true },
+        'send',
+      ],
+      [
+        'active first row with native steer',
+        { showSteerAction: true, isFirst: true, nativeSteerAvailable: true, sendWhileIdle: false },
+        'steer',
+      ],
+      [
+        'active later row with native steer',
+        { showSteerAction: true, isFirst: false, nativeSteerAvailable: true, sendWhileIdle: false },
+        'steer',
+      ],
+      [
+        'active paused row with native steer',
+        {
+          showSteerAction: true,
+          isFirst: false,
+          nativeSteerAvailable: true,
+          sendWhileIdle: false,
+          paused: true,
+        },
+        'steer',
+      ],
+      [
+        'active first row without native steer falls back to interrupt-and-send',
+        { showSteerAction: true, isFirst: true, nativeSteerAvailable: false, sendWhileIdle: false },
+        'interrupt-and-send',
+      ],
+      [
+        'active paused later row without native steer falls back to interrupt-and-send',
+        {
+          showSteerAction: true,
+          isFirst: false,
+          nativeSteerAvailable: false,
+          sendWhileIdle: false,
+          paused: true,
+        },
+        'interrupt-and-send',
+      ],
+      [
+        'active unpaused later row without native steer has no immediate action',
+        {
+          showSteerAction: true,
+          isFirst: false,
+          nativeSteerAvailable: false,
+          sendWhileIdle: false,
+          paused: false,
+        },
+        null,
+      ],
+    ] as const)('resolves %s -> %s', (_label, options, expected) => {
+      expect(resolveQueuedItemPrimaryAction(options)).toBe(expected);
     });
   });
 });

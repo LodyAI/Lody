@@ -29,7 +29,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
-import { shouldShowQueuedItemSteer } from './queued-message-steer';
+import { resolveQueuedItemPrimaryAction } from './queued-message-steer';
 import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
 import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
@@ -765,12 +765,32 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     );
   }
 
-  const steer = shouldShowQueuedItemSteer({
+  const primaryAction = resolveQueuedItemPrimaryAction({
     showSteerAction,
     isFirst,
-    nativeSteerAvailable:
-      nativeSteerAvailable || props.sendWhileIdle === true || item.paused === true,
+    nativeSteerAvailable,
+    sendWhileIdle: props.sendWhileIdle,
+    paused: item.paused,
   });
+  const primaryActionLabel =
+    primaryAction === 'send'
+      ? t('sessions.messageQueue.sendAction', 'Send')
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guideAction', 'Steer')
+        : primaryAction === 'interrupt-and-send'
+          ? t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send')
+          : null;
+  const primaryActionAriaLabel =
+    primaryAction === 'send'
+      ? t('sessions.messageQueue.sendAction', 'Send')
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
+        : primaryAction === 'interrupt-and-send'
+          ? t(
+              'sessions.messageQueue.interruptAndSend',
+              'Interrupt the active response and send this message'
+            )
+          : undefined;
 
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
@@ -786,11 +806,9 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         <Menu.Root>
           <Menu.Trigger render={<MoreTrigger fine={fine} />} />
           <Menu.Content align="end" width="compact">
-            {steer ? (
+            {primaryActionLabel ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {props.sendWhileIdle
-                  ? t('sessions.messageQueue.sendAction', 'Send')
-                  : t('sessions.messageQueue.guideAction', 'Steer')}
+                {primaryActionLabel}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -833,22 +851,16 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         props.roomy && queueSurface.roomyActions
       )}
     >
-      {steer ? (
+      {primaryActionLabel ? (
         <button
           type="button"
-          aria-label={
-            props.sendWhileIdle
-              ? t('sessions.messageQueue.sendAction', 'Send')
-              : t('sessions.messageQueue.guide', 'Steer the active response with this message')
-          }
+          aria-label={primaryActionAriaLabel}
           {...stylex.props(queueSurface.steer)}
           onClick={() => {
             void onSteer(item);
           }}
         >
-          {props.sendWhileIdle
-            ? t('sessions.messageQueue.sendAction', 'Send')
-            : t('sessions.messageQueue.guideAction', 'Steer')}
+          {primaryActionLabel}
         </button>
       ) : null}
       <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />

@@ -19,16 +19,40 @@ export function shouldRequestNativeQueueSteer(
   return resolveNativeSteerSupport(authority, capability) === 'supported';
 }
 
+export type QueuedItemPrimaryAction = 'send' | 'steer' | 'interrupt-and-send';
+
 /**
- * The first row always offers Steer: without native steering it falls back to
- * interrupt-and-send, which is only meaningful for the item the queue drains
- * next. Later rows offer Steer only when native steering can deliver THAT item;
- * there is no fallback for them.
+ * Resolve the primary immediate-send action for one queued row.
+ *
+ * While idle (`sendWhileIdle`), every row offers Send. While a turn is running,
+ * native steering serves every row; without native steering, only the first row
+ * or a paused row offers the interrupt-and-send fallback (matching
+ * `handleSteerQueuedMessage`).
+ */
+export function resolveQueuedItemPrimaryAction(options: {
+  showSteerAction: boolean;
+  isFirst: boolean;
+  nativeSteerAvailable: boolean;
+  sendWhileIdle?: boolean;
+  paused?: boolean;
+}): QueuedItemPrimaryAction | null {
+  if (!options.showSteerAction) return null;
+  if (options.sendWhileIdle) return 'send';
+  if (options.nativeSteerAvailable) return 'steer';
+  if (options.isFirst || options.paused) return 'interrupt-and-send';
+  return null;
+}
+
+/**
+ * The first row always offers an immediate send fallback: without native
+ * steering it falls back to interrupt-and-send, which is only meaningful for
+ * the item the queue drains next. Later unpaused rows offer Steer only when
+ * native steering can deliver THAT item; there is no fallback for them.
  */
 export function shouldShowQueuedItemSteer(options: {
   showSteerAction: boolean;
   isFirst: boolean;
   nativeSteerAvailable: boolean;
 }): boolean {
-  return options.showSteerAction && (options.isFirst || options.nativeSteerAvailable);
+  return resolveQueuedItemPrimaryAction(options) !== null;
 }

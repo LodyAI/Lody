@@ -3103,6 +3103,8 @@
   "sessions.messageQueue.editMessage": "Edit queued message",
   "sessions.messageQueue.guide": "Steer the active response with this message",
   "sessions.messageQueue.guideAction": "Steer",
+  "sessions.messageQueue.interruptAndSend": "Interrupt the active response and send this message",
+  "sessions.messageQueue.interruptAndSendAction": "Interrupt & send",
   "sessions.messageQueue.sendAction": "Send",
   "sessions.messageQueue.attachmentOnly": "[Attachment]",
   "sessions.messageQueue.imageOnly": "[Image message]",
