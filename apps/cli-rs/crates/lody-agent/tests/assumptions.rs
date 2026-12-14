@@ -361,6 +361,10 @@ rl.on('line', (line) => {
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'v2-sess-1' } });
     return;
   }
+  if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    return;
+  }
   if (msg.method === 'session/prompt') {
     pendingPromptId = msg.id;
     send({
@@ -695,6 +699,10 @@ rl.on('line', (line) => {
   }
   if (msg.method === 'session/new') {
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'v2-root-sess' } });
+    return;
+  }
+  if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
     return;
   }
   if (msg.method === 'session/cancel') {
@@ -1662,29 +1670,49 @@ fn offline_local_cli_binaries_version_and_launch_resolve_smoke() {
     };
 
     // Always exercise offline execution + launch-spec resolution against a fast
-    // deterministic binary (node when available, else a local temp script) so
-    // the test does not depend on slow third-party user CLIs (e.g. cold Node/TS
-    // bundles like `pi`) installed on a developer machine.
-    let fast_exec_bins = ["node", "uvx"];
+    // deterministic local executable in `temp` so the test never triggers slow
+    // version-manager shims (e.g. `vite-plus` `node`/`pi` cold-initializing
+    // against an empty `HOME`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let local_cli = temp.path().join("mock-local-cli");
+        fs::write(&local_cli, "#!/bin/sh\necho mock-local-cli 1.0.0\n").unwrap();
+        fs::set_permissions(&local_cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(&local_cli)
+            .arg("--version")
+            .env("HOME", &iso_home)
+            .env("LODY_DATA_DIR", &iso_data)
+            .output()
+            .expect("run local mock cli --version");
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).trim().is_empty());
+        let cfg = AgentConfigRecord {
+            id: "smoke-local-cli".to_string(),
+            cli_type: "custom".to_string(),
+            agent_type: "local-cli".to_string(),
+            name: "local-cli".to_string(),
+            env: BTreeMap::from([
+                ("HOME".to_string(), iso_home.to_string_lossy().into_owned()),
+                (
+                    "LODY_DATA_DIR".to_string(),
+                    iso_data.to_string_lossy().into_owned(),
+                ),
+            ]),
+            custom_acp: Some(CustomCommandSpec {
+                command: local_cli.clone(),
+                args: vec!["--version".to_string()],
+            }),
+            runtime_overrides: None,
+        };
+        let spec = installer
+            .resolve_acp_launch_spec(&cfg, temp.path(), Vec::new())
+            .expect("resolve local custom launch spec offline");
+        assert_eq!(spec.command, local_cli);
+    }
+
     for bin in ["claude", "codex", "grok", "pi", "node", "npx", "uvx"] {
         if let Some(resolved_bin) = find_in_path(bin) {
-            if fast_exec_bins.contains(&bin) {
-                let out = Command::new(&resolved_bin)
-                    .arg("--version")
-                    .env("HOME", &iso_home)
-                    .env("LODY_DATA_DIR", &iso_data)
-                    .output()
-                    .unwrap_or_else(|e| panic!("failed running {bin} --version: {e}"));
-                assert!(
-                    out.status.success(),
-                    "{bin} --version failed: status={} stderr={}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                assert!(!stdout.trim().is_empty(), "{bin} --version empty stdout");
-            }
-
             let cfg = AgentConfigRecord {
                 id: format!("smoke-{bin}"),
                 cli_type: "custom".to_string(),
@@ -1743,6 +1771,10 @@ rl.on('line', (line) => {{
   }}
   if (msg.method === 'session/new') {{
     send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'v2-blocks-sess' }} }});
+    return;
+  }}
+  if (msg.method === 'session/close') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
     return;
   }}
   if (msg.method === 'session/prompt') {{
@@ -1889,6 +1921,10 @@ rl.on('line', (line) => {{
   }}
   if (msg.method === 'session/new') {{
     send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'v2-root' }} }});
+    return;
+  }}
+  if (msg.method === 'session/close') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
     return;
   }}
   if (msg.method === 'session/prompt') {{
@@ -2365,6 +2401,10 @@ rl.on('line', async (line) => {
       fs.appendFileSync(logPath, JSON.stringify({ event: 'probe_term', err }) + '\n');
     }
     send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'gate-sess-1' } });
+    return;
+  }
+  if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
     return;
   }
   if (msg.method === 'session/prompt') {

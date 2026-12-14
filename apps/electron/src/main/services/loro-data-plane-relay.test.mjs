@@ -236,6 +236,42 @@ void test('a socket dropped for a protocol error does not fail requests on its s
   relay.destroy()
 })
 
+void test('TerminalRelay resolves socket path lazily on each connect so long-path daemon.json discovery recovers after boot', async () => {
+  const dialedPaths = []
+  const sockets = []
+  let resolvedPath = null
+  const relay = new TerminalRelay(
+    () => {
+      if (!resolvedPath) throw new Error('local_ipc_socket_path_too_long:/too/long/path')
+      return resolvedPath
+    },
+    (socketPath) => {
+      dialedPaths.push(socketPath)
+      const socket = createControlledSocket()
+      sockets.push(socket)
+      return socket
+    }
+  )
+
+  await assert.rejects(relay.list('session-1'), /daemon_unavailable:local_ipc_socket_path_too_long/)
+  assert.deepEqual(dialedPaths, [])
+
+  resolvedPath = '/private/run/ld-123456/t.sock'
+  const listPromise = relay.list('session-1')
+  assert.deepEqual(dialedPaths, ['/private/run/ld-123456/t.sock'])
+  sockets[0].emit('connect')
+  await settle()
+  const { requestId } = sockets[0].writes[0]
+  sockets[0].emit(
+    'data',
+    Buffer.from(
+      `${JSON.stringify({ type: 'terminals', requestId, sessionId: 'session-1', terminals: [] })}\n`
+    )
+  )
+  assert.deepEqual(await listPromise, [])
+  relay.destroy()
+})
+
 void test('wake() cancels backoff delay and dials immediately', async () => {
   const { relay, sockets, sender } = createRelayHarness()
   relay.attachSender(sender)

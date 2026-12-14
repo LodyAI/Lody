@@ -4,10 +4,10 @@ mod doctor;
 
 use lody_app::ApplicationService;
 use lody_entry::{
-    DaemonHostConfig, DispatchPlan, McpRequestContext, OneShotAction, execute_offline_oneshot,
-    format_restore_machine_id_error, format_restore_machine_id_output, parse_cli_args,
-    probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge,
-    serve_local_daemon_with_remote_sync, start_daemon_detached, stop_running_daemon,
+    DaemonHostConfig, DispatchPlan, LocalDaemonOptions, McpRequestContext, OneShotAction,
+    execute_offline_oneshot, format_restore_machine_id_error, format_restore_machine_id_output,
+    parse_cli_args, probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge,
+    serve_local_daemon_with_options, start_daemon_detached, stop_running_daemon,
     try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
@@ -264,7 +264,7 @@ fn main() -> ExitCode {
     };
     let is_foreground_daemon = matches!(
         plan,
-        Some(DispatchPlan::RunDaemonForeground | DispatchPlan::RunDaemonRunner)
+        Some(DispatchPlan::RunDaemonForeground { .. } | DispatchPlan::RunDaemonRunner)
     );
     let process_scope = match plan {
         Some(DispatchPlan::RunDaemonRunner) => "lody_daemon::runner",
@@ -458,7 +458,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        DispatchPlan::RunDaemonForeground => {
+        DispatchPlan::RunDaemonForeground { exit_on_stdin_eof } => {
             if probe_live_daemon(&effective_data_dir).is_some() {
                 let msg = format!("a live lody daemon already owns {:?}", effective_data_dir);
                 record_daemon_exit(1, Some(&msg));
@@ -502,7 +502,7 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
-                serve_local_daemon_with_remote_sync(
+                serve_local_daemon_with_options(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
@@ -511,10 +511,16 @@ fn main() -> ExitCode {
                     svc,
                     Some(data_plane),
                     remote_sync,
+                    LocalDaemonOptions {
+                        exit_on_stdin_eof,
+                        ..LocalDaemonOptions::default()
+                    },
                 )
                 .await
                 .map_err(|err| err.to_string())
             });
+            // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
+            tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));
             match exit_res {
                 Ok(()) => {
                     record_daemon_exit(0, None);

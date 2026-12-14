@@ -11,7 +11,9 @@ use loro_repo_engine::{
     ClientRequest, ContentProtector, DocRootContainerKind, EncryptionPolicy, KeyEpoch,
     LodyKeyringProtector, RemoteConfig, RepoEngine, RepoError, RoomKey, RoomKind, RpcResult,
 };
-use loro_repo_types::{FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, WireValue};
+use loro_repo_types::{
+    FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind, WireValue,
+};
 use parking_lot::{Mutex, RwLock};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -42,7 +44,38 @@ pub(crate) fn map_v2_err(err: RepoError) -> PortError {
                 expected.0, actual.0
             ),
         ),
-        other => PortError::new(PortErrorKind::Unavailable, other.to_string()),
+        RepoError::WriterNotBound { namespace, writer } => PortError::new(
+            PortErrorKind::Conflict,
+            format!("writer '{writer}' is not bound in namespace '{namespace}'"),
+        ),
+        RepoError::EngineHandingOff => {
+            PortError::new(PortErrorKind::Unavailable, "repo engine is handing off")
+        }
+        RepoError::Suspended => PortError::new(PortErrorKind::Unavailable, "repo engine suspended"),
+        RepoError::ReceiveHalted { namespace } => PortError::new(
+            PortErrorKind::Unavailable,
+            format!("receiving halted for workspace '{namespace}'"),
+        ),
+        RepoError::RoostError { kind, message } => {
+            let port_kind = match kind {
+                RoostErrorKind::Stale | RoostErrorKind::Conflict | RoostErrorKind::Sealed => {
+                    PortErrorKind::Conflict
+                }
+                RoostErrorKind::Pending => PortErrorKind::Unavailable,
+                RoostErrorKind::Unauthorized => PortErrorKind::Forbidden,
+                RoostErrorKind::Invalid => PortErrorKind::InvalidInput,
+            };
+            PortError::new(port_kind, message)
+        }
+        RepoError::Unsupported(msg) | RepoError::UnsupportedAnalyzer(msg) => {
+            PortError::new(PortErrorKind::CapabilityUnavailable, msg)
+        }
+        RepoError::BudgetExceeded(msg)
+        | RepoError::CursorStale(msg)
+        | RepoError::Cancelled(msg) => PortError::new(PortErrorKind::Conflict, msg),
+        RepoError::Storage(msg) | RepoError::Protocol(msg) => {
+            PortError::new(PortErrorKind::Internal, msg)
+        }
     }
 }
 
@@ -119,6 +152,58 @@ fn derive_roost_writer_seed_b64(machine_id: &MachineId) -> String {
     hasher.update(machine_id.0.as_bytes());
     let digest = hasher.finalize();
     STANDARD.encode(digest)
+}
+
+fn is_valid_namespace_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && trimmed != "*"
+}
+
+fn decode_persisted_namespace_file_name(file_name: &str) -> Option<String> {
+    let hex_stem = file_name.strip_prefix("ns_")?.strip_suffix(".sqlite3")?;
+    if hex_stem.is_empty() {
+        return None;
+    }
+    let bytes = hex::decode(hex_stem).ok()?;
+    let name = String::from_utf8(bytes).ok()?;
+    is_valid_namespace_name(&name).then_some(name)
+}
+
+fn read_catalog_workspace_hints(loro_dir: &Path) -> (Option<String>, Vec<String>) {
+    let Some(data_dir) = loro_dir.parent() else {
+        return (None, Vec::new());
+    };
+    let Ok(raw) = std::fs::read_to_string(data_dir.join("workspace-catalog.json")) else {
+        return (None, Vec::new());
+    };
+    let Ok(catalog) = serde_json::from_str::<Value>(&raw) else {
+        return (None, Vec::new());
+    };
+    let active_ws = catalog
+        .get("activeWorkspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_namespace_name(s))
+        .map(ToOwned::to_owned);
+    let mut active_rows = Vec::new();
+    if let Some(rows) = catalog.get("workspaces").and_then(Value::as_array) {
+        for row in rows {
+            let is_active = row
+                .get("state")
+                .and_then(Value::as_str)
+                .is_none_or(|state| state == "active");
+            if is_active
+                && let Some(id) = row
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| is_valid_namespace_name(s))
+            {
+                active_rows.push(id.to_string());
+            }
+        }
+    }
+    (active_ws, active_rows)
 }
 
 impl LoroEngineHub {
@@ -215,6 +300,93 @@ impl LoroEngineHub {
 
     pub fn data_dir(&self) -> Option<&Path> {
         self.data_dir.as_deref()
+    }
+
+    fn namespace_db_path(&self, workspace_id: &WorkspaceId) -> Option<PathBuf> {
+        self.data_dir.as_deref().map(|dir| {
+            dir.join("namespaces").join(format!(
+                "ns_{}.sqlite3",
+                hex::encode(workspace_id.0.as_bytes())
+            ))
+        })
+    }
+
+    pub fn has_namespace_loaded_or_on_disk(&self, workspace_id: &WorkspaceId) -> bool {
+        if !is_valid_namespace_name(&workspace_id.0) {
+            return false;
+        }
+        if self
+            .engine
+            .loaded_namespaces()
+            .iter()
+            .any(|ns| ns == &workspace_id.0)
+        {
+            return true;
+        }
+        self.namespace_db_path(workspace_id)
+            .is_some_and(|path| path.is_file())
+    }
+
+    pub fn candidate_workspace_ids(&self) -> Vec<WorkspaceId> {
+        let mut loaded = BTreeSet::new();
+        for ns in self.engine.loaded_namespaces() {
+            if is_valid_namespace_name(&ns) {
+                loaded.insert(ns);
+            }
+        }
+        let mut available = loaded.clone();
+        let (active_hint, catalog_hints) = if let Some(loro_dir) = self.data_dir.as_deref() {
+            let ns_dir = loro_dir.join("namespaces");
+            if let Ok(entries) = std::fs::read_dir(&ns_dir) {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                        continue;
+                    }
+                    if let Some(name) = entry
+                        .file_name()
+                        .to_str()
+                        .and_then(decode_persisted_namespace_file_name)
+                    {
+                        available.insert(name);
+                    }
+                }
+            }
+            read_catalog_workspace_hints(loro_dir)
+        } else {
+            (None, Vec::new())
+        };
+
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::with_capacity(available.len());
+        let mut push_if_available = |id: &str| {
+            if available.contains(id) && seen.insert(id.to_string()) {
+                ordered.push(WorkspaceId(id.to_string()));
+            }
+        };
+
+        if loaded.contains("local") {
+            push_if_available("local");
+        }
+        if let Some(ref active) = active_hint
+            && loaded.contains(active)
+        {
+            push_if_available(active);
+        }
+        for ns in &loaded {
+            push_if_available(ns);
+        }
+
+        if let Some(ref active) = active_hint {
+            push_if_available(active);
+        }
+        push_if_available("local");
+        for id in &catalog_hints {
+            push_if_available(id);
+        }
+        for id in &available {
+            push_if_available(id);
+        }
+        ordered
     }
 
     pub fn roost_writer_seed_b64(&self) -> &str {

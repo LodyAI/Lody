@@ -9,7 +9,8 @@ use crate::kernel_action_exec::{
 use crate::loro_cancel::{CancelOutcome, execute_subagent_cancel, normalize_cancel_id_marker};
 use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
-    BufferedPortTurn, PermissionPromptInput, PortHistorySink, SessionHistorySink,
+    BoundedFlushOutcome, BufferedPortTurn, PermissionPromptInput, PortHistorySink,
+    SessionHistorySink, UnsavedTurnSummary,
 };
 use crate::task_scope::TaskSpawner;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
@@ -46,6 +47,7 @@ use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const PRESENCE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const SHUTDOWN_FLUSH_BUDGET: Duration = Duration::from_secs(5);
 
 pub enum ControlCommand {
     Cancel {
@@ -119,12 +121,22 @@ enum ActorEvent {
 pub struct SessionHandle {
     control_tx: mpsc::Sender<ControlCommand>,
     event_tx: mpsc::Sender<ActorEvent>,
+    active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
 }
 
 impl SessionHandle {
     /// Returns `true` if the actor's control channel has closed (e.g. exited or panicked).
     pub fn is_closed(&self) -> bool {
         self.control_tx.is_closed()
+    }
+
+    /// Returns a summary of any dirty, unconfirmed turn history still buffered
+    /// by this actor (remains observable even after bounded shutdown).
+    pub fn unsaved_turn_summary(&self) -> Option<UnsavedTurnSummary> {
+        self.active_turn
+            .lock()
+            .as_ref()
+            .and_then(BufferedPortTurn::unsaved_summary)
     }
 
     pub async fn wake_inbox(&self) -> PortResult<()> {
@@ -521,6 +533,8 @@ struct SessionActor {
     worktree_lease: Option<WorktreeLease>,
     active_turn: Arc<Mutex<Option<BufferedPortTurn>>>,
     history_sink: Arc<PortHistorySink>,
+    pending_settlement_turn_id: Option<String>,
+    terminal_flush_attempted: bool,
     turn_cancel: CancellationToken,
     cancel_drain_deadline_ms: Option<u64>,
     pending_cancel_replies: Vec<(oneshot::Sender<PortResult<CancelOutcome>>, CancelOutcome)>,
@@ -576,8 +590,10 @@ pub fn spawn_session_actor(
         last_acp_archive_target: None,
         prepare_abort: None,
         worktree_lease: None,
-        active_turn,
+        active_turn: Arc::clone(&active_turn),
         history_sink,
+        pending_settlement_turn_id: None,
+        terminal_flush_attempted: false,
         turn_cancel: CancellationToken::new(),
         cancel_drain_deadline_ms: None,
         pending_cancel_replies: Vec::new(),
@@ -592,6 +608,7 @@ pub fn spawn_session_actor(
     SessionHandle {
         control_tx,
         event_tx,
+        active_turn,
     }
 }
 
@@ -623,7 +640,70 @@ impl SessionActor {
     }
 
     fn flush_active_turn(&mut self) -> bool {
-        self.history_sink.flush_sync()
+        if self.terminal_flush_attempted {
+            return !self.has_dirty_turn();
+        }
+        let flushed = self.history_sink.flush_sync();
+        if flushed && let Some(turn_id) = self.pending_settlement_turn_id.take() {
+            self.deps
+                .inbox
+                .update_submission_stage(
+                    &self.opts.workspace_id,
+                    &self.opts.session_id,
+                    &TurnId(turn_id),
+                    SubmissionStage::Settled,
+                )
+                .log_warn_if_err("actor.mark_settled_deferred");
+            self.event_tx
+                .try_send(ActorEvent::WakeInbox)
+                .log_trace_if_err("actor.wake_inbox_after_deferred_flush");
+        }
+        flushed
+    }
+
+    async fn flush_active_turn_bounded(&mut self, reason: &'static str) -> bool {
+        self.terminal_flush_attempted = true;
+        let budget = self.opts.settling_timeout.min(SHUTDOWN_FLUSH_BUDGET);
+        match self.history_sink.flush_with_budget(budget).await {
+            BoundedFlushOutcome::Clean | BoundedFlushOutcome::Flushed => {
+                if let Some(turn_id) = self.pending_settlement_turn_id.take() {
+                    self.deps
+                        .inbox
+                        .update_submission_stage(
+                            &self.opts.workspace_id,
+                            &self.opts.session_id,
+                            &TurnId(turn_id),
+                            SubmissionStage::Settled,
+                        )
+                        .log_warn_if_err("actor.mark_settled_shutdown");
+                }
+                true
+            }
+            BoundedFlushOutcome::Failed(unsaved) => {
+                lody_telemetry::tracing::error!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    turn_id = %unsaved.turn_id.0,
+                    unflushed_bytes = unsaved.unflushed_bytes,
+                    error = unsaved.last_error.as_deref().unwrap_or("unknown"),
+                    reason,
+                    "actor terminal history flush failed; leaving turn unsettled with unsaved buffer"
+                );
+                false
+            }
+            BoundedFlushOutcome::TimedOut(unsaved) => {
+                lody_telemetry::tracing::error!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    turn_id = %unsaved.turn_id.0,
+                    unflushed_bytes = unsaved.unflushed_bytes,
+                    budget_ms = budget.as_millis() as u64,
+                    reason,
+                    "actor terminal history flush exceeded shutdown budget; leaving turn unsettled with unsaved buffer"
+                );
+                false
+            }
+        }
     }
 
     fn abort_pending_prepare(&mut self) {
@@ -718,6 +798,7 @@ impl SessionActor {
                     self.turn_cancel.cancel();
                     self.abort_pending_prepare();
                     self.process_event_loop(KernelEvent::ShutdownRequested).await;
+                    let _flushed = self.flush_active_turn_bounded("cancel").await;
                     for (r, outcome) in self.pending_cancel_replies.drain(..) {
                         r.send(Ok(outcome)).log_trace_opaque("actor.shutdown_cancel_reply");
                     }
@@ -938,19 +1019,27 @@ impl SessionActor {
                             && buf.record.outcome.is_none()
                         {
                             buf.record.outcome = Some(TurnTerminalOutcome::Finished);
-                            buf.dirty = true;
+                            buf.mark_dirty();
                         }
                     }
-                    self.flush_active_turn();
-                    self.deps
-                        .inbox
-                        .update_submission_stage(
-                            &self.opts.workspace_id,
-                            &self.opts.session_id,
-                            &TurnId(old_turn_id.clone()),
-                            SubmissionStage::Settled,
-                        )
-                        .log_warn_if_err("actor.steer_settle_replaced_turn");
+                    if self.flush_active_turn() {
+                        self.deps
+                            .inbox
+                            .update_submission_stage(
+                                &self.opts.workspace_id,
+                                &self.opts.session_id,
+                                &TurnId(old_turn_id.clone()),
+                                SubmissionStage::Settled,
+                            )
+                            .log_warn_if_err("actor.steer_settle_replaced_turn");
+                    } else {
+                        lody_telemetry::tracing::error!(
+                            workspace_id = %self.opts.workspace_id.0,
+                            session_id = %self.opts.session_id.0,
+                            turn_id = %old_turn_id,
+                            "actor.steer_replace history flush failed; leaving replaced turn unsettled"
+                        );
+                    }
                 }
 
                 self.process_event_loop(KernelEvent::SteerVerdictReceived {
@@ -998,7 +1087,10 @@ impl SessionActor {
             }
         }
 
-        if !matches!(self.state.phase, SessionPhase::Idle { .. }) || self.has_dirty_turn() {
+        if !matches!(self.state.phase, SessionPhase::Idle { .. }) {
+            return;
+        }
+        if self.has_dirty_turn() && !self.flush_active_turn() {
             return;
         }
         if self
@@ -1034,11 +1126,7 @@ impl SessionActor {
         };
         {
             let mut guard = self.active_turn.lock();
-            *guard = Some(BufferedPortTurn {
-                record: claimed_record.clone(),
-                dirty: false,
-                unflushed_bytes: 0,
-            });
+            *guard = Some(BufferedPortTurn::new(claimed_record.clone()));
         }
 
         let became_durable = match self.deps.history.is_user_turn_durable(
@@ -1371,7 +1459,7 @@ impl SessionActor {
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ShutdownRequested)
                     .await;
-                self.flush_active_turn();
+                let _flushed = self.flush_active_turn_bounded("shutdown").await;
                 self.cleanup_resources().await;
                 for (r, outcome) in self.pending_cancel_replies.drain(..) {
                     r.send(Ok(outcome))
@@ -1601,13 +1689,23 @@ impl SessionActor {
             assistant_blocks: Vec::new(),
             outcome: None,
         };
+        if self.has_dirty_turn() && !self.flush_active_turn() {
+            if let Some(unsaved) = self.history_sink.unsaved_turn_summary() {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %self.opts.workspace_id.0,
+                    session_id = %self.opts.session_id.0,
+                    previous_turn_id = %unsaved.turn_id.0,
+                    next_turn_id = %invocation.turn_id,
+                    unflushed_bytes = unsaved.unflushed_bytes,
+                    error = unsaved.last_error.as_deref().unwrap_or("unknown"),
+                    "actor.admit_turn_record replacing active turn while previous turn remains unsaved and unsettled"
+                );
+            }
+            self.pending_settlement_turn_id = None;
+        }
         {
             let mut guard = self.active_turn.lock();
-            *guard = Some(BufferedPortTurn {
-                record: rec.clone(),
-                dirty: false,
-                unflushed_bytes: 0,
-            });
+            *guard = Some(BufferedPortTurn::new(rec.clone()));
         }
         let persisted = match self.deps.history.upsert_turn_record(
             &self.opts.workspace_id,
@@ -2037,6 +2135,7 @@ impl SessionActor {
             }
             KernelAction::FinalizeTurn { turn_id, .. } => {
                 if self.flush_active_turn() {
+                    self.pending_settlement_turn_id = None;
                     self.deps
                         .inbox
                         .update_submission_stage(
@@ -2046,6 +2145,20 @@ impl SessionActor {
                             SubmissionStage::Settled,
                         )
                         .log_warn_if_err("actor.mark_settled");
+                } else {
+                    self.pending_settlement_turn_id = Some(turn_id.clone());
+                    let unsaved = self.history_sink.unsaved_turn_summary();
+                    lody_telemetry::tracing::error!(
+                        workspace_id = %self.opts.workspace_id.0,
+                        session_id = %self.opts.session_id.0,
+                        turn_id = %turn_id,
+                        unflushed_bytes = unsaved.as_ref().map_or(0, |u| u.unflushed_bytes),
+                        error = unsaved
+                            .as_ref()
+                            .and_then(|u| u.last_error.as_deref())
+                            .unwrap_or("unknown"),
+                        "actor.finalize_turn history flush failed; deferring inbox settlement and preserving dirty buffer"
+                    );
                 }
                 if let Some(wake) = &self.opts.supervisor_wake {
                     wake.notify_one();

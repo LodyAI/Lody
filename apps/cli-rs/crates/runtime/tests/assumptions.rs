@@ -1762,6 +1762,154 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
     release_tx.send_replace(true);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wildcard_archive_and_turn_diff_resolve_real_non_local_workspace_and_reject_missing_session()
+ {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_wild_resolve".to_string());
+    let ws_nonlocal = WorkspaceId("ws_nonlocal_diff_arch".to_string());
+    let sid = SessionId("sess_nonlocal_diff_arch".to_string());
+    let tid = TurnId("turn_diff_1".to_string());
+
+    let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    let engine = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
+    let history = Arc::new(lody_engine::RoostHistoryStore::new(Arc::clone(&hub)));
+    let diff_store = Arc::new(lody_worktree::LocalTurnDiffStore::new(temp.path()));
+    let inbox = Arc::new(MemoryInbox::default());
+    let projects = Arc::new(lody_engine::FlockProjectStore::local(Arc::clone(&hub)));
+    let schedule_repo = Arc::new(lody_engine::EngineScheduleRepo::new(Arc::clone(&hub)));
+
+    let clock = Arc::new(SystemClock::new());
+    // Seed a turn diff in ws_nonlocal via a real workdir file modification.
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("hello.txt"), "hello world\n").expect("write hello.txt");
+    diff_store
+        .capture_turn_snapshot(
+            &ws_nonlocal,
+            &sid,
+            &tid,
+            &repo_dir,
+            &DiffCaptureScope::UncommittedOnly,
+            lody_ports::ClockPort::now_epoch_ms(clock.as_ref()).as_i64(),
+        )
+        .expect("capture turn diff");
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: repo_dir,
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::StorageOnly,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: projects as Arc<dyn ProjectStorePort>,
+            schedule_repo: schedule_repo as Arc<dyn ScheduleRepoPort>,
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::clone(&diff_store) as Arc<dyn DiffStorePort>,
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_dir(temp.path().to_path_buf())
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn lody_ports::DataPlaneSyncPort>);
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    // Wildcard GetTurnDiff resolves diff stored under ws_nonlocal.
+    let AppResponse::TurnDiff { diff } = runtime
+        .query_async(
+            &caller,
+            AppQuery::GetTurnDiff {
+                workspace_id: WorkspaceId("*".to_string()),
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+            },
+        )
+        .await
+        .expect("wildcard GetTurnDiff")
+    else {
+        panic!("expected TurnDiff response");
+    };
+    let summary = diff.expect("turn diff summary for non-local workspace");
+    assert_eq!(summary.files.len(), 1);
+    assert_eq!(summary.files[0].relative_path, "hello.txt");
+
+    // Seed session in ws_nonlocal history/meta, then archive with wildcard workspace.
+    history
+        .upsert_turn_record(
+            &ws_nonlocal,
+            &sid,
+            &HistoryTurnRecord {
+                turn_id: tid,
+                author_user_id: None,
+                user_prompt: "hi".to_string(),
+                assistant_blocks: Vec::new(),
+                outcome: Some(TurnTerminalOutcome::Finished),
+            },
+        )
+        .expect("upsert turn");
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: WorkspaceId("*".to_string()),
+                session_id: sid.clone(),
+            },
+        )
+        .await
+        .expect("wildcard ArchiveSession resolves ws_nonlocal");
+
+    let meta =
+        lody_ports::DataPlaneSyncPort::read_session_meta_entry(hub.as_ref(), &ws_nonlocal, &sid.0)
+            .expect("read ws_nonlocal meta")
+            .expect("ws_nonlocal meta exists");
+    assert!(meta.is_archived);
+    assert!(
+        !temp
+            .path()
+            .join("loro")
+            .join("namespaces")
+            .join("ns_2a.sqlite3")
+            .exists(),
+        "wildcard namespace DB must never exist"
+    );
+
+    let missing_err = runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: WorkspaceId("*".to_string()),
+                session_id: SessionId("missing-sid".to_string()),
+            },
+        )
+        .await
+        .expect_err("missing session archive must fail");
+    assert_eq!(missing_err.code(), lody_ports::ErrorCode::SessionNotFound);
+
+    runtime.shutdown().await;
+}
+
 #[path = "assumptions/e2ee_sorbet.rs"]
 mod e2ee_sorbet;
 #[path = "assumptions/inv_fix_2.rs"]

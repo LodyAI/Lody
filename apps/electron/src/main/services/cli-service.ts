@@ -149,6 +149,9 @@ const RUST_CLI_CRASH_WINDOW_MS = 60_000
 const RUST_CLI_CRASH_THRESHOLD = 3
 const RUST_CLI_STABILITY_WINDOW_MS = 15_000
 const RUST_CLI_CRASH_GUARD_RESET_ENV = 'LODY_RUST_CLI_CRASH_GUARD_RESET'
+const RUST_CLI_STRICT_ENV = 'LODY_RUST_CLI_STRICT'
+const CLI_NO_FALLBACK_ENV = 'LODY_CLI_NO_FALLBACK'
+const RUST_CLI_MANAGED_EOF_FLAG = '--exit-on-stdin-eof'
 const SHARED_SQLITE_ROOT_FILES = ['schedules.sqlite', 'pr-poller-state.sqlite3'] as const
 const SQLITE_SIDECAR_SUFFIXES = ['-wal', '-shm'] as const
 const consumedEnvResetGuardPaths = new Set<string>()
@@ -218,6 +221,7 @@ type ActiveRustRun = {
   binaryFingerprint: string | null
   startedAtMs: number
   confirmedHealthy: boolean
+  verifiedPid: number | null
   stabilityTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -281,7 +285,12 @@ const CLI_STDERR_TRACE_MAX_CHARS = 8_000
  */
 function traceEmbeddedCliProcess(
   handle: LaunchHandle,
-  meta: { subcommand: string; argCount: number; maxOldSpaceMiB?: number }
+  meta: {
+    subcommand: string
+    argCount: number
+    maxOldSpaceMiB?: number
+    runtime?: BundledCliLaunchTarget['kind']
+  }
 ): LaunchHandle {
   const log = getDesktopLog()
   const { child } = handle
@@ -289,7 +298,7 @@ function traceEmbeddedCliProcess(
   const spawnedAtMs = Date.now()
   log.info(
     'cli',
-    `spawned embedded CLI pid=${pid} subcommand=${meta.subcommand} argCount=${meta.argCount}${
+    `spawned embedded CLI pid=${pid} runtime=${meta.runtime ?? 'unknown'} subcommand=${meta.subcommand} argCount=${meta.argCount}${
       meta.maxOldSpaceMiB ? ` maxOldSpaceMiB=${meta.maxOldSpaceMiB}` : ''
     }`
   )
@@ -333,6 +342,7 @@ type CliRunOptions = {
     instanceId: string
     token: string
   }
+  shutdownStrategy?: 'node-ipc' | 'stdin-eof'
   onSpawn?: (child: ChildProcess) => void
   onClose?: (payload: {
     child: ChildProcess
@@ -372,28 +382,34 @@ function resolveLocalProjectControlTimeoutMs(type: LocalProjectControlRequest['t
   return LOCAL_PROJECT_CONTROL_TIMEOUT_MS
 }
 
-/**
- * Determines whether the embedded CLI launcher may select the bundled Rust CLI
- * binary instead of the Node CLI (`index.js`).
- *
- * Defaults to `false` so Stable and production launches keep using the Node CLI
- * even when a Rust binary exists on disk. Only explicit `LODY_CLI_RUNTIME=rust`
- * enables Rust (`LODY_CLI_RUNTIME=node` forces Node fallback). Once merged with
- * `main`'s `app-server-cutover-switch`, channel/setting policy can plug into
- * this gate while keeping `LODY_CLI_RUNTIME=node` as a hard override.
- */
+function isTruthyEnvFlag(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase()
+  return normalized === '1' || normalized === 'true' || normalized === 'yes'
+}
+
 export function isRustCliRuntimeEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const runtime = env.LODY_CLI_RUNTIME?.trim().toLowerCase()
   if (runtime === 'node') {
     return false
   }
-  return runtime === 'rust'
+  return runtime === 'rust' || runtime === 'rust-strict' || runtime === 'rust-only'
 }
 
-/**
- * Resolves the bundled Rust CLI binary only when `isRustCliRuntimeEnabled`
- * explicitly enables Rust; otherwise returns `null` so launches stay on Node.
- */
+export function isStrictRustCliRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!isRustCliRuntimeEnabled(env)) {
+    return false
+  }
+  const runtime = env.LODY_CLI_RUNTIME?.trim().toLowerCase()
+  return (
+    runtime === 'rust-strict' ||
+    runtime === 'rust-only' ||
+    isTruthyEnvFlag(env[RUST_CLI_STRICT_ENV]) ||
+    isTruthyEnvFlag(env[CLI_NO_FALLBACK_ENV]) ||
+    isTruthyEnvFlag(env.LODY_E2E) ||
+    Boolean(env.LODY_RUST_CLI_BIN?.trim())
+  )
+}
+
 export function resolveBundledRustCliBinary(
   options: BundledCliResolutionOptions = {}
 ): string | null {
@@ -406,8 +422,8 @@ export function resolveBundledRustCliBinary(
   const appPath = options.appPath ?? app.getAppPath()
 
   const envOverride = env.LODY_RUST_CLI_BIN?.trim()
-  if (envOverride && existsSync(envOverride)) {
-    return envOverride
+  if (envOverride) {
+    return existsSync(envOverride) ? envOverride : null
   }
 
   if (resourcesPath) {
@@ -990,10 +1006,13 @@ export function recordRustCliHealthyRun(
 function resolveBundledCliTargetWithGuard(options: BundledCliResolutionOptions = {}): {
   target: BundledCliLaunchTarget | null
   guardFallbackReason?: string
+  strictRustError?: string
 } {
   const env = options.env ?? process.env
   let guardFallbackReason: string | undefined
   if (isRustCliRuntimeEnabled(env)) {
+    const strictRust = isStrictRustCliRuntime(env)
+    const envOverride = env.LODY_RUST_CLI_BIN?.trim()
     const rustBin = resolveBundledRustCliBinary(options)
     if (rustBin) {
       const decision = evaluateRustCliCrashGuard({
@@ -1005,7 +1024,20 @@ function resolveBundledCliTargetWithGuard(options: BundledCliResolutionOptions =
       if (decision.allowed) {
         return { target: { kind: 'rust', binaryPath: rustBin } }
       }
+      if (strictRust) {
+        return {
+          target: null,
+          strictRustError: `${decision.reason} (Node CLI fallback disabled in strict Rust CLI mode)`
+        }
+      }
       guardFallbackReason = decision.reason
+    } else if (strictRust) {
+      return {
+        target: null,
+        strictRustError: envOverride
+          ? `Configured LODY_RUST_CLI_BIN does not exist: ${envOverride} (Node CLI fallback disabled)`
+          : `Bundled Rust CLI binary (${BUNDLED_RUST_CLI_BINARY}) not found (Node CLI fallback disabled in strict Rust CLI mode)`
+      }
     }
   }
   const nodeEntry = resolveBundledCliEntry(options)
@@ -1341,6 +1373,7 @@ export class CliService {
   private lastTracedSupervisorState = ''
   private preCutoverBackupAttempted = false
   private activeRustRun: ActiveRustRun | null = null
+  private lastLaunchTarget: BundledCliLaunchTarget | null = null
   private lastLoggedGuardFallbackReason: string | null = null
   private readonly cliProbeTrace = createCliProbeTrace({
     getLog: getDesktopLog,
@@ -1396,12 +1429,21 @@ export class CliService {
         await isLocalCliWorkerAlive({ timeoutMs, platform: mainPlatformKind }),
       startupProbeIntervalMs: 75,
       decideExit: (result) => {
-        this.handleActiveRustRunExit(result)
+        const guardState = this.handleActiveRustRunExit(result)
+        if (isStrictRustCliRuntime(process.env) && guardState?.trippedAtMs !== null && guardState) {
+          return traceEmbeddedCliExitDecision(result, {
+            action: 'fatal' as const,
+            message: `${guardState.reason ?? 'Rust CLI crashed repeatedly'} (Node CLI fallback disabled in strict Rust CLI mode)`
+          })
+        }
         return traceEmbeddedCliExitDecision(result, decideEmbeddedCliExit(result))
       },
       processOptions: CLI_PROCESS_OPTIONS,
       existingRuntimePolicy:
-        desktopInstallationProfile.releaseChannel === 'nightly' ? 'reject' : 'attach',
+        desktopInstallationProfile.releaseChannel === 'nightly' ||
+        isStrictRustCliRuntime(process.env)
+          ? 'reject'
+          : 'attach',
       ownership: this.executionHost?.ownership ?? {
         acquire: async (signal) => {
           const result = await acquireLocalCliHostLease({
@@ -1569,6 +1611,14 @@ export class CliService {
 
   getCliState(): ElectronCliState {
     return this.cliState
+  }
+
+  getActiveLaunchTarget(): BundledCliLaunchTarget | null {
+    return this.lastLaunchTarget
+  }
+
+  isActiveRustRunHealthConfirmed(): boolean {
+    return this.activeRustRun?.confirmedHealthy === true
   }
 
   attachCliStateSender(sender: WebContents | undefined): void {
@@ -1857,6 +1907,9 @@ export class CliService {
     }
     this.clearMachineIdCache()
     for (const child of this.trackedCliChildren.keys()) {
+      try {
+        child.stdin?.destroy()
+      } catch {}
       signalCliTreeOnExit(child)
     }
     this.trackedCliChildren.clear()
@@ -2038,29 +2091,54 @@ export class CliService {
       })
     })
 
+    const shutdownStrategy =
+      options?.shutdownStrategy ?? (options?.supervisorControl ? 'node-ipc' : undefined)
+
     return {
       child,
       result,
       processGroup: EMBEDDED_CLI_PROCESS_GROUP,
-      ...(options?.supervisorControl
+      ...(shutdownStrategy === 'stdin-eof'
         ? {
             requestShutdown: async () => {
-              if (!child.connected) {
-                throw new Error('CLI supervisor IPC channel is not connected')
+              const stdin = child.stdin
+              if (!stdin || stdin.destroyed || stdin.writableEnded) {
+                throw new Error('CLI managed stdin channel is unavailable')
               }
               await new Promise<void>((resolve, reject) => {
-                child.send(
-                  {
-                    type: 'lody/supervisor-shutdown',
-                    instanceId: options.supervisorControl?.instanceId,
-                    token: options.supervisorControl?.token
-                  },
-                  (error) => (error ? reject(error) : resolve())
-                )
+                let settled = false
+                const finish = (error?: Error | null) => {
+                  if (settled) return
+                  settled = true
+                  stdin.off('error', onError)
+                  if (error) reject(error)
+                  else resolve()
+                }
+                const onError = (error: Error) => finish(error)
+                stdin.once('error', onError)
+                stdin.end(() => finish())
               })
             }
           }
-        : {})
+        : shutdownStrategy === 'node-ipc' && options?.supervisorControl
+          ? {
+              requestShutdown: async () => {
+                if (!child.connected) {
+                  throw new Error('CLI supervisor IPC channel is not connected')
+                }
+                await new Promise<void>((resolve, reject) => {
+                  child.send(
+                    {
+                      type: 'lody/supervisor-shutdown',
+                      instanceId: options.supervisorControl?.instanceId,
+                      token: options.supervisorControl?.token
+                    },
+                    (error) => (error ? reject(error) : resolve())
+                  )
+                })
+              }
+            }
+          : {})
     }
   }
 
@@ -2094,27 +2172,35 @@ export class CliService {
   private observeRuntimeHealthForRustGuard(runtime: CliRuntimeState): void {
     const run = this.activeRustRun
     if (!run || run.confirmedHealthy) return
+    if (run.child.pid !== undefined && runtime.pid !== run.child.pid) {
+      getDesktopLog().warn(
+        'cli-crash-guard',
+        `probe observed pid=${runtime.pid} while active Rust CLI pid=${run.child.pid}; waiting for target process`
+      )
+      return
+    }
     if (
       runtime.pid === run.child.pid &&
       (runtime.phase === 'running' || runtime.startupStage === 'ready')
     ) {
+      run.verifiedPid = runtime.pid
       this.confirmActiveRustRunHealthy(run)
     }
   }
 
-  private handleActiveRustRunExit(result: CliRunResult): void {
+  private handleActiveRustRunExit(result: CliRunResult): RustCliCrashGuardState | null {
     const run = this.activeRustRun
-    if (!run) return
+    if (!run) return null
     this.clearActiveRustRun()
     if (
       result.code === CLI_EXIT_CODE_AUTH_FAILURE ||
       result.code === CLI_EXIT_CODE_RETRYABLE_STARTUP
     ) {
-      return
+      return null
     }
     const uptimeMs = Math.max(0, this.now() - run.startedAtMs)
     if (uptimeMs >= RUST_CLI_STABILITY_WINDOW_MS) {
-      return
+      return null
     }
     const reason =
       result.signal !== undefined && result.signal !== null
@@ -2133,6 +2219,7 @@ export class CliService {
     if (state.trippedAtMs !== null && state.reason) {
       this.recordCliMeta(`[electron] ${state.reason}\n`)
     }
+    return state
   }
 
   private async prepareBundledCli(
@@ -2140,10 +2227,15 @@ export class CliService {
     options?: CliRunOptions
   ): Promise<PreparedLaunch> {
     throwIfAborted(options?.signal)
-    const { target, guardFallbackReason } = resolveBundledCliTargetWithGuard({
+    const { target, guardFallbackReason, strictRustError } = resolveBundledCliTargetWithGuard({
       dataDir: this.dataDir,
       now: this.now
     })
+    if (strictRustError) {
+      getDesktopLog().error('cli-crash-guard', strictRustError)
+      this.recordCliMeta(`[electron] ${strictRustError}\n`)
+      throw new Error(strictRustError)
+    }
     if (
       guardFallbackReason &&
       args[0] === 'start' &&
@@ -2160,6 +2252,7 @@ export class CliService {
           : `Bundled CLI not found (${BUNDLED_CLI_ENTRY_FILE}). Build the CLI with \`pnpm --dir apps/cli run build\`, then sync it with \`pnpm --dir apps/electron run sync:cli\`.`
       )
     }
+    this.lastLaunchTarget = target
 
     const shellEnvPromise =
       options?.preResolvedShellEnv !== undefined
@@ -2191,6 +2284,11 @@ export class CliService {
 
     if (target.kind === 'rust') {
       const isDaemonStart = args[0] === 'start'
+      const isManagedDaemonStart = isDaemonStart && Boolean(options?.supervisorControl)
+      const launchArgs =
+        isManagedDaemonStart && !args.includes(RUST_CLI_MANAGED_EOF_FLAG)
+          ? [...args, RUST_CLI_MANAGED_EOF_FLAG]
+          : args
       if (isDaemonStart && !this.preCutoverBackupAttempted) {
         this.preCutoverBackupAttempted = true
         backupSqliteBeforeRustCutover({
@@ -2208,7 +2306,7 @@ export class CliService {
             return traceEmbeddedCliProcess(
               this.spawnCli(
                 target.binaryPath,
-                args,
+                launchArgs,
                 {
                   env,
                   windowsHide: true,
@@ -2217,8 +2315,9 @@ export class CliService {
                 options
               ),
               {
+                runtime: 'rust',
                 subcommand: args[0] ?? '(none)',
-                argCount: args.length
+                argCount: launchArgs.length
               }
             )
           }
@@ -2227,6 +2326,7 @@ export class CliService {
           let activeRun: ActiveRustRun | null = null
           const wrappedOptions: CliRunOptions = {
             ...options,
+            shutdownStrategy: isManagedDaemonStart ? 'stdin-eof' : undefined,
             onClose: (payload) => {
               if (activeRun?.stabilityTimer) {
                 clearTimeout(activeRun.stabilityTimer)
@@ -2239,11 +2339,11 @@ export class CliService {
           try {
             handle = this.spawnCli(
               target.binaryPath,
-              args,
+              launchArgs,
               {
                 env,
                 windowsHide: true,
-                stdio: ['ignore', 'pipe', 'pipe']
+                stdio: isManagedDaemonStart ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe']
               },
               wrappedOptions
             )
@@ -2265,10 +2365,17 @@ export class CliService {
             binaryFingerprint,
             startedAtMs: this.now(),
             confirmedHealthy: false,
+            verifiedPid: null,
             stabilityTimer: null
           }
           const stabilityTimer = setTimeout(() => {
-            if (activeRun) this.confirmActiveRustRunHealthy(activeRun)
+            if (
+              activeRun &&
+              activeRun.child.exitCode == null &&
+              activeRun.child.signalCode == null
+            ) {
+              this.confirmActiveRustRunHealthy(activeRun)
+            }
           }, RUST_CLI_STABILITY_WINDOW_MS)
           stabilityTimer.unref?.()
           activeRun.stabilityTimer = stabilityTimer
@@ -2294,8 +2401,9 @@ export class CliService {
           }
 
           return traceEmbeddedCliProcess(handle, {
+            runtime: 'rust',
             subcommand: args[0] ?? '(none)',
-            argCount: args.length
+            argCount: launchArgs.length
           })
         }
       }
@@ -2318,10 +2426,14 @@ export class CliService {
               windowsHide: true,
               ...(options?.supervisorControl ? { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] } : {})
             },
-            options
+            {
+              ...options,
+              shutdownStrategy: options?.supervisorControl ? 'node-ipc' : undefined
+            }
           ),
           // Only the subcommand: renderer-supplied arguments may carry credentials.
           {
+            runtime: 'node',
             subcommand: args[0] ?? '(none)',
             argCount: args.length,
             maxOldSpaceMiB: options?.maxOldSpaceMiB

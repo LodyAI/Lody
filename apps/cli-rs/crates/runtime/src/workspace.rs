@@ -18,7 +18,7 @@ use lody_ports::{
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
@@ -946,6 +946,13 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) {
+        if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" {
+            lody_telemetry::tracing::warn!(
+                session_id = %session_id.0,
+                "refused to record archive tombstone for wildcard or empty workspace_id"
+            );
+            return;
+        }
         crate::ignore_unwired(
             self.deps
                 .inbox
@@ -1002,6 +1009,153 @@ impl DaemonRuntime {
         self.archived_sessions
             .write()
             .insert((workspace_id.clone(), session_id.clone()), dp_confirmed);
+    }
+
+    pub(crate) fn resolve_session_workspace_id_fast(
+        &self,
+        session_id: &SessionId,
+    ) -> PortResult<Option<WorkspaceId>> {
+        if session_id.0.trim().is_empty() {
+            return Ok(None);
+        }
+        {
+            let guard = self.workspaces.read();
+            if let Some((ws_id, handle)) = guard.find_session_by_id(session_id)
+                && !handle.is_closed()
+                && !ws_id.0.trim().is_empty()
+                && ws_id.0 != "*"
+            {
+                return Ok(Some(ws_id));
+            }
+        }
+        if let Some(runner) = &self.loro_runner
+            && let Some(ws_id) = runner.find_session_workspace(&session_id.0)
+        {
+            return Ok(Some(ws_id));
+        }
+        if let Some(ws_id) = self.deps.inbox.find_session_workspace(session_id)?
+            && !ws_id.0.trim().is_empty()
+            && ws_id.0 != "*"
+        {
+            return Ok(Some(ws_id));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn resolve_session_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> PortResult<Option<WorkspaceId>> {
+        if let Some(ws) = self.resolve_session_workspace_id_fast(session_id)? {
+            return Ok(Some(ws));
+        }
+        if session_id.0.trim().is_empty() {
+            return Ok(None);
+        }
+        if let Some(ws) = self
+            .archived_sessions
+            .read()
+            .keys()
+            .find(|(ws, sid)| sid == session_id && !ws.0.trim().is_empty() && ws.0 != "*")
+            .map(|(ws, _)| ws.clone())
+        {
+            return Ok(Some(ws));
+        }
+
+        let mut seen = BTreeSet::new();
+        let mut candidates = Vec::new();
+        let mut push_candidate = |ws: WorkspaceId| {
+            let trimmed = ws.0.trim();
+            if !trimmed.is_empty() && trimmed != "*" && seen.insert(trimmed.to_string()) {
+                candidates.push(WorkspaceId(trimmed.to_string()));
+            }
+        };
+
+        let closed_actor_ws = {
+            let guard = self.workspaces.read();
+            let found = guard
+                .find_session_by_id(session_id)
+                .map(|(ws, _)| ws)
+                .filter(|ws| !ws.0.trim().is_empty() && ws.0 != "*");
+            for view in guard.list_views() {
+                push_candidate(view.workspace_id);
+            }
+            found
+        };
+        if let Some(runner) = &self.loro_runner {
+            for ws in runner.known_workspace_ids() {
+                push_candidate(WorkspaceId(ws));
+            }
+        }
+        let dp = self.data_plane.clone();
+        if let Some(dp) = &dp {
+            for ws in dp.list_known_workspace_ids() {
+                push_candidate(ws);
+            }
+        } else if let Some(dir) = self.project_catalog_data_dir.as_deref()
+            && let Ok(raw) = std::fs::read_to_string(dir.join("workspace-catalog.json"))
+            && let Ok(catalog) = serde_json::from_str::<Value>(&raw)
+        {
+            if let Some(active) = catalog.get("activeWorkspaceId").and_then(Value::as_str) {
+                push_candidate(WorkspaceId(active.to_string()));
+            }
+            if let Some(rows) = catalog.get("workspaces").and_then(Value::as_array) {
+                for row in rows {
+                    let is_active = row
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .is_none_or(|state| state == "active");
+                    if is_active && let Some(id) = row.get("workspaceId").and_then(Value::as_str) {
+                        push_candidate(WorkspaceId(id.to_string()));
+                    }
+                }
+            }
+        }
+        push_candidate(WorkspaceId("local".to_string()));
+
+        for ws in candidates {
+            if let Some(dp) = &dp {
+                match dp.read_session_meta_fields_map(&ws, &session_id.0) {
+                    Ok(Some(_)) => return Ok(Some(ws)),
+                    Ok(None) => {}
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {}
+                    Err(err) => return Err(err),
+                }
+            } else if self.deps.engine.is_connected() {
+                match self.deps.engine.read_session_meta(&ws, session_id) {
+                    Ok(Some(_)) => return Ok(Some(ws)),
+                    Ok(None) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind,
+                            PortErrorKind::Forbidden | PortErrorKind::Unavailable
+                        ) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            match self.deps.history.read_session_turns(&ws, session_id) {
+                Ok(turns) if !turns.is_empty() => return Ok(Some(ws)),
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.kind,
+                        PortErrorKind::Forbidden | PortErrorKind::Unavailable
+                    ) => {}
+                Err(err) => return Err(err),
+            }
+
+            if let Some(dp) = &dp {
+                match dp.read_session_doc_snapshot_fields(&ws, &session_id.0) {
+                    Ok(Some(_)) => return Ok(Some(ws)),
+                    Ok(None) => {}
+                    Err(err) if err.kind == PortErrorKind::Forbidden => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        Ok(closed_actor_ws)
     }
 
     pub(crate) async fn resolve_session_dispatch_requester(

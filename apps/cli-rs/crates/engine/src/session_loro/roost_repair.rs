@@ -22,7 +22,7 @@ pub(super) fn build_primary_inplace_edit_ops(
     }
 }
 
-fn read_room_event_cursor(
+pub(super) fn read_room_event_cursor(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     room: &RoomKey,

@@ -9,6 +9,7 @@ pub mod keys {
     pub const USERPROFILE: &str = "USERPROFILE";
     pub const USER: &str = "USER";
     pub const USERNAME: &str = "USERNAME";
+    pub const XDG_RUNTIME_DIR: &str = "XDG_RUNTIME_DIR";
     pub const XDG_STATE_HOME: &str = "XDG_STATE_HOME";
     pub const LOCALAPPDATA: &str = "LOCALAPPDATA";
     pub const SHELL: &str = "SHELL";
@@ -162,6 +163,25 @@ impl InstallationPlatform {
             Self::Cloud => ".lody",
         }
     }
+}
+
+/// Reads `XDG_RUNTIME_DIR` from the process environment if set and non-empty.
+pub fn xdg_runtime_dir() -> Option<PathBuf> {
+    std::env::var(keys::XDG_RUNTIME_DIR)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Reads the user home directory (`HOME` or `USERPROFILE`) from the process environment.
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var(keys::HOME)
+        .or_else(|_| std::env::var(keys::USERPROFILE))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

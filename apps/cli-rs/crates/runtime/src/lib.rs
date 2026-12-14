@@ -80,10 +80,10 @@ use automation_runner::{
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, AttachedWorkspaceView, CapabilitySet, CustomCommandSpec,
-    DaemonStatusView, HistoryTurnRecord, LocalProjectId, MachineId, McpHttpEndpointConfig,
-    PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch, SessionId,
-    SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
-    WorkspaceSecurityMode, enforce_query_policy,
+    DaemonStatusView, ErrorCode, HistoryTurnRecord, LocalProjectId, MachineId,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch,
+    SessionId, SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId, VerifiedPrincipal,
+    WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
 };
 use lody_kernel::SessionPhase;
 use lody_ports::{
@@ -105,6 +105,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
+pub use session_history_sink::UnsavedTurnSummary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -995,6 +996,28 @@ impl DaemonRuntime {
         caller: &VerifiedPrincipal,
         cmd: AppCommand,
     ) -> PortResult<AppResponse> {
+        let cmd = match cmd {
+            AppCommand::ArchiveSession {
+                workspace_id,
+                session_id,
+            } if !matches!(caller, VerifiedPrincipal::AgentSession { .. })
+                && (workspace_id.0.trim().is_empty() || workspace_id.0 == "*") =>
+            {
+                let resolved_ws =
+                    self.resolve_session_workspace_id(&session_id)?
+                        .ok_or_else(|| {
+                            PortError::with_code(
+                                ErrorCode::SessionNotFound,
+                                format!("session '{}' not found", session_id.0),
+                            )
+                        })?;
+                AppCommand::ArchiveSession {
+                    workspace_id: resolved_ws,
+                    session_id,
+                }
+            }
+            other => other,
+        };
         self.enforce_command_policy_for_workspace(caller, &cmd)?;
 
         match cmd {
@@ -2351,8 +2374,17 @@ impl DaemonRuntime {
                 workspace_id,
                 session_id,
             } => {
-                let turns = if workspace_id.0.is_empty() || workspace_id.0 == "*" {
-                    self.deps.history.read_turns_by_session_id(&session_id)?
+                let turns = if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" {
+                    if let Some(ws) = self.resolve_session_workspace_id_fast(&session_id)? {
+                        let fast_turns = self.deps.history.read_session_turns(&ws, &session_id)?;
+                        if !fast_turns.is_empty() {
+                            fast_turns
+                        } else {
+                            self.deps.history.read_turns_by_session_id(&session_id)?
+                        }
+                    } else {
+                        self.deps.history.read_turns_by_session_id(&session_id)?
+                    }
                 } else {
                     self.deps
                         .history
@@ -2365,12 +2397,30 @@ impl DaemonRuntime {
                 session_id,
                 turn_id,
             } => {
-                let diff = self.deps.diff_store.read_turn_diff(
-                    &workspace_id,
-                    &session_id,
-                    &turn_id,
-                    self.deps.clock.now_epoch_ms().as_i64(),
-                )?;
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                let diff = if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" {
+                    if let Some(resolved_ws) = self.resolve_session_workspace_id(&session_id)? {
+                        self.deps.diff_store.read_turn_diff(
+                            &resolved_ws,
+                            &session_id,
+                            &turn_id,
+                            now_ms,
+                        )?
+                    } else {
+                        self.deps.diff_store.read_turn_diff_by_session_id(
+                            &session_id,
+                            &turn_id,
+                            now_ms,
+                        )?
+                    }
+                } else {
+                    self.deps.diff_store.read_turn_diff(
+                        &workspace_id,
+                        &session_id,
+                        &turn_id,
+                        now_ms,
+                    )?
+                };
                 Ok(AppResponse::TurnDiff { diff })
             }
             AppQuery::ScanProjectFiles { root_path } => {
