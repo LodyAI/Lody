@@ -463,3 +463,97 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
     void rrStderr;
   }
 });
+
+test('09.2 fake-cloud supports direction=backward framed reads and immediate long-poll wakeup', async () => {
+  const { StreamsClient } = await import(
+    path.join(REPO_ROOT, 'apps/cli/node_modules/@loro-dev/streams-client/dist/index.js')
+  );
+  const fakeCloud = await startFakeCloudServer({
+    workspaceId: 'ws-fc-reg',
+    userId: 'u-fc-reg',
+    cliToken: 'tok-fc-reg',
+  });
+  try {
+    const streamId = 'ws-fc-reg:roost:sess-1';
+    const streamUrlEncoded = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(streamId)}`;
+    const streamUrlRawColon = `${fakeCloud.baseUrl}/ds/lody/${streamId}`;
+
+    const putRes = await fetch(streamUrlEncoded, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/octet-stream' },
+    });
+    assert.ok(putRes.ok);
+
+    const payloads = ['first-record', 'second-record', 'third-record'];
+    for (const text of payloads) {
+      const postRes = await fetch(streamUrlEncoded, {
+        method: 'POST',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: Buffer.from(text, 'utf8'),
+      });
+      assert.equal(postRes.status, 204);
+    }
+
+    const client = new StreamsClient({
+      url: streamUrlEncoded,
+      headers: () => ({ authorization: 'Bearer tok-fc-reg' }),
+    });
+    const page1 = await client.readBackward({ limitBytes: 18 });
+    assert.equal(page1.ok, true, JSON.stringify(page1));
+    assert.equal(page1.result.frames.length, 1);
+    assert.equal(Buffer.from(page1.result.frames[0].data).toString('utf8'), 'third-record');
+    assert.equal(page1.result.atStart, false);
+
+    const page2 = await client.readBackward({ before: page1.result.prevOffset, limitBytes: 64 });
+    assert.equal(page2.ok, true, JSON.stringify(page2));
+    assert.deepEqual(
+      page2.result.frames.map((f: any) => Buffer.from(f.data).toString('utf8')),
+      ['first-record', 'second-record']
+    );
+    assert.equal(page2.result.atStart, true);
+
+    const rpcStreamEncoded = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent('ws-fc-reg:rpc:req:m1')}`;
+    const rpcStreamRawColon = `${fakeCloud.baseUrl}/ds/lody/ws-fc-reg:rpc:req:m1`;
+    const headRes = await fetch(rpcStreamEncoded, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+
+    const t0 = performance.now();
+    const pollPromise = fetch(`${rpcStreamEncoded}?offset=-1&live=long-poll`);
+    await sleep(40);
+    const putAfterHead = await fetch(rpcStreamRawColon, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([{ id: 'rpc-1' }]),
+    });
+    assert.equal(putAfterHead.status, 200);
+    const pollRes = await pollPromise;
+    assert.equal(pollRes.status, 200);
+    assert.equal(await pollRes.text(), JSON.stringify([{ id: 'rpc-1' }]));
+    assert.ok(
+      performance.now() - t0 < 2_000,
+      `long-poll wakeup took ${Math.round(performance.now() - t0)}ms`
+    );
+
+    const nextOffset = pollRes.headers.get('stream-next-offset');
+    assert.ok(nextOffset);
+    const t1 = performance.now();
+    const poll2Promise = fetch(`${rpcStreamRawColon}?offset=${nextOffset}&live=long-poll`);
+    await sleep(40);
+    const postAppend = await fetch(rpcStreamEncoded, {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: Buffer.from('wake-post', 'utf8'),
+    });
+    assert.equal(postAppend.status, 204);
+    const poll2Res = await poll2Promise;
+    assert.equal(poll2Res.status, 200);
+    assert.equal(await poll2Res.text(), 'wake-post');
+    assert.ok(
+      performance.now() - t1 < 2_000,
+      `second long-poll wakeup took ${Math.round(performance.now() - t1)}ms`
+    );
+    void streamUrlRawColon;
+  } finally {
+    await fakeCloud.close();
+  }
+});

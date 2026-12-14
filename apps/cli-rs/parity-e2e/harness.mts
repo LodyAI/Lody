@@ -1015,7 +1015,7 @@ export async function registerMockAcpV2(
     customAcp: { command: process.execPath, args },
   }));
 
-  const useRpc = options.mode === 'rpc' || daemon.target === 'node';
+  const useRpc = options.mode === 'rpc' && daemon.target === 'rust';
   if (useRpc) {
     for (const config of configs) {
       const saved = await daemon.machineRpc({
