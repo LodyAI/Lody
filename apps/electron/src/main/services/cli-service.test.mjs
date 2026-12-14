@@ -864,13 +864,12 @@ void test('crashes outside 60s sliding window do not trip guard, and healthy run
       readyChild.pid = 8888
       readyChild.exitCode = null
       readyChild.signalCode = null
-      readyChild.connected = true
+      readyChild.connected = false
       readyChild.stdout = new EventEmitter()
       readyChild.stderr = new EventEmitter()
       const finish = () => {
         if (readyChild.exitCode !== null) return
         readyChild.exitCode = 0
-        readyChild.connected = false
         readyChild.emit('exit', 0, null)
         readyChild.emit('close', 0, null)
         resolveReadyRun({
@@ -881,11 +880,18 @@ void test('crashes outside 60s sliding window do not trip guard, and healthy run
           stderr: ''
         })
       }
-      readyChild.send = (_msg, cb) => {
-        cb?.(null)
+      const stdin = new EventEmitter()
+      stdin.destroyed = false
+      stdin.writableEnded = false
+      stdin.end = (cb) => {
+        stdin.writableEnded = true
+        cb?.()
         queueMicrotask(finish)
-        return true
       }
+      stdin.destroy = () => {
+        stdin.destroyed = true
+      }
+      readyChild.stdin = stdin
       readyProbeEnabled = true
       return {
         child: readyChild,
@@ -1064,4 +1070,226 @@ void test('tripped crash guard persists across processes and auto-resets on bina
     },
     { kind: 'rust', binaryPath: fixture.rustPackagedBin }
   )
+})
+
+void test('strict/forced Rust runtime modes forbid silent fallback to Node when binary is missing or crash guard trips', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodePackagedEntry, '// packaged node cli\n')
+
+  const strictMissing = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust-strict' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+  assert.equal(
+    strictMissing.module.isRustCliRuntimeEnabled({ LODY_CLI_RUNTIME: 'rust-strict' }),
+    true
+  )
+  assert.equal(
+    strictMissing.module.isStrictRustCliRuntime({ LODY_CLI_RUNTIME: 'rust-strict' }),
+    true
+  )
+  assert.equal(
+    strictMissing.module.isStrictRustCliRuntime({ LODY_CLI_RUNTIME: 'rust', LODY_E2E: '1' }),
+    true
+  )
+  assert.equal(strictMissing.module.isStrictRustCliRuntime({ LODY_CLI_RUNTIME: 'rust' }), false)
+  assert.equal(
+    strictMissing.module.resolveBundledCliTarget({
+      env: { LODY_CLI_RUNTIME: 'rust-strict' },
+      resourcesPath: fixture.resourcesPath,
+      appPath: fixture.appPath,
+      dataDir: fixture.dataDir
+    }),
+    null
+  )
+  const missingService = new strictMissing.module.CliService({ dataDir: fixture.dataDir })
+  await assert.rejects(
+    missingService.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} }),
+    /Node CLI fallback disabled/
+  )
+  assert.equal(strictMissing.spawned.length, 0)
+
+  writeFixtureFile(fixture.rustPackagedBin, 'rust-packaged')
+  const badOverride = await loadCliServiceModule({
+    env: {
+      LODY_CLI_RUNTIME: 'rust',
+      LODY_RUST_CLI_BIN: join(fixture.root, 'missing-rust-bin')
+    },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+  assert.equal(
+    badOverride.module.resolveBundledRustCliBinary({
+      env: {
+        LODY_CLI_RUNTIME: 'rust',
+        LODY_RUST_CLI_BIN: join(fixture.root, 'missing-rust-bin')
+      },
+      resourcesPath: fixture.resourcesPath,
+      appPath: fixture.appPath
+    }),
+    null
+  )
+  const badOverrideService = new badOverride.module.CliService({ dataDir: fixture.dataDir })
+  await assert.rejects(
+    badOverrideService.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} }),
+    /Configured LODY_RUST_CLI_BIN does not exist/
+  )
+  assert.equal(badOverride.spawned.length, 0)
+
+  let nowMs = Date.UTC(2026, 11, 12, 4, 0, 0)
+  for (let i = 0; i < 3; i += 1) {
+    nowMs += 1_000
+    badOverride.module.recordRustCliCrashFailure({
+      binaryPath: fixture.rustPackagedBin,
+      dataDir: fixture.dataDir,
+      reason: `strict-crash-${i + 1}`,
+      now: () => nowMs
+    })
+  }
+  const strictTripped = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust', LODY_E2E: '1' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+  assert.equal(
+    strictTripped.module.resolveBundledCliTarget({
+      env: { LODY_CLI_RUNTIME: 'rust', LODY_E2E: '1' },
+      resourcesPath: fixture.resourcesPath,
+      appPath: fixture.appPath,
+      dataDir: fixture.dataDir
+    }),
+    null
+  )
+  const strictTrippedService = new strictTripped.module.CliService({ dataDir: fixture.dataDir })
+  await assert.rejects(
+    strictTrippedService.run(['start'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} }),
+    /Node CLI fallback disabled/
+  )
+  assert.equal(strictTripped.spawned.length, 0)
+})
+
+void test('managed Rust daemon launch passes --exit-on-stdin-eof with piped stdin and shuts down by closing stdin', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  writeFixtureFile(fixture.rustPackagedBin, 'rust-managed-v1')
+
+  const oneShot = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust-strict' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir
+  })
+  const oneShotService = new oneShot.module.CliService({ dataDir: fixture.dataDir })
+  await oneShotService.run(['--version'], { preResolvedShellEnv: {}, preResolvedProxyEnv: {} })
+  assert.deepEqual([...oneShot.spawned[0].args], ['--version'])
+  assert.equal(oneShot.spawned[0].options.stdio[0], 'ignore')
+
+  let stdinEnded = false
+  let managedChild = null
+  let resolveManagedRun = null
+  let spawnedManaged = false
+  let probePid = 7777
+  const managedEnv = await loadCliServiceModule({
+    env: { LODY_CLI_RUNTIME: 'rust-strict' },
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    probeRuntimeState: async () =>
+      spawnedManaged
+        ? {
+            schemaVersion: 1,
+            phase: 'running',
+            startupStage: 'ready',
+            pid: probePid,
+            updatedAtMs: Date.now(),
+            issues: []
+          }
+        : null,
+    startProcessLegacy: () => {
+      spawnedManaged = true
+      managedChild = new EventEmitter()
+      managedChild.pid = 9002
+      managedChild.exitCode = null
+      managedChild.signalCode = null
+      managedChild.connected = false
+      managedChild.stdout = new EventEmitter()
+      managedChild.stderr = new EventEmitter()
+      const finish = () => {
+        if (managedChild.exitCode !== null) return
+        managedChild.exitCode = 0
+        managedChild.emit('exit', 0, null)
+        managedChild.emit('close', 0, null)
+        resolveManagedRun({
+          code: 0,
+          signal: null,
+          terminationKind: 'exit',
+          stdout: '',
+          stderr: ''
+        })
+      }
+      const stdin = new EventEmitter()
+      stdin.destroyed = false
+      stdin.writableEnded = false
+      stdin.end = (cb) => {
+        stdinEnded = true
+        stdin.writableEnded = true
+        cb?.()
+        queueMicrotask(finish)
+      }
+      stdin.destroy = () => {
+        stdin.destroyed = true
+      }
+      managedChild.stdin = stdin
+      return {
+        child: managedChild,
+        result: new Promise((resolve) => {
+          resolveManagedRun = resolve
+        }),
+        terminate: async () => finish()
+      }
+    }
+  })
+
+  const managedService = new managedEnv.module.CliService({
+    dataDir: fixture.dataDir,
+    executionHost: {
+      instanceId: 'test-managed-rust-2',
+      ownership: {
+        acquire: async () => ({ status: 'acquired' }),
+        inspect: async () => null,
+        release: async () => {}
+      }
+    }
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'], now: Date.UTC(2026, 11, 12, 5, 0, 0) })
+  t.after(() => t.mock.timers.reset())
+
+  managedService.autoStart(undefined)
+  await waitUntil(() => managedEnv.spawned.length === 1, 'managed rust child spawned')
+  assert.equal(managedEnv.spawned[0].command, fixture.rustPackagedBin)
+  assert.deepEqual([...managedEnv.spawned[0].args], ['start', '--exit-on-stdin-eof'])
+  assert.deepEqual([...managedEnv.spawned[0].options.stdio], ['pipe', 'pipe', 'pipe'])
+  assert.deepEqual(
+    { ...managedService.getActiveLaunchTarget() },
+    { kind: 'rust', binaryPath: fixture.rustPackagedBin }
+  )
+
+  t.mock.timers.tick(75)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(managedService.isActiveRustRunHealthConfirmed(), false)
+
+  probePid = 9002
+  t.mock.timers.tick(75)
+  await waitUntil(
+    () => managedService.isActiveRustRunHealthConfirmed(),
+    'matching PID confirms Rust run healthy'
+  )
+
+  t.mock.timers.reset()
+  await managedService.shutdownForQuit(1_000)
+  assert.equal(stdinEnded, true, 'managed Rust shutdown must close parent stdin pipe')
 })

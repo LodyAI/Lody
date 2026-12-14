@@ -1,13 +1,15 @@
+use crate::socket_paths::{
+    MAX_UNIX_SOCKET_PATH_BYTES, ensure_private_dir_entry, path_byte_len,
+    resolve_private_short_socket_dir,
+};
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, PortError, PortErrorKind,
     PortResult, SessionId, TerminalEventSink, TerminalOutboundEvent, VerifiedPrincipal,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,7 +20,6 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const MAX_TERMINAL_LINE_BUFFER_BYTES: usize = 1024 * 1024;
-const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 
 static NEXT_TERMINAL_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -89,25 +90,52 @@ struct ConnectionReplayState {
     replay_buffers: HashMap<String, Vec<Value>>,
 }
 
-pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Result<PathBuf> {
+/// Resolves the terminal UDS path using explicit private fallback roots.
+///
+/// Precedence (S1-compliant; never uses a shared world-writable `/tmp`):
+/// 1. `<data_dir>/run/<namespace>-terminal.sock` when <= 103 bytes
+/// 2. `<data_dir>/run/t.sock` when <= 103 bytes
+/// 3. User-private `0700` short directory via `runtime_dir`, private `temp_dir`,
+///    or `<home_dir>/.lody-run`, failing closed if no private path fits.
+pub fn resolve_terminal_socket_path_with_roots(
+    data_dir: &Path,
+    namespace: &str,
+    runtime_dir: Option<&Path>,
+    temp_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> io::Result<PathBuf> {
     let run_dir = data_dir.join("run");
     #[cfg(unix)]
-    crate::ipc::ensure_private_dir_entry(&run_dir)?;
+    ensure_private_dir_entry(&run_dir)?;
     #[cfg(not(unix))]
     fs::create_dir_all(&run_dir)?;
+
     let primary = run_dir.join(format!("{namespace}-terminal.sock"));
-    if primary.to_string_lossy().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+    if path_byte_len(&primary) <= MAX_UNIX_SOCKET_PATH_BYTES {
         return Ok(primary);
     }
-    let mut hasher = DefaultHasher::new();
-    data_dir.hash(&mut hasher);
-    let h = hasher.finish();
-    let short_dir = std::env::temp_dir().join(format!("lody-{h:x}"));
-    #[cfg(unix)]
-    crate::ipc::ensure_private_dir_entry(&short_dir)?;
-    #[cfg(not(unix))]
-    fs::create_dir_all(&short_dir)?;
+
+    let short_in_run = run_dir.join("t.sock");
+    if path_byte_len(&short_in_run) <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return Ok(short_in_run);
+    }
+
+    let short_dir =
+        resolve_private_short_socket_dir(data_dir, "t.sock", runtime_dir, temp_dir, home_dir)?;
     Ok(short_dir.join("t.sock"))
+}
+
+pub fn resolve_terminal_socket_path(data_dir: &Path, namespace: &str) -> io::Result<PathBuf> {
+    let runtime_dir = lody_env::xdg_runtime_dir();
+    let temp_dir = std::env::temp_dir();
+    let home_dir = lody_env::home_dir();
+    resolve_terminal_socket_path_with_roots(
+        data_dir,
+        namespace,
+        runtime_dir.as_deref(),
+        Some(temp_dir.as_path()),
+        home_dir.as_deref(),
+    )
 }
 
 fn classify_terminal_error(err: &PortError) -> (&'static str, String) {
@@ -703,12 +731,32 @@ pub async fn start_local_terminal_server(
     service: Arc<dyn ApplicationService>,
     shutdown: CancellationToken,
 ) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
+    let home_dir = lody_env::home_dir();
+    start_local_terminal_server_in_home(data_dir, home_dir.as_deref(), namespace, service, shutdown)
+        .await
+}
+
+#[cfg(unix)]
+pub(crate) async fn start_local_terminal_server_in_home(
+    data_dir: &Path,
+    home_dir: Option<&Path>,
+    namespace: &str,
+    service: Arc<dyn ApplicationService>,
+    shutdown: CancellationToken,
+) -> PortResult<(PathBuf, tokio::task::JoinHandle<()>)> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use tokio::net::UnixListener;
 
-    let socket_path = resolve_terminal_socket_path(data_dir, namespace).map_err(|e| {
-        PortError::from_source(PortErrorKind::Unavailable, "resolve terminal UDS", e)
-    })?;
+    let runtime_dir = lody_env::xdg_runtime_dir();
+    let temp_dir = std::env::temp_dir();
+    let socket_path = resolve_terminal_socket_path_with_roots(
+        data_dir,
+        namespace,
+        runtime_dir.as_deref(),
+        Some(temp_dir.as_path()),
+        home_dir,
+    )
+    .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "resolve terminal UDS", e))?;
     lody_telemetry::ResultObserveExt::log_trace_if_err(
         fs::remove_file(&socket_path),
         "terminal.remove_stale_socket",
@@ -806,6 +854,162 @@ mod tests {
             let (mapped, msg) = classify_terminal_error(&err);
             assert_eq!(mapped, expected);
             assert_eq!(msg, "arbitrary text ENOENT workdir");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_path_terminal_uds_enforces_s1_and_rejects_shared_tmp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let shared_tmp = sandbox.path().join("shared-tmp");
+        fs::create_dir_all(&shared_tmp).expect("mkdir shared-tmp");
+        fs::set_permissions(&shared_tmp, fs::Permissions::from_mode(0o777))
+            .expect("chmod shared-tmp 0777");
+
+        let private_runtime = sandbox.path().join("rt");
+        fs::create_dir_all(&private_runtime).expect("mkdir runtime");
+        fs::set_permissions(&private_runtime, fs::Permissions::from_mode(0o700))
+            .expect("chmod runtime 0700");
+
+        let private_home = sandbox.path().join("home");
+        fs::create_dir_all(&private_home).expect("mkdir home");
+        fs::set_permissions(&private_home, fs::Permissions::from_mode(0o755))
+            .expect("chmod home 0755");
+
+        let deep_data_dir = sandbox
+            .path()
+            .join("deep-e2e-directory-segment-aaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("nested-segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        fs::create_dir_all(&deep_data_dir).expect("mkdir deep_data_dir");
+        assert!(
+            deep_data_dir
+                .join("run")
+                .join("t.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                > MAX_UNIX_SOCKET_PATH_BYTES,
+            "test fixture data_dir must exceed sun_path limit"
+        );
+
+        // 1. With a private 0700 XDG_RUNTIME_DIR, uses it rather than shared /tmp.
+        let sock_rt = resolve_terminal_socket_path_with_roots(
+            &deep_data_dir,
+            "lody-oss",
+            Some(&private_runtime),
+            Some(&shared_tmp),
+            Some(&private_home),
+        )
+        .expect("resolve via private runtime_dir");
+        assert!(sock_rt.starts_with(&private_runtime));
+        assert!(sock_rt.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+        let rt_parent_mode = fs::metadata(sock_rt.parent().expect("parent"))
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(rt_parent_mode, 0o700);
+        assert!(
+            fs::read_dir(&shared_tmp)
+                .expect("read shared_tmp")
+                .next()
+                .is_none(),
+            "must never create entries inside shared world-writable tmp"
+        );
+
+        // 2. Without XDG_RUNTIME_DIR and with shared 0777 temp_dir, skips shared temp_dir and uses $HOME/.lody-run (0700).
+        let sock_home = resolve_terminal_socket_path_with_roots(
+            &deep_data_dir,
+            "lody-oss",
+            None,
+            Some(&shared_tmp),
+            Some(&private_home),
+        )
+        .expect("resolve via private home_dir");
+        assert!(sock_home.starts_with(private_home.join(".lody-run")));
+        assert!(sock_home.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+        assert_eq!(
+            fs::metadata(private_home.join(".lody-run"))
+                .expect("stat .lody-run")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(
+            fs::read_dir(&shared_tmp)
+                .expect("read shared_tmp")
+                .next()
+                .is_none(),
+            "shared world-writable tmp must remain untouched"
+        );
+
+        // 3. With a strictly 0700 private temp_dir (macOS per-user TMPDIR), uses it safely.
+        let private_tmp = sandbox.path().join("priv-tmp");
+        fs::create_dir_all(&private_tmp).expect("mkdir priv-tmp");
+        fs::set_permissions(&private_tmp, fs::Permissions::from_mode(0o700))
+            .expect("chmod priv-tmp 0700");
+        let sock_priv_tmp = resolve_terminal_socket_path_with_roots(
+            &deep_data_dir,
+            "lody-oss",
+            None,
+            Some(&private_tmp),
+            Some(&private_home),
+        )
+        .expect("resolve via private 0700 temp_dir");
+        assert!(sock_priv_tmp.starts_with(&private_tmp));
+        assert!(sock_priv_tmp.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+
+        // 4. With only shared 0777 temp_dir and no safe runtime/home dir, fails closed (never falls back to shared tmp).
+        let err = resolve_terminal_socket_path_with_roots(
+            &deep_data_dir,
+            "lody-oss",
+            None,
+            Some(&shared_tmp),
+            None,
+        )
+        .expect_err("must fail closed when no private short root exists");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("local_ipc_socket_path_too_long"));
+        assert!(
+            fs::read_dir(&shared_tmp)
+                .expect("read shared_tmp")
+                .next()
+                .is_none(),
+            "fail-closed path must not touch shared tmp"
+        );
+
+        // 5. Symlinked runtime_dir is rejected and skipped.
+        let sym_rt = sandbox.path().join("sym-rt");
+        std::os::unix::fs::symlink(&private_runtime, &sym_rt).expect("symlink rt");
+        let sock_skip_sym = resolve_terminal_socket_path_with_roots(
+            &deep_data_dir,
+            "lody-oss",
+            Some(&sym_rt),
+            Some(&shared_tmp),
+            Some(&private_home),
+        )
+        .expect("skip symlinked runtime_dir and fall back to private home");
+        assert!(sock_skip_sym.starts_with(private_home.join(".lody-run")));
+
+        // 6. Intermediate length where `<namespace>-terminal.sock` > 103 but `run/t.sock` <= 103 stays inside `data_dir/run`.
+        let base_len = sandbox.path().as_os_str().as_encoded_bytes().len();
+        // Target run/t.sock length ~95 bytes so lody-oss-terminal.sock (~111 bytes) overflows while t.sock fits.
+        let pad_len = 95usize.saturating_sub(base_len + "/".len() + "/run/t.sock".len());
+        if pad_len > 0 {
+            let mid_data_dir = sandbox.path().join("x".repeat(pad_len));
+            fs::create_dir_all(&mid_data_dir).expect("mkdir mid_data_dir");
+            let sock_mid = resolve_terminal_socket_path_with_roots(
+                &mid_data_dir,
+                "lody-oss",
+                None,
+                Some(&shared_tmp),
+                None,
+            )
+            .expect("fit t.sock inside existing run dir");
+            assert_eq!(sock_mid, mid_data_dir.join("run").join("t.sock"));
         }
     }
 }

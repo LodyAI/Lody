@@ -359,6 +359,7 @@ fn doctor_daemon_workspace_report(state: Value, messages: &[&str]) -> Value {
             started_at: "2026-12-12T00:00:00Z".into(),
             token: Some(ipc_token.into()),
             data_plane_socket_path: None,
+            terminal_socket_path: None,
         })
         .expect("serialize metadata"),
     )
@@ -1107,5 +1108,191 @@ fn roost_idle_steer_takes_ownership_over_machine_rpc_and_prevents_replay_across_
     assert_eq!(
         prompt_ends, 4,
         "each of the 4 turns must reach ACP exactly once: {raw_events}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_stdin_eof_exits_cleanly_while_standalone_stdin_null_stays_running() {
+    use lody_entry::{DaemonRunMetadata, probe_live_daemon, send_unix_http};
+    use std::path::Path;
+    use std::process::Stdio;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build tokio runtime");
+    let lody_bin = Path::new(env!("CARGO_BIN_EXE_lody"));
+
+    struct GuardedChild {
+        child: std::process::Child,
+        data_dir: PathBuf,
+    }
+    impl Drop for GuardedChild {
+        fn drop(&mut self) {
+            if let Some(meta) = DaemonRunMetadata::read(&self.data_dir) {
+                drop(send_unix_http(
+                    Path::new(&meta.control_socket_path),
+                    "POST",
+                    "/daemon-shutdown",
+                    meta.token.as_deref(),
+                    Some(&json!({})),
+                ));
+            }
+            drop(self.child.kill());
+            drop(self.child.wait());
+        }
+    }
+
+    // 1. Standalone `lody start` with stdin = Stdio::null() MUST NOT self-exit.
+    let standalone_sandbox = TempDirGuard::new("standalone-stdin-null");
+    let standalone_home = standalone_sandbox.path.join("home");
+    let standalone_data = standalone_sandbox.path.join("data");
+    std::fs::create_dir_all(&standalone_home).expect("mkdir standalone home");
+    std::fs::create_dir_all(&standalone_data).expect("mkdir standalone data");
+
+    let mut standalone = GuardedChild {
+        child: Command::new(lody_bin)
+            .args(["start"])
+            .env("HOME", &standalone_home)
+            .env("LODY_DATA_DIR", &standalone_data)
+            .env("LODY_PLATFORM", "local")
+            .env("LODY_MCP_HTTP_DISABLED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn standalone lody start"),
+        data_dir: standalone_data.clone(),
+    };
+    let standalone_meta = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Some(m) = probe_live_daemon(&standalone_data) {
+                        return m;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .expect("standalone daemon did not become ready");
+    assert!(
+        standalone_meta.terminal_socket_path.is_some(),
+        "standalone daemon.json must publish terminalSocketPath"
+    );
+    assert!(
+        standalone
+            .child
+            .try_wait()
+            .expect("try_wait standalone")
+            .is_none(),
+        "standalone daemon with stdin=null must remain alive"
+    );
+    let (health_status, _) = send_unix_http(
+        Path::new(&standalone_meta.socket_path),
+        "GET",
+        "/healthz",
+        standalone_meta.token.as_deref(),
+        None,
+    )
+    .expect("standalone /healthz");
+    assert_eq!(health_status, 200);
+
+    let (shutdown_status, _) = send_unix_http(
+        Path::new(&standalone_meta.control_socket_path),
+        "POST",
+        "/daemon-shutdown",
+        standalone_meta.token.as_deref(),
+        Some(&json!({})),
+    )
+    .expect("standalone /daemon-shutdown");
+    assert_eq!(shutdown_status, 200);
+    let standalone_exit = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(status) = standalone.child.try_wait().expect("poll standalone exit")
+                    {
+                        return status;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .expect("standalone daemon did not exit after /daemon-shutdown");
+    assert!(
+        standalone_exit.success(),
+        "standalone daemon exit must succeed"
+    );
+
+    // 2. Managed `lody start --exit-on-stdin-eof` with piped stdin exits cleanly when parent closes pipe.
+    let managed_sandbox = TempDirGuard::new("managed-stdin-eof");
+    let managed_home = managed_sandbox.path.join("home");
+    let managed_data = managed_sandbox.path.join("data");
+    std::fs::create_dir_all(&managed_home).expect("mkdir managed home");
+    std::fs::create_dir_all(&managed_data).expect("mkdir managed data");
+
+    let mut managed = GuardedChild {
+        child: Command::new(lody_bin)
+            .args(["start", "--exit-on-stdin-eof"])
+            .env("HOME", &managed_home)
+            .env("LODY_DATA_DIR", &managed_data)
+            .env("LODY_PLATFORM", "local")
+            .env("LODY_MCP_HTTP_DISABLED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn managed lody start --exit-on-stdin-eof"),
+        data_dir: managed_data.clone(),
+    };
+    let managed_meta = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if let Some(m) = probe_live_daemon(&managed_data) {
+                        return m;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .expect("managed daemon did not become ready");
+    assert!(
+        managed
+            .child
+            .try_wait()
+            .expect("try_wait managed")
+            .is_none(),
+        "managed daemon must stay alive while parent stdin pipe is open"
+    );
+    assert!(managed_meta.terminal_socket_path.is_some());
+
+    // Closing the parent write-end of stdin triggers controlled shutdown.
+    drop(managed.child.stdin.take());
+    let managed_exit = rt
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(status) = managed.child.try_wait().expect("poll managed exit") {
+                        return status;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+        })
+        .expect("managed daemon did not exit after parent stdin EOF");
+    assert!(
+        managed_exit.success(),
+        "managed daemon must exit cleanly on stdin EOF, got {managed_exit:?}"
+    );
+    assert!(
+        !DaemonRunMetadata::file_path(&managed_data).exists(),
+        "managed daemon must remove daemon.json on stdin EOF exit"
     );
 }
