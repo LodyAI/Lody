@@ -91,6 +91,28 @@ describe('harness store', () => {
     expect(config.mainModel).toBe('');
   });
 
+  it('clears an explicit profile model pick when its Provider is deleted', () => {
+    harness.setProfileDefault('mainModel', 'gateway/meridian');
+    harness.setProfileDefault('subModel', 'gateway/meridian');
+    harness.setProfileDefault('effort', 'high');
+
+    harness.forgetProviderModels('gateway');
+
+    expect(getHarness().profile.mainModel).toBe('');
+    expect(getHarness().profile.subModel).toBe('');
+    expect(getHarness().profile.effort).toBe('high');
+    expect(getHarness().profileKeys).toEqual(['effort']);
+  });
+
+  it('keeps a profile model pick whose Provider only shares the deleted id prefix', () => {
+    harness.setProfileDefault('mainModel', 'gateway-two/meridian');
+
+    harness.forgetProviderModels('gateway');
+
+    expect(getHarness().profile.mainModel).toBe('gateway-two/meridian');
+    expect(getHarness().profileKeys).toEqual(['mainModel']);
+  });
+
   it('drops the overrides of a departed machine and selects another', () => {
     harness.select('machine-a');
     harness.set({ device: 'machine-b' }, 'autonomy', 'auto');
