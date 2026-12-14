@@ -51,44 +51,44 @@ impl InboundRpcPool {
     where
         F: FnOnce() + Send + 'static,
     {
-        if self.idle_workers.load(Ordering::Acquire) == 0 {
-            let claimed = self
-                .active_workers
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                    (count < MAX_INBOUND_RPC_WORKERS).then_some(count + 1)
-                })
-                .is_ok();
-            if claimed {
-                let rx = Arc::clone(&self.rx);
-                let active = Arc::clone(&self.active_workers);
-                let idle = Arc::clone(&self.idle_workers);
-                if let Err(err) = thread::Builder::new()
-                    .name("acp-inbound-rpc".to_string())
-                    .spawn(move || {
-                        loop {
-                            idle.fetch_add(1, Ordering::AcqRel);
-                            let next = {
-                                let guard = rx.lock();
-                                guard.recv()
-                            };
-                            idle.fetch_sub(1, Ordering::AcqRel);
-                            match next {
-                                Ok(job) => job(),
-                                Err(_) => break,
-                            }
+        if self.idle_workers.load(Ordering::Acquire) == 0
+            && Self::try_claim_worker_slot(&self.active_workers)
+        {
+            let rx = Arc::clone(&self.rx);
+            let active = Arc::clone(&self.active_workers);
+            let idle = Arc::clone(&self.idle_workers);
+            if let Err(err) = thread::Builder::new()
+                .name("acp-inbound-rpc".to_string())
+                .spawn(move || {
+                    struct WorkerActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for WorkerActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
                         }
-                        active.fetch_sub(1, Ordering::AcqRel);
-                    })
-                {
-                    let remaining = self.active_workers.fetch_sub(1, Ordering::AcqRel) - 1;
-                    lody_telemetry::tracing::warn!(
-                        error = %err,
-                        active_workers = remaining,
-                        "failed to spawn acp inbound rpc worker thread"
-                    );
-                    if remaining == 0 {
-                        return Err("Inbound RPC worker pool unavailable");
                     }
+                    let _active_guard = WorkerActiveGuard(active);
+                    loop {
+                        idle.fetch_add(1, Ordering::AcqRel);
+                        let next = {
+                            let guard = rx.lock();
+                            guard.recv()
+                        };
+                        idle.fetch_sub(1, Ordering::AcqRel);
+                        match next {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
+                    }
+                })
+            {
+                let remaining = self.active_workers.fetch_sub(1, Ordering::AcqRel) - 1;
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    active_workers = remaining,
+                    "failed to spawn acp inbound rpc worker thread"
+                );
+                if remaining == 0 {
+                    return Err("Inbound RPC worker pool unavailable");
                 }
             }
         }
@@ -98,6 +98,22 @@ impl InboundRpcPool {
             Err(mpsc::TrySendError::Full(_)) => Err("Inbound RPC worker pool is saturated"),
             Err(mpsc::TrySendError::Disconnected(_)) => Err("Inbound RPC worker pool is closed"),
         }
+    }
+
+    fn try_claim_worker_slot(active_workers: &AtomicUsize) -> bool {
+        let mut count = active_workers.load(Ordering::Acquire);
+        while count < MAX_INBOUND_RPC_WORKERS {
+            match active_workers.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => count = observed,
+            }
+        }
+        false
     }
 
     #[cfg(test)]
