@@ -76,7 +76,8 @@ export function useSessionManagementGuard(runtime: WorkspaceRuntime | null) {
             access.machines.visibleMachineIds,
             access.projects.visibleLocalProjectKeys,
             store.get(userAtom)?.id ?? runtime.accountId,
-            access.machines.ownedMachineIds
+            access.machines.ownedMachineIds,
+            access.machines.openLocalProjectMachineIds
           )
         )
           continue;

@@ -170,7 +170,8 @@ export function useCanManageSessionStatus(
 ): boolean {
   const platform = usePlatform();
   const writable = useStatusViewWritable(useOrganization().role);
-  const { visibleMachineIds, ownedMachineIds } = useVisibleMachineIdSet();
+  const { visibleMachineIds, ownedMachineIds, openLocalProjectMachineIds } =
+    useVisibleMachineIdSet();
   const { visibleLocalProjectKeys } = useVisibleLocalProjectKeySet();
   const accountId = useWorkspaceLocalAccountId();
   if (!session || !writable) return false;
@@ -180,6 +181,7 @@ export function useCanManageSessionStatus(
     visibleMachineIds,
     visibleLocalProjectKeys,
     accountId,
-    ownedMachineIds
+    ownedMachineIds,
+    openLocalProjectMachineIds
   );
 }

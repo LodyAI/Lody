@@ -40,6 +40,7 @@ export interface NativeEncryptedAccess {
 export interface NativeCloudVisibility {
   readonly visibleMachineIds: ReadonlySet<MachineId>
   readonly ownedMachineIds: ReadonlySet<MachineId>
+  readonly openLocalProjectMachineIds?: ReadonlySet<MachineId>
   readonly visibleProjectKeys: ReadonlySet<string>
   readonly readSharedSessions: ReadonlyMap<string, SessionReadGrants>
 }
@@ -122,6 +123,7 @@ export async function authorizeNativeSessionAccess(
   let visibleMachineIds: ReadonlySet<MachineId>
   let visibleProjectKeys: ReadonlySet<string>
   let ownedMachineIds: ReadonlySet<MachineId>
+  let openLocalProjectMachineIds: ReadonlySet<MachineId> | undefined
   let readSharedSessions: ReadonlyMap<string, SessionReadGrants> | undefined
   if (access.kind === 'cloud') {
     const visibility = await access.readWorkspaceVisibility().catch(rethrowIfAccessLost)
@@ -129,6 +131,7 @@ export async function authorizeNativeSessionAccess(
     visibleMachineIds = visibility.visibleMachineIds
     visibleProjectKeys = visibility.visibleProjectKeys
     ownedMachineIds = visibility.ownedMachineIds
+    openLocalProjectMachineIds = visibility.openLocalProjectMachineIds
     readSharedSessions = visibility.readSharedSessions
   } else {
     const machineId =
@@ -163,7 +166,8 @@ export async function authorizeNativeSessionAccess(
         visibleMachineIds,
         visibleProjectKeys,
         access.accountId,
-        ownedMachineIds
+        ownedMachineIds,
+        openLocalProjectMachineIds
       )
     )
       throw denied()
@@ -172,6 +176,7 @@ export async function authorizeNativeSessionAccess(
   const state = resolveSessionVisibilityState(session, visibleMachineIds, visibleProjectKeys, {
     currentUserId: access.accountId,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     readSharedSessions,
     sessionsById,
     workspaceId
@@ -186,6 +191,7 @@ function isRoostSessionRecord(record: SessionMachineRecord): boolean {
 interface ResolvedWorkspaceVisibility {
   readonly visibleMachineIds: ReadonlySet<MachineId>
   readonly ownedMachineIds: ReadonlySet<MachineId>
+  readonly openLocalProjectMachineIds?: ReadonlySet<MachineId>
   readonly visibleProjectKeys: ReadonlySet<string>
   readonly readSharedSessions: ReadonlyMap<string, SessionReadGrants> | undefined
 }
@@ -202,6 +208,7 @@ async function resolveWorkspaceVisibility(
       visibleMachineIds: visibility.visibleMachineIds,
       visibleProjectKeys: visibility.visibleProjectKeys,
       ownedMachineIds: visibility.ownedMachineIds,
+      openLocalProjectMachineIds: visibility.openLocalProjectMachineIds,
       readSharedSessions: visibility.readSharedSessions
     }
   }
@@ -293,6 +300,7 @@ export async function listReadableNativeSessionIds(
       {
         currentUserId: access.accountId,
         ownedMachineIds: visibility.ownedMachineIds,
+        openLocalProjectMachineIds: visibility.openLocalProjectMachineIds,
         readSharedSessions: visibility.readSharedSessions,
         sessionsById,
         workspaceId
@@ -371,6 +379,7 @@ export async function filterReadableNativeSessionIds(
       {
         currentUserId: access.accountId,
         ownedMachineIds: visibility.ownedMachineIds,
+        openLocalProjectMachineIds: visibility.openLocalProjectMachineIds,
         readSharedSessions: visibility.readSharedSessions,
         sessionsById,
         workspaceId

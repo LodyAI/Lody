@@ -6634,7 +6634,11 @@ const SessionDetail = ({
     ]
   );
 
-  const { currentUserId: myAccountId, ownedMachineIds } = useMySessionScope();
+  const {
+    currentUserId: myAccountId,
+    ownedMachineIds,
+    openLocalProjectMachineIds,
+  } = useMySessionScope();
   const visibleMachineIds = useMemo(
     () => new Set(sharingMachineAccessById.keys()),
     [sharingMachineAccessById]
@@ -6662,6 +6666,7 @@ const SessionDetail = ({
       localProjectVisibilityLoading,
       currentUserId: myAccountId,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       workspaceId: currentWorkspaceId,
     });
   }, [
@@ -6677,6 +6682,7 @@ const SessionDetail = ({
     visibleLocalProjectKeys,
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
   ]);
 
