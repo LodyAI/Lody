@@ -673,9 +673,15 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
                 );
                 return;
             };
-            let rpc_clone = Arc::clone(rpc);
+            // Parked waiters live inside the terminal manager the channel owns; a weak
+            // handle keeps that from forming an `RpcChannel` <-> manager cycle.
+            let rpc_weak = Arc::downgrade(rpc);
             let reply_id = raw_id.clone();
-            let reply = Box::new(move |res| write_terminal_result(&rpc_clone, reply_id, res));
+            let reply = Box::new(move |res| {
+                if let Some(rpc) = rpc_weak.upgrade() {
+                    write_terminal_result(&rpc, reply_id, res);
+                }
+            });
             if let Err(err) = tm.register_wait_for_exit(&params, rpc_id, reply) {
                 write_terminal_err(rpc, raw_id, err);
             }
