@@ -3708,6 +3708,34 @@ export class LoroDocumentManager {
     return promise;
   }
 
+  /** Join an active release or retry a failed one without opening a replacement. */
+  private async finishSessionDocCleanup(
+    sessionId: SessionId,
+    options?: { preserveStatus?: boolean }
+  ): Promise<void> {
+    const existing = this.sessions.get(sessionId);
+    try {
+      await withTimeout(
+        this.cleanSessionDoc(sessionId, options),
+        SESSION_DOC_CLEANUP_WAIT_MS,
+        `Session ${sessionId} cleanup still pending`
+      );
+    } catch (error) {
+      this.logger.warn(
+        `[${sessionId}] Session document cleanup retry failed: ${formatErrorMessage(error)}`
+      );
+      // A pending release or failed backend disposal can still own a writer.
+      // After backend release, an unload failure leaves the same Repo usable.
+      if (this.isSessionDocCleaning(sessionId) || !existing || existing.getSessionBackend()) {
+        throw error;
+      }
+      if (this.sessions.get(sessionId) === existing) {
+        this.sessions.delete(sessionId);
+        this.sessionDocLastAccessMs.delete(sessionId);
+      }
+    }
+  }
+
   async getOrCreateSessionDoc(
     sessionId: SessionId,
     options: { historyBackend?: SessionHistoryBackendKind; skipAutoRead?: boolean } = {}
@@ -3721,22 +3749,8 @@ export class LoroDocumentManager {
     // any one-shot renderer reconciliation without unloading the shared doc.
     this.cancelLocalDocRoomBridge(docId);
     const existing = this.sessions.get(sessionId);
-    if (existing && (existing.isDestroyed || this.sessionDocCleanup.has(sessionId))) {
-      try {
-        await withTimeout(
-          this.cleanSessionDoc(sessionId),
-          SESSION_DOC_CLEANUP_WAIT_MS,
-          `Session ${sessionId} cleanup still pending`
-        );
-      } catch (error) {
-        this.logger.warn(
-          `[${sessionId}] Session document cleanup retry failed: ${formatErrorMessage(error)}`
-        );
-        // A failed backend disposal can still own a writer. Retry next time;
-        // only a released backend permits a new wrapper on the same storage.
-        if (this.sessionDocCleanup.has(sessionId) || existing.getSessionBackend()) throw error;
-        if (this.sessions.get(sessionId) === existing) this.sessions.delete(sessionId);
-      }
+    if (existing && (existing.isDestroyed || this.isSessionDocCleaning(sessionId))) {
+      await this.finishSessionDocCleanup(sessionId);
       // Concurrent callers share both cleanup and the normal initialization below.
       return this.getOrCreateSessionDoc(sessionId, options);
     }
@@ -3933,50 +3947,71 @@ export class LoroDocumentManager {
     );
   }
 
-  /**
-   * Observation read of a Session doc without adopting it into the shared
-   * `sessions` cache. A cached or initializing doc is read in place. Otherwise
-   * a temporary wrapper reads the local replica and is destroyed afterwards.
-   * Local status scans stay on the replica without joining a cloud room or
-   * refreshing an existing wrapper's idle clock. For remote observations the
-   * cloud room is joined outside that wrapper and waited on for at most
-   * `syncTimeoutMs` (0 allows background sync without waiting). It is then retained
-   * until its first sync completes or {@link TRANSIENT_DOC_ROOM_RETAIN_MS}
-   * elapses, so a slow first sync still reaches the replica for the next read
-   * while no one-off read keeps the room joined for the life of the process
-   * (#2194).
-   */
+  /** Read a Session without adding cold documents to the execution cache. */
   async readSessionDocTransiently<T>(
     sessionId: SessionId,
     read: (sessionDoc: SessionDocument) => Promise<T>,
     options: TransientSessionReadOptions
   ): Promise<T> {
-    if (this.cleaningUp) {
-      throw new Error('Workspace document manager is closing');
-    }
-    const localOnly = options.mode === 'local';
-    const syncTimeoutMs = localOnly ? 0 : options.syncTimeoutMs;
-    // Joining cleanup via getOrCreateSessionDoc would immediately adopt a new
-    // execution wrapper. Wait for the same bounded interval, then recheck ownership.
-    const cleanup = localOnly && this.sessionDocCleanup.get(sessionId);
-    if (cleanup) {
-      await withTimeout(
-        cleanup,
-        SESSION_DOC_CLEANUP_WAIT_MS,
-        `Session ${sessionId} cleanup still pending`
-      );
-      return await this.readSessionDocTransiently(sessionId, read, options);
-    }
-    if (this.sessions.has(sessionId) || this.pendingSessionDocs.has(sessionId)) {
-      if (!localOnly) return await read(await this.getOrCreateSessionDoc(sessionId));
-      const doc = this.peekSessionDoc(sessionId) ?? (await this.pendingSessionDocs.get(sessionId));
-      if (!doc || doc.isDestroyed || this.isSessionDocCleaning(sessionId)) {
-        throw new Error(`Session ${sessionId} is closing`);
+    if (options.mode === 'local') return this.readLocalSessionDoc(sessionId, read);
+    return this.readRemoteSessionDoc(sessionId, read, options.syncTimeoutMs);
+  }
+
+  /** Local scans borrow execution's wrapper without renewing its idle clock. */
+  private async readLocalSessionDoc<T>(
+    sessionId: SessionId,
+    read: (sessionDoc: SessionDocument) => Promise<T>
+  ): Promise<T> {
+    while (!this.cleaningUp) {
+      const existing = this.sessions.get(sessionId);
+      if (existing?.isDestroyed || this.isSessionDocCleaning(sessionId)) {
+        await this.finishSessionDocCleanup(sessionId, { preserveStatus: true });
+        continue;
       }
-      return await read(doc);
+      if (existing) return read(existing);
+      const pending = this.pendingSessionDocs.get(sessionId);
+      if (pending) {
+        await pending;
+        continue;
+      }
+      const result = await this.readTemporarySessionDoc(sessionId, read, { mode: 'local' });
+      if (!result) continue;
+      // Local scans can otherwise stay in microtasks. Give queued finalizers
+      // a turn outside the ownership chain. Yielding does not trigger GC.
+      await yieldToEventLoop();
+      if (!result.ok) throw result.error;
+      return result.value;
     }
+    throw new Error('Workspace document manager is closing');
+  }
+
+  /** Remote reads use the execution cache's normal access and recovery policy. */
+  private async readRemoteSessionDoc<T>(
+    sessionId: SessionId,
+    read: (sessionDoc: SessionDocument) => Promise<T>,
+    syncTimeoutMs: number
+  ): Promise<T> {
+    while (!this.sessions.has(sessionId) && !this.pendingSessionDocs.has(sessionId)) {
+      const result = await this.readTemporarySessionDoc(sessionId, read, {
+        mode: 'remote',
+        syncTimeoutMs,
+      });
+      if (!result) continue;
+      if (!result.ok) throw result.error;
+      return result.value;
+    }
+    return read(await this.getOrCreateSessionDoc(sessionId));
+  }
+
+  /** Return null if activation won the race. Recheck ownership outside the chain. */
+  private async readTemporarySessionDoc<T>(
+    sessionId: SessionId,
+    read: (sessionDoc: SessionDocument) => Promise<T>,
+    options: TransientSessionReadOptions
+  ) {
+    const syncTimeoutMs = options.mode === 'remote' ? options.syncTimeoutMs : 0;
     const docId = getSessionRoomId(sessionId);
-    const temporary = await this.trackTransientSessionOp(() =>
+    return this.trackTransientSessionOp(() =>
       this.withLocalDocOwnership(docId, async () => {
         if (this.cleaningUp) {
           throw new Error('Workspace document manager is closing');
@@ -4045,32 +4080,13 @@ export class LoroDocumentManager {
         // The renderer or a prior read may already be waiting for a cloud
         // join or first sync. A second join can block on the very same work.
         const room =
-          localOnly || this.cleaningUp || this.localDocRoomBridges.has(docId)
+          options.mode === 'local' || this.cleaningUp || this.localDocRoomBridges.has(docId)
             ? null
             : await this.joinTransientDocRoom(sessionId, docId);
         let outcome: { ok: true; value: T } | { ok: false; error: unknown };
         try {
           if (room && syncTimeoutMs > 0 && !this.cleaningUp) {
-            const abortSignal = this.cleanupAbortController.signal;
-            let onAbort: (() => void) | undefined;
-            const cleanupAbortPromise = new Promise<void>((_, reject) => {
-              onAbort = () => reject(new Error('Workspace document manager is closing'));
-              if (abortSignal.aborted) onAbort();
-              else abortSignal.addEventListener('abort', onAbort, { once: true });
-            });
-            try {
-              await withTimeout(
-                Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, cleanupAbortPromise]),
-                syncTimeoutMs,
-                `Timeout waiting for transient session doc sync (room=${docId})`
-              ).catch((error: unknown) => {
-                this.logger.debug(
-                  `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
-                );
-              });
-            } finally {
-              if (onAbort) abortSignal.removeEventListener('abort', onAbort);
-            }
+            await this.waitForTransientDocSync(sessionId, room, syncTimeoutMs);
           }
           if (this.cleaningUp) {
             throw new Error('Workspace document manager is closing');
@@ -4096,13 +4112,34 @@ export class LoroDocumentManager {
         return outcome;
       })
     );
-    // Recheck outside the ownership chain so a pending activation can finish.
-    if (!temporary) return await this.readSessionDocTransiently(sessionId, read, options);
-    // Local loads can settle entirely in microtasks. Let V8 run finalizers for
-    // unloaded Loro handles between reads, outside the ownership chain.
-    if (localOnly) await yieldToEventLoop();
-    if (!temporary.ok) throw temporary.error;
-    return temporary.value;
+  }
+
+  /** Only detail reads wait here. A zero wait still permits background sync. */
+  private async waitForTransientDocSync(
+    sessionId: SessionId,
+    room: RepoRoomSubscription,
+    syncTimeoutMs: number
+  ): Promise<void> {
+    const abortSignal = this.cleanupAbortController.signal;
+    let onAbort: (() => void) | undefined;
+    const cleanupAbortPromise = new Promise<void>((_, reject) => {
+      onAbort = () => reject(new Error('Workspace document manager is closing'));
+      if (abortSignal.aborted) onAbort();
+      else abortSignal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await withTimeout(
+        Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, cleanupAbortPromise]),
+        syncTimeoutMs,
+        `Timeout waiting for transient session doc sync (room=${getSessionRoomId(sessionId)})`
+      ).catch((error: unknown) => {
+        this.logger.debug(
+          `[${sessionId}] Transient session read continues from the local replica: ${formatErrorMessage(error)}`
+        );
+      });
+    } finally {
+      if (onAbort) abortSignal.removeEventListener('abort', onAbort);
+    }
   }
 
   private async joinTransientDocRoom(

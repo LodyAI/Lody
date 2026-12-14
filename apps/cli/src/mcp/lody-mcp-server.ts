@@ -2421,8 +2421,8 @@ const resolveSessionLiveWorkingFromSignals = (
   });
 };
 
-/** Bounded first-sync wait for reading another Machine's transcript once. */
-const REMOTE_SESSION_HISTORY_SYNC_WAIT_MS = 8_000;
+/** History, quoted messages and queued inputs can wait briefly for first sync. */
+const REMOTE_SESSION_DETAIL_SYNC_WAIT_MS = 8_000;
 
 /** Local list/status scans must not turn every candidate into a resident Session. */
 const readSessionDocForMcp = async <T>(
@@ -2430,11 +2430,11 @@ const readSessionDocForMcp = async <T>(
   session: SessionMeta,
   localMachineId: string,
   read: (session: SessionReadPort) => Promise<T>,
-  purpose: 'list' | 'status' | 'history'
+  strategy: 'scan' | 'detail'
 ): Promise<T> => {
   const local = session.machineId === localMachineId;
   if (local) {
-    if (purpose === 'history')
+    if (strategy === 'detail')
       return await read(await openSessionReadPort(manager, session.id, session));
     const idle = await manager.openIdleSessionReader(session.id);
     if (idle) return await read(idle);
@@ -2446,7 +2446,7 @@ const readSessionDocForMcp = async <T>(
       ? { mode: 'local' }
       : {
           mode: 'remote',
-          syncTimeoutMs: purpose === 'history' ? REMOTE_SESSION_HISTORY_SYNC_WAIT_MS : 0,
+          syncTimeoutMs: strategy === 'detail' ? REMOTE_SESSION_DETAIL_SYNC_WAIT_MS : 0,
         }
   );
 };
@@ -2515,7 +2515,7 @@ const readSessionExecutionSnapshot = async (
   session: SessionMeta,
   live: SessionLiveWorking,
   localMachineId: string,
-  purpose: 'list' | 'status' = 'status'
+  { includeFailure }: { includeFailure: boolean }
 ): Promise<SessionExecutionSnapshot> =>
   await readSessionDocForMcp(
     manager,
@@ -2532,10 +2532,9 @@ const readSessionExecutionSnapshot = async (
       const queuedTurnCount =
         queue?.length ?? (hasPendingUserTurnActivation(session) && !activeTurnId ? 1 : 0);
       // A malformed body degrades the optional failure hint, not the status item.
-      const lastTurnFailure =
-        purpose === 'status'
-          ? await readLastTurnFailure(backend, directory).catch(() => undefined)
-          : undefined;
+      const lastTurnFailure = includeFailure
+        ? await readLastTurnFailure(backend, directory).catch(() => undefined)
+        : undefined;
       return resolveSessionExecutionSnapshot({
         live,
         ...(activeTurnId ? { activeTurnId } : {}),
@@ -2543,7 +2542,7 @@ const readSessionExecutionSnapshot = async (
         ...(lastTurnFailure ? { lastTurnFailure } : {}),
       });
     },
-    purpose
+    'scan'
   );
 
 /**
@@ -2878,7 +2877,7 @@ const buildSessionList = async (input: SessionListToolInput): Promise<unknown> =
           session,
           live,
           auth.machineId,
-          'list'
+          { includeFailure: false }
         ).catch(() => undefined);
         return { session, live, execution };
       });
@@ -3012,7 +3011,8 @@ const buildSessionStatusMany = async (input: SessionStatusManyToolInput): Promis
             manager,
             session,
             liveWorking,
-            auth.machineId
+            auth.machineId,
+            { includeFailure: true }
           );
         } catch (error) {
           // Items are independently fallible: report this one with its original
@@ -3166,7 +3166,7 @@ const buildSessionHistory = async (
             verbose: input.verbose,
           });
         },
-        'history'
+        'detail'
       );
       acknowledgeOnHistoryRead(
         inboxStoreAccessFor(ctx),
@@ -4658,7 +4658,7 @@ const appendQuotedMessages = async (
               const read = await backend.history.readTurn(quote.messageId);
               return read.state === 'ready' ? read.turn : undefined;
             },
-            'history'
+            'detail'
           )
         : undefined;
       const text = turn ? toSessionTranscriptEntry(0, turn)?.text : undefined;
@@ -5154,7 +5154,7 @@ const listQueuedSessionInputs = async (
       }
       return { sessionId: session.id, items };
     },
-    'history'
+    'detail'
   );
 
 /**

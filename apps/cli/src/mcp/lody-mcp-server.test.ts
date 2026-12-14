@@ -2144,7 +2144,8 @@ describe('session MCP input schemas', () => {
         manager as never,
         { id: sessionId, machineId: 'local' } as never,
         { working: false, source: 'none' },
-        'local'
+        'local',
+        { includeFailure: true }
       );
       expect(result).toMatchObject({ activeTurnId: 'a-99', queuedTurnCount: 1 });
     } finally {

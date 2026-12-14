@@ -29,11 +29,11 @@ Rules:
   (example: `session/session-fork-operation-store.ts`). Open docs only for the
   filtered candidates, under a concurrency bound (`mapWithConcurrency`, 4).
 - MCP list/status scans and cross-Machine reads use
-  `LoroDocumentManager.readSessionDocTransiently` for replicas. It borrows resident
-  docs and destroys only its own temporary wrappers. Local scans leave the idle
-  clock untouched and join no room. Remote reads retain the room until first
-  sync or `TRANSIENT_DOC_ROOM_RETAIN_MS` so slow rooms converge.
-  Failed cleanup never replaces a completed read
+  `LoroDocumentManager.readSessionDocTransiently` for replicas. Local scans borrow
+  resident docs without resetting idle time or joining rooms. Remote reads use
+  `getOrCreateSessionDoc` for cached or initializing docs and retain temporary
+  rooms until first sync or `TRANSIENT_DOC_ROOM_RETAIN_MS`. Destroy only temporary
+  wrappers after reads. Cleanup failures never replace completed results
   ([rationale](../../../../../.agents/notes/implemented/bug-fix/2026-11-02-cross-machine-read-room-lifetime.md)).
 - Read-only reports on an idle native Session use `openIdleSessionReader`; check-then-write
   calls take a replica ([boundary](../../../../../.agents/docs/native-workspace-meta.md#daemon-replicas-only-for-running-sessions)).

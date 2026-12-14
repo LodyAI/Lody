@@ -1231,6 +1231,101 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(manager.cachedSessionDocIds()).toEqual([]);
   });
 
+  it('bounds the local cleanup wait without canceling the shared release', async () => {
+    const doc = await manager.getOrCreateSessionDoc(sessionId);
+    const backend = await createSessionBackend(doc);
+    const entered = testSignal();
+    const release = testSignal();
+    backend.dispose = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const cleanup = manager.cleanSessionDoc(sessionId, { preserveStatus: true });
+    await entered.promise;
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const read = manager.readSessionDocTransiently(sessionId, (doc) => doc.getMetaState(), {
+        mode: 'local',
+      });
+      const timedOut = expect(read).rejects.toThrow('cleanup still pending');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await timedOut;
+      expect(manager.isSessionDocCleaning(sessionId)).toBe(true);
+      expect(doc.getSessionBackend()).toBe(backend);
+    } finally {
+      vi.useRealTimers();
+      release.resolve();
+      await cleanup;
+    }
+    expect(manager.cachedSessionDocIds()).toEqual([]);
+  });
+
+  it('retries a failed local release without replacing an unreleased backend or failing siblings', async () => {
+    stubCreateOptionsReaders();
+    vi.spyOn(sessionCommands, 'readSessionLiveStatusesMany').mockResolvedValue(new Map());
+    const sibling = await manager.createSession(machineId, 'custom', 'claude');
+    const doc = await manager.getOrCreateSessionDoc(sessionId);
+    const backend = await createSessionBackend(doc);
+    let blocked = true;
+    backend.dispose = async () => {
+      if (blocked) throw new Error('Session backend still in use');
+    };
+    const status = async () => {
+      const result = await callTool('lody_session_status_many', {
+        sessionIds: [sessionId, sibling],
+      });
+      return JSON.parse(result.content[0]?.text ?? '{}').items;
+    };
+    try {
+      await expect(manager.cleanSessionDoc(sessionId, { preserveStatus: true })).rejects.toThrow(
+        'Session backend still in use'
+      );
+      expect(await status()).toMatchObject([
+        {
+          sessionId,
+          ok: false,
+          error: { message: expect.stringContaining('Session backend still in use') },
+        },
+        { sessionId: sibling, ok: true },
+      ]);
+      expect(doc.getSessionBackend()).toBe(backend);
+      expect(manager.cachedSessionDocIds()).toEqual([sessionId]);
+      blocked = false;
+      expect(await status()).toMatchObject([
+        { sessionId, ok: true },
+        { sessionId: sibling, ok: true },
+      ]);
+      expect(doc.getSessionBackend()).toBeUndefined();
+      expect(manager.cachedSessionDocIds()).toEqual([]);
+    } finally {
+      blocked = false;
+    }
+  });
+
+  it('can still scan queued work after backend release when unloading keeps failing', async () => {
+    stubCreateOptionsReaders();
+    vi.spyOn(sessionCommands, 'readSessionLiveStatusesMany').mockResolvedValue(new Map());
+    const doc = await manager.getOrCreateSessionDoc(sessionId);
+    await doc.pushMessageQueue({
+      task: 'Survive an unload failure',
+      userTurnId: 'queued-before-cleanup',
+      userId: ownerUserId,
+      timestamp: '2026-11-03T20:15:00.000Z',
+      project: undefined,
+    });
+    await manager.repo.flush();
+    vi.spyOn(manager.repo, 'unloadDoc').mockRejectedValue(new Error('Session unload failed'));
+    await expect(manager.cleanSessionDoc(sessionId, { preserveStatus: true })).rejects.toThrow(
+      'Session unload failed'
+    );
+    expect(doc.getSessionBackend()).toBeUndefined();
+    const listed = await callTool('lody_session_list', { executionState: 'busy' });
+    expect(JSON.parse(listed.content[0]?.text ?? '{}')).toMatchObject({
+      items: [{ id: sessionId, executionState: 'busy' }],
+    });
+    expect(manager.cachedSessionDocIds()).toEqual([]);
+  });
+
   it('leaves the next page untouched until its cursor is used', async () => {
     stubCreateOptionsReaders();
     vi.spyOn(sessionCommands, 'readSessionLiveStatusesMany').mockResolvedValue(new Map());
@@ -1434,8 +1529,16 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(rooms.map((room) => room.released)).toEqual([false]);
 
     // A live owner takes the doc over; the transient room must not linger.
-    await manager.getOrCreateSessionDoc(remoteSessionId);
+    const resident = await manager.getOrCreateSessionDoc(remoteSessionId);
     expect(rooms[0]!.released).toBe(true);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 60_000);
+    const status = await callTool('lody_session_status_many', { sessionIds: [remoteSessionId] });
+    expect(JSON.parse(status.content[0]?.text ?? '{}')).toMatchObject({
+      items: [{ sessionId: remoteSessionId, ok: true }],
+    });
+    expect(manager.peekSessionDoc(remoteSessionId)).toBe(resident);
+    expect(manager.cachedSessionDocLastAccessMs(remoteSessionId)).toBe(Date.now());
   });
 
   it('keeps standalone discovery sync failures explicit and offline reads available', async () => {
