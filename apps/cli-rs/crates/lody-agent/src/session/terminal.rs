@@ -33,23 +33,6 @@ const TERMINAL_KILL_WAIT_MS: u64 = 500;
 const JSONRPC_REQUEST_CANCELLED_CODE: i64 = -32800;
 const JSONRPC_INTERNAL_ERROR_CODE: i64 = -32603;
 
-const BLOCKED_TERMINAL_ENV_KEYS: [&str; 14] = [
-    "ELECTRON_RUN_AS_NODE",
-    "LODY_APP_SERVER_HOST_SECRET",
-    "LODY_APP_SERVER_RUNNER_TOKEN",
-    "LODY_CLI_TOKEN",
-    "LODY_AGENT_SESSION_ID",
-    "LODY_ELECTRON_BOOTSTRAP",
-    "LODY_ELECTRON_SESSION_TOKEN",
-    "LODY_GIT_CRED_BROKER_STATE_FILE",
-    "LODY_GIT_CRED_BROKER_TOKEN",
-    "LODY_GIT_CRED_BROKER_URL",
-    "LODY_GIT_CRED_CONTEXT_TOKEN",
-    "LODY_MANAGED_GH_TOKEN_SHA256",
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TerminalExitStatus {
@@ -198,7 +181,7 @@ impl AcpTerminalManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        for blocked in BLOCKED_TERMINAL_ENV_KEYS {
+        for blocked in lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST {
             cmd.env_remove(blocked);
         }
         cmd.envs(&child_env);
@@ -754,7 +737,7 @@ fn resolve_terminal_spawn_target_for_platform(
 }
 
 fn is_blocked_terminal_env_key(key: &str) -> bool {
-    BLOCKED_TERMINAL_ENV_KEYS
+    lody_ports::CHILD_CREDENTIAL_ENV_BLOCKLIST
         .iter()
         .any(|blocked| key.eq_ignore_ascii_case(blocked))
 }
