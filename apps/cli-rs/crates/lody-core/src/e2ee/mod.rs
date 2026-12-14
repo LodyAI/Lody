@@ -1,12 +1,18 @@
 //! E2EE core security and wire-format primitives shared across Lody client and host layers:
 //! - [`execution_intent`][] — `ExecutionIntentV2` (ECDSA-P384 + 170B / 227-char canonical encoding + ECMA canonical JSON)
+//! - [`machine_custody`][] — lazy machine KEK custody (OS keystore / owner-only file fallback / non-release `dev-custody`)
+//! - [`machine_pairing`][] — Local + Remote Machine Pairing v2 codecs, `possess/v3` evidence, claim MAC, and bootstrap verification
 //! - [`machine_sharing`][] — `MachineSharingV4` state machine (generation isolation, monotonic pin, RAM `<15m` clock fence, inline head validation)
+//! - [`retained_binding`][] — `binding.json` anti-downgrade classifier and atomic persistence
 //! - [`rpc_secret`][] — `rpc-secret` v2 X-Wing HPKE Sealed Box + `E2EE_RPC_POLICIES` & 10-method `E2eeLocalOnlyMethod` remote denial table
 //! - [`encrypted_attachment`][] — 4 MiB AES-GCM chunked attachment streaming codec
 
 pub mod encrypted_attachment;
 pub mod execution_intent;
+pub mod machine_custody;
+pub mod machine_pairing;
 pub mod machine_sharing;
+pub mod retained_binding;
 pub mod rpc_secret;
 
 use base64::Engine as _;
@@ -28,6 +34,39 @@ pub use execution_intent::{
     EXECUTION_INTENT_V2_VERSION, ExecutionIntentSubject, ExecutionIntentV2, IntentKind,
     canonical_intent_digest, canonical_intent_json, format_ecma_number,
 };
+#[cfg(any(test, feature = "dev-custody"))]
+pub use machine_custody::DeterministicDevCustody;
+pub use machine_custody::{
+    CustodyProtection, DEFAULT_KEYRING_TIMEOUT, MACHINE_CUSTODY_PROVIDER_ID,
+    MACHINE_KEYRING_SERVICE, MachineCustody, MachineCustodyConfig, MachineKekCustody,
+    MachineKekCustodyError, OsKeyringDriver, SubprocessOsKeyringDriver, WrappedKekBlob,
+};
+pub use machine_pairing::{
+    AdmissionDeviceKind, CHECKPOINT_INTERVAL, CoreLocalActivateRequestV2,
+    CoreLocalPrepareRequestV2, CoreMachineBootstrapV2, CoreRemoteMachineOfferV2,
+    DEVICE_CREDENTIAL_BINDING_DOMAIN, DeviceCredentialBinding, DeviceEvidenceFields,
+    E2eeMachineBootstrapReply, E2eeMachineBootstrapWorkspace, E2eeMachinePairingClaimRequest,
+    E2eeMachinePairingCompleteReply, KeyBundle, LOCAL_E2EE_MAX_IDENTIFIER_BYTES,
+    LOCAL_E2EE_MAX_MACHINE_ID_BYTES, LOCAL_E2EE_PAIRING_PATH, LOCAL_E2EE_RESET_PATH,
+    LocalE2eeActivateRequestV2, LocalE2eeActivateResponse, LocalE2eeErrorCode,
+    LocalE2eeFailureResponse, LocalE2eePairingRequestV2, LocalE2eePrepareReplyV2,
+    LocalE2eePrepareRequestV2, LocalE2eePrepareResponseV2, LocalE2eePrepareSupersededResponse,
+    LocalE2eeResetRequest, LocalE2eeResetResponse, MACHINE_BOOTSTRAP_V2_DOMAIN,
+    MACHINE_OFFER_V2_DOMAIN, MACHINE_SUMMARY_V2_DOMAIN, MachineBootstrapV2,
+    MachineBootstrapV2Envelope, MachineKeyProtection, MachineProtection, MachineSummaryInputV2,
+    MachineSummaryV2, PairingError, REMOTE_MACHINE_CLAIM_MAC_V1_DOMAIN,
+    REMOTE_MACHINE_MAX_EVIDENCE_BYTES, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
+    RemoteMachineLocation, RemoteMachineOfferContext, RemoteMachineOfferV2,
+    RemoteMachinePairingState, RemoteMachineStatusV2, UnsignedMachineBootstrapV2,
+    UnsignedRemoteMachineOfferV2, compute_machine_summary_v2, decode_and_verify_device_evidence,
+    encode_device_evidence, encode_machine_possession_evidence,
+    encode_machine_possession_evidence_with_rnd, normalize_https_origin,
+    remote_machine_claim_mac_v1, remote_machine_summary_v2, sign_device_credential_binding,
+    sign_machine_bootstrap_v2, sign_remote_machine_offer_v2, validate_canonical_https_endpoint,
+    verify_activate_matches_prepared, verify_device_credential_binding,
+    verify_machine_bootstrap_v2, verify_remote_machine_claim_mac_v1,
+    verify_remote_machine_offer_v2,
+};
 pub use machine_sharing::{
     MACHINE_SHARING_DENIAL_COOLDOWN_MS, MACHINE_SHARING_FRESHNESS_TTL_MS,
     MACHINE_SHARING_MAX_ID_BYTES, MACHINE_SHARING_MAX_LIST_LEN, MACHINE_SHARING_MAX_SAFE_INT,
@@ -42,6 +81,12 @@ pub use machine_sharing::{
     OriginalFetchPlan, PendingRequestState, ReadFence, VerifiedCachedPolicy,
     extract_head_without_inline, machine_sharing_resource, open_machine_sharing_frame_v1,
     seal_machine_sharing_frame_v1_with_nonce, select_original_source, update_machine_sharing_state,
+};
+pub use retained_binding::{
+    RETAINED_BINDING_MAX_BYTES, RETAINED_BINDING_MAX_GENESIS_RECORD_BYTES, RetainedBinding,
+    RetainedModeVerdict, assert_retained_e2ee_mode_allows_open, binding_path,
+    classify_retained_e2ee_mode, delete_retained_binding, identity_directory,
+    read_retained_binding, validate_workspace_id_component, write_retained_binding,
 };
 pub use rpc_secret::{
     E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, E2eeFeatureTarget, E2eeLocalOnlyMethod,

@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+dev-custody = []
+
 [dependencies]
 aes-gcm.workspace = true
 async-trait.workspace = true
