@@ -2416,12 +2416,10 @@ async fn dispatch_actionable_receipts(
                 let handle = runtime.ensure_session_actor(
                     &scope.workspace_id,
                     &target_sid,
-                    0,
                     None,
                     None,
                     None,
                     false,
-                    None,
                     None,
                 )?;
                 handle.wake_inbox().await?;

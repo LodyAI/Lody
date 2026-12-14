@@ -13,18 +13,17 @@ use crate::task_scope::TaskSpawner;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
-    ChildRejectReason, DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS,
-    DelegatedReceipt, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
-    NativeSessionActivity, SessionPhase, SessionState, SteerFlightState, SteerOutcome, TurnOutcome,
-    TurnSourceKind, TurnTerminalReason, WarmAgentHandle, plan_delegated_receipt, step,
-    turn_id_matches_target,
+    DEFAULT_CANCEL_DRAIN_TIMEOUT_MS, DEFAULT_PERMISSION_TIMEOUT_MS, FrozenTurnInvocation,
+    Generation, KernelAction, KernelEvent, NativeSessionActivity, SessionPhase, SessionState,
+    SteerFlightState, SteerOutcome, TurnOutcome, TurnSourceKind, TurnTerminalReason,
+    WarmAgentHandle, step, turn_id_matches_target,
 };
 use lody_ports::{
     AcpEventSink, AcpInboundEvent, AcpNativeActivity, AcpSessionPort, AcpSpawnSpec,
-    AdmittedTurnInput, ClockPort, CustomCommandSpec, DataPlaneSyncPort, DelegatedResultRecord,
-    DiffCaptureScope, HistoryBlock, HistoryTurnRecord, InboxCategory, LocalProjectId,
-    McpServerMount, PermissionDecision, PortError, PortErrorKind, PortResult, SessionId,
-    SteerVerdict, SubmissionStage, TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
+    AdmittedTurnInput, ClockPort, CustomCommandSpec, DataPlaneSyncPort, DiffCaptureScope,
+    HistoryTurnRecord, InboxCategory, LocalProjectId, McpServerMount, PermissionDecision,
+    PortError, PortErrorKind, PortResult, SessionId, SteerVerdict, SubmissionStage, TurnId,
+    TurnTerminalOutcome, UserId, WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, ResultOpaqueObserveExt as _, emit_parity_event,
@@ -45,22 +44,6 @@ use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const PRESENCE_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
-const SUMMARY_PREVIEW_MAX_CHARS: usize = 1000;
-
-#[derive(Clone)]
-pub struct ParentDelegationTarget {
-    pub parent_handle: SessionHandle,
-    pub parent_session_id: SessionId,
-    pub operation_id: String,
-    pub source_turn_id: Option<TurnId>,
-}
-
-pub struct ChildAdmissionGrant {
-    pub child_depth: u8,
-    pub inherited_custom_acp: Option<CustomCommandSpec>,
-    pub inherited_project_root: Option<PathBuf>,
-    pub active_turn_id: Option<TurnId>,
-}
 
 pub enum ControlCommand {
     Cancel {
@@ -77,10 +60,6 @@ pub enum ControlCommand {
     Steer {
         invocation: FrozenTurnInvocation,
         reply: oneshot::Sender<PortResult<SteerVerdict>>,
-    },
-    AdmitChildDelegation {
-        child_session_id: String,
-        reply: oneshot::Sender<Result<ChildAdmissionGrant, ChildRejectReason>>,
     },
     Archive {
         reply: oneshot::Sender<PortResult<()>>,
@@ -220,22 +199,6 @@ impl SessionHandle {
         rx.await.map_err(|_| {
             PortError::new(PortErrorKind::Unavailable, "session actor dropped reply")
         })?
-    }
-
-    pub async fn admit_child_delegation(
-        &self,
-        child_session_id: String,
-    ) -> PortResult<Result<ChildAdmissionGrant, ChildRejectReason>> {
-        let (tx, rx) = oneshot::channel();
-        self.control_tx
-            .send(ControlCommand::AdmitChildDelegation {
-                child_session_id,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
-        rx.await
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
     }
 
     pub async fn archive(&self) -> PortResult<()> {
@@ -525,7 +488,6 @@ pub struct SessionSpawnOptions {
     pub base_branch: Option<String>,
     pub use_worktree: bool,
     pub custom_acp: Option<CustomCommandSpec>,
-    pub parent_delegation: Option<ParentDelegationTarget>,
     pub settling_timeout: Duration,
     pub permission_timeout: Duration,
     pub cancel_drain_timeout: Duration,
@@ -538,11 +500,6 @@ struct LiveAgentSlot {
     prompt_in_flight: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     port: Arc<dyn AcpSessionPort>,
-}
-
-struct PendingNativeWork {
-    outcome: TurnOutcome,
-    reason: TurnTerminalReason,
 }
 
 struct SessionActor {
@@ -565,7 +522,8 @@ struct SessionActor {
     turn_cancel: CancellationToken,
     cancel_drain_deadline_ms: Option<u64>,
     pending_cancel_replies: Vec<(oneshot::Sender<PortResult<CancelOutcome>>, CancelOutcome)>,
-    pending_native_work: Option<PendingNativeWork>,
+    /// A completed turn left native background work running.
+    pending_native_work: bool,
     event_tx: mpsc::Sender<ActorEvent>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<ActorEvent>,
@@ -621,7 +579,7 @@ pub fn spawn_session_actor(
         turn_cancel: CancellationToken::new(),
         cancel_drain_deadline_ms: None,
         pending_cancel_replies: Vec::new(),
-        pending_native_work: None,
+        pending_native_work: false,
         event_tx: event_tx.clone(),
         control_rx,
         event_rx,
@@ -633,20 +591,6 @@ pub fn spawn_session_actor(
         control_tx,
         event_tx,
     }
-}
-
-fn extract_turn_summary_preview(record: &HistoryTurnRecord, fallback: &str) -> String {
-    let mut joined = String::new();
-    for block in &record.assistant_blocks {
-        if let HistoryBlock::Text { text } = block {
-            joined.push_str(text);
-        }
-    }
-    let trimmed = joined.trim();
-    if trimmed.is_empty() {
-        return fallback.to_string();
-    }
-    trimmed.chars().take(SUMMARY_PREVIEW_MAX_CHARS).collect()
 }
 
 fn busy_turn_id_of_state(state: &SessionState) -> Option<&str> {
@@ -684,10 +628,6 @@ impl SessionActor {
         if let Some(abort) = self.prepare_abort.take() {
             abort.abort();
         }
-    }
-
-    fn active_or_retained_turn_id(&self) -> Option<TurnId> {
-        active_turn_id_of_state(&self.state).map(|id| TurnId(id.to_string()))
     }
 
     fn has_pending_late_activity_timer(&self) -> bool {
@@ -1299,38 +1239,6 @@ impl SessionActor {
             }
             ControlCommand::Steer { invocation, reply } => {
                 self.execute_steer(invocation, reply).await;
-                false
-            }
-            ControlCommand::AdmitChildDelegation {
-                child_session_id,
-                reply,
-            } => {
-                let active_turn_id = self.active_or_retained_turn_id();
-                let actions = self.step_with_trace(
-                    KernelEvent::RequestChildSessionCreate { child_session_id },
-                    "admit_child_delegation",
-                );
-
-                let mut result = Err(ChildRejectReason::MaxDepthExceeded);
-                for action in actions {
-                    match action {
-                        KernelAction::ChildSessionAdmitted { child_depth, .. } => {
-                            result = Ok(ChildAdmissionGrant {
-                                child_depth,
-                                inherited_custom_acp: self.opts.custom_acp.clone(),
-                                inherited_project_root: self.current_workdir(),
-                                active_turn_id: active_turn_id.clone(),
-                            });
-                        }
-                        KernelAction::ChildSessionRejected { reason, .. } => {
-                            result = Err(reason);
-                        }
-                        _ => {}
-                    }
-                }
-                reply
-                    .send(result)
-                    .log_trace_opaque("actor.child_delegation_reply_send");
                 false
             }
             ControlCommand::Archive { reply } => {
@@ -2024,7 +1932,6 @@ impl SessionActor {
                 mut finalization_ctx,
             } => {
                 self.cancel_drain_deadline_ms = None;
-                finalization_ctx.is_delegated_child = self.opts.parent_delegation.is_some();
                 finalization_ctx.has_worktree_or_project = self.current_workdir().is_some();
 
                 let workdir = self.current_workdir();
@@ -2075,15 +1982,11 @@ impl SessionActor {
                     .await,
                 );
                 if has_native_bg && outcome == TurnOutcome::Completed {
-                    self.pending_native_work = Some(PendingNativeWork { outcome, reason });
+                    self.pending_native_work = true;
                 }
                 follow_ups.push_back(KernelEvent::SettlingCompleted { generation });
             }
-            KernelAction::FinalizeTurn {
-                turn_id,
-                reason,
-                outcome,
-            } => {
+            KernelAction::FinalizeTurn { turn_id, .. } => {
                 if self.flush_active_turn() {
                     self.deps
                         .inbox
@@ -2094,13 +1997,6 @@ impl SessionActor {
                             SubmissionStage::Settled,
                         )
                         .log_warn_if_err("actor.mark_settled");
-                    let defer_for_native = self
-                        .pending_native_work
-                        .as_ref()
-                        .is_some_and(|w| w.outcome == TurnOutcome::Completed);
-                    if !defer_for_native {
-                        self.notify_parent_if_delegated(outcome, &reason);
-                    }
                 }
                 if let Some(wake) = &self.opts.supervisor_wake {
                     wake.notify_one();
@@ -2110,9 +2006,8 @@ impl SessionActor {
                 turn_id,
                 interrupted,
             } => {
-                if let Some(pending) = self.pending_native_work.take() {
-                    if interrupted {
-                        self.history_sink
+                if std::mem::take(&mut self.pending_native_work) && interrupted {
+                    self.history_sink
                             .record_chat_failed_notice(
                                 &turn_id,
                                 "",
@@ -2121,79 +2016,12 @@ impl SessionActor {
                                 "Background agent work ended before returning to idle; result is unknown.",
                             )
                             .await;
-                        self.notify_parent_if_delegated(
-                            TurnOutcome::Interrupted,
-                            &TurnTerminalReason::StartupInterruptedUnknown,
-                        );
-                    } else {
-                        self.notify_parent_if_delegated(pending.outcome, &pending.reason);
-                    }
                 }
             }
             KernelAction::SendAgentSteer { .. }
             | KernelAction::SteerRejected { .. }
             | KernelAction::ChildSessionAdmitted { .. }
             | KernelAction::ChildSessionRejected { .. } => {}
-        }
-    }
-
-    fn notify_parent_if_delegated(&self, outcome: TurnOutcome, reason: &TurnTerminalReason) {
-        let Some(target) = &self.opts.parent_delegation else {
-            return;
-        };
-        let fallback = match reason {
-            TurnTerminalReason::Completed => "completed".to_string(),
-            TurnTerminalReason::Canceled => "canceled".to_string(),
-            TurnTerminalReason::AgentFailed { code } => format!("failed: {code}"),
-            TurnTerminalReason::SilentNoOutput => "failed: silent_no_output".to_string(),
-            TurnTerminalReason::StartupInterruptedUnknown => "failed: interrupted".to_string(),
-        };
-        let summary_preview = {
-            let guard = self.active_turn.lock();
-            match &*guard {
-                Some(buf) => extract_turn_summary_preview(&buf.record, &fallback),
-                None => fallback,
-            }
-        };
-        let Some(receipt) = plan_delegated_receipt(
-            &target.parent_session_id.0,
-            &target.operation_id,
-            &self.opts.session_id.0,
-            outcome,
-            &summary_preview,
-        ) else {
-            return;
-        };
-        let requester_id = if self.state.default_requester_user_id.is_empty() {
-            "local-host".to_string()
-        } else {
-            self.state.default_requester_user_id.clone()
-        };
-        let recorded = self
-            .deps
-            .inbox
-            .record_delegated_result(&DelegatedResultRecord {
-                workspace_id: self.opts.workspace_id.clone(),
-                parent_session_id: target.parent_session_id.clone(),
-                user_id: UserId(requester_id),
-                operation_id: receipt.operation_id.clone(),
-                child_session_id: self.opts.session_id.clone(),
-                source_turn_id: target.source_turn_id.clone(),
-                chain_depth: self.opts.depth,
-                succeeded: receipt.succeeded,
-                summary_preview: receipt.summary_preview.clone(),
-            })
-            .unwrap_or(true);
-
-        if recorded {
-            let parent_handle = target.parent_handle.clone();
-            let outbound: DelegatedReceipt = receipt;
-            self.spawner.spawn(async move {
-                parent_handle
-                    .send_event(KernelEvent::EnqueueDelegationReceipt { receipt: outbound })
-                    .await
-                    .log_warn_if_err("actor.send_delegation_receipt");
-            });
         }
     }
 

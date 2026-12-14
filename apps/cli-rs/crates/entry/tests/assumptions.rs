@@ -105,7 +105,7 @@ fn proc_net_tcp_four_tuple_rejects_different_loopback_ip_spoofing_same_port() {
 
 #[cfg(unix)]
 #[test]
-fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket_buffer() {
+fn live_daemon_enforces_mcp_http_guards_serves_mcp_tools_and_caps_terminal_socket_buffer() {
     use std::os::unix::net::UnixStream;
 
     let lody_bin = build_workspace_binary("lody", "lody");
@@ -272,10 +272,7 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
     assert_eq!(report["workspaces"]["mountedCount"], 1);
 
     let wait_until = Instant::now() + Duration::from_secs(10);
-    let mut saw_accepted_child = false;
-    let mut saw_rejected_grandchild = false;
     let mut saw_schedule_proposed = false;
-    let mut saw_parent_receipt_wakeup = false;
 
     while Instant::now() < wait_until {
         if let Ok(raw) = fs::read_to_string(&event_log) {
@@ -283,55 +280,22 @@ fn live_daemon_enforces_mcp_http_guards_delegates_child_and_caps_terminal_socket
                 .lines()
                 .filter_map(|l| serde_json::from_str(l).ok())
                 .collect();
-            saw_accepted_child = events.iter().any(|e| {
-                e.get("event").and_then(Value::as_str) == Some("mcp-delegate")
-                    && e.get("outcome")
-                        .and_then(Value::as_str)
-                        .is_some_and(|o| o.starts_with("accepted:"))
-            });
-            saw_rejected_grandchild = events.iter().any(|e| {
-                e.get("event").and_then(Value::as_str) == Some("mcp-delegate")
-                    && e.get("outcome")
-                        .and_then(Value::as_str)
-                        .is_some_and(|o| o.starts_with("rejected:"))
-            });
             saw_schedule_proposed = events.iter().any(|e| {
                 e.get("event").and_then(Value::as_str) == Some("mcp-schedule")
                     && e.get("outcome").and_then(Value::as_str).is_some_and(|o| {
                         o.starts_with("accepted:") && o.contains("pending_confirmation")
                     })
             });
-            let parent_prompt_count = events
-                .iter()
-                .filter(|e| {
-                    e.get("event").and_then(Value::as_str) == Some("prompt-end")
-                        && e.get("mode").and_then(Value::as_str) == Some("reply")
-                })
-                .count();
-            saw_parent_receipt_wakeup = parent_prompt_count >= 1;
-            if saw_accepted_child
-                && saw_rejected_grandchild
-                && saw_schedule_proposed
-                && saw_parent_receipt_wakeup
-            {
+            if saw_schedule_proposed {
                 break;
             }
         }
         std::thread::yield_now();
     }
 
-    assert!(saw_accepted_child, "parent MCP delegation should succeed");
-    assert!(
-        saw_rejected_grandchild,
-        "child depth=1 MCP delegation to grandchild must be rejected"
-    );
     assert!(
         saw_schedule_proposed,
         "lody_schedule must persist a pending_confirmation proposal card through wired loro-repo-rs"
-    );
-    assert!(
-        saw_parent_receipt_wakeup,
-        "parent session must automatically wake with child completion receipt batch"
     );
 }
 
@@ -528,41 +492,28 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
     assert!(sess_body.contains("session/create_response"));
 
     let wait_until = Instant::now() + Duration::from_secs(10);
-    let mut saw_stdio_delegation = false;
-    let mut saw_parent_wakeup = false;
+    let mut saw_stdio_tool_call = false;
     while Instant::now() < wait_until {
         if let Ok(raw) = fs::read_to_string(&event_log) {
             let events: Vec<Value> = raw
                 .lines()
                 .filter_map(|l| serde_json::from_str(l).ok())
                 .collect();
-            saw_stdio_delegation = events.iter().any(|e| {
-                e.get("event").and_then(Value::as_str) == Some("mcp-delegate")
+            saw_stdio_tool_call = events.iter().any(|e| {
+                e.get("event").and_then(Value::as_str) == Some("mcp-schedule")
                     && e.get("outcome")
                         .and_then(Value::as_str)
                         .is_some_and(|o| o.starts_with("accepted:"))
             });
-            let reply_ends = events
-                .iter()
-                .filter(|e| {
-                    e.get("event").and_then(Value::as_str) == Some("prompt-end")
-                        && e.get("mode").and_then(Value::as_str) == Some("reply")
-                })
-                .count();
-            saw_parent_wakeup = reply_ends >= 2;
-            if saw_stdio_delegation && saw_parent_wakeup {
+            if saw_stdio_tool_call {
                 break;
             }
         }
         std::thread::yield_now();
     }
     assert!(
-        saw_stdio_delegation,
+        saw_stdio_tool_call,
         "LODY_MCP_HTTP_DISABLED=1 must fall back to lody mcp-stdio without StorageLease contention"
-    );
-    assert!(
-        saw_parent_wakeup,
-        "child delegated through lody mcp-stdio must wake parent with completion receipt"
     );
 
     let marker_file = home_dir.join("automation-ready.txt");
