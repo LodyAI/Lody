@@ -62,8 +62,9 @@ protection, so it does not explain the plaintext reports.
    Otherwise it opens a temporary `SessionDocument` outside `sessions`, under the
    doc's local ownership chain, and destroys it with status preserved. The cloud
    room is joined outside that wrapper. History waits at most 8 s for the first
-   sync, unless a room retained by an earlier read is still pending; list and
-   status do not wait. The room is then kept until its first sync
+   sync. A pending renderer or reader bridge already owns the join, so later
+   reads use the replica immediately. List and status do not wait for sync.
+   The room is then kept until its first sync
    completes or `TRANSIENT_DOC_ROOM_RETAIN_MS` (150 s, longer than the 120 s
    Streams deadline) elapses. Releasing it right after the read would abort every
    slow first sync, so a large transcript would never reach the replica and a
@@ -71,10 +72,15 @@ protection, so it does not explain the plaintext reports.
    bridge registry, so a live `getOrCreateSessionDoc`, a renderer leave and
    manager cleanup cancel it. A failed wrapper cleanup is logged and never
    replaces the completed read. The doc stays loaded while a local renderer room
-   or a retained room still uses it. This Machine's own Sessions keep the cached
-   execution doc. A Session whose doc cannot be read degrades only its own item:
-   list falls back to the live presence/RPC state, and status reports that item's
+   or a retained room still uses it. An unreadable doc affects only its own item.
+   List falls back to the live presence/RPC state, and status reports that item's
    original error. Neither fails its siblings or caches the failure.
+4. **Local list and status reads do not adopt execution docs.** A busy filter
+   can inspect every local Session because queued work can outlive presence.
+   Prefer the idle native reader. Otherwise borrow a live wrapper without
+   renewing its idle clock, or read a temporary replica without joining a room.
+   Wait for an ongoing cleanup before choosing the owner. Local history keeps
+   its existing read path.
 
 ## Alternatives
 
@@ -99,6 +105,9 @@ protection, so it does not explain the plaintext reports.
 
 - After 5 idle minutes, the first catalog read reports `catalog_syncing` again
   until the new reader reaches its baseline.
+- Repeat scans can reload idle docs. Yielding after each temporary local read
+  lets V8 finalize unloaded handles. Collection timing and the WebAssembly
+  linear memory high-water mark remain outside the reader's control.
 - List and status for another Machine's Session answer from the replica as it
   is; the retained room refreshes it for the next read. Liveness still comes from
   presence and the owner's RPC snapshot.
@@ -126,5 +135,8 @@ protection, so it does not explain the plaintext reports.
   a failed wrapper cleanup keeps the completed read; adopting the doc releases a
   retained room; one unreadable Session leaves list and status siblings intact
   and recovers on the next call.
-- Not verified against live Streams with a stalled room. The renderer-protection
-  branch of the retained room is covered by review, not by a test.
+- The same suite checks local queued work, cache membership, idle timestamps,
+  cleanup racing a read, and a later page whose room stays unopened.
+- `apps/cli/tests/loro-doc-unload-data-plane-integration.test.ts` verifies that
+  reads during a stalled renderer join keep its replica intact. The stalled
+  cloud join is simulated.

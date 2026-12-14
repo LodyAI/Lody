@@ -1178,10 +1178,85 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
   const callTool = (name: string, args: Record<string, unknown>) =>
     runWithDaemonWorkspace(daemon, () => executeDaemonSessionTool(context(), name, args));
 
+  it('finds queued local work without adopting idle Sessions or opening their rooms', async () => {
+    stubCreateOptionsReaders();
+    vi.spyOn(sessionCommands, 'readSessionLiveStatusesMany').mockResolvedValue(new Map());
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const live = await manager.getOrCreateSessionDoc(sessionId);
+    const lastAccess = manager.cachedSessionDocLastAccessMs(sessionId);
+    const queuedId = await manager.createSession(machineId, 'custom', 'claude');
+    const idleId = await manager.createSession(machineId, 'custom', 'claude');
+    const queued = await manager.getOrCreateSessionDoc(queuedId);
+    await queued.pushMessageQueue({
+      task: 'Synthetic queued work',
+      userTurnId: 'queued-turn',
+      userId: ownerUserId,
+      timestamp: '2026-11-03T20:15:00.000Z',
+      project: undefined,
+    });
+    await manager.repo.flush();
+    await manager.cleanSessionDoc(queuedId, { preserveStatus: true });
+    const rooms = stubRemoteRoom(queuedId);
+    expect(manager.cachedSessionDocIds()).toEqual([sessionId]);
+
+    vi.setSystemTime(Date.now() + 60_000);
+    const listed = await callTool('lody_session_list', { executionState: 'busy' });
+    expect(JSON.parse(listed.content[0]?.text ?? '{}')).toMatchObject({
+      items: [{ id: queuedId, executionState: 'busy' }],
+    });
+    expect(manager.cachedSessionDocIds()).toEqual([sessionId]);
+
+    const status = await callTool('lody_session_status_many', { sessionIds: [queuedId, idleId] });
+    expect(JSON.parse(status.content[0]?.text ?? '{}')).toMatchObject({
+      items: [
+        { sessionId: queuedId, value: { execution: { phase: 'queued', queuedTurnCount: 1 } } },
+        { sessionId: idleId, value: { execution: { phase: 'idle' } } },
+      ],
+    });
+    expect(manager.cachedSessionDocIds()).toEqual([sessionId]);
+    expect(manager.peekSessionDoc(sessionId)).toBe(live);
+    expect(manager.cachedSessionDocLastAccessMs(sessionId)).toBe(lastAccess);
+    expect(live.isDestroyed).toBe(false);
+    expect(rooms).toHaveLength(0);
+  });
+
+  it('does not reopen a resident Session when observation races its cleanup', async () => {
+    await manager.getOrCreateSessionDoc(sessionId);
+    const cleanup = manager.cleanSessionDoc(sessionId, { preserveStatus: true });
+    const observation = manager.readSessionDocTransiently(sessionId, (doc) => doc.getMetaState(), {
+      localOnly: true,
+    });
+    await cleanup;
+    expect(await observation).toMatchObject({ id: sessionId });
+    expect(manager.cachedSessionDocIds()).toEqual([]);
+  });
+
+  it('leaves the next page untouched until its cursor is used', async () => {
+    stubCreateOptionsReaders();
+    vi.spyOn(sessionCommands, 'readSessionLiveStatusesMany').mockResolvedValue(new Map());
+    const remoteId = await createRemoteSession();
+    await manager.repo.upsertDocMeta(getSessionRoomId(sessionId), { lastMessageAt: 2000 });
+    await manager.repo.upsertDocMeta(getSessionRoomId(remoteId), { lastMessageAt: 1000 });
+    const rooms = stubRemoteRoom(remoteId);
+    const page = async (cursor?: string) => {
+      const result = await callTool('lody_session_list', { limit: 1, cursor });
+      return JSON.parse(result.content[0]?.text ?? '{}');
+    };
+    const first = await page();
+    expect(first).toMatchObject({ items: [{ id: sessionId }], nextCursor: expect.any(String) });
+    expect(rooms).toHaveLength(0);
+    const last = await page(first.nextCursor);
+    expect(last.items).toMatchObject([{ id: remoteId }]);
+    expect(last.nextCursor).toBeUndefined();
+    expect(rooms[0]?.released).toBe(false);
+    rooms[0]?.firstSync.resolve();
+  });
+
   it("reads another Machine's Sessions without keeping their rooms joined", async () => {
     // #2194: these reads joined other Machines' Session rooms for the life of
     // the daemon, so a room that never synced kept retrying forever.
     stubCreateOptionsReaders();
+    vi.spyOn(sessionCommands, 'readSessionLiveStatusesMany').mockResolvedValue(new Map());
     const remoteSessionId = await createRemoteSession();
     const rooms = stubRemoteRoom(remoteSessionId);
     const cachedBefore = manager.getConnectedRoomCount();
@@ -1210,8 +1285,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     });
     rooms[2]!.firstSync.resolve();
     await vi.waitFor(() => expect(rooms[2]!.released).toBe(true));
-    // Only this Machine's own listed Session joined the shared cache.
-    expect(manager.getConnectedRoomCount()).toBe(cachedBefore + 1);
+    expect(manager.getConnectedRoomCount()).toBe(cachedBefore);
   });
 
   it('answers history from the replica when a remote first sync stalls, then releases the room', async () => {
@@ -1238,13 +1312,14 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     );
     await vi.waitFor(() => expect(settled).toBe(true));
     expect((await retained).isError).not.toBe(true);
+    expect(rooms.map((room) => room.released)).toEqual([false]);
 
     await vi.advanceTimersByTimeAsync(TRANSIENT_DOC_ROOM_RETAIN_MS);
     await vi.waitFor(() => expect(rooms[0]!.released).toBe(true));
     // The next read joins again, so a recovered room can still reach the replica.
     const again = callTool('lody_session_history', { sessionId: remoteSessionId });
-    await vi.waitFor(() => expect(rooms).toHaveLength(3));
-    rooms[2]!.firstSync.resolve();
+    await vi.waitFor(() => expect(rooms).toHaveLength(2));
+    rooms[1]?.firstSync.resolve();
     expect((await again).isError).not.toBe(true);
   });
 

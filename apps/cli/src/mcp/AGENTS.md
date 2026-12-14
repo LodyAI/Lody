@@ -118,8 +118,9 @@ Parent instructions apply. Background: [README.md](README.md).
   8,000-token default, 128 KiB cap, optional `compact` format);
   keep the MCP surface bounded though the CLI retains `session history --all`. `session_list`
   and `session_status_many` derive busy/idle from the same history, durable queue, presence, and
-  Machine RPC snapshot. Other Machines' Sessions use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream);
-  an unreadable Session degrades only its own item.
+  Machine RPC snapshot. Use [transient reads](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream)
+  for local list/status replicas and other Machines' Sessions. An unreadable Session
+  degrades only its own item.
   Operation rules: [orchestration/AGENTS.md](../orchestration/AGENTS.md).
 - `session_history` pages through `SessionData.history.readVisiblePage`, never `getHistory()`:
   `limit` counts displayable turns, the cursor is the raw position from the previous page, and

@@ -374,6 +374,11 @@ See [session relations](../../../../specs/session-relations.md).
   and Operation acceptance keep their existing freshness requirements. Authorization and
   three-state presence are unchanged. Standalone CLI reads keep their own sync and
   `--offline` contracts.
+- Session lists without an execution filter read only the requested page. Busy/idle
+  filters may scan further because queued work can exist without live presence.
+  List and batch status read up to four Sessions concurrently. On this Machine
+  they use the idle native reader or [borrow a replica](../lib/loro/AGENTS.md#opening-a-doc-pulls-its-stream)
+  without growing the execution cache. Only status reads failure details.
 - Without an active Operation handle, an Agent must wait at least 5 seconds between calls
   and make at most **3 total attempts** (initial call plus 2 retries) for the same request.
   Reuse the identical arguments and `operationId`; never mint ids to bypass this budget.

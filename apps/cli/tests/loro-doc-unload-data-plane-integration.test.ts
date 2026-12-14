@@ -791,10 +791,21 @@ describe('session GC unloads the repo doc and invalidates its local data-plane r
         docId: hungDocId,
       });
 
-      // 1. Renderer joins the local room -> handleLocalDocRoomJoin enters
-      // withLocalDocOwnership(hungDocId) and awaits repo.joinDocRoom(hungDocId).
+      // 1. Renderer hydration is waiting on the cloud. Both observation paths
+      // must finish independently and leave the renderer on the same replica.
       await hungPeer.joinAndSync();
       await hungJoinEntered.promise;
+      const rendererDoc = (await manager.repo.openPersistedDoc(hungDocId)).doc;
+      for (const options of [{ localOnly: true }, { remoteSyncTimeoutMs: 8_000 }] as const) {
+        const queue = await manager.readSessionDocTransiently(
+          hungSessionId,
+          (doc) => doc.getMessageQueue(),
+          options
+        );
+        expect(queue).toEqual([]);
+      }
+      expect(manager.peekSessionDoc(hungSessionId)).toBeUndefined();
+      expect((await manager.repo.openPersistedDoc(hungDocId)).doc).toBe(rendererDoc);
 
       // 2. Local CLI dispatch calls getOrCreateSessionDoc(hungSessionId) while
       // the cloud joinDocRoom is still hung: it MUST cancel the bridge and

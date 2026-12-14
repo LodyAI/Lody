@@ -48,14 +48,19 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
 3. **读取其他 Machine 的会话改为临时读。** `readSessionDocTransiently` 对已缓存或正在初始化的
    doc 直接读取；否则在该 doc 的本地所有权链下，于 `sessions` 之外打开一个临时
    `SessionDocument`，读完以保留状态的方式销毁。云端 room 在该 wrapper 之外 join。
-   history 最多等待 8 s 完成首次同步，但如果之前读取保留的 room 仍在等待，就不再重复等待；list 和 status 不等待。随后 room 会保留到首次同步完成，
+   history 最多等待 8 s 完成首次同步。如果 renderer 或其他读取方已经在等待，后续读取直接使用本地副本。
+   list 和 status 不等待同步。随后 room 会保留到首次同步完成，
    或经过 `TRANSIENT_DOC_ROOM_RETAIN_MS`（150 s，长于 Streams 的 120 s 期限）为止。如果读完立即释放，
    每次较慢的首次同步都会被中止：大型对话记录永远到不了本地副本，已结束的 turn 也会一直显示忙碌。
    保留的 room 与 renderer bridge 共用登记表，因此正式的 `getOrCreateSessionDoc`、renderer 离开以及
    manager 清理都会取消它。临时 wrapper 清理失败只记录日志，绝不替换已完成的读取结果。
-   本地 renderer room 或保留中的 room 仍在使用该 doc 时，不会卸载它。当前 Machine 自己的会话继续使用
-   缓存中的执行 doc。某个会话的 doc 读不出来时，只降级它自己那一项：list 退回到实时
-   presence/RPC 状态，status 在该项上报告原始错误；不影响同批其他会话，也不缓存这次失败。
+   本地 renderer room 或保留中的 room 仍在使用该 doc 时，不会卸载它。某个会话的 doc 读不出来时，
+   只降级它自己那一项。list 退回到实时 presence/RPC 状态，status 在该项上报告原始错误。
+   同批其他会话不受影响，这次失败也不会被缓存。
+4. **本机 list 和 status 不把会话文档加入执行缓存。** 在线信号消失后仍可能有排队任务，
+   因此按忙碌状态筛选时可能需要检查所有本机会话。优先使用空闲会话的原生读取接口。
+   其他情况下，借用已打开的文档且不刷新闲置时间，或临时读取本地副本且不加入 room。
+   若文档正在清理，等清理完成后再判断归属。本机 history 沿用原有读取路径。
 
 ## 备选方案
 
@@ -72,6 +77,8 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
 ## 权衡
 
 - 闲置 5 分钟后，第一次 catalog 读取会重新返回 `catalog_syncing`，直到新 reader 达到 baseline。
+- 重复扫描可能需要重新加载空闲文档。每次临时读取本地副本后让出事件循环，给 V8 释放句柄的机会。
+  读取方无法控制实际回收时间和 WebAssembly 线性内存的峰值。
 - 其他 Machine 会话的 list 和 status 按本地副本现状作答，保留的 room 会为下一次读取刷新副本；
   活跃状态仍来自 presence 和所属 Machine 的 RPC 快照。
 - 始终无法同步的 room 会在之后每次读取时重新 join，并在 150 s 后释放；它的失败只表现为
@@ -91,4 +98,7 @@ Streams 补丁只在启用 payload protection 时生效，解释不了 plaintext
   直到首次同步后释放；首次同步卡住时 history 用本地副本作答，该 room 保留期间不再重复等待，并在上限时
   释放；之后的读取会重新 join；临时 wrapper 清理失败时保留已完成的读取结果；当前 Machine 正式接管该 doc
   时会释放保留的 room；单个会话读不出来时，list 和 status 的其他条目不受影响，下一次调用即可恢复。
-- 未在真实 Streams 和卡住的 room 上验证。保留 room 时保护 renderer 的分支只经过代码审查，没有测试覆盖。
+- 同一测试套件还验证本机排队任务、缓存中的文档、闲置时间、清理和读取并发的情形，
+  以及翻页前下一页的 room 保持未打开。
+- `apps/cli/tests/loro-doc-unload-data-plane-integration.test.ts` 模拟 renderer 加入云端 room
+  时发生阻塞，验证这时读取会话仍然保持 renderer 使用的副本不变。
