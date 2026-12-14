@@ -613,7 +613,7 @@ impl DaemonRuntime {
         Ok(view)
     }
 
-    fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
+    pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
         if self.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
             || tokio::runtime::Handle::try_current().is_err()
             || self.root_cancel.is_cancelled()

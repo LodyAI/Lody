@@ -2628,3 +2628,367 @@ async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_a
 
     runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_removal_or_revocation()
+ {
+    use lody_app::{AppQuery, ApplicationService};
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, DataPlanePushSink, DataPlaneRoom, MachineAccessCheck,
+        MachineAccessDecision, ProfileId, RemoteSyncHandle, SessionMetaSnapshot, StreamsSyncToken,
+        WellKnownDiscoveryDocument, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
+    };
+    use lody_runtime::{
+        DaemonRuntime, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
+        tick_workspace_remote_sync_at,
+    };
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    struct MapControlPlane;
+    impl ControlPlanePort for MapControlPlane {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            Err(PortError::auth_revoked("workspace removed remotely"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+            _session_id: &SessionId,
+            _request_token: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+    struct DummyBackend(Arc<MapControlPlane>, BackendProfile);
+    impl BackendPort for DummyBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.1
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self.0.as_ref()
+        }
+    }
+    struct MapEngine(Mutex<BTreeMap<String, WorkspaceSecurityMode>>);
+    impl EnginePort for MapEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn read_workspace_security_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(&workspace_id.0)
+                .cloned()
+                .unwrap_or(WorkspaceSecurityMode::Plaintext))
+        }
+        fn read_session_meta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn upsert_session_meta(&self, _meta: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+            _paused: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _keys: &[lody_ports::EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn sync_workspace_remote(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _remote_id: &str,
+        ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+            Ok(WorkspaceRemoteSyncOutcome {
+                health: WorkspaceRemoteSyncHealth::Current,
+                pending_outbox: 0,
+                last_error: None,
+            })
+        }
+    }
+    struct NoopRemoteSyncHandle;
+    impl DataPlanePushSink for NoopRemoteSyncHandle {
+        fn notify_room_updated(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+        fn push_session_presence(
+            &self,
+            _workspace_id: &str,
+            _session_id: &str,
+            _status: Option<serde_json::Value>,
+        ) {
+        }
+    }
+    impl RemoteSyncHandle for NoopRemoteSyncHandle {
+        fn shutdown(&self) {}
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+    let ws_plain = WorkspaceId("ws-cloud-plain".to_string());
+    let ws_e2ee = WorkspaceId("ws-cloud-e2ee".to_string());
+
+    // Write active plaintext catalog entry and retained E2EE binding for ws-cloud-e2ee.
+    std::fs::write(
+        data_dir.join("workspace-catalog.json"),
+        json!({
+            "schemaVersion": 1,
+            "workspaces": [
+                { "workspaceId": "ws-cloud-plain", "state": "active", "contentMode": "plaintext" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let e2ee_ws_dir = data_dir
+        .join("e2ee")
+        .join("acc_hash_1")
+        .join("ws-cloud-e2ee");
+    std::fs::create_dir_all(&e2ee_ws_dir).unwrap();
+    std::fs::write(
+        e2ee_ws_dir.join("binding.json"),
+        r#"{"workspaceId":"ws-cloud-e2ee"}"#,
+    )
+    .unwrap();
+
+    // Even if engine initially reports Plaintext for ws-cloud-e2ee before namespace init,
+    // runtime must mount it as Unknown (never Plaintext) until engine reports Encrypted.
+    let engine = Arc::new(MapEngine(Mutex::new(BTreeMap::from([
+        (
+            "ws-cloud-plain".to_string(),
+            WorkspaceSecurityMode::Plaintext,
+        ),
+        (
+            "ws-cloud-e2ee".to_string(),
+            WorkspaceSecurityMode::Plaintext,
+        ),
+    ]))));
+    let backend: Arc<dyn BackendPort> = Arc::new(DummyBackend(
+        Arc::new(MapControlPlane),
+        BackendProfile {
+            profile_id: ProfileId("prof_mount".to_string()),
+            server_origin: "https://api.example".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_mount".to_string(),
+                control_api_url: "https://api.example".to_string(),
+                auth_issuer_url: "https://api.example/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+    ));
+    let mid = MachineId("m_mount_test".to_string());
+    let make_deps = |with_backend: Option<Arc<dyn BackendPort>>| DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid.clone())),
+        default_cwd: PathBuf::from("."),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+        history: Arc::new(MemoryHistory::default()),
+        inbox: Arc::new(MemoryInbox::default()),
+        projects: Arc::new(FixedProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(RecordingDiff::default()),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(FakeAcpLauncher {
+            cancel_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(RecordingWorktree::default()),
+        backend: with_backend,
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    };
+    let runtime_local = DaemonRuntime::new(make_deps(None));
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: Some(UserId("u1".to_string())),
+    };
+    // Pure local runtime remains untouched (`mountedWorkspaces` empty on local Meta ping).
+    runtime_local
+        .notify_data_plane_room_changed(&WorkspaceId("lw_local".to_string()), &DataPlaneRoom::Meta);
+    let AppResponse::AttachedWorkspacesListed {
+        workspaces: local_mounted,
+    } = runtime_local
+        .query(&caller, AppQuery::ListAttachedWorkspaces)
+        .unwrap()
+    else {
+        panic!("expected AttachedWorkspacesListed");
+    };
+    assert!(local_mounted.is_empty());
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        make_deps(Some(Arc::clone(&backend))),
+        Duration::from_millis(50),
+    )
+    .with_data_dir(data_dir.clone());
+    runtime.set_remote_sync_handle(Arc::new(NoopRemoteSyncHandle));
+
+    let list_mounted = || match runtime
+        .query(&caller, AppQuery::ListAttachedWorkspaces)
+        .unwrap()
+    {
+        AppResponse::AttachedWorkspacesListed { workspaces } => workspaces,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    let mounted_initial = list_mounted();
+    assert_eq!(mounted_initial.len(), 2);
+    assert_eq!(mounted_initial[0].workspace_id, ws_e2ee);
+    assert_eq!(
+        mounted_initial[0].security_mode,
+        WorkspaceSecurityMode::Unknown
+    );
+    assert_eq!(mounted_initial[1].workspace_id, ws_plain);
+    assert_eq!(
+        mounted_initial[1].security_mode,
+        WorkspaceSecurityMode::Plaintext
+    );
+
+    // Upgrade ws-cloud-e2ee once E2EE hub loads its genesis hash -> Encrypted reflected in ListAttachedWorkspaces.
+    let ghash = "cd".repeat(32);
+    engine.0.lock().unwrap().insert(
+        "ws-cloud-e2ee".to_string(),
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: ghash.clone(),
+        },
+    );
+    runtime.notify_data_plane_room_changed(&ws_e2ee, &DataPlaneRoom::Meta);
+    let mounted_upgraded = list_mounted();
+    assert_eq!(
+        mounted_upgraded[0].security_mode,
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: ghash
+        }
+    );
+
+    // Mark ws-cloud-plain remote_missing & wipe ws-cloud-e2ee -> both detach cleanly.
+    std::fs::write(
+        data_dir.join("workspace-catalog.json"),
+        json!({
+            "schemaVersion": 1,
+            "workspaces": [
+                { "workspaceId": "ws-cloud-plain", "state": "remote_missing", "contentMode": "plaintext" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::remove_file(e2ee_ws_dir.join("binding.json")).unwrap();
+    std::fs::write(e2ee_ws_dir.join("removed.json"), r#"{"reason":"revoked"}"#).unwrap();
+    runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
+    for _ in 0..200 {
+        if list_mounted().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        list_mounted().is_empty(),
+        "removed/wiped cloud workspaces must detach"
+    );
+
+    // Standalone remote_sync_runner (no remote_sync_handle) also detaches on auth revocation.
+    let runtime_revoked =
+        DaemonRuntime::with_settling_timeout(make_deps(Some(backend)), Duration::from_millis(50));
+    runtime_revoked
+        .attach_workspace(&ws_plain, Some(WorkspaceSecurityMode::Plaintext))
+        .unwrap();
+    let sync_state = Arc::new(parking_lot::Mutex::new(WorkspaceRemoteSyncState::default()));
+    assert_eq!(
+        tick_workspace_remote_sync_at(
+            &runtime_revoked,
+            &ws_plain,
+            &sync_state,
+            1_000_000,
+            100,
+            RemoteSyncWakeReason::ExplicitReconnect,
+        )
+        .await,
+        None
+    );
+    assert!(sync_state.lock().revoked);
+    for _ in 0..200 {
+        let AppResponse::AttachedWorkspacesListed { workspaces } = runtime_revoked
+            .query(&caller, AppQuery::ListAttachedWorkspaces)
+            .unwrap()
+        else {
+            panic!("expected AttachedWorkspacesListed");
+        };
+        if workspaces.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let AppResponse::AttachedWorkspacesListed {
+        workspaces: after_revoke,
+    } = runtime_revoked
+        .query(&caller, AppQuery::ListAttachedWorkspaces)
+        .unwrap()
+    else {
+        panic!("expected AttachedWorkspacesListed");
+    };
+    assert!(
+        after_revoke.is_empty(),
+        "auth-revoked cloud workspace must detach"
+    );
+
+    runtime_local.shutdown().await;
+    runtime.shutdown().await;
+    runtime_revoked.shutdown().await;
+}

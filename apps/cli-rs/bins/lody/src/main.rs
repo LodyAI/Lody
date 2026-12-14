@@ -22,6 +22,202 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 #[cfg(feature = "connected")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LoginNetworkOverrides {
+    https_proxy: Option<String>,
+    no_proxy: Vec<String>,
+    custom_ca_bundle_path: Option<String>,
+}
+
+#[cfg(feature = "connected")]
+fn normalize_non_empty(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+#[cfg(feature = "connected")]
+fn push_no_proxy_csv(target: &mut Vec<String>, csv: &str) {
+    for part in csv.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty()
+            || target
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        target.push(trimmed.to_string());
+    }
+}
+
+#[cfg(feature = "connected")]
+fn merge_no_proxy_lists(primary: &[String], secondary: &[String]) -> Vec<String> {
+    let mut merged = Vec::with_capacity(primary.len() + secondary.len());
+    for item in primary.iter().chain(secondary.iter()) {
+        push_no_proxy_csv(&mut merged, item);
+    }
+    merged
+}
+
+#[cfg(feature = "connected")]
+fn env_ca_bundle_path_from_lookup<F>(lookup: F) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    for key in ["LODY_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+        if let Some(value) = normalize_non_empty(lookup(key)) {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "connected")]
+fn env_ca_bundle_path(host_env: &HostEnv) -> Option<PathBuf> {
+    let env_map = host_env.automation_command_env();
+    env_ca_bundle_path_from_lookup(|key| env_map.get(key).cloned())
+}
+
+#[cfg(feature = "connected")]
+fn parse_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<Option<String>, String> {
+    let arg = &args[*idx];
+    if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    if arg == flag {
+        let Some(next) = args.get(*idx + 1) else {
+            return Err(format!("{flag} requires a value"));
+        };
+        let trimmed = next.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{flag} requires a non-empty value"));
+        }
+        *idx += 1;
+        return Ok(Some(trimmed.to_string()));
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "connected")]
+fn extract_login_network_flags(
+    args: &[String],
+) -> Result<(LoginNetworkOverrides, Vec<String>), String> {
+    if args.first().map(String::as_str) != Some("login") {
+        return Ok((LoginNetworkOverrides::default(), args.to_vec()));
+    }
+    let mut overrides = LoginNetworkOverrides::default();
+    let mut remaining = Vec::with_capacity(args.len());
+    remaining.push(args[0].clone());
+    let mut idx = 1;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--" {
+            remaining.extend_from_slice(&args[idx..]);
+            break;
+        }
+        if let Some(proxy) = parse_flag_value(args, &mut idx, "--https-proxy")?
+            .or(parse_flag_value(args, &mut idx, "--proxy")?)
+        {
+            overrides.https_proxy = Some(proxy);
+            idx += 1;
+            continue;
+        }
+        if let Some(no_proxy) = parse_flag_value(args, &mut idx, "--no-proxy")? {
+            push_no_proxy_csv(&mut overrides.no_proxy, &no_proxy);
+            idx += 1;
+            continue;
+        }
+        if let Some(ca) = parse_flag_value(args, &mut idx, "--ca-bundle")?.or(parse_flag_value(
+            args,
+            &mut idx,
+            "--custom-ca-bundle-path",
+        )?) {
+            overrides.custom_ca_bundle_path = Some(ca);
+            idx += 1;
+            continue;
+        }
+        remaining.push(arg.clone());
+        idx += 1;
+    }
+    Ok((overrides, remaining))
+}
+
+#[cfg(feature = "connected")]
+fn resolve_login_network_policies(
+    host_env: &HostEnv,
+    overrides: &LoginNetworkOverrides,
+    env_ca: Option<PathBuf>,
+) -> (
+    lody_ports::BackendNetworkPolicy,
+    lody_ports::BackendNetworkPolicy,
+) {
+    let explicit_proxy = normalize_non_empty(overrides.https_proxy.clone());
+    let env_proxy = normalize_non_empty(host_env.https_proxy.clone());
+    let ca_bundle = normalize_non_empty(overrides.custom_ca_bundle_path.clone())
+        .map(PathBuf::from)
+        .or(env_ca);
+
+    let discovery_network = lody_ports::BackendNetworkPolicy {
+        custom_ca_bundle_path: ca_bundle.clone(),
+        https_proxy: explicit_proxy.clone().or(env_proxy),
+        no_proxy: merge_no_proxy_lists(&overrides.no_proxy, &host_env.no_proxy),
+        connect_timeout_ms: Some(10_000),
+    };
+    let persisted_network = lody_ports::BackendNetworkPolicy {
+        custom_ca_bundle_path: ca_bundle,
+        https_proxy: explicit_proxy,
+        no_proxy: overrides.no_proxy.clone(),
+        connect_timeout_ms: Some(10_000),
+    };
+    (discovery_network, persisted_network)
+}
+
+#[cfg(feature = "connected")]
+fn execute_login_with_network_and_ca(
+    host_env: &HostEnv,
+    server: &str,
+    overrides: &LoginNetworkOverrides,
+    env_ca: Option<PathBuf>,
+) -> PortResult<lody_backend::ServerProfile> {
+    let (discovery_network, persisted_network) =
+        resolve_login_network_policies(host_env, overrides, env_ca);
+    let mut profile = lody_backend::discover_server_profile_blocking(server, discovery_network)?;
+    profile.network = persisted_network;
+    lody_backend::save_server_profile(&host_env.data_dir, &profile)?;
+    Ok(profile)
+}
+
+#[cfg(feature = "connected")]
+fn execute_login_with_network(
+    host_env: &HostEnv,
+    server: &str,
+    overrides: &LoginNetworkOverrides,
+) -> PortResult<lody_backend::ServerProfile> {
+    execute_login_with_network_and_ca(host_env, server, overrides, env_ca_bundle_path(host_env))
+}
+
+#[cfg(not(feature = "connected"))]
+#[derive(Debug, Default)]
+struct LoginNetworkOverrides;
+
+#[cfg(not(feature = "connected"))]
+fn extract_login_network_flags(
+    args: &[String],
+) -> Result<(LoginNetworkOverrides, Vec<String>), String> {
+    Ok((LoginNetworkOverrides, args.to_vec()))
+}
+
+#[cfg(feature = "connected")]
 fn load_server_backend_for_profile(
     base_data_dir: &std::path::Path,
     profile: &lody_backend::ServerProfile,
@@ -65,7 +261,19 @@ fn resolve_connected_composition(
     Option<Arc<lody_backend::CloudSyncBridge>>,
 )> {
     let cloud_env = cloud_env_from_host(host_env);
-    if let Some(profile) = lody_backend::load_server_profile(&host_env.data_dir)? {
+    if let Some(mut profile) = lody_backend::load_server_profile(&host_env.data_dir)? {
+        profile.network.https_proxy = normalize_non_empty(profile.network.https_proxy.take())
+            .or_else(|| normalize_non_empty(cloud_env.https_proxy.clone()));
+        profile.network.no_proxy =
+            merge_no_proxy_lists(&profile.network.no_proxy, &cloud_env.no_proxy);
+        if profile
+            .network
+            .custom_ca_bundle_path
+            .as_ref()
+            .is_none_or(|p| p.as_os_str().is_empty())
+        {
+            profile.network.custom_ca_bundle_path = env_ca_bundle_path(host_env);
+        }
         let effective_data_dir = profile.scoped_data_dir(&host_env.data_dir);
         let has_isolated_backend_profile = !profile.server_id.is_official_cloud();
         let bridge = lody_backend::CloudSyncBridge::from_profile_and_env(
@@ -193,6 +401,13 @@ fn compose_runtime(
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cli_log_level, cli_args) = match doctor::extract_global_log_level(&args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::from(2);
+        }
+    };
+    let (login_network_overrides, cli_args) = match extract_login_network_flags(&cli_args) {
         Ok(parsed) => parsed,
         Err(err) => {
             eprintln!("{err}");
@@ -364,18 +579,7 @@ fn main() -> ExitCode {
         DispatchPlan::Login { server, json } => {
             #[cfg(feature = "connected")]
             {
-                let network = lody_ports::BackendNetworkPolicy {
-                    custom_ca_bundle_path: None,
-                    https_proxy: host_env.https_proxy.clone(),
-                    no_proxy: Vec::new(),
-                    connect_timeout_ms: Some(10_000),
-                };
-                match lody_backend::discover_server_profile_blocking(&server, network).and_then(
-                    |profile| {
-                        lody_backend::save_server_profile(&host_env.data_dir, &profile)?;
-                        Ok(profile)
-                    },
-                ) {
+                match execute_login_with_network(&host_env, &server, &login_network_overrides) {
                     Ok(profile) => {
                         if json {
                             println!(
@@ -410,6 +614,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "connected"))]
             {
+                let LoginNetworkOverrides = login_network_overrides;
                 drop(server);
                 let msg = "connected backend feature is disabled in this local-only build";
                 if json {
@@ -1015,5 +1220,214 @@ mod tests {
         .expect("compose runtime with official cloud profile and desktop default URLs");
         assert!(runtime.is_connected_composition());
         drop(runtime);
+    }
+
+    #[cfg(feature = "connected")]
+    #[test]
+    fn login_does_not_persist_transient_env_proxy_honors_no_proxy_and_resolves_ca_bundle() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        const SYNTHETIC_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBlzCCAT2gAwIBAgIUaNpG+mUgja51xZCx8ghWjz0GII0wCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbG9keS1zeW50aGV0aWMtdGVzdC1jYTAeFw0yNjEyMTQwODMx
+NTFaFw0zNjEyMTEwODMxNTFaMCExHzAdBgNVBAMMFmxvZHktc3ludGhldGljLXRl
+c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARwuqU0GHmafBIw3j0935Ps
+cieE8JrgywZJxenNJAYxajOoytW4QmBxBmA+9SjM1VWbQ4q1HXETvWKZTAF2DOmj
+o1MwUTAdBgNVHQ4EFgQUzzm1kM89XMXXNHVfVhaFMgv9nk4wHwYDVR0jBBgwFoAU
+zzm1kM89XMXXNHVfVhaFMgv9nk4wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
+7BhCWz3ERdvPv/L8lSVuchCFZzANp/IT5KYl
+-----END CERTIFICATE-----
+";
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let node_ca = dir.path().join("node-extra-ca.pem");
+        let lody_ca = dir.path().join("lody-ca.pem");
+        let cli_ca = dir.path().join("cli-ca.pem");
+        for path in [&node_ca, &lody_ca, &cli_ca] {
+            std::fs::write(path, SYNTHETIC_CA_PEM).unwrap();
+        }
+
+        // Dead trap proxy: if discovery fails to honor NO_PROXY, it hits this listener and fails 502.
+        let trap_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        trap_listener.set_nonblocking(true).unwrap();
+        let trap_port = trap_listener.local_addr().unwrap().port();
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_done = Arc::new(AtomicBool::new(false));
+        let trap_hit_c = Arc::clone(&trap_hit);
+        let trap_done_c = Arc::clone(&trap_done);
+        let trap_thread = std::thread::spawn(move || {
+            while !trap_done_c.load(Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = trap_listener.accept() {
+                    trap_hit_c.store(true, Ordering::SeqCst);
+                    drop(
+                        stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"),
+                    );
+                }
+                std::thread::yield_now();
+            }
+        });
+
+        let disc_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let disc_port = disc_listener.local_addr().unwrap().port();
+        let disc_origin = format!("http://127.0.0.1:{disc_port}");
+        let disc_origin_resp = disc_origin.clone();
+        let disc_hits = Arc::new(AtomicUsize::new(0));
+        let disc_hits_c = Arc::clone(&disc_hits);
+        let disc_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = disc_listener.accept().unwrap();
+                disc_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                drop(stream.read(&mut buf));
+                let body = serde_json::json!({
+                    "schemaVersion": 1,
+                    "instanceId": "inst-proxy-test",
+                    "controlApiUrl": format!("{disc_origin_resp}/api"),
+                    "authIssuerUrl": format!("{disc_origin_resp}/auth"),
+                    "capabilities": { "features": { "capabilities": ["cloudSync"] } }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        // 1. Transient HTTPS_PROXY + NO_PROXY + NODE_EXTRA_CA_CERTS in env:
+        //    - discovery honors NO_PROXY (never hits trap proxy)
+        //    - server-profile.json leaves https_proxy: null and no_proxy: [], while storing CA bundle path
+        let transient_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            lody_env::keys::HTTPS_PROXY => Some(format!("http://127.0.0.1:{trap_port}")),
+            lody_env::keys::NO_PROXY => Some("127.0.0.1,.corp.internal".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let node_extra_ca = env_ca_bundle_path_from_lookup(|key| match key {
+            "NODE_EXTRA_CA_CERTS" => Some(node_ca.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(node_extra_ca, Some(node_ca.clone()));
+
+        let no_cli_flags = LoginNetworkOverrides::default();
+        let saved = execute_login_with_network_and_ca(
+            &transient_env,
+            &disc_origin,
+            &no_cli_flags,
+            node_extra_ca,
+        )
+        .expect("discovery should bypass trap proxy via NO_PROXY");
+        assert!(!trap_hit.load(Ordering::SeqCst));
+        assert_eq!(saved.network.https_proxy, None);
+        assert!(saved.network.no_proxy.is_empty());
+        assert_eq!(saved.network.custom_ca_bundle_path, Some(node_ca.clone()));
+
+        let profile_raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(data_dir.join("server-profile.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            profile_raw["network"]["https_proxy"],
+            serde_json::Value::Null
+        );
+        assert_eq!(profile_raw["network"]["no_proxy"], serde_json::json!([]));
+        assert_eq!(
+            profile_raw["network"]["custom_ca_bundle_path"],
+            serde_json::json!(node_ca.to_string_lossy())
+        );
+        assert_eq!(
+            profile_raw["network"]["connect_timeout_ms"],
+            serde_json::json!(10_000)
+        );
+
+        // After closing transient HTTPS_PROXY, runtime composition resolves cleanly without any dead proxy.
+        let clean_env = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let (resolved, _) =
+            resolve_connected_composition(&clean_env, &clock).expect("compose without env proxy");
+        let loaded_backend = resolved.backend.expect("backend from server profile");
+        assert_eq!(loaded_backend.profile().network.https_proxy, None);
+        assert_eq!(
+            loaded_backend.profile().network.custom_ca_bundle_path,
+            Some(node_ca.clone())
+        );
+
+        // 2. Explicit CLI flags (--https-proxy, --no-proxy, --ca-bundle) persist cleanly,
+        //    and LODY_CA_BUNDLE outranks NODE_EXTRA_CA_CERTS when CLI CA is absent.
+        let both_ca = env_ca_bundle_path_from_lookup(|key| match key {
+            "LODY_CA_BUNDLE" => Some(lody_ca.to_string_lossy().into_owned()),
+            "NODE_EXTRA_CA_CERTS" => Some(node_ca.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(both_ca, Some(lody_ca.clone()));
+        let env_without_proxy = HostEnv::from_lookup(|key| match key {
+            lody_env::keys::HOME => Some(home.to_string_lossy().into_owned()),
+            lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+            lody_env::keys::USER => Some("tester".to_string()),
+            _ => None,
+        })
+        .unwrap();
+
+        let args = vec![
+            "login".to_string(),
+            "--server".to_string(),
+            disc_origin.clone(),
+            "--https-proxy".to_string(),
+            "http://explicit-proxy:3128".to_string(),
+            "--no-proxy=127.0.0.1,.corp.local".to_string(),
+            "--ca-bundle".to_string(),
+            cli_ca.to_string_lossy().into_owned(),
+        ];
+        let (overrides, stripped) = extract_login_network_flags(&args).unwrap();
+        assert_eq!(
+            stripped,
+            vec![
+                "login".to_string(),
+                "--server".to_string(),
+                disc_origin.clone()
+            ]
+        );
+        // Transient env proxy NOT active in discovery/persist when explicit override points at explicit-proxy,
+        // and NO_PROXY still bypasses explicit-proxy for 127.0.0.1 during discovery.
+        let saved_explicit = execute_login_with_network_and_ca(
+            &env_without_proxy,
+            &disc_origin,
+            &overrides,
+            both_ca,
+        )
+        .expect("explicit login discovery succeeds with NO_PROXY");
+        assert_eq!(
+            saved_explicit.network.https_proxy.as_deref(),
+            Some("http://explicit-proxy:3128")
+        );
+        assert_eq!(
+            saved_explicit.network.no_proxy,
+            vec!["127.0.0.1", ".corp.local"]
+        );
+        assert_eq!(saved_explicit.network.custom_ca_bundle_path, Some(cli_ca));
+
+        trap_done.store(true, Ordering::SeqCst);
+        trap_thread.join().unwrap();
+        disc_thread.join().unwrap();
+        assert_eq!(disc_hits.load(Ordering::SeqCst), 2);
     }
 }

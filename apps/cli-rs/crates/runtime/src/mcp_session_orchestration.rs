@@ -1606,11 +1606,16 @@ impl DaemonRuntime {
         let title = non_empty_trimmed_owned(req.title.as_deref())
             .unwrap_or_else(|| derive_session_title(&prompt));
         let history_backend = if is_remote {
-            Some("loro".to_string())
+            self.resolve_remote_create_history_backend(
+                &data_plane,
+                &req.workspace_id,
+                &target_machine_id,
+                invoking_meta.and_then(|m| m.history_backend.as_deref()),
+            )
         } else {
             invoking_meta.and_then(|m| m.history_backend.clone())
         };
-        let is_roost = !is_remote && history_backend.as_deref() == Some("roost");
+        let is_roost = history_backend.as_deref() == Some("roost");
         let root_id = resolve_root_conversation_id(&req.invoking_session_id.0, &metas)
             .unwrap_or_else(|| req.invoking_session_id.0.clone());
 
@@ -1700,14 +1705,16 @@ impl DaemonRuntime {
                     &meta_fields,
                 )?;
             }
-            let already_has_turn = data_plane
-                .read_loro_session_history_entries(&req.workspace_id, &target_sid)
-                .unwrap_or_default()
-                .iter()
-                .any(|e| {
-                    e.get("role").and_then(Value::as_str) == Some("user")
-                        && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
-                });
+            let existing_entries = if is_roost {
+                data_plane.roost_read_raw_entries(&req.workspace_id, &target_sid)
+            } else {
+                data_plane.read_loro_session_history_entries(&req.workspace_id, &target_sid)
+            }
+            .unwrap_or_default();
+            let already_has_turn = existing_entries.iter().any(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
+            });
             if !already_has_turn {
                 data_plane.mutate_loro_session_doc(
                     &req.workspace_id,
