@@ -2443,155 +2443,11 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_observer() {
+async fn remote_dispatch_recovers_on_reconnect_and_releases_observer() {
     let ws = WorkspaceId("ws-remote-1".to_string());
     let principal = caller_principal("user-1");
 
-    // 1. Initial push fails (503). Caller ONLY polls `lody_operation(get)` (never resends create
-    //    and never restarts). Push recovers cleanly, observer stays retained while Active, remote
-    //    completion is read back via sync_room_for_read_blocking, and observer is released.
-    {
-        let cp = RemoteTestControlPlane {
-            auth_user: Some("user-1".to_string()),
-            denied_machines: BTreeSet::new(),
-            denied_projects: BTreeSet::new(),
-            fail_kind: None,
-        };
-        let (runtime, _, remote_hub, remote_handle, inbox, launches) =
-            setup_remote_env(cp, true, false).await;
-        remote_handle.set_fail_doc_push_once();
-
-        let created = extract_json_payload(
-            runtime
-                .execute(
-                    &principal,
-                    AppCommand::McpSessionCreate {
-                        req: make_create_req(
-                            "op-poll-recovers",
-                            Some("machine-remote"),
-                            Some("remote-proj-1"),
-                        ),
-                    },
-                )
-                .unwrap(),
-        );
-        assert_eq!(created["state"], json!("active"));
-        assert_eq!(created["items"][0]["inputDurable"], json!(false));
-        let sid = created["items"][0]["target"]["sessionId"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let tid = created["items"][0]["target"]["userTurnId"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(remote_handle.observer_count(&sid), 0);
-        assert!(
-            remote_hub
-                .read_loro_session_history_entries(&ws, &sid)
-                .unwrap_or_default()
-                .is_empty(),
-            "failed push must leave remote doc empty before lody_operation poll"
-        );
-
-        let polled = extract_json_payload(
-            runtime
-                .query(
-                    &principal,
-                    AppQuery::McpOperationGet {
-                        req: McpOperationGetRequest {
-                            workspace_id: ws.clone(),
-                            invoking_session_id: SessionId("seed-sess-1".to_string()),
-                            operation_id: "op-poll-recovers".to_string(),
-                        },
-                    },
-                )
-                .unwrap(),
-        );
-        assert_eq!(polled["state"], json!("active"));
-        assert_eq!(polled["items"][0]["inputDurable"], json!(true));
-        assert_eq!(
-            remote_handle.observer_count(&sid),
-            1,
-            "active delegated op must retain observer beyond transient lease"
-        );
-        assert_eq!(
-            remote_hub
-                .read_loro_session_history_entries(&ws, &sid)
-                .unwrap()
-                .iter()
-                .filter(|e| e.get("id").and_then(Value::as_str) == Some(tid.as_str()))
-                .count(),
-            1,
-            "lody_operation recovery must deliver turn exactly once"
-        );
-        assert!(
-            remote_hub
-                .read_session_meta_entry(&ws, &sid)
-                .unwrap()
-                .is_some(),
-            "Meta must reach remote once doc push recovers"
-        );
-
-        // Simulate remote executor finishing turn without pushing SSE; `lody_operation` pulls
-        // via sync_room_for_read_blocking, settles Succeeded, and releases observer.
-        complete_remote_assistant_turn(
-            &remote_hub,
-            &ws,
-            &sid,
-            "asst-poll-done",
-            &tid,
-            "Remote completed",
-            "2026-12-13T10:00:05.000Z",
-        );
-
-        let syncs_before = remote_handle
-            .session_sync_calls
-            .lock()
-            .expect("syncs")
-            .len();
-        let finished = extract_json_payload(
-            runtime
-                .query(
-                    &principal,
-                    AppQuery::McpOperationGet {
-                        req: McpOperationGetRequest {
-                            workspace_id: ws.clone(),
-                            invoking_session_id: SessionId("seed-sess-1".to_string()),
-                            operation_id: "op-poll-recovers".to_string(),
-                        },
-                    },
-                )
-                .unwrap(),
-        );
-        assert_eq!(finished["state"], json!("finished"));
-        assert_eq!(
-            finished["completion"]["value"]["items"][0]["status"],
-            json!("succeeded")
-        );
-        assert_eq!(
-            finished["completion"]["value"]["items"][0]["output"]["text"],
-            json!("Remote completed")
-        );
-        assert!(
-            remote_handle
-                .session_sync_calls
-                .lock()
-                .expect("syncs")
-                .len()
-                > syncs_before,
-            "lody_operation wait must pull remote session via sync_room_for_read_blocking"
-        );
-        assert_eq!(
-            remote_handle.observer_count(&sid),
-            0,
-            "observer must be released once delegated operation settles"
-        );
-        assert!(inbox.is_acked("seed-sess-1", "op-poll-recovers"));
-        assert_eq!(launches.load(Ordering::SeqCst), 0);
-    }
-
-    // 2. Meta reconnect signal wakes bounded recovery, retains observer while Active, and releases
+    // Meta reconnect signal wakes bounded recovery, retains observer while Active, and releases
     //    when operation transitions out of Active.
     {
         let cp = RemoteTestControlPlane {
@@ -2668,21 +2524,23 @@ async fn remote_dispatch_recovers_on_operation_poll_reconnect_and_releases_obser
                 1_770_000_005_000,
             )
             .expect("cancel op");
-        drop(
-            runtime
-                .query_async(
-                    &principal,
-                    AppQuery::McpOperationGet {
-                        req: McpOperationGetRequest {
-                            workspace_id: ws.clone(),
-                            invoking_session_id: SessionId("seed-sess-1".to_string()),
-                            operation_id: "op-reconnect-wake".to_string(),
-                        },
+        // A recovery task still finishing may re-hold the watch; the next room change releases it.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                runtime.notify_data_plane_room_changed(
+                    &ws,
+                    &DataPlaneRoom::Doc {
+                        doc_id: format!("session-{sid}"),
                     },
-                )
-                .await
-                .expect("query cancelled op releases held observer"),
-        );
+                );
+                if remote_handle.observer_count(&sid) == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("room change releases the cancelled operation's observer");
         assert_eq!(
             remote_handle.observer_count(&sid),
             0,

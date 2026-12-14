@@ -35,9 +35,10 @@ impl DaemonRuntime {
             .inbox
             .expire_overdue_operations(now_ms)
             .log_warn_if_err("mcp_orchestration.expire_overdue");
-        self.sync_held_delegated_operation_watches();
 
-        let Some(mut op) = self
+        // Read-only like TS `lody_operation(get)`: recovery and reconciliation
+        // belong to the dispatch retry loop, startup and remote reconnect.
+        let Some(op) = self
             .deps
             .inbox
             .get_operation_for_requester(&req.invoking_session_id.0, op_id)?
@@ -48,11 +49,6 @@ impl DaemonRuntime {
                 false,
             ));
         };
-
-        if op.state == OperationState::Active {
-            op = self.recover_or_sync_operation_on_get(op).await;
-        }
-        self.sync_held_delegated_operation_watches();
 
         if op.state == OperationState::Finished {
             self.deps
