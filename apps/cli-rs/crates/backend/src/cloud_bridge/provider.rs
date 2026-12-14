@@ -96,29 +96,58 @@ impl CloudCoordinator {
     ) {
         for delay in [0, 150, 500] {
             tokio::select! {_=link.cancel.cancelled()=>return, _=tokio::time::sleep(std::time::Duration::from_millis(delay))=>{}}
-            let Ok(current) = link.auth.current_or_proactive_refresh(self.as_ref()).await else {
+            let Ok(mut current) = link.auth.current_or_proactive_refresh(self.as_ref()).await
+            else {
                 return;
             };
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
                 return;
             }
-            let target = durable_stream_url(&current.gateway_base_url, reply);
-            let response = self
-                .convex
-                .http_client()
-                .post(target)
-                .timeout(std::time::Duration::from_secs(8))
-                .bearer_auth(current.token.expose_secret())
-                .json(body)
-                .send()
-                .await;
-            if let Ok(r) = response {
-                if r.status().is_success() {
-                    return;
+            let convex = self.current_convex();
+            for _auth_attempt in 0..2 {
+                let target = durable_stream_url(&current.gateway_base_url, reply);
+                let response = convex
+                    .http_client()
+                    .post(target)
+                    .timeout(std::time::Duration::from_secs(8))
+                    .bearer_auth(current.token.expose_secret())
+                    .json(body)
+                    .send()
+                    .await;
+                if let Ok(r) = response {
+                    if r.status().is_success() {
+                        link.auth.mark_auth_healthy(current.generation);
+                        return;
+                    }
+                    if r.status() == reqwest::StatusCode::UNAUTHORIZED {
+                        match link
+                            .auth
+                            .on_gateway_unauthorized(
+                                current.generation,
+                                "provider reply 401",
+                                self.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(fresh) => {
+                                current = fresh;
+                                continue;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    if r.status() == reqwest::StatusCode::FORBIDDEN
+                        || (r.status().is_client_error() && r.status().as_u16() != 429)
+                    {
+                        lody_telemetry::tracing::warn!(
+                            op = "cloud_provider.reply",
+                            status = r.status().as_u16(),
+                            "Provider response rejected"
+                        );
+                        return;
+                    }
                 }
-                if r.status().is_client_error() && r.status().as_u16() != 429 {
-                    break;
-                }
+                break;
             }
         }
         lody_telemetry::tracing::warn!(

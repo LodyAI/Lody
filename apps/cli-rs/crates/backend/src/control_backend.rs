@@ -609,6 +609,79 @@ impl StreamsTokenPort for ConvexControlBackend {
             expires_at_epoch_ms,
         })
     }
+
+    async fn mint_streams_sync_token_with_host_auth(
+        &self,
+        workspace_id: &WorkspaceId,
+        host_auth_token: &str,
+    ) -> PortResult<StreamsSyncToken> {
+        let trimmed = host_auth_token.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::auth_revoked("host auth token is empty"));
+        }
+        if trimmed == self.convex.config().credentials.token {
+            return self.mint_streams_sync_token(workspace_id).await;
+        }
+        if !self.profile.supports(PlatformCapability::CloudSync)
+            && self.profile.streams_sync_url().is_none()
+        {
+            return Err(PortError::capability_unavailable("cloud_sync"));
+        }
+        let url = format!(
+            "{}/api/loro-streams/token",
+            self.convex.config().auth_base_url
+        );
+        let resp = self
+            .convex
+            .http_client()
+            .post(&url)
+            .bearer_auth(trimmed)
+            .json(&json!({ "workspaceId": workspace_id.0 }))
+            .send()
+            .await
+            .map_err(|e| crate::classify_transport_error("loro-streams token request failed", e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let retry_after = crate::parse_retry_after_ms(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+            return Err(crate::classify_http_status_error(
+                "loro-streams token",
+                status,
+                &body,
+                retry_after,
+            ));
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct HostAuthStreamsTokenReply {
+            token: String,
+            #[serde(default = "default_host_streams_expires_in")]
+            expires_in: u64,
+            gateway_base_url: Option<String>,
+        }
+        fn default_host_streams_expires_in() -> u64 {
+            3600
+        }
+        let parsed: HostAuthStreamsTokenReply = resp.json().await.map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, format!("streams token: {e}"), e)
+        })?;
+        let sync_url = parsed
+            .gateway_base_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.profile.streams_sync_url().map(str::to_string))
+            .unwrap_or_else(|| self.convex.config().api_base_url.clone());
+        let expires_at_epoch_ms = self
+            .clock
+            .now_epoch_ms()
+            .as_u64()
+            .saturating_add(parsed.expires_in.saturating_mul(1_000));
+        Ok(StreamsSyncToken {
+            token: parsed.token,
+            sync_url,
+            expires_at_epoch_ms,
+        })
+    }
 }
 
 #[async_trait]
