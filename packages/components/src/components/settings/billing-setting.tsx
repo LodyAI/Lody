@@ -50,6 +50,7 @@ import {
 import {
   BillingSettingsView,
   formatDate,
+  formatUsd,
   type BillingOverviewData,
   type BillingInterval,
   type BillingInvoice,
@@ -211,6 +212,19 @@ function CloudBillingSettings() {
   );
 
   const [pendingAction, setPendingAction] = useState<BillingPendingAction>(null);
+  const [pendingExchange, setExchange] = useState<{
+    scope: string;
+    text: string;
+    confirm: () => void;
+  } | null>(null);
+  // Never show another workspace's confirmation, even if the response arrives after navigation.
+  const exchange =
+    pendingExchange?.scope === overviewScope &&
+    overview?.canManageBilling &&
+    overview.monthlyDiscount
+      ? pendingExchange
+      : null;
+  useEffect(() => setExchange(null), [overviewScope]);
   const [redeemPending, setRedeemPending] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
@@ -258,7 +272,8 @@ function CloudBillingSettings() {
       : null;
   useEffect(() => {
     if (checkoutInterval) setInterval(checkoutInterval);
-  }, [checkoutInterval]);
+    else if (overview?.monthlyDiscount) setInterval('month');
+  }, [checkoutInterval, overview?.monthlyDiscount?.startsAt]);
 
   // Load Stripe invoice history once the workspace has a billing account and the
   // viewer can manage billing (the query itself also enforces admin access).
@@ -546,13 +561,14 @@ function CloudBillingSettings() {
       : 'skip'
   );
 
-  const handleUpgrade = async () => {
+  const handleUpgrade = async (exchangeCampaign?: string) => {
     if (!workspaceId) return;
     setPendingAction('checkout');
     trackBilling('billing/checkout_started', { billing_interval: interval, source: 'upgrade' });
     try {
       if (overview?.referralRewardsSupported) await attachStoredReferral(attachLead);
       const result = await createCheckoutSession({
+        ...(exchangeCampaign ? { exchangeCampaign } : {}),
         workspaceId,
         interval,
         ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
@@ -741,12 +757,32 @@ function CloudBillingSettings() {
     }
   };
 
-  const handleRedeemCode = async (code: string) => {
+  const compareCampaign = () => {
+    const monthly = overview?.monthlyDiscount;
+    const sale = monthly?.exchangeOffer;
+    const pct = interval === 'month' ? sale?.monthly : sale?.yearly;
+    if (!overviewScope || !overview || !sale || !monthly || !pct) return;
+    const standard =
+      interval === 'month' ? monthly.standardMonthly : overview.pricing.yearlyAmountCents;
+    const campaign = [sale.id, interval, pct].join(':');
+    setExchange({
+      scope: overviewScope,
+      text: t('billing.exchangeCampaign', {
+        interval: t(interval === 'month' ? 'billing.monthly' : 'billing.yearly'),
+        first: formatUsd(Math.round((standard * (100 - pct)) / 100)),
+        regular: formatUsd(standard),
+      }),
+      confirm: () => void handleUpgrade(campaign),
+    });
+  };
+
+  const handleRedeemCode = async (code: string, confirmExchange?: string): Promise<void> => {
     if (!workspaceId) return;
     setRedeemPending(true);
     let checkoutRequired = false;
     try {
       const result = await redeemCode({
+        ...(confirmExchange ? { confirmExchange } : {}),
         code,
         workspaceId,
         ...(isDesktop
@@ -755,14 +791,34 @@ function CloudBillingSettings() {
             ? { successUrl: returnUrl, cancelUrl: returnUrl }
             : {}),
       });
+      if (result.status === 'confirm_exchange') {
+        if (!overviewScope) return;
+        setExchange({
+          scope: overviewScope,
+          text: result.durationMonths
+            ? t('billing.exchangeGift', { months: result.durationMonths })
+            : t('billing.exchangeRecurring', {
+                interval: t(result.interval === 'month' ? 'billing.monthly' : 'billing.yearly'),
+                price: formatUsd(result.amount),
+              }),
+          confirm: () => void handleRedeemCode(code, result.confirmation),
+        });
+        return;
+      }
       trackBilling('billing/code_redemption_result', {
         redemption_status: result.status,
         outcome:
-          result.status === 'gift_redeemed' || result.status === 'checkout_required'
+          result.status === 'monthly_redeemed' ||
+          result.status === 'gift_redeemed' ||
+          result.status === 'checkout_required'
             ? 'success'
             : 'failed',
       });
-      if (result.status === 'gift_redeemed') {
+      if (result.status === 'monthly_redeemed') {
+        toast.success(t('billing.monthly70'));
+        setInterval('month');
+        reloadInvoices();
+      } else if (result.status === 'gift_redeemed') {
         toast.success(t('billing.redeemPlusSuccess', { date: formatDate(result.endsAt) }));
         reloadInvoices();
       } else if (result.status === 'checkout_required') {
@@ -858,6 +914,7 @@ function CloudBillingSettings() {
         }
         onBillingDetails={() => void handleBillingDetails()}
         onUpgrade={() => void handleUpgrade()}
+        onExchangeCampaign={compareCampaign}
         onSwitchInterval={() => {
           setTargetInterval(overview?.billingInterval === 'month' ? 'year' : 'month');
           setIntervalResult(null);
@@ -929,6 +986,35 @@ function CloudBillingSettings() {
         onPaymentMethod={() => void handlePaymentMethod()}
         onViewInvoices={() => void viewOutstandingInvoice()}
       />
+      <AlertDialog.Root
+        open={exchange !== null}
+        onOpenChange={(open) => {
+          if (!open) setExchange(null);
+        }}
+      >
+        <AlertDialog.Content>
+          <AlertDialog.Header>
+            <AlertDialog.Title>
+              {t('billing.exchangeTitle', {
+                workspace:
+                  activeOrganization?.id === workspaceId ? activeOrganization?.name : workspaceSlug,
+              })}
+            </AlertDialog.Title>
+            <AlertDialog.Description>
+              {t('billing.exchangeWarning', {
+                current: formatUsd(overview?.pricing.monthlyAmountCents ?? 0),
+                offer: exchange?.text,
+              })}
+            </AlertDialog.Description>
+          </AlertDialog.Header>
+          <AlertDialog.Footer>
+            <AlertDialog.Cancel>{t('billing.keepMonthly')}</AlertDialog.Cancel>
+            <AlertDialog.Action variant="destructive" onClick={() => exchange?.confirm()}>
+              {t('billing.exchangeConfirm')}
+            </AlertDialog.Action>
+          </AlertDialog.Footer>
+        </AlertDialog.Content>
+      </AlertDialog.Root>
       <AlertDialog.Root open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
         <AlertDialog.Content>
           <AlertDialog.Header>

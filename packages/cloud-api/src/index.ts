@@ -408,7 +408,15 @@ type GitHubProfile = {
   htmlUrl?: string;
 };
 
+export type MonthlyDiscount = {
+  startsAt: number;
+  pending: boolean;
+  standardMonthly: number;
+  exchangeOffer?: { id: string; monthly?: number; yearly?: number; endsAt: number };
+};
+
 type BillingOverview = {
+  monthlyDiscount?: MonthlyDiscount;
   billingAccountId: string | null;
   planTier: PlanTier;
   giftStackingSupported: boolean;
@@ -815,7 +823,12 @@ export type CloudApi = {
       { url: string }
     >;
     createCheckoutSession: Action<
-      CheckoutUrls & { workspaceId: string; interval: BillingInterval; referralCode?: string },
+      CheckoutUrls & {
+        workspaceId: string;
+        interval: BillingInterval;
+        referralCode?: string;
+        exchangeCampaign?: string;
+      },
       { url: string; checkoutKind?: 'subscription' | 'gift_setup' }
     >;
     createPaidWorkspaceCheckout: Action<
@@ -904,7 +917,7 @@ export type CloudApi = {
         remainingCredit: number;
         nextRenewalAt: number | null;
         promoApplied: boolean;
-        promoKind?: 'early_bird_forever' | 'campaign_once';
+        promoKind?: 'early_bird_forever' | 'campaign_once' | 'monthly_70';
         promoDiscountPercent?: number;
         promoName?: PromoCampaignName | null;
       } | null
@@ -914,7 +927,15 @@ export type CloudApi = {
       { status: 'pending' | 'expired' | 'paid' | 'none' }
     >;
     redeemStripePromotionCode: Action<
-      CheckoutUrls & { workspaceId: string; code: string },
+      CheckoutUrls & { workspaceId: string; code: string; confirmExchange?: string },
+      | { status: 'monthly_redeemed'; startsAt: number }
+      | {
+          status: 'confirm_exchange';
+          confirmation: string;
+          interval: BillingInterval;
+          amount: number;
+          durationMonths?: number;
+        }
       | { status: 'gift_redeemed'; endsAt: number; durationMonths: number }
       | { status: 'checkout_required'; url: string }
       | {
