@@ -34,7 +34,7 @@ pub(crate) struct RoostStoredEntry {
     pub(crate) entry: Value,
 }
 
-const ROOST_READ_PAGE_LIMIT: usize = 256;
+pub(super) const ROOST_READ_PAGE_LIMIT: usize = 256;
 const MAX_STREAM_ID_BYTES: usize = 512;
 const MAX_IDENTITY_TEXT_BYTES: usize = 1024;
 const MAX_SUPERSESSION_TARGETS: usize = 4096;
