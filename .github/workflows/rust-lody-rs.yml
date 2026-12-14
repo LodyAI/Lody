@@ -104,17 +104,26 @@ jobs:
             -p lody-scripted-acp \
             -p lody-conformance
 
+      # lody-mobile-uniffi enables `sqlite-store` by default and depends on
+      # `loro-repo-engine` (since #4202), so `rusqlite` is expected there;
+      # keep forbidding `rusqlite` in default `lody-client` and forbidding
+      # `native-tls` / `openssl-sys` in both crates.
       - name: Verify zero forbidden dependencies in lody-client and lody-mobile-uniffi
         run: |
           set -euo pipefail
-          for crate in lody-client lody-mobile-uniffi; do
+          check_forbidden() {
+            local crate="$1"
+            local pattern="$2"
             echo "Checking dependency tree for ${crate}..."
+            local tree_out
             tree_out="$(cargo tree --manifest-path apps/cli-rs/Cargo.toml --locked -p "${crate}")"
-            if grep -E '(^|[[:space:]])(rusqlite|native-tls|openssl-sys)([[:space:]]|$)' <<<"$tree_out"; then
+            if grep -E "(^|[[:space:]])(${pattern})([[:space:]]|\$)" <<<"$tree_out"; then
               echo "::error::Forbidden transitive dependency found in ${crate}"
               exit 1
             fi
-          done
+          }
+          check_forbidden lody-client 'rusqlite|native-tls|openssl-sys'
+          check_forbidden lody-mobile-uniffi 'native-tls|openssl-sys'
 
       - name: Clippy
         run: cargo clippy --manifest-path apps/cli-rs/Cargo.toml --locked --workspace --all-targets -- -D warnings
