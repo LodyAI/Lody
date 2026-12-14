@@ -1,3 +1,4 @@
+import { useWorkspaceLayoutReady } from '../startup-assets';
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useAtomValue } from 'jotai';
@@ -110,6 +111,7 @@ function getMobileBaseChatSearch(base: MobileWorkspaceBaseContext): MobileChatSe
  * the base keeps showing the page the session was opened from.
  */
 export function MobileWorkspaceStack({ workspaceName }: { workspaceName: string }) {
+  useWorkspaceLayoutReady(true);
   const { t } = useTranslation();
   const router = useRouter();
   const matchRoute = useMatchRoute();

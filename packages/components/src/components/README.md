@@ -150,6 +150,12 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   separately. Errors preserve the name, and pending operations cannot be repeated.
   [Decision and verification](../../../../.agents/notes/implemented/feature/2026-10-14-remote-directory-creation.md).
 
+- [Startup assets](startup-assets.tsx) reports a required layout import failure
+  only when its fallback commits. Desktop signals readiness in the workspace
+  shell. Mobile waits for its layout and, on stack routes, the visible stack.
+  [Recovery ownership](../../../../.agents/notes/implemented/architecture/2026-12-14-workspace-startup-imports.md)
+  explains why the same layout import can be optional during warm-up.
+
 - Entry and workspace-gate redirects use `BootNavigate` to hint target geometry;
   `PreloadedMainLayout` owns the boot-shell Suspense fallback. Inside `RootOutlet`'s
   error boundary, `BootShellBoundary` supplies live route/sidebar/viewport state and
