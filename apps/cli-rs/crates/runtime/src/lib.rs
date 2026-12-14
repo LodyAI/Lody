@@ -58,9 +58,10 @@ pub mod workspace;
 mod workspace_bundle;
 
 pub use e2ee_gateway::{
-    AuthorizedRemoteE2eeRequest, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
-    E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
-    UnavailableE2eeWorkspaceTrust,
+    AuthorizedRemoteE2eeRequest, ContinuationProvenancePort, E2eeLedgerDeviceRecord,
+    E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState,
+    InMemoryE2eeWorkspaceTrust, MemberDerivationQuota, MemberDerivationQuotaStorePort,
+    RealtimeJournal, RealtimeJournalStorePort, UnavailableE2eeWorkspaceTrust,
 };
 pub use github_poller::HttpGithubPollerClient;
 pub use pty::PortablePtyManager;
@@ -80,10 +81,10 @@ use automation_runner::{
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, AttachedWorkspaceView, CapabilitySet, CustomCommandSpec,
-    DaemonStatusView, ErrorCode, HistoryTurnRecord, LocalProjectId, MachineId,
-    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch,
-    SessionId, SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId, VerifiedPrincipal,
-    WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
+    DaemonStatusView, ErrorCode, HistoryTurnRecord, LocalE2eeControlPort, LocalProjectId,
+    MachineId, McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId,
+    ScheduleEditPatch, SessionId, SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId,
+    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
 };
 use lody_kernel::SessionPhase;
 use lody_ports::{
@@ -178,6 +179,7 @@ pub struct DaemonRuntime {
     store_mirror_sink: Arc<DaemonStoreMirrorSink>,
     store_mirror_sub: Arc<parking_lot::Mutex<Option<lody_agent::StoreMirrorSubscription>>>,
     e2ee_gateway: Arc<E2eeRemoteRpcGateway>,
+    local_e2ee_control: Arc<RwLock<Option<Arc<dyn LocalE2eeControlPort>>>>,
     loro_runner: Option<loro_session_runner::LoroSessionRunner>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
@@ -273,6 +275,7 @@ impl DaemonRuntime {
             store_mirror_sink,
             store_mirror_sub: Arc::new(parking_lot::Mutex::new(None)),
             e2ee_gateway,
+            local_e2ee_control: Arc::new(RwLock::new(None)),
             loro_runner: None,
             mcp_endpoint: Arc::new(RwLock::new(None)),
             mcp_stdio_mount_builder: None,
@@ -298,8 +301,51 @@ impl DaemonRuntime {
         &self.store_mirror_sink
     }
 
-    pub fn e2ee_gateway(&self) -> &Arc<E2eeRemoteRpcGateway> {
-        &self.e2ee_gateway
+    pub fn e2ee_gateway(&self) -> Arc<E2eeRemoteRpcGateway> {
+        Arc::clone(&self.e2ee_gateway)
+    }
+
+    pub fn set_local_e2ee_control(&self, handler: Arc<dyn LocalE2eeControlPort>) {
+        *self.local_e2ee_control.write() = Some(handler);
+    }
+
+    pub fn with_local_e2ee_control(self, handler: Arc<dyn LocalE2eeControlPort>) -> Self {
+        self.set_local_e2ee_control(handler);
+        self
+    }
+
+    pub fn local_e2ee_control(&self) -> Option<Arc<dyn LocalE2eeControlPort>> {
+        self.local_e2ee_control.read().as_ref().map(Arc::clone)
+    }
+
+    pub fn set_e2ee_remote_control_enabled(&self, enabled: bool) {
+        self.e2ee_gateway.set_remote_control_enabled(enabled);
+    }
+
+    pub fn set_realtime_journal(&self, journal: Arc<RealtimeJournal>) {
+        self.e2ee_gateway.set_realtime_journal(journal);
+    }
+
+    pub fn with_realtime_journal(self, journal: Arc<RealtimeJournal>) -> Self {
+        self.set_realtime_journal(journal);
+        self
+    }
+
+    pub fn realtime_journal(&self) -> Option<Arc<RealtimeJournal>> {
+        self.e2ee_gateway.realtime_journal()
+    }
+
+    pub fn set_member_derivation_quota(&self, quota: Arc<MemberDerivationQuota>) {
+        self.e2ee_gateway.set_member_derivation_quota(quota);
+    }
+
+    pub fn with_member_derivation_quota(self, quota: Arc<MemberDerivationQuota>) -> Self {
+        self.set_member_derivation_quota(quota);
+        self
+    }
+
+    pub fn member_derivation_quota(&self) -> Option<Arc<MemberDerivationQuota>> {
+        self.e2ee_gateway.member_derivation_quota()
     }
 
     pub async fn start_sorbet_store_mirror(&self) -> PortResult<()> {

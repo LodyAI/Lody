@@ -7,8 +7,8 @@ use crate::{
     ts_schedule_sync_gate,
 };
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, McpHttpEndpointConfig, PortError,
-    PortErrorKind, PortResult, SessionId, TerminalEventSink, UserId, VerifiedPrincipal,
+    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, McpHttpEndpointConfig,
+    PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink, UserId, VerifiedPrincipal,
     WorkspaceId,
 };
 use lody_ports::{
@@ -17,9 +17,13 @@ use lody_ports::{
     MachineMonitorSampler, SessionAttachmentPort, SessionHistoryRpcPort, SessionLiveStatus,
     WorkspaceBundlePort,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+fn e2ee_pairing_unavailable() -> PortError {
+    PortError::with_code(ErrorCode::CapabilityUnavailable, "e2ee_pairing_unavailable")
+}
 
 impl ApplicationService for DaemonRuntime {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
@@ -262,6 +266,33 @@ impl ApplicationService for DaemonRuntime {
 
     fn ids(&self) -> Arc<dyn IdGeneratorPort> {
         Arc::clone(&self.deps.ids)
+    }
+
+    fn local_e2ee_pairing(&self, payload: Value) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.handle_local_e2ee_pairing(payload)
+    }
+
+    fn local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.handle_local_e2ee_reset_identity(payload)
+    }
+
+    fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value> {
+        let handler = self
+            .local_e2ee_control()
+            .ok_or_else(e2ee_pairing_unavailable)?;
+        handler.pair_remote_machine_offer(offer_token, json_output)
+    }
+
+    fn e2ee_doctor_summary(&self) -> Value {
+        self.local_e2ee_control()
+            .map(|handler| handler.e2ee_doctor_summary())
+            .unwrap_or_else(|| json!({ "enabled": false, "workspaces": [] }))
     }
 
     fn execute_remote_e2ee_rpc(

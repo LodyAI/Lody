@@ -463,6 +463,8 @@ pub struct E2eeRemoteRpcGateway {
     machine_sharing: Mutex<MachineSharingHostState>,
     signed_replay_cache: Mutex<SignedRequestReplayCache>,
     e2ee_remote_control_enabled: AtomicBool,
+    realtime_journal: RwLock<Option<Arc<RealtimeJournal>>>,
+    member_derivation_quota: RwLock<Option<Arc<MemberDerivationQuota>>>,
 }
 
 impl E2eeRemoteRpcGateway {
@@ -487,6 +489,8 @@ impl E2eeRemoteRpcGateway {
             machine_sharing: Mutex::new(MachineSharingHostState::new()),
             signed_replay_cache: Mutex::new(SignedRequestReplayCache::default()),
             e2ee_remote_control_enabled: AtomicBool::new(true),
+            realtime_journal: RwLock::new(None),
+            member_derivation_quota: RwLock::new(None),
         }
     }
 
@@ -504,6 +508,26 @@ impl E2eeRemoteRpcGateway {
     /// Returns the active [`SorbetControlPort`] handle.
     pub fn sorbet_control(&self) -> Arc<dyn SorbetControlPort> {
         Arc::clone(&self.sorbet_control.read())
+    }
+
+    /// Binds the exact-once [`RealtimeJournal`] shared across remote E2EE transports.
+    pub fn set_realtime_journal(&self, journal: Arc<RealtimeJournal>) {
+        *self.realtime_journal.write() = Some(journal);
+    }
+
+    /// Returns the bound [`RealtimeJournal`], if configured.
+    pub fn realtime_journal(&self) -> Option<Arc<RealtimeJournal>> {
+        self.realtime_journal.read().as_ref().map(Arc::clone)
+    }
+
+    /// Binds the durable [`MemberDerivationQuota`] controller for shared-member runs.
+    pub fn set_member_derivation_quota(&self, quota: Arc<MemberDerivationQuota>) {
+        *self.member_derivation_quota.write() = Some(quota);
+    }
+
+    /// Returns the bound [`MemberDerivationQuota`] controller, if configured.
+    pub fn member_derivation_quota(&self) -> Option<Arc<MemberDerivationQuota>> {
+        self.member_derivation_quota.read().as_ref().map(Arc::clone)
     }
 
     pub(crate) fn has_verified_workspace_trust(
