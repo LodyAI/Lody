@@ -143,14 +143,13 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
     const input = ElectronPublicBrowserImportCookiesInputSchema.parse(raw)
     const ownerWindow = this.getSenderWindow()
     const { browserCookieImportService, publicBrowserService } = getIpcServiceDeps()
+    const reloadIfUnchanged = publicBrowserService.captureReloadGuard(ownerWindow, input.browserId)
     return await browserCookieImportService.importCookiesForUrl({
       source: input.source,
       profileId: input.profileId,
       url: input.url,
       targetSession: publicBrowserService.getSharedSession(),
-      onImported: () => {
-        publicBrowserService.reload(ownerWindow, input.browserId)
-      }
+      onImported: reloadIfUnchanged
     })
   }
 }

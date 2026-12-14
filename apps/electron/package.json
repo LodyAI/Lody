@@ -79,6 +79,7 @@
     "posthog-node": "^5.38.8",
     "react": "catalog:",
     "react-dom": "catalog:",
+    "tldts": "6.1.86",
     "zod": "catalog:",
     "@lody/cloud-api": "workspace:*",
     "@lody/loro-streams-rpc": "workspace:*"

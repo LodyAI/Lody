@@ -16,13 +16,14 @@ import {
   chromeMicrosToUnixSeconds,
   decryptMacChromiumCookieValue,
   deriveMacChromiumAesKey,
-  extractRegistrableDomain,
-  hostMatchesTargetDomain,
+  firefoxExpiryToUnixSeconds,
+  hostMatchesDomainScope,
   mapCookieSameSiteCode,
-  normalizeHostname,
   parseChromiumLocalStateProfiles,
   parseFirefoxProfilesIni,
+  resolveCookieDomainScope,
   toElectronCookieSetDetails,
+  type CookieDomainScope,
   type RawImportedCookie
 } from './browser-cookie-import-core'
 import { parsePublicWebUrl } from './public-browser-state'
@@ -135,6 +136,7 @@ type ChromiumCookieRow = {
   is_secure: number
   is_httponly: number
   samesite: number
+  top_frame_site_key?: string | null
 }
 
 type FirefoxCookieRow = {
@@ -142,10 +144,16 @@ type FirefoxCookieRow = {
   name: string
   value: string
   path: string
-  expiry: number
+  expiry: number | bigint
   isSecure: number
   isHttpOnly: number
   sameSite: number
+  originAttributes?: string | null
+}
+
+type ReadCookiesResult = {
+  readonly cookies: RawImportedCookie[]
+  readonly skippedCount: number
 }
 
 export type CookieTargetSession = {
@@ -186,9 +194,44 @@ function isSafeRelativeProfileDir(name: string): boolean {
   return !name.includes('/') && !name.includes('\\') && !name.includes('\0')
 }
 
-function toDomainSqlPatterns(targetDomain: string): [string, string, string] {
-  const normalized = normalizeHostname(targetDomain)
-  return [normalized, `.${normalized}`, `%.${normalized}`]
+function buildScopeSqlWhere(
+  column: 'host_key' | 'host',
+  scope: CookieDomainScope
+): { sql: string; params: string[] } {
+  if (scope.matchSubdomains) {
+    return {
+      sql: `lower(${column}) = ? OR lower(${column}) = ? OR lower(${column}) LIKE ?`,
+      params: [scope.domain, `.${scope.domain}`, `%.${scope.domain}`]
+    }
+  }
+  return {
+    sql: `lower(${column}) = ? OR lower(${column}) = ?`,
+    params: [scope.domain, `.${scope.domain}`]
+  }
+}
+
+function readTableColumns(db: SqliteDatabase, table: 'cookies' | 'moz_cookies'): Set<string> {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${table})`).all() as { name?: unknown }[]
+    const cols = new Set<string>()
+    for (const row of rows) {
+      if (typeof row.name === 'string') cols.add(row.name)
+    }
+    return cols
+  } catch {
+    return new Set()
+  }
+}
+
+function readSqliteUserVersion(db: SqliteDatabase): number {
+  try {
+    const row = db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined
+    return typeof row?.user_version === 'number' && Number.isFinite(row.user_version)
+      ? row.user_version
+      : 0
+  } catch {
+    return 0
+  }
 }
 
 function isKeychainDeniedResult(exitCode: number | null, stderr: string): boolean {
@@ -328,8 +371,8 @@ export class BrowserCookieImportService {
         error: 'Cookie import is only available for public web pages.'
       }
     }
-    const targetDomain = extractRegistrableDomain(new URL(publicUrl).hostname)
-    if (!targetDomain) {
+    const targetScope = resolveCookieDomainScope(new URL(publicUrl).hostname)
+    if (!targetScope) {
       return {
         ok: false,
         code: 'invalid_url',
@@ -360,12 +403,12 @@ export class BrowserCookieImportService {
       }
     }
 
-    let rawCookies: RawImportedCookie[]
+    let readResult: ReadCookiesResult
     try {
-      rawCookies =
+      readResult =
         profile.source === 'firefox'
-          ? await this.readFirefoxCookies(profile.cookieDbPath, targetDomain)
-          : await this.readMacChromiumCookies(profile, targetDomain)
+          ? await this.readFirefoxCookies(profile.cookieDbPath, targetScope)
+          : await this.readMacChromiumCookies(profile, targetScope)
     } catch (error) {
       if (error instanceof KeychainAccessDeniedError) {
         return { ok: false, code: 'keychain_denied', error: error.message }
@@ -379,10 +422,10 @@ export class BrowserCookieImportService {
 
     const nowSec = this.nowUnixSeconds()
     let importedCount = 0
-    let skippedCount = 0
+    let skippedCount = readResult.skippedCount
 
-    for (const cookie of rawCookies) {
-      if (!hostMatchesTargetDomain(cookie.host, targetDomain)) {
+    for (const cookie of readResult.cookies) {
+      if (!hostMatchesDomainScope(cookie.host, targetScope)) {
         skippedCount += 1
         continue
       }
@@ -406,7 +449,7 @@ export class BrowserCookieImportService {
 
     return {
       ok: true,
-      domain: targetDomain,
+      domain: targetScope.domain,
       importedCount,
       skippedCount,
       browserName: profile.browserName,
@@ -562,10 +605,10 @@ export class BrowserCookieImportService {
 
   private async readMacChromiumCookies(
     profile: ResolvedMacChromiumProfile,
-    targetDomain: string
-  ): Promise<RawImportedCookie[]> {
+    targetScope: CookieDomainScope
+  ): Promise<ReadCookiesResult> {
     const aesKey = await this.getMacChromiumAesKey(profile.keychainService, profile.keychainAccount)
-    const patterns = toDomainSqlPatterns(targetDomain)
+    const where = buildScopeSqlWhere('host_key', targetScope)
 
     return await withSqliteSnapshot(profile.cookieDbPath, this.openSqlite, (db) => {
       let dbMetaVersion = 0
@@ -578,16 +621,23 @@ export class BrowserCookieImportService {
         }
       } catch {}
 
+      const columns = readTableColumns(db, 'cookies')
+      const selectPartition = columns.has('top_frame_site_key') ? ', top_frame_site_key' : ''
       const rows = db
         .prepare(
-          `SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite
+          `SELECT host_key, name, value, encrypted_value, path, expires_utc, is_secure, is_httponly, samesite${selectPartition}
            FROM cookies
-           WHERE lower(host_key) = ? OR lower(host_key) = ? OR lower(host_key) LIKE ?`
+           WHERE ${where.sql}`
         )
-        .all(...patterns) as ChromiumCookieRow[]
+        .all(...where.params) as ChromiumCookieRow[]
 
-      const results: RawImportedCookie[] = []
+      const cookies: RawImportedCookie[] = []
+      let skippedCount = 0
       for (const row of rows) {
+        if (typeof row.top_frame_site_key === 'string' && row.top_frame_site_key.trim() !== '') {
+          skippedCount += 1
+          continue
+        }
         const decrypted = decryptMacChromiumCookieValue({
           plainValue: row.value ?? '',
           encryptedValue: row.encrypted_value,
@@ -595,8 +645,11 @@ export class BrowserCookieImportService {
           aesKey,
           dbMetaVersion
         })
-        if (decrypted === null) continue
-        results.push({
+        if (decrypted === null) {
+          skippedCount += 1
+          continue
+        }
+        cookies.push({
           host: row.host_key,
           name: row.name,
           value: decrypted,
@@ -607,37 +660,46 @@ export class BrowserCookieImportService {
           expirationDate: chromeMicrosToUnixSeconds(row.expires_utc)
         })
       }
-      return results
+      return { cookies, skippedCount }
     })
   }
 
   private async readFirefoxCookies(
     cookieDbPath: string,
-    targetDomain: string
-  ): Promise<RawImportedCookie[]> {
-    const patterns = toDomainSqlPatterns(targetDomain)
+    targetScope: CookieDomainScope
+  ): Promise<ReadCookiesResult> {
+    const where = buildScopeSqlWhere('host', targetScope)
     return await withSqliteSnapshot(cookieDbPath, this.openSqlite, (db) => {
+      const schemaVersion = readSqliteUserVersion(db)
+      const columns = readTableColumns(db, 'moz_cookies')
+      const selectOriginAttrs = columns.has('originAttributes') ? ', originAttributes' : ''
       const rows = db
         .prepare(
-          `SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite
+          `SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite${selectOriginAttrs}
            FROM moz_cookies
-           WHERE lower(host) = ? OR lower(host) = ? OR lower(host) LIKE ?`
+           WHERE ${where.sql}`
         )
-        .all(...patterns) as FirefoxCookieRow[]
+        .all(...where.params) as FirefoxCookieRow[]
 
-      return rows.map((row) => ({
-        host: row.host,
-        name: row.name,
-        value: row.value ?? '',
-        path: row.path || '/',
-        secure: Boolean(row.isSecure),
-        httpOnly: Boolean(row.isHttpOnly),
-        sameSite: mapCookieSameSiteCode(row.sameSite),
-        expirationDate:
-          typeof row.expiry === 'number' && Number.isFinite(row.expiry) && row.expiry > 0
-            ? row.expiry
-            : undefined
-      }))
+      const cookies: RawImportedCookie[] = []
+      let skippedCount = 0
+      for (const row of rows) {
+        if (typeof row.originAttributes === 'string' && row.originAttributes.trim() !== '') {
+          skippedCount += 1
+          continue
+        }
+        cookies.push({
+          host: row.host,
+          name: row.name,
+          value: row.value ?? '',
+          path: row.path || '/',
+          secure: Boolean(row.isSecure),
+          httpOnly: Boolean(row.isHttpOnly),
+          sameSite: mapCookieSameSiteCode(row.sameSite),
+          expirationDate: firefoxExpiryToUnixSeconds(row.expiry, schemaVersion)
+        })
+      }
+      return { cookies, skippedCount }
     })
   }
 }

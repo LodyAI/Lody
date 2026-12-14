@@ -206,9 +206,22 @@ this page is the full text of the rules summarised there.
     presence) and MUST NEVER touch macOS Keychain.
   - `importCookiesForUrl()` runs strictly in Electron main and NEVER returns cookie plaintext over
     IPC (only domain, imported/skipped counts, and browser/profile labels).
-  - Imports are scoped to the active page's registrable domain (`eTLD+1`, with multi-tenant PaaS
-    suffixes such as `vercel.app` / `github.io` isolated to the tenant subdomain) and double-checked
-    via `hostMatchesTargetDomain`.
+  - Imports and per-site clears resolve scope through the complete Public Suffix List (`tldts`,
+    `allowIcannDomains: true`, `allowPrivateDomains: true`) so independent sites under public or
+    private suffixes (e.g. `a.blogspot.com` vs `b.blogspot.com`, `example.com.pk`) never cross
+    boundaries. When a host has no registrable domain (IPs, bare public suffixes like `co.uk`, or
+    unlisted internal/LAN hosts), scope falls back to exact-host-only (`matchSubdomains: false`).
+  - Partitioned and non-default container cookies cannot preserve their original isolation semantics
+    in Electron's flat cookie store and MUST be skipped (Chromium rows with non-empty
+    `top_frame_site_key` / CHIPS; Firefox rows with non-empty `originAttributes` such as
+    Multi-Account Containers, First-Party Isolation, State Partitioning, or Private Browsing).
+  - Firefox `cookies.sqlite` stores `expiry` in Unix milliseconds starting at SQLite
+    `PRAGMA user_version >= 16` (seconds in older schemas); convert to Unix seconds before expiry
+    filtering and `session.cookies.set`.
+  - Async post-import and post-clear reloads MUST be fenced (`captureReloadGuard` /
+    `shouldReloadAfterAsyncSessionOp`) on the original `PublicBrowserRecord` instance,
+    `navigationSequence`, and `committedUrl` captured before the async work starts, so navigating
+    away while an import/clear is in flight never reloads the new page.
   - Cookie databases are copied alongside `-wal` / `-shm` sidecars into a temporary directory
     snapshot (cleaned in `finally`) and read via `better-sqlite3` (`readonly: true`) so running
     browsers are never locked or mutated.

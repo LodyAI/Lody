@@ -49,11 +49,13 @@ background agents keep running
   `navigationSequence` stays accurate.
 - `BrowserCookieImportService` (`browser-cookie-import-service.ts`) MUST NEVER access
   macOS Keychain during `listProfiles()` and MUST NEVER return cookie plaintext over IPC.
-  Scope imports to the active URL's registrable domain (`eTLD+1`), read copied temp SQLite
-  snapshots (`-wal`/`-shm`, deleted in `finally`), verify/strip Chrome 130+ (`meta.version >= 24`)
-  32-byte `SHA-256(host_key)` prefixes, omit `domain` on host-only cookies, and enforce
-  `__Host-`/`__Secure-` and expiry rules. Never probe Safari TCC storage or attempt Windows
-  Chromium `v20` App-Bound decryption.
+  Scope imports/clears via the full Public Suffix List (`tldts` with ICANN + private
+  suffixes; unregistrable/IP/bare-suffix hosts stay exact-host-only). Skip partitioned/
+  container cookies (`top_frame_site_key` / `originAttributes` non-empty), convert Firefox
+  schema >= 16 millisecond expiries to seconds, read temp WAL SQLite snapshots, verify/strip
+  Chrome v24 32B `SHA-256(host_key)` prefixes, omit `domain` on host-only cookies, and fence
+  post-import/clear reloads on view identity + `navigationSequence` + `committedUrl`. Never
+  probe Safari TCC storage or Windows Chromium `v20` App-Bound decryption.
 - Docked `WebContentsView` focus acquires a revocable lease from
   `window-shortcuts.ts` (never on detached passthrough windows), releases it on
   blur, hide, reparent, re-home, or destroy, and consumes docked plain `Escape`

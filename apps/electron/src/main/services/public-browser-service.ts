@@ -25,8 +25,8 @@ import { formatUnknownError } from '../utils'
 import { windowShortcuts, type DockedFocusLease } from '../window-shortcuts'
 import {
   buildElectronCookieUrl,
-  extractRegistrableDomain,
-  hostMatchesTargetDomain
+  hostMatchesDomainScope,
+  resolveCookieDomainScope
 } from './browser-cookie-import-core'
 import {
   PUBLIC_BROWSER_PARTITION,
@@ -37,7 +37,8 @@ import {
   mergePublicBrowserState,
   parsePublicWebUrl,
   sanitizePublicBrowserUserAgent,
-  shouldAllowPublicBrowserPopup
+  shouldAllowPublicBrowserPopup,
+  shouldReloadAfterAsyncSessionOp
 } from './public-browser-state'
 import { observePublicBrowserInteraction } from './public-browser-interaction'
 
@@ -331,6 +332,26 @@ export class PublicBrowserService {
     for (const record of [...this.allRecords]) this.disposeRecord(record)
   }
 
+  captureReloadGuard(ownerWindow: BrowserWindow, browserId: string): () => void {
+    const record = this.getRecord(ownerWindow, browserId)
+    if (!record || record.view.webContents.isDestroyed()) return () => {}
+    const snapshot = {
+      navigationSequence: record.navigationSequence,
+      committedUrl: record.view.webContents.getURL()
+    }
+    return () => {
+      if (this.getRecord(ownerWindow, browserId) !== record) return
+      if (record.view.webContents.isDestroyed()) return
+      const current = {
+        navigationSequence: record.navigationSequence,
+        committedUrl: record.view.webContents.getURL()
+      }
+      if (!shouldReloadAfterAsyncSessionOp(snapshot, current)) return
+      record.navigationSequence += 1
+      record.view.webContents.reload()
+    }
+  }
+
   async clearSiteData(
     ownerWindow: BrowserWindow,
     browserId: string,
@@ -339,13 +360,17 @@ export class PublicBrowserService {
     try {
       const logicalUrl = assertPublicWebUrl(rawUrl)
       const parsedUrl = new URL(logicalUrl)
-      const domain = extractRegistrableDomain(parsedUrl.hostname)
+      const scope = resolveCookieDomainScope(parsedUrl.hostname)
+      if (!scope) {
+        return { ok: false, error: 'Could not determine a valid domain for this page.' }
+      }
+      const reloadIfUnchanged = this.captureReloadGuard(ownerWindow, browserId)
       const browserSession = this.getSharedSession()
 
       const allCookies = await browserSession.cookies.get({})
       let clearedCount = 0
       for (const cookie of allCookies) {
-        if (!cookie.domain || !hostMatchesTargetDomain(cookie.domain, domain)) continue
+        if (!cookie.domain || !hostMatchesDomainScope(cookie.domain, scope)) continue
         const cookieUrl = buildElectronCookieUrl(cookie.domain, cookie.path, Boolean(cookie.secure))
         if (!cookieUrl) continue
         try {
@@ -356,13 +381,8 @@ export class PublicBrowserService {
 
       await browserSession.clearStorageData({ origin: parsedUrl.origin })
       await browserSession.cookies.flushStore()
-
-      const record = this.getRecord(ownerWindow, browserId)
-      if (record && !record.view.webContents.isDestroyed()) {
-        record.navigationSequence += 1
-        record.view.webContents.reload()
-      }
-      return { ok: true, domain, clearedCount }
+      reloadIfUnchanged()
+      return { ok: true, domain: scope.domain, clearedCount }
     } catch (error) {
       return { ok: false, error: formatUnknownError(error) }
     }

@@ -1,74 +1,19 @@
 import crypto from 'node:crypto'
 import type { CookiesSetDetails } from 'electron'
+import { parse as parseTld } from 'tldts'
 
 const CHROME_EPOCH_OFFSET_SECONDS = 11_644_473_600
 const MAC_CHROMIUM_PBKDF2_SALT = 'saltysalt'
 const MAC_CHROMIUM_PBKDF2_ITERATIONS = 1003
 const MAC_CHROMIUM_KEY_LENGTH = 16
 const MAC_CHROMIUM_IV = Buffer.alloc(16, 0x20)
+const FIREFOX_MS_EXPIRY_SCHEMA_VERSION = 16
+const UNIX_MS_HEURISTIC_THRESHOLD = 1e11
 
-const MULTI_LABEL_PUBLIC_SUFFIXES = new Set<string>([
-  'co.uk',
-  'org.uk',
-  'ac.uk',
-  'gov.uk',
-  'com.cn',
-  'net.cn',
-  'org.cn',
-  'gov.cn',
-  'edu.cn',
-  'co.jp',
-  'ne.jp',
-  'or.jp',
-  'ac.jp',
-  'go.jp',
-  'com.au',
-  'net.au',
-  'org.au',
-  'edu.au',
-  'gov.au',
-  'com.hk',
-  'com.tw',
-  'org.tw',
-  'com.sg',
-  'co.kr',
-  'or.kr',
-  'com.br',
-  'com.in',
-  'co.in',
-  'com.mx',
-  'co.nz',
-  'co.za',
-  'com.tr',
-  'com.ar',
-  'com.my',
-  'co.id',
-  'com.vn',
-  'com.ph',
-  'co.th',
-  'com.ua',
-  'com.pl',
-  'co.il',
-  'github.io',
-  'gitlab.io',
-  'vercel.app',
-  'netlify.app',
-  'pages.dev',
-  'workers.dev',
-  'r2.dev',
-  'fly.dev',
-  'onrender.com',
-  'herokuapp.com',
-  'appspot.com',
-  'azurewebsites.net',
-  'web.app',
-  'firebaseapp.com',
-  'supabase.co',
-  'notion.site',
-  'amazonaws.com'
-])
-
-const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/
+export type CookieDomainScope = {
+  readonly domain: string
+  readonly matchSubdomains: boolean
+}
 
 export type HostOnlyCookieSetDetails = Omit<CookiesSetDetails, 'domain'> & {
   readonly domain?: never
@@ -85,26 +30,23 @@ export function normalizeHostname(rawHost: string): string {
   return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed
 }
 
-export function extractRegistrableDomain(rawHostname: string): string {
+export function resolveCookieDomainScope(rawHostname: string): CookieDomainScope | null {
   const host = normalizeHostname(rawHostname)
-  if (!host) return ''
-  if (host.includes(':') || IPV4_PATTERN.test(host) || host.endsWith('.local')) {
-    return host
+  if (!host) return null
+  const parsed = parseTld(host, { allowPrivateDomains: true, allowIcannDomains: true })
+  if (parsed.domain && (parsed.isIcann || parsed.isPrivate)) {
+    return { domain: parsed.domain, matchSubdomains: true }
   }
-  const labels = host.split('.').filter(Boolean)
-  if (labels.length <= 2) return host
-  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`
-  if (MULTI_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
-    return `${labels[labels.length - 3]}.${lastTwo}`
-  }
-  return lastTwo
+  return { domain: host, matchSubdomains: false }
 }
 
-export function hostMatchesTargetDomain(cookieHost: string, targetDomain: string): boolean {
-  const normalizedTarget = normalizeHostname(targetDomain)
+export function hostMatchesDomainScope(cookieHost: string, scope: CookieDomainScope): boolean {
   const normalizedHost = normalizeHostname(cookieHost)
-  if (!normalizedTarget || !normalizedHost) return false
-  return normalizedHost === normalizedTarget || normalizedHost.endsWith(`.${normalizedTarget}`)
+  if (!normalizedHost || !scope.domain) return false
+  if (scope.matchSubdomains) {
+    return normalizedHost === scope.domain || normalizedHost.endsWith(`.${scope.domain}`)
+  }
+  return normalizedHost === scope.domain
 }
 
 export function buildElectronCookieUrl(
@@ -170,6 +112,20 @@ export function chromeMicrosToUnixSeconds(
   const value = typeof expiresUtc === 'bigint' ? Number(expiresUtc) : expiresUtc
   if (!Number.isFinite(value) || value <= 0) return undefined
   const unixSeconds = Math.floor(value / 1_000_000 - CHROME_EPOCH_OFFSET_SECONDS)
+  return unixSeconds > 0 ? unixSeconds : undefined
+}
+
+export function firefoxExpiryToUnixSeconds(
+  expiry: number | bigint | null | undefined,
+  schemaVersion: number
+): number | undefined {
+  if (expiry === null || expiry === undefined) return undefined
+  const value = typeof expiry === 'bigint' ? Number(expiry) : expiry
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  const isMilliseconds =
+    schemaVersion >= FIREFOX_MS_EXPIRY_SCHEMA_VERSION ||
+    (schemaVersion === 0 && value >= UNIX_MS_HEURISTIC_THRESHOLD)
+  const unixSeconds = isMilliseconds ? Math.floor(value / 1000) : Math.floor(value)
   return unixSeconds > 0 ? unixSeconds : undefined
 }
 

@@ -8,7 +8,9 @@ import test from 'node:test'
 import {
   decryptMacChromiumCookieValue,
   deriveMacChromiumAesKey,
-  extractRegistrableDomain,
+  firefoxExpiryToUnixSeconds,
+  hostMatchesDomainScope,
+  resolveCookieDomainScope,
   toElectronCookieSetDetails
 } from './browser-cookie-import-core.ts'
 import { BrowserCookieImportService } from './browser-cookie-import-service.ts'
@@ -28,13 +30,36 @@ function encryptMacChromiumV10(plaintext, aesKey, hostKeyForV24 = null) {
   return Buffer.concat([Buffer.from('v10', 'ascii'), cipher.update(payload), cipher.final()])
 }
 
-void test('registrable domain extraction scopes SaaS subdomains, isolates multi-tenant PaaS apps, and keeps IP/LAN hosts exact', () => {
-  assert.equal(extractRegistrableDomain('gist.github.com'), 'github.com')
-  assert.equal(extractRegistrableDomain('shop.example.co.uk'), 'example.co.uk')
-  assert.equal(extractRegistrableDomain('my-preview.vercel.app'), 'my-preview.vercel.app')
-  assert.equal(extractRegistrableDomain('192.168.1.42'), '192.168.1.42')
-  assert.equal(extractRegistrableDomain('[fe80::1]'), 'fe80::1')
-  assert.equal(extractRegistrableDomain('nas.local'), 'nas.local')
+void test('PSL domain scoping isolates independent sites on public/private suffixes and falls back to exact host when unregistrable', () => {
+  const blogA = resolveCookieDomainScope('a.blogspot.com')
+  assert.deepEqual(blogA, { domain: 'a.blogspot.com', matchSubdomains: true })
+  assert.equal(hostMatchesDomainScope('sub.a.blogspot.com', blogA), true)
+  assert.equal(hostMatchesDomainScope('b.blogspot.com', blogA), false)
+  assert.equal(hostMatchesDomainScope('.blogspot.com', blogA), false)
+
+  assert.deepEqual(resolveCookieDomainScope('shop.example.com.pk'), {
+    domain: 'example.com.pk',
+    matchSubdomains: true
+  })
+  assert.deepEqual(resolveCookieDomainScope('gist.github.com'), {
+    domain: 'github.com',
+    matchSubdomains: true
+  })
+
+  const bareSuffix = resolveCookieDomainScope('co.uk')
+  assert.deepEqual(bareSuffix, { domain: 'co.uk', matchSubdomains: false })
+  assert.equal(hostMatchesDomainScope('bank.co.uk', bareSuffix), false)
+
+  const ipHost = resolveCookieDomainScope('192.168.1.42')
+  assert.deepEqual(ipHost, { domain: '192.168.1.42', matchSubdomains: false })
+  assert.deepEqual(resolveCookieDomainScope('[fe80::1]'), {
+    domain: 'fe80::1',
+    matchSubdomains: false
+  })
+  assert.deepEqual(resolveCookieDomainScope('nas.local'), {
+    domain: 'nas.local',
+    matchSubdomains: false
+  })
 })
 
 void test('macOS Chromium v10 decryption handles legacy rows, strips verified Chrome 130+ SHA-256 host-key prefixes, and rejects mismatched or non-v10 payloads', () => {
@@ -86,8 +111,11 @@ void test('macOS Chromium v10 decryption handles legacy rows, strips verified Ch
   )
 })
 
-void test('Electron cookie conversion preserves host-only cookies, enforces __Host- and expiry invariants, and downgrades insecure SameSite=None', () => {
+void test('Electron cookie conversion preserves host-only cookies, enforces __Host- and expiry invariants, converts Firefox v16 ms expiry, and downgrades insecure SameSite=None', () => {
   const now = 1_800_000_000
+  assert.equal(firefoxExpiryToUnixSeconds((now + 3600) * 1000, 16), now + 3600)
+  assert.equal(firefoxExpiryToUnixSeconds(now + 3600, 15), now + 3600)
+
   const hostOnly = toElectronCookieSetDetails(
     {
       host: 'github.com',
@@ -172,10 +200,11 @@ void test('Electron cookie conversion preserves host-only cookies, enforces __Ho
   )
 })
 
-void test('BrowserCookieImportService discovers profiles without Keychain access and imports only target-domain cookies from WAL SQLite snapshots', async () => {
+void test('BrowserCookieImportService imports only unpartitioned default-container cookies for the target site from WAL SQLite snapshots and respects Firefox v16 ms expiry', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'lody-browser-import-test-'))
   let chromeDb = null
   try {
+    const now = 1_800_000_000
     const chromeUserData = path.join(
       fixtureRoot,
       'Library',
@@ -198,7 +227,7 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
 
     const safeStoragePassword = 'mock-chrome-safe-storage'
     const aesKey = deriveMacChromiumAesKey(safeStoragePassword)
-    const futureChromeMicros = BigInt(1_900_000_000 + 11_644_473_600) * 1_000_000n
+    const futureChromeMicros = BigInt(now + 86_400 + 11_644_473_600) * 1_000_000n
 
     chromeDb = new Database(path.join(chromeDefault, 'Cookies'))
     chromeDb.pragma('journal_mode = WAL')
@@ -214,31 +243,48 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
         expires_utc INTEGER NOT NULL,
         is_secure INTEGER NOT NULL,
         is_httponly INTEGER NOT NULL,
-        samesite INTEGER NOT NULL
+        samesite INTEGER NOT NULL,
+        top_frame_site_key TEXT NOT NULL DEFAULT ''
       );
     `)
-    const insertChrome = chromeDb.prepare('INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    insertChrome.run(
-      '.github.com',
-      'user_session',
-      '',
-      encryptMacChromiumV10('gh-secret-cookie', aesKey, '.github.com'),
-      '/',
-      futureChromeMicros,
-      1,
-      1,
-      1
+    const insertChrome = chromeDb.prepare(
+      'INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
     )
     insertChrome.run(
-      '.bank.example',
-      'bank_auth',
+      'a.blogspot.com',
+      'blog_session',
       '',
-      encryptMacChromiumV10('must-not-import', aesKey, '.bank.example'),
+      encryptMacChromiumV10('blog-a-secret', aesKey, 'a.blogspot.com'),
       '/',
       futureChromeMicros,
       1,
       1,
-      2
+      1,
+      ''
+    )
+    insertChrome.run(
+      'a.blogspot.com',
+      'chips_partitioned',
+      '',
+      encryptMacChromiumV10('must-skip-chips', aesKey, 'a.blogspot.com'),
+      '/',
+      futureChromeMicros,
+      1,
+      1,
+      0,
+      'https://embedder.example'
+    )
+    insertChrome.run(
+      'b.blogspot.com',
+      'blog_session',
+      '',
+      encryptMacChromiumV10('must-not-cross-tenant', aesKey, 'b.blogspot.com'),
+      '/',
+      futureChromeMicros,
+      1,
+      1,
+      1,
+      ''
     )
 
     const firefoxBase = path.join(fixtureRoot, 'Library', 'Application Support', 'Firefox')
@@ -255,6 +301,7 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
       ].join('\n')
     )
     const ffDb = new Database(path.join(firefoxProfileDir, 'cookies.sqlite'))
+    ffDb.pragma('user_version = 16')
     ffDb.exec(`
       CREATE TABLE moz_cookies (
         host TEXT,
@@ -264,22 +311,41 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
         expiry INTEGER,
         isSecure INTEGER,
         isHttpOnly INTEGER,
-        sameSite INTEGER
+        sameSite INTEGER,
+        originAttributes TEXT NOT NULL DEFAULT ''
       );
     `)
-    ffDb
-      .prepare('INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run('linear.app', 'lin_sess', 'ff-linear-token', '/', 1_900_000_000, 1, 1, 1)
-    ffDb
-      .prepare('INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run('other.example', 'other_sess', 'ignore-me', '/', 1_900_000_000, 1, 1, 1)
+    const insertFf = ffDb.prepare('INSERT INTO moz_cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    insertFf.run(
+      'linear.app',
+      'lin_sess',
+      'default-container-token',
+      '/',
+      (now + 3600) * 1000,
+      1,
+      1,
+      1,
+      ''
+    )
+    insertFf.run(
+      'linear.app',
+      'lin_sess',
+      'work-container-token',
+      '/',
+      (now + 3600) * 1000,
+      1,
+      1,
+      1,
+      '^userContextId=1'
+    )
+    insertFf.run('linear.app', 'expired_ms', 'stale-token', '/', (now - 60) * 1000, 1, 1, 1, '')
     ffDb.close()
 
     let keychainCalls = 0
     const service = new BrowserCookieImportService({
       platform: 'darwin',
       homeDir: fixtureRoot,
-      nowUnixSeconds: () => 1_800_000_000,
+      nowUnixSeconds: () => now,
       readMacKeychainPassword: async () => {
         keychainCalls += 1
         return safeStoragePassword
@@ -300,7 +366,7 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
     const chromeImport = await service.importCookiesForUrl({
       source: 'chrome',
       profileId: 'Default',
-      url: 'https://gist.github.com/leon',
+      url: 'https://a.blogspot.com/posts',
       targetSession: {
         cookies: {
           set: async (details) => {
@@ -317,12 +383,12 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
     })
 
     assert.equal(chromeImport.ok, true)
-    assert.equal(chromeImport.domain, 'github.com')
+    assert.equal(chromeImport.domain, 'a.blogspot.com')
     assert.equal(chromeImport.importedCount, 1)
+    assert.equal(chromeImport.skippedCount, 1)
     assert.equal(writtenChrome.length, 1)
-    assert.equal(writtenChrome[0].name, 'user_session')
-    assert.equal(writtenChrome[0].value, 'gh-secret-cookie')
-    assert.equal(writtenChrome[0].domain, '.github.com')
+    assert.equal(writtenChrome[0].name, 'blog_session')
+    assert.equal(writtenChrome[0].value, 'blog-a-secret')
     assert.equal(flushed, 1)
     assert.equal(reloaded, 1)
     assert.equal(keychainCalls, 1)
@@ -343,8 +409,11 @@ void test('BrowserCookieImportService discovers profiles without Keychain access
     })
     assert.equal(ffImport.ok, true)
     assert.equal(ffImport.importedCount, 1)
+    assert.equal(ffImport.skippedCount, 2)
+    assert.equal(writtenFirefox.length, 1)
     assert.equal(writtenFirefox[0].name, 'lin_sess')
-    assert.equal(writtenFirefox[0].value, 'ff-linear-token')
+    assert.equal(writtenFirefox[0].value, 'default-container-token')
+    assert.equal(writtenFirefox[0].expirationDate, now + 3600)
     assert.equal('domain' in writtenFirefox[0], false)
   } finally {
     try {
