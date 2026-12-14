@@ -25,7 +25,6 @@ import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import {
   getMachineFlockLocalProjects,
-  type CodeCollabContentUnavailableReason,
   type SessionId,
   type SessionMeta,
   type VisualAnnotationReferencePayload,
@@ -37,6 +36,7 @@ import { useActiveVSCodeTheme, useResolvedTheme } from '../../theme-provider';
 import {
   conversationFontSizeAtom,
   currentWorkspaceIdAtom,
+  currentWorkspaceSlugAtom,
   extendedCodeLanguagesEnabledAtom,
   fileViewerWordWrapAtom,
   getMachineMetaByIdAtomFamily,
@@ -70,6 +70,7 @@ import type { CodeCollabTextChangeCheckResult } from '@/lib/code-collab-session-
 import {
   sessionFileOpenResultToContentLoadResult,
   type SessionFileContentSnapshot,
+  type SessionFileContentLoadResult,
 } from '@/lib/session-file-content-snapshot';
 import { normalizePinnedProviderOpenResult } from '@/lib/session-file-provider-open-result';
 import { SessionFileBinaryPreview } from './session-file-binary-preview';
@@ -122,6 +123,12 @@ import type { SessionMonacoSelectionRestore } from '@/lib/session-monaco-editor-
 import { useMachineOnlineStatus } from '@/hooks/use-machine-online-status';
 import { FamiconsCloudOfflineOutline } from '@/components/icons/famicons-cloud-offline-outline';
 import { SessionFileErrorState } from './session-file-error-state';
+import { useOpenSettings } from '@/hooks/use-open-settings';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { isNativeAppShell } from '@/lib/native-platform';
+import { isDesktopLayoutShell } from '@/lib/device-class';
+import { useCloudQueryState } from '@lody/platform/react';
+import { cloudOperations } from '@/lib/cloud-api-operations';
 import { SessionShikiTextViewer } from './session-shiki-text-viewer';
 import { ManagedPreviewSurface } from './managed-preview-surface';
 import { useTextBoundScriptOptIn } from './use-text-bound-script-opt-in';
@@ -423,14 +430,39 @@ const styles = stylex.create({
   crossFile: { fontWeight: 500, color: 'hsl(var(--foreground))' },
 });
 
-type ViewData =
-  | { status: 'loading' }
-  | { status: 'ready'; snapshot: SessionFileContentSnapshot }
-  | {
-      status: 'error';
-      message: string;
-      reason?: CodeCollabContentUnavailableReason;
-    };
+type ViewData = { status: 'loading' } | SessionFileContentLoadResult;
+
+// Only a plan refusal from the machine reaches this component. Query the
+// current workspace on demand so a paid or pending checkout never sees an upsell.
+function WebPreviewLimit({
+  limitBytes,
+  ...props
+}: React.ComponentProps<typeof SessionFileErrorState> & { limitBytes: number }) {
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const slug = useAtomValue(currentWorkspaceSlugAtom);
+  const isMobile = useIsMobile();
+  const { openSettings } = useOpenSettings();
+  const { data, error } = useCloudQueryState(
+    cloudOperations.billing.getWorkspaceBillingEntitlement,
+    !isMobile && slug && workspaceId ? { workspaceId } : 'skip'
+  );
+  if (
+    isMobile ||
+    !slug ||
+    !workspaceId ||
+    error ||
+    data?.effectivePlanTier !== 'free' ||
+    data.checkoutPending
+  ) {
+    return <SessionFileErrorState {...props} />;
+  }
+  return (
+    <SessionFileErrorState
+      {...props}
+      upgrade={{ limitBytes, onClick: () => openSettings('billing') }}
+    />
+  );
+}
 
 type ProviderEditorSelectionState = {
   readonly anchorOffset: number;
@@ -763,7 +795,16 @@ function SessionFileContentViewImpl({
 
   useEffect(() => {
     if (!normalizedPath) return undefined;
-    if (!isActiveSurface) return undefined;
+    if (!isActiveSurface) {
+      // Hidden tabs stay mounted. Release the bytes and any viewer-owned blob
+      // instead of retaining a complete large file per inactive tab.
+      setData((current) =>
+        current.status === 'ready' && current.snapshot.kind === 'binary' && current.snapshot.bytes
+          ? { status: 'loading' }
+          : current
+      );
+      return undefined;
+    }
     if (shouldWaitForFileProvider) return undefined;
 
     if (shouldShowUnavailableFileContent) {
@@ -776,7 +817,8 @@ function SessionFileContentViewImpl({
       return undefined;
     }
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     const loadStartedAt = Date.now();
     const loadDebugContext = {
       sessionId,
@@ -856,7 +898,7 @@ function SessionFileContentViewImpl({
                 })();
 
           const result = await readResult;
-          if (cancelled) return;
+          if (signal.aborted) return;
           logCodeCollabDebug('file content local read completed', {
             ...loadDebugContext,
             durationMs: Date.now() - loadStartedAt,
@@ -880,7 +922,7 @@ function SessionFileContentViewImpl({
             const changeChecker = getCodeCollabTextChangeChecker(fileProvider);
             if (changeChecker) {
               const result = await changeChecker.checkTextChanged(fileId ?? normalizedPath);
-              if (cancelled) return;
+              if (signal.aborted) return;
               if (result.status === 'changed') {
                 markProviderConflictPendingRef.current?.(
                   result.message ??
@@ -906,14 +948,14 @@ function SessionFileContentViewImpl({
             providerSourceState: providerState.sourceState,
           });
           const result = normalizePinnedProviderOpenResult(
-            await fileProvider.openFile(fileId ?? normalizedPath),
+            await fileProvider.openFile(fileId ?? normalizedPath, { previewSignal: signal }),
             {
               ...(fileId === undefined ? {} : { fileId }),
               path: normalizedPath,
               providerState,
             }
           );
-          if (cancelled) return;
+          if (signal.aborted) return;
           logCodeCollabDebug('file content provider open completed', {
             ...loadDebugContext,
             providerKind: fileProvider.kind,
@@ -932,7 +974,7 @@ function SessionFileContentViewImpl({
           return;
         }
       } catch (error) {
-        if (cancelled) return;
+        if (signal.aborted) return;
         const message = error instanceof Error ? error.message : String(error);
         logCodeCollabDebug('file content load failed', {
           ...loadDebugContext,
@@ -944,7 +986,7 @@ function SessionFileContentViewImpl({
     })();
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
     retryRevision,
@@ -1659,14 +1701,21 @@ function SessionFileContentViewImpl({
       </div>
     );
   } else if (data.status === 'error') {
-    body = (
-      <SessionFileErrorState
-        message={data.message}
-        reason={data.reason}
-        onRetry={retryFile}
-        {...(fileErrorActions ? { fileActions: fileErrorActions } : {})}
-      />
-    );
+    const errorProps = {
+      message: data.message,
+      reason: data.reason,
+      onRetry: retryFile,
+      fileActions: fileErrorActions,
+    };
+    body =
+      isActiveSurface &&
+      data.paidPreviewLimitBytes &&
+      !isNativeAppShell() &&
+      !isDesktopLayoutShell() ? (
+        <WebPreviewLimit {...errorProps} limitBytes={data.paidPreviewLimitBytes} />
+      ) : (
+        <SessionFileErrorState {...errorProps} />
+      );
   } else if (data.snapshot.kind === 'binary') {
     body = (
       <SessionFileBinaryPreview

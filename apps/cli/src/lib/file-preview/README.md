@@ -5,6 +5,10 @@ the reasoning behind those rules.
 
 ## Files
 
+- `preview-read.ts` shares the bounded read loop and the 2 MiB free binary
+  limit across remote session previews and project images. Callers authorize
+  paths and close file handles before checking the plan. Text and small files
+  need no plan lookup. Unavailable billing keeps the free limit.
 - `file-preview-service.ts` — resolves the workspace, authorizes the path, reads,
   classifies text vs binary, encodes, and answers.
 - `file-preview-path-policy.ts` — re-exports the shared
@@ -131,7 +135,9 @@ A changed file fails instead of producing a mixed download.
 The browser assembles one bounded byte array outside the preview/editor cache,
 then uses the existing browser download or native sharing implementation.
 Cancellation stops additional requests and suppresses export. A pending range
-may finish on the machine but carries at most 512 KiB. Older machines and free
-workspaces retain the existing preview-sized downloads. Same-machine local file
+may finish on the machine but carries at most 512 KiB. The active session viewer
+also requests these ranges for supported oversized binary formats. It checks the viewer's budget
+before allocation and never shows a partial file. Free workspaces cannot read
+ranges and older machines retain their own preview limits. Same-machine local file
 opening remains on the local IPC path; this capability adds no local-to-cloud
 fallback. See the [decision](../../../../../.agents/notes/implemented/bug-fix/2026-10-26-paid-file-download.md).

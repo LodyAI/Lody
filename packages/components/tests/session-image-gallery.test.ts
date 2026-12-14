@@ -299,7 +299,7 @@ describe('file-download', () => {
         if (range.offset > 0) expect(range.revision).toBe(revision);
         return response(original, range.offset);
       });
-      expect(result).toEqual(new Uint8Array(original));
+      expect(result).toEqual({ status: 'ok', bytes: new Uint8Array(original) });
     });
     it('rejects truncated, inconsistent and changed responses', async () => {
       const original = Buffer.alloc(FILE_DOWNLOAD_CHUNK_BYTES + 1);
@@ -317,16 +317,37 @@ describe('file-download', () => {
         collectFileDownload(async () => ({ status: 'error', code: 'file_changed' }))
       ).rejects.toThrow('file_changed');
     });
-    it('retains unsupported/unpaid fallback and stops after cancellation', async () => {
+    it('refuses a file that grew past the Office budget before decoding the first range', async () => {
+      const maxBytes = 25 * 1024 * 1024;
+      const result = await collectFileDownload(
+        async () => ({
+          status: 'ok',
+          path: 'book.xlsx',
+          offset: 0,
+          revision,
+          sizeBytes: maxBytes + 1,
+          data: '',
+        }),
+        { maxBytes }
+      );
+      expect(result).toEqual({ status: 'error', code: 'too_large' });
+    });
+    it('distinguishes plan refusal from other limits and stops after cancellation', async () => {
       for (const code of ['unsupported_protocol', 'paid_plan_required', 'too_large'] as const) {
-        expect(await collectFileDownload(async () => ({ status: 'error', code }))).toBeNull();
+        expect(await collectFileDownload(async () => ({ status: 'error', code }))).toEqual({
+          status: 'error',
+          code,
+        });
       }
       const controller = new AbortController();
       await expect(
-        collectFileDownload(async () => {
-          controller.abort();
-          return response(Buffer.alloc(FILE_DOWNLOAD_CHUNK_BYTES + 1), 0);
-        }, controller.signal)
+        collectFileDownload(
+          async () => {
+            controller.abort();
+            return response(Buffer.alloc(FILE_DOWNLOAD_CHUNK_BYTES + 1), 0);
+          },
+          { signal: controller.signal }
+        )
       ).rejects.toMatchObject({ name: 'AbortError' });
     });
   });

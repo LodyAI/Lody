@@ -179,7 +179,7 @@ describe('XLSX worksheet switcher', () => {
   });
 });
 
-describe('video preview lifecycle', () => {
+describe('media preview lifecycle', () => {
   let container: HTMLDivElement;
   let root: Root;
   const blobs = new Map<string, Blob>();
@@ -217,6 +217,36 @@ describe('video preview lifecycle', () => {
     expect(blobs.size).toBe(0);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it('plays only the supplied audio range on demand and releases its source on hide', async () => {
+    const bytes = Uint8Array.of(0, 1, 2, 3, 4).subarray(1, 4);
+    const render = async (active: boolean) => {
+      await act(async () =>
+        root.render(
+          withTestI18n(
+            createElement(SessionFileBinaryPreview, { path: 'track.M4A', bytes, active }),
+            testI18n
+          )
+        )
+      );
+    };
+    await render(true);
+    const audio = container.querySelector('audio')!;
+    expect(audio.controls).toBe(true);
+    expect(audio.autoplay).toBe(false);
+    expect(blobs.get(audio.src)).toMatchObject({ type: 'audio/mp4', size: 3 });
+    Object.defineProperty(audio, 'paused', { configurable: true, value: false });
+    await render(false);
+    expect(audio.paused).toBe(true);
+    expect(audio.hasAttribute('src')).toBe(false);
+    expect(blobs.size).toBe(0);
+    await render(true);
+    await act(async () => {
+      container.querySelector('audio')!.dispatchEvent(new Event('error'));
+    });
+    expect(container.querySelector('audio')).toBeNull();
+    expect(container.textContent).toContain('Binary file');
   });
 
   it('uses complete WebM bytes and disposes the player when hidden or replaced', async () => {

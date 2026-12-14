@@ -431,13 +431,10 @@ File routing, cache, and caller contracts live in
 [File identity background](components-file-paths.md) explains path provenance,
 cache aliases, and the existing inspection gaps.
 
-Opening a file to look at it is not a collaboration session. File Preview v3 answers with
-a plain read — no workspace watch, no All Changes recompute, no Flock publish — which is
-why the file index is only a hint there: a path the index has never seen (an
-agent-produced temporary file, say) is still worth sending to the machine, and "too large
-to preview" is mostly a remote verdict rather than a fact about a file on this machine,
-since the local IPC path reads to `FILE_PREVIEW_V3_LOCAL_LIMITS` derived from the 16 MiB
-local response cap.
+File Preview v3 uses a plain read without activating Code Collab. The machine
+can open an unindexed file. The [session viewer](sessions-file-surfaces.md)
+can request paid download ranges for a supported binary file that exceeds the
+single-response budget. Same-machine Electron uses local resources directly.
 
 Preview reads a wider path set than `save-text` writes, which stay inside the session
 workspace. Without forcing `external: true` results readonly the editor would show a Save
