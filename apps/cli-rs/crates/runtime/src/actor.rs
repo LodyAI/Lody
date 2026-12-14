@@ -3,7 +3,9 @@ use crate::finalize_runner::{
     FinalizationHooks, FinalizationRunnerInput, FinalizationStageBudgets,
     run_finalization_pipeline, trace_kernel_step,
 };
-use crate::kernel_action_exec::{execute_shared_sink_action, spawn_background_port_terminate};
+use crate::kernel_action_exec::{
+    execute_shared_sink_action, spawn_background_port_terminate, terminate_port_blocking,
+};
 use crate::loro_cancel::{CancelOutcome, execute_subagent_cancel, normalize_cancel_id_marker};
 use crate::mcp_mounts::{build_session_mcp_mounts, external_mcp_digest, resolve_external_mcp};
 use crate::session_history_sink::{
@@ -840,7 +842,7 @@ impl SessionActor {
             }
         }
         self.flush_active_turn();
-        self.cleanup_resources();
+        self.cleanup_resources().await;
         if self.state.is_archived() {
             self.notify_acp_session_archived().await;
             drop(self.worktree_lease.take());
@@ -942,9 +944,11 @@ impl SessionActor {
                 );
                 if !expected {
                     if let Ok(stale_port) = result {
-                        stale_port
-                            .terminate()
-                            .log_debug_if_err("actor.terminate_stale_prepare");
+                        spawn_background_port_terminate(
+                            Arc::from(stale_port),
+                            "actor.terminate_stale_prepare_join",
+                            "actor.terminate_stale_prepare",
+                        );
                     }
                     return;
                 }
@@ -1385,7 +1389,7 @@ impl SessionActor {
                 self.abort_pending_prepare();
                 self.process_event_loop(KernelEvent::ArchiveRequested).await;
                 self.flush_active_turn();
-                self.cleanup_resources();
+                self.cleanup_resources().await;
                 self.notify_acp_session_archived().await;
                 // Preserve worktree, ignored files, and session branch across archive (deferred
                 // to grace-window GC like TS); drop only the in-memory lease holder.
@@ -1456,7 +1460,7 @@ impl SessionActor {
                 self.process_event_loop(KernelEvent::ShutdownRequested)
                     .await;
                 let _flushed = self.flush_active_turn_bounded("shutdown").await;
-                self.cleanup_resources();
+                self.cleanup_resources().await;
                 for (r, outcome) in self.pending_cancel_replies.drain(..) {
                     r.send(Ok(outcome))
                         .log_trace_opaque("actor.shutdown_cancel_reply");
@@ -1873,9 +1877,12 @@ impl SessionActor {
                     .is_some_and(|slot| slot.instance_id == agent_instance_id)
                     && let Some(slot) = self.live_agent.take()
                 {
-                    slot.port
-                        .terminate()
-                        .log_debug_if_err("actor.retire_agent_terminate");
+                    terminate_port_blocking(
+                        slot.port,
+                        "actor.retire_agent_terminate_join",
+                        "actor.retire_agent_terminate",
+                    )
+                    .await;
                 }
             }
             KernelAction::DetachAgentBackgroundCleanup { agent_instance_id } => {
@@ -2218,12 +2225,28 @@ impl SessionActor {
             .or_else(|| self.opts.project_root.clone())
     }
 
-    fn cleanup_resources(&mut self) {
+    async fn cleanup_resources(&mut self) {
         self.abort_pending_prepare();
         if let Some(slot) = self.live_agent.take() {
-            slot.port
-                .terminate()
-                .log_debug_if_err("actor.cleanup_terminate");
+            terminate_port_blocking(
+                slot.port,
+                "actor.cleanup_terminate_join",
+                "actor.cleanup_terminate",
+            )
+            .await;
+        }
+    }
+}
+
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        self.abort_pending_prepare();
+        if let Some(slot) = self.live_agent.take() {
+            spawn_background_port_terminate(
+                slot.port,
+                "actor.drop_terminate_join",
+                "actor.drop_terminate",
+            );
         }
     }
 }

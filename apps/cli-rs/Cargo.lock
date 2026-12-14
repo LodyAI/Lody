@@ -2725,6 +2725,7 @@ dependencies = [
  "parking_lot",
  "portable-pty",
  "reqwest 0.13.5",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
