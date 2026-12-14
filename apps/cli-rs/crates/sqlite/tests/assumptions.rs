@@ -3053,3 +3053,47 @@ fn erase_workspace_inbox_clears_inbox_modes_preserves_automation_files_retires_o
         );
     }
 }
+
+#[test]
+fn erase_workspace_automation_store_is_idempotent_on_missing_and_surfaces_real_errors_after_sibling_cleanup()
+ {
+    use lody_ports::{AutomationStorePort, AutomationWorkspaceScope};
+    use lody_sqlite::SqliteAutomationStore;
+    use std::path::PathBuf;
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::with_machine_id(dir.path(), "mach_auto_erase");
+    let store = SqliteAutomationStore::new(layout.clone());
+    let scope = AutomationWorkspaceScope {
+        machine_id: MachineId("mach_auto_erase".to_string()),
+        workspace_id: WorkspaceId("ws-auto-erase".to_string()),
+    };
+
+    // Missing files (NotFound) succeed idempotently.
+    store.erase_workspace_store(&scope).unwrap();
+
+    // Real non-NotFound failure on the db file still attempts sibling cleanup (-wal, -shm, logs_dir)
+    // and surfaces Err(PortError).
+    let db_path = layout.automation_db_for_workspace(&scope.machine_id.0, &scope.workspace_id.0);
+    fs::create_dir_all(&db_path).unwrap();
+    fs::write(db_path.join("sentinel"), b"dir-blocks-remove_file").unwrap();
+
+    let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
+    fs::write(&wal_path, b"wal").unwrap();
+    fs::write(&shm_path, b"shm").unwrap();
+
+    let logs_dir = layout.automation_run_logs_dir(&scope.machine_id.0, &scope.workspace_id.0);
+    fs::create_dir_all(&logs_dir).unwrap();
+    fs::write(logs_dir.join("run.log"), b"log").unwrap();
+
+    let err = store.erase_workspace_store(&scope).unwrap_err();
+    assert_eq!(err.kind, PortErrorKind::Internal);
+    assert!(!wal_path.exists(), "-wal sibling should still be deleted");
+    assert!(!shm_path.exists(), "-shm sibling should still be deleted");
+    assert!(
+        !logs_dir.exists(),
+        "logs_dir sibling should still be deleted"
+    );
+    assert!(db_path.exists(), "blocking directory remains observable");
+}
