@@ -1,4 +1,4 @@
-use crate::router::ConnectionSession;
+use crate::router_dispatch::ReadySessionContext;
 use lody_app_protocol::{
     APP_PROTOCOL_VERSION, ClientRole, FileResolveLocalParams, JsonRpcResponse,
     METHOD_FILE_RESOLVE_LOCAL, METHOD_MACHINE_RPC, METHOD_MCP_CALL_TOOL, METHOD_MCP_INITIALIZE,
@@ -11,9 +11,9 @@ use lody_app_protocol::{
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde_json::{Value, json};
 
-impl ConnectionSession {
+impl ReadySessionContext {
     pub(crate) async fn dispatch_agent_runner(
-        &mut self,
+        &self,
         id: RequestId,
         req_id_str: &str,
         method: &str,

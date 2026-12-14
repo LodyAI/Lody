@@ -1927,6 +1927,7 @@ pub async fn build_assembled_server_state(
         replays,
         diagnostics,
         outbound_config: OutboundQueueConfig::default(),
+        dispatch_config: crate::router::ConnectionDispatchConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
         owned_in_process_repo_client,

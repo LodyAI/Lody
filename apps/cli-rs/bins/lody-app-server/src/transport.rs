@@ -1,6 +1,6 @@
 use crate::lock::{ExclusiveFileLock, ensure_private_dir, socket_lock_path};
 use crate::queue::{OutboundQueue, QueuedOutboundAction};
-use crate::router::{AppServerState, ConnectionDirective, ConnectionSession};
+use crate::router::{AppServerState, ConnectionDirective, ConnectionSession, ServerPhase};
 use lody_app_protocol::{
     HybridFrameHeader, JsonRpcNotification, MAX_WIRE_FRAME_HEADER_BYTES,
     MAX_WIRE_FRAME_PAYLOAD_BYTES, METHOD_HOST_PREEMPTED, WIRE_FRAME_HEADER_BYTES, WireFrame,
@@ -823,15 +823,12 @@ where
                             buf.drain(..consumed);
                             match reassembler.push(frame) {
                                 Ok(Some(msg)) => {
-                                    let directive = tokio::select! {
-                                        _ = state.shutdown.wait_stopped() => {
-                                            outbound.close_now();
-                                            graceful_or_silent_close = true;
-                                            break 'read_loop;
-                                        }
-                                        directive = session.handle_wire_message(msg) => directive,
-                                    };
-                                    match directive {
+                                    if matches!(state.shutdown.phase(), ServerPhase::Stopped) {
+                                        outbound.close_now();
+                                        graceful_or_silent_close = true;
+                                        break 'read_loop;
+                                    }
+                                    match session.dispatch_wire_message(msg) {
                                         ConnectionDirective::Continue => {}
                                         ConnectionDirective::CloseSilently => {
                                             outbound.close_now();
@@ -897,6 +894,7 @@ where
         }
     }
 
+    session.shutdown_in_flight().await;
     session.on_disconnect();
     if graceful_or_silent_close {
         match tokio::time::timeout(std::time::Duration::from_millis(500), &mut writer_task).await {
@@ -999,17 +997,17 @@ where
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let directive = tokio::select! {
-                            _ = shutdown_state.shutdown.wait_stopped() => {
+                        if matches!(shutdown_state.shutdown.phase(), ServerPhase::Stopped) {
+                            outbound.close_now();
+                            break;
+                        }
+                        match session.dispatch_text(trimmed) {
+                            ConnectionDirective::Continue => {}
+                            ConnectionDirective::CloseSilently => {
                                 outbound.close_now();
                                 break;
                             }
-                            directive = session.handle_text(trimmed) => directive,
-                        };
-                        match directive {
-                            ConnectionDirective::Continue => {}
-                            ConnectionDirective::CloseSilently
-                            | ConnectionDirective::CloseGracefully => break,
+                            ConnectionDirective::CloseGracefully => break,
                         }
                     }
                     Ok(None) | Err(_) => break,
@@ -1018,6 +1016,7 @@ where
         }
     }
 
+    session.shutdown_in_flight().await;
     session.on_disconnect();
     Ok(())
 }

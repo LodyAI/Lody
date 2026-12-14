@@ -6996,5 +6996,8 @@ async fn a2_2_stdio_ndjson_reassembles_over_64kib_and_150kib_rpc_json_responses(
     srv_task.await.expect("srv join").expect("srv ok");
 }
 
+#[path = "app_server_e2e/reverse_rpc_dispatch.rs"]
+mod reverse_rpc_dispatch;
+
 #[path = "app_server_e2e/session_call_tool.rs"]
 mod session_call_tool;

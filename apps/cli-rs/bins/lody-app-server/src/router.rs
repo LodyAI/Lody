@@ -1,59 +1,47 @@
 use crate::assembly::{
-    AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
-    METHOD_AGENT_SUBSYSTEM_DISABLE, METHOD_AGENT_SUBSYSTEM_ENABLE, METHOD_AGENT_SUBSYSTEM_STATUS,
+    AgentSubsystemController, METHOD_AGENT_SUBSYSTEM_DISABLE, METHOD_AGENT_SUBSYSTEM_STATUS,
     is_desktop_host_agent_subsystem_method,
 };
 use crate::auth::{DesktopHostCoordinator, TokenRegistry};
 use crate::cas::CasStore;
 use crate::diagnostics::{
-    DiagnosticTracker, collect_recent_sync_logs, emit_rpc_error_diagnostic, port_error_class,
-    port_error_data, rpc_protocol_error_class,
+    DiagnosticTracker, emit_rpc_error_diagnostic, port_error_class, port_error_data,
+    rpc_protocol_error_class,
 };
-use crate::ports::{
-    AppServerPorts, from_lody_client_event, from_lody_client_reply, to_lody_client_command,
-};
+use crate::ports::AppServerPorts;
 use crate::queue::{
-    OutboundEnqueueError, OutboundMessageSpec, OutboundQueue, OutboundQueueConfig, ReplayRegistry,
+    OutboundEnqueueError, OutboundQueue, OutboundQueueConfig, ReplayRegistry,
     ReplayedLogicalMessage, RetainedReplaySession,
 };
-use crate::router_helpers::{
-    authorize_app_server_ui_command, client_event_matches_filters, elapsed_ms,
-    enqueue_doc_frame_parts, extract_workspace_id, format_request_id, format_scoped_doc_key,
-    handle_forward_enqueue_err, is_priority_p0_command,
+pub use crate::router_dispatch::{
+    ConnectionDispatchConfig, DEFAULT_DISCONNECT_DRAIN_BUDGET,
+    DEFAULT_MAX_IN_FLIGHT_CONTROL_REQUESTS_PER_CONNECTION,
+    DEFAULT_MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION,
 };
+use crate::router_dispatch::{
+    ConnectionSubscriptions, DispatchLane, DispatchOutcome, PendingRequestWork,
+    ReadySessionContext, is_control_lane_request,
+};
+use crate::router_helpers::{elapsed_ms, extract_workspace_id, format_request_id};
 use lody_app_protocol::{
-    APP_PROTOCOL_NAME, APP_PROTOCOL_VERSION, ClientExecuteParams, ClientExecuteResult, ClientRole,
-    ClientSubscribeEventsParams, ClientSubscribeEventsResult, ClientUnsubscribeEventsResult,
-    DaemonDebugSnapshot, DaemonDebugSnapshotParams, DaemonStartParams, DaemonStopParams,
-    DocBridgeApplyLocalUpdateParams, DocBridgeApplyLocalUpdateResult, DocBridgeCloseParams,
-    DocBridgeCloseResult, DocBridgeNeedsResyncNotification, DocBridgeOpenParams,
-    DocBridgeOpenResult, DocBridgeSubscribeParams, DocBridgeSubscribeResult, HandshakePhase,
-    HandshakeState, InitializeParams, InitializedNotification, JsonRpcNotification, JsonRpcRequest,
-    JsonRpcResponse, MAX_WIRE_FRAME_PAYLOAD_BYTES, METHOD_CLIENT_EVENT, METHOD_CLIENT_EXECUTE,
-    METHOD_CLIENT_SUBSCRIBE_EVENTS, METHOD_CLIENT_UNSUBSCRIBE_EVENTS, METHOD_DAEMON_DEBUG_SNAPSHOT,
-    METHOD_DAEMON_START, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP,
-    METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE, METHOD_DOC_BRIDGE_CLOSE, METHOD_DOC_BRIDGE_NEEDS_RESYNC,
-    METHOD_DOC_BRIDGE_OPEN, METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, METHOD_INITIALIZE,
-    METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, METHOD_PROFILE_SWITCH, METHOD_RUNNER_MINT_TOKEN,
-    METHOD_SERVER_SHUTDOWN, METHOD_UI_MINT_TOKEN, ProfileSwitchParams, ReassembledWireMessage,
-    RequestId, RunnerInvocationScope, RunnerMintTokenParams, RunnerMintTokenResult,
-    ServerHandshakeInfo, ServerShutdownDisposition, ServerShutdownParams, ServerShutdownResult,
-    UiMintTokenParams, UiMintTokenResult, WIRE_FLAG_CAS_REF, WireFrameKind, WirePriority,
-    authorize_role_method, authorize_wire_frame, error_codes,
+    APP_PROTOCOL_NAME, ClientRole, HandshakePhase, HandshakeState, InitializeParams,
+    InitializedNotification, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    METHOD_DAEMON_DEBUG_SNAPSHOT, METHOD_DAEMON_STATUS, METHOD_DAEMON_STOP, METHOD_INITIALIZE,
+    METHOD_INITIALIZED, METHOD_INITIALIZED_LEGACY, METHOD_SERVER_SHUTDOWN, ReassembledWireMessage,
+    RequestId, RunnerInvocationScope, ServerHandshakeInfo, ServerShutdownParams, WireFrameKind,
+    WirePriority, authorize_role_method, error_codes,
 };
-use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{ClockPort, PortError, PortErrorKind};
 use lody_runtime::{TaskScope, TaskSpawner};
 use lody_telemetry::ErrorClass;
 use parking_lot::Mutex;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
 
 /// Explicit lifecycle phase for `lody-app-server`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +306,7 @@ pub struct AppServerState {
     pub replays: Arc<ReplayRegistry>,
     pub diagnostics: Arc<DiagnosticTracker>,
     pub outbound_config: OutboundQueueConfig,
+    pub dispatch_config: ConnectionDispatchConfig,
     pub cas_bypass_threshold_bytes: usize,
     pub shutdown: ShutdownCoordinator,
     /// In-process `RepoClient` created by assembly; closed during shutdown so the duplex server task exits.
@@ -368,7 +357,8 @@ pub enum ConnectionDirective {
     CloseGracefully,
 }
 
-/// Per-connection protocol session enforcing the 3-step handshake and role binding.
+/// Per-connection protocol session enforcing the 3-step handshake, role binding,
+/// non-blocking control/reverse-RPC routing, and bounded concurrent request dispatch.
 pub struct ConnectionSession {
     pub(crate) server: Arc<AppServerState>,
     connection_id: String,
@@ -380,11 +370,17 @@ pub struct ConnectionSession {
     desktop_epoch: Option<u64>,
     doctor_readonly: bool,
     cas_refs_enabled: bool,
-    graceful_closed: bool,
+    graceful_closed: Arc<AtomicBool>,
     pending_replay: Vec<ReplayedLogicalMessage>,
     outbound: Arc<OutboundQueue>,
-    client_event_sub: Option<JoinHandle<()>>,
-    doc_subs: HashMap<String, JoinHandle<()>>,
+    subscriptions: Arc<ConnectionSubscriptions>,
+    conn_scope: Option<TaskScope>,
+    conn_spawner: TaskSpawner,
+    business_cancel: CancellationToken,
+    business_sem: Arc<Semaphore>,
+    control_sem: Arc<Semaphore>,
+    host_preempted: Option<CancellationToken>,
+    ready_ctx: Option<Arc<ReadySessionContext>>,
 }
 
 impl ConnectionSession {
@@ -396,6 +392,12 @@ impl ConnectionSession {
         outbound: Arc<OutboundQueue>,
     ) -> Self {
         let connected_at_ms = server.ports.clock.now_epoch_ms().as_i64();
+        let conn_scope =
+            TaskScope::child_from_token(server.shutdown.spawner().token(), "app_server_connection");
+        let conn_spawner = conn_scope.spawner();
+        let business_cancel = conn_scope.token().child_token();
+        let business_limit = server.dispatch_config.effective_business_limit();
+        let control_limit = server.dispatch_config.effective_control_limit();
         Self {
             server,
             connection_id,
@@ -407,22 +409,46 @@ impl ConnectionSession {
             desktop_epoch: None,
             doctor_readonly: false,
             cas_refs_enabled: false,
-            graceful_closed: false,
+            graceful_closed: Arc::new(AtomicBool::new(false)),
             pending_replay: Vec::new(),
             outbound,
-            client_event_sub: None,
-            doc_subs: HashMap::new(),
+            subscriptions: Arc::new(ConnectionSubscriptions::new()),
+            conn_scope: Some(conn_scope),
+            conn_spawner,
+            business_cancel,
+            business_sem: Arc::new(Semaphore::new(business_limit)),
+            control_sem: Arc::new(Semaphore::new(control_limit)),
+            host_preempted: None,
+            ready_ctx: None,
         }
     }
 
-    /// Cleans up per-connection subscriptions and releases any active `DesktopHost` slot.
+    /// Cancels all in-flight request and forwarder tasks owned by this connection and awaits
+    /// their exit within the bounded `disconnect_drain_budget`.
+    pub async fn shutdown_in_flight(&mut self) {
+        self.business_cancel.cancel();
+        self.subscriptions.abort_all();
+        if let Some(scope) = self.conn_scope.take() {
+            let budget = self.server.dispatch_config.disconnect_drain_budget;
+            let report = scope.shutdown(budget).await;
+            if !report.completed {
+                lody_telemetry::tracing::debug!(
+                    conn_id = %self.connection_id,
+                    scope = report.scope,
+                    "connection in-flight task drain timed out"
+                );
+            }
+        }
+    }
+
+    /// Cleans up per-connection subscriptions, cancels any remaining connection-scoped tasks,
+    /// and releases any active `DesktopHost` slot.
     pub fn teardown(&mut self) {
-        if let Some(handle) = self.client_event_sub.take() {
-            handle.abort();
+        self.business_cancel.cancel();
+        if let Some(scope) = self.conn_scope.as_ref() {
+            scope.cancel();
         }
-        for (_, handle) in self.doc_subs.drain() {
-            handle.abort();
-        }
+        self.subscriptions.abort_all();
         if let Some(epoch) = self.desktop_epoch.take()
             && !self.doctor_readonly
         {
@@ -439,7 +465,8 @@ impl ConnectionSession {
         let duration_ms =
             u64::try_from(now_ms.saturating_sub(self.connected_at_ms).max(0)).unwrap_or(0);
         let role = self.handshake.bound_role();
-        let retain_replay = !self.graceful_closed
+        let graceful_closed = self.graceful_closed.load(Ordering::Acquire);
+        let retain_replay = !graceful_closed
             && self.supports_binary
             && role.is_some()
             && self.client_instance_id.is_some()
@@ -450,11 +477,11 @@ impl ConnectionSession {
                 conn_id = %self.connection_id,
                 role = bound_role.as_str(),
                 duration_ms,
-                graceful = self.graceful_closed,
+                graceful = graceful_closed,
                 retain_replay,
                 "connection disconnected"
             );
-            if !self.graceful_closed && !self.doctor_readonly {
+            if !graceful_closed && !self.doctor_readonly {
                 self.server.diagnostics.record_event(
                     now_ms,
                     "connection",
@@ -473,7 +500,7 @@ impl ConnectionSession {
             lody_telemetry::tracing::debug!(
                 conn_id = %self.connection_id,
                 duration_ms,
-                graceful = self.graceful_closed,
+                graceful = graceful_closed,
                 "unauthenticated connection closed"
             );
         }
@@ -500,29 +527,122 @@ impl ConnectionSession {
         self.outbound.close_now();
     }
 
-    /// Processes one reassembled 18-byte hybrid wire message.
+    /// Synchronously processes one reassembled 18-byte hybrid wire message in the transport
+    /// read loop without ever awaiting business request execution.
+    ///
+    /// Control frames, reverse-RPC responses, and handshake steps execute inline and serially;
+    /// Ready-phase requests are dispatched onto bounded per-connection concurrency slots.
+    pub fn dispatch_wire_message(&mut self, msg: ReassembledWireMessage) -> ConnectionDirective {
+        match self.prepare_wire_message(msg) {
+            DispatchOutcome::Done(directive) => directive,
+            DispatchOutcome::AsyncWork(work) => {
+                self.spawn_bounded_work(*work);
+                ConnectionDirective::Continue
+            }
+        }
+    }
+
+    /// Synchronously processes one inbound JSON-RPC 2.0 text line in the transport read loop
+    /// without ever awaiting business request execution.
+    pub fn dispatch_text(&mut self, raw: &str) -> ConnectionDirective {
+        match self.prepare_text(raw) {
+            DispatchOutcome::Done(directive) => directive,
+            DispatchOutcome::AsyncWork(work) => {
+                self.spawn_bounded_work(*work);
+                ConnectionDirective::Continue
+            }
+        }
+    }
+
+    /// Processes one reassembled 18-byte hybrid wire message inline (direct test/caller helper).
     pub async fn handle_wire_message(
         &mut self,
         msg: ReassembledWireMessage,
     ) -> ConnectionDirective {
+        match self.prepare_wire_message(msg) {
+            DispatchOutcome::Done(directive) => directive,
+            DispatchOutcome::AsyncWork(work) => {
+                (*work).execute().await;
+                ConnectionDirective::Continue
+            }
+        }
+    }
+
+    /// Processes one inbound JSON-RPC 2.0 text frame inline (direct test/caller helper).
+    pub async fn handle_text(&mut self, raw: &str) -> ConnectionDirective {
+        match self.prepare_text(raw) {
+            DispatchOutcome::Done(directive) => directive,
+            DispatchOutcome::AsyncWork(work) => {
+                (*work).execute().await;
+                ConnectionDirective::Continue
+            }
+        }
+    }
+
+    fn spawn_bounded_work(&self, work: PendingRequestWork) {
+        let (sem, limit) = match work.lane() {
+            DispatchLane::Business => (
+                &self.business_sem,
+                self.server.dispatch_config.effective_business_limit(),
+            ),
+            DispatchLane::Control => (
+                &self.control_sem,
+                self.server.dispatch_config.effective_control_limit(),
+            ),
+        };
+        let Ok(permit) = Arc::clone(sem).try_acquire_owned() else {
+            work.reject_busy(limit);
+            return;
+        };
+        let Some(scope) = self.conn_scope.as_ref() else {
+            drop(permit);
+            return;
+        };
+        let lane = work.lane();
+        let business_cancel = self.business_cancel.clone();
+        let host_preempted = work.context().host_preempted.clone();
+        scope.spawner().spawn(async move {
+            let _permit = permit;
+            match (lane, host_preempted) {
+                (DispatchLane::Business, Some(preempted)) => {
+                    business_cancel
+                        .run_until_cancelled(preempted.run_until_cancelled(work.execute()))
+                        .await;
+                }
+                (DispatchLane::Business, None) => {
+                    business_cancel.run_until_cancelled(work.execute()).await;
+                }
+                (DispatchLane::Control, Some(preempted)) => {
+                    preempted.run_until_cancelled(work.execute()).await;
+                }
+                (DispatchLane::Control, None) => {
+                    work.execute().await;
+                }
+            }
+        });
+    }
+
+    fn prepare_wire_message(&mut self, msg: ReassembledWireMessage) -> DispatchOutcome {
         self.outbound.ack_peer_seq(msg.ack_id);
         self.outbound.note_inbound_seq(msg.seq_id);
 
         match msg.kind {
             WireFrameKind::Ping => {
                 self.outbound.enqueue_control_p0(WireFrameKind::Pong, None);
-                ConnectionDirective::Continue
+                DispatchOutcome::Done(ConnectionDirective::Continue)
             }
-            WireFrameKind::Pong | WireFrameKind::Ack => ConnectionDirective::Continue,
+            WireFrameKind::Pong | WireFrameKind::Ack => {
+                DispatchOutcome::Done(ConnectionDirective::Continue)
+            }
             WireFrameKind::Close => {
-                self.graceful_closed = true;
+                self.graceful_closed.store(true, Ordering::Release);
                 self.server.replays.discard(&self.connection_id);
-                ConnectionDirective::CloseGracefully
+                DispatchOutcome::Done(ConnectionDirective::CloseGracefully)
             }
             WireFrameKind::RpcJson => {
                 let Ok(text) = std::str::from_utf8(&msg.payload) else {
                     if !self.handshake.is_ready() {
-                        return ConnectionDirective::CloseSilently;
+                        return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
                     }
                     self.send_response_with_priority(
                         WirePriority::P0,
@@ -533,24 +653,37 @@ impl ConnectionSession {
                             None,
                         ),
                     );
-                    return ConnectionDirective::Continue;
+                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 };
-                self.handle_text(text).await
+                self.prepare_text(text)
             }
             WireFrameKind::DocLocalUpdate
             | WireFrameKind::EncryptedAttachmentChunk
             | WireFrameKind::DocOpenSnapshot
-            | WireFrameKind::DocRemoteUpdate => self.handle_hybrid_binary(msg).await,
+            | WireFrameKind::DocRemoteUpdate => {
+                let Some(ctx) = self.ready_ctx.as_ref().map(Arc::clone) else {
+                    self.send_response_with_priority(
+                        WirePriority::P0,
+                        JsonRpcResponse::err(
+                            RequestId::Number(0),
+                            error_codes::NOT_INITIALIZED,
+                            "connection handshake incomplete",
+                            None,
+                        ),
+                    );
+                    return DispatchOutcome::Done(ConnectionDirective::Continue);
+                };
+                DispatchOutcome::AsyncWork(Box::new(PendingRequestWork::Binary { ctx, msg }))
+            }
         }
     }
 
-    /// Processes one inbound JSON-RPC 2.0 text frame.
-    pub async fn handle_text(&mut self, raw: &str) -> ConnectionDirective {
+    fn prepare_text(&mut self, raw: &str) -> DispatchOutcome {
         let value: Value = match serde_json::from_str(raw) {
             Ok(v) => v,
             Err(_) => {
                 if !self.handshake.is_ready() {
-                    return ConnectionDirective::CloseSilently;
+                    return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
                 }
                 self.send_response(JsonRpcResponse::err(
                     RequestId::Number(0),
@@ -558,13 +691,13 @@ impl ConnectionSession {
                     "Parse error",
                     None,
                 ));
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
         };
 
         let Some(obj) = value.as_object() else {
             if !self.handshake.is_ready() {
-                return ConnectionDirective::CloseSilently;
+                return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             }
             self.send_response(JsonRpcResponse::err(
                 RequestId::Number(0),
@@ -572,18 +705,19 @@ impl ConnectionSession {
                 "Invalid Request",
                 None,
             ));
-            return ConnectionDirective::Continue;
+            return DispatchOutcome::Done(ConnectionDirective::Continue);
         };
 
         let has_id = obj.contains_key("id") && !obj.get("id").is_some_and(Value::is_null);
         let has_method = obj.get("method").and_then(Value::as_str).is_some();
 
         if has_id && !has_method {
-            // Inbound JsonRpcResponse to a Server->Client reverse request.
+            // Inbound JsonRpcResponse to a Server->Client reverse request: always routed
+            // synchronously in the read loop, never gated by request concurrency permits.
             if !self.handshake.is_ready()
                 || self.handshake.bound_role() != Some(ClientRole::DesktopHost)
             {
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
             if let Ok(resp) = serde_json::from_value::<JsonRpcResponse>(value)
                 && let Some(epoch) = self.desktop_epoch
@@ -599,31 +733,31 @@ impl ConnectionSession {
                     );
                 }
             }
-            return ConnectionDirective::Continue;
+            return DispatchOutcome::Done(ConnectionDirective::Continue);
         }
 
         if has_method && !has_id {
             let Ok(note) = serde_json::from_value::<JsonRpcNotification>(value) else {
                 if !self.handshake.is_ready() {
-                    return ConnectionDirective::CloseSilently;
+                    return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
                 }
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             };
-            return self.handle_notification(note);
+            return DispatchOutcome::Done(self.handle_notification(note));
         }
 
         if has_method && has_id {
             let Ok(req) = serde_json::from_value::<JsonRpcRequest>(value) else {
                 if !self.handshake.is_ready() {
-                    return ConnectionDirective::CloseSilently;
+                    return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
                 }
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             };
-            return self.handle_request(req).await;
+            return self.prepare_request(req);
         }
 
         if !self.handshake.is_ready() {
-            return ConnectionDirective::CloseSilently;
+            return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
         }
         self.send_response(JsonRpcResponse::err(
             RequestId::Number(0),
@@ -631,143 +765,7 @@ impl ConnectionSession {
             "Invalid Request",
             None,
         ));
-        ConnectionDirective::Continue
-    }
-
-    /// Processes one inbound hybrid binary message (`ExternalDocBridgePort` / attachment chunks / CAS refs).
-    async fn handle_hybrid_binary(&mut self, msg: ReassembledWireMessage) -> ConnectionDirective {
-        let Ok(role) = self.handshake.require_ready() else {
-            self.send_response_with_priority(
-                WirePriority::P0,
-                JsonRpcResponse::err(
-                    RequestId::Number(0),
-                    error_codes::NOT_INITIALIZED,
-                    "connection handshake incomplete",
-                    None,
-                ),
-            );
-            return ConnectionDirective::Continue;
-        };
-
-        let header = msg.header.unwrap_or_default();
-        let correlation_id = header.correlation_id.unwrap_or_default();
-        let stream_key = header.stream_key.unwrap_or_default();
-        let part_index = header.part_index.unwrap_or(0);
-
-        if let Err(err) = authorize_wire_frame(role, msg.kind) {
-            if !correlation_id.is_empty() {
-                self.send_port_err(RequestId::String(correlation_id), &err);
-            }
-            return ConnectionDirective::Continue;
-        }
-
-        let payload = if (msg.flags & WIRE_FLAG_CAS_REF) != 0 {
-            let Some(cas_ref) = header.cas_ref else {
-                if !correlation_id.is_empty() {
-                    self.send_response(JsonRpcResponse::err(
-                        RequestId::String(correlation_id),
-                        error_codes::INVALID_PARAMS,
-                        "WIRE_FLAG_CAS_REF missing casRef header",
-                        None,
-                    ));
-                }
-                return ConnectionDirective::Continue;
-            };
-            if !msg.payload.is_empty() {
-                if !correlation_id.is_empty() {
-                    self.send_response(JsonRpcResponse::err(
-                        RequestId::String(correlation_id),
-                        error_codes::INVALID_PARAMS,
-                        "WIRE_FLAG_CAS_REF must not include inline payload",
-                        None,
-                    ));
-                }
-                return ConnectionDirective::Continue;
-            }
-            match self.server.cas.consume_verified_blob_async(cas_ref).await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    if !correlation_id.is_empty() {
-                        self.send_port_err(RequestId::String(correlation_id), &err);
-                    }
-                    return ConnectionDirective::Continue;
-                }
-            }
-        } else {
-            msg.payload
-        };
-
-        match msg.kind {
-            WireFrameKind::DocLocalUpdate => {
-                let len = payload.len();
-                let workspace_id_raw = header.workspace_id.as_deref().unwrap_or("");
-                let (ws_id, doc_id, scoped_key) =
-                    match format_scoped_doc_key(workspace_id_raw, &stream_key) {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            let req_id = if correlation_id.is_empty() {
-                                RequestId::Number(0)
-                            } else {
-                                RequestId::String(correlation_id)
-                            };
-                            self.send_port_err(req_id, &err);
-                            return ConnectionDirective::Continue;
-                        }
-                    };
-                let res = self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .apply_local_update(&scoped_key, payload)
-                    .await;
-                if !correlation_id.is_empty() {
-                    let id = RequestId::String(correlation_id);
-                    match res {
-                        Ok(()) => self.send_ok(
-                            id,
-                            &DocBridgeApplyLocalUpdateResult {
-                                workspace_id: ws_id,
-                                doc_id,
-                                applied_bytes: len,
-                            },
-                        ),
-                        Err(err) => self.send_port_err(id, &err),
-                    }
-                }
-            }
-            WireFrameKind::EncryptedAttachmentChunk => {
-                if !correlation_id.is_empty() {
-                    let id = RequestId::String(correlation_id);
-                    self.send_response(JsonRpcResponse::ok(
-                        id,
-                        json!({
-                            "resourceId": stream_key,
-                            "partIndex": part_index,
-                            "acceptedBytes": payload.len(),
-                        }),
-                    ));
-                }
-            }
-            WireFrameKind::DocOpenSnapshot
-            | WireFrameKind::DocRemoteUpdate
-            | WireFrameKind::RpcJson
-            | WireFrameKind::Ack
-            | WireFrameKind::Ping
-            | WireFrameKind::Pong
-            | WireFrameKind::Close => {
-                if !correlation_id.is_empty() {
-                    self.send_response(JsonRpcResponse::err(
-                        RequestId::String(correlation_id),
-                        error_codes::FORBIDDEN,
-                        "server-outbound binary frame kind rejected from client",
-                        None,
-                    ));
-                }
-            }
-        }
-
-        ConnectionDirective::Continue
+        DispatchOutcome::Done(ConnectionDirective::Continue)
     }
 
     fn handle_notification(&mut self, note: JsonRpcNotification) -> ConnectionDirective {
@@ -798,12 +796,13 @@ impl ConnectionSession {
                 && let Some(epoch) = epoch
             {
                 self.desktop_epoch = Some(epoch);
-                let (_active, preemption_notice) =
+                let (active, preemption_notice) =
                     self.server.coordinator.activate_host_with_report(
                         epoch,
                         self.connection_id.clone(),
                         Arc::clone(&self.outbound),
                     );
+                self.host_preempted = Some(active.preempted.clone());
                 if let Some(notice) = preemption_notice {
                     self.server.diagnostics.record_event(
                         now_ms,
@@ -820,6 +819,21 @@ impl ConnectionSession {
                     );
                 }
             }
+            self.ready_ctx = Some(Arc::new(ReadySessionContext {
+                server: Arc::clone(&self.server),
+                connection_id: self.connection_id.clone(),
+                supports_binary: self.supports_binary,
+                role,
+                runner_scope: self.runner_scope.clone(),
+                desktop_epoch: self.desktop_epoch,
+                cas_refs_enabled: self.cas_refs_enabled,
+                outbound: Arc::clone(&self.outbound),
+                graceful_closed: Arc::clone(&self.graceful_closed),
+                subscriptions: Arc::clone(&self.subscriptions),
+                conn_spawner: self.conn_spawner.clone(),
+                business_cancel: self.business_cancel.clone(),
+                host_preempted: self.host_preempted.clone(),
+            }));
             if !self.doctor_readonly {
                 lody_telemetry::tracing::info!(
                     conn_id = %self.connection_id,
@@ -897,7 +911,7 @@ impl ConnectionSession {
         ConnectionDirective::Continue
     }
 
-    async fn handle_request(&mut self, req: JsonRpcRequest) -> ConnectionDirective {
+    fn prepare_request(&mut self, req: JsonRpcRequest) -> DispatchOutcome {
         let req_start_ms = self.server.ports.clock.now_epoch_ms().as_i64();
         let req_id_str = format_request_id(&req.id);
         if req.method == METHOD_INITIALIZE {
@@ -920,14 +934,14 @@ impl ConnectionSession {
                         None,
                     ),
                 );
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
 
             let Some(params_val) = req.params else {
-                return ConnectionDirective::CloseSilently;
+                return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             };
             let Ok(init_params) = serde_json::from_value::<InitializeParams>(params_val) else {
-                return ConnectionDirective::CloseSilently;
+                return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             };
 
             let is_doctor_cap = init_params
@@ -953,7 +967,7 @@ impl ConnectionSession {
                         Some(json!({ "code": "server_draining", "retryable": true })),
                     ),
                 );
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
 
             let Some(peer) = self
@@ -984,7 +998,7 @@ impl ConnectionSession {
                     ),
                 );
                 // Anti-probing: disconnect immediately without echoing role or token hints.
-                return ConnectionDirective::CloseSilently;
+                return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
             };
 
             let mut resumed = false;
@@ -1007,7 +1021,7 @@ impl ConnectionSession {
                         &err,
                     );
                     self.send_port_err_p0(req.id, &err);
-                    return ConnectionDirective::Continue;
+                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 }
                 if !self.supports_binary {
                     let err = PortError::capability_unavailable("raw-pipe-replay");
@@ -1020,7 +1034,7 @@ impl ConnectionSession {
                         &err,
                     );
                     self.send_port_err_p0(req.id, &err);
-                    return ConnectionDirective::Continue;
+                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 }
                 let mut retained = match self.server.replays.take_for_resume(
                     resume_id,
@@ -1039,7 +1053,7 @@ impl ConnectionSession {
                             &err,
                         );
                         self.send_port_err_p0(req.id, &err);
-                        return ConnectionDirective::Continue;
+                        return DispatchOutcome::Done(ConnectionDirective::Continue);
                     }
                 };
                 let ack = init_params.last_ack_id.unwrap_or(0);
@@ -1055,7 +1069,7 @@ impl ConnectionSession {
                             &err,
                         );
                         self.send_port_err_p0(req.id, &err);
-                        return ConnectionDirective::Continue;
+                        return DispatchOutcome::Done(ConnectionDirective::Continue);
                     }
                 };
                 let frame_count: usize = messages.iter().map(|m| m.frames.len()).sum();
@@ -1138,7 +1152,7 @@ impl ConnectionSession {
                         self.outbound
                             .enqueue_emergency_p0_json_response(&JsonRpcResponse::ok(req.id, val));
                     }
-                    ConnectionDirective::Continue
+                    DispatchOutcome::Done(ConnectionDirective::Continue)
                 }
                 Err(err) => {
                     self.record_port_error(
@@ -1150,7 +1164,7 @@ impl ConnectionSession {
                         &err,
                     );
                     self.send_port_err_p0(req.id, &err);
-                    ConnectionDirective::Continue
+                    DispatchOutcome::Done(ConnectionDirective::Continue)
                 }
             }
         } else {
@@ -1173,7 +1187,7 @@ impl ConnectionSession {
                         None,
                     ),
                 );
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             };
 
             let method = req.method.trim().to_string();
@@ -1195,7 +1209,7 @@ impl ConnectionSession {
                     &err,
                 );
                 self.send_port_err(req.id, &err);
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
 
             if is_desktop_host_agent_subsystem_method(&method) {
@@ -1216,7 +1230,7 @@ impl ConnectionSession {
                         &err,
                     );
                     self.send_port_err(req.id, &err);
-                    return ConnectionDirective::Continue;
+                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 }
             } else if let Err(err) = authorize_role_method(role, &req.method) {
                 self.record_port_error(
@@ -1228,7 +1242,7 @@ impl ConnectionSession {
                     &err,
                 );
                 self.send_port_err(req.id, &err);
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
 
             if !matches!(self.server.shutdown.phase(), ServerPhase::Serving)
@@ -1252,1469 +1266,48 @@ impl ConnectionSession {
                         Some(json!({ "code": "server_draining", "retryable": true })),
                     ),
                 );
-                return ConnectionDirective::Continue;
+                return DispatchOutcome::Done(ConnectionDirective::Continue);
             }
 
-            if method == METHOD_DAEMON_DEBUG_SNAPSHOT {
-                self.dispatch_debug_snapshot(req.id, role, &req_id_str, params_val, req_start_ms)
-                    .await;
-                return ConnectionDirective::Continue;
-            }
-
-            match role {
-                ClientRole::DesktopHost => {
-                    self.dispatch_desktop_host(
-                        req.id,
+            if role == ClientRole::DesktopHost && method != METHOD_DAEMON_DEBUG_SNAPSHOT {
+                let epoch = self.desktop_epoch.unwrap_or(0);
+                if let Err(err) = self
+                    .server
+                    .coordinator
+                    .require_active_host(epoch, &self.connection_id)
+                {
+                    self.record_port_error(
+                        Some(ClientRole::DesktopHost),
                         &req_id_str,
                         &method,
-                        params_val,
                         workspace_id.as_deref(),
                         req_start_ms,
-                    )
-                    .await
-                }
-                ClientRole::UiClient => {
-                    self.dispatch_ui_client(
-                        req.id,
-                        &req_id_str,
-                        &method,
-                        params_val,
-                        workspace_id.as_deref(),
-                        req_start_ms,
-                    )
-                    .await
-                }
-                ClientRole::AgentRunner => {
-                    self.dispatch_agent_runner(
-                        req.id,
-                        &req_id_str,
-                        &method,
-                        params_val,
-                        workspace_id.as_deref(),
-                        req_start_ms,
-                    )
-                    .await
+                        &err,
+                    );
+                    self.send_port_err_p0(req.id, &err);
+                    return DispatchOutcome::Done(ConnectionDirective::Continue);
                 }
             }
-            ConnectionDirective::Continue
-        }
-    }
 
-    async fn dispatch_debug_snapshot(
-        &self,
-        id: RequestId,
-        role: ClientRole,
-        req_id_str: &str,
-        params: Value,
-        req_start_ms: i64,
-    ) {
-        let Ok(_parsed) = self.parse_rpc_params::<DaemonDebugSnapshotParams>(
-            role,
-            req_id_str,
-            METHOD_DAEMON_DEBUG_SNAPSHOT,
-            None,
-            req_start_ms,
-            &id,
-            params,
-        ) else {
-            return;
-        };
-        let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
-        let sync_log_dir = self.server.data_dir.join("sync-logs");
-        let snapshot = DaemonDebugSnapshot {
-            version: self.server.server_version.clone(),
-            pid: std::process::id(),
-            uptime_ms: self.server.diagnostics.uptime_ms(now_ms),
-            data_dir: self.server.data_dir.display().to_string(),
-            active_connections: self.server.diagnostics.active_connections(now_ms),
-            active_host_epoch: self.server.coordinator.active_epoch(),
-            agent_subsystem_enabled: self.server.agent_subsystem.is_enabled(),
-            active_agent_turns: self.server.agent_subsystem.active_agent_turns().await,
-            sync_log_dir: sync_log_dir.display().to_string(),
-            sync_log_files: collect_recent_sync_logs(&sync_log_dir, now_ms),
-            recent_events: self.server.diagnostics.recent_events(),
-        };
-        let duration_ms = elapsed_ms(req_start_ms, now_ms);
-        lody_telemetry::tracing::debug!(
-            conn_id = %self.connection_id,
-            role = role.as_str(),
-            req_id = %req_id_str,
-            method = METHOD_DAEMON_DEBUG_SNAPSHOT,
-            duration_ms,
-            connections = snapshot.active_connections.len(),
-            recent_events = snapshot.recent_events.len(),
-            "served daemon/debug-snapshot"
-        );
-        self.send_ok(id, &snapshot);
-    }
-
-    async fn dispatch_desktop_host(
-        &mut self,
-        id: RequestId,
-        req_id_str: &str,
-        method: &str,
-        params: Value,
-        workspace_id: Option<&str>,
-        req_start_ms: i64,
-    ) {
-        let epoch = self.desktop_epoch.unwrap_or(0);
-        if let Err(err) = self
-            .server
-            .coordinator
-            .require_active_host(epoch, &self.connection_id)
-        {
-            self.record_port_error(
-                Some(ClientRole::DesktopHost),
+            let Some(ctx) = self.ready_ctx.as_ref().map(Arc::clone) else {
+                return DispatchOutcome::Done(ConnectionDirective::CloseSilently);
+            };
+            let lane = if is_control_lane_request(&method, &params_val) {
+                DispatchLane::Control
+            } else {
+                DispatchLane::Business
+            };
+            DispatchOutcome::AsyncWork(Box::new(PendingRequestWork::Rpc {
+                ctx,
+                lane,
+                id: req.id,
                 req_id_str,
                 method,
+                params: params_val,
                 workspace_id,
                 req_start_ms,
-                &err,
-            );
-            self.send_port_err_p0(id, &err);
-            return;
+            }))
         }
-        match method {
-            METHOD_PROFILE_SWITCH => {
-                let Ok(parsed) = self.parse_rpc_params::<ProfileSwitchParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self.server.ports.host_control.switch_profile(parsed).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "profile switched",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
-            }
-            METHOD_DAEMON_START => {
-                let Ok(parsed) = self.parse_rpc_params::<DaemonStartParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self
-                    .server
-                    .ports
-                    .host_control
-                    .start_daemon(parsed, epoch)
-                    .await
-                {
-                    Ok(mut res) => {
-                        res.active_agent_turns =
-                            self.server.agent_subsystem.active_agent_turns().await;
-                        res.server_version = self.server.server_version.clone();
-                        res.protocol_version = APP_PROTOCOL_VERSION;
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "daemon started",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
-            }
-            METHOD_DAEMON_STOP => {
-                let Ok(parsed) = self.parse_rpc_params::<DaemonStopParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self.server.ports.host_control.stop_daemon(parsed).await {
-                    Ok(res) => {
-                        drop(
-                            self.server
-                                .agent_subsystem
-                                .disable(AgentSubsystemDisableParams::default(), epoch)
-                                .await,
-                        );
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "daemon stopped",
-                        );
-                        self.send_ok_with_priority(WirePriority::P0, id, &res);
-                    }
-                    Err(err) => {
-                        self.record_port_error(
-                            Some(ClientRole::DesktopHost),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            &err,
-                        );
-                        self.send_port_err_p0(id, &err);
-                    }
-                }
-            }
-            METHOD_DAEMON_STATUS => {
-                match self.server.ports.host_control.daemon_status(epoch).await {
-                    Ok(mut res) => {
-                        res.active_agent_turns =
-                            self.server.agent_subsystem.active_agent_turns().await;
-                        res.server_version = self.server.server_version.clone();
-                        res.protocol_version = APP_PROTOCOL_VERSION;
-                        self.record_rpc_debug(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
-            }
-            METHOD_SERVER_SHUTDOWN => {
-                let Ok(parsed) = self.parse_rpc_params::<ServerShutdownParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let _shutdown_guard = self.server.shutdown.lock_shutdown_transition().await;
-                if !matches!(self.server.shutdown.phase(), ServerPhase::Serving) {
-                    let ack = ServerShutdownResult {
-                        disposition: ServerShutdownDisposition::Ack,
-                        accepted: true,
-                        shutting_down: true,
-                        active_agent_turns: 0,
-                        reason: parsed.reason,
-                        message: Some("server already draining".to_string()),
-                    };
-                    self.graceful_closed = true;
-                    self.server.replays.discard(&self.connection_id);
-                    self.send_ok_with_priority(WirePriority::P0, id, &ack);
-                    self.outbound
-                        .enqueue_close(Some("server_shutdown".to_string()));
-                    return;
-                }
-                let active_turns = self.server.agent_subsystem.active_agent_turns().await;
-                let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
-                let duration_ms = elapsed_ms(req_start_ms, now_ms);
-                if active_turns > 0 && !parsed.force {
-                    lody_telemetry::tracing::warn!(
-                        conn_id = %self.connection_id,
-                        role = ClientRole::DesktopHost.as_str(),
-                        req_id = %req_id_str,
-                        method = METHOD_SERVER_SHUTDOWN,
-                        duration_ms,
-                        error_class = ErrorClass::Retryable.as_str(),
-                        error_code = error_codes::BUSY,
-                        active_agent_turns = active_turns,
-                        "server/shutdown rejected as busy"
-                    );
-                    self.server.diagnostics.record_event(
-                        now_ms,
-                        "shutdown",
-                        "shutdown_busy",
-                        None,
-                        Some(&self.connection_id),
-                        Some(ErrorClass::Retryable),
-                        Some(error_codes::BUSY),
-                        &format!("server/shutdown busy with {active_turns} active turn(s)"),
-                    );
-                    self.send_ok_with_priority(
-                        WirePriority::P0,
-                        id,
-                        &ServerShutdownResult {
-                            disposition: ServerShutdownDisposition::Busy,
-                            accepted: false,
-                            shutting_down: false,
-                            active_agent_turns: active_turns,
-                            reason: parsed.reason,
-                            message: Some(format!(
-                                "refusing server shutdown while {active_turns} agent turn(s) are active; pass force=true to override"
-                            )),
-                        },
-                    );
-                    return;
-                }
-
-                lody_telemetry::tracing::info!(
-                    conn_id = %self.connection_id,
-                    role = ClientRole::DesktopHost.as_str(),
-                    req_id = %req_id_str,
-                    method = METHOD_SERVER_SHUTDOWN,
-                    duration_ms,
-                    active_agent_turns = active_turns,
-                    force = parsed.force,
-                    "server/shutdown accepted"
-                );
-                self.server.diagnostics.record_event(
-                    now_ms,
-                    "shutdown",
-                    "shutdown_accepted",
-                    None,
-                    Some(&self.connection_id),
-                    None,
-                    None,
-                    &format!(
-                        "server/shutdown accepted (force={}, active_turns={active_turns})",
-                        parsed.force
-                    ),
-                );
-                let ack = ServerShutdownResult {
-                    disposition: ServerShutdownDisposition::Ack,
-                    accepted: true,
-                    shutting_down: true,
-                    active_agent_turns: active_turns,
-                    reason: parsed.reason,
-                    message: Some("server shutdown acknowledged".to_string()),
-                };
-                self.graceful_closed = true;
-                self.server.replays.discard(&self.connection_id);
-                self.send_ok_with_priority(WirePriority::P0, id, &ack);
-
-                let drain_budget = parsed
-                    .drain_timeout_ms
-                    .map(std::time::Duration::from_millis)
-                    .unwrap_or_else(|| std::time::Duration::from_secs(3));
-                let flush_rx = self
-                    .outbound
-                    .enqueue_close_with_flush_signal(Some("server_shutdown".to_string()));
-                if !self.server.shutdown.begin_draining(
-                    drain_budget,
-                    parsed,
-                    Some((
-                        flush_rx,
-                        Arc::clone(&self.outbound),
-                        self.connection_id.clone(),
-                    )),
-                ) {
-                    self.outbound
-                        .enqueue_close(Some("server_shutdown".to_string()));
-                }
-            }
-            METHOD_AGENT_SUBSYSTEM_ENABLE => {
-                let Ok(parsed) = self.parse_rpc_params::<AgentSubsystemEnableParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self.server.agent_subsystem.enable(parsed, epoch).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "agentSubsystem enabled",
-                        );
-                        self.send_ok(id, &res);
-                    }
-                    Err(err) => self.record_and_send_port_err(
-                        Some(ClientRole::DesktopHost),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    ),
-                }
-            }
-            METHOD_AGENT_SUBSYSTEM_DISABLE => {
-                let Ok(parsed) = self.parse_rpc_params::<AgentSubsystemDisableParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                match self.server.agent_subsystem.disable(parsed, epoch).await {
-                    Ok(res) => {
-                        self.record_rpc_info(
-                            ClientRole::DesktopHost,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            "agentSubsystem disabled",
-                        );
-                        self.send_ok_with_priority(WirePriority::P0, id, &res);
-                    }
-                    Err(err) => {
-                        self.record_port_error(
-                            Some(ClientRole::DesktopHost),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            &err,
-                        );
-                        self.send_port_err_p0(id, &err);
-                    }
-                }
-            }
-            METHOD_AGENT_SUBSYSTEM_STATUS => {
-                let res = self.server.agent_subsystem.status(epoch).await;
-                self.finish_rpc_result(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    id,
-                    res,
-                );
-            }
-            METHOD_UI_MINT_TOKEN => {
-                let Ok(parsed) = self.parse_rpc_params::<UiMintTokenParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let (ui_token, expires_at_epoch_ms) = self.server.tokens.mint_ui_token(
-                    self.server.ports.ids.as_ref(),
-                    self.server.ports.clock.as_ref(),
-                    parsed.window_label,
-                    parsed.ttl_ms,
-                );
-                self.record_rpc_debug(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &UiMintTokenResult {
-                        ui_token,
-                        role: ClientRole::UiClient,
-                        expires_at_epoch_ms,
-                    },
-                );
-            }
-            METHOD_RUNNER_MINT_TOKEN => {
-                let Ok(parsed) = self.parse_rpc_params::<RunnerMintTokenParams>(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let scope = match (parsed.workspace_id, parsed.session_id) {
-                    (Some(workspace_id), Some(session_id)) => Some(RunnerInvocationScope {
-                        workspace_id,
-                        session_id,
-                        turn_id: parsed.turn_id,
-                    }),
-                    (None, None) if parsed.turn_id.is_none() => None,
-                    _ => {
-                        self.record_rpc_error(
-                            Some(ClientRole::DesktopHost),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            error_codes::INVALID_PARAMS,
-                            "runner/mint-token scope requires both workspaceId and sessionId",
-                        );
-                        self.send_response(JsonRpcResponse::err(
-                            id,
-                            error_codes::INVALID_PARAMS,
-                            "runner/mint-token scope requires both workspaceId and sessionId",
-                            None,
-                        ));
-                        return;
-                    }
-                };
-                let (runner_token, invocation_token, expires_at_epoch_ms) =
-                    self.server.tokens.mint_runner_token(
-                        self.server.ports.ids.as_ref(),
-                        self.server.ports.clock.as_ref(),
-                        scope,
-                        parsed.ttl_ms,
-                    );
-                self.record_rpc_debug(
-                    ClientRole::DesktopHost,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &RunnerMintTokenResult {
-                        runner_token,
-                        invocation_token,
-                        role: ClientRole::AgentRunner,
-                        expires_at_epoch_ms,
-                    },
-                );
-            }
-            _ => {
-                self.record_rpc_error(
-                    Some(ClientRole::DesktopHost),
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    error_codes::METHOD_NOT_FOUND,
-                    "unknown DesktopHost method",
-                );
-                self.send_response(JsonRpcResponse::err(
-                    id,
-                    error_codes::METHOD_NOT_FOUND,
-                    format!("unknown DesktopHost method '{method}'"),
-                    None,
-                ));
-            }
-        }
-    }
-
-    async fn dispatch_ui_client(
-        &mut self,
-        id: RequestId,
-        req_id_str: &str,
-        method: &str,
-        params: Value,
-        workspace_id: Option<&str>,
-        req_start_ms: i64,
-    ) {
-        match method {
-            METHOD_CLIENT_EXECUTE => {
-                let Ok(parsed) = self.parse_rpc_params::<ClientExecuteParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                if let Err(err) = authorize_app_server_ui_command(&parsed.command) {
-                    self.record_and_send_port_err(
-                        Some(ClientRole::UiClient),
-                        req_id_str,
-                        method,
-                        workspace_id,
-                        req_start_ms,
-                        id,
-                        &err,
-                    );
-                    return;
-                }
-                let cmd = to_lody_client_command(parsed.command);
-                let reply_prio = if is_priority_p0_command(&cmd) {
-                    WirePriority::P0
-                } else {
-                    WirePriority::P1
-                };
-                match self.server.ports.client_port.execute(cmd).await {
-                    Ok(reply) => {
-                        self.record_rpc_debug(
-                            ClientRole::UiClient,
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                        );
-                        self.send_ok_with_priority(
-                            reply_prio,
-                            id,
-                            &ClientExecuteResult {
-                                reply: from_lody_client_reply(reply),
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                    }
-                }
-            }
-            METHOD_CLIENT_SUBSCRIBE_EVENTS => {
-                let Ok(parsed) = self.parse_rpc_params::<ClientSubscribeEventsParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let rx = match self.server.ports.client_port.subscribe_events().await {
-                    Ok(rx) => rx,
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            workspace_id,
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                        return;
-                    }
-                };
-                if let Some(prev) = self.client_event_sub.take() {
-                    prev.abort();
-                }
-                let since_seq = parsed.since_seq.unwrap_or(0);
-                let handle =
-                    self.spawn_client_event_forwarder(rx, since_seq, parsed.filter_categories);
-                self.client_event_sub = Some(handle);
-                self.record_rpc_debug(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &ClientSubscribeEventsResult {
-                        subscribed: true,
-                        current_seq: since_seq,
-                    },
-                );
-            }
-            METHOD_CLIENT_UNSUBSCRIBE_EVENTS => {
-                if let Some(prev) = self.client_event_sub.take() {
-                    prev.abort();
-                }
-                self.record_rpc_debug(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                );
-                self.send_ok_with_priority(
-                    WirePriority::P0,
-                    id,
-                    &ClientUnsubscribeEventsResult { unsubscribed: true },
-                );
-            }
-            METHOD_DOC_BRIDGE_OPEN => {
-                if !self.require_binary_support(&id, req_id_str, method, workspace_id, req_start_ms)
-                {
-                    return;
-                }
-                let Ok(parsed) = self.parse_rpc_params::<DocBridgeOpenParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let (ws_id, doc_id, scoped_key) =
-                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            self.record_and_send_port_err(
-                                Some(ClientRole::UiClient),
-                                req_id_str,
-                                method,
-                                workspace_id,
-                                req_start_ms,
-                                id,
-                                &err,
-                            );
-                            return;
-                        }
-                    };
-                let snapshot = match self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .open_doc(&scoped_key)
-                    .await
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                        return;
-                    }
-                };
-                let byte_len = snapshot.len();
-                let corr = format_request_id(&id);
-                let enqueue_res = match self
-                    .enqueue_doc_frame(
-                        WirePriority::P2,
-                        WireFrameKind::DocOpenSnapshot,
-                        Some(corr),
-                        &ws_id,
-                        &doc_id,
-                        snapshot,
-                    )
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                        return;
-                    }
-                };
-                match enqueue_res {
-                    Ok(()) => {
-                        self.record_rpc_debug(
-                            ClientRole::UiClient,
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                        );
-                        self.send_ok(
-                            id,
-                            &DocBridgeOpenResult {
-                                workspace_id: ws_id,
-                                doc_id,
-                                snapshot_bytes: byte_len,
-                                wire_frame_kind: WireFrameKind::DocOpenSnapshot,
-                            },
-                        );
-                    }
-                    Err(OutboundEnqueueError::Busy(busy)) => {
-                        self.record_rpc_error(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                            error_codes::BUSY,
-                            &busy.to_message(),
-                        );
-                        self.send_response_with_priority(
-                            WirePriority::P0,
-                            JsonRpcResponse::err(
-                                id,
-                                error_codes::BUSY,
-                                busy.to_message(),
-                                Some(json!({ "code": "busy" })),
-                            ),
-                        );
-                    }
-                    Err(OutboundEnqueueError::PayloadTooLarge(too_large)) => {
-                        self.record_rpc_error(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                            error_codes::PAYLOAD_TOO_LARGE,
-                            &too_large.to_message(),
-                        );
-                        self.send_response_with_priority(
-                            WirePriority::P0,
-                            JsonRpcResponse::err(
-                                id,
-                                error_codes::PAYLOAD_TOO_LARGE,
-                                too_large.to_message(),
-                                Some(json!({
-                                    "code": "payload_too_large",
-                                    "limitBytes": too_large.max_bytes,
-                                    "payloadBytes": too_large.payload_bytes,
-                                })),
-                            ),
-                        );
-                    }
-                }
-            }
-            METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE => {
-                if !self.require_binary_support(&id, req_id_str, method, workspace_id, req_start_ms)
-                {
-                    return;
-                }
-                let Ok(parsed) = self.parse_rpc_params::<DocBridgeApplyLocalUpdateParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let (ws_id, doc_id, _scoped_key) =
-                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            self.record_and_send_port_err(
-                                Some(ClientRole::UiClient),
-                                req_id_str,
-                                method,
-                                workspace_id,
-                                req_start_ms,
-                                id,
-                                &err,
-                            );
-                            return;
-                        }
-                    };
-                self.record_rpc_debug(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    Some(&ws_id.0),
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &DocBridgeApplyLocalUpdateResult {
-                        workspace_id: ws_id,
-                        doc_id,
-                        applied_bytes: parsed.expected_bytes,
-                    },
-                );
-            }
-            METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES => {
-                if !self.require_binary_support(&id, req_id_str, method, workspace_id, req_start_ms)
-                {
-                    return;
-                }
-                let Ok(parsed) = self.parse_rpc_params::<DocBridgeSubscribeParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let (ws_id, doc_id, scoped_key) =
-                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            self.record_and_send_port_err(
-                                Some(ClientRole::UiClient),
-                                req_id_str,
-                                method,
-                                workspace_id,
-                                req_start_ms,
-                                id,
-                                &err,
-                            );
-                            return;
-                        }
-                    };
-                let rx = match self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .subscribe_updates(&scoped_key)
-                    .await
-                {
-                    Ok(rx) => rx,
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                        return;
-                    }
-                };
-                if let Some(prev) = self.doc_subs.remove(&scoped_key) {
-                    prev.abort();
-                }
-                let handle = self.spawn_doc_update_forwarder(rx, &ws_id, &doc_id);
-                self.doc_subs.insert(scoped_key, handle);
-                self.record_rpc_debug(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    Some(&ws_id.0),
-                    req_start_ms,
-                );
-                self.send_ok(
-                    id,
-                    &DocBridgeSubscribeResult {
-                        workspace_id: ws_id,
-                        doc_id,
-                        subscribed: true,
-                    },
-                );
-            }
-            METHOD_DOC_BRIDGE_CLOSE => {
-                let Ok(parsed) = self.parse_rpc_params::<DocBridgeCloseParams>(
-                    ClientRole::UiClient,
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    &id,
-                    params,
-                ) else {
-                    return;
-                };
-                let (ws_id, doc_id, scoped_key) =
-                    match format_scoped_doc_key(&parsed.workspace_id.0, &parsed.doc_id) {
-                        Ok(parts) => parts,
-                        Err(err) => {
-                            self.record_and_send_port_err(
-                                Some(ClientRole::UiClient),
-                                req_id_str,
-                                method,
-                                workspace_id,
-                                req_start_ms,
-                                id,
-                                &err,
-                            );
-                            return;
-                        }
-                    };
-                if let Some(prev) = self.doc_subs.remove(&scoped_key) {
-                    prev.abort();
-                }
-                match self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .close_doc(&scoped_key)
-                    .await
-                {
-                    Ok(()) => {
-                        self.record_rpc_debug(
-                            ClientRole::UiClient,
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                        );
-                        self.send_ok_with_priority(
-                            WirePriority::P0,
-                            id,
-                            &DocBridgeCloseResult {
-                                workspace_id: ws_id,
-                                doc_id,
-                                closed: true,
-                            },
-                        );
-                    }
-                    Err(err) => {
-                        self.record_and_send_port_err(
-                            Some(ClientRole::UiClient),
-                            req_id_str,
-                            method,
-                            Some(&ws_id.0),
-                            req_start_ms,
-                            id,
-                            &err,
-                        );
-                    }
-                }
-            }
-            _ => {
-                self.record_rpc_error(
-                    Some(ClientRole::UiClient),
-                    req_id_str,
-                    method,
-                    workspace_id,
-                    req_start_ms,
-                    error_codes::METHOD_NOT_FOUND,
-                    "unknown UiClient method",
-                );
-                self.send_response(JsonRpcResponse::err(
-                    id,
-                    error_codes::METHOD_NOT_FOUND,
-                    format!("unknown UiClient method '{method}'"),
-                    None,
-                ));
-            }
-        }
-    }
-
-    fn require_binary_support(
-        &self,
-        id: &RequestId,
-        req_id_str: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        req_start_ms: i64,
-    ) -> bool {
-        if self.supports_binary {
-            return true;
-        }
-        let err = PortError::capability_unavailable("raw-pipe-binary-frames");
-        self.record_and_send_port_err(
-            Some(ClientRole::UiClient),
-            req_id_str,
-            method,
-            workspace_id,
-            req_start_ms,
-            id.clone(),
-            &err,
-        );
-        false
-    }
-
-    async fn enqueue_doc_frame(
-        &self,
-        priority: WirePriority,
-        kind: WireFrameKind,
-        correlation_id: Option<String>,
-        ws_id: &WorkspaceId,
-        doc_id: &str,
-        bytes: Vec<u8>,
-    ) -> PortResult<Result<(), OutboundEnqueueError>> {
-        enqueue_doc_frame_parts(
-            &self.outbound,
-            &self.server.cas,
-            self.cas_refs_enabled,
-            self.server.cas_bypass_threshold_bytes,
-            priority,
-            kind,
-            correlation_id,
-            ws_id,
-            doc_id,
-            bytes,
-        )
-        .await
-    }
-
-    fn spawn_client_event_forwarder(
-        &self,
-        mut rx: tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
-        since_seq: u64,
-        filters: Vec<String>,
-    ) -> JoinHandle<()> {
-        let outbound = Arc::clone(&self.outbound);
-        let clock = Arc::clone(&self.server.ports.clock);
-        let diagnostics = Arc::clone(&self.server.diagnostics);
-        let conn_id = self.connection_id.clone();
-        self.server.shutdown.spawner().spawn_tracked(async move {
-            let mut last_seq = since_seq;
-            loop {
-                match rx.recv().await {
-                    Ok(event) => {
-                        if event.seq <= since_seq {
-                            continue;
-                        }
-                        last_seq = event.seq;
-                        let dto = from_lody_client_event(event);
-                        if !client_event_matches_filters(&dto, &filters) {
-                            continue;
-                        }
-                        if let Ok(note_val) = serde_json::to_value(dto)
-                            && let Ok(bytes) = serde_json::to_vec(&JsonRpcNotification::new(
-                                METHOD_CLIENT_EVENT,
-                                Some(note_val),
-                            ))
-                        {
-                            let res = outbound.try_enqueue_message(OutboundMessageSpec {
-                                priority: WirePriority::P1,
-                                kind: WireFrameKind::RpcJson,
-                                base_flags: 0,
-                                stream_id: None,
-                                header: None,
-                                payload: &bytes,
-                                record_in_replay: true,
-                                cas_lease: None,
-                            });
-                            handle_forward_enqueue_err(
-                                &outbound,
-                                clock.as_ref(),
-                                &diagnostics,
-                                &conn_id,
-                                Some(METHOD_CLIENT_EVENT),
-                                None,
-                                "client event",
-                                res,
-                            );
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        let now_ms = clock.now_epoch_ms();
-                        lody_telemetry::tracing::warn!(
-                            conn_id = %conn_id,
-                            role = ClientRole::UiClient.as_str(),
-                            method = METHOD_CLIENT_EVENT,
-                            error_class = ErrorClass::Retryable.as_str(),
-                            skipped_messages = skipped,
-                            "client event broadcast lagged; emitting NeedsResync"
-                        );
-                        diagnostics.record_event(
-                            now_ms.as_i64(),
-                            "client_events",
-                            "needs_resync",
-                            None,
-                            Some(&conn_id),
-                            Some(ErrorClass::Retryable),
-                            None,
-                            &format!("client event broadcast lagged by {skipped} message(s)"),
-                        );
-                        let resync = lody_app_protocol::ClientEventDto {
-                            seq: last_seq,
-                            timestamp_ms: now_ms,
-                            kind: lody_app_protocol::ClientEventKindDto::NeedsResync {
-                                skipped_messages: skipped,
-                                reason: "client event broadcast channel lagged".to_string(),
-                            },
-                        };
-                        if let Ok(note_val) = serde_json::to_value(resync) {
-                            outbound.enqueue_p0_notification(&JsonRpcNotification::new(
-                                METHOD_CLIENT_EVENT,
-                                Some(note_val),
-                            ));
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-    }
-
-    fn spawn_doc_update_forwarder(
-        &self,
-        mut rx: tokio::sync::broadcast::Receiver<Vec<u8>>,
-        ws_id: &WorkspaceId,
-        doc_id: &str,
-    ) -> JoinHandle<()> {
-        let ws_for_task = ws_id.clone();
-        let doc_id_for_task = doc_id.to_string();
-        let outbound = Arc::clone(&self.outbound);
-        let cas = Arc::clone(&self.server.cas);
-        let clock = Arc::clone(&self.server.ports.clock);
-        let diagnostics = Arc::clone(&self.server.diagnostics);
-        let conn_id = self.connection_id.clone();
-        let cas_enabled = self.cas_refs_enabled;
-        let cas_threshold = self.server.cas_bypass_threshold_bytes;
-        self.server.shutdown.spawner().spawn_tracked(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(bytes) => {
-                        let prio = if bytes.len() > MAX_WIRE_FRAME_PAYLOAD_BYTES {
-                            WirePriority::P2
-                        } else {
-                            WirePriority::P1
-                        };
-                        match enqueue_doc_frame_parts(
-                            &outbound,
-                            &cas,
-                            cas_enabled,
-                            cas_threshold,
-                            prio,
-                            WireFrameKind::DocRemoteUpdate,
-                            None,
-                            &ws_for_task,
-                            &doc_id_for_task,
-                            bytes,
-                        )
-                        .await
-                        {
-                            Ok(res) => handle_forward_enqueue_err(
-                                &outbound,
-                                clock.as_ref(),
-                                &diagnostics,
-                                &conn_id,
-                                None,
-                                Some(&ws_for_task.0),
-                                "doc-bridge remote update",
-                                res,
-                            ),
-                            Err(err) => {
-                                lody_telemetry::tracing::warn!(
-                                    conn_id = %conn_id,
-                                    workspace_id = %ws_for_task.0,
-                                    error_class = ErrorClass::Invariant.as_str(),
-                                    error = %err,
-                                    "CAS write failed for DocRemoteUpdate"
-                                );
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        lody_telemetry::tracing::warn!(
-                            conn_id = %conn_id,
-                            role = ClientRole::UiClient.as_str(),
-                            method = METHOD_DOC_BRIDGE_NEEDS_RESYNC,
-                            workspace_id = %ws_for_task.0,
-                            doc_id = %doc_id_for_task,
-                            error_class = ErrorClass::Retryable.as_str(),
-                            skipped_messages = skipped,
-                            "doc-bridge broadcast lagged; emitting NeedsResync"
-                        );
-                        diagnostics.record_event(
-                            clock.now_epoch_ms().as_i64(),
-                            "doc_bridge",
-                            "needs_resync",
-                            Some(&ws_for_task.0),
-                            Some(&conn_id),
-                            Some(ErrorClass::Retryable),
-                            None,
-                            &format!(
-                                "doc-bridge {} lagged by {skipped} update(s)",
-                                doc_id_for_task
-                            ),
-                        );
-                        let resync = DocBridgeNeedsResyncNotification {
-                            workspace_id: ws_for_task.clone(),
-                            doc_id: doc_id_for_task.clone(),
-                            skipped_messages: skipped,
-                            reason: "doc update broadcast channel lagged".to_string(),
-                        };
-                        if let Ok(note_val) = serde_json::to_value(resync) {
-                            outbound.enqueue_p0_notification(&JsonRpcNotification::new(
-                                METHOD_DOC_BRIDGE_NEEDS_RESYNC,
-                                Some(note_val),
-                            ));
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn parse_rpc_params<T: DeserializeOwned>(
-        &self,
-        role: ClientRole,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        id: &RequestId,
-        value: Value,
-    ) -> Result<T, ()> {
-        serde_json::from_value(value).map_err(|err| {
-            let msg = format!("invalid params: {err}");
-            self.record_rpc_error(
-                Some(role),
-                req_id,
-                method,
-                workspace_id,
-                start_ms,
-                error_codes::INVALID_PARAMS,
-                &msg,
-            );
-            self.send_response(JsonRpcResponse::err(
-                id.clone(),
-                error_codes::INVALID_PARAMS,
-                msg,
-                None,
-            ));
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish_rpc_result<T: Serialize>(
-        &self,
-        role: ClientRole,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        id: RequestId,
-        res: PortResult<T>,
-    ) {
-        match res {
-            Ok(val) => {
-                self.record_rpc_debug(role, req_id, method, workspace_id, start_ms);
-                self.send_ok(id, &val);
-            }
-            Err(err) => {
-                self.record_and_send_port_err(
-                    Some(role),
-                    req_id,
-                    method,
-                    workspace_id,
-                    start_ms,
-                    id,
-                    &err,
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_and_send_port_err(
-        &self,
-        role: Option<ClientRole>,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        id: RequestId,
-        err: &PortError,
-    ) {
-        self.record_port_error(role, req_id, method, workspace_id, start_ms, err);
-        self.send_port_err(id, err);
-    }
-
-    fn record_rpc_info(
-        &self,
-        role: ClientRole,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-        summary: &str,
-    ) {
-        let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
-        let duration_ms = elapsed_ms(start_ms, now_ms);
-        lody_telemetry::tracing::info!(
-            conn_id = %self.connection_id,
-            role = role.as_str(),
-            req_id = %req_id,
-            method = %method,
-            workspace_id = workspace_id.unwrap_or(""),
-            duration_ms,
-            "{summary}"
-        );
-        self.server.diagnostics.record_event(
-            now_ms,
-            "rpc",
-            method,
-            workspace_id,
-            Some(&self.connection_id),
-            None,
-            None,
-            summary,
-        );
-    }
-
-    pub(crate) fn record_rpc_debug(
-        &self,
-        role: ClientRole,
-        req_id: &str,
-        method: &str,
-        workspace_id: Option<&str>,
-        start_ms: i64,
-    ) {
-        let now_ms = self.server.ports.clock.now_epoch_ms().as_i64();
-        let duration_ms = elapsed_ms(start_ms, now_ms);
-        lody_telemetry::tracing::debug!(
-            conn_id = %self.connection_id,
-            role = role.as_str(),
-            req_id = %req_id,
-            method = %method,
-            workspace_id = workspace_id.unwrap_or(""),
-            duration_ms,
-            "rpc completed"
-        );
     }
 
     fn record_port_error(
@@ -2765,25 +1358,6 @@ impl ConnectionSession {
             error_code,
             summary,
         );
-    }
-
-    pub(crate) fn send_ok<T: Serialize>(&self, id: RequestId, value: &T) {
-        self.send_ok_with_priority(WirePriority::P1, id, value);
-    }
-
-    pub(crate) fn send_ok_with_priority<T: Serialize>(
-        &self,
-        priority: WirePriority,
-        id: RequestId,
-        value: &T,
-    ) {
-        match serde_json::to_value(value) {
-            Ok(v) => self.send_response_with_priority(priority, JsonRpcResponse::ok(id, v)),
-            Err(err) => self.send_response_with_priority(
-                priority,
-                JsonRpcResponse::err(id, error_codes::INTERNAL_ERROR, err.to_string(), None),
-            ),
-        }
     }
 
     fn send_port_err(&self, id: RequestId, err: &PortError) {

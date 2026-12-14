@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 /// Constant-time SHA-256 token equality check resistant to timing side channels.
 pub fn timing_safe_token_equal(provided: &str, expected: &str) -> bool {
@@ -292,6 +293,28 @@ pub struct ActiveDesktopHost {
     pub outbound_queue: Arc<OutboundQueue>,
     pub pending_reverse_rpcs: Arc<Mutex<HashMap<RequestId, oneshot::Sender<JsonRpcResponse>>>>,
     pub next_reverse_seq: Arc<AtomicU64>,
+    /// Cancelled immediately when this host epoch is preempted or deactivated so
+    /// in-flight request tasks for the superseded epoch stop without waiting for socket EOF.
+    pub preempted: CancellationToken,
+}
+
+struct PendingReverseRpcGuard {
+    pending: Arc<Mutex<HashMap<RequestId, oneshot::Sender<JsonRpcResponse>>>>,
+    req_id: Option<RequestId>,
+}
+
+impl PendingReverseRpcGuard {
+    fn disarm(&mut self) {
+        self.req_id = None;
+    }
+}
+
+impl Drop for PendingReverseRpcGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.req_id.take() {
+            self.pending.lock().remove(&id);
+        }
+    }
 }
 
 /// Coordinates monotonic connection epochs, single-owner `DesktopHost` preemption,
@@ -352,6 +375,7 @@ impl DesktopHostCoordinator {
             outbound_queue,
             pending_reverse_rpcs: Arc::new(Mutex::new(HashMap::new())),
             next_reverse_seq: Arc::new(AtomicU64::new(1)),
+            preempted: CancellationToken::new(),
         });
 
         let previous = {
@@ -359,6 +383,7 @@ impl DesktopHostCoordinator {
             if let Some(current) = guard.as_ref()
                 && current.epoch > epoch
             {
+                handle.preempted.cancel();
                 let notice = HostPreemptedNotification {
                     old_epoch: epoch,
                     new_epoch: current.epoch,
@@ -391,6 +416,7 @@ impl DesktopHostCoordinator {
 
         let mut emitted_notice = None;
         if let Some(old) = previous {
+            old.preempted.cancel();
             let mut pending = old.pending_reverse_rpcs.lock();
             pending.clear();
             let notice = HostPreemptedNotification {
@@ -429,6 +455,7 @@ impl DesktopHostCoordinator {
         {
             let old = guard.take();
             if let Some(host) = old {
+                host.preempted.cancel();
                 host.pending_reverse_rpcs.lock().clear();
             }
         }
@@ -495,25 +522,26 @@ impl DesktopHostCoordinator {
             (host, req_id, req)
         };
 
-        if let Err(err) = host
-            .outbound_queue
-            .try_enqueue_json_request(WirePriority::P1, &req, true)
-        {
-            host.pending_reverse_rpcs.lock().remove(&req_id);
-            return Err(err);
-        }
+        let mut pending_guard = PendingReverseRpcGuard {
+            pending: Arc::clone(&host.pending_reverse_rpcs),
+            req_id: Some(req_id.clone()),
+        };
+
+        host.outbound_queue
+            .try_enqueue_json_request(WirePriority::P1, &req, true)?;
 
         let response = match tokio::time::timeout(self.reverse_rpc_timeout, rx).await {
-            Ok(Ok(resp)) => resp,
+            Ok(Ok(resp)) => {
+                pending_guard.disarm();
+                resp
+            }
             Ok(Err(_)) => {
-                host.pending_reverse_rpcs.lock().remove(&req_id);
                 return Err(PortError::new(
                     PortErrorKind::Unavailable,
                     "active DesktopHost disconnected before replying to reverse request",
                 ));
             }
             Err(_) => {
-                host.pending_reverse_rpcs.lock().remove(&req_id);
                 return Err(PortError::new(
                     PortErrorKind::Timeout,
                     format!("DesktopHost reverse request '{method}' timed out"),
