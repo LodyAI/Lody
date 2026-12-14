@@ -858,9 +858,9 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         meta: &LoroMetaSessionInfo,
-    ) {
+    ) -> bool {
         let Some(turn_id) = meta.processing_user_msg_id.as_deref() else {
-            return;
+            return false;
         };
         let key = (
             workspace_id.0.clone(),
@@ -868,7 +868,7 @@ impl LoroSessionRunner {
             turn_id.to_string(),
         );
         if self.startup_recovered_sessions.lock().contains(&key) {
-            return;
+            return false;
         }
         let is_roost = meta.history_backend.as_deref() == Some("roost");
         let sink = self.history_sink_for(workspace_id, &meta.session_id, is_roost);
@@ -881,7 +881,9 @@ impl LoroSessionRunner {
         .await
         {
             self.startup_recovered_sessions.lock().insert(key);
+            return true;
         }
+        false
     }
 
     pub(crate) fn schedule_session_drain(&self, workspace_id: WorkspaceId, session_id: String) {
@@ -1121,8 +1123,14 @@ impl LoroSessionRunner {
 
             let is_roost = meta.history_backend.as_deref() == Some("roost");
             slot.lock().is_roost = is_roost;
-            self.reconcile_session_startup_processing(&workspace_id, &meta)
-                .await;
+            if self
+                .reconcile_session_startup_processing(&workspace_id, &meta)
+                .await
+            {
+                // Re-read Meta after startup recovery so continuation execution sees the updated
+                // `latestUserMsgId` / `lastHandledUserMsgId` / cleared `processingUserMsgId`.
+                continue;
+            }
 
             if self.shutdown_token.is_cancelled() || slot.lock().ownership_lost {
                 break;

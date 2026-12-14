@@ -211,6 +211,27 @@ fn append_streaming_text_item(entry_map: &LoroMap, item_type: &str, chunk: &str)
     Ok(())
 }
 
+/// Appends a standalone text item without merging into a preceding streamed text block,
+/// preserving exact pre-crash assistant output when recording a terminal error.
+fn push_separate_text_item(entry_map: &LoroMap, item_type: &str, text: &str) -> PortResult<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let items = get_or_create_items_list(entry_map)?;
+    let item_map = items
+        .push_container(LoroMap::new())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    item_map
+        .insert("type", item_type)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let lt = item_map
+        .insert_container("text", LoroText::new())
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    lt.push_str(text)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    Ok(())
+}
+
 fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
@@ -774,6 +795,24 @@ fn append_json_streaming_text(entry: &mut Value, item_type: &str, text: &str) {
     items.push(json!({ "type": item_type, "text": text }));
 }
 
+fn push_json_separate_text_item(entry: &mut Value, item_type: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    let items_val = obj
+        .entry("items".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !items_val.is_array() {
+        *items_val = Value::Array(Vec::new());
+    }
+    if let Some(items) = items_val.as_array_mut() {
+        items.push(json!({ "type": item_type, "text": text }));
+    }
+}
+
 /// A continuation is a new system input. Only the interrupted agent's
 /// configuration carries over. In particular, old blocks must never win over
 /// the continuation text when assembling the ACP prompt.
@@ -1066,7 +1105,7 @@ fn mutate_roost_session_entries_locked(
                     if let Some(err) = error_text
                         && !err.trim().is_empty()
                     {
-                        append_json_streaming_text(found, "text", err);
+                        push_json_separate_text_item(found, "text", err);
                     }
                     if let Some(obj) = found.as_object_mut() {
                         obj.insert("finished".to_string(), json!(true));
@@ -1558,7 +1597,7 @@ pub(crate) fn mutate_loro_session_doc(
                 if let Some(err) = error_text
                     && !err.trim().is_empty()
                 {
-                    append_streaming_text_item(&map, "text", err)?;
+                    push_separate_text_item(&map, "text", err)?;
                 }
                 map.insert("finished", true)
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;

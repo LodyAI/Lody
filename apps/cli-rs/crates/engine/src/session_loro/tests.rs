@@ -1833,4 +1833,89 @@ mod cases {
             "direct roost_upsert_raw_entry notice must be present"
         );
     }
+
+    #[test]
+    fn finish_assistant_turn_error_preserves_pre_crash_streamed_text_item_separately() {
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("m-crash-text".to_string()));
+            let ws = WorkspaceId("ws-crash-text".to_string());
+            let sid = if is_roost {
+                "s-crash-roost"
+            } else {
+                "s-crash-loro"
+            };
+            let backend = if is_roost { "roost" } else { "loro" };
+            let fields = BTreeMap::from([
+                ("machineId".to_string(), json!("m-crash-text")),
+                ("historyBackend".to_string(), json!(backend)),
+            ]);
+            write_session_meta_entry(&hub, &ws, sid, true, &fields).expect("seed meta");
+
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::EnsureAssistantTurn {
+                    assistant_id: "assistant-u-crash".to_string(),
+                    user_turn_id: "u-crash".to_string(),
+                    timestamp: "2026-12-14T00:00:00Z".to_string(),
+                    started_at: 1000,
+                    model_info: None,
+                },
+                None,
+            )
+            .expect("ensure assistant");
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::AppendAssistantText {
+                    assistant_id: "assistant-u-crash".to_string(),
+                    text: "Synthetic output before the agent crash.".to_string(),
+                },
+                None,
+            )
+            .expect("append pre-crash text");
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::FinishAssistantTurn {
+                    assistant_id: "assistant-u-crash".to_string(),
+                    ended_at: 2000,
+                    error_text: Some(
+                        "ACP process exited unexpectedly (code: Some(17))".to_string(),
+                    ),
+                },
+                None,
+            )
+            .expect("finish assistant with crash error");
+
+            let entries = if is_roost {
+                roost_read_raw_entries(&hub, &ws, sid).expect("read roost")
+            } else {
+                read_loro_session_history_entries(&hub, &ws, sid).expect("read loro")
+            };
+            let assistant = entries
+                .iter()
+                .find(|e| e["id"] == "assistant-u-crash")
+                .expect("assistant entry present");
+            let items = assistant["items"].as_array().expect("items array");
+            assert_eq!(
+                items.len(),
+                2,
+                "backend={backend}: crash error must not merge into streamed text item: {items:?}"
+            );
+            assert_eq!(items[0]["type"], "text");
+            assert_eq!(items[0]["text"], "Synthetic output before the agent crash.");
+            assert_eq!(items[1]["type"], "text");
+            assert_eq!(
+                items[1]["text"],
+                "ACP process exited unexpectedly (code: Some(17))"
+            );
+        }
+    }
 }
