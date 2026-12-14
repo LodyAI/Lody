@@ -7,6 +7,9 @@ import type { SidebarUpdatedItem } from '@/components/sidebar-updated-session-li
 import { WorkspaceCard } from '@/components/workspace-frame';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SessionConversationStoryHarness } from './SessionConversationPage.stories';
+import catAvatar from './site-workspace/cat.webp';
+import dogAvatar from './site-workspace/dog.webp';
+import studioLogo from './site-workspace/sunday-studio.svg';
 
 // The public site only receives screenshots. Keep this fork of the full-app
 // story on the product side so the real sidebar and message rows own the UI.
@@ -224,11 +227,6 @@ function sidebarItems(copy: Example, changes: { add: number; del: number }): Sid
   ];
 }
 
-function participant(name: string, from: string, to: string) {
-  const icon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><linearGradient id="g" x2=".4" y2="1"><stop stop-color="${from}"/><stop offset="1" stop-color="${to}"/></linearGradient><rect width="64" height="64" fill="url(#g)"/><text x="32" y="43" fill="white" font-family="sans-serif" font-size="32" font-weight="600" text-anchor="middle">${name[0]}</text></svg>`;
-  return { name, image: 'data:image/svg+xml,' + encodeURIComponent(icon) };
-}
-
 function sharedDraft(copy: Example, approval: boolean) {
   const [editor, drafts, tests] = copy.files;
   const fileDiff = [
@@ -322,8 +320,8 @@ function sharedDraft(copy: Example, approval: boolean) {
     history,
     pr: autosavePr,
     authors: {
-      writer: participant(copy.authors[0], '#5fbeec', '#3561b6'),
-      reviewer: participant(copy.authors[1], '#ffb96d', '#c45254'),
+      writer: { name: copy.authors[0], image: dogAvatar },
+      reviewer: { name: copy.authors[1], image: catAvatar },
     },
     tabTitle: copy.tab,
     machine: copy.machine,
@@ -365,7 +363,7 @@ function SiteWorkspace({ approval = false }: { approval?: boolean }) {
     <div {...stylex.props(styles.window)}>
       <LoroSidebar
         workspaceName={copy.workspace}
-        workspaces={[{ id: 'studio', name: copy.workspace, memberCount: 2 }]}
+        workspaces={[{ id: 'studio', name: copy.workspace, logo: studioLogo, memberCount: 2 }]}
         currentWorkspaceId="studio"
         userEmail="writer@example.com"
         isElectron

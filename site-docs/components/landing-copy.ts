@@ -13,7 +13,6 @@ export type LandingCopy = {
   title: [string, string];
   lead: string;
   source: string;
-  star: string;
   acp: string;
   workspace: string;
   agents: string;
@@ -74,7 +73,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['One workspace', 'for your coding agents'],
     lead: 'Run agents on your own machines and hand\u00a0off a live session to a teammate on any device',
     source: 'Open-source client on GitHub',
-    star: 'Star on GitHub',
     acp: 'ACP agents',
     workspace:
       'A teammate asks for a save indicator after a Lody agent adds autosave and tests draft recovery.',
@@ -167,7 +165,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['在一个工作区', '管理多个编程 Agent'],
     lead: 'Agent 在你的电脑或服务器上运行，\n队友用手机也能接手正在进行的会话',
     source: '在 GitHub 查看开源客户端',
-    star: '在 GitHub 点 Star',
     acp: 'ACP Agent',
     workspace:
       'Lody 中，Agent 实现了草稿自动保存，测试了断网和刷新后的恢复，队友接着建议加上保存提示。',
@@ -255,7 +252,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['在一個工作區', '管理多個程式 Agent'],
     lead: 'Agent 在你的電腦或伺服器上執行，\n隊友用手機也能接手進行中的對話',
     source: '在 GitHub 查看開源用戶端',
-    star: '在 GitHub 點 Star',
     acp: 'ACP Agent',
     workspace:
       '在 Lody 中，Agent 完成草稿自動儲存並測試離線與重新整理後的還原，隊友接著建議加上儲存提示。',
@@ -343,7 +339,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['コーディングエージェントを', 'ひとつの場所で'],
     lead: '自分のマシンでエージェントを実行。チームメイトはスマホからでも進行中のセッションを引き継げます',
     source: 'GitHub でクライアントのソースを表示',
-    star: 'GitHub でスター',
     acp: 'ACP 対応',
     workspace:
       'Lody でエージェントが下書きの自動保存を実装し、復元を検証。チームメイトが保存済みの表示を提案しています。',
@@ -433,7 +428,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['코딩 에이전트를', '한 작업 공간에서'],
     lead: '내 컴퓨터에서 에이전트를 실행하세요. 팀원이 어떤 기기에서든 진행 중인 세션을 이어받을 수 있어요',
     source: 'GitHub에서 오픈 소스 클라이언트 보기',
-    star: 'GitHub에서 스타',
     acp: 'ACP 에이전트',
     workspace:
       'Lody에서 에이전트가 초안 자동 저장과 복원 테스트를 마치자 팀원이 저장 상태 표시를 제안합니다.',
@@ -521,7 +515,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['Un solo espacio', 'para tus agentes de código'],
     lead: 'Ejecuta agentes en tus equipos y pasa la sesión en curso a un compañero para que la continúe desde cualquier dispositivo',
     source: 'Cliente de código abierto en GitHub',
-    star: 'Dar estrella en GitHub',
     acp: 'agentes ACP',
     workspace:
       'En Lody, un agente añade el guardado automático y prueba la recuperación de borradores. Una compañera pide un indicador de guardado.',
@@ -623,7 +616,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['Un seul espace', 'pour vos agents de code'],
     lead: 'Lancez vos agents sur vos machines et passez le relais à un collègue en pleine session, sur n’importe quel appareil',
     source: 'Client open source sur GitHub',
-    star: 'Étoiler sur GitHub',
     acp: 'agents ACP',
     workspace:
       'Dans Lody, l’agent ajoute la sauvegarde automatique des brouillons et teste leur restauration. Une collègue propose un indicateur de sauvegarde.',
@@ -722,7 +714,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     title: ['Ваши ИИ-агенты', 'в одном пространстве'],
     lead: 'Запускайте агентов на своих компьютерах и передавайте сеанс коллеге, даже если у него под рукой только телефон',
     source: 'Открытый код клиента на GitHub',
-    star: 'Звезда на GitHub',
     acp: 'агенты ACP',
     workspace:
       'В Lody агент добавил автосохранение и проверил восстановление черновика. Коллега предлагает показывать статус сохранения.',

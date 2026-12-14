@@ -404,39 +404,23 @@ html.light .landing-close .landing-ribbon {
 }
 
 .landing-downloads__more .landing-source {
-  gap: 7px;
-  margin-left: 6px;
+  gap: 6px;
+  margin-left: 4px;
   padding: 4px 11px;
   border-radius: 9px;
-  border: 1px solid hsl(var(--landing-ink) / 0.16);
-  background: var(--landing-glass), hsl(var(--landing-surface-1) / 0.42);
+  border: 1px solid hsl(var(--landing-ink) / 0.12);
+  background: var(--landing-glass), hsl(var(--landing-surface-1) / 0.32);
   color: hsl(var(--landing-ink));
-  font-weight: 550;
+  font-weight: 600;
   white-space: nowrap;
-  box-shadow:
-    inset 0 1px 0 #ffffff12,
-    0 2px 5px #0017280d;
   transition:
     border-color 160ms,
     background-color 160ms;
 }
 
-.landing-source svg:first-child {
-  width: 16px;
-  height: 16px;
-}
-
-.landing-source svg:last-child {
-  stroke: #f8c65a;
-  fill: #f8c65a;
-}
-html.light .landing-source svg:last-child {
-  stroke: #b77713;
-  fill: #ffc555;
-}
-
-.landing-source span + span {
-  display: none;
+.landing-source svg {
+  width: 18px;
+  height: 18px;
 }
 
 .landing-downloads__more .landing-source:is(:hover, :focus-visible) {
@@ -464,12 +448,6 @@ html.light .landing-source svg:last-child {
     margin-left: 2px;
     gap: 5px;
     padding: 5px 8px;
-  }
-  .landing-source span:first-of-type {
-    display: none;
-  }
-  .landing-source span + span {
-    display: inline;
   }
 }
 

@@ -16,11 +16,12 @@ Mix local and GitHub projects and show several pull request states. Leave out
 loading indicators in still images. The [Today story](../../packages/components/src/stories/TodayConversations.stories.tsx)
 links the same conversation from a daily note.
 
-The original dark desktop and review captures use release 0.121.0
-(`748125306c7b5da27795b0aea0bda2cc1137636f`). For release-specific captures,
-apply the stories to that release. The light desktop and review captures use the
-current Storybook fixtures. The native iOS captures use the corresponding
-[mobile source](../../apps/mobile/ios) at `2a66196f22106978c47ec614cb372146cccdd1fc`.
+Both themes use the same [sample avatars](../../packages/components/src/stories/site-workspace/).
+Use the dog for the writer and the cat for the reviewer in Storybook and
+the native iPhone session. Sunday Studio uses the sunrise logo.
+For release-specific captures, apply the stories to that release.
+The native iOS captures use the [mobile source](../../apps/mobile/ios) at
+`2a66196f22106978c47ec614cb372146cccdd1fc`.
 The site never imports a product runtime.
 
 Use an existing local Storybook or start one with
