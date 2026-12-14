@@ -186,7 +186,7 @@ export function PublicBrowserSurface({
 
   useEffect(() => {
     if (!electron || !ownerDocument) return undefined;
-    return observeBlockingOverlay(ownerDocument, setBlockingOverlayOpen);
+    return observeBlockingOverlay(ownerDocument, setBlockingOverlayOpen, { includeMenus: true });
   }, [electron, ownerDocument]);
 
   useEffect(() => {

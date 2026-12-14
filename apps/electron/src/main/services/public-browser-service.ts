@@ -1,14 +1,44 @@
-import { WebContentsView, type BrowserWindow, type Rectangle } from 'electron'
+import {
+  Menu,
+  WebContentsView,
+  clipboard,
+  session,
+  shell,
+  type BrowserWindow,
+  type MenuItemConstructorOptions,
+  type Rectangle,
+  type Session,
+  type WebContents,
+  type WebPreferences
+} from 'electron'
 import {
   IPC_PUSH_CHANNELS,
   type ElectronPublicBrowserBounds,
+  type ElectronPublicBrowserClearSiteDataResult,
   type ElectronPublicBrowserResult,
   type ElectronPublicBrowserState
 } from '@lody/shared/electron-ipc'
-import { parseBrowserAddress } from '@lody/shared/browser-url'
+import { resolveContextMenuLabels } from '../context-menu'
+import { buildContextMenuTemplate } from '../context-menu-template'
+import { translateMenu } from '../menu'
 import { formatUnknownError } from '../utils'
 import { windowShortcuts, type DockedFocusLease } from '../window-shortcuts'
-import { isNavigationAbortError, mergePublicBrowserState } from './public-browser-state'
+import {
+  buildElectronCookieUrl,
+  hostMatchesDomainScope,
+  resolveCookieDomainScope
+} from './browser-cookie-import-core'
+import {
+  PUBLIC_BROWSER_PARTITION,
+  assertPublicWebUrl,
+  isAllowedPublicBrowserPermission,
+  isNavigationAbortError,
+  isPopupNavigationAllowed,
+  mergePublicBrowserState,
+  parsePublicWebUrl,
+  sanitizePublicBrowserUserAgent,
+  shouldAllowPublicBrowserPopup
+} from './public-browser-state'
 import { observePublicBrowserInteraction } from './public-browser-interaction'
 
 type PublicBrowserRecord = {
@@ -26,8 +56,16 @@ type PublicBrowserRecord = {
 
 const MAX_PUBLIC_BROWSER_RECORDS = 16
 
-const toPartitionName = (browserId: string): string =>
-  `lody-public-browser-${browserId.replace(/[^a-z0-9_-]/gi, '-').slice(0, 120)}`
+const PUBLIC_BROWSER_WEB_PREFERENCES: Readonly<WebPreferences> = {
+  partition: PUBLIC_BROWSER_PARTITION,
+  nodeIntegration: false,
+  contextIsolation: true,
+  sandbox: true,
+  webSecurity: true,
+  allowRunningInsecureContent: false,
+  disableBlinkFeatures: 'WebRTC',
+  spellcheck: false
+}
 
 const toState = (
   record: PublicBrowserRecord,
@@ -63,14 +101,6 @@ const toState = (
  * reader — agent DOM access, screenshots, a preload bridge — that guard must come back,
  * attached to the agent-driven path rather than to human navigation.
  */
-const assertPublicUrl = (rawUrl: string): string => {
-  const parsed = parseBrowserAddress(rawUrl)
-  if (parsed.engine !== 'public-web') {
-    throw new Error('Public browser only accepts public HTTP(S) destinations.')
-  }
-  return parsed.logicalUrl
-}
-
 const normalizeBounds = (window: BrowserWindow, bounds: ElectronPublicBrowserBounds): Rectangle => {
   const [contentWidth, contentHeight] = window.getContentSize()
   const normalized = {
@@ -101,6 +131,13 @@ export class PublicBrowserService {
   private readonly recordsByOwner = new WeakMap<BrowserWindow, Map<string, PublicBrowserRecord>>()
   private readonly allRecords = new Set<PublicBrowserRecord>()
   private readonly observedWindows = new WeakSet<BrowserWindow>()
+  private readonly configuredSessions = new WeakSet<Session>()
+
+  getSharedSession(): Session {
+    const browserSession = session.fromPartition(PUBLIC_BROWSER_PARTITION)
+    this.ensureSessionConfigured(browserSession)
+    return browserSession
+  }
 
   create(
     ownerWindow: BrowserWindow,
@@ -134,18 +171,7 @@ export class PublicBrowserService {
       const capacityFailure = this.evictHiddenRecordAtCapacity()
       if (capacityFailure) return { ok: false, error: capacityFailure }
       const normalizedBounds = normalizeBounds(hostWindow, bounds)
-      const view = new WebContentsView({
-        webPreferences: {
-          partition: toPartitionName(browserId),
-          nodeIntegration: false,
-          contextIsolation: true,
-          sandbox: true,
-          webSecurity: true,
-          allowRunningInsecureContent: false,
-          disableBlinkFeatures: 'WebRTC',
-          spellcheck: false
-        }
-      })
+      const view = new WebContentsView({ webPreferences: PUBLIC_BROWSER_WEB_PREFERENCES })
       const record: PublicBrowserRecord = {
         browserId,
         view,
@@ -165,7 +191,7 @@ export class PublicBrowserService {
       }
       createdRecord = record
       this.setRecord(ownerWindow, record)
-      this.configureSession(record)
+      this.ensureSessionConfigured(record.view.webContents.session)
       this.configureWebContents(record)
       hostWindow.contentView.addChildView(view)
       view.setBounds(normalizedBounds)
@@ -190,7 +216,7 @@ export class PublicBrowserService {
     const navigationSequence = ++record.navigationSequence
     try {
       record.lastUsedAt = performance.now()
-      const url = assertPublicUrl(rawUrl)
+      const url = assertPublicWebUrl(rawUrl)
       if (record.navigationSequence !== navigationSequence) {
         return { ok: true, state: record.state }
       }
@@ -305,6 +331,61 @@ export class PublicBrowserService {
     for (const record of [...this.allRecords]) this.disposeRecord(record)
   }
 
+  captureReloadGuard(ownerWindow: BrowserWindow, browserId: string): () => void {
+    const record = this.getRecord(ownerWindow, browserId)
+    if (!record || record.view.webContents.isDestroyed()) return () => {}
+    const startSeq = record.navigationSequence
+    const startUrl = record.view.webContents.getURL()
+    return () => {
+      if (
+        this.getRecord(ownerWindow, browserId) !== record ||
+        record.view.webContents.isDestroyed() ||
+        record.navigationSequence !== startSeq ||
+        record.view.webContents.getURL() !== startUrl
+      ) {
+        return
+      }
+      record.navigationSequence += 1
+      record.view.webContents.reload()
+    }
+  }
+
+  async clearSiteData(
+    ownerWindow: BrowserWindow,
+    browserId: string,
+    rawUrl: string
+  ): Promise<ElectronPublicBrowserClearSiteDataResult> {
+    try {
+      const logicalUrl = assertPublicWebUrl(rawUrl)
+      const parsedUrl = new URL(logicalUrl)
+      const scope = resolveCookieDomainScope(parsedUrl.hostname)
+      if (!scope) {
+        return { ok: false, error: 'Could not determine a valid domain for this page.' }
+      }
+      const reloadIfUnchanged = this.captureReloadGuard(ownerWindow, browserId)
+      const browserSession = this.getSharedSession()
+
+      const allCookies = await browserSession.cookies.get({})
+      let clearedCount = 0
+      for (const cookie of allCookies) {
+        if (!cookie.domain || !hostMatchesDomainScope(cookie.domain, scope)) continue
+        const cookieUrl = buildElectronCookieUrl(cookie.domain, cookie.path, Boolean(cookie.secure))
+        if (!cookieUrl) continue
+        try {
+          await browserSession.cookies.remove(cookieUrl, cookie.name)
+          clearedCount += 1
+        } catch {}
+      }
+
+      await browserSession.clearStorageData({ origin: parsedUrl.origin })
+      await browserSession.cookies.flushStore()
+      reloadIfUnchanged()
+      return { ok: true, domain: scope.domain, clearedCount }
+    } catch (error) {
+      return { ok: false, error: formatUnknownError(error) }
+    }
+  }
+
   private getRecord(
     ownerWindow: BrowserWindow,
     browserId: string
@@ -322,13 +403,94 @@ export class PublicBrowserService {
     this.allRecords.add(record)
   }
 
-  private configureSession(record: PublicBrowserRecord): void {
-    const browserSession = record.view.webContents.session
-    browserSession.setPermissionCheckHandler(() => false)
-    browserSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
-      callback(false)
+  private ensureSessionConfigured(browserSession: Session): void {
+    if (this.configuredSessions.has(browserSession)) return
+    this.configuredSessions.add(browserSession)
+    browserSession.setUserAgent(sanitizePublicBrowserUserAgent(browserSession.getUserAgent()))
+    browserSession.setPermissionCheckHandler((_webContents, permission) =>
+      isAllowedPublicBrowserPermission(permission)
+    )
+    browserSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      callback(isAllowedPublicBrowserPermission(permission))
     })
     browserSession.on('will-download', (event) => event.preventDefault())
+  }
+
+  private configurePopupWebContents(popupContents: WebContents): void {
+    const enforcePopupRouting = (details: { url: string; preventDefault: () => void }): void => {
+      if (isPopupNavigationAllowed(details.url)) return
+      details.preventDefault()
+    }
+    popupContents.on('will-navigate', enforcePopupRouting)
+    popupContents.on('will-redirect', enforcePopupRouting)
+    popupContents.setWindowOpenHandler((details) => {
+      const safeUrl = parsePublicWebUrl(details.url)
+      if (safeUrl) {
+        void popupContents.loadURL(safeUrl).catch(() => {})
+      }
+      return { action: 'deny' }
+    })
+  }
+
+  private attachContextMenu(record: PublicBrowserRecord): void {
+    const contents = record.view.webContents
+    contents.on('context-menu', (_event, params) => {
+      if (record.hostWindow.isDestroyed() || contents.isDestroyed()) return
+      const template: MenuItemConstructorOptions[] = [
+        {
+          label: translateMenu('sessions.browser.back', 'Back'),
+          enabled: contents.navigationHistory.canGoBack(),
+          click: () => {
+            this.goBack(record.ownerWindow, record.browserId)
+          }
+        },
+        {
+          label: translateMenu('sessions.browser.forward', 'Forward'),
+          enabled: contents.navigationHistory.canGoForward(),
+          click: () => {
+            this.goForward(record.ownerWindow, record.browserId)
+          }
+        },
+        {
+          label: translateMenu('sessions.browser.reload', 'Reload'),
+          click: () => {
+            this.reload(record.ownerWindow, record.browserId)
+          }
+        }
+      ]
+
+      const editItems = buildContextMenuTemplate(params, resolveContextMenuLabels())
+      if (editItems.length > 0) {
+        template.push({ type: 'separator' })
+        for (const item of editItems) {
+          if ('action' in item) {
+            const safeLink = parsePublicWebUrl(params.linkURL)
+            if (safeLink) {
+              template.push({ label: item.label, click: () => clipboard.writeText(safeLink) })
+            }
+          } else {
+            template.push(item)
+          }
+        }
+      }
+
+      const safeLinkUrl = parsePublicWebUrl(params.linkURL)
+      const safePageUrl = parsePublicWebUrl(contents.getURL())
+      const externalUrl = safeLinkUrl ?? safePageUrl
+      if (externalUrl) {
+        template.push(
+          { type: 'separator' },
+          {
+            label: translateMenu('sessions.browser.openExternal', 'Open in default browser'),
+            click: () => {
+              void shell.openExternal(externalUrl)
+            }
+          }
+        )
+      }
+
+      Menu.buildFromTemplate(template).popup({ window: record.hostWindow })
+    })
   }
 
   private configureWebContents(record: PublicBrowserRecord): void {
@@ -400,20 +562,35 @@ export class PublicBrowserService {
     contents.on('blur', () => {
       this.clearRecordFocus(record)
     })
+    this.attachContextMenu(record)
     contents.setWindowOpenHandler((details) => {
-      void this.navigate(record.ownerWindow, record.browserId, details.url)
+      if (shouldAllowPublicBrowserPopup(details)) {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            parent: record.hostWindow.isDestroyed() ? undefined : record.hostWindow,
+            width: 520,
+            height: 680,
+            autoHideMenuBar: true,
+            webPreferences: PUBLIC_BROWSER_WEB_PREFERENCES
+          }
+        }
+      }
+      const safeUrl = parsePublicWebUrl(details.url)
+      if (safeUrl) {
+        void this.navigate(record.ownerWindow, record.browserId, safeUrl)
+      }
       return { action: 'deny' }
+    })
+    contents.on('did-create-window', (childWindow) => {
+      this.configurePopupWebContents(childWindow.webContents)
     })
     // Both events, as `installNavigationGuard` in `window.ts` does. `will-navigate`
     // does not fire for a server-side 3xx, so a public page redirecting to loopback
     // would otherwise commit here — the engine split has to hold for the hop the
     // server chose, not only the one the page did.
     const enforceEngineRouting = (details: { url: string; preventDefault: () => void }): void => {
-      try {
-        if (parseBrowserAddress(details.url).engine === 'public-web') return
-      } catch {
-        // The structured error is published below.
-      }
+      if (parsePublicWebUrl(details.url)) return
       details.preventDefault()
       this.publish(record, {
         phase: 'error',

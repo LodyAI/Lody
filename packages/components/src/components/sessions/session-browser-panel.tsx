@@ -9,11 +9,9 @@ import { toast } from '@/lib/toast';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
+import { openExternalUrl } from '@/lib/native-browser';
 import { usePopupWindow } from '@/lib/popup-window-portal';
-import {
-  exitPreviewFocus,
-  usePreviewFocusCaptured,
-} from '@/lib/commands/preview-focus-capture';
+import { exitPreviewFocus, usePreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useStableCallback } from '@/hooks/use-stable-callback';
 import { verifyRemotePreviewStatus } from '@/lib/preview-health-probe';
@@ -349,7 +347,19 @@ function SessionBrowserPanelController(props: PanelProps) {
       ownerDocument?.removeEventListener('visibilitychange', onVis)
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, browserKey, docConn?.updatedAt, E.timeout, online, ownerDocument, readyToRefresh, rt, sid, mid, uid]);
+  }, [
+    active,
+    browserKey,
+    docConn?.updatedAt,
+    E.timeout,
+    online,
+    ownerDocument,
+    readyToRefresh,
+    rt,
+    sid,
+    mid,
+    uid,
+  ]);
   useEffect(() => {
     if (s.cur && !s.viewerUrl) Cache.clearManagedPreviewFrame(browserKey);
     if (s.cur)
@@ -731,6 +741,17 @@ function SessionBrowserPanelController(props: PanelProps) {
     if (isPub && runPub('stop')) return;
     if (isMgd && s.annotAvail) (sendMgd('stop'), patch({ mgdLoad: false }));
   };
+  const onOpenExternal =
+    isElectronRenderer() && isPub && s.cur?.logicalUrl
+      ? () => {
+          const targetUrl = s.cur?.logicalUrl;
+          if (targetUrl) void openExternalUrl(targetUrl);
+        }
+      : undefined;
+  const publicBrowserSession =
+    isElectronRenderer() && isPub && s.cur?.logicalUrl
+      ? { browserId: publicBrowserId, url: s.cur.logicalUrl }
+      : undefined;
   const panelRootRef = useRef<HTMLDivElement | null>(null);
   const focusCaptureId =
     popupWindow === null &&
@@ -785,6 +806,8 @@ function SessionBrowserPanelController(props: PanelProps) {
         shareAvailable: Boolean(s.cur),
         hasShareUrl: Boolean(shareUrl),
         hasLocalPreview: isMgd && Boolean(s.localEp),
+        publicBrowserSession,
+        onOpenExternal,
         busy: navBusy,
         onAddressChange: (address) => patch({ address }),
         onRestoreAddress: () => patch({ address: s.cur?.logicalUrl ?? suggested }),

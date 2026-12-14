@@ -693,6 +693,9 @@ importers:
       react-dom:
         specifier: 'catalog:'
         version: 19.2.0(react@19.2.0)
+      tldts:
+        specifier: 6.1.86
+        version: 6.1.86
       zod:
         specifier: 4.6.7
         version: 4.6.7
