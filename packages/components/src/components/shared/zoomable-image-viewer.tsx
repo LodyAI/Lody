@@ -64,14 +64,23 @@ import './zoomable-image-viewer.css';
 const DESKTOP_MASK_OPACITY = 0.86;
 
 const styles = stylex.create({
-  modal: { position: 'fixed', inset: 0, zIndex: 'var(--z-image-viewer, 95)' },
+  modal: {
+    position: 'fixed',
+    inset: 0,
+    zIndex: 'var(--z-image-viewer, 95)',
+    // Portalled viewers overlap Electron's titlebar drag strips without being
+    // their descendants. Exclude the viewer and its top toolbar from native
+    // dragging so controls like "Mark up image" and Close, backdrop clicks,
+    // and zoomed panning near the top edge receive pointer events.
+    WebkitAppRegion: 'no-drag',
+  },
   controls: {
     position: 'fixed',
     inset: 0,
     zIndex: 'calc(var(--z-image-viewer, 95) + 1)',
     pointerEvents: 'none',
   },
-  toolbar: { pointerEvents: 'auto' },
+  toolbar: { pointerEvents: 'auto', WebkitAppRegion: 'no-drag' },
   menuLayer: { position: 'relative', zIndex: 'calc(var(--z-image-viewer, 95) + 2)' },
   menuDismiss: { position: 'fixed', inset: 0 },
   close: { marginInlineStart: 'auto', paddingInline: space[2] },
