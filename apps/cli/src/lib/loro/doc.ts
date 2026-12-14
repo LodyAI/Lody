@@ -3643,6 +3643,7 @@ export class LoroDocumentManager {
     if (this.localDataPlaneMetaCloudSyncInFlight) {
       return;
     }
+    let hadFailure = false;
     const syncPromise = (async () => {
       while (
         this.localDataPlaneMetaCloudDirty &&
@@ -3671,10 +3672,12 @@ export class LoroDocumentManager {
               (transport) => transport.transportId === 'streams' && transport.ok
             );
           if (!streamsOk) {
+            hadFailure = true;
             this.localDataPlaneMetaCloudDirty = true;
             break;
           }
         } catch (error) {
+          hadFailure = true;
           this.localDataPlaneMetaCloudDirty = true;
           this.logger.debug(
             `[${this.workspaceId}] Local data-plane metadata cloud sync failed (${reason}): ${formatErrorMessage(
@@ -3689,6 +3692,7 @@ export class LoroDocumentManager {
         this.localDataPlaneMetaCloudSyncInFlight = null;
       }
       if (
+        !hadFailure &&
         this.localDataPlaneMetaCloudDirty &&
         !this.cleaningUp &&
         !this.repo.destroyed &&
