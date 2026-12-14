@@ -30,6 +30,7 @@ use crate::loro_session_lifecycle::{
     dp_read_session_meta_entry, evict_archived_idle_slot, evict_slot_and_take_rescan,
     evict_slot_if_same, evict_unstarted_idle_slot, execute_background_or_config_loro_action,
     execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
+    wait_for_slot_drain_finish,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
 use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
@@ -857,6 +858,7 @@ impl LoroSessionRunner {
                 .collect()
         };
         let mut terminate_tasks = Vec::new();
+        let mut drain_slots = Vec::with_capacity(slots.len());
         for (_, sid, slot) in slots {
             let actions = self.step_slot(&slot, &sid, KernelEvent::ShutdownRequested, "shutdown");
             let mut guard = slot.lock();
@@ -872,6 +874,7 @@ impl LoroSessionRunner {
                 .any(|a| matches!(a, KernelAction::RetireAgent { .. }));
             let warm = guard.warm.take();
             drop(guard);
+            drain_slots.push(slot);
             if let Some(w) = warm {
                 w.active_generation.store(0, Ordering::SeqCst);
                 let port = w.port;
@@ -882,6 +885,18 @@ impl LoroSessionRunner {
             }
         }
         drop(join_all(terminate_tasks).await);
+        // Wait for in-flight `drain_session_loop` tasks (including post-turn
+        // `set_idle_meta_and_presence` writes) to exit so a stopped runtime
+        // cannot clobber subsequent meta updates after `shutdown().await`.
+        let drain_budget = self.settling_timeout.max(self.cancel_drain_timeout);
+        drop(
+            join_all(
+                drain_slots
+                    .iter()
+                    .map(|slot| wait_for_slot_drain_finish(slot, drain_budget)),
+            )
+            .await,
+        );
     }
 
     /// Run recovery on the same serialized drain that will consume the next input.
