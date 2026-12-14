@@ -13,8 +13,8 @@ mod mcp_operation_queries;
 #[path = "mcp_operation_reconcile.rs"]
 mod mcp_operation_reconcile;
 use lody_app::{
-    AppCommand, AppResponse, McpChatRequest, McpCreateRequest, McpOperationGetRequest,
-    McpOrchestrationOutcome, McpStructuredError,
+    AppResponse, McpChatRequest, McpCreateRequest, McpOperationGetRequest, McpOrchestrationOutcome,
+    McpStructuredError,
 };
 use lody_kernel::{FrozenTurnInvocation, SessionPhase, TurnSourceKind};
 use lody_ports::{
@@ -22,7 +22,7 @@ use lody_ports::{
     DataPlaneSyncPort, LoroSessionDocMutation, OPERATION_DEFAULT_DEADLINE_MS,
     OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS, OperationItemError, OperationItemRecord,
     OperationItemStatus, OperationKind, OperationState, PortError, PortErrorKind, PortResult,
-    SessionId, SteerVerdict, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    SessionId, SteerVerdict, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;
@@ -894,58 +894,6 @@ impl DaemonRuntime {
         caller: &VerifiedPrincipal,
         req: McpCreateRequest,
     ) -> PortResult<AppResponse> {
-        let legacy_no_loro_fields = req.operation_id.is_none()
-            && req.resume != Some(true)
-            && req.work_context.is_none()
-            && req.agent_config_id.is_none()
-            && req.standalone.is_none()
-            && req.parent_conversation_id.is_none()
-            && req.use_current_session_as_parent.is_none()
-            && req.delivery_mode.is_none()
-            && req.machine_id.is_none()
-            && req.title.is_none()
-            && req.mode_id.is_none()
-            && req.model_id.is_none()
-            && req.config_option_values.is_none()
-            && req.mcp_server_ids.is_none()
-            && req.deadline_seconds.is_none();
-        if legacy_no_loro_fields
-            && self
-                .session_handle(&req.workspace_id, &req.invoking_session_id)
-                .is_some()
-        {
-            let prompt = req.prompt.unwrap_or_default();
-            if prompt.trim().is_empty() {
-                return Ok(err_resp(
-                    "INVALID_INPUT",
-                    "prompt must be a non-empty string",
-                    false,
-                ));
-            }
-            let seq = self.deps.ids.next_uuid();
-            let child_sid = SessionId(format!("{}-child-{seq}", req.invoking_session_id.0));
-            let turn_id = TurnId(format!("turn-child-{seq}"));
-            let op_id = format!("op-{}-{seq}", req.invoking_session_id.0);
-            let adapter_id = req.adapter_id.unwrap_or_else(|| "default".to_string());
-            let delegate_cmd = AppCommand::DelegateChildSession {
-                workspace_id: req.workspace_id,
-                parent_session_id: req.invoking_session_id,
-                child_session_id: child_sid.clone(),
-                turn_id: turn_id.clone(),
-                operation_id: Some(op_id.clone()),
-                adapter_id,
-                custom_acp: None,
-                prompt,
-            };
-            drop(Box::pin(self.execute_async(caller, delegate_cmd)).await?);
-            return Ok(ok_json(json!({
-                "accepted": true,
-                "operationId": op_id,
-                "sessionId": child_sid.0,
-                "turnId": turn_id.0,
-            })));
-        }
-
         if let Err(err) = validate_unsupported_create_fields(&req) {
             return Ok(AppResponse::McpOrchestration(
                 McpOrchestrationOutcome::Error { error: err },

@@ -231,16 +231,6 @@ pub enum AppCommand {
         session_id: SessionId,
         decision: PermissionDecision,
     },
-    DelegateChildSession {
-        workspace_id: WorkspaceId,
-        parent_session_id: SessionId,
-        child_session_id: SessionId,
-        turn_id: TurnId,
-        operation_id: Option<String>,
-        adapter_id: String,
-        custom_acp: Option<CustomCommandSpec>,
-        prompt: String,
-    },
     McpSessionCreate {
         req: McpCreateRequest,
     },
@@ -383,7 +373,6 @@ impl AppCommand {
             | Self::CancelSession { workspace_id, .. }
             | Self::McpCancelSession { workspace_id, .. }
             | Self::ReplyPermission { workspace_id, .. }
-            | Self::DelegateChildSession { workspace_id, .. }
             | Self::McpSessionCreate {
                 req: McpCreateRequest { workspace_id, .. },
             }
@@ -447,7 +436,6 @@ impl AppCommand {
                 | Self::CancelSession { .. }
                 | Self::McpCancelSession { .. }
                 | Self::ReplyPermission { .. }
-                | Self::DelegateChildSession { .. }
                 | Self::McpSessionCreate { .. }
                 | Self::McpSessionChat { .. }
                 | Self::McpOperationCancel { .. }
@@ -474,7 +462,6 @@ impl AppCommand {
                 Self::CreateSession { .. }
                     | Self::SendChat { .. }
                     | Self::SteerTurn { .. }
-                    | Self::DelegateChildSession { .. }
                     | Self::McpSessionCreate { .. }
                     | Self::McpSessionChat { .. }
                     | Self::ProposeSchedule { .. }
@@ -962,14 +949,6 @@ pub fn enforce_command_policy(
         }
 
         match cmd {
-            AppCommand::DelegateChildSession {
-                parent_session_id, ..
-            } if parent_session_id != caller_sid => {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "agent session principal can only delegate from its own invoking session",
-                ));
-            }
             AppCommand::McpCancelSession {
                 invoking_session_id: Some(invoking_session_id),
                 ..

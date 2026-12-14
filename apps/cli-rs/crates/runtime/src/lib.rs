@@ -74,10 +74,7 @@ use acp_helpers::{
     build_acp_capability_cache_entry, normalize_auth_methods_json, parse_agent_config_record,
 };
 
-pub use actor::{
-    ChildAdmissionGrant, ControlCommand, ParentDelegationTarget, SessionHandle,
-    SessionSpawnOptions, spawn_session_actor,
-};
+pub use actor::{ControlCommand, SessionHandle, SessionSpawnOptions, spawn_session_actor};
 use automation_runner::{
     ManagedRunRegistry, resolve_contained_workdir, tick_workspace_automations,
 };
@@ -88,7 +85,7 @@ use lody_app::{
     SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     WorkspaceSecurityMode, enforce_query_policy,
 };
-use lody_kernel::{ChildRejectReason, SessionPhase};
+use lody_kernel::SessionPhase;
 use lody_ports::{
     AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpLauncherPort,
     AdmittedTurnInput, AgentConfigRecord, ArtifactRegistryPort, AutomationProgramContext,
@@ -719,13 +716,11 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
-        depth: u8,
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
-        parent_delegation: Option<ParentDelegationTarget>,
     ) -> PortResult<SessionHandle> {
         if let Some(existing) = self.session_handle(workspace_id, session_id)
             && !existing.is_closed()
@@ -831,13 +826,12 @@ impl DaemonRuntime {
                 session_id: session_id.clone(),
                 workspace_encrypted,
                 initial_inbox_paused,
-                depth,
+                depth: 0,
                 local_project_id,
                 project_root,
                 base_branch,
                 use_worktree,
                 custom_acp,
-                parent_delegation,
                 settling_timeout: self.settling_timeout,
                 permission_timeout: self.permission_timeout,
                 cancel_drain_timeout: self.cancel_drain_timeout,
@@ -863,14 +857,12 @@ impl DaemonRuntime {
         workspace_id: WorkspaceId,
         session_id: SessionId,
         turn_id: TurnId,
-        depth: u8,
         local_project_id: Option<LocalProjectId>,
         explicit_project_root: Option<PathBuf>,
         explicit_base_branch: Option<String>,
         use_worktree: bool,
         adapter_id: String,
         custom_acp: Option<CustomCommandSpec>,
-        parent_delegation: Option<ParentDelegationTarget>,
         mcp_server_ids: Vec<String>,
         prompt: String,
     ) -> PortResult<AppResponse> {
@@ -953,10 +945,7 @@ impl DaemonRuntime {
                         .log_warn_if_err("runtime.upsert_session_meta");
                 }
                 Ok(None) => {
-                    let root_sid = parent_delegation
-                        .as_ref()
-                        .map(|p| p.parent_session_id.clone())
-                        .unwrap_or_else(|| session_id.clone());
+                    let root_sid = session_id.clone();
                     self.deps
                         .engine
                         .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
@@ -987,13 +976,11 @@ impl DaemonRuntime {
         let handle = self.ensure_session_actor(
             &workspace_id,
             &session_id,
-            depth,
             local_project_id,
             explicit_project_root,
             explicit_base_branch,
             use_worktree,
             custom_acp,
-            parent_delegation,
         )?;
         handle.wake_inbox().await?;
 
@@ -1105,14 +1092,12 @@ impl DaemonRuntime {
                     workspace_id,
                     session_id,
                     turn_id,
-                    0,
                     local_project_id,
                     None,
                     base_branch,
                     use_worktree,
                     adapter_id,
                     custom_acp,
-                    None,
                     mcp_server_ids,
                     prompt,
                 )
@@ -1136,14 +1121,12 @@ impl DaemonRuntime {
                     workspace_id,
                     session_id,
                     turn_id,
-                    0,
                     None,
                     None,
                     None,
                     false,
                     adapter_id,
                     custom_acp,
-                    None,
                     mcp_server_ids,
                     prompt,
                 )
@@ -1235,78 +1218,6 @@ impl DaemonRuntime {
                     session_id,
                     request_id,
                 })
-            }
-            AppCommand::DelegateChildSession {
-                workspace_id,
-                parent_session_id,
-                child_session_id,
-                turn_id,
-                operation_id,
-                adapter_id,
-                custom_acp,
-                prompt,
-            } => {
-                let parent_handle = self
-                    .session_handle(&workspace_id, &parent_session_id)
-                    .ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::NotFound,
-                            format!("parent session '{}' is not active", parent_session_id.0),
-                        )
-                    })?;
-
-                let grant = match parent_handle
-                    .admit_child_delegation(child_session_id.0.clone())
-                    .await?
-                {
-                    Ok(g) => g,
-                    Err(ChildRejectReason::MaxDepthExceeded) => {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "child session delegation exceeded MAX_CHILD_DELEGATION_DEPTH",
-                        ));
-                    }
-                    Err(ChildRejectReason::CollaborationStopped) => {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "collaborationStopped barrier blocks child delegation",
-                        ));
-                    }
-                    Err(ChildRejectReason::DuplicateChildId) => {
-                        return Err(PortError::new(
-                            PortErrorKind::Conflict,
-                            format!("duplicate child session id '{}'", child_session_id.0),
-                        ));
-                    }
-                };
-
-                let effective_custom = custom_acp.or(grant.inherited_custom_acp);
-                let resolved_op_id =
-                    operation_id.unwrap_or_else(|| format!("op:{}", child_session_id.0));
-                let target = ParentDelegationTarget {
-                    parent_handle,
-                    parent_session_id,
-                    operation_id: resolved_op_id,
-                    source_turn_id: grant.active_turn_id,
-                };
-
-                self.admit_turn_and_wake(
-                    caller,
-                    workspace_id,
-                    child_session_id,
-                    turn_id,
-                    grant.child_depth,
-                    None,
-                    grant.inherited_project_root,
-                    None,
-                    false,
-                    adapter_id,
-                    effective_custom,
-                    Some(target),
-                    Vec::new(),
-                    prompt,
-                )
-                .await
             }
             AppCommand::ArchiveSession {
                 workspace_id,
