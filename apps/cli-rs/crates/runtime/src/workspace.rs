@@ -2,7 +2,9 @@ use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
 use crate::pr_poller_runner::{PrPollTargetSpec, poll_github_targets};
-use crate::remote_sync_runner::{WorkspaceRemoteSyncState, tick_workspace_remote_sync};
+use crate::remote_sync_runner::{
+    RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
+};
 use crate::schedule_runner::tick_workspace_schedules;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
@@ -197,6 +199,13 @@ impl WorkspaceMount {
     pub fn supervisor_wake(&self) -> Option<&Arc<Notify>> {
         match &self.state {
             MountState::Active { sync, .. } => Some(&sync.supervisor_wake),
+            MountState::Detaching { .. } => None,
+        }
+    }
+
+    pub fn remote_sync_state(&self) -> Option<&Arc<Mutex<WorkspaceRemoteSyncState>>> {
+        match &self.state {
+            MountState::Active { sync, .. } => Some(&sync.sync),
             MountState::Detaching { .. } => None,
         }
     }
@@ -460,6 +469,19 @@ impl FleetWorkspaceTable {
         out
     }
 
+    /// Requests an explicit remote-sync reconnect across all active mounted workspaces
+    /// and returns their supervisor wake handles so callers can signal them outside the lock.
+    pub fn request_all_remote_reconnects(&self) -> Vec<Arc<Notify>> {
+        let mut wakes = Vec::new();
+        for mount in self.mounts.values() {
+            if let MountState::Active { sync, .. } = &mount.state {
+                sync.sync.lock().request_reconnect();
+                wakes.push(Arc::clone(&sync.supervisor_wake));
+            }
+        }
+        wakes
+    }
+
     pub fn workspace_sessions(
         &self,
         workspace_id: &WorkspaceId,
@@ -496,6 +518,7 @@ pub(crate) fn spawn_workspace_supervisor(
         .spawn_cooperative(move |cancel| async move {
             let mut startup_reconciled = false;
             let mut startup_loro_notified = false;
+            let mut remote_trigger = RemoteSyncWakeReason::Timer;
             loop {
                 if cancel.is_cancelled() {
                     break;
@@ -508,9 +531,16 @@ pub(crate) fn spawn_workspace_supervisor(
                     );
                 }
                 let now_ms = rt_clone.deps.clock.now_epoch_ms().as_i64();
-                let remote_next =
-                    tick_workspace_remote_sync(&rt_clone, &ws_clone, &remote_sync_state, now_ms)
-                        .await;
+                let now_mono_ms = rt_clone.deps.clock.now_monotonic_ms().as_u64();
+                let remote_next = tick_workspace_remote_sync_at(
+                    &rt_clone,
+                    &ws_clone,
+                    &remote_sync_state,
+                    now_ms,
+                    now_mono_ms,
+                    remote_trigger,
+                )
+                .await;
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -583,8 +613,12 @@ pub(crate) fn spawn_workspace_supervisor(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = wake_notify.notified() => {}
-                    _ = tokio::time::sleep(sleep_dur) => {}
+                    _ = wake_notify.notified() => {
+                        remote_trigger = RemoteSyncWakeReason::WakeNotify;
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {
+                        remote_trigger = RemoteSyncWakeReason::Timer;
+                    }
                 }
             }
         })

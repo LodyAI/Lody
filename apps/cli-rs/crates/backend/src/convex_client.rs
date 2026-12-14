@@ -218,6 +218,40 @@ fn build_no_proxy_spec(network: &BackendNetworkPolicy) -> String {
     entries.join(",")
 }
 
+/// Loads and parses all PEM certificates from `network.custom_ca_bundle_path`.
+///
+/// Shared by async and blocking HTTP client builders so custom enterprise CA bundles
+/// behave identically across catalog discovery, auth checks, and streaming sync.
+pub(crate) fn load_custom_ca_certificates(
+    network: &BackendNetworkPolicy,
+) -> PortResult<Vec<reqwest::Certificate>> {
+    let Some(ca_path) = &network.custom_ca_bundle_path else {
+        return Ok(Vec::new());
+    };
+    let pem = fs::read(ca_path).map_err(|e| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("failed to read custom CA bundle {:?}: {e}", ca_path),
+        )
+    })?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid custom CA bundle {:?}: {e}", ca_path),
+        )
+    })?;
+    if certs.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!(
+                "custom CA bundle {:?} contains no PEM certificates",
+                ca_path
+            ),
+        ));
+    }
+    Ok(certs)
+}
+
 pub fn build_async_http_client(
     network: &BackendNetworkPolicy,
     request_timeout: Option<Duration>,
@@ -258,22 +292,8 @@ pub(crate) fn build_async_http_client_with_redirect(
             .no_proxy(reqwest::NoProxy::from_string(&build_no_proxy_spec(network)));
         builder = builder.proxy(proxy);
     }
-    if let Some(ca_path) = &network.custom_ca_bundle_path {
-        let pem = std::fs::read(ca_path).map_err(|e| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("failed to read custom CA bundle {:?}: {e}", ca_path),
-            )
-        })?;
-        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("invalid custom CA bundle {:?}: {e}", ca_path),
-            )
-        })?;
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
+    for cert in load_custom_ca_certificates(network)? {
+        builder = builder.add_root_certificate(cert);
     }
     builder.build().map_err(|e| {
         PortError::new(
@@ -308,6 +328,9 @@ pub fn build_blocking_http_client(
             })?
             .no_proxy(reqwest::NoProxy::from_string(&build_no_proxy_spec(network)));
         builder = builder.proxy(proxy);
+    }
+    for cert in load_custom_ca_certificates(network)? {
+        builder = builder.add_root_certificate(cert);
     }
     builder
         .build()
@@ -1083,5 +1106,76 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn blocking_and_async_http_clients_handle_custom_ca_bundle_identically() {
+        const SYNTHETIC_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBlzCCAT2gAwIBAgIUaNpG+mUgja51xZCx8ghWjz0GII0wCgYIKoZIzj0EAwIw
+ITEfMB0GA1UEAwwWbG9keS1zeW50aGV0aWMtdGVzdC1jYTAeFw0yNjEyMTQwODMx
+NTFaFw0zNjEyMTEwODMxNTFaMCExHzAdBgNVBAMMFmxvZHktc3ludGhldGljLXRl
+c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARwuqU0GHmafBIw3j0935Ps
+cieE8JrgywZJxenNJAYxajOoytW4QmBxBmA+9SjM1VWbQ4q1HXETvWKZTAF2DOmj
+o1MwUTAdBgNVHQ4EFgQUzzm1kM89XMXXNHVfVhaFMgv9nk4wHwYDVR0jBBgwFoAU
+zzm1kM89XMXXNHVfVhaFMgv9nk4wDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+AgNIADBFAiEA7Gh+otrKAgykpKDG3AS1t8MXNmgUPAuMu4etkWgV4Z0CIAQL1Ej+
+7BhCWz3ERdvPv/L8lSVuchCFZzANp/IT5KYl
+-----END CERTIFICATE-----
+";
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Valid multi-cert PEM bundle succeeds on both builders and parses both certificates.
+        let valid_ca = dir.path().join("valid-ca.pem");
+        fs::write(&valid_ca, format!("{SYNTHETIC_CA_PEM}\n{SYNTHETIC_CA_PEM}")).unwrap();
+        let valid_policy = BackendNetworkPolicy {
+            custom_ca_bundle_path: Some(valid_ca),
+            ..BackendNetworkPolicy::default()
+        };
+        assert_eq!(load_custom_ca_certificates(&valid_policy).unwrap().len(), 2);
+        assert!(build_async_http_client(&valid_policy, None).is_ok());
+        assert!(build_blocking_http_client(&valid_policy).is_ok());
+
+        // Missing file fails with InvalidInput on both builders.
+        let missing_policy = BackendNetworkPolicy {
+            custom_ca_bundle_path: Some(dir.path().join("does-not-exist.pem")),
+            ..BackendNetworkPolicy::default()
+        };
+        let async_missing = build_async_http_client(&missing_policy, None).unwrap_err();
+        let blocking_missing = build_blocking_http_client(&missing_policy).unwrap_err();
+        assert_eq!(async_missing.kind, PortErrorKind::InvalidInput);
+        assert_eq!(blocking_missing.kind, PortErrorKind::InvalidInput);
+        assert_eq!(async_missing.message, blocking_missing.message);
+
+        // Malformed PEM body fails with InvalidInput on both builders.
+        let bad_pem = dir.path().join("bad-ca.pem");
+        fs::write(
+            &bad_pem,
+            "-----BEGIN CERTIFICATE-----\n@@@not-base64@@@\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let bad_policy = BackendNetworkPolicy {
+            custom_ca_bundle_path: Some(bad_pem),
+            ..BackendNetworkPolicy::default()
+        };
+        let async_bad = build_async_http_client(&bad_policy, None).unwrap_err();
+        let blocking_bad = build_blocking_http_client(&bad_policy).unwrap_err();
+        assert_eq!(async_bad.kind, PortErrorKind::InvalidInput);
+        assert_eq!(blocking_bad.kind, PortErrorKind::InvalidInput);
+        assert_eq!(async_bad.message, blocking_bad.message);
+
+        // File containing no PEM certificates fails with InvalidInput on both builders.
+        let empty_pem = dir.path().join("empty-ca.pem");
+        fs::write(&empty_pem, "not a pem certificate bundle").unwrap();
+        let empty_policy = BackendNetworkPolicy {
+            custom_ca_bundle_path: Some(empty_pem),
+            ..BackendNetworkPolicy::default()
+        };
+        let async_empty = build_async_http_client(&empty_policy, None).unwrap_err();
+        let blocking_empty = build_blocking_http_client(&empty_policy).unwrap_err();
+        assert_eq!(async_empty.kind, PortErrorKind::InvalidInput);
+        assert_eq!(blocking_empty.kind, PortErrorKind::InvalidInput);
+        assert_eq!(async_empty.message, blocking_empty.message);
     }
 }

@@ -2366,6 +2366,7 @@ impl DaemonRuntime {
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
         *self.remote_sync_handle.write() = Some(handle);
         self.remote_retry_state.bump_reconnect_epoch();
+        self.request_all_workspaces_remote_reconnect();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()

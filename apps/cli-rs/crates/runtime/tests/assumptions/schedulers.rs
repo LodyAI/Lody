@@ -2072,6 +2072,376 @@ async fn local_first_remote_sync_configures_refreshes_on_401_and_backs_off_offli
     runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn remote_sync_runner_backoff_coalesces_wake_notify_storm_and_runs_at_deadline_or_reconnect()
+{
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        ControlPlanePort, MachineAccessCheck, MachineAccessDecision, ProfileId, StreamsSyncToken,
+        VirtualClock, WellKnownDiscoveryDocument, WorkspaceRemoteSyncConfig,
+        WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
+    };
+    use lody_runtime::{
+        RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    struct StormControlPlane {
+        mint_attempts: AtomicUsize,
+        fail_mint: AtomicBool,
+    }
+
+    impl ControlPlanePort for StormControlPlane {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+
+        fn register_machine(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn mint_streams_sync_token(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<StreamsSyncToken> {
+            let attempt = self.mint_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.fail_mint.load(Ordering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "remote unreachable",
+                ));
+            }
+            Ok(StreamsSyncToken {
+                token: format!("tok_{attempt}"),
+                sync_url: "https://streams.example.test".to_string(),
+                expires_at_epoch_ms: 9_000_000,
+            })
+        }
+
+        fn verify_session_history_read(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _machine_id: &MachineId,
+            _session_id: &SessionId,
+            _request_token: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct StormBackend {
+        profile: BackendProfile,
+        cp: Arc<StormControlPlane>,
+    }
+
+    impl BackendPort for StormBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self.cp.as_ref()
+        }
+    }
+
+    struct StormEngine {
+        sync_calls: AtomicUsize,
+        fail_sync: AtomicBool,
+    }
+
+    impl EnginePort for StormEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn read_workspace_security_mode(
+            &self,
+            _workspace_id: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+
+        fn read_session_meta(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+
+        fn upsert_session_meta(&self, _meta: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn promote_next_queued_draft(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+            Ok(None)
+        }
+
+        fn set_message_queue_paused(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _session_id: &SessionId,
+            _paused: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn install_workspace_epoch_keys(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _keys: &[lody_ports::EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn configure_workspace_remote(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _config: &WorkspaceRemoteSyncConfig,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn sync_workspace_remote(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _remote_id: &str,
+        ) -> PortResult<WorkspaceRemoteSyncOutcome> {
+            self.sync_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Err(PortError::retryable("stream offline", None));
+            }
+            Ok(WorkspaceRemoteSyncOutcome {
+                health: WorkspaceRemoteSyncHealth::Current,
+                pending_outbox: 0,
+                last_error: None,
+            })
+        }
+    }
+
+    let cp = Arc::new(StormControlPlane {
+        mint_attempts: AtomicUsize::new(0),
+        fail_mint: AtomicBool::new(true),
+    });
+    let backend = Arc::new(StormBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof_storm".to_string()),
+            server_origin: "https://cloud.example.test".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst_storm".to_string(),
+                control_api_url: "https://cloud.example.test".to_string(),
+                auth_issuer_url: "https://cloud.example.test/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: Some("https://streams.example.test".to_string()),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: Arc::clone(&cp),
+    });
+    let engine = Arc::new(StormEngine {
+        sync_calls: AtomicUsize::new(0),
+        fail_sync: AtomicBool::new(false),
+    });
+    let clock = Arc::new(VirtualClock::new(1_000_000));
+    let mid = MachineId("m_storm".to_string());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: Some(backend),
+            clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(100),
+    );
+
+    let ws = WorkspaceId("ws_storm".to_string());
+    let sync_state = Arc::new(parking_lot::Mutex::new(WorkspaceRemoteSyncState::default()));
+
+    // 1. Initial offline startup fails token mint -> enters 5s monotonic backoff even though
+    //    `configured_sync_url` is None (proactive refresh would previously bypass backoff).
+    let due1 = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        1_000_000,
+        10_000,
+        RemoteSyncWakeReason::Timer,
+    )
+    .await
+    .expect("scheduled 5s backoff");
+    assert_eq!(due1, 1_005_000);
+    assert_eq!(cp.mint_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(sync_state.lock().backoff_until_mono_ms, Some(15_000));
+    assert!(!sync_state.lock().pending_dirty);
+
+    // 2. High-frequency WakeNotify storm (local edits / PR poll / schedules) before monotonic
+    //    deadline 15_000ms must NOT retry — even if wall clock jumps forward by 60s.
+    for i in 1..=25u64 {
+        let mono = 10_000 + i * 100; // 10_100..=12_500 (< 15_000)
+        let jumped_epoch = 1_060_000 + i as i64 * 100;
+        let next = tick_workspace_remote_sync_at(
+            &runtime,
+            &ws,
+            &sync_state,
+            jumped_epoch,
+            mono,
+            RemoteSyncWakeReason::WakeNotify,
+        )
+        .await
+        .expect("still scheduled for remaining backoff");
+        assert_eq!(next, jumped_epoch + (15_000 - mono) as i64);
+    }
+    assert_eq!(
+        cp.mint_attempts.load(Ordering::SeqCst),
+        1,
+        "ordinary wake_notify storm must not bypass backoff"
+    );
+    assert_eq!(sync_state.lock().consecutive_failures, 1);
+    assert!(
+        sync_state.lock().pending_dirty,
+        "ordinary wake_notify during backoff must record pending_dirty"
+    );
+
+    // 3. Remote recovers; once monotonic clock reaches 15_000ms (even if wall clock stepped
+    //    backward below the earlier epoch deadline), sync runs immediately and clears dirty.
+    cp.fail_mint.store(false, Ordering::SeqCst);
+    let next_after_recovery = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        900_000, // wall-clock backward jump
+        15_000,  // monotonic backoff deadline reached
+        RemoteSyncWakeReason::Timer,
+    )
+    .await
+    .expect("recovered sync scheduled steady next");
+    assert_eq!(next_after_recovery, 930_000);
+    assert_eq!(cp.mint_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sync_state.lock().consecutive_failures, 0);
+    assert_eq!(sync_state.lock().backoff_until_mono_ms, None);
+    assert!(!sync_state.lock().pending_dirty);
+
+    // 4. Enter backoff again via sync pass failure; verify ordinary WakeNotify is still gated
+    //    while ExplicitReconnect immediately bypasses backoff and runs sync.
+    engine.fail_sync.store(true, Ordering::SeqCst);
+    let _ = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        930_000,
+        45_000,
+        RemoteSyncWakeReason::Timer,
+    )
+    .await
+    .expect("backoff after sync failure");
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(sync_state.lock().backoff_until_mono_ms, Some(50_000));
+
+    let _ = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        931_000,
+        46_000,
+        RemoteSyncWakeReason::WakeNotify,
+    )
+    .await;
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 2);
+    assert!(sync_state.lock().pending_dirty);
+
+    engine.fail_sync.store(false, Ordering::SeqCst);
+    let _ = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        931_500,
+        46_500,
+        RemoteSyncWakeReason::ExplicitReconnect,
+    )
+    .await
+    .expect("explicit reconnect runs immediately");
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(sync_state.lock().consecutive_failures, 0);
+    assert!(!sync_state.lock().pending_dirty);
+
+    // 5. Setting `request_reconnect()` (used when cloud link reattaches) lets the subsequent
+    //    supervisor `WakeNotify` bypass backoff immediately as well.
+    engine.fail_sync.store(true, Ordering::SeqCst);
+    let _ = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        961_500,
+        76_500,
+        RemoteSyncWakeReason::Timer,
+    )
+    .await
+    .expect("backoff after second sync failure");
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 4);
+    assert!(sync_state.lock().is_in_backoff(77_000));
+
+    engine.fail_sync.store(false, Ordering::SeqCst);
+    sync_state.lock().request_reconnect();
+    assert!(!sync_state.lock().is_in_backoff(77_000));
+    let _ = tick_workspace_remote_sync_at(
+        &runtime,
+        &ws,
+        &sync_state,
+        962_000,
+        77_000,
+        RemoteSyncWakeReason::WakeNotify,
+    )
+    .await
+    .expect("queued request_reconnect runs on wake");
+    assert_eq!(engine.sync_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(sync_state.lock().consecutive_failures, 0);
+
+    runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_schedule_mutations_enforce_human_authority_trigger_validation_and_persistence() {
     use flock::{Flock, FormatConfig};

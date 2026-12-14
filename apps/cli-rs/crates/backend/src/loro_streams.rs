@@ -3,7 +3,8 @@ use crate::{classify_http_status_error, classify_transport_error, parse_retry_af
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    BackendNetworkPolicy, PortError, PortErrorKind, PortResult, encode_uri_component,
+    BackendNetworkPolicy, ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult,
+    encode_uri_component,
 };
 use reqwest::StatusCode;
 use std::io::Read as _;
@@ -17,6 +18,13 @@ pub const LORO_STREAMS_BUCKET_ID: &str = "lody";
 pub const LORO_STREAMS_E2EE_BUCKET_ID: &str = "lody-ec";
 pub const LORO_SESSION_HISTORY_STREAM_SEGMENT: &str = "sh";
 const MAX_LORO_STREAMS_RESOURCE_ID_BYTES: usize = 512;
+/// Server heartbeat cadence on Loro Streams SSE connections (`15s`).
+pub const SSE_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+/// Default SSE idle watchdog threshold aligned with upstream `loro-streams-client`'s
+/// `MIN_SSE_IDLE_TIMEOUT_MS` (`45s` = three missed `15s` heartbeats).
+pub const MIN_SSE_IDLE_TIMEOUT_MS: u64 = 45_000;
+/// Default deadline for receiving initial SSE HTTP response headers (`20s`).
+pub const DEFAULT_SSE_HEADER_TIMEOUT_MS: u64 = 20_000;
 
 fn is_valid_loro_streams_resource_id(id: &str) -> bool {
     !id.is_empty()
@@ -364,16 +372,43 @@ impl SseEvent {
 pub struct StreamsHttpClient {
     short_http: reqwest::Client,
     sse_http: reqwest::Client,
+    sse_idle_timeout: Duration,
+    sse_header_timeout: Duration,
 }
 
 impl StreamsHttpClient {
     pub fn new(network: &BackendNetworkPolicy) -> PortResult<Self> {
         let short_http = build_async_http_client(network, Some(Duration::from_secs(20)))?;
         let sse_http = build_async_http_client(network, None)?;
+        let connect_ms = network
+            .connect_timeout_ms
+            .unwrap_or(10_000)
+            .clamp(500, 60_000);
         Ok(Self {
             short_http,
             sse_http,
+            sse_idle_timeout: Duration::from_millis(connect_ms.max(MIN_SSE_IDLE_TIMEOUT_MS)),
+            sse_header_timeout: Duration::from_millis(
+                connect_ms.max(DEFAULT_SSE_HEADER_TIMEOUT_MS),
+            ),
         })
+    }
+
+    /// Overrides the SSE idle watchdog duration (clamped to at least 1ms).
+    pub fn with_sse_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.sse_idle_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Returns the active SSE idle watchdog duration.
+    pub fn sse_idle_timeout(&self) -> Duration {
+        self.sse_idle_timeout
+    }
+
+    /// Overrides the SSE initial response-header deadline (clamped to at least 1ms).
+    pub fn with_sse_header_timeout(mut self, timeout: Duration) -> Self {
+        self.sse_header_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     pub async fn ensure_stream(&self, stream_url: &str, token: &str) -> PortResult<()> {
@@ -609,8 +644,27 @@ impl StreamsHttpClient {
             .bearer_auth(token)
             .header(reqwest::header::ACCEPT, "text/event-stream");
         let mut resp = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Ok(SseOutcome::Closed),
             res = req.send() => res.map_err(|e| classify_transport_error("sse connect failed", e))?,
+            _ = tokio::time::sleep(self.sse_header_timeout) => {
+                lody_telemetry::tracing::warn!(
+                    elapsed_ms = self.sse_header_timeout.as_millis() as u64,
+                    "sse response header timeout; aborting stalled connect"
+                );
+                return Err(
+                    PortError::with_code(
+                        ErrorCode::Timeout,
+                        format!(
+                            "sse connect/header timeout after {}ms",
+                            self.sse_header_timeout.as_millis()
+                        ),
+                    )
+                    .with_disposition(ErrorDisposition::Retryable {
+                        retry_after_ms: None,
+                    }),
+                );
+            }
         };
         if resp.status() == StatusCode::GONE {
             return Ok(SseOutcome::StreamGone);
@@ -629,9 +683,13 @@ impl StreamsHttpClient {
         let mut buf: Vec<u8> = Vec::new();
         let mut current_event: Option<String> = None;
         let mut current_data: Vec<String> = Vec::new();
+        let idle_timeout = self.sse_idle_timeout;
+        let idle_sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle_sleep);
 
         loop {
             let chunk = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return Ok(SseOutcome::Closed),
                 next = resp.chunk() => match next {
                     Ok(Some(c)) => c,
@@ -639,6 +697,24 @@ impl StreamsHttpClient {
                     Err(e) => {
                         return Err(classify_transport_error("sse chunk read failed", e));
                     }
+                },
+                _ = &mut idle_sleep => {
+                    lody_telemetry::tracing::warn!(
+                        elapsed_ms = idle_timeout.as_millis() as u64,
+                        "sse stream idle watchdog timeout; closing silent connection"
+                    );
+                    return Err(
+                        PortError::with_code(
+                            ErrorCode::Timeout,
+                            format!(
+                                "sse stream idle timeout after {}ms without data or heartbeat",
+                                idle_timeout.as_millis()
+                            ),
+                        )
+                        .with_disposition(ErrorDisposition::Retryable {
+                            retry_after_ms: None,
+                        }),
+                    );
                 }
             };
             buf.extend_from_slice(&chunk);
@@ -673,6 +749,9 @@ impl StreamsHttpClient {
                     let trimmed = rest.strip_prefix(' ').unwrap_or(rest);
                     current_data.push(trimmed.to_string());
                 }
+            }
+            if !chunk.is_empty() {
+                idle_sleep.set(tokio::time::sleep(idle_timeout));
             }
         }
     }
@@ -740,5 +819,183 @@ mod tests {
                 .kind,
             PortErrorKind::InvalidInput
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sse_idle_watchdog_disconnects_silent_stream_with_retryable_timeout() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer_closed_tx, peer_closed_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            // Simulate a half-open silent stream until the client disconnects.
+            let mut sink = [0u8; 16];
+            drop(sock.read(&mut sink).await);
+            let _ = peer_closed_tx.send(()).ok();
+        });
+
+        let client = StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap();
+        assert_eq!(
+            client.sse_idle_timeout(),
+            Duration::from_millis(MIN_SSE_IDLE_TIMEOUT_MS)
+        );
+        let url = format!("http://{addr}/ds/lody/silent?live=sse&offset=-1");
+        let cancel = CancellationToken::new();
+        let (opened_tx, opened_rx) = oneshot::channel::<()>();
+
+        let mut sse_task = tokio::spawn({
+            let client = client.clone();
+            let cancel = cancel.clone();
+            async move {
+                let mut opened_tx = Some(opened_tx);
+                client
+                    .open_crdt_sse_once(
+                        &url,
+                        "tok_silent",
+                        &cancel,
+                        move || {
+                            if let Some(tx) = opened_tx.take() {
+                                let _ = tx.send(()).ok();
+                            }
+                        },
+                        |_ev| async { Ok(()) },
+                    )
+                    .await
+            }
+        });
+
+        opened_rx.await.unwrap();
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(MIN_SSE_IDLE_TIMEOUT_MS - 1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !sse_task.is_finished(),
+            "watchdog must not fire before 45s idle threshold"
+        );
+
+        tokio::time::advance(Duration::from_millis(10)).await;
+        tokio::time::resume();
+
+        let err = (&mut sse_task)
+            .await
+            .unwrap()
+            .expect_err("silent SSE stream must time out");
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert_eq!(err.kind, PortErrorKind::Timeout);
+        assert!(matches!(
+            err.disposition,
+            ErrorDisposition::Retryable { .. }
+        ));
+
+        // Dropping the response closes the socket so the peer observes disconnect.
+        tokio::time::timeout(Duration::from_secs(2), peer_closed_rx)
+            .await
+            .expect("peer should observe socket close")
+            .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sse_idle_watchdog_stays_connected_across_heartbeats_and_delivers_events() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::{mpsc, oneshot};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (send_tx, mut send_rx) = mpsc::unbounded_channel::<&'static [u8]>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await.unwrap();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n";
+            sock.write_all(head.as_bytes()).await.unwrap();
+            while let Some(chunk) = send_rx.recv().await {
+                if sock.write_all(chunk).await.is_err() {
+                    break;
+                }
+            }
+            let mut sink = [0u8; 16];
+            drop(sock.read(&mut sink).await);
+        });
+
+        let client = StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap();
+        let url = format!("http://{addr}/ds/lody/heartbeat?live=sse&offset=-1");
+        let cancel = CancellationToken::new();
+        let (opened_tx, opened_rx) = oneshot::channel::<()>();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        let sse_task = tokio::spawn({
+            let client = client.clone();
+            let cancel = cancel.clone();
+            async move {
+                let mut opened_tx = Some(opened_tx);
+                client
+                    .open_crdt_sse_once(
+                        &url,
+                        "tok_hb",
+                        &cancel,
+                        move || {
+                            if let Some(tx) = opened_tx.take() {
+                                let _ = tx.send(()).ok();
+                            }
+                        },
+                        move |ev| {
+                            let event_tx = event_tx.clone();
+                            async move {
+                                if ev.event_type == "data"
+                                    && let Some(bytes) = ev.decode_base64()
+                                {
+                                    drop(event_tx.send(bytes));
+                                }
+                                Ok(())
+                            }
+                        },
+                    )
+                    .await
+            }
+        });
+
+        opened_rx.await.unwrap();
+
+        // Emit four 15s heartbeats (total 60s > 45s watchdog); connection must remain alive.
+        for _ in 0..4 {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(SSE_HEARTBEAT_INTERVAL_MS)).await;
+            tokio::time::resume();
+            send_tx.send(b": keepalive\n\n").unwrap();
+            // Let loopback I/O deliver and parse the heartbeat comment.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                !sse_task.is_finished(),
+                "normal 15s heartbeat must keep SSE connection open"
+            );
+        }
+
+        // After 60s total virtual elapsed time, deliver a real data event and verify receipt.
+        send_tx.send(b"event: data\ndata: aGVsbG8=\n\n").unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(2), event_rx.recv())
+            .await
+            .expect("data event after heartbeats")
+            .unwrap();
+        assert_eq!(received, b"hello");
+
+        cancel.cancel();
+        let outcome = sse_task.await.unwrap().unwrap();
+        assert_eq!(outcome, SseOutcome::Closed);
+        server.abort();
     }
 }

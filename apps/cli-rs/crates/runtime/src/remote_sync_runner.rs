@@ -14,12 +14,31 @@ const MIN_NEXT_WAKE_DELAY_MS: i64 = 1_000;
 const FAILURE_BACKOFF_BASE_MS: i64 = 5_000;
 const FAILURE_BACKOFF_MAX_MS: i64 = 300_000;
 
+/// Reason a workspace remote-sync tick was invoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSyncWakeReason {
+    /// Periodic or deadline-driven timer wakeup.
+    Timer,
+    /// Ordinary supervisor `wake_notify` (local edit, schedule, automation, or PR poller).
+    WakeNotify,
+    /// Explicit recovery signal (e.g. cloud link reattached / explicit reconnect).
+    ExplicitReconnect,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRemoteSyncState {
     pub remote_id: String,
     pub configured_sync_url: Option<String>,
     pub token_expires_at_ms: Option<i64>,
     pub next_sync_at_ms: i64,
+    /// Monotonic deadline until which ordinary wakes are coalesced into `pending_dirty`
+    /// rather than retrying in a tight loop.
+    pub backoff_until_mono_ms: Option<u64>,
+    /// Records that local activity arrived while failure backoff was active so sync
+    /// runs promptly once backoff expires.
+    pub pending_dirty: bool,
+    /// Explicit recovery flag set on reconnect to bypass an active failure backoff window.
+    pub reconnect_requested: bool,
     pub consecutive_failures: u32,
     pub revoked: bool,
     pub last_health: Option<WorkspaceRemoteSyncHealth>,
@@ -33,11 +52,36 @@ impl Default for WorkspaceRemoteSyncState {
             configured_sync_url: None,
             token_expires_at_ms: None,
             next_sync_at_ms: 0,
+            backoff_until_mono_ms: None,
+            pending_dirty: false,
+            reconnect_requested: false,
             consecutive_failures: 0,
             revoked: false,
             last_health: None,
             last_error: None,
         }
+    }
+}
+
+impl WorkspaceRemoteSyncState {
+    /// Records local dirty state that should be flushed once any active backoff expires.
+    pub fn mark_dirty(&mut self) {
+        self.pending_dirty = true;
+    }
+
+    /// Signals an explicit connectivity recovery so the next tick bypasses active failure backoff.
+    pub fn request_reconnect(&mut self) {
+        self.reconnect_requested = true;
+        self.backoff_until_mono_ms = None;
+    }
+
+    /// Returns `true` while failure backoff is active at `now_mono_ms` and no explicit
+    /// reconnect has been requested.
+    pub fn is_in_backoff(&self, now_mono_ms: u64) -> bool {
+        !self.reconnect_requested
+            && self
+                .backoff_until_mono_ms
+                .is_some_and(|until| now_mono_ms < until)
     }
 }
 
@@ -58,15 +102,21 @@ fn token_needs_refresh(expires_at_ms: Option<i64>, now_ms: i64) -> bool {
 
 fn record_failure(
     sync_state: &Arc<Mutex<WorkspaceRemoteSyncState>>,
-    now_ms: i64,
+    now_epoch_ms: i64,
+    now_mono_ms: u64,
+    had_dirty: bool,
     health: Option<WorkspaceRemoteSyncHealth>,
     message: String,
 ) -> i64 {
     let mut guard = sync_state.lock();
     guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
     let delay = failure_backoff_ms(guard.consecutive_failures);
-    let retry_at = now_ms.saturating_add(delay);
+    let retry_at = now_epoch_ms.saturating_add(delay);
+    let retry_mono = now_mono_ms.saturating_add(u64::try_from(delay).unwrap_or(0));
     guard.next_sync_at_ms = retry_at;
+    guard.backoff_until_mono_ms = Some(retry_mono);
+    guard.pending_dirty = guard.pending_dirty || had_dirty;
+    guard.reconnect_requested = false;
     if let Some(h) = health {
         guard.last_health = Some(h);
     }
@@ -146,6 +196,31 @@ pub async fn tick_workspace_remote_sync(
     sync_state: &Arc<Mutex<WorkspaceRemoteSyncState>>,
     now_ms: i64,
 ) -> Option<i64> {
+    let mono_ms = u64::try_from(now_ms.max(0)).unwrap_or(0);
+    tick_workspace_remote_sync_at(
+        runtime,
+        workspace_id,
+        sync_state,
+        now_ms,
+        mono_ms,
+        RemoteSyncWakeReason::Timer,
+    )
+    .await
+}
+
+/// Runs one workspace remote-sync step using an explicit monotonic timestamp and wake reason.
+///
+/// Ordinary `WakeNotify` events arriving before `backoff_until_mono_ms` are coalesced into
+/// `pending_dirty` without bypassing backoff, whereas `ExplicitReconnect` (or a prior
+/// [`WorkspaceRemoteSyncState::request_reconnect`]) immediately clears backoff and retries.
+pub async fn tick_workspace_remote_sync_at(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    sync_state: &Arc<Mutex<WorkspaceRemoteSyncState>>,
+    now_epoch_ms: i64,
+    now_mono_ms: u64,
+    trigger: RemoteSyncWakeReason,
+) -> Option<i64> {
     if runtime.deps.backend.is_none()
         || runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost
         || !runtime.deps.engine.is_connected()
@@ -154,27 +229,48 @@ pub async fn tick_workspace_remote_sync(
         return None;
     }
 
-    let (remote_id, mut expires_at_ms, needs_proactive_refresh, due_at, revoked) = {
-        let guard = sync_state.lock();
-        let proactive = token_needs_refresh(guard.token_expires_at_ms, now_ms)
+    let (remote_id, mut expires_at_ms, needs_proactive_refresh, had_dirty) = {
+        let mut guard = sync_state.lock();
+        if guard.revoked {
+            return None;
+        }
+        let explicit =
+            matches!(trigger, RemoteSyncWakeReason::ExplicitReconnect) || guard.reconnect_requested;
+        if let Some(backoff_until) = guard.backoff_until_mono_ms {
+            if !explicit && now_mono_ms < backoff_until {
+                if matches!(trigger, RemoteSyncWakeReason::WakeNotify) {
+                    guard.pending_dirty = true;
+                }
+                let remaining_ms = backoff_until.saturating_sub(now_mono_ms);
+                let next_epoch =
+                    now_epoch_ms.saturating_add(i64::try_from(remaining_ms).unwrap_or(i64::MAX));
+                guard.next_sync_at_ms = next_epoch;
+                return Some(next_epoch);
+            }
+            guard.backoff_until_mono_ms = None;
+        }
+        let proactive = token_needs_refresh(guard.token_expires_at_ms, now_epoch_ms)
             || guard.configured_sync_url.is_none()
             || guard.last_health == Some(WorkspaceRemoteSyncHealth::AuthRequired);
+        let was_backoff_due = guard.consecutive_failures > 0;
+        let has_dirty = guard.pending_dirty;
+        if !explicit
+            && !was_backoff_due
+            && !proactive
+            && !has_dirty
+            && now_epoch_ms < guard.next_sync_at_ms
+        {
+            return Some(guard.next_sync_at_ms);
+        }
+        guard.pending_dirty = false;
+        guard.reconnect_requested = false;
         (
             guard.remote_id.clone(),
             guard.token_expires_at_ms,
             proactive,
-            guard.next_sync_at_ms,
-            guard.revoked,
+            has_dirty,
         )
     };
-
-    if revoked {
-        return None;
-    }
-
-    if !needs_proactive_refresh && now_ms < due_at {
-        return Some(due_at);
-    }
 
     let mut refreshed_in_tick = false;
     if needs_proactive_refresh {
@@ -197,6 +293,8 @@ pub async fn tick_workspace_remote_sync(
                 if err.disposition.is_auth_revoked() {
                     let mut guard = sync_state.lock();
                     guard.revoked = true;
+                    guard.backoff_until_mono_ms = None;
+                    guard.reconnect_requested = false;
                     guard.last_health = Some(WorkspaceRemoteSyncHealth::AuthRequired);
                     guard.last_error = Some(err.message);
                     return None;
@@ -206,7 +304,14 @@ pub async fn tick_workspace_remote_sync(
                 } else {
                     Some(WorkspaceRemoteSyncHealth::Retrying)
                 };
-                return Some(record_failure(sync_state, now_ms, health, err.message));
+                return Some(record_failure(
+                    sync_state,
+                    now_epoch_ms,
+                    now_mono_ms,
+                    had_dirty,
+                    health,
+                    err.message,
+                ));
             }
         }
     }
@@ -243,13 +348,17 @@ pub async fn tick_workspace_remote_sync(
                 if err.disposition.is_auth_revoked() || err.kind == PortErrorKind::Unauthorized {
                     let mut guard = sync_state.lock();
                     guard.revoked = true;
+                    guard.backoff_until_mono_ms = None;
+                    guard.reconnect_requested = false;
                     guard.last_health = Some(WorkspaceRemoteSyncHealth::AuthRequired);
                     guard.last_error = Some(err.message);
                     return None;
                 }
                 return Some(record_failure(
                     sync_state,
-                    now_ms,
+                    now_epoch_ms,
+                    now_mono_ms,
+                    had_dirty,
                     Some(WorkspaceRemoteSyncHealth::AuthRequired),
                     err.message,
                 ));
@@ -277,22 +386,28 @@ pub async fn tick_workspace_remote_sync(
                 );
                 return Some(record_failure(
                     sync_state,
-                    now_ms,
+                    now_epoch_ms,
+                    now_mono_ms,
+                    had_dirty,
                     Some(outcome.health),
                     msg,
                 ));
             }
-            let steady_next = now_ms.saturating_add(STEADY_SYNC_INTERVAL_MS);
+            let steady_next = now_epoch_ms.saturating_add(STEADY_SYNC_INTERVAL_MS);
             let refresh_next = expires_at_ms
                 .map(|exp| exp.saturating_sub(TOKEN_REFRESH_LEAD_MS))
                 .unwrap_or(steady_next);
-            let next_wake = steady_next
+            let mut next_wake = steady_next
                 .min(refresh_next)
-                .max(now_ms.saturating_add(MIN_NEXT_WAKE_DELAY_MS));
+                .max(now_epoch_ms.saturating_add(MIN_NEXT_WAKE_DELAY_MS));
             let mut guard = sync_state.lock();
             guard.consecutive_failures = 0;
+            guard.backoff_until_mono_ms = None;
             guard.last_health = Some(outcome.health);
             guard.last_error = outcome.last_error;
+            if guard.pending_dirty {
+                next_wake = now_epoch_ms.saturating_add(MIN_NEXT_WAKE_DELAY_MS);
+            }
             guard.next_sync_at_ms = next_wake;
             Some(next_wake)
         }
@@ -309,7 +424,14 @@ pub async fn tick_workspace_remote_sync(
             } else {
                 Some(WorkspaceRemoteSyncHealth::Retrying)
             };
-            Some(record_failure(sync_state, now_ms, health, err.message))
+            Some(record_failure(
+                sync_state,
+                now_epoch_ms,
+                now_mono_ms,
+                had_dirty,
+                health,
+                err.message,
+            ))
         }
     }
 }
