@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import * as stylex from '@stylexjs/stylex';
 import {
   PluginConfigForm,
   defineClientPlugin,
@@ -14,6 +15,10 @@ import {
 } from '@lody/plugin-sdk/client';
 import { defineMutation, defineQuery, type MachineSummary } from '@lody/plugin-sdk';
 import { Alert, Badge, Button } from '@lody/ui';
+import { Input } from '@lody/ui/input';
+import { Select } from '@lody/ui/select';
+import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   InstaboxAdoptInputSchema,
   InstaboxAwakeResultSchema,
@@ -25,6 +30,7 @@ import {
   INSTABOX_DESCRIPTOR_IDS,
   type InstaboxSandboxState,
 } from '@lody/shared/plugins/instabox';
+import { CompactRow, CompactSection } from '../../components/settings/compact-layout';
 
 /**
  * Client half of the `instabox` extension: the Settings page (API key, template,
@@ -64,6 +70,22 @@ const sleepDescriptor = defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.sleep,
 const destroyDescriptor = defineMutation('machine', INSTABOX_DESCRIPTOR_IDS.destroy, {
   input: InstaboxEmptyInputSchema,
   output: InstaboxStatusResultSchema,
+});
+
+const styles = stylex.create({
+  /** A field's well inside a row: the row's control column hugs its content. */
+  field: { width: '240px', maxWidth: '100%' },
+  /** The daemon's install output is a line of the sandbox group, read at the rows' inset. */
+  outputLine: { paddingInline: space[4], paddingBlock: space[2] },
+  output: {
+    margin: 0,
+    maxHeight: '160px',
+    overflow: 'auto',
+    fontSize: text.footnoteSize,
+    lineHeight: 1.5,
+    color: colors.secondaryLabel,
+    whiteSpace: 'pre-wrap',
+  },
 });
 
 const STATE_TONE: Readonly<
@@ -153,7 +175,11 @@ function InstaboxSettingsPage({ workspace }: Omit<MachineSettingsProps, 'machine
   if (machines.status === 'loading') return null;
   if (!target) {
     return (
-      <p>{t('extensions.instabox.noMachine', 'Connect a machine before configuring InstaBox.')}</p>
+      <Alert.Root tone="warning">
+        <Alert.Description>
+          {t('extensions.instabox.noMachine', 'Connect a machine before configuring InstaBox.')}
+        </Alert.Description>
+      </Alert.Root>
     );
   }
   return <InstaboxMachinePanel machine={target} rows={rows} onChooseMachine={setChosenMachine} />;
@@ -213,32 +239,44 @@ function InstaboxMachinePanel({
 
   const machineName =
     rows.find((row) => row.machine.machineId === machine.machineId)?.name ?? machine.machineId;
+  const machineItems = rows.map((row) => ({ value: row.machine.machineId, label: row.name }));
+  const templateItems = templateRows.map((row) => ({ value: row.id, label: row.id }));
 
   return (
-    <div>
-      {rows.length > 1 && (
-        <label>
-          {t('extensions.instabox.machine', 'Machine')}
-          <select
-            value={machine.machineId}
-            onChange={(event) => onChooseMachine(event.currentTarget.value)}
-          >
-            {rows.map((row) => (
-              <option key={row.machine.machineId} value={row.machine.machineId}>
-                {row.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+    <>
+      <CompactSection boxed>
+        <CompactRow
+          label={t('extensions.instabox.machine', 'Machine')}
+          helper={t(
+            'extensions.instabox.machineHint',
+            'The API key, template and sandbox settings are stored on {{name}}.',
+            { name: machineName }
+          )}
+        >
+          {rows.length > 1 ? (
+            <Select.Root
+              items={machineItems}
+              value={machine.machineId}
+              onValueChange={(next) => {
+                if (next) onChooseMachine(next);
+              }}
+            >
+              <Select.Trigger aria-label={t('extensions.instabox.machine', 'Machine')}>
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content>
+                {machineItems.map((item) => (
+                  <Select.Item key={item.value} value={item.value}>
+                    {item.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          ) : null}
+        </CompactRow>
+      </CompactSection>
+
       <PluginConfigForm scope="machine" target={machine} />
-      <p>
-        {t(
-          'extensions.instabox.machineHint',
-          'The API key, template and sandbox settings are stored on {{name}}.',
-          { name: machineName }
-        )}
-      </p>
 
       {status.status === 'error' && (
         <Alert.Root tone="danger">
@@ -261,47 +299,56 @@ function InstaboxMachinePanel({
         </Alert.Root>
       )}
 
-      <section>
-        <h3>{t('extensions.instabox.sandbox', 'Sandbox')}</h3>
+      <CompactSection boxed title={t('extensions.instabox.sandbox', 'Sandbox')}>
         {sandbox ? (
-          <p>
-            <Badge tone={STATE_TONE[sandbox.state]}>{sandbox.state}</Badge>{' '}
-            {sandbox.name ?? sandbox.sandboxId}
-            {sandbox.autoSuspendSeconds ? (
-              <span>
-                {' '}
-                {t('extensions.instabox.idle', 'suspends after {{seconds}}s idle', {
-                  seconds: sandbox.autoSuspendSeconds,
-                })}
-              </span>
-            ) : null}
-          </p>
+          <CompactRow
+            label={sandbox.name ?? sandbox.sandboxId}
+            helper={
+              sandbox.autoSuspendSeconds
+                ? t('extensions.instabox.idle', 'suspends after {{seconds}}s idle', {
+                    seconds: sandbox.autoSuspendSeconds,
+                  })
+                : undefined
+            }
+          >
+            <Badge tone={STATE_TONE[sandbox.state]}>{sandbox.state}</Badge>
+          </CompactRow>
         ) : (
-          <p>
-            {t('extensions.instabox.none', 'No sandbox has been created from this machine yet.')}
-          </p>
+          <CompactRow
+            label={t('extensions.instabox.sandbox', 'Sandbox')}
+            helper={t(
+              'extensions.instabox.none',
+              'No sandbox has been created from this machine yet.'
+            )}
+          />
         )}
 
-        {templateRows.length > 0 && !sandbox && (
-          <label>
-            {t('extensions.instabox.template', 'Template')}
-            <select
+        {!sandbox && templateRows.length > 0 ? (
+          <CompactRow label={t('extensions.instabox.template', 'Template')}>
+            <Select.Root
+              items={templateItems}
               value={selectedTemplate ?? ''}
-              onChange={(event) => setChosenTemplate(event.currentTarget.value)}
+              onValueChange={(next) => setChosenTemplate(next)}
             >
-              {templateRows.map((row) => (
-                <option key={row.id} value={row.id} disabled={row.creatable === false}>
-                  {row.id}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
+              <Select.Trigger aria-label={t('extensions.instabox.template', 'Template')}>
+                <Select.Value />
+              </Select.Trigger>
+              <Select.Content>
+                {templateRows.map((row) => (
+                  <Select.Item key={row.id} value={row.id} disabled={row.creatable === false}>
+                    {row.id}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          </CompactRow>
+        ) : null}
 
-        <div>
-          {!sandbox && (
+        {!sandbox ? (
+          <CompactRow label={t('extensions.instabox.create', 'Create sandbox')}>
             <Button
               variant="primary"
+              size="small"
               disabled={busy || !configured || !selectedTemplate}
               onClick={() =>
                 run(() =>
@@ -309,33 +356,44 @@ function InstaboxMachinePanel({
                 )
               }
             >
-              {t('extensions.instabox.create', 'Create sandbox')}
+              {t('common.create', 'Create')}
             </Button>
-          )}
-          {!sandbox && (
-            <>
-              <input
+          </CompactRow>
+        ) : null}
+
+        {!sandbox ? (
+          <CompactRow
+            label={t('extensions.instabox.adopt', 'Take over an existing sandbox')}
+            helper={t('extensions.instabox.adoptPlaceholder', 'sandbox id or name')}
+          >
+            <div {...stylex.props(styles.field)}>
+              <Input
+                aria-label={t('extensions.instabox.adoptPlaceholder', 'sandbox id or name')}
                 value={adoptTarget}
-                placeholder={t('extensions.instabox.adoptPlaceholder', 'sandbox id or name')}
                 onChange={(event) => setAdoptTarget(event.currentTarget.value)}
               />
-              <Button
-                disabled={busy || adoptTarget.trim().length === 0}
-                onClick={() => {
-                  const target = adoptTarget.trim();
-                  run(() =>
-                    adopt.mutate(
-                      target.startsWith('sbx_') ? { sandboxId: target } : { name: target }
-                    )
-                  );
-                }}
-              >
-                {t('extensions.instabox.adopt', 'Take over an existing sandbox')}
-              </Button>
-            </>
-          )}
-          {sandbox && (
+            </div>
             <Button
+              size="small"
+              variant="secondary"
+              disabled={busy || adoptTarget.trim().length === 0}
+              onClick={() => {
+                const target = adoptTarget.trim();
+                run(() =>
+                  adopt.mutate(target.startsWith('sbx_') ? { sandboxId: target } : { name: target })
+                );
+              }}
+            >
+              {t('common.confirm', 'Confirm')}
+            </Button>
+          </CompactRow>
+        ) : null}
+
+        {sandbox ? (
+          <CompactRow label={t('extensions.instabox.install', 'Install or repair the Lody daemon')}>
+            <Button
+              size="small"
+              variant="secondary"
               disabled={busy}
               onClick={() =>
                 run(async () => {
@@ -346,34 +404,55 @@ function InstaboxMachinePanel({
             >
               {t('extensions.instabox.install', 'Install or repair the Lody daemon')}
             </Button>
-          )}
-          {installOutput && (
-            <pre style={{ whiteSpace: 'pre-wrap', maxHeight: 160, overflow: 'auto' }}>
+          </CompactRow>
+        ) : null}
+
+        {installOutput ? (
+          <div {...stylex.props(styles.outputLine)}>
+            <pre data-text-selectable="" {...stylex.props(styles.output)}>
               {installOutput}
             </pre>
-          )}
-          {sandbox && (
-            <Button disabled={busy} onClick={() => run(() => ensureAwake.mutate({}))}>
+          </div>
+        ) : null}
+
+        {sandbox ? (
+          <CompactRow label={t('extensions.instabox.wake', 'Wake')}>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => run(() => ensureAwake.mutate({}))}
+            >
               {t('extensions.instabox.wake', 'Wake')}
             </Button>
-          )}
-          {sandbox && (
-            <Button disabled={busy} onClick={() => run(() => sleep.mutate({}))}>
+          </CompactRow>
+        ) : null}
+        {sandbox ? (
+          <CompactRow label={t('extensions.instabox.suspend', 'Suspend')}>
+            <Button
+              size="small"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => run(() => sleep.mutate({}))}
+            >
               {t('extensions.instabox.suspend', 'Suspend')}
             </Button>
-          )}
-          {sandbox && (
+          </CompactRow>
+        ) : null}
+        {sandbox ? (
+          <CompactRow label={t('extensions.instabox.delete', 'Delete')}>
             <Button
               tone="destructive"
+              size="small"
               disabled={busy}
               onClick={() => run(() => destroy.mutate({}))}
             >
               {t('extensions.instabox.delete', 'Delete')}
             </Button>
-          )}
-        </div>
-      </section>
-    </div>
+          </CompactRow>
+        ) : null}
+      </CompactSection>
+    </>
   );
 }
 

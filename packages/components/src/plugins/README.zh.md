@@ -6,6 +6,8 @@
 
 工作区宿主合并两类来源：编译进产品的客户端定义（Worktrees、Aqua、Inline Attachments 和 Pulse），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
 
+声明的 `config` 以设置行呈现：`settings-fields.tsx` 用 `@lody/ui` 控件在设置页的 `CompactSection`/`CompactRow` 语法中绘制每个字段，自定义页面同样如此。扩展页面因此不会成为一套由裸标签和浏览器原生控件组成的第二设计语言。
+
 打开开发者模式及 **Beta → 内部扩展** 后，在 **设置 → 插件 → Aqua** 点选 **Aqua Classic**。这是当前窗口的浅色预览，不会覆盖已保存的外观；再次点选、切回内置外观或关闭工作区都会还原。`themes[].styles` 声明仅在选中该主题时加载的静态 CSS 资源；顶层 `styles` 的生命周期则与扩展注册一致。[Aqua 材质](builtins/aqua/aqua.css) 移植自 [Igor Duca 的 Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df)，保留其 [MIT 许可证](builtins/aqua/LICENSE)；选择为何只留在当前窗口，见[主题样式决定](../../../../.agents/notes/implemented/feature/2026-12-25-extension-theme-styles.zh.md)。
 
 ## 模块地图
