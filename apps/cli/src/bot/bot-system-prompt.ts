@@ -2,12 +2,17 @@ import {
   DEFAULT_BOT_NAME,
   DEFAULT_BOT_TONE,
   type BotProfile,
+  type SessionBotContextKind,
   type SessionBotKind,
 } from '@lody/shared';
 import botSystemPrompt from './bot-system-prompt.md?raw';
+import botTriggerSystemPrompt from './bot-trigger-system-prompt.md?raw';
 
 /** Internal operational protocol for a Bot conversation (`SessionMeta.bot` v1). */
 export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
+
+/** Lean headless protocol for background trigger contexts (`contextKind: 'trigger'`). */
+export const BOT_TRIGGER_SYSTEM_PROMPT = botTriggerSystemPrompt.trimEnd();
 
 /**
  * Builds the ACP client system prompt for a Bot conversation, or returns
@@ -17,17 +22,19 @@ export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
  * instructions never fight hidden runtime rules:
  * 1. Identity & Voice (user `tone` replaces `DEFAULT_BOT_TONE` cleanly)
  * 2. Scope, Skills & Working Instructions (user `instructions`)
- * 3. Internal Bot Runtime Protocol + closing voice precedence anchor
+ * 3. Internal Bot Runtime Protocol (interactive chat vs. lean trigger context)
  */
 export function resolveBotSystemPrompt(
   botKind: SessionBotKind | undefined,
-  profile?: BotProfile | null
+  profile?: BotProfile | null,
+  options?: { contextKind?: SessionBotContextKind }
 ): string | undefined {
   switch (botKind) {
     case undefined:
     case 'none':
       return undefined;
     case 'v1': {
+      const isTriggerContext = options?.contextKind === 'trigger';
       const name = profile?.name.trim() || DEFAULT_BOT_NAME;
       const description = profile?.description?.trim() || '';
       const voice = profile?.tone?.trim() || DEFAULT_BOT_TONE;
@@ -60,10 +67,12 @@ export function resolveBotSystemPrompt(
         sections.push(`Working Instructions\n\n${instructions}`);
       }
 
-      sections.push(BOT_SYSTEM_PROMPT);
-      sections.push(
-        'Voice reminder: every user-facing message sent via `lody_bot_send_message` or card text must strictly follow the Identity & Voice section above.'
-      );
+      sections.push(isTriggerContext ? BOT_TRIGGER_SYSTEM_PROMPT : BOT_SYSTEM_PROMPT);
+      if (!isTriggerContext) {
+        sections.push(
+          'Voice reminder: every user-facing message sent via `lody_bot_send_message` or card text must strictly follow the Identity & Voice section above.'
+        );
+      }
       return sections.join('\n\n');
     }
     case 'unsupported':

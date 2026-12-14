@@ -2677,15 +2677,20 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
   it('publishes coordinator message bubbles and live status only inside an active coordinator turn', async () => {
     const ordinaryServer = buildLodyMcpServer();
     const coordinatorServer = buildLodyMcpServer({ botTools: true });
+    const triggerServer = buildLodyMcpServer({ botTools: 'trigger' });
     const ordinaryClient = new Client({ name: 'ordinary-mcp-test', version: '1' });
     const coordinatorClient = new Client({ name: 'coordinator-mcp-test', version: '1' });
+    const triggerClient = new Client({ name: 'trigger-mcp-test', version: '1' });
     const [ordinaryClientTransport, ordinaryServerTransport] = InMemoryTransport.createLinkedPair();
     const [coordClientTransport, coordServerTransport] = InMemoryTransport.createLinkedPair();
+    const [triggerClientTransport, triggerServerTransport] = InMemoryTransport.createLinkedPair();
     try {
       await ordinaryServer.connect(ordinaryServerTransport);
       await ordinaryClient.connect(ordinaryClientTransport);
       await coordinatorServer.connect(coordServerTransport);
       await coordinatorClient.connect(coordClientTransport);
+      await triggerServer.connect(triggerServerTransport);
+      await triggerClient.connect(triggerClientTransport);
 
       const ordinaryTools = (await ordinaryClient.listTools()).tools.map((tool) => tool.name);
       expect(ordinaryTools).not.toContain('lody_bot_send_message');
@@ -2702,11 +2707,21 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       expect(statusTool?.description).not.toContain('Before execution, read lody_help');
       expect(reactTool?.description).not.toContain('Before execution, read lody_help');
       expect(workItemTool?.description).not.toContain('Before execution, read lody_help');
+
+      // Lean headless trigger contexts expose only message + work_item tools.
+      const triggerToolNames = (await triggerClient.listTools()).tools.map((tool) => tool.name);
+      expect(triggerToolNames).toContain('lody_bot_send_message');
+      expect(triggerToolNames).toContain('lody_bot_work_item');
+      expect(triggerToolNames).not.toContain('lody_bot_set_status');
+      expect(triggerToolNames).not.toContain('lody_bot_react');
+      expect(triggerToolNames).not.toContain('lody_bot_trigger');
     } finally {
       await ordinaryClient.close();
       await coordinatorClient.close();
+      await triggerClient.close();
       await ordinaryServer.close();
       await coordinatorServer.close();
+      await triggerServer.close();
     }
 
     const nonCoordinatorCall = await runWithDaemonWorkspace(daemon, () =>
@@ -2971,7 +2986,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     expect(replyHeader).toContain(
       '<reply_context thread_id="bubble:assistant:user-open-turn:bubble-ask"'
     );
-    expect(replyHeader).toContain('replied_author="coordinator"');
+    expect(replyHeader).toContain('replied_author="bot"');
     expect(replyHeader).toContain('related_sessions="lody://session/child-e2ee-share?workspace=');
     expect(replyHeader).toContain('旧链接保留多久？');
 

@@ -13,6 +13,7 @@ import {
 } from './lody-mcp-server';
 import { canReadProcNetTcp, lookupLoopbackPeerUid } from './loopback-peer-uid';
 import {
+  decodeBotToolsHeaderValue,
   MCP_HTTP_BOT_HEADER,
   MCP_HTTP_MACHINE_ID_HEADER,
   MCP_HTTP_PREFERRED_PORT_ENV,
@@ -20,6 +21,7 @@ import {
   MCP_HTTP_TOKEN_ENV,
   MCP_HTTP_WORKDIR_B64_HEADER,
   MCP_HTTP_WORKSPACE_ID_HEADER,
+  type BotToolsExposure,
   type McpHttpHostHandshake,
 } from './lody-mcp-http-protocol';
 
@@ -212,7 +214,7 @@ const singleHeader = (req: http.IncomingMessage, name: string): string | null =>
 
 const parseSessionContextHeaders = (
   req: http.IncomingMessage
-): (McpSessionContext & { botTools: boolean }) | null => {
+): (McpSessionContext & { botTools: BotToolsExposure }) | null => {
   const rawSessionId = singleHeader(req, MCP_HTTP_SESSION_ID_HEADER);
   const workspaceId = singleHeader(req, MCP_HTTP_WORKSPACE_ID_HEADER);
   const machineId = singleHeader(req, MCP_HTTP_MACHINE_ID_HEADER);
@@ -239,7 +241,7 @@ const parseSessionContextHeaders = (
     machineId,
     workdir,
     localControlSocketPath: process.env.LODY_MCP_SOCKET_PATH?.trim() || undefined,
-    botTools: singleHeader(req, MCP_HTTP_BOT_HEADER) === '1',
+    botTools: decodeBotToolsHeaderValue(singleHeader(req, MCP_HTTP_BOT_HEADER)),
   };
 };
 

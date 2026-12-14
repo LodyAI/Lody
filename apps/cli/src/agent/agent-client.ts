@@ -59,7 +59,12 @@ import {
   type SubmissionOutcome,
 } from '@lody/shared/agent-domain';
 import { getLodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-server';
-import { buildLodyMcpHttpHeaders, type LodyMcpHttpEndpoint } from '@/mcp/lody-mcp-http-protocol';
+import {
+  buildLodyMcpHttpHeaders,
+  encodeBotToolsHeaderValue,
+  type BotToolsExposure,
+  type LodyMcpHttpEndpoint,
+} from '@/mcp/lody-mcp-http-protocol';
 import { TerminalManager, TerminalSpawnError } from '@/session/terminal-manager';
 import { reportError } from 'src/utils/telemetry';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -560,8 +565,8 @@ export interface AgentClientOptions {
    * text is never moved into a user message.
    */
   systemPrompt?: string;
-  /** Exposes Bot-only MCP tools to this ACP session. */
-  botTools?: boolean;
+  /** Controls Bot-only MCP tool exposure (`true` = full interactive chat, `'trigger'` = lean headless trigger). */
+  botTools?: BotToolsExposure;
   /**
    * Overrides terminal capability advertisement. Builtin Grok defaults to false so its
    * adapter uses the native local runner; other agents default to true.
@@ -823,7 +828,7 @@ export class AgentClient {
               workspaceId: this.options.workspaceId,
               machineId: this.options.machineId,
               workdir,
-              botTools: this.options.botTools === true,
+              botTools: this.options.botTools,
             }),
           },
         ];
@@ -834,12 +839,13 @@ export class AgentClient {
     if (!cliEntrypoint) {
       return [];
     }
+    const botToolsEnvValue = encodeBotToolsHeaderValue(this.options.botTools);
     const env = [
       { name: 'LODY_MCP_SESSION_ID', value: this.options.sessionId },
       { name: 'LODY_MCP_WORKSPACE_ID', value: this.options.workspaceId },
       { name: 'LODY_MCP_MACHINE_ID', value: this.options.machineId },
       { name: 'LODY_MCP_WORKDIR', value: workdir },
-      ...(this.options.botTools === true ? [{ name: 'LODY_MCP_BOT', value: '1' }] : []),
+      ...(botToolsEnvValue ? [{ name: 'LODY_MCP_BOT', value: botToolsEnvValue }] : []),
     ];
 
     // ACP MCP config is an explicit environment allowlist. The MCP subprocess

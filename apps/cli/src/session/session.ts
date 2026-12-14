@@ -878,7 +878,7 @@ export class Session extends EventEmitter<SessionEvents> implements ISession {
           modelId: this.config.modelId,
           configOptionValues: this.config.configOptionValues,
           systemPrompt: this.config.systemPrompt,
-          botTools: this.config.exposeBotTools === true,
+          botTools: this.config.exposeBotTools,
           launcher,
           workspaceId: this.config.workspaceId,
           machineId: this.config.machineId as MachineId,

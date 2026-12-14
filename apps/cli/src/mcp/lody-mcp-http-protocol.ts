@@ -20,6 +20,26 @@ export const MCP_HTTP_MACHINE_ID_HEADER = 'x-lody-mcp-machine-id';
 export const MCP_HTTP_WORKDIR_B64_HEADER = 'x-lody-mcp-workdir-b64';
 export const MCP_HTTP_BOT_HEADER = 'x-lody-mcp-bot';
 
+/**
+ * Controls which Bot-specific MCP tools are exposed to a session:
+ * - `false` / `undefined`: ordinary session (no `lody_bot_*` tools)
+ * - `true`: interactive Bot chat (all `lody_bot_*` tools)
+ * - `'trigger'`: lean headless trigger context (`lody_bot_send_message` + `lody_bot_work_item` only)
+ */
+export type BotToolsExposure = boolean | 'trigger';
+
+export function encodeBotToolsHeaderValue(botTools?: BotToolsExposure): string | undefined {
+  if (botTools === 'trigger') return 'trigger';
+  if (botTools === true) return '1';
+  return undefined;
+}
+
+export function decodeBotToolsHeaderValue(raw: string | null | undefined): BotToolsExposure {
+  if (raw === 'trigger') return 'trigger';
+  if (raw === '1') return true;
+  return false;
+}
+
 /** Env vars the supervisor passes to the host subprocess. The token lives in
  * the child environment (owner-readable only), never on its command line. */
 export const MCP_HTTP_TOKEN_ENV = 'LODY_MCP_HTTP_TOKEN';
@@ -40,16 +60,19 @@ export const buildLodyMcpHttpHeaders = (
     workspaceId: string;
     machineId: string;
     workdir: string;
-    botTools?: boolean;
+    botTools?: BotToolsExposure;
   }
-): Array<{ name: string; value: string }> => [
-  { name: 'Authorization', value: `Bearer ${endpoint.token}` },
-  { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
-  { name: MCP_HTTP_WORKSPACE_ID_HEADER, value: context.workspaceId },
-  { name: MCP_HTTP_MACHINE_ID_HEADER, value: context.machineId },
-  {
-    name: MCP_HTTP_WORKDIR_B64_HEADER,
-    value: Buffer.from(context.workdir, 'utf8').toString('base64url'),
-  },
-  ...(context.botTools ? [{ name: MCP_HTTP_BOT_HEADER, value: '1' }] : []),
-];
+): Array<{ name: string; value: string }> => {
+  const botHeaderValue = encodeBotToolsHeaderValue(context.botTools);
+  return [
+    { name: 'Authorization', value: `Bearer ${endpoint.token}` },
+    { name: MCP_HTTP_SESSION_ID_HEADER, value: context.sessionId },
+    { name: MCP_HTTP_WORKSPACE_ID_HEADER, value: context.workspaceId },
+    { name: MCP_HTTP_MACHINE_ID_HEADER, value: context.machineId },
+    {
+      name: MCP_HTTP_WORKDIR_B64_HEADER,
+      value: Buffer.from(context.workdir, 'utf8').toString('base64url'),
+    },
+    ...(botHeaderValue ? [{ name: MCP_HTTP_BOT_HEADER, value: botHeaderValue }] : []),
+  ];
+};

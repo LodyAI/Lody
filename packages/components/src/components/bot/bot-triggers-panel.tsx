@@ -1448,6 +1448,7 @@ export function BotConnectorsPanel({
 
   const [view, setView] = useState<PanelView>({ kind: 'list' });
   const [connectorsStatus, setConnectorsStatus] = useState<BotConnectorStatusSummary | null>(null);
+  const [lastCheckAtByTriggerId, setLastCheckAtByTriggerId] = useState<Record<string, number>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -1457,6 +1458,7 @@ export function BotConnectorsPanel({
 
   useEffect(() => {
     setView({ kind: 'list' });
+    setLastCheckAtByTriggerId({});
   }, [coordinatorSessionId]);
 
   const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
@@ -1475,6 +1477,7 @@ export function BotConnectorsPanel({
     const items: UnifiedMountedItem[] = [];
     for (const doc of Object.values(triggersMap)) {
       if (doc.pluginId === 'schedule' || doc.id.startsWith('sched:')) continue;
+      const liveCheckAt = Math.max(doc.lastCheckAt ?? 0, lastCheckAtByTriggerId[doc.id] ?? 0);
       items.push({
         kind: 'connector',
         id: doc.id,
@@ -1483,7 +1486,7 @@ export function BotConnectorsPanel({
         summary: doc.summary ?? doc.instruction,
         enabled: doc.enabled,
         policyMode: doc.policyMode,
-        lastCheckAt: doc.lastCheckAt,
+        ...(liveCheckAt > 0 ? { lastCheckAt: liveCheckAt } : {}),
         lastTriggeredAt: doc.lastTriggeredAt,
         lastError: doc.lastError,
         doc,
@@ -1520,6 +1523,7 @@ export function BotConnectorsPanel({
     coordinatorSessionId,
     flockTriggers,
     i18n.language,
+    lastCheckAtByTriggerId,
     schedules.rows,
     schedules.runtimes,
     t,
@@ -1556,6 +1560,9 @@ export function BotConnectorsPanel({
       if (reply.connectors) {
         setConnectorsStatus(reply.connectors);
       }
+      if (reply.lastCheckAtByTriggerId) {
+        setLastCheckAtByTriggerId((prev) => ({ ...prev, ...reply.lastCheckAtByTriggerId }));
+      }
       return reply;
     },
     [coordinatorSessionId, effectiveMachineId, t, workspaceId]
@@ -1578,6 +1585,9 @@ export function BotConnectorsPanel({
             item.type === 'session/bot-triggers_response'
         );
         if (reply?.connectors) setConnectorsStatus(reply.connectors);
+        if (reply?.lastCheckAtByTriggerId) {
+          setLastCheckAtByTriggerId(reply.lastCheckAtByTriggerId);
+        }
       })
       .catch(() => {});
     return () => {

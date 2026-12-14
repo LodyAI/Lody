@@ -339,4 +339,53 @@ describe('BotChildWatchdog', () => {
     await watchdog.scanOnce();
     expect(wokenCoordinators).toEqual(['coord-reset-2']);
   });
+
+  it('excludes background trigger context sessions sharing botId so dead children wake only the primary Bot once', async () => {
+    let now = 40_000_000;
+    const botId = 'bot:primary:ws-1:user-1' as BotId;
+    const primaryCoord = makeMeta({
+      id: COORD_ID,
+      bot: { version: 1, botId },
+      isArchived: false,
+    });
+    const triggerCtxA = makeMeta({
+      id: 'trigger-ctx-a' as SessionId,
+      bot: { version: 1, botId, contextKind: 'trigger', contextKey: 'trigger:trg_a' },
+      isArchived: false,
+    });
+    const triggerCtxB = makeMeta({
+      id: 'trigger-ctx-b' as SessionId,
+      bot: { version: 1, botId, contextKind: 'trigger', contextKey: 'trigger:trg_b' },
+      isArchived: false,
+    });
+    const child = makeMeta({
+      id: CHILD_ID,
+      openedBySessionId: COORD_ID,
+      openedByBotId: botId,
+      processingUserMsgId: 'turn-dead-once',
+    });
+
+    const wokenCoordinators: SessionId[] = [];
+    const watchdog = new BotChildWatchdog({
+      machineId: MACHINE_LOCAL,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      listSessionMetas: async () => [primaryCoord, triggerCtxA, triggerCtxB, child],
+      readSessionMeta: async () => child,
+      readBotWorkItems: async () => ({}),
+      hasLocalActiveTurn: () => false,
+      readMachinePresence: () => 'online',
+      isOwnerViewingSession: () => false,
+      readChildTurnSnapshot: async (_sid, _tid, meta) =>
+        buildChildTurnWatchdogSnapshot(undefined, meta),
+      dispatchWake: async ({ coordinator }) => {
+        wokenCoordinators.push(coordinator.id);
+      },
+    });
+
+    await watchdog.scanOnce();
+    now += 95_000;
+    await watchdog.scanOnce();
+    expect(wokenCoordinators).toEqual([COORD_ID]);
+  });
 });

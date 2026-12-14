@@ -15,6 +15,7 @@ import {
   schedulePolicyTriggerId,
   SessionStatusFactory,
   writeWorkspaceBotToFlock,
+  writeWorkspaceBotWorkItemToFlock,
   type BotId,
   type BotTriggerReceiptMeta,
   type MachineId,
@@ -23,6 +24,7 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
+import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../../tests/session-doc-fixture';
@@ -904,7 +906,541 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(deleteRes.ok).toBe(true);
     expect(readWorkspaceBotTriggersFromFlock(flockHandle.flock, botId)).toEqual({});
+    expect(metaMap.get(contextMeta.id)?.isArchived).toBe(true);
 
     service.dispose();
+  });
+
+  it('avoids Workspace Flock writes on no-op polls and repeated errors while serving live lastCheckAt via status', async () => {
+    const workspaceId = 'workspace-flock-quiet' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const botId: BotId = derivePrimaryBotId(workspaceId, 'user-owner');
+    const primarySessionId = 'bot-quiet-1' as SessionId;
+    let now = Date.parse('2026-12-11T00:00:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'user-owner',
+      visibility: 'workspace',
+      name: 'QuietBot',
+      machineId,
+      activeSessionId: primarySessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        primarySessionId,
+        {
+          id: primarySessionId,
+          machineId,
+          userId: 'user-owner',
+          bot: { version: 1, botId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+
+    let flockOpenWrites = 0;
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      openFlockDoc: async (docId: string) => {
+        const handle = await loroRepo.openFlockDoc(docId);
+        const origPut = handle.flock.put.bind(handle.flock);
+        return {
+          flock: new Proxy(handle.flock, {
+            get(target, prop, receiver) {
+              if (prop === 'put') {
+                return (...args: Parameters<typeof origPut>) => {
+                  flockOpenWrites += 1;
+                  return origPut(...args);
+                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          }),
+        };
+      },
+      getMeta: () => ({
+        scan: async () =>
+          [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
+      }),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+        else if (patch.id) metaMap.set(patch.id, patch as SessionMeta);
+      },
+      flush: async () => {},
+    };
+
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => {
+        let doc = docs.get(id);
+        if (!doc) {
+          doc = new SessionDocument(repo as never, id, async () => {}, logger);
+          composeTestSessionDoc(doc);
+          docs.set(id, doc);
+        }
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    let failMode: null | string = null;
+    const fetchImpl: typeof fetch = async () => {
+      if (failMode) return new Response(failMode, { status: 500 });
+      return new Response(JSON.stringify([]), { status: 200 });
+    };
+
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: 'user-owner',
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      fetchImpl,
+      credentialProviders: [
+        {
+          authKind: 'github',
+          resolve: async () => ({ source: 'managed', token: 'ghs_test_token' }),
+          invalidate: () => {},
+        },
+      ],
+    });
+
+    await service.handleAction(primarySessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_quiet',
+        title: 'Quiet Monitor',
+        enabled: true,
+        config: {
+          pluginId: 'github',
+          repoFullName: 'LodyAI/Lody',
+          events: ['issue.opened'],
+          excludeBots: true,
+          pollIntervalSec: 60,
+        },
+        instruction: 'Summarize issues.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+    expect(flockOpenWrites).toBe(1);
+
+    // Run 3 consecutive idle 0-event polls: Flock receives ZERO heartbeat writes.
+    for (let i = 0; i < 3; i += 1) {
+      now += 61_000;
+      await service.runPass();
+    }
+    expect(flockOpenWrites).toBe(1);
+    const flockTriggerAfterIdle = readWorkspaceBotTriggersFromFlock(
+      flockHandle.flock,
+      botId
+    ).trg_quiet;
+    expect(flockTriggerAfterIdle?.lastCheckAt).toBeUndefined();
+
+    // Opening the Connectors panel (`status`) still gets the fresh SQLite lastCheckAt.
+    const statusRes = await service.handleAction(primarySessionId, { kind: 'status' });
+    expect(statusRes.ok).toBe(true);
+    expect(statusRes.lastCheckAtByTriggerId?.trg_quiet).toBe(now);
+
+    // First failure syncs error to Flock once; repeating identical failure does NOT re-write Flock.
+    failMode = 'upstream unavailable';
+    now += 61_000;
+    await service.runPass();
+    expect(flockOpenWrites).toBe(2);
+    expect(
+      readWorkspaceBotTriggersFromFlock(flockHandle.flock, botId).trg_quiet?.lastError
+    ).toBeTruthy();
+
+    now += 61_000;
+    await service.runPass();
+    expect(flockOpenWrites).toBe(2);
+
+    // Recovery clears lastError in Flock once, then goes quiet again.
+    failMode = null;
+    now += 61_000;
+    await service.runPass();
+    expect(flockOpenWrites).toBe(3);
+    expect(
+      readWorkspaceBotTriggersFromFlock(flockHandle.flock, botId).trg_quiet?.lastError
+    ).toBeUndefined();
+
+    now += 61_000;
+    await service.runPass();
+    expect(flockOpenWrites).toBe(3);
+
+    service.dispose();
+  });
+
+  it('rotates the trigger background context session when turn count or age cap is reached and archives the old context', async () => {
+    let now = Date.parse('2026-12-11T04:00:00.000Z');
+    const h = createTriggerHarness();
+    // Create a second service sharing the same manager with tight rotation bounds (2 turns / 10 min).
+    const service = new BotTriggerService({
+      workspaceId: h.workspaceId,
+      machineId: h.machineId,
+      userId: 'user-owner',
+      manager: h.manager,
+      logger: {
+        debug: () => {},
+        trace: () => {},
+        info: () => {},
+        warn: () => {},
+        error: () => {},
+        success: () => {},
+        setLevel: () => {},
+        setDebug: () => {},
+        child() {
+          return this;
+        },
+        close: async () => {},
+      },
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      triggerContextMaxTurns: 2,
+      triggerContextMaxAgeMs: 10 * 60_000,
+    });
+
+    await service.handleAction(h.coordinatorId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_rotate',
+        title: 'Webhook Rotation Test',
+        enabled: true,
+        config: { pluginId: 'webhook', sourceLabel: 'CI' },
+        instruction: 'Summarize CI webhook.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+
+    const pushOne = async (idx: number) => {
+      await service.ingestEvents(
+        'trg_rotate',
+        [
+          {
+            dedupKey: `ci:${idx}`,
+            eventKind: 'build.failed',
+            occurredAt: now,
+            title: `Build #${idx} failed`,
+          },
+        ],
+        { immediateFlush: true }
+      );
+    };
+
+    const activeContexts = () =>
+      [...h.metaMap.values()].filter(
+        (m) => isBotBackgroundContextSession(m) && m.bot?.contextKey === 'trigger:trg_rotate'
+      );
+
+    // Turns 1 & 2 share the same background context session.
+    await pushOne(1);
+    const firstCtx = activeContexts()[0]!;
+    expect(firstCtx).toBeDefined();
+    expect(firstCtx.isArchived).toBe(false);
+
+    now += 60_000;
+    await pushOne(2);
+    expect(activeContexts()).toHaveLength(1);
+    expect(h.metaMap.get(firstCtx.id)?.isArchived).toBe(false);
+
+    // Turn 3 exceeds maxTurns=2 -> archives firstCtx and rotates to a fresh context session.
+    now += 60_000;
+    await pushOne(3);
+    expect(h.metaMap.get(firstCtx.id)?.isArchived).toBe(true);
+    const secondCtx = activeContexts().find((m) => !m.isArchived)!;
+    expect(secondCtx).toBeDefined();
+    expect(secondCtx.id).not.toBe(firstCtx.id);
+
+    // Advance beyond triggerContextMaxAgeMs (10 min) -> turn 4 rotates by age even with only 1 turn.
+    now += 11 * 60_000;
+    await pushOne(4);
+    expect(h.metaMap.get(secondCtx.id)?.isArchived).toBe(true);
+    const thirdCtx = activeContexts().find((m) => !m.isArchived)!;
+    expect(thirdCtx).toBeDefined();
+    expect(thirdCtx.id).not.toBe(secondCtx.id);
+
+    service.dispose();
+    h.service.dispose();
+  });
+
+  it('prunes oldest settled trigger WorkItems in Workspace Flock beyond retention cap while keeping active and chat WorkItems', async () => {
+    const workspaceId = 'workspace-prune' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const botId: BotId = derivePrimaryBotId(workspaceId, 'user-owner');
+    const primarySessionId = 'bot-prune-1' as SessionId;
+    let now = Date.parse('2026-12-11T08:00:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'user-owner',
+      visibility: 'workspace',
+      name: 'PruneBot',
+      machineId,
+      activeSessionId: primarySessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    // Seed 1 chat-originated done WorkItem, 1 blocked trigger WorkItem, and 2 older done trigger WorkItems.
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, botId, {
+      id: 'chat-done-keep',
+      title: 'Chat work item stays forever',
+      stage: 'done',
+      origin: 'chat',
+      createdAt: now - 10_000,
+      updatedAt: now - 10_000,
+    });
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, botId, {
+      id: 'trg-blocked-keep',
+      title: 'Blocked trigger needs decision',
+      stage: 'blocked',
+      origin: 'trigger',
+      triggerId: 'trg_prune',
+      pluginId: 'webhook',
+      createdAt: now - 9_000,
+      updatedAt: now - 9_000,
+    });
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, botId, {
+      id: 'trg-done-old-1',
+      title: 'Oldest settled trigger',
+      stage: 'done',
+      origin: 'trigger',
+      triggerId: 'trg_prune',
+      pluginId: 'webhook',
+      createdAt: now - 8_000,
+      updatedAt: now - 8_000,
+    });
+    writeWorkspaceBotWorkItemToFlock(flockHandle.flock, botId, {
+      id: 'trg-done-old-2',
+      title: 'Second oldest settled trigger',
+      stage: 'done',
+      origin: 'trigger',
+      triggerId: 'trg_prune',
+      pluginId: 'webhook',
+      createdAt: now - 7_000,
+      updatedAt: now - 7_000,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        primarySessionId,
+        {
+          id: primarySessionId,
+          machineId,
+          userId: 'user-owner',
+          bot: { version: 1, botId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      openFlockDoc: (docId: string) => loroRepo.openFlockDoc(docId),
+      getMeta: () => ({
+        scan: async () =>
+          [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
+      }),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+        else if (patch.id) metaMap.set(patch.id, patch as SessionMeta);
+      },
+      flush: async () => {},
+    };
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => {
+        let doc = docs.get(id);
+        if (!doc) {
+          doc = new SessionDocument(repo as never, id, async () => {}, logger);
+          composeTestSessionDoc(doc);
+          docs.set(id, doc);
+        }
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: 'user-owner',
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      triggerWorkItemRetentionLimit: 2,
+    });
+
+    await service.handleAction(primarySessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_prune',
+        title: 'Webhook Prune Test',
+        enabled: true,
+        config: { pluginId: 'webhook', sourceLabel: 'CI' },
+        instruction: 'Summarize CI webhook.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+
+    // Trigger and settle one new run -> 3 settled trigger items total, cap=2 -> `trg-done-old-1` pruned!
+    await service.ingestEvents(
+      'trg_prune',
+      [
+        {
+          dedupKey: 'ci:newest',
+          eventKind: 'deploy.ok',
+          occurredAt: now,
+          title: 'Deploy #99 succeeded',
+        },
+      ],
+      { immediateFlush: true }
+    );
+    const contextMeta = [...metaMap.values()].find(
+      (m) => isBotBackgroundContextSession(m) && m.bot?.contextKey === 'trigger:trg_prune'
+    )!;
+    const contextDoc = await manager.getOrCreateSessionDoc(contextMeta.id);
+    const wakeTurnId = (await contextDoc.getDocState()).mq[0]!.userTurnId;
+    await contextDoc.sessionData.commands.appendTurn({
+      id: `assistant:${wakeTurnId}`,
+      role: 'assistant',
+      userTurnId: wakeTurnId,
+      timestamp: new Date(now).toISOString(),
+      finished: true,
+      items: [{ type: 'bot_message', id: 'b-newest', body: 'Deploy #99 ok', createdAt: now }],
+    } as never);
+
+    now += 5_000;
+    await service.handleTurnOutcome({
+      sessionId: contextMeta.id,
+      turnId: wakeTurnId,
+      assistantTurnId: `assistant:${wakeTurnId}`,
+      outcomeKind: 'succeeded',
+    });
+
+    const remaining = readWorkspaceBotWorkItemsFromFlock(flockHandle.flock, botId);
+    expect(remaining['chat-done-keep']).toBeDefined();
+    expect(remaining['trg-blocked-keep']).toBeDefined();
+    expect(remaining['trg-done-old-1']).toBeUndefined();
+    expect(remaining['trg-done-old-2']).toBeDefined();
+    const settledTriggerIds = Object.values(remaining)
+      .filter((item) => item.origin === 'trigger' && item.stage === 'done')
+      .map((item) => item.id);
+    expect(settledTriggerIds).toHaveLength(2);
+
+    service.dispose();
+  });
+
+  it('skips reply-context and project-facts-delta prompt headers for background trigger context sessions', async () => {
+    const h = createTriggerHarness();
+    const triggerCtxId = 'trigger-ctx-headers' as SessionId;
+    h.metaMap.set(triggerCtxId, {
+      id: triggerCtxId,
+      machineId: h.machineId,
+      userId: 'user-owner',
+      bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:trg_1' },
+      status: SessionStatusFactory.idle(),
+      isArchived: false,
+    } as SessionMeta);
+
+    let cursorStoreAccessed = false;
+    const runtime = new BotRuntimeService({
+      machineId: h.machineId,
+      workspaceId: h.workspaceId,
+      workspaceDocument: h.manager,
+      operationCoordinator: {
+        getBotCursorStore: () => {
+          cursorStoreAccessed = true;
+          return undefined;
+        },
+      } as never,
+      logger: {
+        debug: () => {},
+        trace: () => {},
+        info: () => {},
+        warn: () => {},
+        error: () => {},
+        success: () => {},
+        setLevel: () => {},
+        setDebug: () => {},
+        child() {
+          return this;
+        },
+        close: async () => {},
+      },
+      hasLocalActiveTurn: () => false,
+      enqueueSessionCheck: () => {},
+    });
+
+    const headers = await runtime.resolveTurnPromptHeaders({
+      workspaceId: h.workspaceId,
+      sessionId: triggerCtxId,
+      userTurnId: 'trigger-turn-1',
+    });
+    expect(headers).toEqual({});
+    expect(cursorStoreAccessed).toBe(false);
+
+    h.service.dispose();
   });
 });

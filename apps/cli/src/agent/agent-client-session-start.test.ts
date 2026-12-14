@@ -1071,6 +1071,24 @@ describe('AgentClient session startup', () => {
     expect(bootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
     expect(bootstrap.systemPrompt).toContain('Your name is "Release Bot"');
     expect(bootstrap.systemPrompt).toContain('Confirm tag versions before dispatching.');
+
+    const triggerBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
+      id: 'session-trigger-ctx' as SessionId,
+      bot: {
+        version: 1,
+        botId: 'bot:spec:user-1:rel' as BotId,
+        contextKind: 'trigger',
+        contextKey: 'trigger:trg_rel',
+      },
+    });
+    expect(triggerBootstrap.exposeBotTools).toBe('trigger');
+    expect(triggerBootstrap.defaultMcpServerIds).toEqual(['mcp-release']);
+    expect(triggerBootstrap.systemPrompt).toContain('Your name is "Release Bot"');
+    expect(triggerBootstrap.systemPrompt).toContain('<untrusted_external_events>');
+    expect(triggerBootstrap.systemPrompt).not.toContain('lody_bot_react');
+    expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(5_000);
+    expect(triggerBootstrap.systemPrompt!.length).toBeLessThan(bootstrap.systemPrompt!.length / 3);
+
     const ordinaryBootstrap = await resolveBotSessionBootstrap(repo, wsId, {
       id: 'session-plain' as SessionId,
     });

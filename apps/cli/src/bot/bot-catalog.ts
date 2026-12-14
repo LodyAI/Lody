@@ -1,15 +1,18 @@
 import {
+  BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
   findWorkspaceBotBySessionId,
   getWorkspaceFlockDocId,
   listWorkspaceBots,
   normalizeBotWorkItemsMap,
+  readSessionBotContextKind,
   readSessionBotId,
   readSessionBotKind,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceFlockRowsFromFlock,
+  selectPrunableTriggerWorkItemIds,
   toBotProfile,
   writeWorkspaceBotTriggerToFlock,
   writeWorkspaceBotWorkItemToFlock,
@@ -24,6 +27,7 @@ import {
   type WorkspaceFlockWritableFlock,
   type WorkspaceId,
 } from '@lody/shared';
+import type { BotToolsExposure } from '@/mcp/lody-mcp-http-protocol';
 import { resolveBotSystemPrompt } from './bot-system-prompt';
 
 export type WorkspaceFlockRepoLike = {
@@ -36,7 +40,7 @@ export type WorkspaceFlockWritableRepoLike = {
 
 export interface BotSessionBootstrap {
   readonly systemPrompt?: string;
-  readonly exposeBotTools: boolean;
+  readonly exposeBotTools: BotToolsExposure;
   readonly defaultMcpServerIds: readonly McpServerId[];
   readonly bot: WorkspaceBot | null;
   readonly profile: BotProfile | null;
@@ -174,6 +178,35 @@ export async function deleteBotWorkItemInRepo(
   }
 }
 
+/**
+ * Prunes the oldest settled (`done`, accepted, or archived) `origin === 'trigger'`
+ * WorkItems for `botId` in Workspace Flock beyond `maxRetained` so recurring
+ * connectors never bloat the shared workspace catalog.
+ */
+export async function pruneCompletedTriggerWorkItemsInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  maxRetained: number = BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT
+): Promise<string[]> {
+  if (typeof repo?.openFlockDoc !== 'function') return [];
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    const current = readWorkspaceBotWorkItemsFromFlock(handle.flock, botId);
+    const toDelete = selectPrunableTriggerWorkItemIds(current, maxRetained);
+    if (toDelete.length === 0) return [];
+    const deleted: string[] = [];
+    for (const workItemId of toDelete) {
+      if (deleteWorkspaceBotWorkItemFromFlock(handle.flock, botId, workItemId)) {
+        deleted.push(workItemId);
+      }
+    }
+    return deleted;
+  } catch {
+    return [];
+  }
+}
+
 /** Reads all Bot-owned trigger projections from Workspace Flock (`['botTrigger', botId, triggerId]`). */
 export async function readBotTriggersFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
@@ -239,9 +272,10 @@ export async function resolveBotSessionBootstrap(
   }
   const bot = await readWorkspaceBotForSession(repo, workspaceId, meta);
   const profile = bot ? toBotProfile(bot) : null;
+  const contextKind = readSessionBotContextKind(meta);
   return {
-    systemPrompt: resolveBotSystemPrompt('v1', profile),
-    exposeBotTools: true,
+    systemPrompt: resolveBotSystemPrompt('v1', profile, { contextKind }),
+    exposeBotTools: contextKind === 'trigger' ? 'trigger' : true,
     defaultMcpServerIds: profile?.mcpServerIds ? [...profile.mcpServerIds] : [],
     bot,
     profile,

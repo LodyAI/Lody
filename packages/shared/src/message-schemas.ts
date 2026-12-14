@@ -2744,6 +2744,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       triggerId: z.string().optional(),
       matchedCount: z.number().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
+      lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
     })
     .strict(),
 ]);

@@ -1,4 +1,5 @@
 import { probeWorkdirGitStatus } from '@/lib/git/probe-workdir-git';
+import type { BotToolsExposure } from './lody-mcp-http-protocol';
 import {
   acknowledgeFinishedOperation,
   acknowledgeOnHistoryRead,
@@ -6732,7 +6733,7 @@ const OPERATION_SNAPSHOT_GUIDANCE = [
 ].join('\n\n');
 
 export interface LodyMcpServerOptions {
-  botTools?: boolean;
+  botTools?: BotToolsExposure;
 }
 
 /**
@@ -6902,7 +6903,9 @@ export function buildSessionToolServer(
     }
   );
 
-  if (options?.botTools === true) {
+  const botToolsMode: 'full' | 'trigger' | null =
+    options?.botTools === 'trigger' ? 'trigger' : options?.botTools === true ? 'full' : null;
+  if (botToolsMode !== null) {
     const applyBotTurnOutput = async (
       output:
         | {
@@ -7167,47 +7170,49 @@ export function buildSessionToolServer(
       }
     );
 
-    registerSessionTool(
-      BOT_SET_STATUS_TOOL_NAME,
-      {
-        summary: 'Show a live working status indicator in a coordinator conversation.',
-        title: 'Set coordinator working status',
-        description:
-          'Update the live working status shown in this coordinator conversation while you look up information, inspect tasks, or prepare and dispatch conversations. Pass a short single-line status phrase in the user language (or an empty string to clear). Replaced by newer calls and automatically hidden once your turn finishes. Ready to call directly without lody_help.',
-        inputSchema: BotSetStatusInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          return await applyBotTurnOutput({ kind: 'status', status: args.status });
-        } catch (error) {
-          return mcpErrorResult(error);
+    if (botToolsMode === 'full') {
+      registerSessionTool(
+        BOT_SET_STATUS_TOOL_NAME,
+        {
+          summary: 'Show a live working status indicator in a coordinator conversation.',
+          title: 'Set coordinator working status',
+          description:
+            'Update the live working status shown in this coordinator conversation while you look up information, inspect tasks, or prepare and dispatch conversations. Pass a short single-line status phrase in the user language (or an empty string to clear). Replaced by newer calls and automatically hidden once your turn finishes. Ready to call directly without lody_help.',
+          inputSchema: BotSetStatusInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            return await applyBotTurnOutput({ kind: 'status', status: args.status });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
         }
-      }
-    );
+      );
 
-    registerSessionTool(
-      BOT_REACT_TOOL_NAME,
-      {
-        summary: 'Add a lightweight emoji reaction (e.g. 🫡 or 👌) onto the user message bubble.',
-        title: 'React to user message',
-        description:
-          'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation. Use this for lightweight acknowledgements instead of sending a redundant confirmation chat bubble. Ready to call directly without lody_help.',
-        inputSchema: BotReactInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          return await applyBotTurnOutput({
-            kind: 'reaction',
-            emoji: args.emoji,
-            targetTurnId: args.targetTurnId,
-          });
-        } catch (error) {
-          return mcpErrorResult(error);
+      registerSessionTool(
+        BOT_REACT_TOOL_NAME,
+        {
+          summary: 'Add a lightweight emoji reaction (e.g. 🫡 or 👌) onto the user message bubble.',
+          title: 'React to user message',
+          description:
+            'Attach a compact Slack/Feishu-style emoji reaction (default "🫡", or e.g. "👌", "👍") onto the user message bubble in this coordinator conversation. Use this for lightweight acknowledgements instead of sending a redundant confirmation chat bubble. Ready to call directly without lody_help.',
+          inputSchema: BotReactInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            return await applyBotTurnOutput({
+              kind: 'reaction',
+              emoji: args.emoji,
+              targetTurnId: args.targetTurnId,
+            });
+          } catch (error) {
+            return mcpErrorResult(error);
+          }
         }
-      }
-    );
+      );
+    }
 
     registerSessionTool(
       BOT_WORK_ITEM_TOOL_NAME,
@@ -7408,182 +7413,190 @@ export function buildSessionToolServer(
       }
     );
 
-    registerSessionTool(
-      BOT_TRIGGER_TOOL_NAME,
-      {
-        summary:
-          'List mounted Bot triggers, propose a connector trigger (GitHub, Webhook, etc.) for user confirmation, or pause a trigger.',
-        title: 'Manage Bot triggers',
-        description:
-          'Manage standing event triggers on this Bot. Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a connector trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). For time-based recurring triggers, use lody_schedule propose with destination { kind: "existing_session", sessionId } targeting this Bot. Ready to call directly without lody_help.',
-        inputSchema: BotTriggerToolInputSchema,
-        exemptFromHelp: true,
-      },
-      async (args) => {
-        try {
-          const ctx = getSessionContext();
-          const daemon = getDaemonWorkspace();
-          if (
-            !daemon ||
-            ctx.workspaceId !== daemon.workspaceId ||
-            ctx.machineId !== daemon.machineId
-          ) {
-            throw new Error(`${BOT_TRIGGER_TOOL_NAME} requires the local daemon workspace`);
-          }
-          const sessionId = ctx.sessionId as SessionId;
-          const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
-          const meta = row?.meta as SessionMeta | undefined;
-          if (!row || !meta || isLoroRepoDocDeleted(row) || !isBotSession(meta)) {
-            throw new Error(
-              `${BOT_TRIGGER_TOOL_NAME} is only available in coordinator conversations`
-            );
-          }
-          const triggerService = daemon.botTriggers;
-          if (!triggerService) {
-            throw new Error('Coordinator trigger service unavailable on this daemon');
-          }
+    if (botToolsMode === 'full') {
+      registerSessionTool(
+        BOT_TRIGGER_TOOL_NAME,
+        {
+          summary:
+            'List mounted Bot triggers, propose a connector trigger (GitHub, Webhook, etc.) for user confirmation, or pause a trigger.',
+          title: 'Manage Bot triggers',
+          description:
+            'Manage standing event triggers on this Bot. Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a connector trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). For time-based recurring triggers, use lody_schedule propose with destination { kind: "existing_session", sessionId } targeting this Bot. Ready to call directly without lody_help.',
+          inputSchema: BotTriggerToolInputSchema,
+          exemptFromHelp: true,
+        },
+        async (args) => {
+          try {
+            const ctx = getSessionContext();
+            const daemon = getDaemonWorkspace();
+            if (
+              !daemon ||
+              ctx.workspaceId !== daemon.workspaceId ||
+              ctx.machineId !== daemon.machineId
+            ) {
+              throw new Error(`${BOT_TRIGGER_TOOL_NAME} requires the local daemon workspace`);
+            }
+            const sessionId = ctx.sessionId as SessionId;
+            const row = await daemon.manager.repo.getDocMeta(getSessionRoomId(sessionId));
+            const meta = row?.meta as SessionMeta | undefined;
+            if (
+              !row ||
+              !meta ||
+              isLoroRepoDocDeleted(row) ||
+              !isBotSession(meta) ||
+              isBotBackgroundContextSession(meta)
+            ) {
+              throw new Error(
+                `${BOT_TRIGGER_TOOL_NAME} is only available in interactive Bot conversations`
+              );
+            }
+            const triggerService = daemon.botTriggers;
+            if (!triggerService) {
+              throw new Error('Coordinator trigger service unavailable on this daemon');
+            }
 
-          if (args.action === 'list') {
-            const botId = await resolveSessionBotIdFromRepo(
-              daemon.manager.repo,
-              daemon.workspaceId,
-              meta
-            );
-            const statusRes = await triggerService.handleAction(sessionId, { kind: 'status' });
+            if (args.action === 'list') {
+              const botId = await resolveSessionBotIdFromRepo(
+                daemon.manager.repo,
+                daemon.workspaceId,
+                meta
+              );
+              const statusRes = await triggerService.handleAction(sessionId, { kind: 'status' });
+              return jsonTextResult({
+                ok: true,
+                triggers: triggerService.listForSession(sessionId, botId),
+                connectors: statusRes.connectors,
+              });
+            }
+
+            if (args.action === 'pause') {
+              if (!args.triggerId) {
+                throw new Error('triggerId is required for action "pause"');
+              }
+              const res = await triggerService.handleAction(sessionId, {
+                kind: 'toggle',
+                triggerId: args.triggerId,
+                enabled: false,
+              });
+              if (!res.ok) throw new Error(res.error ?? 'Failed to pause trigger');
+              return jsonTextResult({ ok: true, triggerId: args.triggerId, enabled: false });
+            }
+
+            if (!args.title || !args.instruction) {
+              throw new Error('title and instruction are required when proposing a Bot trigger');
+            }
+            let config: ConnectorTriggerConfig;
+            if (args.config) {
+              config = args.config;
+            } else if (args.repoFullName && args.events?.length) {
+              config = {
+                pluginId: 'github',
+                repoFullName: args.repoFullName,
+                events: args.events,
+                ...(args.labels?.length ? { labels: args.labels } : {}),
+                excludeBots: args.excludeBots ?? true,
+                pollIntervalSec: args.pollIntervalSec ?? 60,
+              };
+            } else {
+              throw new Error(
+                'Provide either config ({ pluginId, ... }) or GitHub shorthand (repoFullName and events) when proposing a trigger'
+              );
+            }
+            const triggerId = args.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
+            const recommendedMode = args.policyMode ?? 'summarize_and_notify';
+            const basePayload: BotTriggerUpsertPayload = {
+              triggerId,
+              title: args.title,
+              enabled: true,
+              config,
+              instruction: args.instruction,
+              policy: {
+                mode: 'summarize_and_notify',
+                maxChildrenPerRun: 2,
+              },
+            };
+            const delegatePayload: BotTriggerUpsertPayload = {
+              ...basePayload,
+              policy: {
+                mode: 'auto_delegate',
+                ...(args.allowedRoleIds?.length ? { allowedRoleIds: args.allowedRoleIds } : {}),
+                maxChildrenPerRun: 2,
+              },
+            };
+            const summaryLine = `${formatConnectorTriggerSummary(config)} · ${args.instruction.slice(0, 160)}`;
+            const actions =
+              recommendedMode === 'auto_delegate'
+                ? [
+                    {
+                      id: 'enable_delegate',
+                      label: '启用并允许自动创建子对话',
+                      description: '开启此 GitHub 监测连接器，并允许条件满足时自动拉起子对话处理。',
+                      tone: 'primary' as const,
+                      intent: {
+                        kind: 'client_command' as const,
+                        command: BOT_CLIENT_COMMANDS.triggerEnable,
+                        params: { payload: delegatePayload },
+                      },
+                    },
+                    {
+                      id: 'enable_notify',
+                      label: '仅作为提醒启用（不自动建子对话）',
+                      description: '开启监测但仅发送摘要提醒，每次由你确认是否派发子对话。',
+                      tone: 'default' as const,
+                      intent: {
+                        kind: 'client_command' as const,
+                        command: BOT_CLIENT_COMMANDS.triggerEnable,
+                        params: { payload: basePayload },
+                      },
+                    },
+                  ]
+                : [
+                    {
+                      id: 'enable_notify',
+                      label: '启用连接器（仅总结提醒）',
+                      description: '捕获新动态后在对话中为你总结提醒，默认不自动创建子对话。',
+                      tone: 'primary' as const,
+                      intent: {
+                        kind: 'client_command' as const,
+                        command: BOT_CLIENT_COMMANDS.triggerEnable,
+                        params: { payload: basePayload },
+                      },
+                    },
+                    {
+                      id: 'enable_delegate',
+                      label: '启用并允许自动创建子对话',
+                      description: '除提醒外，允许该连接器在命中时直接创建子对话跟进处理。',
+                      tone: 'default' as const,
+                      intent: {
+                        kind: 'client_command' as const,
+                        command: BOT_CLIENT_COMMANDS.triggerEnable,
+                        params: { payload: delegatePayload },
+                      },
+                    },
+                  ];
+
+            await applyBotTurnOutput({
+              kind: 'message',
+              markdown: args.markdown ?? '',
+              card: {
+                kind: 'decision',
+                title: args.title,
+                summary: summaryLine,
+                actions,
+              },
+            });
+
             return jsonTextResult({
               ok: true,
-              triggers: triggerService.listForSession(sessionId, botId),
-              connectors: statusRes.connectors,
+              proposedTriggerId: triggerId,
+              recommendedMode,
             });
+          } catch (error) {
+            return mcpErrorResult(error);
           }
-
-          if (args.action === 'pause') {
-            if (!args.triggerId) {
-              throw new Error('triggerId is required for action "pause"');
-            }
-            const res = await triggerService.handleAction(sessionId, {
-              kind: 'toggle',
-              triggerId: args.triggerId,
-              enabled: false,
-            });
-            if (!res.ok) throw new Error(res.error ?? 'Failed to pause trigger');
-            return jsonTextResult({ ok: true, triggerId: args.triggerId, enabled: false });
-          }
-
-          if (!args.title || !args.instruction) {
-            throw new Error('title and instruction are required when proposing a Bot trigger');
-          }
-          let config: ConnectorTriggerConfig;
-          if (args.config) {
-            config = args.config;
-          } else if (args.repoFullName && args.events?.length) {
-            config = {
-              pluginId: 'github',
-              repoFullName: args.repoFullName,
-              events: args.events,
-              ...(args.labels?.length ? { labels: args.labels } : {}),
-              excludeBots: args.excludeBots ?? true,
-              pollIntervalSec: args.pollIntervalSec ?? 60,
-            };
-          } else {
-            throw new Error(
-              'Provide either config ({ pluginId, ... }) or GitHub shorthand (repoFullName and events) when proposing a trigger'
-            );
-          }
-          const triggerId = args.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
-          const recommendedMode = args.policyMode ?? 'summarize_and_notify';
-          const basePayload: BotTriggerUpsertPayload = {
-            triggerId,
-            title: args.title,
-            enabled: true,
-            config,
-            instruction: args.instruction,
-            policy: {
-              mode: 'summarize_and_notify',
-              maxChildrenPerRun: 2,
-            },
-          };
-          const delegatePayload: BotTriggerUpsertPayload = {
-            ...basePayload,
-            policy: {
-              mode: 'auto_delegate',
-              ...(args.allowedRoleIds?.length ? { allowedRoleIds: args.allowedRoleIds } : {}),
-              maxChildrenPerRun: 2,
-            },
-          };
-          const summaryLine = `${formatConnectorTriggerSummary(config)} · ${args.instruction.slice(0, 160)}`;
-          const actions =
-            recommendedMode === 'auto_delegate'
-              ? [
-                  {
-                    id: 'enable_delegate',
-                    label: '启用并允许自动创建子对话',
-                    description: '开启此 GitHub 监测连接器，并允许条件满足时自动拉起子对话处理。',
-                    tone: 'primary' as const,
-                    intent: {
-                      kind: 'client_command' as const,
-                      command: BOT_CLIENT_COMMANDS.triggerEnable,
-                      params: { payload: delegatePayload },
-                    },
-                  },
-                  {
-                    id: 'enable_notify',
-                    label: '仅作为提醒启用（不自动建子对话）',
-                    description: '开启监测但仅发送摘要提醒，每次由你确认是否派发子对话。',
-                    tone: 'default' as const,
-                    intent: {
-                      kind: 'client_command' as const,
-                      command: BOT_CLIENT_COMMANDS.triggerEnable,
-                      params: { payload: basePayload },
-                    },
-                  },
-                ]
-              : [
-                  {
-                    id: 'enable_notify',
-                    label: '启用连接器（仅总结提醒）',
-                    description: '捕获新动态后在对话中为你总结提醒，默认不自动创建子对话。',
-                    tone: 'primary' as const,
-                    intent: {
-                      kind: 'client_command' as const,
-                      command: BOT_CLIENT_COMMANDS.triggerEnable,
-                      params: { payload: basePayload },
-                    },
-                  },
-                  {
-                    id: 'enable_delegate',
-                    label: '启用并允许自动创建子对话',
-                    description: '除提醒外，允许该连接器在命中时直接创建子对话跟进处理。',
-                    tone: 'default' as const,
-                    intent: {
-                      kind: 'client_command' as const,
-                      command: BOT_CLIENT_COMMANDS.triggerEnable,
-                      params: { payload: delegatePayload },
-                    },
-                  },
-                ];
-
-          await applyBotTurnOutput({
-            kind: 'message',
-            markdown: args.markdown ?? '',
-            card: {
-              kind: 'decision',
-              title: args.title,
-              summary: summaryLine,
-              actions,
-            },
-          });
-
-          return jsonTextResult({
-            ok: true,
-            proposedTriggerId: triggerId,
-            recommendedMode,
-          });
-        } catch (error) {
-          return mcpErrorResult(error);
         }
-      }
-    );
+      );
+    }
   }
 
   const withMcpWorkspace = async <T>(

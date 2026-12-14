@@ -6006,6 +6006,17 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     return next;
   }
 
+  deleteBotWorkItem(workItemId: string): boolean {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    if (!this.mirror.getState().workItems?.[workItemId]) return false;
+    this.mirror.setState((draft) => {
+      if (draft.workItems) {
+        delete draft.workItems[workItemId];
+      }
+    });
+    return true;
+  }
+
   upsertBotTrigger(triggerId: string, doc: import('@lody/shared').BotTriggerDoc): void {
     if (!this.mirror) throw new Error('SessionDocument not initialized');
     this.mirror.setState((draft) => {

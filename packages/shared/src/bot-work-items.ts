@@ -15,6 +15,8 @@ export const WORK_ITEM_EXTERNAL_REF_URI_MAX_CHARS = 512;
 export const WORK_ITEM_EXTERNAL_REF_LABEL_MAX_CHARS = 120;
 export const WORK_ITEM_MEMBERS_MAX_COUNT = 32;
 export const BOT_WORK_ITEMS_MAX_COUNT = 500;
+/** Max settled (`done`/accepted/archived) trigger-originated WorkItems retained per Bot in Workspace Flock. */
+export const BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT = 40;
 export const BOT_CARD_SNAPSHOT_SESSIONS_MAX_COUNT = 32;
 export const BOT_CARD_SNAPSHOT_TURN_ID_MAX_CHARS = 160;
 
@@ -202,6 +204,34 @@ export function normalizeBotWorkItemsMap(raw: unknown): Record<string, BotWorkIt
     count += 1;
   }
   return out;
+}
+
+/**
+ * Returns IDs of the oldest settled (`stage === 'done'`, accepted, or archived)
+ * `origin === 'trigger'` WorkItems that exceed `maxRetained`, ordered oldest first.
+ *
+ * Active trigger WorkItems (`working`, `blocked`, `review`, `proposed`) and all
+ * chat-originated WorkItems are never returned.
+ */
+export function selectPrunableTriggerWorkItemIds(
+  items: Readonly<Record<string, BotWorkItemDoc>>,
+  maxRetained: number = BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT
+): string[] {
+  const limit = Math.max(0, Math.floor(maxRetained));
+  const settledTriggerItems = Object.values(items).filter(
+    (item) =>
+      item.origin === 'trigger' &&
+      (item.stage === 'done' ||
+        typeof item.acceptedAt === 'number' ||
+        typeof item.archivedAt === 'number')
+  );
+  if (settledTriggerItems.length <= limit) return [];
+  settledTriggerItems.sort(
+    (a, b) =>
+      (a.updatedAt || a.createdAt || 0) - (b.updatedAt || b.createdAt || 0) ||
+      a.id.localeCompare(b.id)
+  );
+  return settledTriggerItems.slice(0, settledTriggerItems.length - limit).map((item) => item.id);
 }
 
 export function normalizeCardSnapshotTurnBySession(

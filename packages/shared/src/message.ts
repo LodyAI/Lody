@@ -1064,6 +1064,8 @@ export type SessionBotTriggersResponse = {
   triggerId?: string;
   matchedCount?: number;
   connectors?: import('./bot-triggers').BotConnectorStatusSummary;
+  /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
+  lastCheckAtByTriggerId?: Record<string, number>;
 };
 
 export type SessionBotDiagnosticsRequest = {

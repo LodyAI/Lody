@@ -1,5 +1,6 @@
 import {
   formatBotWatchdogWakePrompt,
+  isBotBackgroundContextSession,
   isBotSession,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
@@ -226,6 +227,7 @@ export class BotChildWatchdog {
     const coordinators = allMetas.filter(
       (meta) =>
         isBotSession(meta) &&
+        !isBotBackgroundContextSession(meta) &&
         !meta.isArchived &&
         !meta.collaborationStopped &&
         meta.machineId === this.ports.machineId &&

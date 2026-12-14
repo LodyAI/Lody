@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   getServerNow,
   getSessionRoomId,
+  isBotBackgroundContextSession,
   isBotSession,
   isFreshLodyPresenceState,
   isLoroRepoDocDeleted,
@@ -263,12 +264,11 @@ export class BotRuntimeService {
       const ownMetaRow = await this.deps.workspaceDocument.repo
         .getDocMeta(getSessionRoomId(sessionId))
         .catch(() => undefined);
-      const isCoordinator = isBotSession(ownMetaRow?.meta as SessionMeta | undefined);
+      const ownMeta = ownMetaRow?.meta as SessionMeta | undefined;
+      if (isBotBackgroundContextSession(ownMeta)) return undefined;
+      const isCoordinator = isBotSession(ownMeta);
       const sessionDoc = await this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId);
-      const backend = await createSessionBackend(
-        sessionDoc,
-        ownMetaRow?.meta as SessionMeta | undefined
-      );
+      const backend = await createSessionBackend(sessionDoc, ownMeta);
       return await resolveBotPromptReplyHeader({
         history: backend.history,
         workspaceId,
@@ -305,7 +305,9 @@ export class BotRuntimeService {
         .getDocMeta(getSessionRoomId(sessionId))
         .catch(() => undefined);
       const ownMeta = ownMetaRow?.meta as SessionMeta | undefined;
-      if (!isBotSession(ownMeta) || !ownMeta?.userId) return undefined;
+      if (!isBotSession(ownMeta) || isBotBackgroundContextSession(ownMeta) || !ownMeta?.userId) {
+        return undefined;
+      }
       const cursorStore = this.deps.operationCoordinator.getBotCursorStore();
       if (!cursorStore) return undefined;
       const [sessionDoc, aliveSessions, coordinatorBotId] = await Promise.all([
