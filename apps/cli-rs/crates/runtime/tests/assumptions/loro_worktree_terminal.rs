@@ -375,6 +375,7 @@ async fn wait_for_roost_turn_settled(
         loop {
             if let Ok(Some(meta)) = hub.read_session_meta_entry(ws, session_id)
                 && meta.last_handled_user_msg_id.as_deref() == Some(turn_id)
+                && meta.processing_user_msg_id.is_none()
                 && let Ok(entries) = hub.roost_read_raw_entries(ws, session_id)
                 && let Some(turn_entry) = entries
                     .iter()
@@ -399,7 +400,7 @@ async fn wait_for_roost_turn_settled(
                     return status.to_string();
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

@@ -693,6 +693,19 @@ impl SessionActor {
             let late_timer = self.has_pending_late_activity_timer();
             let deadline = self.next_deadline_sleep();
             let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            // Fire already-expired deadlines before entering the biased select! so
+            // rapid control_rx polling (e.g. InspectActiveInvocation) cannot starve
+            // Settling -> Idle or CancelDrainTimedOut transitions.
+            if let Some((dl_ms, is_cancel_drain)) = deadline
+                && now_ms >= dl_ms
+            {
+                self.handle_deadline(dl_ms, is_cancel_drain).await;
+                self.resolve_cancel_waiters_if_idle();
+                if self.state.is_archived() {
+                    break;
+                }
+                continue;
+            }
             let deadline_dur = deadline
                 .map(|(dl, _)| Duration::from_millis(dl.saturating_sub(now_ms)))
                 .unwrap_or(Duration::from_secs(86_400));
@@ -726,17 +739,7 @@ impl SessionActor {
                 }
                 _ = tokio::time::sleep(deadline_dur), if deadline.is_some() => {
                     if let Some((dl_ms, is_cancel_drain)) = deadline {
-                        if is_cancel_drain {
-                            self.cancel_drain_deadline_ms = None;
-                            if let SessionPhase::Running(ref running) = self.state.phase {
-                                let active_gen = running.generation;
-                                self.process_event_loop(KernelEvent::CancelDrainTimedOut { generation: active_gen }).await;
-                            }
-                        } else {
-                            let effective_now = dl_ms.max(self.deps.clock.now_epoch_ms().as_u64());
-                            self.process_event_loop(KernelEvent::AdvanceClock { now_ms: effective_now }).await;
-                        }
-                        self.maybe_claim_from_durable_inbox().await;
+                        self.handle_deadline(dl_ms, is_cancel_drain).await;
                     }
                 }
                 _ = flush_interval.tick(), if dirty => {
@@ -757,6 +760,54 @@ impl SessionActor {
         }
         self.flush_active_turn();
         self.cleanup_resources();
+        if self.state.is_archived() {
+            self.notify_acp_session_archived().await;
+            drop(self.worktree_lease.take());
+            self.control_rx.close();
+            while let Ok(cmd) = self.control_rx.try_recv() {
+                if let ControlCommand::Archive { reply } = cmd {
+                    reply
+                        .send(Ok(()))
+                        .log_trace_opaque("actor.drain_archive_reply_send");
+                }
+            }
+        }
+    }
+
+    async fn handle_deadline(&mut self, dl_ms: u64, is_cancel_drain: bool) {
+        if is_cancel_drain {
+            self.cancel_drain_deadline_ms = None;
+            if let SessionPhase::Running(ref running) = self.state.phase {
+                let active_gen = running.generation;
+                self.process_event_loop(KernelEvent::CancelDrainTimedOut {
+                    generation: active_gen,
+                })
+                .await;
+            }
+        } else {
+            let effective_now = dl_ms.max(self.deps.clock.now_epoch_ms().as_u64());
+            self.process_event_loop(KernelEvent::AdvanceClock {
+                now_ms: effective_now,
+            })
+            .await;
+        }
+        self.maybe_claim_from_durable_inbox().await;
+    }
+
+    async fn notify_acp_session_archived(&mut self) {
+        if let Some((spec, native_sid)) = self.last_acp_archive_target.take() {
+            let deps_for_arch = Arc::clone(&self.deps);
+            if let Some(res) = tokio::task::spawn_blocking(move || {
+                deps_for_arch
+                    .acp
+                    .set_session_archived(&spec, &native_sid, true)
+            })
+            .await
+            .warn_on_err("actor.acp_archive_join")
+            {
+                res.log_debug_if_err("actor.acp_set_session_archived");
+            }
+        }
     }
 
     async fn handle_actor_event(&mut self, actor_ev: ActorEvent) {
@@ -1247,22 +1298,13 @@ impl SessionActor {
                 self.process_event_loop(KernelEvent::ArchiveRequested).await;
                 self.flush_active_turn();
                 self.cleanup_resources();
-                if let Some((spec, native_sid)) = self.last_acp_archive_target.take() {
-                    let deps_for_arch = Arc::clone(&self.deps);
-                    if let Some(res) = tokio::task::spawn_blocking(move || {
-                        deps_for_arch
-                            .acp
-                            .set_session_archived(&spec, &native_sid, true)
-                    })
-                    .await
-                    .warn_on_err("actor.acp_archive_join")
-                    {
-                        res.log_debug_if_err("actor.acp_set_session_archived");
-                    }
-                }
+                self.notify_acp_session_archived().await;
                 // Preserve worktree, ignored files, and session branch across archive (deferred
                 // to grace-window GC like TS); drop only the in-memory lease holder.
                 drop(self.worktree_lease.take());
+                // Close control_rx before replying so `handle.is_closed()` is synchronously
+                // true as soon as `handle.archive().await` returns.
+                self.control_rx.close();
                 reply
                     .send(Ok(()))
                     .log_trace_opaque("actor.archive_reply_send");

@@ -115,7 +115,15 @@ impl DaemonRuntime {
             .write()
             .remove_session(workspace_id, session_id);
         if let Some(handle) = removed {
-            handle.archive().await?;
+            match handle.archive().await {
+                Ok(()) => {}
+                // The actor may already have observed the archive tombstone recorded above
+                // and exited cleanly before receiving ControlCommand::Archive.
+                Err(err)
+                    if err.kind == lody_ports::PortErrorKind::Unavailable
+                        && err.message == "session actor closed" => {}
+                Err(err) => return Err(err),
+            }
         }
         if let Some(runner) = &self.loro_runner {
             runner.archive_session(workspace_id, &session_id.0).await;

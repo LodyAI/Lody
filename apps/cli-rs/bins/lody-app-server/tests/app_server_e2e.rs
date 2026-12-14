@@ -5930,15 +5930,16 @@ async fn lody_daemon_and_app_server_mutually_exclude_same_data_dir() {
     );
 
     // Wait for daemon.json control socket and cleanly shut down the daemon.
-    let mut meta_opt = None;
-    for _ in 0..500 {
-        if let Some(m) = DaemonRunMetadata::read(dir.path()) {
-            meta_opt = Some(m);
-            break;
+    let meta = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(m) = DaemonRunMetadata::read(dir.path()) {
+                return m;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    let meta = meta_opt.expect("daemon run metadata written");
+    })
+    .await
+    .expect("daemon run metadata written");
     let ctrl_sock = std::path::PathBuf::from(&meta.control_socket_path);
     let token = meta.token.clone();
     let (status_code, _resp) = tokio::task::spawn_blocking(move || {

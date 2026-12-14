@@ -951,18 +951,16 @@ async fn l02_actor_steer_applied_persists_assistant_output_to_replacement_turn()
         stop_reason: "end_turn".to_string(),
     });
 
-    let mut settled = false;
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            settled = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        settled,
-        "actor did not settle to idle after steer completion"
-    );
+    })
+    .await
+    .expect("actor did not settle to idle after steer completion");
 
     let turns = history
         .read_session_turns(&ws, &sid)
@@ -1169,12 +1167,16 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
         .expect("cancel");
 
     let handle = runtime.session_handle(&ws, &sid).expect("handle");
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("actor did not settle to idle");
     // Issue an extra CancelSession while Idle before next turn starts.
     runtime
         .execute_async(
@@ -1223,12 +1225,16 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("actor did not settle to idle");
 
     assert!(
         !diff.scopes.lock().expect("scopes").is_empty(),
@@ -1410,12 +1416,16 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("actor did not settle to idle");
 
     // Re-enable persistence and verify next turn IS marked durable.
     history.fail_upsert.store(false, Ordering::SeqCst);
@@ -1610,12 +1620,16 @@ async fn c02_loro_drain_loop_rescan_never_loses_wakeup_and_unwinds_cleanly_on_pa
     // Part A: panic unwind inside drain loop must reset `drain_active` via DrainActiveGuard.
     dp.enqueue_user_turn(&ws.0, sid, "u_c02_panic", "trigger panic");
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    for _ in 0..200 {
-        if acp_state.launch_count.load(Ordering::SeqCst) >= 1 {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if acp_state.launch_count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("acp launch did not start");
     acp_state
         .panic_on_first_launch
         .store(false, Ordering::SeqCst);

@@ -4068,6 +4068,12 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
         fn exit(&self, _span: &lody_telemetry::tracing::span::Id) {}
     }
 
+    // Keep >= 2 live dispatchers registered while this thread-local subscriber is
+    // active so `tracing-core`'s `has_just_one` fast path cannot let a concurrent
+    // test thread (with `NoSubscriber`) register a callsite as `Interest::never()`.
+    let _keep_multi_dispatch = lody_telemetry::tracing::Dispatch::new(
+        lody_telemetry::tracing::subscriber::NoSubscriber::new(),
+    );
     let (ws_a_stopped_tx, mut ws_a_stopped_rx) = tokio::sync::watch::channel(0u32);
     let (bootstrapped_tx, mut bootstrapped_rx) = tokio::sync::watch::channel(0u32);
     let (catalog_refused_tx, mut catalog_refused_rx) = tokio::sync::watch::channel(0u32);

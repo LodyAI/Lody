@@ -133,11 +133,22 @@ async fn run_server_until_exit(
             rpc_shutdown = true;
         }
         fatal = server.wait_fatal() => {
-            fatal_failure = true;
-            state.shutdown.advance_to_stopped();
-            match fatal {
-                Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
-                None => eprintln!("app-server listener task stopped unexpectedly"),
+            if fatal.is_none()
+                && !matches!(
+                    state.shutdown.phase(),
+                    lody_app_server::router::ServerPhase::Serving
+                )
+            {
+                // Listener exited cleanly because an RPC shutdown already moved the
+                // coordinator out of `Serving` before `drive_drain_to_stopped` returned.
+                rpc_shutdown = true;
+            } else {
+                fatal_failure = true;
+                state.shutdown.advance_to_stopped();
+                match fatal {
+                    Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
+                    None => eprintln!("app-server listener task stopped unexpectedly"),
+                }
             }
         }
     }

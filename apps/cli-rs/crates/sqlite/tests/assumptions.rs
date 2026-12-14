@@ -175,8 +175,13 @@ fn storage_lease_prevents_concurrent_owners_and_signals_storage_only_to_yield() 
     });
 
     entered.wait();
+    let yield_deadline = clock.now_monotonic_ms().add_ms(5_000);
     while !storage_only.yield_requested() {
-        thread::yield_now();
+        assert!(
+            clock.now_monotonic_ms() < yield_deadline,
+            "timed out waiting for storage-only lease yield signal"
+        );
+        thread::sleep(Duration::from_millis(5));
     }
     assert!(storage_only.yield_requested());
     drop(storage_only);
