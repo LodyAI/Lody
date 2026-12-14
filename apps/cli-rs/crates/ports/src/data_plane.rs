@@ -1645,6 +1645,11 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Lists loaded or persisted workspace IDs in priority order without creating storage files.
+    fn list_known_workspace_ids(&self) -> Vec<WorkspaceId> {
+        Vec::new()
+    }
+
     fn read_session_meta_fields_map(
         &self,
         _workspace_id: &WorkspaceId,

@@ -2855,3 +2855,335 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
         "workspace_root_unavailable"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_local_session_archive_online_offline_and_cold_start_history_resolve_owning_workspace() {
+    let lody_bin = build_workspace_binary("lody", "lody");
+    let acp_bin = build_workspace_binary("lody-scripted-acp", "lody-scripted-acp");
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let data_dir = sandbox.path().join("d");
+    let home_dir = sandbox.path().join("h");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let restore_out = Command::new(&lody_bin)
+        .args([
+            "machine",
+            "restore-id",
+            "machine-nonlocal-archive",
+            "--json",
+        ])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run machine restore-id");
+    assert!(restore_out.status.success());
+
+    let event_log = sandbox.path().join("acp-events.jsonl");
+    let barrier_dir = sandbox.path().join("hold-barrier");
+    fs::create_dir_all(&barrier_dir).unwrap();
+
+    let spawn_daemon = |data_dir: &Path, home_dir: &Path| {
+        let child = Command::new(&lody_bin)
+            .args(["daemon", "run"])
+            .env("LODY_DATA_DIR", data_dir)
+            .env("HOME", home_dir)
+            .env("LODY_PLATFORM", "local")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lody daemon");
+        let guard = DaemonGuard {
+            child,
+            data_dir: data_dir.to_path_buf(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let meta = loop {
+            if let Some(m) = lody_entry::probe_live_daemon(data_dir) {
+                break m;
+            }
+            assert!(Instant::now() < deadline, "daemon did not become ready");
+            std::thread::yield_now();
+        };
+        (guard, meta)
+    };
+
+    let mut guard_opt;
+    let meta = {
+        let (guard, m) = spawn_daemon(&data_dir, &home_dir);
+        guard_opt = Some(guard);
+        m
+    };
+    let control_sock = Path::new(&meta.control_socket_path);
+    let tok = meta.token.as_deref();
+
+    let ws_live = "ws_nonlocal_live";
+    let sid_live = "sess-nonlocal-live-1";
+    let (create_live_code, create_live_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": ws_live,
+            "sessionId": sid_live,
+            "userTurnId": "turn-live-1",
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": format!("[SCRIPTED:HOLD:{}]", barrier_dir.display()),
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(create_live_code, 200, "{create_live_body}");
+
+    let entered_path = barrier_dir.join("entered");
+    let hold_deadline = Instant::now() + Duration::from_secs(10);
+    while !entered_path.exists() {
+        assert!(
+            Instant::now() < hold_deadline,
+            "scripted ACP did not enter HOLD barrier"
+        );
+        std::thread::yield_now();
+    }
+
+    // Online CLI `lody session archive <sid>` omits workspaceId; it must resolve ws_live,
+    // stop the running actor, and never write to `*` or `local`.
+    let online_arch_out = Command::new(&lody_bin)
+        .args(["session", "archive", sid_live, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run online session archive");
+    assert!(
+        online_arch_out.status.success(),
+        "online archive failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&online_arch_out.stdout),
+        String::from_utf8_lossy(&online_arch_out.stderr)
+    );
+
+    let (inv_code, inv_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "session/get-active-invocation-context",
+            "machineId": "machine-nonlocal-archive",
+            "workspaceId": ws_live,
+            "params": { "sessionId": sid_live }
+        })),
+    )
+    .unwrap();
+    assert_eq!(inv_code, 200, "{inv_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&inv_body).unwrap()["result"]["active"],
+        false,
+        "archived actor must no longer be active: {inv_body}"
+    );
+
+    let (revive_live_code, revive_live_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/chat",
+            "workspaceId": ws_live,
+            "sessionId": sid_live,
+            "userTurnId": "turn-live-revive",
+            "acpSessionConfig": { "prompt": "must fail" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(revive_live_code, 409, "{revive_live_body}");
+
+    let online_missing_out = Command::new(&lody_bin)
+        .args(["session", "archive", "sess-does-not-exist", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run online missing archive");
+    assert!(
+        !online_missing_out.status.success(),
+        "archiving unknown session must fail, got stdout={}",
+        String::from_utf8_lossy(&online_missing_out.stdout)
+    );
+
+    // Create a completed session in a second non-local workspace for cold-start offline checks.
+    let ws_cold = "ws_nonlocal_cold";
+    let sid_cold = "sess-nonlocal-cold-1";
+    let (create_cold_code, create_cold_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/session-control",
+        tok,
+        Some(&json!({
+            "type": "session/create",
+            "workspaceId": ws_cold,
+            "sessionId": sid_cold,
+            "userTurnId": "turn-cold-1",
+            "acpSessionConfig": {
+                "cliType": "custom",
+                "customAcp": {
+                    "command": acp_bin,
+                    "args": [&event_log],
+                },
+                "prompt": "[SCRIPTED:REPLY:cold-nonlocal-answer]"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(create_cold_code, 200, "{create_cold_body}");
+
+    let cold_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (h_code, h_body) = send_unix_http(
+            control_sock,
+            "POST",
+            "/session-control",
+            tok,
+            Some(&json!({
+                "type": "session/history",
+                "sessionId": sid_cold,
+            })),
+        )
+        .unwrap();
+        let handled = h_code == 200
+            && serde_json::from_str::<Value>(&h_body)
+                .ok()
+                .and_then(|v| {
+                    v["responses"][0]["items"].as_array().map(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["id"] == "turn-cold-1" && item["status"] == "handled")
+                    })
+                })
+                .unwrap_or(false);
+        if handled {
+            break;
+        }
+        assert!(
+            Instant::now() < cold_deadline,
+            "cold session turn did not settle"
+        );
+        std::thread::yield_now();
+    }
+
+    // Stop daemon cleanly before running cold-start one-shot CLI processes.
+    let _ = send_unix_http(
+        control_sock,
+        "POST",
+        "/daemon-shutdown",
+        tok,
+        Some(&json!({})),
+    );
+    if let Some(mut g) = guard_opt.take() {
+        let _ = g.child.wait();
+    }
+    let stop_deadline = Instant::now() + Duration::from_secs(10);
+    while lody_entry::probe_live_daemon(&data_dir).is_some() {
+        assert!(Instant::now() < stop_deadline, "daemon did not stop");
+        std::thread::yield_now();
+    }
+
+    let ns_dir = data_dir.join("loro").join("namespaces");
+    assert!(
+        !ns_dir.join("ns_2a.sqlite3").exists(),
+        "wildcard '*' namespace DB must never be created"
+    );
+    assert!(
+        !ns_dir.join("ns_6c6f63616c.sqlite3").exists(),
+        "local namespace DB must not be created for non-local sessions"
+    );
+
+    // Cold-start offline history query must discover ws_cold on disk and return real turns.
+    let offline_hist_out = Command::new(&lody_bin)
+        .args(["session", "history", sid_cold, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run cold-start session history");
+    assert!(
+        offline_hist_out.status.success(),
+        "cold-start history failed: stderr={}",
+        String::from_utf8_lossy(&offline_hist_out.stderr)
+    );
+    let hist_json: Value =
+        serde_json::from_slice(&offline_hist_out.stdout).expect("parse cold-start history json");
+    assert_eq!(hist_json["sessionId"], sid_cold);
+    let hist_items = hist_json["items"].as_array().expect("history items array");
+    assert!(
+        !hist_items.is_empty(),
+        "cold-start offline history for non-local workspace must not be empty: {hist_json}"
+    );
+    assert!(
+        hist_items.iter().any(|item| item["id"] == "turn-cold-1"),
+        "cold-start history missing turn-cold-1: {hist_json}"
+    );
+
+    // Offline archive without workspaceId must resolve ws_cold and reject unknown sessions.
+    let offline_arch_out = Command::new(&lody_bin)
+        .args(["session", "archive", sid_cold, "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run offline session archive");
+    assert!(
+        offline_arch_out.status.success(),
+        "offline archive failed: stderr={}",
+        String::from_utf8_lossy(&offline_arch_out.stderr)
+    );
+
+    let offline_missing_out = Command::new(&lody_bin)
+        .args(["session", "archive", "sess-missing-offline", "--json"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", &home_dir)
+        .env("LODY_PLATFORM", "local")
+        .output()
+        .expect("run offline missing archive");
+    assert!(
+        !offline_missing_out.status.success(),
+        "offline archive for missing session must fail"
+    );
+
+    assert!(
+        !ns_dir.join("ns_2a.sqlite3").exists(),
+        "offline archive must never create '*' namespace DB"
+    );
+    assert!(
+        !ns_dir.join("ns_6c6f63616c.sqlite3").exists(),
+        "offline archive must never create 'local' namespace DB"
+    );
+
+    // Restart daemon and verify ws_cold/sid_cold rejects new chat as archived.
+    let (_guard2, meta2) = spawn_daemon(&data_dir, &home_dir);
+    let (revive_cold_code, revive_cold_body) = send_unix_http(
+        Path::new(&meta2.control_socket_path),
+        "POST",
+        "/session-control",
+        meta2.token.as_deref(),
+        Some(&json!({
+            "type": "session/chat",
+            "workspaceId": ws_cold,
+            "sessionId": sid_cold,
+            "userTurnId": "turn-cold-revive",
+            "acpSessionConfig": { "prompt": "must fail after offline archive" }
+        })),
+    )
+    .unwrap();
+    assert_eq!(revive_cold_code, 409, "{revive_cold_body}");
+}
