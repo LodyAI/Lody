@@ -173,6 +173,12 @@ later ordinary session navigation cannot revive the fullscreen boot overlay. `Bo
 hints destination geometry before navigation completes. Login's `BrowserRedirect`
 uses BootShell during asynchronous handoff; Electron completion uses the boot variant.
 
+The router's optional `StartupAssets` lets a host recover required imports
+during the first workspace open. The runtime provider reports only an import
+rejection when the module is consumed. Layout code reports from a committed
+consumer. Each owner cancels its request on retirement. The first ready layout
+closes recovery for that document. BootShell still owns only presentation.
+
 Presentation proceeds from static shell through React gates, redirect hints and
 `PreloadedMainLayout`'s lazy fallback to the actual card. Content readiness keeps
 its existing `LoadingPlaceholder`, using the same mark. No workspace UI or provider

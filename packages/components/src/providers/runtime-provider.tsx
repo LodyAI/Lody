@@ -238,6 +238,8 @@ const resolveRuntimeEagerSyncSurface = (): EagerSyncSurface => {
 const deferredDocMetaSubscriptionAtom = atom(undefined);
 
 export function RuntimeProvider({ children }: { children: ReactNode }) {
+  const router = useRouter({ warn: false });
+  const startup = router?.options?.context?.startupAssets;
   const platform = usePlatform();
   const [keyUpdateWorkspace, setKeyUpdateWorkspace] = useState<string | null>(null);
   const [keyReceptionWait, setKeyReceptionWait] = useState<RuntimeKeyReceptionWait | null>(null);
@@ -1402,6 +1404,9 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
               nativeLeasePreallocated = true;
             }
             runtimeModulePromise = import('./create-workspace-runtime');
+            // Observe an early rejection while opening the workspace. Only
+            // consuming the module below makes it a required import.
+            void runtimeModulePromise.catch(() => {});
             const status = await native.open(
               effectiveWorkspaceId,
               undefined,
@@ -1537,8 +1542,15 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         // module is statically reachable from the root route, so the workspace
         // runtime stack loads only once a workspace runtime is actually needed.
         markTodayWindowBoot('runtime-start');
-        const { createWorkspaceRuntime } = await (runtimeModulePromise ??
-          import('./create-workspace-runtime'));
+        let runtimeModule: typeof import('./create-workspace-runtime');
+        try {
+          runtimeModule = await (runtimeModulePromise ?? import('./create-workspace-runtime'));
+        } catch (error) {
+          if (!disposed && !retired && startup)
+            await startup.recover(error, initializationAbort.signal);
+          throw error;
+        }
+        const { createWorkspaceRuntime } = runtimeModule;
         markTodayWindowBoot('runtime-module');
         workspaceRuntime = await createWorkspaceRuntime({
           content: encryptedAccess?.content ?? { mode: 'plaintext' },
@@ -1704,6 +1716,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
     setRuntimeInitializing,
     setRuntime,
     setRuntimeInitFailure,
+    startup,
     setPresenceStates,
     setPresenceSyncState,
     store,
@@ -1755,7 +1768,6 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   }, [setBrowserOnline]);
 
   const { t } = useTranslation();
-  const router = useRouter({ warn: false });
   const [checkingKey, setCheckingKey] = useState(false);
   const [keyCheckError, setKeyCheckError] = useState(false);
   const keyCheckGenerationRef = useRef(0);
