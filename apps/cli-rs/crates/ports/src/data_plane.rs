@@ -319,6 +319,11 @@ pub trait EnginePort: Send + Sync {
 
 pub trait HistoryPort: Send + Sync {
     fn backend_name(&self) -> &'static str;
+    /// Returns `false` only when this port is an explicitly unwired/no-op
+    /// placeholder rather than a real durable history backend.
+    fn is_wired(&self) -> bool {
+        self.backend_name() != "noop"
+    }
     fn is_user_turn_durable(
         &self,
         workspace_id: &WorkspaceId,

@@ -105,6 +105,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
+pub use session_history_sink::UnsavedTurnSummary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
