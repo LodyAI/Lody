@@ -2,6 +2,7 @@ mod manifest;
 mod zip;
 
 use chrono::DateTime;
+use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
     BUNDLE_META_ROOM_ID, ClockPort, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
     WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef, WorkspaceBundleExportSummary,
@@ -74,16 +75,6 @@ fn effective_actor_user_id(actor_user_id: &str) -> &str {
     } else {
         trimmed
     }
-}
-
-fn is_safe_blob_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 200
-        && value != "."
-        && value != ".."
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn read_local_session_blob(
@@ -329,7 +320,10 @@ fn bundle_has_restorable_blobs(
             let (Some(sid), Some(fid), None) = (parts.next(), parts.next(), parts.next()) else {
                 continue;
             };
-            if is_safe_blob_id(sid) && is_safe_blob_id(fid) && imported_session_ids.contains(sid) {
+            if is_safe_session_file_segment(sid)
+                && is_safe_session_file_segment(fid)
+                && imported_session_ids.contains(sid)
+            {
                 return true;
             }
         }
@@ -343,7 +337,7 @@ fn restore_session_file_blobs(
     target_workspace_id: &str,
     imported_session_ids: &BTreeSet<String>,
 ) -> PortResult<()> {
-    if !is_safe_blob_id(target_workspace_id) {
+    if !is_safe_session_file_segment(target_workspace_id) {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
             "invalid workspaceId for blob restore",
@@ -360,7 +354,9 @@ fn restore_session_file_blobs(
             let (Some(sid), Some(fid), None) = (parts.next(), parts.next(), parts.next()) else {
                 continue;
             };
-            if !is_safe_blob_id(sid) || !is_safe_blob_id(fid) || !imported_session_ids.contains(sid)
+            if !is_safe_session_file_segment(sid)
+                || !is_safe_session_file_segment(fid)
+                || !imported_session_ids.contains(sid)
             {
                 continue;
             }
