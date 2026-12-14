@@ -7,6 +7,8 @@ mod cloud_monitor;
 pub mod control_backend;
 pub mod convex_client;
 pub mod e2ee_backend;
+pub mod e2ee_machine_backend;
+pub mod e2ee_mount_fsm;
 pub mod loro_streams;
 pub mod roost_transport;
 pub mod sync_fsm;
@@ -20,7 +22,19 @@ pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
     discover_server_profile_blocking,
 };
+pub use convex_client::{
+    CloudCatalogDiscovery, E2eeDowngradeConflict, RemoteCatalogE2eeWorkspace,
+    discover_cloud_catalog_with_e2ee_blocking,
+};
 pub use e2ee_backend::{ConvexE2eeBackend, ConvexE2eeBackendConfig, DeviceCredentialResolver};
+pub use e2ee_machine_backend::{
+    E2eeContentTokenReply, E2eeDeviceAccessArgs, E2eeMachineBackend, E2eeMachineBackendConfig,
+    E2eeWorkspaceEntitlementReply, EncryptedAttachmentUploadReceipt, MachineSharingCommitReply,
+    MachineSharingCommitRequest, MachineSharingReadResult, MachineSharingVersionHint,
+};
+pub use e2ee_mount_fsm::{
+    E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,
+};
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{
     clear_server_profile, load_server_bearer_token, load_server_profile, save_server_profile,
