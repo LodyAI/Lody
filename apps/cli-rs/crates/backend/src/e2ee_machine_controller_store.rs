@@ -444,6 +444,59 @@ impl FileE2eeStore {
         }
     }
 
+    pub(super) fn load_sync(
+        &self,
+        scope: &CustodyScope,
+    ) -> Result<Option<GroupLocalState>, StoreError> {
+        let _guard = self.io_lock.lock();
+        let Some(parsed) = self.read_file_checked(scope)? else {
+            return Ok(None);
+        };
+        let custody_blob = if parsed.custody_hex.is_empty() {
+            Vec::new()
+        } else {
+            from_hex(&parsed.custody_hex)
+                .map_err(|e| StoreError::Corrupt(format!("custody hex: {e}")))?
+        };
+        let ledger_checkpoint_cbor = if parsed.ledger_checkpoint_hex.is_empty() {
+            Vec::new()
+        } else {
+            from_hex(&parsed.ledger_checkpoint_hex)
+                .map_err(|e| StoreError::Corrupt(format!("checkpoint hex: {e}")))?
+        };
+        Ok(Some(GroupLocalState {
+            rev: parsed.rev,
+            upgrade_required: parsed.upgrade_required,
+            custody_blob,
+            ledger_checkpoint_cbor,
+            member_id: parsed.member_id,
+            safety_flags: parsed.safety_flags.into_flags()?,
+        }))
+    }
+
+    pub(super) fn has_valid_state_file_sync(&self) -> Result<bool, StoreError> {
+        let _guard = self.io_lock.lock();
+        let meta = match fs::symlink_metadata(&self.state_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(StoreError::Storage(err.to_string())),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(StoreError::Corrupt(
+                "refusing symlink or non-regular runtime-state.json".into(),
+            ));
+        }
+        let raw = fs::read(&self.state_path).map_err(|e| StoreError::Storage(e.to_string()))?;
+        let parsed: PersistedStoreFile = serde_json::from_slice(&raw)
+            .map_err(|e| StoreError::Corrupt(format!("decode runtime-state: {e}")))?;
+        if parsed.custody_hex.is_empty() || parsed.ledger_checkpoint_hex.is_empty() {
+            return Err(StoreError::Corrupt(
+                "persisted runtime-state missing custody or checkpoint".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     fn read_file_checked(
         &self,
         scope: &CustodyScope,
@@ -474,30 +527,7 @@ impl FileE2eeStore {
 #[async_trait]
 impl E2eeStore for FileE2eeStore {
     async fn load(&self, scope: &CustodyScope) -> Result<Option<GroupLocalState>, StoreError> {
-        let _guard = self.io_lock.lock();
-        let Some(parsed) = self.read_file_checked(scope)? else {
-            return Ok(None);
-        };
-        let custody_blob = if parsed.custody_hex.is_empty() {
-            Vec::new()
-        } else {
-            from_hex(&parsed.custody_hex)
-                .map_err(|e| StoreError::Corrupt(format!("custody hex: {e}")))?
-        };
-        let ledger_checkpoint_cbor = if parsed.ledger_checkpoint_hex.is_empty() {
-            Vec::new()
-        } else {
-            from_hex(&parsed.ledger_checkpoint_hex)
-                .map_err(|e| StoreError::Corrupt(format!("checkpoint hex: {e}")))?
-        };
-        Ok(Some(GroupLocalState {
-            rev: parsed.rev,
-            upgrade_required: parsed.upgrade_required,
-            custody_blob,
-            ledger_checkpoint_cbor,
-            member_id: parsed.member_id,
-            safety_flags: parsed.safety_flags.into_flags()?,
-        }))
+        self.load_sync(scope)
     }
 
     async fn save_atomic(

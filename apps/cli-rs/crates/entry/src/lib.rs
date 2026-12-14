@@ -279,11 +279,21 @@ pub enum OneShotAction {
 }
 
 pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
+    parse_cli_args_with_offer_env(args, || match lody_env::HostEnv::from_process() {
+        Ok(env) => env.e2ee_offer_env,
+        Err(_) => None,
+    })
+}
+
+fn parse_cli_args_with_offer_env(
+    args: &[String],
+    fallback_offer: impl FnOnce() -> Option<String>,
+) -> PortResult<DispatchPlan> {
     let mut full = Vec::with_capacity(args.len() + 1);
     full.push("lody".to_string());
     full.extend(args.iter().cloned());
 
-    let parsed = match CliRoot::try_parse_from(full) {
+    let parsed = match CliRoot::try_parse_from(&full) {
         Ok(parsed) => parsed,
         Err(err) => {
             if err.kind() == clap::error::ErrorKind::DisplayHelp {
@@ -306,14 +316,24 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
             let has_offer = args
                 .iter()
                 .any(|arg| arg == "--offer" || arg.starts_with("--offer="));
-            if is_pair || has_offer {
+            if is_pair
+                && !has_offer
+                && err.kind() == clap::error::ErrorKind::MissingRequiredArgument
+                && let Some(env_offer) = fallback_offer()
+                && !env_offer.trim().is_empty()
+            {
+                let mut with_offer = full;
+                with_offer.push(format!("--offer={env_offer}"));
+                CliRoot::try_parse_from(&with_offer).map_err(|_| pair_cli::invalid_offer_input())?
+            } else if is_pair || has_offer {
                 return Err(pair_cli::invalid_offer_input());
+            } else {
+                return Err(PortError::from_source(
+                    PortErrorKind::InvalidInput,
+                    err.to_string(),
+                    err,
+                ));
             }
-            return Err(PortError::from_source(
-                PortErrorKind::InvalidInput,
-                err.to_string(),
-                err,
-            ));
         }
     };
     if parsed.version {
@@ -1273,5 +1293,35 @@ mod child_env_blocklist_tests {
         ]))
         .unwrap_err();
         assert_eq!(bad_mcp.kind, PortErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn parse_cli_args_falls_back_to_host_env_offer_when_flag_omitted() {
+        use super::{parse_cli_args, parse_cli_args_with_offer_env};
+        use lody_app::PortErrorKind;
+        let to_vec = |slice: &[&str]| slice.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let explicit = parse_cli_args(&to_vec(&["pair", "--offer", "env-offer-token"]))
+            .expect("explicit pair parses");
+        let explicit_json =
+            parse_cli_args(&to_vec(&["pair", "--offer", "env-offer-token", "--json"]))
+                .expect("explicit pair json parses");
+
+        let plan_pair = parse_cli_args_with_offer_env(&to_vec(&["pair"]), || {
+            Some("env-offer-token".to_string())
+        })
+        .expect("pair with fallback env offer should succeed");
+        assert_eq!(plan_pair, explicit);
+
+        let plan_machine_pair =
+            parse_cli_args_with_offer_env(&to_vec(&["machine", "pair", "--json"]), || {
+                Some("env-offer-token".to_string())
+            })
+            .expect("machine pair with fallback env offer should succeed");
+        assert_eq!(plan_machine_pair, explicit_json);
+
+        let err = parse_cli_args_with_offer_env(&to_vec(&["pair"]), || None)
+            .expect_err("missing offer without env fallback must fail");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
     }
 }

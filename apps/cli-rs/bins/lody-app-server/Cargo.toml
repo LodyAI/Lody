@@ -13,6 +13,7 @@ path = "src/main.rs"
 [features]
 default = []
 connected = ["dep:lody-backend"]
+dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody"]
 
 [dependencies]
 async-trait.workspace = true

@@ -219,6 +219,7 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
     let online = probe.reachable || daemon_meta_live.is_some();
     let status = if online { "online" } else { "offline" };
     let workspaces = summarize_workspaces(data_dir, probe.snapshot.as_ref(), online, &logs);
+    let e2ee = summarize_e2ee(data_dir, probe.snapshot.as_ref());
 
     json!({
         "status": status,
@@ -245,8 +246,43 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
         "snapshotHint": probe.snapshot_hint,
         "snapshot": probe.snapshot,
         "workspaces": workspaces,
+        "e2ee": e2ee,
         "logs": logs,
         "syncLogs": sync_logs,
+    })
+}
+
+fn summarize_e2ee(data_dir: &Path, snapshot: Option<&Value>) -> Value {
+    if let Some(e2ee) = snapshot.and_then(|s| s.pointer("/state/e2ee"))
+        && e2ee.is_object()
+    {
+        return e2ee.clone();
+    }
+    let mut pending_wipes = Vec::new();
+    let e2ee_dir = data_dir.join("e2ee");
+    if let Ok(accounts) = std::fs::read_dir(&e2ee_dir) {
+        for acc in accounts.flatten() {
+            let acc_path = acc.path();
+            if !acc_path.is_dir() {
+                continue;
+            }
+            if let Ok(wss) = std::fs::read_dir(&acc_path) {
+                for ws in wss.flatten() {
+                    if ws.path().join("pending_wipe.json").is_file()
+                        && let Some(name) = ws.file_name().to_str()
+                    {
+                        pending_wipes.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    pending_wipes.sort();
+    json!({
+        "enabled": false,
+        "workspaces": [],
+        "downgradeConflicts": [],
+        "pendingWipes": pending_wipes,
     })
 }
 
@@ -1108,6 +1144,27 @@ fn print_human_report(report: &Value) {
         println!(
             "Runtime: version={version}, pid={pid}, uptimeMs={uptime_ms}, activeHostEpoch={epoch}, agentSubsystemEnabled={agent_enabled}, activeAgentTurns={turns}"
         );
+        if let Some(e2ee) = report.get("e2ee") {
+            let enabled = e2ee
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ws_count = e2ee
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let conflicts = e2ee
+                .get("downgradeConflicts")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let pending_wipes = e2ee
+                .get("pendingWipes")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            println!(
+                "E2EE: enabled={enabled}, workspaces={ws_count}, downgradeConflicts={conflicts}, pendingWipes={pending_wipes}"
+            );
+        }
         if let Some(conns) = snap.get("activeConnections").and_then(Value::as_array) {
             println!("Active connections ({}):", conns.len());
             for conn in conns {

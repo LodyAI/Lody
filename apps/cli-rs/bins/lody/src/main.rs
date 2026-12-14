@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-mod doctor;
+use lody::doctor;
+#[cfg(feature = "connected")]
+use lody::e2ee_wiring;
 
 use lody_app::ApplicationService;
 use lody_entry::{
@@ -123,6 +125,17 @@ fn resolve_connected_composition(
 }
 
 #[cfg(feature = "connected")]
+fn resolve_backend_with_bridge(
+    host_env: &HostEnv,
+    clock: &Arc<dyn ClockPort>,
+) -> PortResult<(
+    ResolvedBackendComposition,
+    Option<Arc<lody_backend::CloudSyncBridge>>,
+)> {
+    resolve_connected_composition(host_env, clock)
+}
+
+#[cfg(all(feature = "connected", test))]
 fn resolve_backend_composition(
     host_env: &HostEnv,
     clock: &Arc<dyn ClockPort>,
@@ -162,6 +175,54 @@ fn build_identity_store(
     )
 }
 
+#[cfg(feature = "connected")]
+#[allow(clippy::too_many_arguments)]
+fn compose_runtime_connected(
+    host_env: &HostEnv,
+    effective_data_dir: PathBuf,
+    has_isolated_backend_profile: bool,
+    backend: Option<Arc<dyn BackendPort>>,
+    lease_mode: StorageLeaseMode,
+    clock: Arc<dyn ClockPort>,
+    ids: Arc<dyn IdGeneratorPort>,
+) -> PortResult<(
+    DaemonRuntime,
+    Arc<lody_engine::LoroEngineHub>,
+    e2ee_wiring::WiredE2eeBundle,
+)> {
+    let machine_id = build_identity_store(
+        host_env,
+        &effective_data_dir,
+        has_isolated_backend_profile,
+        Arc::clone(&clock),
+    )
+    .get_or_create_machine_id()?;
+    let bundle = e2ee_wiring::WiredE2eeBundle::prepare(
+        host_env,
+        &effective_data_dir,
+        machine_id.0,
+        Arc::clone(&clock),
+    )?;
+    let mut cfg = DaemonHostConfig::new(effective_data_dir, clock, ids);
+    cfg.has_isolated_backend_profile = has_isolated_backend_profile;
+    cfg.host_env = Some(host_env.clone());
+    cfg.backend = backend;
+    cfg.storage_lease_mode = lease_mode;
+    cfg.enable_mcp_stdio_mount = true;
+    cfg.launch_mode = Some("daemon".to_string());
+
+    let host = lody_entry::open_standard_daemon_host!(
+        config: cfg,
+        in_memory_hub: None,
+        sorbet_control: None,
+        e2ee_trust: Some(Arc::clone(&bundle.trust)),
+        e2ee_remote_control_enabled: true,
+    )?;
+    let (_machine_id, runtime, _service, engine_hub) = host.into_parts();
+    Ok(((*runtime).clone(), engine_hub, bundle))
+}
+
+#[cfg(any(not(feature = "connected"), test))]
 fn compose_runtime(
     host_env: &HostEnv,
     effective_data_dir: PathBuf,
@@ -238,6 +299,38 @@ fn main() -> ExitCode {
     };
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+    #[cfg(feature = "connected")]
+    let (
+        ResolvedBackendComposition {
+            effective_data_dir,
+            has_isolated_backend_profile,
+            backend,
+            remote_sync,
+        },
+        cloud_bridge,
+    ) = if matches!(
+        plan,
+        Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
+    ) {
+        (
+            ResolvedBackendComposition {
+                effective_data_dir: host_env.data_dir.clone(),
+                has_isolated_backend_profile: false,
+                backend: None,
+                remote_sync: None,
+            },
+            None,
+        )
+    } else {
+        match resolve_backend_with_bridge(&host_env, &clock) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                eprintln!("{err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    #[cfg(not(feature = "connected"))]
     let ResolvedBackendComposition {
         effective_data_dir,
         has_isolated_backend_profile,
@@ -477,6 +570,20 @@ fn main() -> ExitCode {
                 }
             };
             let exit_res = tokio_rt.block_on(async {
+                #[cfg(feature = "connected")]
+                let (runtime, engine_hub, e2ee_bundle) = match compose_runtime_connected(
+                    &host_env,
+                    effective_data_dir.clone(),
+                    has_isolated_backend_profile,
+                    backend,
+                    StorageLeaseMode::OnlineHost,
+                    Arc::clone(&clock),
+                    Arc::clone(&ids),
+                ) {
+                    Ok((rt, hub, bundle)) => (Arc::new(rt), hub, bundle),
+                    Err(err) => return Err(err.to_string()),
+                };
+                #[cfg(not(feature = "connected"))]
                 let (runtime, engine_hub) = match compose_runtime(
                     &host_env,
                     effective_data_dir.clone(),
@@ -488,6 +595,24 @@ fn main() -> ExitCode {
                 ) {
                     Ok((rt, hub)) => (Arc::new(rt), hub),
                     Err(err) => return Err(err.to_string()),
+                };
+                #[cfg(feature = "connected")]
+                if let Err(err) = e2ee_bundle
+                    .bind_and_restore(&runtime, Arc::clone(&engine_hub), cloud_bridge.as_ref())
+                    .await
+                {
+                    return Err(format!("failed to initialize e2ee daemon wiring: {err}"));
+                }
+                #[cfg(feature = "connected")]
+                let daemon_shutdown = tokio_util::sync::CancellationToken::new();
+                #[cfg(feature = "connected")]
+                let rpc_supervisor = match e2ee_bundle.start_streams_rpc_supervisor(
+                    Arc::clone(&runtime),
+                    lody_backend::E2eeRpcLiveMode::Sse,
+                    daemon_shutdown.child_token(),
+                ) {
+                    Ok(handle) => handle,
+                    Err(err) => return Err(format!("failed to start e2ee streams rpc: {err}")),
                 };
                 let data_plane: Arc<dyn DataPlaneSyncPort> =
                     Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>;
@@ -504,7 +629,11 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
-                let serve_res = serve_local_daemon_with_options(
+                #[cfg(feature = "connected")]
+                let external_shutdown = Some(daemon_shutdown.clone());
+                #[cfg(not(feature = "connected"))]
+                let external_shutdown = None;
+                let serve_res = Box::pin(serve_local_daemon_with_options(
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
@@ -515,11 +644,22 @@ fn main() -> ExitCode {
                     remote_sync,
                     LocalDaemonOptions {
                         exit_on_stdin_eof,
+                        external_shutdown,
                         ..LocalDaemonOptions::default()
                     },
-                )
+                ))
                 .await
                 .map_err(|err| err.to_string());
+                #[cfg(feature = "connected")]
+                {
+                    daemon_shutdown.cancel();
+                    if let Err(err) = rpc_supervisor.await {
+                        lody_telemetry::tracing::debug!(
+                            error = %err,
+                            "e2ee streams rpc supervisor join failed"
+                        );
+                    }
+                }
                 runtime.shutdown().await;
                 if let Err(err) = engine_hub.suspend_storage().await {
                     lody_telemetry::tracing::warn!(
@@ -615,7 +755,8 @@ fn main() -> ExitCode {
                     }
                 };
             }
-            let runtime = match compose_runtime(
+            #[cfg(feature = "connected")]
+            let compose_res = compose_runtime_connected(
                 &host_env,
                 effective_data_dir.clone(),
                 has_isolated_backend_profile,
@@ -623,8 +764,24 @@ fn main() -> ExitCode {
                 StorageLeaseMode::StorageOnly,
                 Arc::clone(&clock),
                 Arc::clone(&ids),
-            ) {
-                Ok((rt, _)) => rt,
+            )
+            .and_then(|(rt, hub, bundle)| {
+                bundle.bind_and_restore_sync(&rt, hub, cloud_bridge.as_ref())?;
+                Ok(rt)
+            });
+            #[cfg(not(feature = "connected"))]
+            let compose_res = compose_runtime(
+                &host_env,
+                effective_data_dir.clone(),
+                has_isolated_backend_profile,
+                backend,
+                StorageLeaseMode::StorageOnly,
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+            )
+            .map(|(rt, _)| rt);
+            let runtime = match compose_res {
+                Ok(rt) => rt,
                 Err(err) if err.kind == PortErrorKind::Conflict => {
                     if let Some(live_result) =
                         try_execute_via_live_daemon(&effective_data_dir, &action)

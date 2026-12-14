@@ -10,14 +10,24 @@ license.workspace = true
 name = "lody"
 path = "src/main.rs"
 
+[lib]
+name = "lody"
+path = "src/lib.rs"
+
 [features]
 default = []
 connected = ["dep:lody-backend", "dep:serde_json"]
+dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody"]
 
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-backend = { workspace = true, optional = true }
+lody-core.workspace = true
 lody-engine.workspace = true
 lody-entry.workspace = true
 lody-env.workspace = true
@@ -29,12 +39,22 @@ lody-sqlite.workspace = true
 lody-telemetry.workspace = true
 lody-win-pipe-acl.workspace = true
 lody-worktree.workspace = true
+loro-e2ee.workspace = true
+loro-e2ee-core.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, optional = true }
+sha2.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
