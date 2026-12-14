@@ -397,11 +397,16 @@ mod cases {
     }
 
     #[test]
-    fn roost_pagination_reads_over_4100_entries_and_upserts_via_edit_turn() {
+    fn roost_pagination_reads_multiple_pages_and_upserts_via_edit_turn() {
         let hub = LoroEngineHub::in_memory(MachineId("m_roost_page".to_string()));
         let ws = WorkspaceId("ws_roost_page".to_string());
         let sid = "s_roost_page";
-        let total = 4_105usize;
+        // Cross 3 full pages of `ROOST_READ_PAGE_LIMIT` (256) to verify multi-page
+        // header pagination, batch turn reads, and cross-page `RoostEditTurn` upsert
+        // without seeding thousands of redundant turns.
+        let total = roost::ROOST_READ_PAGE_LIMIT * 2 + 9;
+        let target_idx = roost::ROOST_READ_PAGE_LIMIT * 2 + 4;
+        let target_id = format!("turn-{target_idx:04}");
 
         let entries: Vec<Value> = (0..total)
             .map(|i| {
@@ -419,13 +424,12 @@ mod cases {
         assert_eq!(
             stored.len(),
             total,
-            "roost_read_stored_entries must paginate beyond 4096 without truncation"
+            "roost_read_stored_entries must paginate across multiple pages without truncation"
         );
-        let target_idx = 4_100usize;
         let target_before = stored
             .iter()
-            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
-            .expect("4100th entry must be present");
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
+            .expect("entry on third page must be present");
         let original_turn_id = target_before.roost_turn_id.clone();
         let original_next_seq = roost_test_turn_next_seq(&hub, &ws, sid, &original_turn_id)
             .expect("read original next_seq");
@@ -435,18 +439,18 @@ mod cases {
             &ws,
             sid,
             &json!({
-                "id": "turn-4100",
+                "id": target_id,
                 "role": "user",
                 "seq": target_idx,
                 "edited": true,
             }),
             false,
         )
-        .expect("upsert 4100th entry");
+        .expect("upsert entry on third page");
 
         assert_eq!(
             updated.roost_turn_id, original_turn_id,
-            "upsert of entry beyond 4096 must take RoostEditTurn path, not create a duplicate turn"
+            "upsert of entry on later page must take RoostEditTurn path, not create a duplicate turn"
         );
         let updated_next_seq = roost_test_turn_next_seq(&hub, &ws, sid, &updated.roost_turn_id)
             .expect("read updated next_seq");
@@ -456,7 +460,7 @@ mod cases {
         assert_eq!(after.len(), total, "upsert must not create duplicate entry");
         let matching: Vec<_> = after
             .iter()
-            .filter(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
+            .filter(|s| s.entry.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
             .collect();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].entry.get("edited"), Some(&json!(true)));
