@@ -547,6 +547,7 @@ lody session create --help
 ```bash
 lody session chat <sessionId> "继续处理上一个 patch"
 LODY_SESSION_ID=<sessionId> lody session chat --prompt "继续处理上一个 patch"
+lody session chat <sessionId> --steer "先聚焦修复失败的测试"
 ```
 
 常用参数：
@@ -554,6 +555,7 @@ LODY_SESSION_ID=<sessionId> lody session chat --prompt "继续处理上一个 pa
 - `sessionId` 可以来自位置参数，也可以来自 `LODY_SESSION_ID`
 - prompt 可以来自位置参数、`--prompt`、`--prompt-file` 或 stdin
 - `--mode <modeId>`、`--model <modelId>`：覆盖本轮使用的 ACP mode / model
+- `--delivery-mode <queue|steer>`：指定目标会话繁忙时的投递方式（默认 `queue`）；`--steer` 是 `--delivery-mode steer` 的快捷参数，不能与 `--wait` 或 `--delivery-mode queue` 组合使用
 
 精确参数：
 

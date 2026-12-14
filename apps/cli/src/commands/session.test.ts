@@ -5,6 +5,7 @@ import {
 } from '../lib/session-command-environment';
 import { Console } from 'node:console';
 import { Writable } from 'node:stream';
+import { AuthClient } from '@/lib/auth';
 import * as commandRuntime from '@/lib/command-runtime';
 import * as telemetry from '@/instrument';
 import { getLogger } from '@/utils/logger';
@@ -57,12 +58,15 @@ import {
   assertSessionManagementAccess,
   assertSupportedParentDepth,
   confirmDispatchSyncedBestEffort,
+  createSessionChatCommand,
   filterAuthorizedMachineMetas,
   filterAuthorizedLocalProjectCandidates,
   filterCompatibleTurnConfigOptionValues,
   filterSessionMetas,
+  formatSessionChatHumanOutput,
   renderAssistantTurnCompletion,
   deriveSessionLiveStatus,
+  resolveChatDeliveryMode,
   resolveEffectiveSessionCreateDispatchConfig,
   resolveCreateCurrentSessionId,
   resolveOpenedBySessionRelation,
@@ -2964,6 +2968,315 @@ describe('paired machine billing entitlement while offline', () => {
     } finally {
       vi.useRealTimers();
       vi.unstubAllEnvs();
+    }
+  });
+});
+
+describe('session chat CLI delivery mode and output', () => {
+  const createChatCommandHarness = (
+    sendImpl: Parameters<typeof createSessionChatCommand>[0] extends infer D
+      ? D extends { sendChat?: infer F }
+        ? NonNullable<F>
+        : never
+      : never
+  ) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const capture = (chunks: string[]) =>
+      new Writable({
+        write(chunk, _encoding, done) {
+          chunks.push(String(chunk));
+          done();
+        },
+      });
+    vi.stubGlobal('console', new Console({ stdout: capture(out), stderr: capture(err) }));
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    const syncSpy = vi.spyOn(commandRuntime, 'syncCommandTime').mockResolvedValue(undefined);
+    const flushSpy = vi.spyOn(telemetry, 'flushTelemetry').mockResolvedValue(undefined);
+    const authSpy = vi.spyOn(AuthClient.prototype, 'getAuthInfo').mockReturnValue({
+      token: 'synthetic-token',
+      user: { id: 'user-1', email: 'user@example.invalid', name: 'Synthetic User' },
+      machine: { machineId: 'machine-1', machineName: 'Machine 1' },
+    } as never);
+    const workspaceSpy = vi.spyOn(commandRuntime, 'listWorkspaceCandidates').mockResolvedValue([
+      {
+        id: 'ws-1',
+        name: 'Workspace',
+        slug: 'ws-1',
+        role: 'owner',
+      },
+    ]);
+    const fakeManager = {
+      syncMetaOrThrow: async () => undefined,
+      repo: {
+        getDocMeta: async () => ({
+          meta: createSessionMeta({
+            id: 'session-1' as SessionId,
+            machineId: 'machine-1' as MachineId,
+          }),
+        }),
+      },
+    };
+    const managerSpy = vi
+      .spyOn(commandRuntime, 'withWorkspaceManager')
+      .mockImplementation(async (_auth, _workspace, _loggerName, fn) => fn(fakeManager as never));
+    const sendChat = vi.fn(sendImpl);
+
+    const run = async (args: string[]) => {
+      const command = createSessionChatCommand({ sendChat });
+      await command.parseAsync(args, { from: 'user' });
+      return {
+        exitCode: process.exitCode,
+        stdout: out.join(''),
+        stderr: err.join(''),
+      };
+    };
+
+    const cleanup = () => {
+      process.exitCode = previousExitCode;
+      syncSpy.mockRestore();
+      flushSpy.mockRestore();
+      authSpy.mockRestore();
+      workspaceSpy.mockRestore();
+      managerSpy.mockRestore();
+      vi.unstubAllGlobals();
+    };
+
+    return { run, sendChat, authSpy, cleanup };
+  };
+
+  it('validates delivery mode options, conflicts, and steer+wait rejections', () => {
+    expect(resolveChatDeliveryMode({})).toBe('queue');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'queue' })).toBe('queue');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'steer' })).toBe('steer');
+    expect(resolveChatDeliveryMode({ steer: true })).toBe('steer');
+    expect(resolveChatDeliveryMode({ steer: true, deliveryMode: 'steer' })).toBe('steer');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'queue', wait: true })).toBe('queue');
+
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'interrupt' })).toThrow(
+      'Invalid --delivery-mode value: interrupt. Expected "queue" or "steer".'
+    );
+    expect(() => resolveChatDeliveryMode({ deliveryMode: '   ' })).toThrow(
+      'Invalid --delivery-mode value:'
+    );
+    expect(() => resolveChatDeliveryMode({ steer: true, deliveryMode: 'queue' })).toThrow(
+      'Cannot combine --steer with --delivery-mode queue.'
+    );
+    expect(() => resolveChatDeliveryMode({ steer: true, wait: true })).toThrow(
+      'Cannot combine --wait with steer delivery'
+    );
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'steer', wait: true })).toThrow(
+      'Cannot combine --wait with steer delivery'
+    );
+  });
+
+  it('formats human text output with delivery when present and keeps userTurnId on line 1', () => {
+    expect(formatSessionChatHumanOutput({ userTurnId: 'turn-1', delivery: 'steered' })).toBe(
+      'turn-1\ndelivery: steered'
+    );
+    expect(formatSessionChatHumanOutput({ userTurnId: 'turn-2', delivery: 'queued' })).toBe(
+      'turn-2\ndelivery: queued'
+    );
+    expect(formatSessionChatHumanOutput({ userTurnId: 'turn-3', delivery: 'dispatched' })).toBe(
+      'turn-3\ndelivery: dispatched'
+    );
+    expect(formatSessionChatHumanOutput({ userTurnId: 'turn-4' })).toBe('turn-4');
+  });
+
+  it.each([
+    {
+      name: 'defaults to queue when no delivery flags are passed',
+      args: ['session-1', 'follow up', '--workspace', 'ws-1'],
+      expectedDeliveryMode: 'queue' as const,
+      returnedDelivery: 'dispatched' as const,
+    },
+    {
+      name: 'passes deliveryMode=queue for --delivery-mode queue',
+      args: ['session-1', 'follow up', '--workspace', 'ws-1', '--delivery-mode', 'queue'],
+      expectedDeliveryMode: 'queue' as const,
+      returnedDelivery: 'queued' as const,
+    },
+    {
+      name: 'passes deliveryMode=steer for --delivery-mode steer',
+      args: ['session-1', 'redirect', '--workspace', 'ws-1', '--delivery-mode', 'steer'],
+      expectedDeliveryMode: 'steer' as const,
+      returnedDelivery: 'steered' as const,
+    },
+    {
+      name: 'passes deliveryMode=steer for --steer shorthand',
+      args: ['session-1', 'redirect', '--workspace', 'ws-1', '--steer'],
+      expectedDeliveryMode: 'steer' as const,
+      returnedDelivery: 'steered' as const,
+    },
+    {
+      name: 'accepts compatible --steer with --delivery-mode steer',
+      args: ['session-1', 'redirect', '--workspace', 'ws-1', '--steer', '--delivery-mode', 'steer'],
+      expectedDeliveryMode: 'steer' as const,
+      returnedDelivery: 'queued' as const,
+    },
+  ])(
+    '$name and prints delivery in JSON and human output',
+    async ({ args, expectedDeliveryMode, returnedDelivery }) => {
+      for (const json of [false, true]) {
+        const harness = createChatCommandHarness(async () => ({
+          sessionId: 'session-1' as SessionId,
+          machineId: 'machine-1' as MachineId,
+          workspaceId: 'ws-1' as WorkspaceId,
+          userTurnId: 'turn-1',
+          delivery: returnedDelivery,
+        }));
+        try {
+          const result = await harness.run(json ? [...args, '--json'] : args);
+          expect(result.exitCode).toBe(0);
+          expect(harness.sendChat).toHaveBeenCalledTimes(1);
+          expect(harness.sendChat.mock.calls[0]?.[8]).toEqual({
+            deliveryMode: expectedDeliveryMode,
+          });
+          if (json) {
+            expect(JSON.parse(result.stdout)).toEqual({
+              ok: true,
+              sessionId: 'session-1',
+              workspaceId: 'ws-1',
+              machineId: 'machine-1',
+              userTurnId: 'turn-1',
+              delivery: returnedDelivery,
+            });
+          } else {
+            expect(result.stdout.trim()).toBe(`turn-1\ndelivery: ${returnedDelivery}`);
+          }
+        } finally {
+          harness.cleanup();
+        }
+      }
+    }
+  );
+
+  it('omits delivery from JSON and human output when delivery outcome is uncertain', async () => {
+    for (const json of [false, true]) {
+      const harness = createChatCommandHarness(async () => ({
+        sessionId: 'session-1' as SessionId,
+        machineId: 'machine-1' as MachineId,
+        workspaceId: 'ws-1' as WorkspaceId,
+        userTurnId: 'turn-uncertain',
+      }));
+      try {
+        const result = await harness.run([
+          'session-1',
+          'redirect',
+          '--workspace',
+          'ws-1',
+          '--steer',
+          ...(json ? ['--json'] : []),
+        ]);
+        expect(result.exitCode).toBe(0);
+        if (json) {
+          const parsed = JSON.parse(result.stdout);
+          expect(parsed).toEqual({
+            ok: true,
+            sessionId: 'session-1',
+            workspaceId: 'ws-1',
+            machineId: 'machine-1',
+            userTurnId: 'turn-uncertain',
+          });
+          expect(parsed).not.toHaveProperty('delivery');
+        } else {
+          expect(result.stdout.trim()).toBe('turn-uncertain');
+        }
+      } finally {
+        harness.cleanup();
+      }
+    }
+  });
+
+  it.each([
+    {
+      name: 'rejects invalid --delivery-mode before auth or send',
+      args: ['session-1', 'hello', '--delivery-mode', 'interrupt', '--json'],
+      expectedError: 'Invalid --delivery-mode value: interrupt. Expected "queue" or "steer".',
+    },
+    {
+      name: 'rejects conflicting --steer and --delivery-mode queue before auth or send',
+      args: ['session-1', 'hello', '--steer', '--delivery-mode', 'queue', '--json'],
+      expectedError: 'Cannot combine --steer with --delivery-mode queue.',
+    },
+    {
+      name: 'rejects --steer combined with --wait before auth or send',
+      args: ['session-1', 'hello', '--steer', '--wait', '--json'],
+      expectedError: 'Cannot combine --wait with steer delivery',
+    },
+    {
+      name: 'rejects --delivery-mode steer combined with --wait before auth or send',
+      args: ['session-1', 'hello', '--delivery-mode', 'steer', '--wait', '--json'],
+      expectedError: 'Cannot combine --wait with steer delivery',
+    },
+  ])('$name', async ({ args, expectedError }) => {
+    const harness = createChatCommandHarness(async () => {
+      throw new Error('sendChat must not be called on invalid flags');
+    });
+    try {
+      const result = await harness.run(args);
+      expect(result.exitCode).toBe(1);
+      expect(harness.authSpy).not.toHaveBeenCalled();
+      expect(harness.sendChat).not.toHaveBeenCalled();
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.ok).toBe(false);
+      expect(parsed.error).toContain(expectedError);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it('supports --delivery-mode queue with --wait and includes delivery in JSON output', async () => {
+    const harness = createChatCommandHarness(async () => ({
+      sessionId: 'session-1' as SessionId,
+      machineId: 'machine-1' as MachineId,
+      workspaceId: 'ws-1' as WorkspaceId,
+      userTurnId: 'turn-wait-1',
+      delivery: 'queued',
+      completionPromise: Promise.resolve({
+        sessionId: 'session-1' as SessionId,
+        userTurnId: 'turn-wait-1',
+        turnId: 'assistant-1',
+        content: [{ type: 'text', text: 'Done' }],
+        durationMs: 42,
+        entry: {
+          id: 'assistant-1',
+          role: 'assistant',
+          timestamp: '2026-10-10T00:00:00.000Z',
+          items: [{ type: 'text', text: 'Done' }],
+          fileDiff: [],
+        },
+      }),
+    }));
+    try {
+      const result = await harness.run([
+        'session-1',
+        'wait for me',
+        '--workspace',
+        'ws-1',
+        '--delivery-mode',
+        'queue',
+        '--wait',
+        '--json',
+      ]);
+      expect(result.exitCode).toBe(0);
+      expect(harness.sendChat.mock.calls[0]?.[6]).toMatchObject({ outputMode: 'json' });
+      expect(harness.sendChat.mock.calls[0]?.[8]).toEqual({ deliveryMode: 'queue' });
+      expect(JSON.parse(result.stdout)).toEqual({
+        ok: true,
+        sessionId: 'session-1',
+        workspaceId: 'ws-1',
+        machineId: 'machine-1',
+        userTurnId: 'turn-wait-1',
+        delivery: 'queued',
+        turnId: 'assistant-1',
+        content: [{ type: 'text', text: 'Done' }],
+        durationMs: 42,
+      });
+    } finally {
+      harness.cleanup();
     }
   });
 });
