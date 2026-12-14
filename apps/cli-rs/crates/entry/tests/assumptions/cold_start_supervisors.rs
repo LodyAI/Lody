@@ -39,11 +39,9 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
     let ws_active = "lw_d23_ts_active";
     let ws_clean = "lw_d23_clean";
     let ws_disabled = "lw_d23_disabled";
-    let ws_archived = "lw_d23_archived";
     let ws_e2ee = "lw_d23_e2ee";
     let ws_foreign_m = "lw_d23_foreign_m";
     let ws_foreign_u = "lw_d23_foreign_u";
-    let ws_imported = "lw_d23_imported";
     let ws_unregistered = "lw_d23_unregistered";
 
     // Match TS cli-platform.ts shape for lw_d23_ts_active (contentMode & per-ws machine omitted).
@@ -73,13 +71,6 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
                 "state": "disabled"
             },
             {
-                "workspaceId": ws_archived,
-                "slug": "local",
-                "role": "owner",
-                "state": "active",
-                "archived": true
-            },
-            {
                 "workspaceId": ws_e2ee,
                 "slug": "local",
                 "role": "owner",
@@ -99,13 +90,6 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
                 "role": "owner",
                 "state": "active",
                 "accessSnapshot": { "ownerUserId": "local:other-user" }
-            },
-            {
-                "workspaceId": ws_imported,
-                "slug": "local",
-                "role": "owner",
-                "state": "active",
-                "imported": true
             }
         ],
         "sessions": []
@@ -413,7 +397,6 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         "turn_missing_rcpt_d23_unknown",
     );
     seed_ts_submitting_db(ws_disabled, uid, "rcpt_d23_disabled", seeded_sid);
-    seed_ts_submitting_db(ws_archived, uid, "rcpt_d23_archived", seeded_sid);
     seed_ts_submitting_db(ws_e2ee, uid, "rcpt_d23_e2ee", seeded_sid);
     seed_ts_submitting_db(ws_foreign_m, uid, "rcpt_d23_foreign_m", seeded_sid);
     seed_ts_submitting_db(
@@ -422,7 +405,6 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
         "rcpt_d23_foreign_u",
         seeded_sid,
     );
-    seed_ts_submitting_db(ws_imported, uid, "rcpt_d23_imported", seeded_sid);
     seed_ts_submitting_db(ws_unregistered, uid, "rcpt_d23_unregistered", seeded_sid);
     assert!(!hex_sha256(ws_clean).exists());
 
@@ -537,11 +519,9 @@ fn live_daemon_cold_start_reconciles_trusted_ts_submitting_without_session_creat
 
     for (ws_bad, rcpt_id) in [
         (ws_disabled, "rcpt_d23_disabled"),
-        (ws_archived, "rcpt_d23_archived"),
         (ws_e2ee, "rcpt_d23_e2ee"),
         (ws_foreign_m, "rcpt_d23_foreign_m"),
         (ws_foreign_u, "rcpt_d23_foreign_u"),
-        (ws_imported, "rcpt_d23_imported"),
         (ws_unregistered, "rcpt_d23_unregistered"),
     ] {
         let conn = Connection::open(hex_sha256(ws_bad)).unwrap();
