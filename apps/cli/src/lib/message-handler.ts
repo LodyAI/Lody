@@ -1211,6 +1211,14 @@ export class MessageHandler {
   private codeCollabV2Service: CodeCollabV2Service;
   // File Preview v3. Separate from Code Collab on purpose: previewing a file must
   // not start a workspace watcher or publish a file index.
+  private readonly canDownloadLargeFiles = async () => {
+    const entitlement = await this.cloudPort.billing?.getWorkspaceEntitlement(this.workspaceId);
+    return Boolean(
+      entitlement?.effectivePlanTier &&
+      !entitlement.checkoutPending &&
+      entitlement.effectivePlanTier !== 'free'
+    );
+  };
   private filePreviewService: FilePreviewService;
   private encryptedFileReader?: FilePreviewService;
   private encryptedCodeCollabReader?: CodeCollabV2Service;
@@ -4163,14 +4171,8 @@ export class MessageHandler {
         );
       },
     });
-    const canDownloadLargeFiles = async () => {
-      const entitlement = await this.cloudPort.billing?.getWorkspaceEntitlement(this.workspaceId);
-      return Boolean(
-        entitlement && !entitlement.checkoutPending && entitlement.effectivePlanTier !== 'free'
-      );
-    };
     this.filePreviewService = new FilePreviewService({
-      canDownloadLargeFiles,
+      canDownloadLargeFiles: this.canDownloadLargeFiles,
       onDiagnostic: (event) => this.logger.debug(`[file-preview] ${JSON.stringify(event)}`),
       resolveLocalWorkspace: this.resolveLocalFilePreviewWorkspace,
       resolveWorkspace: this.resolveFilePreviewWorkspace,
@@ -4188,7 +4190,7 @@ export class MessageHandler {
       this.encryptedCodeCollabReader = this.diffBlobReader;
       this.encryptedFileReader = new FilePreviewService({
         allowGitDiscovery: false,
-        canDownloadLargeFiles,
+        canDownloadLargeFiles: this.canDownloadLargeFiles,
         resolveWorkspace: (sessionId, rootId) =>
           this.resolveEncryptedCodeCollabV2Workspace(sessionId, { rootId }),
         resolveLocalWorkspace: (sessionId, rootId) =>
@@ -10168,7 +10170,7 @@ export class MessageHandler {
         return await this.codeCollabV2Service.lspReferences(request.params);
       case 'file/preview':
         await assertOwner(request.params.sessionId as SessionId);
-        return await this.filePreviewService.previewFile(request.params);
+        return await this.filePreviewService.previewFile(request.params, 'local-ipc');
       case 'file/resolve-local':
         return await this.filePreviewService.resolveLocalFile(
           request.params,
@@ -14547,6 +14549,7 @@ export class MessageHandler {
           request.relativePath,
           {
             maxBytes: request.maxBytes,
+            remoteEntitlement: this.canDownloadLargeFiles,
           }
         ),
       };

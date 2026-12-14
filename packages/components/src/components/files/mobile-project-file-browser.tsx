@@ -38,7 +38,7 @@ import { conversationFontSizeAtom, extendedCodeLanguagesEnabledAtom } from '@/at
 import { FileIcon, FolderIcon } from '@/components/icons/file-icons';
 import { MobileEdgeBackSwipeZone } from '@/components/mobile/mobile-edge-back-swipe';
 import { SessionFileImagePreview } from '@/components/sessions/session-file-image-preview';
-import { SessionFileVideoPreview } from '@/components/sessions/session-file-video-preview';
+import { SessionFileMediaPreview } from '@/components/sessions/session-file-media-preview';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
 import { MarkdownFileResources } from '@/components/ai-gui/markdown-file-image';
 import { LazySessionMonacoTextViewer } from '@/components/sessions/lazy-session-monaco-text-viewer';
@@ -48,7 +48,7 @@ import { useMobileBackHandler } from '@/hooks/use-mobile-back-handler';
 import { isNativeAppShell } from '@/lib/native-platform';
 import type { FileWorkspaceProvider, FileWorkspaceSnapshot } from '@/lib/file-workspace-provider';
 import { getImageMimeTypeForPath, isSvgPath } from '@/lib/image-file-preview';
-import { getVideoMimeTypeForPath } from '@/lib/video-file-preview';
+import { getMediaMimeTypeForPath } from '@/lib/video-file-preview';
 import {
   getSessionFileLanguageId,
   getSessionFileMonacoLanguageId,
@@ -694,10 +694,11 @@ function MobileFilePreview({
   // Raster/binary images (png/jpeg/gif/webp/…) arrive as raw bytes. A binary
   // snapshot without bytes is an image that was too large to transfer.
   if (snapshot.kind === 'binary') {
-    if (getVideoMimeTypeForPath(path) && snapshot.bytes !== undefined) {
+    const mimeType = getMediaMimeTypeForPath(path);
+    if (mimeType && snapshot.bytes !== undefined) {
       return (
         <div className={cn(stylex.props(videoStyles.frame).className, bottomClearanceClassName)}>
-          <SessionFileVideoPreview path={path} bytes={snapshot.bytes} />
+          <SessionFileMediaPreview mimeType={mimeType} path={path} source={snapshot.bytes} />
         </div>
       );
     }

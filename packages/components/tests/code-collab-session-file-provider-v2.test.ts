@@ -1,3 +1,4 @@
+import { filePreviewV3Error } from '@lody/shared';
 import type {
   CodeCollabV2FileDigest,
   CodeCollabV2RefreshTextResponse,
@@ -318,6 +319,44 @@ describe('code-collab-session-file-provider-v2', () => {
       });
       expect(refreshText).toHaveBeenLastCalledWith('Readme.md', savedDigest);
     });
+  });
+
+  it('only loads supported large files on demand and invalidates every old text spelling', async () => {
+    const path = 'Mix.mp3';
+    let replaced = false;
+    const runtime = createRuntime({
+      previewFile: async (requested) =>
+        replaced
+          ? filePreviewV3Error('too_large', {
+              path: requested,
+              sizeBytes: 26 * 1024 * 1024,
+            })
+          : previewOk('old', DIGEST_1, path),
+      readFileChunk: async (file) => ({
+        status: 'ok',
+        path: file,
+        revision: 'a'.repeat(64),
+        offset: 0,
+        sizeBytes: 3,
+        data: 'SUQz',
+      }),
+    });
+    const provider = new CodeCollabSessionFileProvider({ runtime, role: 'write', fileTree: {} });
+    await provider.openFile('mix.mp3');
+    replaced = true;
+    const preview = { previewSignal: new AbortController().signal };
+    expect((await provider.openFile(path)).status).toBe('unavailable');
+    for (const file of ['big.docx', 'big.txt', 'unknown.bin']) {
+      expect((await provider.openFile(file, preview)).status).toBe('unavailable');
+    }
+    expect(await provider.openFile(path, preview)).toMatchObject({
+      status: 'ready',
+      entry: { kind: 'binary', readonly: true, sizeBytes: 3 },
+      snapshot: { kind: 'binary', bytes: Uint8Array.of(73, 68, 51) },
+    });
+    for (const spelling of [path, 'mix.mp3']) {
+      expect(await provider.checkTextChanged(spelling)).toMatchObject({ reason: 'not_open' });
+    }
   });
 
   describe('local resource snapshots', () => {

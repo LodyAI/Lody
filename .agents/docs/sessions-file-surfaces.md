@@ -224,14 +224,17 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   memoized rows, so they must stay referentially stable, and only FILE rows get
   a menu (`item.children === undefined`; `hasChildren` is false for an empty
   directory too).
-- Videos use the static `SessionFileVideoPreview` with native controls and inline
-  mobile playback. `video-file-preview.ts` recognizes container candidates, not
-  codec guarantees. Provider bytes become typed object URLs; local resource URLs
-  go directly to the media element. Deactivation destroys the player and releases
-  its blob; document visibility pauses background playback without auto-resuming.
-  Media errors preserve the file-action notice. Remote binary limits still apply;
-  the player adds neither a transport nor transcoding. The mobile project file
-  browser shares the player. Intent: [local file links](../../specs/local-file-link-actions.md).
+- An active session viewer opts into [paid ranges](../notes/implemented/bug-fix/2026-10-26-paid-file-download.md)
+  on `too_large` for raster images, audio, video, PDFs and modern Office files.
+  The viewer passes `previewSignal` to `openFile` and aborts on hide or replacement.
+  The provider picks the limit from the resolved path. The collector checks the
+  actual size before allocation and discards late ranges. Binary and paged
+  results evict all text cache aliases. Markdown resources keep the single-response budget.
+  `SessionFileMediaPreview` uses native audio controls and the shared video
+  player. Both consume authorized resource URLs or complete typed blobs.
+  `useMediaSource` pauses playback in the background and releases the decoder on
+  unmount. The preview owns and revokes its blob URL. Decode failures
+  retain file actions. See [local file links](../../specs/local-file-link-actions.md).
 - Session PDFs use the PDF.js paged viewer. Electron's `lody-resource://` URL is a
   custom scheme; PDF.js's URL loader only enables its network range reader for
   HTTP(S), so passing that URL directly can consume the whole file. Use
@@ -239,8 +242,8 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
   local resource service classifies `.pdf` paths as binary `application/pdf` and
   exposes `Accept-Ranges` and `Content-Range` to the cross-origin renderer. Do not
   copy local PDF bytes into a renderer snapshot. PDF.js virtualizes page rendering,
-  and the viewer caps each page canvas at 8 megapixels. Remote/provider binary
-  limits remain unchanged; parse and read failures return to the existing binary
+  and the viewer caps each page canvas at 8 megapixels. Remote PDFs use complete bytes.
+  Parse and read failures return to the existing binary
   notice with its file actions. The viewer starts at fit width and offers page
   thumbnails, direct page entry, quarter-turn rotation, zoom modes and percentages,
   and expandable search. Thumbnail rendering follows the visible sidebar range;
@@ -293,7 +296,7 @@ viewers default to inert links. [Decision and limits](../notes/implemented/bug-f
 - DOCX, XLSX, and PPTX enter through the static `SessionFileOfficePreview` shell.
   An active preview schedules a bounded read at idle and then imports only that
   format's renderer and worker-backed engine. The local resource URL is read
-  into at most 25 MiB; remote providers must first pass their own binary limit.
+  into at most 25 MiB. Remote Office transfers enforce the same viewer limit.
   Hiding the panel aborts the read and discards a late import. XLSX uses a
   read-only virtual grid with a bottom worksheet tab bar and an all-sheets menu
   for multi-sheet workbooks, DOCX requires worker parsing, and PPTX virtualizes its

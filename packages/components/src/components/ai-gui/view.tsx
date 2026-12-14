@@ -10008,10 +10008,10 @@ export const LocalAttachmentCard = ({
               session?.parentSessionId ?? sessionId
             )
           )
-            .then(async (bytes) => {
+            .then(async (result) => {
               if (currentBinding.current !== binding) return;
-              if (!bytes) throw new Error('Attachment download unavailable');
-              await saveBytesAsFile(attachment.fileName, bytes);
+              if (result.status === 'error') throw new Error(result.code);
+              await saveBytesAsFile(attachment.fileName, result.bytes);
             })
             .catch(() => {
               if (currentBinding.current === binding)

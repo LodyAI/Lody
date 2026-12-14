@@ -620,6 +620,31 @@ describe('LocalProjectControlService image reads', () => {
     }
   });
 
+  it('limits resolved remote images on free workspaces without changing local or paid reads', async () => {
+    const rootPath = await createTempProject();
+    try {
+      const bytes = Buffer.alloc(2 * 1024 * 1024 + 1, 65);
+      await writeFile(join(rootPath, 'photo.png'), bytes);
+      const service = new LocalProjectControlService(createLogger());
+      const read = (remoteEntitlement?: () => Promise<boolean>) =>
+        service.readProjectFileAsync(rootPath, 'photo.png', {
+          maxBytes: bytes.length,
+          remoteEntitlement,
+        });
+      expect(await read(async () => false)).toMatchObject({
+        encoding: 'base64',
+        truncated: true,
+        content: '',
+      });
+      for (const result of [await read(), await read(async () => true)]) {
+        expect(result?.truncated).toBe(false);
+        expect(Buffer.from(result?.content ?? '', 'base64').equals(bytes)).toBe(true);
+      }
+    } finally {
+      await rm(rootPath, { recursive: true, force: true });
+    }
+  });
+
   it('marks oversized images truncated so callers can skip a partial blob', async () => {
     const rootPath = await createTempProject();
     try {
