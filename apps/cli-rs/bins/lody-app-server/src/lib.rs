@@ -14,6 +14,7 @@ pub mod ports;
 pub mod queue;
 pub mod router;
 mod router_agent;
+mod router_dispatch;
 mod router_helpers;
 pub mod transport;
 
@@ -33,7 +34,7 @@ use crate::ports::{
     AppServerPorts, DefaultHostControlPort, StubAgentRunnerPort, StubLodyClientPort,
 };
 use crate::queue::{OutboundQueueConfig, ReplayRegistry};
-use crate::router::{AppServerState, ShutdownCoordinator};
+use crate::router::{AppServerState, ConnectionDispatchConfig, ShutdownCoordinator};
 pub use assembly::{
     AgentSubsystemController, AgentSubsystemDisableParams, AgentSubsystemEnableParams,
     AgentSubsystemStatusResult, AppServerAssemblyConfig, AssembledLodyClientPort,
@@ -173,6 +174,7 @@ pub fn build_server_state_with_data_dir_and_ports(
         replays,
         diagnostics,
         outbound_config: OutboundQueueConfig::default(),
+        dispatch_config: ConnectionDispatchConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
         owned_in_process_repo_client: None,

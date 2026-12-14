@@ -597,6 +597,7 @@ pub struct DefaultHostControlPort {
     base_data_dir: PathBuf,
     client_port: Arc<dyn LodyClientPort>,
     state: Mutex<HostControlState>,
+    transition_lock: tokio::sync::Mutex<()>,
 }
 
 struct HostControlState {
@@ -616,6 +617,7 @@ impl DefaultHostControlPort {
                 active_server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
                 active_workspace_id: None,
             }),
+            transition_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -661,6 +663,7 @@ impl DefaultHostControlPort {
 #[async_trait]
 impl HostControlPort for DefaultHostControlPort {
     async fn switch_profile(&self, params: ProfileSwitchParams) -> PortResult<ProfileSwitchResult> {
+        let _guard = self.transition_lock.lock().await;
         let profile = self.build_profile(&params)?;
         let scoped_dir = profile.scoped_data_dir(&self.base_data_dir);
         let server_id_str = profile.server_id.as_str().to_string();
@@ -694,6 +697,7 @@ impl HostControlPort for DefaultHostControlPort {
         params: DaemonStartParams,
         epoch: u64,
     ) -> PortResult<DaemonStatusResult> {
+        let _guard = self.transition_lock.lock().await;
         let profile = self.build_profile(&ProfileSwitchParams {
             server_id: OFFICIAL_CLOUD_SERVER_ID.to_string(),
             server_origin: None,
@@ -733,6 +737,7 @@ impl HostControlPort for DefaultHostControlPort {
     }
 
     async fn stop_daemon(&self, _params: DaemonStopParams) -> PortResult<DaemonStopResult> {
+        let _guard = self.transition_lock.lock().await;
         self.client_port.stop().await?;
         self.state.lock().running = false;
         Ok(DaemonStopResult {
