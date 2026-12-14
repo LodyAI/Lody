@@ -537,6 +537,80 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
   });
 
   describe('Group 1: manifest drift guard', () => {
+    it('matches local pairing routes, wire errors, claim MAC and confirmation summary', async () => {
+      const output = execFileSync(
+        'cargo',
+        [
+          'test',
+          '--quiet',
+          '--manifest-path',
+          'apps/cli-rs/Cargo.toml',
+          '--locked',
+          '-p',
+          'lody-core',
+          '--test',
+          'e2ee_xcheck',
+          '--',
+          '--exact',
+          'local_pairing_manifest',
+          '--nocapture',
+        ],
+        { cwd: repoRoot, encoding: 'utf8', timeout: 120_000 }
+      );
+      const marker = 'E2EE_LOCAL_PAIRING_MANIFEST ';
+      const manifestLine = output.split(/\r?\n/).find((line) => line.startsWith(marker));
+      if (!manifestLine) throw new Error('missing Rust local pairing manifest');
+      const manifest: {
+        pairingPath: string;
+        resetPath: string;
+        errorCodes: string[];
+        offer: unknown;
+        material: unknown;
+        claimSecret: string;
+        claimMac: string;
+        summary: string;
+      } = JSON.parse(manifestLine.slice(marker.length));
+      const [pairing, remote] = await Promise.all([
+        bundleTsModule<typeof import('../../shared/src/e2ee-local-pairing')>(
+          resolve(repoRoot, 'packages/shared/src/e2ee-local-pairing.ts'),
+          tempDir,
+          'local-pairing'
+        ),
+        bundleTsModule<typeof import('../../shared/src/e2ee-remote-pairing')>(
+          resolve(repoRoot, 'packages/shared/src/e2ee-remote-pairing.ts'),
+          tempDir,
+          'remote-machine-pairing'
+        ),
+      ]);
+      expect(manifest.pairingPath).toBe(pairing.LOCAL_E2EE_PAIRING_PATH);
+      expect(manifest.resetPath).toBe(pairing.LOCAL_E2EE_RESET_PATH);
+      expect(manifest.errorCodes.sort()).toEqual(
+        [...pairing.LocalE2eePairingFailureSchema.shape.error.options].sort()
+      );
+      const recovery = [
+        'e2ee_permissions',
+        'e2ee_identity-lost',
+        'e2ee_corrupt',
+        'e2ee_conflict',
+        'e2ee_unavailable',
+        'e2ee_identity-busy',
+      ];
+      expect([...pairing.LocalE2eeRecoveryFailureSchema.shape.error.options].sort()).toEqual(
+        recovery.sort()
+      );
+      const offer = remote.RemoteMachineOfferV2Schema.parse(manifest.offer);
+      const material = pairing.LocalE2eePrepareResponseV2Schema.parse(manifest.material);
+      expect(
+        await remote.remoteMachineClaimMacV1({
+          claimSecret: manifest.claimSecret,
+          genesisHash: offer.genesisHash,
+          pairingSessionId: offer.pairingSessionId,
+          material,
+        })
+      ).toBe(manifest.claimMac);
+      expect(await remote.remoteMachineSummaryV2(offer, material)).toBe(manifest.summary);
+    }, 150_000);
+
     it('verifies E2EE_LOCAL_ONLY_METHODS, E2EE_RPC_POLICIES, ContentPurpose tags, and protocol constants', async () => {
       const manifest = await client.call<{
         rpcPolicies: Array<{
@@ -573,50 +647,46 @@ describe.skipIf(skipXcheck)('e2ee-xcheck live TS <-> Rust cryptographic parity',
       }>('manifest');
 
       const tsLocalOnly = extractTsLocalOnlyMethods();
-      expect(manifest.localOnlyMethods).toHaveLength(10);
-      expect(tsLocalOnly).toHaveLength(10);
-      expect(new Set(manifest.localOnlyMethods)).toEqual(new Set(tsLocalOnly));
+      expect(manifest.localOnlyMethods.sort()).toEqual(tsLocalOnly.sort());
 
-      const rustPoliciesMap = new Map(manifest.rpcPolicies.map((p) => [p.method, p]));
-      expect(rustPoliciesMap.size).toBe(65);
-      const tsPoliciesEntries = Object.entries(shared.e2eeRpc.E2EE_RPC_POLICIES);
-      expect(tsPoliciesEntries).toHaveLength(63);
-
-      for (const [method, tsPolicy] of tsPoliciesEntries) {
-        const rustPolicy = rustPoliciesMap.get(method);
-        expect(rustPolicy, `missing Rust policy for ${method}`).toBeDefined();
-        expect(rustPolicy!.lane).toBe(tsPolicy.lane);
-        expect(rustPolicy!.scope).toBe(tsPolicy.scope);
-        expect(rustPolicy!.remoteControl).toBe(tsPolicy.remoteControl === true);
-        expect(rustPolicy!.ownerOnly).toBe(tsPolicy.ownerOnly === true);
-      }
-
-      const rustOnlyMethods = [...rustPoliciesMap.keys()].filter(
-        (m) => !Object.hasOwn(shared.e2eeRpc.E2EE_RPC_POLICIES, m)
+      const tsPolicies = Object.entries(shared.e2eeRpc.E2EE_RPC_POLICIES).map(
+        ([method, { lane, scope, remoteControl, ownerOnly }]) => ({
+          method,
+          lane,
+          scope,
+          remoteControl: remoteControl === true,
+          ownerOnly: ownerOnly === true,
+        })
       );
-      expect(rustOnlyMethods.sort()).toEqual(['machine/agent-config', 'machine/git-host-control']);
-      expect(rustPoliciesMap.get('machine/agent-config')).toEqual({
-        method: 'machine/agent-config',
-        lane: 'write',
-        scope: 'machine',
-        remoteControl: false,
-        ownerOnly: false,
-      });
-      expect(rustPoliciesMap.get('machine/git-host-control')).toEqual({
-        method: 'machine/git-host-control',
-        lane: 'write',
-        scope: 'machine',
-        remoteControl: true,
-        ownerOnly: false,
-      });
-
-      const tsPurposes = extractTsContentPurposes();
-      expect(tsPurposes).toHaveLength(10);
-      expect(manifest.contentPurposes).toHaveLength(11);
-      for (let i = 0; i < tsPurposes.length; i += 1) {
-        expect(manifest.contentPurposes[i]).toEqual({ tag: i + 1, name: tsPurposes[i] });
-      }
-      expect(manifest.contentPurposes[10]).toEqual({ tag: 11, name: 'notification' });
+      // These Rust entries arrived from main ahead of the fork's TS tables.
+      // Compare full rows and tags so any other drift, including duplicates, fails.
+      tsPolicies.push(
+        {
+          method: 'machine/agent-config',
+          lane: 'write',
+          scope: 'machine',
+          remoteControl: false,
+          ownerOnly: false,
+        },
+        {
+          method: 'machine/git-host-control',
+          lane: 'write',
+          scope: 'machine',
+          remoteControl: true,
+          ownerOnly: false,
+        }
+      );
+      const byMethod = (a: { method: string }, b: { method: string }) =>
+        a.method.localeCompare(b.method);
+      expect
+        .soft(manifest.rpcPolicies.sort(byMethod), 'RPC policies')
+        .toEqual(tsPolicies.sort(byMethod));
+      expect
+        .soft(manifest.contentPurposes, 'ContentPurpose tags')
+        .toEqual([
+          ...extractTsContentPurposes().map((name, index) => ({ tag: index + 1, name })),
+          { tag: 11, name: 'notification' },
+        ]);
 
       expect(manifest.constants.executionIntentV2Bytes).toBe(
         shared.intent.E2EE_INTENT_RECORD_BYTES
