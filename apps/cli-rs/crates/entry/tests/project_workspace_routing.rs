@@ -18,17 +18,31 @@ const B: &str = "cloud-b";
 
 fn lody_binary() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let exe = std::env::current_exe().unwrap();
-    let profile = exe.parent().unwrap().parent().unwrap();
+    let profile = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            exe.ancestors()
+                .skip(1)
+                .find(|p| {
+                    p.join(".cargo-lock").is_file()
+                        || p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| matches!(n, "debug" | "release"))
+                })
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| root.join("target").join("debug"));
     let mut build = Command::new(env!("CARGO"));
     build
-        .current_dir(root)
+        .current_dir(&root)
         .args(["build", "--locked", "-p", "lody"]);
-    if profile.ends_with("release") {
+    if profile.file_name().and_then(|n| n.to_str()) == Some("release") {
         build.arg("--release");
     }
     assert!(build.status().unwrap().success());
-    profile.join("lody")
+    let bin = profile.join(if cfg!(windows) { "lody.exe" } else { "lody" });
+    assert!(bin.exists(), "expected lody binary at {}", bin.display());
+    bin
 }
 
 struct TestMachine {

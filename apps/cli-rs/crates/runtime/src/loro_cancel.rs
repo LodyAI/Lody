@@ -310,11 +310,12 @@ pub(crate) fn precheck_slot_cancel(
             if !matches {
                 return SlotCancelPrecheck::Skip;
             }
+            let should_pause = ctx.pause_inbox && ctx.target_turn_id.is_none();
             guard.pre_submit_canceled_turn_id = Some(inflight_tid);
-            guard.interrupt_cancel = !ctx.pause_inbox;
+            guard.interrupt_cancel = !should_pause;
             guard.turn_cancel.cancel();
             *any_applied = true;
-            if ctx.pause_inbox {
+            if should_pause {
                 guard.state.inbox.paused = true;
                 paused_workspaces.push(ctx.ws.clone());
             }
