@@ -566,7 +566,19 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         let guard = req.slot.lock();
         (guard.is_roost, guard.history_sync_tx.clone())
     };
-    let create_replay_plan = if !switching_agent && resume_owned.is_none() {
+    // A forked target's first agent opens with native `session/fork`, which carries the
+    // parent context, so it never replays the copied history.
+    let pending_fork = (!switching_agent && resume_owned.is_none())
+        .then(|| {
+            crate::session_fork::read_pending_acp_fork(
+                data_plane.as_ref(),
+                req.workspace_id,
+                req.session_id,
+            )
+        })
+        .flatten();
+    let create_replay_plan = if !switching_agent && resume_owned.is_none() && pending_fork.is_none()
+    {
         prepare_create_history_replay(
             req.deps,
             data_plane,
@@ -585,16 +597,31 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         None
     };
 
-    let first_attempt = launch_loro_acp_session_port_with_policy(
-        Arc::clone(req.deps),
-        req.cfg.clone(),
-        req.cwd.to_path_buf(),
-        mcp_mounts.clone(),
-        resume_owned.clone(),
-        acp_sink,
-        !switching_agent && resume_owned.is_some(),
-    )
-    .await;
+    let first_attempt = match pending_fork {
+        Some(fork) => {
+            crate::session_fork::launch_pending_fork_port(
+                Arc::clone(req.deps),
+                req.cfg.clone(),
+                req.cwd.to_path_buf(),
+                mcp_mounts.clone(),
+                fork,
+                acp_sink,
+            )
+            .await
+        }
+        None => {
+            launch_loro_acp_session_port_with_policy(
+                Arc::clone(req.deps),
+                req.cfg.clone(),
+                req.cwd.to_path_buf(),
+                mcp_mounts.clone(),
+                resume_owned.clone(),
+                acp_sink,
+                !switching_agent && resume_owned.is_some(),
+            )
+            .await
+        }
+    };
 
     match first_attempt {
         Ok(port) => {

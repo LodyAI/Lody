@@ -46,6 +46,7 @@ mod roost_history;
 mod runtime_workdir;
 mod schedule_commands;
 pub mod schedule_runner;
+mod session_fork;
 mod session_goal;
 mod session_history_sink;
 pub mod sorbet_bridge;

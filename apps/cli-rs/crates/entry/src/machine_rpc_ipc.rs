@@ -288,6 +288,15 @@ pub(crate) async fn handle_machine_rpc(
         "session/goal" => {
             crate::session_title_goal_ipc::handle_session_goal_rpc(&st, workspace_id, &params).await
         }
+        "session/fork" => {
+            crate::session_fork_ipc::handle_session_fork_machine_rpc(
+                &st,
+                caller,
+                workspace_id,
+                &params,
+            )
+            .await
+        }
         "session/call-tool" => {
             match crate::session_call_tool::handle_machine_rpc_session_call_tool(
                 &st,

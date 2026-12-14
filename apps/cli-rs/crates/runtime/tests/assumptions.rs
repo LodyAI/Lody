@@ -1940,5 +1940,7 @@ mod remote_read_sync;
 mod schedulers;
 #[path = "assumptions/schedulers_ts_reconcile.rs"]
 mod schedulers_ts_reconcile;
+#[path = "assumptions/session_fork.rs"]
+mod session_fork;
 #[path = "assumptions/session_orchestration.rs"]
 mod session_orchestration;

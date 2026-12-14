@@ -1820,4 +1820,126 @@ mod moved_tests {
             .expect("task join")
             .expect("daemon exit ok");
     }
+
+    #[tokio::test]
+    async fn machine_rpc_session_fork_round_trips_the_fork_response_envelope() {
+        use lody_app::{
+            ClockPort, IdGeneratorPort, SequentialIdGenerator, SessionForkPort,
+            SessionForkResponse, SessionForkSpec, VirtualClock,
+        };
+
+        struct RecordingFork(parking_lot::Mutex<Vec<(String, SessionForkSpec)>>);
+        impl SessionForkPort for RecordingFork {
+            fn fork_session(
+                &self,
+                _caller: &VerifiedPrincipal,
+                workspace_id: &lody_app::WorkspaceId,
+                spec: &SessionForkSpec,
+            ) -> PortResult<SessionForkResponse> {
+                self.0.lock().push((workspace_id.0.clone(), spec.clone()));
+                Ok(SessionForkResponse::completed(
+                    &spec.source_session_id,
+                    &spec.target_session_id,
+                    Vec::new(),
+                ))
+            }
+        }
+        struct ForkService {
+            fork: Option<Arc<RecordingFork>>,
+        }
+        impl ApplicationService for ForkService {
+            fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::new(VirtualClock::new(1))
+            }
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::new(SequentialIdGenerator::new(1))
+            }
+            fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
+                self.fork
+                    .as_ref()
+                    .map(|f| Arc::clone(f) as Arc<dyn SessionForkPort>)
+            }
+        }
+
+        async fn call(svc: Arc<dyn ApplicationService>, params: Value) -> (u16, Value) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shared = Arc::new(ServerState {
+                mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                    Arc::clone(&svc),
+                    "0.1.0",
+                )),
+                service: svc,
+                data_plane: None,
+                machine_id: "m-local".to_string(),
+                local_user_id: "u-local".to_string(),
+                data_dir: dir.path().to_path_buf(),
+                home_dir: dir.path().to_string_lossy().into_owned(),
+                version: "0.1.0".to_string(),
+                token: "tok".to_string(),
+                shutdown: CancellationToken::new(),
+                task_tracker: TaskTracker::new(),
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert(IPC_TOKEN_HEADER, "tok".parse().expect("header"));
+            let resp = crate::machine_rpc_ipc::handle_machine_rpc(
+                State(shared),
+                headers,
+                Json(json!({
+                    "machineId": "m-local",
+                    "workspaceId": "ws-fork",
+                    "method": "session/fork",
+                    "params": params,
+                })),
+            )
+            .await
+            .into_response();
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, serde_json::from_slice(&bytes).expect("json body"))
+        }
+
+        let params = json!({
+            "sourceSessionId": "src",
+            "sourceTurnId": "a1",
+            "targetSessionId": "dst",
+            "requestedByUserId": "u-local",
+            "targetContext": { "kind": "new-worktree", "acknowledgeDirtySource": true },
+        });
+        let fork = Arc::new(RecordingFork(parking_lot::Mutex::new(Vec::new())));
+        let (status, body) = call(
+            Arc::new(ForkService {
+                fork: Some(Arc::clone(&fork)),
+            }),
+            params.clone(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["result"]["type"], "session/fork_response");
+        assert_eq!(body["result"]["disposition"], "completed");
+        assert_eq!(body["result"]["targetSessionId"], "dst");
+        let recorded = fork.0.lock().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "ws-fork");
+        assert!(recorded[0].1.is_new_worktree());
+
+        let (_, unavailable) = call(Arc::new(ForkService { fork: None }), params).await;
+        assert_eq!(unavailable["result"]["success"], false);
+        assert_eq!(unavailable["result"]["error"]["code"], "FORK_UNAVAILABLE");
+
+        let (bad_status, _) = call(
+            Arc::new(ForkService { fork: None }),
+            json!({ "sourceSessionId": "src" }),
+        )
+        .await;
+        assert_eq!(bad_status, 400, "invalid fork params are rejected");
+    }
 }

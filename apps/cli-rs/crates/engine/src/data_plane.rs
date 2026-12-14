@@ -284,6 +284,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
         "sessionAgentSwitch": 1,
+        "sessionTitleRegeneration": 1,
     })
 }
 
@@ -1987,10 +1988,15 @@ mod tests {
     }
 
     #[test]
-    fn machine_protocol_capabilities_advertise_session_agent_switch() {
+    fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(
             caps.get("sessionAgentSwitch").and_then(Value::as_i64),
+            Some(1)
+        );
+        // Desktop offers on-demand title regeneration only when this is >= 1.
+        assert_eq!(
+            caps.get("sessionTitleRegeneration").and_then(Value::as_i64),
             Some(1)
         );
     }

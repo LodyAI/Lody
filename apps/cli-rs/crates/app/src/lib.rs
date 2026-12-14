@@ -53,7 +53,8 @@ pub use lody_ports::{
     SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES,
     ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch, ScheduleListResult,
     ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
-    SequentialIdGenerator, SessionAttachmentPort, SessionGenerateTitleErrorCode,
+    SequentialIdGenerator, SessionAttachmentPort, SessionForkErrorCode, SessionForkPort,
+    SessionForkResponse, SessionForkSpec, SessionGenerateTitleErrorCode,
     SessionGenerateTitleOutcome, SessionGenerateTitleRequest, SessionGoalDisposition,
     SessionGoalOutcome, SessionGoalRequest, SessionHistoryReadResult, SessionHistoryRpcPort,
     SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
@@ -1354,6 +1355,10 @@ pub trait ApplicationService: Send + Sync {
         }
     }
     fn session_history_rpc(&self) -> Option<Arc<dyn SessionHistoryRpcPort>> {
+        None
+    }
+    /// `session/fork` service; `None` answers every fork with `FORK_UNAVAILABLE`.
+    fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
         None
     }
     fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {

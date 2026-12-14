@@ -552,6 +552,9 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
         }
 
         let sid_owned = active_sid.unwrap_or("").to_string();
+        if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
+            st.last_adapter_turn_id = Some(turn_id);
+        }
         let routed = {
             let super::ConnState {
                 ref mut quirks,

@@ -487,6 +487,10 @@ impl WorktreePort for GitWorktreeManager {
         Ok(())
     }
 
+    fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {
+        Ok(is_worktree_dirty(workdir))
+    }
+
     fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
         inspect_git_summary(root)
     }

@@ -10,7 +10,7 @@ use crate::extensions::{
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::OpenPreference;
 use lody_ports::{
-    AcpAuthMethodSummary, AcpFailure, AcpGoalCapability, AcpOp, AcpProtocolVersion,
+    AcpAuthMethodSummary, AcpFailure, AcpForkRequest, AcpGoalCapability, AcpOp, AcpProtocolVersion,
     AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
 };
 use serde_json::{Value, json};
@@ -681,6 +681,113 @@ pub(crate) fn open_session_with_policy(
     Ok(sid)
 }
 
+/// Reads the adapter-assigned turn id from `update._meta.lody.turnId`, matching TS
+/// `history-apply.ts` which persists it as the assistant entry's `acpTurnId`.
+pub(crate) fn read_adapter_turn_id(update: &Value) -> Option<String> {
+    update
+        .get("_meta")
+        .and_then(|m| m.get("lody"))
+        .and_then(|l| l.get("turnId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Builds `session/fork` params like the TS V1/V2 drivers: V1 carries
+/// `_meta.lody.forkAtTurn`, V2 additionally carries `ai.lody/fork_at_turn`.
+pub(crate) fn build_session_fork_params(
+    protocol_version: AcpProtocolVersion,
+    cwd: &std::path::Path,
+    mcp_servers: &[Value],
+    fork: &AcpForkRequest,
+    client_meta: Option<Value>,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("sessionId".to_string(), json!(fork.source_session_id));
+    params.insert("cwd".to_string(), json!(cwd));
+    params.insert("mcpServers".to_string(), json!(mcp_servers));
+    let mut meta = client_meta
+        .and_then(|m| m.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(turn_id) = fork
+        .fork_at_turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let marker = json!({ "version": 1, "turnId": turn_id });
+        let mut lody = meta
+            .get("lody")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        lody.insert("forkAtTurn".to_string(), marker.clone());
+        meta.insert("lody".to_string(), Value::Object(lody));
+        if protocol_version == AcpProtocolVersion::V2 {
+            meta.insert("ai.lody/fork_at_turn".to_string(), marker);
+        }
+    }
+    if !meta.is_empty() {
+        params.insert("_meta".to_string(), Value::Object(meta));
+    }
+    Value::Object(params)
+}
+
+/// Opens the connection's session with native `session/fork`. Never falls back to
+/// `session/new`: a fork without the parent context would silently lose history.
+pub(crate) fn fork_session_over_channel(
+    rpc: &RpcChannel,
+    spec: &AcpSpawnSpec,
+    negotiated: &NegotiatedAcpCapabilities,
+    fork: &AcpForkRequest,
+    timeout: Duration,
+) -> Result<String, AcpFailure> {
+    if !negotiated.session_fork {
+        return Err(AcpFailure::Unsupported(AcpOp::Other(
+            "session/fork".to_string(),
+        )));
+    }
+    rpc.apply_and_run(ConnEvent::BeginOpening)
+        .map_err(|e| AcpFailure::ProtocolNegotiation {
+            detail: e.to_string(),
+        })?;
+    let (mcp_servers, bridges) = build_mcp_servers_and_bridges(spec, negotiated);
+    let client_meta = {
+        let mut st = rpc.state.lock();
+        st.mcp_http_bridges = bridges;
+        st.quirks
+            .session_setup_meta(negotiated.protocol_version, Some(&fork.source_session_id))
+    };
+    let params = build_session_fork_params(
+        negotiated.protocol_version,
+        &spec.cwd,
+        &mcp_servers,
+        fork,
+        client_meta,
+    );
+    let res = rpc.call_blocking("session/fork", params, timeout)?;
+    let sid = res
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AcpFailure::ProtocolNegotiation {
+            detail: format!("missing sessionId in session/fork response: {res}"),
+        })?
+        .to_string();
+    if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+        rpc.state.lock().quirks.update_config_options(opts);
+    }
+    rpc.apply_and_run(ConnEvent::SessionOpened {
+        session_id: sid.clone(),
+    })
+    .map_err(|e| AcpFailure::ProtocolNegotiation {
+        detail: e.to_string(),
+    })?;
+    Ok(sid)
+}
+
 pub(crate) fn set_session_archived_over_channel(
     rpc: &RpcChannel,
     native_session_id: &str,
@@ -732,6 +839,46 @@ pub(crate) fn source_version_hint(spec: &AcpSpawnSpec) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_fork_carries_the_exact_turn_boundary_per_protocol() {
+        let fork = AcpForkRequest {
+            source_session_id: "parent".to_string(),
+            fork_at_turn_id: Some("turn-7".to_string()),
+        };
+        let cwd = std::path::Path::new("/wt");
+        let v1 = build_session_fork_params(
+            AcpProtocolVersion::V1,
+            cwd,
+            &[],
+            &fork,
+            Some(json!({ "clientIdentifier": "c" })),
+        );
+        assert_eq!(v1["sessionId"], "parent");
+        assert_eq!(v1["cwd"], "/wt");
+        assert_eq!(v1["_meta"]["clientIdentifier"], "c");
+        assert_eq!(
+            v1["_meta"]["lody"]["forkAtTurn"],
+            json!({ "version": 1, "turnId": "turn-7" })
+        );
+        assert!(v1["_meta"].get("ai.lody/fork_at_turn").is_none());
+
+        let v2 = build_session_fork_params(AcpProtocolVersion::V2, cwd, &[], &fork, None);
+        assert_eq!(v2["_meta"]["ai.lody/fork_at_turn"]["turnId"], "turn-7");
+
+        let latest = AcpForkRequest {
+            fork_at_turn_id: None,
+            ..fork
+        };
+        let no_turn = build_session_fork_params(AcpProtocolVersion::V1, cwd, &[], &latest, None);
+        assert!(no_turn.get("_meta").is_none());
+
+        assert_eq!(
+            read_adapter_turn_id(&json!({ "_meta": { "lody": { "turnId": " t1 " } } })).as_deref(),
+            Some("t1")
+        );
+        assert_eq!(read_adapter_turn_id(&json!({ "_meta": {} })), None);
+    }
 
     #[test]
     fn downgrade_error_matches_only_unsupported_v2_codes() {
