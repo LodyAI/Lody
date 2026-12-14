@@ -160,23 +160,6 @@ pub(crate) fn resolve_roost_active_room(
     Ok(canonical)
 }
 
-fn resolve_roost_export_room(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    canonical: Option<&RoomKey>,
-    legacy: &RoomKey,
-) -> RoomKey {
-    if let Some(c) = canonical
-        && roost_room_has_turns(hub, workspace_id, c).unwrap_or(false)
-    {
-        return c.clone();
-    }
-    if roost_room_has_turns(hub, workspace_id, legacy).unwrap_or(false) {
-        return legacy.clone();
-    }
-    canonical.cloned().unwrap_or_else(|| legacy.clone())
-}
-
 fn derive_roost_owner_hex(writer_seed_b64: &str) -> PortResult<String> {
     let cache = OWNER_HEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(cached) = cache.lock().get(writer_seed_b64) {
@@ -1427,6 +1410,19 @@ fn read_raw_turn_batch(
     turn_ids: &[String],
     out: &mut Vec<RawTurnRecord>,
 ) -> PortResult<()> {
+    read_raw_turn_batch_with(hub, workspace_id, room, turn_ids, out, false)
+}
+
+/// `strict` turns a missing or undecodable turn into an error instead of
+/// skipping it; workspace export uses it so a bundle never silently drops turns.
+fn read_raw_turn_batch_with(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    turn_ids: &[String],
+    out: &mut Vec<RawTurnRecord>,
+    strict: bool,
+) -> PortResult<()> {
     if turn_ids.is_empty() {
         return Ok(());
     }
@@ -1439,24 +1435,49 @@ fn read_raw_turn_batch(
         },
     ) {
         Ok(Some(v)) => v,
+        Ok(None) if strict => {
+            return Err(strict_read_error(
+                "Roost conversation stream does not exist",
+            ));
+        }
         Ok(None) => return Ok(()),
         Err(err) if turn_ids.len() > 1 && err.kind == PortErrorKind::InvalidInput => {
             let mid = turn_ids.len() / 2;
-            read_raw_turn_batch(hub, workspace_id, room, &turn_ids[..mid], out)?;
-            read_raw_turn_batch(hub, workspace_id, room, &turn_ids[mid..], out)?;
+            read_raw_turn_batch_with(hub, workspace_id, room, &turn_ids[..mid], out, strict)?;
+            read_raw_turn_batch_with(hub, workspace_id, room, &turn_ids[mid..], out, strict)?;
             return Ok(());
         }
         Err(err) => return Err(err),
     };
     let Some(items) = snapshot.get("turns").and_then(Value::as_array) else {
-        return Ok(());
+        return if strict {
+            Err(strict_read_error("Malformed Roost turns response"))
+        } else {
+            Ok(())
+        };
     };
+    if strict && items.len() != turn_ids.len() {
+        return Err(strict_read_error(format!(
+            "Roost turns response length mismatch: expected {}, got {}",
+            turn_ids.len(),
+            items.len()
+        )));
+    }
     for item in items {
-        if let Ok(Some(record)) = decode_raw_turn_record(item, false) {
-            out.push(record);
+        match decode_raw_turn_record(item, strict) {
+            Ok(Some(record)) => out.push(record),
+            Ok(None) if strict => {
+                return Err(strict_read_error("Roost turn is missing turn payload"));
+            }
+            Err(reason) if strict => return Err(strict_read_error(reason)),
+            _ => {}
         }
     }
     Ok(())
+}
+
+fn strict_read_error(reason: impl Into<String>) -> PortError {
+    PortError::new(PortErrorKind::Internal, reason.into())
 }
 
 /// Walks Roost headers newest-first to determine whether `queued_turn_id`
@@ -1603,8 +1624,18 @@ fn read_room_projection(
     workspace_id: &WorkspaceId,
     room: &RoomKey,
 ) -> PortResult<RoomProjectionState> {
+    read_room_projection_with(hub, workspace_id, room, false)
+}
+
+fn read_room_projection_with(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    room: &RoomKey,
+    strict: bool,
+) -> PortResult<RoomProjectionState> {
     let mut before: Option<String> = None;
     let mut turn_ids: Vec<String> = Vec::new();
+    let mut seen_turn_ids: HashSet<String> = HashSet::new();
     loop {
         let Some(snapshot) = roost_read_query(
             hub,
@@ -1617,9 +1648,17 @@ fn read_room_projection(
             },
         )?
         else {
+            if strict {
+                return Err(strict_read_error(
+                    "Roost conversation stream does not exist",
+                ));
+            }
             return Ok(RoomProjectionState::default());
         };
         let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
+            if strict {
+                return Err(strict_read_error("Malformed Roost headers response"));
+            }
             break;
         };
         if headers.is_empty() {
@@ -1627,17 +1666,36 @@ fn read_room_projection(
         }
         let mut last_id: Option<String> = None;
         for item in headers {
-            if let Some(id) = item
+            if strict {
+                let status = item.get("status").and_then(Value::as_str);
+                if status != Some("found") {
+                    return Err(strict_read_error(format!(
+                        "Roost turn header is unavailable or incomplete (status: {})",
+                        status.unwrap_or("malformed")
+                    )));
+                }
+            }
+            let id = item
                 .get("header")
                 .and_then(|h| h.get("turn_id"))
                 .or_else(|| item.get("turn_id"))
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let id_owned = id.to_string();
-                last_id = Some(id_owned.clone());
-                turn_ids.push(id_owned);
+                .filter(|s| !s.is_empty());
+            let Some(id) = id else {
+                if strict {
+                    return Err(strict_read_error(
+                        "Malformed Roost turn header missing turn_id",
+                    ));
+                }
+                continue;
+            };
+            if strict && !seen_turn_ids.insert(id.to_string()) {
+                return Err(strict_read_error(format!(
+                    "Duplicate Roost turn header encountered while paging ({id})"
+                )));
             }
+            last_id = Some(id.to_string());
+            turn_ids.push(id.to_string());
         }
         if headers.len() < ROOST_READ_PAGE_LIMIT {
             break;
@@ -1645,6 +1703,11 @@ fn read_room_projection(
         match last_id {
             Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
                 before = Some(next_before);
+            }
+            _ if strict => {
+                return Err(strict_read_error(
+                    "Roost header pagination stalled without advancing cursor",
+                ));
             }
             _ => break,
         }
@@ -1656,9 +1719,9 @@ fn read_room_projection(
 
     let mut raw_turns = Vec::with_capacity(turn_ids.len());
     for chunk in turn_ids.chunks(ROOST_READ_PAGE_LIMIT) {
-        read_raw_turn_batch(hub, workspace_id, room, chunk, &mut raw_turns)?;
+        read_raw_turn_batch_with(hub, workspace_id, room, chunk, &mut raw_turns, strict)?;
     }
-    project_raw_turns(raw_turns, false).map_err(|msg| PortError::new(PortErrorKind::Internal, msg))
+    project_raw_turns(raw_turns, strict).map_err(strict_read_error)
 }
 
 pub(crate) fn roost_read_stored_entries(
@@ -1775,116 +1838,6 @@ pub(crate) enum RoostExportRead {
     Gap { reason: String },
 }
 
-enum RoostExportQueryError {
-    RoomNotFound,
-    InvalidInput(String),
-    Reason(String),
-}
-
-impl RoostExportQueryError {
-    fn into_reason(self, not_found_reason: &str) -> String {
-        match self {
-            Self::RoomNotFound => not_found_reason.to_string(),
-            Self::InvalidInput(msg) | Self::Reason(msg) => msg,
-        }
-    }
-}
-
-fn roost_export_query(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    query: RoostQuery,
-) -> Result<Value, RoostExportQueryError> {
-    match hub.engine().execute(ClientRequest::RoostRead {
-        namespace: workspace_id.0.clone(),
-        room: room.clone(),
-        query,
-    }) {
-        Ok(RpcResult::DocSnapshot { value, .. }) => {
-            let val = wire_to_value(&value)
-                .map_err(|e| RoostExportQueryError::Reason(e.message().to_string()))?;
-            Ok(val.get("data").cloned().unwrap_or(val))
-        }
-        Ok(_) => Err(RoostExportQueryError::Reason(
-            "unexpected rpc result while reading Roost stream".to_string(),
-        )),
-        Err(RepoError::RoomNotFound(_)) => Err(RoostExportQueryError::RoomNotFound),
-        Err(err) => {
-            let mapped = map_v2_err(err);
-            if mapped.kind == PortErrorKind::InvalidInput {
-                Err(RoostExportQueryError::InvalidInput(
-                    mapped.message().to_string(),
-                ))
-            } else {
-                Err(RoostExportQueryError::Reason(mapped.message().to_string()))
-            }
-        }
-    }
-}
-
-fn read_roost_export_cursor(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> Result<String, RoostExportQueryError> {
-    let data = roost_export_query(hub, workspace_id, room, RoostQuery::Changes)?;
-    let Some(cursor) = data.get("cursor").and_then(Value::as_str) else {
-        return Err(RoostExportQueryError::Reason(
-            "Malformed Roost changes response missing cursor".to_string(),
-        ));
-    };
-    if cursor.is_empty() {
-        return Err(RoostExportQueryError::Reason(
-            "Malformed Roost changes response with empty cursor".to_string(),
-        ));
-    }
-    Ok(cursor.to_string())
-}
-
-fn verify_empty_roost_stream_has_no_pending_or_rejected_events(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> Result<(), String> {
-    let mut after = "0".to_string();
-    loop {
-        let data = roost_export_query(
-            hub,
-            workspace_id,
-            room,
-            RoostQuery::Events {
-                after: after.clone(),
-                limit: ROOST_READ_PAGE_LIMIT,
-            },
-        )
-        .map_err(|e| e.into_reason("Roost conversation stream became unavailable"))?;
-        let Some(events) = data.get("events").and_then(Value::as_array) else {
-            return Err("Malformed Roost events response".to_string());
-        };
-        for ev in events {
-            let kind = ev.pointer("/change/kind").and_then(Value::as_str);
-            if !matches!(kind, Some("index_changed")) {
-                return Err(
-                    "Roost stream has events or rejected writes without complete turn headers"
-                        .to_string(),
-                );
-            }
-        }
-        if data.get("has_more").and_then(Value::as_bool) != Some(true) {
-            return Ok(());
-        }
-        let Some(next) = data
-            .get("next_cursor")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && *s != after.as_str())
-        else {
-            return Err("Roost events pagination stalled without advancing cursor".to_string());
-        };
-        after = next.to_string();
-    }
-}
-
 fn validate_export_entry_fields(expected_id: &str, entry: &Value) -> Result<(), String> {
     let has_id = entry
         .get("id")
@@ -1911,244 +1864,32 @@ fn validate_export_entry_fields(expected_id: &str, entry: &Value) -> Result<(), 
     Ok(())
 }
 
-fn read_roost_export_raw_turn_batch(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-    turn_ids: &[String],
-    out: &mut Vec<RawTurnRecord>,
-) -> Result<(), String> {
-    if turn_ids.is_empty() {
-        return Ok(());
-    }
-    let snapshot = match roost_export_query(
-        hub,
-        workspace_id,
-        room,
-        RoostQuery::Turns {
-            turn_ids: turn_ids.to_vec(),
-        },
-    ) {
-        Ok(v) => v,
-        Err(RoostExportQueryError::InvalidInput(_)) if turn_ids.len() > 1 => {
-            let mid = turn_ids.len() / 2;
-            read_roost_export_raw_turn_batch(hub, workspace_id, room, &turn_ids[..mid], out)?;
-            read_roost_export_raw_turn_batch(hub, workspace_id, room, &turn_ids[mid..], out)?;
-            return Ok(());
-        }
-        Err(err) => {
-            return Err(err.into_reason("Roost conversation stream became unavailable"));
-        }
-    };
-    let Some(items) = snapshot.get("turns").and_then(Value::as_array) else {
-        return Err("Malformed Roost turns response".to_string());
-    };
-    if items.len() != turn_ids.len() {
-        return Err(format!(
-            "Roost turns response length mismatch: expected {}, got {}",
-            turn_ids.len(),
-            items.len()
-        ));
-    }
-    for (expected_id, item) in turn_ids.iter().zip(items.iter()) {
-        let Some(rec) = decode_raw_turn_record(item, true)? else {
-            return Err(format!("Roost turn {expected_id} is missing turn payload"));
-        };
-        if rec.turn_id != *expected_id {
-            return Err(format!("Roost turn response id mismatch for {expected_id}"));
-        }
-        out.push(rec);
-    }
-    Ok(())
-}
-
+/// Reads a Roost conversation's visible turns for a workspace bundle. Like the
+/// TS exporter, any read failure becomes a gap instead of failing the export;
+/// unlike ordinary history reads, missing or malformed turns are failures.
 pub(crate) fn roost_export_visible_entries(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> RoostExportRead {
-    const MAX_ATTEMPTS: usize = 3;
-    let legacy = legacy_roost_room(session_id);
-    let canonical = match canonical_roost_room(workspace_id, session_id) {
-        Ok(room) => Some(room),
+    let projection = resolve_roost_active_room(hub, workspace_id, session_id)
+        .and_then(|room| read_room_projection_with(hub, workspace_id, &room, true));
+    let projection = match projection {
+        Ok(p) => p,
         Err(err) => {
-            if roost_room_has_turns(hub, workspace_id, &legacy).unwrap_or(false)
-                || roost_room_exists(hub, workspace_id, &legacy).unwrap_or(false)
-            {
-                None
-            } else {
-                return RoostExportRead::Gap {
-                    reason: err.to_string(),
-                };
-            }
+            return RoostExportRead::Gap {
+                reason: err.message().to_string(),
+            };
         }
     };
-    let mut room = resolve_roost_export_room(hub, workspace_id, canonical.as_ref(), &legacy);
-
-    for attempt in 0..MAX_ATTEMPTS {
-        let cursor_before = match read_roost_export_cursor(hub, workspace_id, &room) {
-            Ok(cursor) => cursor,
-            Err(RoostExportQueryError::RoomNotFound)
-                if canonical.as_ref().is_some_and(|c| c == &room) =>
-            {
-                room = legacy.clone();
-                match read_roost_export_cursor(hub, workspace_id, &room) {
-                    Ok(cursor) => cursor,
-                    Err(err) => {
-                        return RoostExportRead::Gap {
-                            reason: err.into_reason("Roost conversation stream does not exist"),
-                        };
-                    }
-                }
-            }
-            Err(err) => {
-                return RoostExportRead::Gap {
-                    reason: err.into_reason("Roost conversation stream does not exist"),
-                };
-            }
-        };
-
-        let mut before: Option<String> = None;
-        let mut turn_ids: Vec<String> = Vec::new();
-        let mut seen_turn_ids: HashSet<String> = HashSet::new();
-
-        loop {
-            let snapshot = match roost_export_query(
-                hub,
-                workspace_id,
-                &room,
-                RoostQuery::Headers {
-                    before: before.clone(),
-                    after: None,
-                    limit: ROOST_READ_PAGE_LIMIT,
-                },
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    let not_found_msg = if before.is_none() {
-                        "Roost conversation stream does not exist"
-                    } else {
-                        "Roost conversation stream became unavailable while paging headers"
-                    };
-                    return RoostExportRead::Gap {
-                        reason: err.into_reason(not_found_msg),
-                    };
-                }
-            };
-            let Some(headers) = snapshot.get("headers").and_then(Value::as_array) else {
-                return RoostExportRead::Gap {
-                    reason: "Malformed Roost headers response".to_string(),
-                };
-            };
-            if headers.is_empty() {
-                if before.is_none()
-                    && cursor_before != "0"
-                    && let Err(reason) = verify_empty_roost_stream_has_no_pending_or_rejected_events(
-                        hub,
-                        workspace_id,
-                        &room,
-                    )
-                {
-                    return RoostExportRead::Gap { reason };
-                }
-                break;
-            }
-            let mut last_id: Option<String> = None;
-            for item in headers {
-                let status = item.get("status").and_then(Value::as_str);
-                if status != Some("found") {
-                    return RoostExportRead::Gap {
-                        reason: format!(
-                            "Roost turn header is unavailable or incomplete (status: {})",
-                            status.unwrap_or("malformed")
-                        ),
-                    };
-                }
-                let Some(turn_id) = item
-                    .get("header")
-                    .and_then(|h| h.get("turn_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    return RoostExportRead::Gap {
-                        reason: "Malformed Roost turn header missing turn_id".to_string(),
-                    };
-                };
-                if !seen_turn_ids.insert(turn_id.to_string()) {
-                    return RoostExportRead::Gap {
-                        reason: format!(
-                            "Duplicate Roost turn header encountered while paging ({turn_id})"
-                        ),
-                    };
-                }
-                last_id = Some(turn_id.to_string());
-                turn_ids.push(turn_id.to_string());
-            }
-            if headers.len() < ROOST_READ_PAGE_LIMIT {
-                break;
-            }
-            match last_id {
-                Some(next_before) if before.as_deref() != Some(next_before.as_str()) => {
-                    before = Some(next_before);
-                }
-                _ => {
-                    return RoostExportRead::Gap {
-                        reason: "Roost header pagination stalled without advancing cursor"
-                            .to_string(),
-                    };
-                }
-            }
+    let mut entries = Vec::with_capacity(projection.visible.len());
+    for item in projection.visible {
+        if let Err(reason) = validate_export_entry_fields(&item.roost_turn_id, &item.entry) {
+            return RoostExportRead::Gap { reason };
         }
-
-        let mut raw_turns = Vec::with_capacity(turn_ids.len());
-        if !turn_ids.is_empty() {
-            turn_ids.reverse();
-            for chunk in turn_ids.chunks(ROOST_READ_PAGE_LIMIT) {
-                if let Err(reason) = read_roost_export_raw_turn_batch(
-                    hub,
-                    workspace_id,
-                    &room,
-                    chunk,
-                    &mut raw_turns,
-                ) {
-                    return RoostExportRead::Gap { reason };
-                }
-            }
-        }
-
-        let projection = match project_raw_turns(raw_turns, true) {
-            Ok(p) => p,
-            Err(reason) => return RoostExportRead::Gap { reason },
-        };
-        let mut entries = Vec::with_capacity(projection.visible.len());
-        for item in projection.visible {
-            if let Err(reason) = validate_export_entry_fields(&item.roost_turn_id, &item.entry) {
-                return RoostExportRead::Gap { reason };
-            }
-            entries.push(item.entry);
-        }
-
-        match read_roost_export_cursor(hub, workspace_id, &room) {
-            Ok(cursor_after) if cursor_after == cursor_before => {
-                return RoostExportRead::Entries(entries);
-            }
-            Ok(_) if attempt + 1 < MAX_ATTEMPTS => continue,
-            Ok(_) => {
-                return RoostExportRead::Gap {
-                    reason: "Roost conversation changed concurrently while exporting".to_string(),
-                };
-            }
-            Err(err) => {
-                return RoostExportRead::Gap {
-                    reason: err.into_reason("Roost conversation stream became unavailable"),
-                };
-            }
-        }
+        entries.push(item.entry);
     }
-
-    RoostExportRead::Gap {
-        reason: "Roost conversation changed concurrently while exporting".to_string(),
-    }
+    RoostExportRead::Entries(entries)
 }
 
 fn choose_primary_segment_id(
