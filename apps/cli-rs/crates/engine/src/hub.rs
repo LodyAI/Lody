@@ -16,6 +16,7 @@ use loro_repo_types::{
     FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind, WireValue,
 };
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -115,6 +116,28 @@ pub struct WorkspaceE2eeState {
     pub admitted_pubkeys: BTreeSet<[u8; 32]>,
 }
 
+/// Read-only diagnostic snapshot of a workspace's E2EE keyring lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceE2eeLifecycleState {
+    pub mode: WorkspaceSecurityMode,
+    pub active_write_epoch: Option<u32>,
+    pub installed_epochs: BTreeSet<u32>,
+    pub sealing_held: bool,
+    pub receiving_held: bool,
+    pub admitted_writer_count: usize,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WorkspaceE2eeLifecycleRecord {
+    pub(crate) content_version: u8,
+    pub(crate) active_write_epoch: Option<u32>,
+    pub(crate) installed_epochs: BTreeSet<u32>,
+    pub(crate) sealing_held: bool,
+    pub(crate) named_writers: BTreeSet<String>,
+    pub(crate) admitted_device_count: usize,
+}
+
 type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
 type RemoteRoomGenerationKey = (String, RoomKind, String);
 type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
@@ -132,6 +155,7 @@ pub struct LoroEngineHub {
     remote_room_generations: RemoteRoomGenerationMap,
     next_sync_generation: AtomicU64,
     workspace_e2ee: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeState>>,
+    workspace_e2ee_lifecycle: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeLifecycleRecord>>,
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
@@ -246,6 +270,7 @@ impl LoroEngineHub {
             remote_room_generations: RwLock::new(BTreeMap::new()),
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
+            workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
@@ -271,6 +296,7 @@ impl LoroEngineHub {
             remote_room_generations: RwLock::new(BTreeMap::new()),
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
+            workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
@@ -439,6 +465,9 @@ impl LoroEngineHub {
                 genesis_hash: st.genesis_hash_hex.clone(),
             };
         }
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return WorkspaceSecurityMode::Plaintext;
+        }
         if let Ok(Some(val)) = self.flock_get_optional(
             workspace_id,
             &RoomKey::meta(),
@@ -457,6 +486,7 @@ impl LoroEngineHub {
         signing_seed: [u8; 32],
         admitted_pubkeys: &[[u8; 32]],
     ) -> PortResult<[u8; 32]> {
+        let was_configured = self.keyring.has_namespace(&workspace_id.0);
         let signing_pubkey = self
             .keyring
             .configure_namespace(&workspace_id.0, genesis, Some(signing_seed))
@@ -485,6 +515,14 @@ impl LoroEngineHub {
                 admitted_pubkeys: admitted,
             },
         );
+        {
+            let mut lifecycle_guard = self.workspace_e2ee_lifecycle.write();
+            let entry = lifecycle_guard.entry(workspace_id.clone()).or_default();
+            if !was_configured {
+                *entry = WorkspaceE2eeLifecycleRecord::default();
+            }
+            entry.content_version = 0;
+        }
         let mode = WorkspaceSecurityMode::Encrypted {
             genesis_hash: genesis_hash_hex,
         };
@@ -512,6 +550,7 @@ impl LoroEngineHub {
                 "e2eeWorkspaceNotConfigured",
             ));
         }
+        let mut parsed = Vec::with_capacity(keys.len());
         for item in keys {
             let raw: [u8; 32] = item.key_bytes.as_slice().try_into().map_err(|_| {
                 PortError::new(
@@ -522,15 +561,326 @@ impl LoroEngineHub {
             let epoch = u32::try_from(item.epoch).map_err(|_| {
                 PortError::new(PortErrorKind::InvalidInput, "epoch exceeds u32 range")
             })?;
+            parsed.push((epoch, raw));
+        }
+        for (epoch, raw) in parsed {
             self.keyring
                 .install_epoch_key(&workspace_id.0, KeyEpoch(epoch), raw)
                 .map_err(map_v2_err)?;
+            self.workspace_e2ee_lifecycle
+                .write()
+                .entry(workspace_id.clone())
+                .or_default()
+                .installed_epochs
+                .insert(epoch);
         }
         Ok(())
     }
 
+    /// Activates or releases `receive_holds` on both the in-process protector and `RepoEngine`.
+    ///
+    /// Setting `held = true` enforces Red Line 3 by blocking inbound opens before halting engine
+    /// pulls; releasing (`held = false`) clears the protector hold before waking live pulls.
+    pub fn set_workspace_receive_hold(
+        &self,
+        workspace_id: &WorkspaceId,
+        held: bool,
+    ) -> PortResult<()> {
+        if held {
+            self.keyring.set_receiving_held(&workspace_id.0, true);
+            drop(self.execute(ClientRequest::KeyringHoldReceiving {
+                namespace: workspace_id.0.clone(),
+                writer: None,
+            })?);
+        } else {
+            self.keyring.set_receiving_held(&workspace_id.0, false);
+            if let Err(err) = self.execute(ClientRequest::KeyringReleaseReceiving {
+                namespace: workspace_id.0.clone(),
+                writer: None,
+            }) {
+                self.keyring.set_receiving_held(&workspace_id.0, true);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Controls active write epoch switching and `sealing_held` (Red Line 2 / 3).
+    ///
+    /// When `sealing_held == true`, outbound sealing is held immediately while inbound reads remain
+    /// operational (unless `receiving_held` is also active).
+    pub fn set_workspace_sealing_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        active_write_epoch: Option<u32>,
+        sealing_held: bool,
+    ) -> PortResult<()> {
+        if !self.keyring.has_namespace(&workspace_id.0) {
+            if sealing_held
+                && active_write_epoch.is_none()
+                && self.workspace_e2ee.read().contains_key(workspace_id)
+            {
+                let mut guard = self.workspace_e2ee_lifecycle.write();
+                let entry = guard.entry(workspace_id.clone()).or_default();
+                entry.sealing_held = true;
+                entry.active_write_epoch = None;
+                return Ok(());
+            }
+            return Err(PortError::capability_unavailable(
+                "e2eeWorkspaceNotConfigured",
+            ));
+        }
+
+        let (named_writers, prev_write_epoch, highest_installed) = {
+            let guard = self.workspace_e2ee_lifecycle.read();
+            match guard.get(workspace_id) {
+                Some(rec) => (
+                    rec.named_writers.iter().cloned().collect::<Vec<_>>(),
+                    rec.active_write_epoch,
+                    rec.installed_epochs.last().copied(),
+                ),
+                None => (Vec::new(), None, None),
+            }
+        };
+
+        if sealing_held {
+            self.keyring
+                .hold_sealing(&workspace_id.0, None)
+                .map_err(map_v2_err)?;
+            for writer in &named_writers {
+                self.keyring
+                    .hold_sealing(&workspace_id.0, Some(writer))
+                    .map_err(map_v2_err)?;
+            }
+            if let Some(epoch) = active_write_epoch {
+                self.keyring
+                    .set_seal_epoch(&workspace_id.0, KeyEpoch(epoch))
+                    .map_err(map_v2_err)?;
+            }
+        } else {
+            if let Some(epoch) = active_write_epoch {
+                self.keyring
+                    .set_seal_epoch(&workspace_id.0, KeyEpoch(epoch))
+                    .map_err(map_v2_err)?;
+            } else if prev_write_epoch.is_some()
+                && let Some(highest) = highest_installed
+            {
+                self.keyring
+                    .set_seal_epoch(&workspace_id.0, KeyEpoch(highest))
+                    .map_err(map_v2_err)?;
+            }
+            self.keyring
+                .release_sealing(&workspace_id.0, None)
+                .map_err(map_v2_err)?;
+            for writer in &named_writers {
+                self.keyring
+                    .release_sealing(&workspace_id.0, Some(writer))
+                    .map_err(map_v2_err)?;
+            }
+        }
+
+        let mut guard = self.workspace_e2ee_lifecycle.write();
+        let entry = guard.entry(workspace_id.clone()).or_default();
+        entry.sealing_held = sealing_held;
+        entry.active_write_epoch = active_write_epoch;
+        Ok(())
+    }
+
+    /// Synchronizes the admitted Ed25519 writer public key set, revoking removed writers.
+    pub fn sync_workspace_admitted_writers(
+        &self,
+        workspace_id: &WorkspaceId,
+        admitted_pubkeys: BTreeSet<[u8; 32]>,
+    ) -> PortResult<()> {
+        if !self.keyring.has_namespace(&workspace_id.0) {
+            return Err(PortError::capability_unavailable(
+                "e2eeWorkspaceNotConfigured",
+            ));
+        }
+        let previous = self
+            .workspace_e2ee
+            .read()
+            .get(workspace_id)
+            .map(|st| st.admitted_pubkeys.clone())
+            .unwrap_or_default();
+
+        let mut newly_added = Vec::new();
+        for pk in &admitted_pubkeys {
+            if !previous.contains(pk) {
+                if let Err(err) = self.keyring.admit_writer_pubkey(&workspace_id.0, *pk) {
+                    for rollback_pk in newly_added {
+                        self.keyring
+                            .revoke_writer_pubkey(&workspace_id.0, &rollback_pk);
+                    }
+                    return Err(map_v2_err(err));
+                }
+                newly_added.push(*pk);
+            } else {
+                // Re-admit to ensure keyring state matches even if cleared externally.
+                self.keyring
+                    .admit_writer_pubkey(&workspace_id.0, *pk)
+                    .map_err(map_v2_err)?;
+            }
+        }
+        for old_pk in &previous {
+            if !admitted_pubkeys.contains(old_pk) {
+                self.keyring.revoke_writer_pubkey(&workspace_id.0, old_pk);
+            }
+        }
+        if let Some(st) = self.workspace_e2ee.write().get_mut(workspace_id) {
+            st.admitted_pubkeys = admitted_pubkeys;
+        }
+        Ok(())
+    }
+
+    /// Evicts in-memory namespace keys under an active `receive_holds` barrier (Red Line 3).
+    ///
+    /// Retains the workspace's encrypted mode pin (`workspace_e2ee`) so no plaintext downgrade can
+    /// occur while keys are absent; keeps `receiving_held` active when `hold_receiving == true`.
+    pub fn clear_workspace_keyring_under_hold(
+        &self,
+        workspace_id: &WorkspaceId,
+        hold_receiving: bool,
+    ) -> PortResult<()> {
+        self.set_workspace_receive_hold(workspace_id, true)?;
+        self.keyring.clear_namespace_keys(&workspace_id.0);
+        if let Some(st) = self.workspace_e2ee.write().get_mut(workspace_id) {
+            st.admitted_pubkeys.clear();
+        }
+        {
+            let mut guard = self.workspace_e2ee_lifecycle.write();
+            let entry = guard.entry(workspace_id.clone()).or_default();
+            entry.installed_epochs.clear();
+            entry.active_write_epoch = None;
+            entry.sealing_held = true;
+            entry.named_writers.clear();
+            entry.admitted_device_count = 0;
+        }
+        if !hold_receiving {
+            self.set_workspace_receive_hold(workspace_id, false)?;
+        }
+        Ok(())
+    }
+
+    /// Returns a read-only diagnostic snapshot of the workspace's E2EE keyring lifecycle state.
+    pub fn workspace_e2ee_lifecycle_state(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> WorkspaceE2eeLifecycleState {
+        let mode = self.workspace_security_mode(workspace_id);
+        let e2ee = self.workspace_e2ee.read().get(workspace_id).cloned();
+        let lifecycle = self
+            .workspace_e2ee_lifecycle
+            .read()
+            .get(workspace_id)
+            .cloned();
+        let receiving_held = self.keyring.is_receiving_held(&workspace_id.0)
+            || self.engine.keyring_is_receiving_held(&workspace_id.0);
+
+        let mut installed_epochs = BTreeSet::new();
+        let mut active_write_epoch = None;
+        let mut sealing_held = false;
+        let mut admitted_writer_count = e2ee.as_ref().map_or(0, |st| st.admitted_pubkeys.len());
+
+        if let Some(record) = lifecycle {
+            for ep in record.installed_epochs {
+                if self.keyring.has_epoch_key(&workspace_id.0, KeyEpoch(ep)) {
+                    installed_epochs.insert(ep);
+                }
+            }
+            active_write_epoch = record
+                .active_write_epoch
+                .filter(|ep| installed_epochs.contains(ep));
+            sealing_held = record.sealing_held;
+            if record.content_version == 1 {
+                admitted_writer_count = record.admitted_device_count;
+            }
+        }
+
+        WorkspaceE2eeLifecycleState {
+            mode,
+            active_write_epoch,
+            installed_epochs,
+            sealing_held,
+            receiving_held,
+            admitted_writer_count,
+        }
+    }
+
     pub fn workspace_e2ee_state(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceE2eeState> {
         self.workspace_e2ee.read().get(workspace_id).cloned()
+    }
+
+    pub(crate) fn clear_workspace_keyring_memory(&self, workspace_id: &WorkspaceId) {
+        if self.engine.keyring_is_receiving_held(&workspace_id.0) {
+            self.keyring.clear_namespace_keys(&workspace_id.0);
+        } else {
+            self.keyring.clear_namespace(&workspace_id.0);
+        }
+        if let Some(st) = self.workspace_e2ee.write().get_mut(workspace_id) {
+            st.admitted_pubkeys.clear();
+        }
+        let mut guard = self.workspace_e2ee_lifecycle.write();
+        let entry = guard.entry(workspace_id.clone()).or_default();
+        entry.installed_epochs.clear();
+        entry.active_write_epoch = None;
+        entry.sealing_held = true;
+        entry.named_writers.clear();
+        entry.admitted_device_count = 0;
+    }
+
+    pub(crate) fn record_declarative_keyring_v0(
+        &self,
+        workspace_id: &WorkspaceId,
+        genesis: [u8; 32],
+        signing_pubkey: [u8; 32],
+        admitted_pubkeys: BTreeSet<[u8; 32]>,
+        named_writers: BTreeSet<String>,
+        installed_epochs: BTreeSet<u32>,
+    ) {
+        let genesis_hash_hex = hex::encode(genesis);
+        self.workspace_e2ee.write().insert(
+            workspace_id.clone(),
+            WorkspaceE2eeState {
+                genesis,
+                genesis_hash_hex,
+                signing_pubkey,
+                admitted_pubkeys,
+            },
+        );
+        let mut guard = self.workspace_e2ee_lifecycle.write();
+        let entry = guard.entry(workspace_id.clone()).or_default();
+        entry.content_version = 0;
+        entry.named_writers = named_writers;
+        entry.installed_epochs = installed_epochs;
+        entry.admitted_device_count = 0;
+    }
+
+    pub(crate) fn record_declarative_keyring_v1(
+        &self,
+        workspace_id: &WorkspaceId,
+        genesis: [u8; 32],
+        signing_pubkey: [u8; 32],
+        admitted_device_count: usize,
+        named_writers: BTreeSet<String>,
+        installed_epochs: BTreeSet<u32>,
+    ) {
+        let genesis_hash_hex = hex::encode(genesis);
+        self.workspace_e2ee.write().insert(
+            workspace_id.clone(),
+            WorkspaceE2eeState {
+                genesis,
+                genesis_hash_hex,
+                signing_pubkey,
+                admitted_pubkeys: BTreeSet::new(),
+            },
+        );
+        let mut guard = self.workspace_e2ee_lifecycle.write();
+        let entry = guard.entry(workspace_id.clone()).or_default();
+        entry.content_version = 1;
+        entry.named_writers = named_writers;
+        entry.installed_epochs = installed_epochs;
+        entry.admitted_device_count = admitted_device_count;
     }
 
     pub fn configure_remote(
@@ -873,7 +1223,7 @@ impl LoroEngineHub {
         })
     }
 
-    pub fn drop_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+    fn clear_workspace_memory_for_drop(&self, workspace_id: &WorkspaceId) {
         self.created_rooms
             .write()
             .retain(|(ns, _, _)| ns != &workspace_id.0);
@@ -881,14 +1231,89 @@ impl LoroEngineHub {
         self.session_doc_locks
             .lock()
             .retain(|(ns, _), _| ns != &workspace_id.0);
+        self.agents.lock().remove(workspace_id);
         self.workspace_e2ee.write().remove(workspace_id);
+        self.workspace_e2ee_lifecycle.write().remove(workspace_id);
         self.keyring.clear_namespace(&workspace_id.0);
-        lody_telemetry::ResultObserveExt::log_warn_if_err(
-            self.engine.execute(ClientRequest::DropNamespace {
-                namespace: workspace_id.0.clone(),
-            }),
-            "engine.drop_namespace",
+    }
+
+    fn block_on_engine_async(&self, request: ClientRequest) -> PortResult<RpcResult> {
+        let engine = Arc::clone(&self.engine);
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(engine.execute_async(request)))
+                        .map_err(map_v2_err)
+                }
+                _ => std::thread::scope(|scope| {
+                    scope
+                        .spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| {
+                                    PortError::new(
+                                        PortErrorKind::Internal,
+                                        format!("failed to build current-thread runtime: {e}"),
+                                    )
+                                })?;
+                            rt.block_on(engine.execute_async(request))
+                                .map_err(map_v2_err)
+                        })
+                        .join()
+                        .map_err(|_| {
+                            PortError::new(
+                                PortErrorKind::Internal,
+                                "engine async worker thread panicked",
+                            )
+                        })?
+                }),
+            },
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| {
+                        PortError::new(
+                            PortErrorKind::Internal,
+                            format!("failed to build current-thread runtime: {e}"),
+                        )
+                    })?;
+                rt.block_on(engine.execute_async(request))
+                    .map_err(map_v2_err)
+            }
+        }
+    }
+
+    /// Fail-closed namespace wipe (Red Line 5): immediately scrubs in-memory E2EE state and
+    /// keyring secrets, then awaits `DropNamespace` and propagates any durable removal error.
+    pub async fn drop_workspace_fail_closed_async(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        self.clear_workspace_memory_for_drop(workspace_id);
+        drop(
+            self.engine
+                .execute_async(ClientRequest::DropNamespace {
+                    namespace: workspace_id.0.clone(),
+                })
+                .await
+                .map_err(map_v2_err)?,
         );
         Ok(())
+    }
+
+    /// Synchronous wrapper around [`Self::drop_workspace_fail_closed_async`], propagating all
+    /// `DropNamespace` errors instead of swallowing them.
+    pub fn drop_workspace_fail_closed(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.clear_workspace_memory_for_drop(workspace_id);
+        drop(self.block_on_engine_async(ClientRequest::DropNamespace {
+            namespace: workspace_id.0.clone(),
+        })?);
+        Ok(())
+    }
+
+    pub fn drop_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.drop_workspace_fail_closed(workspace_id)
     }
 }
