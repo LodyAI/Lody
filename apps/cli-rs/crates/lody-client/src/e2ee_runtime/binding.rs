@@ -38,7 +38,6 @@ pub(crate) struct WorkspaceEntry {
     pub(super) pending_pairing: Option<PendingPairingEntry>,
     pub(super) revoked_reason: Option<WipeReason>,
     pub(super) key_id: String,
-    pub(super) unlocked: bool,
 }
 
 pub(super) fn build_runtime_config(
@@ -83,6 +82,8 @@ fn ensure_entry<'a>(
             Some(gid) => Arc::new(E2eeRuntime::for_group(cfg, gid)),
             None => Arc::new(E2eeRuntime::new(cfg)),
         };
+        // A fresh runtime starts locked; `unlocked_workspaces` is the only unlock record.
+        engine.unlocked_workspaces.write().remove(workspace_id);
         map.insert(
             workspace_id.clone(),
             WorkspaceEntry {
@@ -90,7 +91,6 @@ fn ensure_entry<'a>(
                 pending_pairing: None,
                 revoked_reason: None,
                 key_id: DEFAULT_KEK_ID.to_string(),
-                unlocked: false,
             },
         );
     }
@@ -290,10 +290,6 @@ impl LoroE2eeRuntimeEngine {
         } else {
             self.unlocked_workspaces.write().remove(workspace_id);
         }
-        let mut guard = self.workspaces.lock().await;
-        if let Some(entry) = guard.get_mut(workspace_id) {
-            entry.unlocked = unlocked;
-        }
     }
 
     pub(super) async fn record_revoked_reason(
@@ -305,7 +301,6 @@ impl LoroE2eeRuntimeEngine {
         let mut guard = self.workspaces.lock().await;
         if let Some(entry) = guard.get_mut(workspace_id) {
             entry.revoked_reason.get_or_insert(reason);
-            entry.unlocked = false;
         }
     }
 
@@ -674,7 +669,6 @@ impl LoroE2eeRuntimeEngine {
             if let Some(entry) = guard.get_mut(workspace_id) {
                 entry.revoked_reason.get_or_insert(reason);
                 entry.pending_pairing = None;
-                entry.unlocked = false;
             }
         }
         let wipe_completed = after.wiped_reason.is_some();
@@ -747,7 +741,6 @@ impl LoroE2eeRuntimeEngine {
             if let Some(entry) = guard.get_mut(workspace_id) {
                 entry.revoked_reason = Some(reason);
                 entry.pending_pairing = None;
-                entry.unlocked = false;
             }
         }
         self.emit_state(E2eeState::PinRejected {
@@ -824,11 +817,11 @@ pub(super) async fn resolve_active_device_credential_hex(
         }
     };
 
-    let (revoked_reason, entry_unlocked) = {
+    let (revoked_reason, entry_exists) = {
         let guard = engine.workspaces.lock().await;
-        guard.get(workspace_id).map_or((None, false), |entry| {
-            (entry.revoked_reason, entry.unlocked)
-        })
+        guard
+            .get(workspace_id)
+            .map_or((None, false), |entry| (entry.revoked_reason, true))
     };
     if let Some(reason) = revoked_reason {
         return Err(PortError::new(
@@ -878,7 +871,7 @@ pub(super) async fn resolve_active_device_credential_hex(
             "e2ee workspace custody blob is empty",
         ));
     }
-    if !(entry_unlocked && in_unlocked_set) {
+    if !(entry_exists && in_unlocked_set) {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "e2ee workspace is locked; unlock before accessing device credential",
