@@ -61,7 +61,7 @@ Per identity, share `repo.sqlite3`, not replicas. Meta/Flock cursors use
 Process seeds are captured with document loading in one SQLite transaction and
 require nonempty peer clocks covered by the synchronized document's applied version
 and no pending updates;
-process saves and deletions stay in memory. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
+process cursors persist monotonically in `cli_process_doc_cursors` after `persistDocNow`, never writing shared daemon rows. The [decision](../../../../../.agents/notes/implemented/architecture/2026-09-27-loro-repo-flock-persistence-migration.md)
 explains why unchecked shared reads lose data. Never use a shared `remoteCursorStore`
 or schedule-only `onPersist*`. The incomplete-recovery scope survives reattachment.
 Its metadata persists independently of cursors; only daemons publish it.

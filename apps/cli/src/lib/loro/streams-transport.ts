@@ -106,12 +106,37 @@ export async function createCliStreamsTransport(args: {
   const tokenProvider = args.tokenProvider;
   const gatewayBaseUrl = await prepareCliStreamsGatewayBaseUrl(tokenProvider);
   const auth = tokenProvider.createAuthCallback();
+  const basePersistence = createRepoStreamsPersistence(args.repo, {
+    documentRemoteCursorStore: args.documentRemoteCursorStore,
+  });
+  const processDocumentCursors =
+    args.documentRemoteCursorStore instanceof ProcessDocumentRemoteCursorStore
+      ? args.documentRemoteCursorStore
+      : null;
+  const basePersistDoc = basePersistence.persistDoc;
+  const persistence =
+    processDocumentCursors && basePersistDoc
+      ? {
+          ...basePersistence,
+          persistDoc: async (
+            docId: string,
+            doc: Parameters<typeof basePersistDoc>[1]
+          ): Promise<void> => {
+            await basePersistDoc(docId, doc);
+            processDocumentCursors.recordPersistedDocument(
+              getLoroStreamIdForDocId(args.workspaceId, docId),
+              docId,
+              doc
+            );
+          },
+        }
+      : basePersistence;
 
   return {
     gatewayBaseUrl,
     tokenProvider,
     adapter: createWorkspaceStreamsTransportAdapter(
-      (persistence) =>
+      (resolvedPersistence) =>
         new CliStreamsTransportAdapter(
           {
             incompleteRecoveryScope: args.incompleteRecoveryScope,
@@ -167,7 +192,7 @@ export async function createCliStreamsTransport(args: {
                   }) satisfies StreamsRoomPayloadProtectionResolver,
                 }
               : { payloadProtection: undefined }),
-            persistence,
+            persistence: resolvedPersistence,
           },
           args.documentRemoteCursorStore,
           (docId) => getLoroStreamIdForDocId(args.workspaceId, docId)
@@ -175,9 +200,7 @@ export async function createCliStreamsTransport(args: {
       {
         auth,
         owner: args.incompleteRecoveryScope ?? args.repo,
-        persistence: createRepoStreamsPersistence(args.repo, {
-          documentRemoteCursorStore: args.documentRemoteCursorStore,
-        }),
+        persistence,
         recoverFlockCheckpointsOnTimeout: true,
       }
     ),
