@@ -1271,8 +1271,8 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
     };
     let got_mq = got2["doc"]["mq"].as_array().expect("reopened mq array");
     assert_eq!(got_mq.len(), 2);
-    assert_eq!(got_mq[0]["turnId"], "t-1");
-    assert_eq!(got_mq[1]["turnId"], "t-2");
+    assert_eq!(got_mq[0]["userTurnId"], "t-1");
+    assert_eq!(got_mq[1]["userTurnId"], "t-2");
 
     // Independent TS-convention reader: raw LoroDoc movable_list + RepoClient TS schema.
     let reader_client = hub2.engine().connect_in_process(ClientOptions::default());
@@ -1300,12 +1300,12 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
                 let Some(ValueOrContainer::Container(Container::Map(m))) = ml.get(i) else {
                     panic!("expected LoroMap item at mq[{i}]");
                 };
-                let Some(ValueOrContainer::Value(LoroValue::String(tid))) = m.get("turnId") else {
-                    panic!("turnId must be atomic Value string");
-                };
-                let Some(ValueOrContainer::Value(LoroValue::String(prompt))) = m.get("prompt")
+                let Some(ValueOrContainer::Value(LoroValue::String(tid))) = m.get("userTurnId")
                 else {
-                    panic!("prompt must be atomic Value string");
+                    panic!("userTurnId must be atomic Value string");
+                };
+                let Some(ValueOrContainer::Value(LoroValue::String(prompt))) = m.get("task") else {
+                    panic!("task must be atomic Value string");
                 };
                 (tid.to_string(), prompt.to_string())
             })
@@ -1353,10 +1353,10 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
         ts_arr[0]["$cid"].as_str().is_some_and(|s| !s.is_empty()),
         "expected $cid on mq[0], got {ts_arr:?}"
     );
-    assert_eq!(ts_arr[0]["turnId"], "t-1");
-    assert_eq!(ts_arr[0]["prompt"], "first mq prompt");
-    assert_eq!(ts_arr[1]["turnId"], "t-2");
-    assert_eq!(ts_arr[1]["prompt"], "second mq prompt");
+    assert_eq!(ts_arr[0]["userTurnId"], "t-1");
+    assert_eq!(ts_arr[0]["task"], "first mq prompt");
+    assert_eq!(ts_arr[1]["userTurnId"], "t-2");
+    assert_eq!(ts_arr[1]["task"], "second mq prompt");
 
     // Dequeue head item (`t-1`), then enqueue `t-3`, and verify independent reader sees `[t-2, t-3]` once each.
     let ClientReply::Json { data: prom, .. } = rt2
@@ -1372,7 +1372,7 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
     else {
         panic!("json reply");
     };
-    assert_eq!(prom["promoted"]["turnId"], "t-1");
+    assert_eq!(prom["promoted"]["userTurnId"], "t-1");
     drop(
         rt2.execute(ClientCommand::Session {
             action: "send_message".into(),
@@ -1490,14 +1490,12 @@ fn ts_mq_item(user_turn_id: &str, task: &str, timestamp: &str) -> Value {
 fn mq_item_id_and_body(item: &Value) -> (String, String) {
     let id = item
         .get("userTurnId")
-        .or_else(|| item.get("turnId"))
         .and_then(Value::as_str)
-        .expect("mq item must expose userTurnId or turnId");
+        .expect("mq item must expose userTurnId");
     let body = item
         .get("task")
-        .or_else(|| item.get("prompt"))
         .and_then(Value::as_str)
-        .expect("mq item must expose task or prompt");
+        .expect("mq item must expose task");
     (id.to_string(), body.to_string())
 }
 
@@ -1519,11 +1517,11 @@ fn read_raw_movable_mq_entries(raw_bytes: &[u8]) -> Vec<(String, String)> {
             let Some(ValueOrContainer::Container(Container::Map(m))) = ml.get(i) else {
                 panic!("expected LoroMap item at mq[{i}]");
             };
-            let id = match m.get("userTurnId").or_else(|| m.get("turnId")) {
+            let id = match m.get("userTurnId") {
                 Some(ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
                 other => panic!("expected atomic string turn id at mq[{i}], got {other:?}"),
             };
-            let body = match m.get("task").or_else(|| m.get("prompt")) {
+            let body = match m.get("task") {
                 Some(ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
                 other => panic!("expected atomic string body at mq[{i}], got {other:?}"),
             };
