@@ -123,6 +123,7 @@ loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "ca24d
 loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "ca24d50d70623662c4cfbbd26c5ff49a6117caa2" }
 loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "ca24d50d70623662c4cfbbd26c5ff49a6117caa2" }
 loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "ca24d50d70623662c4cfbbd26c5ff49a6117caa2" }
+zip = { version = "=9.9.0", default-features = false }
 
 [profile.release]
 opt-level = 3

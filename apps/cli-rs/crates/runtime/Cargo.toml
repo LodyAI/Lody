@@ -11,7 +11,6 @@ async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 fd-lock.workspace = true
-flate2.workspace = true
 flock-rs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
@@ -35,6 +34,7 @@ tokio-util.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 lody-engine.workspace = true
