@@ -125,17 +125,15 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<BTreeMap<String, NormalizedSessionMeta>> {
+        if let Some(dp) = &self.data_plane {
+            return Ok(self
+                .load_workspace_session_metas_with_raw(dp.as_ref(), workspace_id)
+                .await?
+                .0);
+        }
         let now_ms = self.deps.clock.now_epoch_ms().as_i64();
         let mut by_id = BTreeMap::new();
-        if let Some(dp) = &self.data_plane {
-            let rows = dp.list_workspace_session_meta_fields(workspace_id)?;
-            for (sid, fields) in rows {
-                by_id.insert(
-                    sid.clone(),
-                    normalize_meta_from_fields(&sid, &fields, now_ms),
-                );
-            }
-        } else if let Ok(metas) = self.deps.engine.list_session_metas(workspace_id) {
+        if let Ok(metas) = self.deps.engine.list_session_metas(workspace_id) {
             for snap in metas {
                 if snap.deleted {
                     continue;
@@ -187,6 +185,42 @@ impl DaemonRuntime {
             }
         }
 
+        self.overlay_live_session_state(workspace_id, &mut by_id, now_ms)
+            .await;
+        Ok(by_id)
+    }
+
+    /// One Meta scan that returns both the normalized metas (with live actor sessions and
+    /// archive state overlaid, as [`Self::load_workspace_session_metas`]) and the raw fields.
+    pub(super) async fn load_workspace_session_metas_with_raw(
+        &self,
+        dp: &dyn lody_ports::DataPlaneSyncPort,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<(
+        BTreeMap<String, NormalizedSessionMeta>,
+        BTreeMap<String, serde_json::Map<String, Value>>,
+    )> {
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        let raw: BTreeMap<_, _> = dp
+            .list_workspace_session_meta_fields(workspace_id)?
+            .into_iter()
+            .collect();
+        let mut by_id: BTreeMap<String, NormalizedSessionMeta> = raw
+            .iter()
+            .map(|(sid, fields)| (sid.clone(), normalize_meta_from_fields(sid, fields, now_ms)))
+            .collect();
+        self.overlay_live_session_state(workspace_id, &mut by_id, now_ms)
+            .await;
+        Ok((by_id, raw))
+    }
+
+    /// Adds live actor sessions not yet in Flock Meta and marks archived sessions.
+    async fn overlay_live_session_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        by_id: &mut BTreeMap<String, NormalizedSessionMeta>,
+        now_ms: i64,
+    ) {
         let ws_handles = self.workspaces.read().workspace_sessions(workspace_id);
         for (sid, handle) in ws_handles {
             if by_id.contains_key(&sid.0) {
@@ -241,7 +275,6 @@ impl DaemonRuntime {
                 meta.archived = true;
             }
         }
-        Ok(by_id)
     }
 
     pub(super) async fn read_session_raw_history_entries(

@@ -1,7 +1,7 @@
 use crate::loro_session_runner::LoroTurnSettlement;
 use crate::mcp_session_read_helpers::{
-    NormalizedSessionMeta, format_iso_millis, non_empty_str, normalize_meta_from_fields,
-    resolve_logical_parent_id, resolve_root_conversation_id,
+    NormalizedSessionMeta, format_iso_millis, non_empty_str, resolve_logical_parent_id,
+    resolve_root_conversation_id,
 };
 use crate::{DaemonDependencies, DaemonRuntime};
 
@@ -756,16 +756,10 @@ impl DaemonRuntime {
             .data_plane
             .as_ref()
             .ok_or_else(|| err_struct("UNAVAILABLE", "Local data plane is not attached", true))?;
-        let raw_fields = data_plane
-            .list_workspace_session_meta_fields(workspace_id)
-            .map_err(map_port_err)?
-            .into_iter()
-            .collect::<BTreeMap<_, _>>();
-        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
-        let metas: BTreeMap<String, NormalizedSessionMeta> = raw_fields
-            .iter()
-            .map(|(sid, fields)| (sid.clone(), normalize_meta_from_fields(sid, fields, now_ms)))
-            .collect();
+        let (metas, raw_fields) = self
+            .load_workspace_session_metas_with_raw(data_plane.as_ref(), workspace_id)
+            .await
+            .map_err(map_port_err)?;
 
         let actor_handle = self.session_handle(workspace_id, invoking_session_id);
         let loro_meta = metas.get(&invoking_session_id.0);
