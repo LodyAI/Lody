@@ -17,6 +17,7 @@ hex.workspace = true
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-core.workspace = true
+lody-env.workspace = true
 lody-kernel.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true

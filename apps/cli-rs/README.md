@@ -4,7 +4,8 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 
 ## Workspace layout
 
-- `bins/lody` — Composition root and single executable (`lody`). Default build wires the pure local composition without linking `lody-backend`; `--features connected` links vendor-neutral backend implementations.
+- `bins/lody` — CLI/daemon composition root (`lody`). Default build wires the pure local composition without linking `lody-backend`; `--features connected` links vendor-neutral backend implementations.
+- `bins/lody-app-server` — Desktop resident app-server composition root (`lody-app-server`) providing three-role isolation, bidirectional JSON-RPC 2.0 + binary frame routing, and schema codegen. Default build stays local-only; `--features connected` enables optional `lody-backend` integration.
 - `crates/env` (`lody-env`) — Single source of truth for all environment variable names (`keys`), proxy and loopback `NO_PROXY` forwarding, `ELECTRON_RUN_AS_NODE` filtering, allowlisted `mcp-stdio` spawn environment construction, and typed process environment loaders (`HostEnv`, `McpStdioEnv`, `ConformanceEnv`), enforced workspace-wide via `clippy.toml`.
 - `crates/ports` (`lody-ports`) — Pure port traits and shared domain identifiers (`MachineIdentityPort`, `EnginePort`, `ScheduleRepoPort`, `HistoryPort`, `InboxStorePort`, `ScheduleLedgerPort`, `AutomationStorePort`, `AutomationSandboxPort`, `PrPollerStorePort`, `AcpLauncherPort`, `WorktreePort`, `BackendPort`, `McpServerTransport`, `VerifiedPrincipal` including `AgentSession`).
 - `crates/kernel` (`lody-kernel`) — Pure deterministic session, turn, bounded 30s late-stream presence lease, native `sessionActivity`, unified-inbox, 5-field POSIX/IANA-TZ Schedule slot planner (DST nonexistent-wall-time skip, misfire, overlap, retry, single-deferred-run capacity gate), Automation wait/continuation receipt transitions, and PR-poller token-bucket/lane-fairness state machines; zero I/O, zero clock, zero async runtime.
@@ -15,7 +16,7 @@ Rust CLI (`lody`), execution daemon (`lodyd`), and black-box business conformanc
 - `crates/sandbox` (`lody-sandbox`) — Isolated QuickJS (`rquickjs`) CodeMode condition evaluator (`16 MiB` memory limit, `512 KiB` stack limit, interrupt deadline, `<= 32` host calls, `128 KiB` tool I/O bound, frozen `ctx.read` / unauthenticated `GET`/`HEAD` `ctx.fetch` / workdir-contained no-shell `ctx.exec`).
 - `crates/lody-agent` (`lody-agent`) — Machine-level agent runtime and Sorbet control surface (`AgentRuntimePort`, `AgentSessionHandle`, `SorbetControlPort`, `SorbetControlCommand`, `StoreMirrorSink`), `ACP over stdio` client (including `_lody/session/activity_update` v1, acknowledged `steering` capability negotiation & 3-state `Applied | NotApplied | Unknown` handshake, HTTP, stdio, and negotiated SSE `mcpServers` mounting, and isolated `_lody/session/archive` negotiation), process-group containment, and proxy-aware SHA-256 verified managed runtime artifact installer (`reqwest` + offline bundle).
 - `crates/worktree` (`lody-worktree`) — Git worktrees with preserved `base_branch`, lightweight git summary, paginated branch queries & guarded branch checkout, root-contained project/worktree file listing & reads (including binary image base64 previews), picker directory browsing & atomic folder creation, `SKILL.md` frontmatter & SHA-256 fingerprint scanning, host-side file path search ranking, `LTD1` v2 FastCDC + `gzip`/`zstd` content-addressed `TurnDiffStore` (`WorktreeBranch` with `git_diff_base_ref_candidates` vs `UncommittedOnly` scopes), and `.gitignore`-aware parallel file tree scanning (`ignore`).
-- `crates/engine` (`lody-engine`) — Clean `Unavailable` port stubs (`RepoEngineClient`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`) awaiting the standalone `loro-repo-engine` process, Flock catalogs/registry, and Roost history storage.
+- `crates/engine` (`lody-engine`) — Official Rust `loro-repo-engine` / `flock-rs` / `loro` adapter implementations (`LoroEngineHub`, `RepoEngineClient`, `ExecutionIntentAuthority`, `FlockProjectStore`, `EngineScheduleRepo`, `RoostHistoryStore`, `data_plane`, `roost_transport`, `session_loro`, `session_read`, `agent_store`, and `workspace_bundle`).
 - `crates/backend` (`lody-backend`) — Connected and self-hosted implementations (`BackendProfile` auto-discovery, OIDC/CA, negotiated upload, artifact registry, SCM/tunnel, E2EE ledger/custody, Iroh).
 - `crates/scripted-acp` (`lody-scripted-acp`) — Pure-Rust deterministic `ACP over stdio` agent double with explicit file barriers.
 - `crates/conformance` (`lody-conformance`) — Black-box business behavior harness for single-target runs, A/B baseline-vs-candidate comparison, and shared-directory handoff (`Node -> Rust -> Node`).
@@ -43,11 +44,13 @@ cargo test --manifest-path apps/cli-rs/Cargo.toml --workspace
 cargo test --manifest-path apps/cli-rs/Cargo.toml --workspace --all-features
 ```
 
-Verify that the default local binary does not link `lody-backend`:
+Verify that the default local binaries do not link `lody-backend`:
 
 ```sh
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody
 cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody --features connected
+cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server
+cargo tree --manifest-path apps/cli-rs/Cargo.toml -p lody-app-server --features connected
 ```
 
 ## Running conformance checks

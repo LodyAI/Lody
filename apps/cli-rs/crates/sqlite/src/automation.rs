@@ -2374,12 +2374,24 @@ impl AutomationStorePort for SqliteAutomationStore {
             map.remove(&storage_key);
         }
         let db_path = self.layout.automation_workspace_db(&storage_key);
+        let mut failures = Vec::new();
         for suffix in ["", "-wal", "-shm"] {
             let target = PathBuf::from(format!("{}{suffix}", db_path.display()));
-            fs::remove_file(target).log_trace_if_err("automation_db.remove_file");
+            if let Err(err) = fs::remove_file(&target)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                failures.push(format!("remove {}: {err}", target.display()));
+            }
         }
         let logs_dir = self.workspace_run_logs_dir(scope);
-        fs::remove_dir_all(logs_dir).log_trace_if_err("automation_db.remove_logs_dir");
+        if let Err(err) = fs::remove_dir_all(&logs_dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("remove {}: {err}", logs_dir.display()));
+        }
+        if !failures.is_empty() {
+            return Err(PortError::new(PortErrorKind::Internal, failures.join("; ")));
+        }
         Ok(())
     }
 }

@@ -120,12 +120,9 @@ pub use workspace::{
 
 const DEFAULT_SETTLING_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[allow(clippy::disallowed_methods)]
 fn permission_timeout_from_env() -> Duration {
-    std::env::var("LODY_TEST_PERMISSION_TIMEOUT_MS")
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .filter(|ms| *ms > 0)
+    lody_env::RuntimeTestEnv::from_process()
+        .permission_timeout_ms
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_millis(lody_kernel::DEFAULT_PERMISSION_TIMEOUT_MS))
 }
