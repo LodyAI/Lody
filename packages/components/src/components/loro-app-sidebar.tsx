@@ -88,7 +88,7 @@ import {
   SidebarMachineOfflinePill,
   type SidebarMachineInfo,
 } from '@/components/sidebar-machine-card';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
 import {

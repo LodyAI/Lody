@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Globe2, ShieldAlert } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useTranslation } from 'react-i18next';
 import type { ElectronPublicBrowserBounds, ElectronPublicBrowserState } from '@lody/shared';
 
@@ -145,8 +145,7 @@ export function PublicBrowserSurface({
   );
   const popupWindow = usePopupWindow();
   const targetWindowName = popupWindow?.host === 'electron' ? popupWindow.windowName : undefined;
-  const ownerWindow =
-    popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
+  const ownerWindow = popupWindow?.ownerWindow ?? (typeof window !== 'undefined' ? window : null);
   const ownerDocument =
     popupWindow?.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
   const electron = isElectronRenderer();
@@ -272,7 +271,15 @@ export function PublicBrowserSurface({
         });
       }
     };
-  }, [bridge, browserId, electron, nativeViewVisible, onStateChange, ownerWindow, targetWindowName]);
+  }, [
+    bridge,
+    browserId,
+    electron,
+    nativeViewVisible,
+    onStateChange,
+    ownerWindow,
+    targetWindowName,
+  ]);
 
   /* Re-issue the visibility IPC only when the TARGET changes. This effect
      writes `localError` and also depends on it (an error hides the native

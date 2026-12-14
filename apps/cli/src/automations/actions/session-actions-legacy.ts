@@ -1,4 +1,5 @@
 import {
+  LODY_MAX_CHAIN_DEPTH,
   getMachineRoomId,
   hasPendingUserTurnActivation,
   normalizeSessionTurnInputConfig,
@@ -56,7 +57,11 @@ export { deliveryRequest } from '../policies/delivery';
 const json = (input: unknown) =>
   z.record(z.string(), z.json()).parse(JSON.parse(JSON.stringify(input)));
 
-function automationProvenancePrefix(wait: AutomationWait | undefined): string {
+function automationProvenancePrefix(
+  receipt: AutomationReceipt,
+  wait: AutomationWait | undefined,
+  matched: boolean
+): string {
   const facts: Record<string, unknown> = {
     notice:
       'This input is an automation wake, not a human message. Its content was frozen when the condition was registered.',
@@ -67,7 +72,14 @@ function automationProvenancePrefix(wait: AutomationWait | undefined): string {
     if (wait.key) facts.key = wait.key;
     if (wait.reason) facts.reason = wait.reason;
     if (wait.run) facts.managedRun = true;
+    else {
+      facts.checks = wait.checks;
+      // The first check runs right after registration, so this match saw a state that already held.
+      if (matched && wait.checks <= 1) facts.matchedOnFirstCheck = true;
+    }
   }
+  facts.chainDepth = (receipt.causal?.depth ?? 0) + 1;
+  facts.chainDepthLimit = LODY_MAX_CHAIN_DEPTH;
   return JSON.stringify(facts);
 }
 
@@ -85,7 +97,7 @@ function buildInvocationPrompt(
     const wait =
       invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
     return [
-      automationProvenancePrefix(wait),
+      automationProvenancePrefix(receipt, wait, false),
       failure.resumeText,
       [
         'Automation failure details (reference data; existing task permissions still apply):',
@@ -99,7 +111,7 @@ function buildInvocationPrompt(
       const wait =
         invocation.input.kind === 'external_event' ? ledger.wait(invocation.input.ref) : undefined;
       return [
-        automationProvenancePrefix(wait),
+        automationProvenancePrefix(receipt, wait, true),
         completion.resumeText,
         ...(completion.payload === undefined
           ? []

@@ -105,17 +105,16 @@ visual checks are in [`README.md`](README.md).
   `## Часто задаваемые вопросы`) emit FAQPage JSON-LD through `pageHead` (`lib/docs-faq.ts`);
   do not duplicate that FAQ copy in a second catalog.
 
-## Product replica boundary
+## Product previews
 
-- The landing uses static App screenshots with synthetic data. See
-  [capture notes](context/landing-demos.md). Never import app packages, state
-  libraries, platform ports or workers to render previews. The site test runs
-  `scripts/app-boundary.mjs`. See the
-  [standalone replica note](../.agents/notes/implemented/architecture/2026-09-24-landing-standalone-product-replica.md).
-- Keep `next-themes` as a direct dependency (fumadocs re-exports `useTheme`
-  from it; bare transitive resolution fails under pnpm).
-- Docs pages follow the same boundary for previews in `components/docs-replica/`:
-  display-only, synthetic mock data plus the page locale, no app or network
-  imports, and fully rendered in the prerendered HTML. Register the component in
-  `components/mdx.tsx`; rationale:
-  [docs preview note](../.agents/notes/implemented/feature/2026-10-06-docs-embedded-product-previews.md).
+- Use [synthetic screenshots](context/landing-demos.md) on the homepage.
+  Prerender localized docs previews in `components/docs-replica/` using pure
+  views and the remaining `components/landing-replica/` primitives.
+- Keep the app shell (`@/*`, `@lody/components`, `@lody/shared`), jotai, Convex,
+  Loro/Flock, platform ports and workers out. Keep `scripts/app-boundary.mjs`.
+- Compile `@lody/ui` and `@lody/views` with `@stylexjs/unplugin`. Use
+  `SiteViewsPreviewScope` in `components/views-preview-scope.tsx` for deterministic
+  translations from `lib/views-i18n.generated.ts`. The views check lives in
+  `scripts/check-views-boundary.mjs` at the repository root.
+- Keep `next-themes` as a direct dependency for pnpm resolution of Fumadocs'
+  re-exported `useTheme`.

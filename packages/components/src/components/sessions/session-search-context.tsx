@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { createContext, useContext, useMemo, type ReactNode, Fragment } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { buildSessionSearchTextParts } from '@/lib/session-chat-search';

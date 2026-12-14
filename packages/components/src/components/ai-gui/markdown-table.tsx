@@ -3,7 +3,7 @@ import { Check, Copy } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { ExtraProps } from 'react-markdown';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { themeColors } from '../../style/theme-colors.stylex';

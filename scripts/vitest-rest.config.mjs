@@ -17,6 +17,7 @@ export const REST_PACKAGES = [
   'shared',
   'turn-diff-store',
   'ui',
+  'views',
   'ignore',
 ];
 const root = fileURLToPath(new URL('..', import.meta.url));

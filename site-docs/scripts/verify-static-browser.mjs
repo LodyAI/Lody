@@ -100,6 +100,9 @@ function snapshot(page) {
       .filter(Boolean),
     articleText: document.querySelector('#nd-page .prose, .blog-prose')?.innerText,
     text: (document.querySelector('main, #nd-page') ?? document.body).innerText,
+    stylesheets: [...document.querySelectorAll('link[rel~="stylesheet"][href]')].map(
+      (el) => el.href
+    ),
     links: [...document.querySelectorAll('a[href]')].map((el) => el.getAttribute('href')),
     linkDetails: [...document.querySelectorAll('a[href]')].map((el) => ({
       href: el.getAttribute('href'),
@@ -144,6 +147,7 @@ async function scan() {
   const context = await newContext({ js: false });
   const queue = [...pagePaths];
   const targets = new Set();
+  const stylesheets = new Set();
   const idsByPath = new Map();
   const hashLinks = [];
   try {
@@ -220,6 +224,9 @@ async function scan() {
               assert.ok(data.articleText?.length > 40, 'Prerendered article body must be present');
             }
             assert.ok(!data.text.includes('Something went wrong!'));
+            for (const href of data.stylesheets) {
+              if (new URL(href).origin === origin) stylesheets.add(href);
+            }
             assert.ok(data.links.length > 0);
             idsByPath.set(normalize(urlPath), new Set(data.ids));
             for (const { href, rel } of data.linkDetails) {
@@ -271,6 +278,16 @@ async function scan() {
         await page.close();
       })
     );
+    await run('prerendered stylesheets must resolve to published client CSS', async () => {
+      assert.ok(stylesheets.size > 0);
+      for (const href of stylesheets) {
+        const response = await fetch(href, { redirect: 'manual' });
+        await response.body?.cancel();
+        assert.equal(response.status, 200, href);
+        assert.match(response.headers.get('content-type') ?? '', /^text\/css\b/iu, href);
+      }
+      return { stylesheets: stylesheets.size };
+    });
     await run('all internal static link targets', async () => {
       const broken = [];
       for (const target of targets) {

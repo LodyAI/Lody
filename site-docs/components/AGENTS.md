@@ -54,6 +54,6 @@ Screenshot notes live in
   import makes the landing pay for the whole MDX registry and code highlighter.
   Preload the matching article and docs layout before hydration. A deferred
   heading can break direct fragment navigation.
-- `docs-replica/` uses the remaining site-owned primitives in `landing-replica/`
-  and `.lody-app-preview` tokens from `app/global.css`. Keep them independent of
-  product runtime imports and real workspace data.
+- `docs-replica/` uses pure `@lody/views` in `SiteViewsPreviewScope` and the
+  remaining `landing-replica/` primitives with `.lody-app-preview` tokens from
+  `app/global.css`. Keep previews independent of app runtime imports and real data.

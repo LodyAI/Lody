@@ -1,3 +1,4 @@
+import stylex from '@stylexjs/unplugin';
 import { tanstackStart } from '@tanstack/react-start/plugin/vite';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
@@ -8,6 +9,7 @@ import { NodeRequest, sendNodeResponse } from 'srvx/node';
 import type { DevEnvironment, Plugin, RunnableDevEnvironment } from 'vite';
 import { defineConfig } from 'vite';
 import { DEFAULT_RUNTIME_ARTIFACTS_BASE_URL } from '../packages/platform/src/runtime-artifacts';
+import { stylexOptions } from '../packages/ui/stylex-options';
 import { resolveModulePreloadDependencies } from './lib/module-preload';
 import { collectSitePaths } from './scripts/site-paths.mjs';
 
@@ -66,6 +68,12 @@ const alias = [
   { find: '@site', replacement: siteSrc },
 ];
 
+const productStyles: Plugin = stylex.vite({
+  ...stylexOptions,
+  cssInjectionTarget: (fileName: string) =>
+    /(^|\/)(?:index|global)(?:-[^/]+)?\.css$/.test(fileName),
+});
+
 export default defineConfig({
   define: {
     'import.meta.env.LODY_INSTALL_URL': JSON.stringify(
@@ -81,10 +89,27 @@ export default defineConfig({
   },
   resolve: {
     alias,
-    dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime', 'next-themes'],
+    dedupe: [
+      'react',
+      'react-dom',
+      'react/jsx-runtime',
+      'react/jsx-dev-runtime',
+      'next-themes',
+      'i18next',
+      'react-i18next',
+    ],
     tsconfigPaths: true,
   },
   plugins: [
+    {
+      ...productStyles,
+      applyToEnvironment({ name }) {
+        // Both builds transform views. Only the client publishes CSS. Rehashing
+        // a second copy during SSR rewrites the manifest to an unpublished URL.
+        if (name === 'client') return true;
+        return { ...productStyles, generateBundle: undefined, writeBundle: undefined };
+      },
+    },
     tanstackStart({
       // Article loaders import the MDX collection. Only bring them in on a matching route.
       router: {
@@ -120,8 +145,13 @@ export default defineConfig({
     // Bundle React-peer packages into the SSR build so they render with the
     // same React instance as the app.
     noExternal: [
+      '@lody/ui',
+      '@lody/views',
+      '@base-ui/react',
       '@tanstack/router-core',
       'next-themes',
+      'i18next',
+      'react-i18next',
       '@number-flow/react',
       /^@number-flow\//,
       /^@radix-ui\//,

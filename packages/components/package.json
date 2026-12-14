@@ -111,6 +111,7 @@
     "@lody/platform": "workspace:*",
     "@lody/shared": "workspace:*",
     "@lody/ui": "workspace:*",
+    "@lody/views": "workspace:*",
     "@loro-dev/flock-wasm": "catalog:",
     "@loro-dev/roost": "catalog:",
     "@loro-dev/streams-client": "catalog:",

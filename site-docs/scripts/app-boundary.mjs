@@ -2,14 +2,15 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 /**
- * The public site must not render the app's own components: every app refactor
- * used to be able to blank the landing. The homepage uses screenshots and the
- * documentation uses site-owned replicas. Neither imports the product runtime.
+ * The public site must not import the app shell (`@lody/components`, `@/*`) or
+ * `@lody/shared` (which pulls Loro/CRDT, Convex/BetterAuth, and Node deps).
+ * Pure design-system primitives (`@lody/ui`) and pure product views
+ * (`@lody/views`, verified by `scripts/check-views-boundary.mjs`) are allowed.
  */
 const SOURCE_DIRS = ['components', 'app', 'src', 'lib'];
 const ROOT_FILES = ['vite.config.ts', 'source.config.ts'];
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.mjs', '.js', '.css']);
-const FORBIDDEN_PACKAGES = ['@lody/components', '@lody/shared', '@lody/ui'];
+const FORBIDDEN_PACKAGES = ['@lody/components', '@lody/shared'];
 
 const RULES = [
   {
@@ -19,14 +20,13 @@ const RULES = [
   },
   {
     pattern:
-      /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"]@lody\/(?:components|shared|ui)(?:\/[^'"]*)?['"]/gu,
+      /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)['"]@lody\/(?:components|shared)(?:\/[^'"]*)?['"]/gu,
     message: 'imports an app workspace package',
   },
   {
     // Only build inputs: demo copy legitimately names app file paths.
-    pattern: /packages\/(?:components\/src|ui\/)/gu,
-    message:
-      'points at `packages/components/src` or `packages/ui` (alias, Tailwind @source, or path)',
+    pattern: /packages\/components\/src/gu,
+    message: 'points at `packages/components/src` (alias, Tailwind @source, or path)',
     appliesTo: (file) => file.endsWith('.css') || ROOT_FILES.includes(path.basename(file)),
   },
 ];

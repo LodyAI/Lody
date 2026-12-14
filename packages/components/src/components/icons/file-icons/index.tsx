@@ -1,6 +1,6 @@
 import { useMemo, type ComponentType } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { getFileIconUrl, getFolderIconUrl } from '@/components/icons/file-icons/asset-url';
 import { ICON_GLYPH_BOX_CLASS, iconSurface } from '@/components/icons/surface';
 import {

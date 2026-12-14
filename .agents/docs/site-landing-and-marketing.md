@@ -118,5 +118,5 @@ keeps them out. See the
 The screenshot is independent of React startup. The static browser suite
 opens the homepage without JavaScript on desktop and mobile, checks that the
 image actually loaded, and verifies that its first portion is inside the
-viewport. The documentation still uses the display-only replica primitives
-for inline product examples.
+viewport. Documentation examples use pure `@lody/views` inside
+`SiteViewsPreviewScope` alongside the remaining replica primitives.

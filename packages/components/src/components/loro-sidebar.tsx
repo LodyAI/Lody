@@ -25,7 +25,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { useAtomValue, useStore } from 'jotai';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   BOOT_SHELL_SIDEBAR_WIDTH,
   getNavigationSidebarDefaultWidth,

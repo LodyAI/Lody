@@ -23,7 +23,7 @@ import {
 import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Spinner } from '@lody/ui/spinner';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { MdChat, MdSettings } from 'react-icons/md';
 import { FaRegFileCode } from 'react-icons/fa';
 import type { IconType } from 'react-icons';

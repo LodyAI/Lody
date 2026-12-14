@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { memo, useCallback, useEffect, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { ArrowLeftRight } from 'lucide-react';
@@ -226,10 +226,7 @@ export const SessionUsagePopover = memo(function SessionUsagePopover({
               ))
             ) : (
               <div {...stylex.props(styles.unavailable, styles.stack25)}>
-                {t(
-                  'sessions.usage.unavailable',
-                  'The provider did not report usage for this plan'
-                )}
+                {t('sessions.usage.unavailable', 'The provider did not report usage for this plan')}
               </div>
             )}
             {wallet ? (

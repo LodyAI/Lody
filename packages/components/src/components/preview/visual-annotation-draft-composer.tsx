@@ -9,7 +9,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, text } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { themeSpace } from '../../style/theme-scale.stylex';
 
 export type VisualAnnotationDraftComposerProps = {

@@ -16,6 +16,8 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   appear when they are kept out of `meta.json`. `llms.txt` also includes a short
   Answers section from `llms-answers.mjs`; every answer link must resolve to a
   current English docs path on this tree — do not invent pages that are still draft.
+- `generate-views-i18n.mjs` trims the locale keys used by `@lody/views` into
+  `lib/views-i18n.generated.ts` for prerendered docs previews.
 - `generate-docs-faq.mjs` extracts localized MDX FAQ sections across all 8 locales into
   `lib/docs-faq.generated.ts` for FAQPage JSON-LD.
 - `generate-rss.mjs` writes `public/rss.xml` (en) and `public/rss-<locale>.xml` for each localized blog feed from the

@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { SessionFileImagePreview } from '../sessions/session-file-image-preview';
 import { collectFileDownload } from '@/lib/file-download';
 import { saveBytesAsFile } from '@/lib/download-file';
@@ -274,7 +274,7 @@ import {
 import { withClassName } from '@/lib/stylex';
 import { useTheme } from '@/theme-provider';
 import { conversationSurface } from './surface';
-import { conversation } from './conversation.tokens.stylex';
+import { conversation } from '@lody/views/conversation/tokens.stylex';
 import {
   isMessageActionsToggleTap,
   toggleMobileMessageActions,

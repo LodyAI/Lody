@@ -63,6 +63,7 @@ import {
   filterSessionMetas,
   renderAssistantTurnCompletion,
   deriveSessionLiveStatus,
+  resolveChatDeliveryMode,
   resolveEffectiveSessionCreateDispatchConfig,
   resolveCreateCurrentSessionId,
   resolveOpenedBySessionRelation,
@@ -1861,6 +1862,31 @@ describe('session command helpers', () => {
     expect(shouldWaitForSessionCompletion({ json: true })).toBe(false);
     expect(shouldWaitForSessionCompletion({ jsonl: true })).toBe(false);
     expect(shouldWaitForSessionCompletion({ wait: true, json: true })).toBe(true);
+  });
+
+  it('validates session chat delivery mode options, conflicts, and steer+wait rejections', () => {
+    expect(resolveChatDeliveryMode({})).toBe('queue');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'queue' })).toBe('queue');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'steer' })).toBe('steer');
+    expect(resolveChatDeliveryMode({ steer: true })).toBe('steer');
+    expect(resolveChatDeliveryMode({ steer: true, deliveryMode: 'steer' })).toBe('steer');
+    expect(resolveChatDeliveryMode({ deliveryMode: 'queue', wait: true })).toBe('queue');
+
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'interrupt' })).toThrow(
+      'Invalid --delivery-mode value: interrupt. Expected "queue" or "steer".'
+    );
+    expect(() => resolveChatDeliveryMode({ deliveryMode: '   ' })).toThrow(
+      'Invalid --delivery-mode value:'
+    );
+    expect(() => resolveChatDeliveryMode({ steer: true, deliveryMode: 'queue' })).toThrow(
+      'Cannot combine --steer with --delivery-mode queue.'
+    );
+    expect(() => resolveChatDeliveryMode({ steer: true, wait: true })).toThrow(
+      'Cannot combine --wait with steer delivery'
+    );
+    expect(() => resolveChatDeliveryMode({ deliveryMode: 'steer', wait: true })).toThrow(
+      'Cannot combine --wait with steer delivery'
+    );
   });
 });
 

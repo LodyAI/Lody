@@ -45,9 +45,9 @@ builds to `site-docs/out/client`. Binding rules live in
   original sidebar session list and home composer repo/branch pickers share the
   directory with the Feature List / reference previews for conversation diffs,
   files, mentions, commands, images, Browser preview, Agent/CLI runtime cards,
-  goals, quota, usage, and notification chrome. They reuse the landing replica's
-  primitives and `.lody-app-preview` token scope, take synthetic mock data plus a
-  locale, and never import the app or real user content.
+  goals, quota, usage, and notification chrome. They use pure `@lody/views`
+  in `SiteViewsPreviewScope` alongside the remaining site-owned primitives.
+  They accept synthetic data and a locale and never import the app runtime.
 - `components/marketing-atmosphere.tsx` — the shared marketing ambient field,
   hosted once by `components/site-root-provider.tsx`; its GLSL (single-pass and
   split field, temporal blend) is in `components/marketing-atmosphere-shaders.ts`.
