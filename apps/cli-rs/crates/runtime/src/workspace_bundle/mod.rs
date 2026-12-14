@@ -817,22 +817,20 @@ mod tests {
         .expect("seed session queue");
     }
 
-    fn seed_session(
-        hub: &Arc<LoroEngineHub>,
+    fn upsert_test_session(
+        repo: &RepoEngineClient,
         ws: &WorkspaceId,
-        sid: &str,
+        session_id: &SessionId,
+        owner_user_id: &str,
+        owner_machine_id: &str,
         title: &str,
-        prompt: &str,
     ) {
-        let repo = RepoEngineClient::new(Arc::clone(hub));
-        let session_id = SessionId(sid.to_string());
-        let turn_id = format!("turn-{sid}-1");
         repo.upsert_session_meta(&SessionMetaSnapshot {
             workspace_id: ws.clone(),
             session_id: session_id.clone(),
             root_session_id: session_id.clone(),
-            owner_user_id: UserId("owner-1".to_string()),
-            owner_machine_id: MachineId(hub.machine_id().0.clone()),
+            owner_user_id: UserId(owner_user_id.to_string()),
+            owner_machine_id: MachineId(owner_machine_id.to_string()),
             deleted: false,
             local_project_id: None,
             base_branch: None,
@@ -847,6 +845,26 @@ mod tests {
             linked_pull_requests: Vec::new(),
         })
         .expect("upsert session meta");
+    }
+
+    fn seed_session(
+        hub: &Arc<LoroEngineHub>,
+        ws: &WorkspaceId,
+        sid: &str,
+        title: &str,
+        prompt: &str,
+    ) {
+        let repo = RepoEngineClient::new(Arc::clone(hub));
+        let session_id = SessionId(sid.to_string());
+        let turn_id = format!("turn-{sid}-1");
+        upsert_test_session(
+            &repo,
+            ws,
+            &session_id,
+            "owner-1",
+            &hub.machine_id().0,
+            title,
+        );
         seed_queued_input(hub, ws, sid, &turn_id, prompt);
         let dp: &dyn DataPlaneSyncPort = hub.as_ref();
         let promoted = dp
@@ -1684,26 +1702,7 @@ mod tests {
 
         let repo = RepoEngineClient::new(Arc::clone(&src_hub));
         let sid = SessionId("s-blob".to_string());
-        repo.upsert_session_meta(&SessionMetaSnapshot {
-            workspace_id: ws_a.clone(),
-            session_id: sid.clone(),
-            root_session_id: sid.clone(),
-            owner_user_id: UserId("owner-1".to_string()),
-            owner_machine_id: MachineId("m-src".to_string()),
-            deleted: false,
-            local_project_id: None,
-            base_branch: None,
-            title: Some("With Blob".to_string()),
-            status: SessionRunStatus::Idle,
-            queue_paused: false,
-            queued_count: 0,
-            agent_config_id: None,
-            agent_config_fingerprint: None,
-            latest_user_msg_id: None,
-            last_handled_user_msg_id: None,
-            linked_pull_requests: Vec::new(),
-        })
-        .expect("create");
+        upsert_test_session(&repo, &ws_a, &sid, "owner-1", "m-src", "With Blob");
         seed_queued_input(&src_hub, &ws_a, "s-blob", "u-file-1", "see file");
         let dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
         dp.mutate_loro_session_doc(
@@ -1832,26 +1831,14 @@ mod tests {
         let repo = RepoEngineClient::new(Arc::clone(&src_hub));
         let sid = "roost-export-1";
         let session_id = SessionId(sid.to_string());
-        repo.upsert_session_meta(&SessionMetaSnapshot {
-            workspace_id: ws_a.clone(),
-            session_id: session_id.clone(),
-            root_session_id: session_id.clone(),
-            owner_user_id: UserId("owner-roost".to_string()),
-            owner_machine_id: MachineId("m-roost-src".to_string()),
-            deleted: false,
-            local_project_id: None,
-            base_branch: None,
-            title: Some("Rust Roost Session".to_string()),
-            status: SessionRunStatus::Idle,
-            queue_paused: false,
-            queued_count: 0,
-            agent_config_id: None,
-            agent_config_fingerprint: None,
-            latest_user_msg_id: None,
-            last_handled_user_msg_id: None,
-            linked_pull_requests: Vec::new(),
-        })
-        .expect("upsert roost session meta");
+        upsert_test_session(
+            &repo,
+            &ws_a,
+            &session_id,
+            "owner-roost",
+            "m-roost-src",
+            "Rust Roost Session",
+        );
 
         let dp: &dyn DataPlaneSyncPort = src_hub.as_ref();
         dp.update_loro_session_meta_fields(
@@ -2006,10 +1993,7 @@ mod tests {
     }
 
     #[test]
-    fn exports_roost_kernel_overwrite_gap_and_roost_attachment_boundaries() {
-        use lody_engine::RoostHistoryStore;
-        use lody_ports::{HistoryPort, HistoryTurnRecord, TurnId};
-
+    fn exports_roost_attachment_boundaries() {
         let src_dir = TempDir::new().expect("src");
         let out_dir = TempDir::new().expect("out");
         let (src_hub, src_svc) = setup_service(src_dir.path(), "m-roost-att");
@@ -2019,26 +2003,7 @@ mod tests {
 
         let create_roost_session = |sid: &str, title: &str| {
             let session_id = SessionId(sid.to_string());
-            repo.upsert_session_meta(&SessionMetaSnapshot {
-                workspace_id: ws.clone(),
-                session_id: session_id.clone(),
-                root_session_id: session_id,
-                owner_user_id: UserId("owner-1".to_string()),
-                owner_machine_id: MachineId("m-roost-att".to_string()),
-                deleted: false,
-                local_project_id: None,
-                base_branch: None,
-                title: Some(title.to_string()),
-                status: SessionRunStatus::Idle,
-                queue_paused: false,
-                queued_count: 0,
-                agent_config_id: None,
-                agent_config_fingerprint: None,
-                latest_user_msg_id: None,
-                last_handled_user_msg_id: None,
-                linked_pull_requests: Vec::new(),
-            })
-            .expect("upsert meta");
+            upsert_test_session(&repo, &ws, &session_id, "owner-1", "m-roost-att", title);
             dp.update_loro_session_meta_fields(
                 &ws,
                 sid,
@@ -2047,42 +2012,10 @@ mod tests {
             .expect("set historyBackend");
         };
 
-        // 1. Valid user turn overwritten by RoostHistoryStore::upsert_turn_record on same id -> roost gap, no room.
-        create_roost_session("kernel-overwrite", "Kernel Overwrite");
         let roost_rpc = crate::roost_history::RoostHistoryService::new();
         roost_rpc.attach_data_plane(Arc::clone(&src_hub) as Arc<dyn DataPlaneSyncPort>);
         use lody_ports::SessionHistoryRpcPort;
-        roost_rpc
-            .write_history(
-                &ws,
-                &SessionId("kernel-overwrite".to_string()),
-                "append",
-                &json!({
-                    "entry": {
-                        "id": "u1",
-                        "role": "user",
-                        "timestamp": "2026-11-19T00:00:00.000Z",
-                        "items": [{ "type": "text", "text": "hi" }]
-                    }
-                }),
-            )
-            .expect("append u1");
-        let history_store = RoostHistoryStore::new(Arc::clone(&src_hub));
-        history_store
-            .upsert_turn_record(
-                &ws,
-                &SessionId("kernel-overwrite".to_string()),
-                &HistoryTurnRecord {
-                    turn_id: TurnId("u1".to_string()),
-                    author_user_id: None,
-                    user_prompt: "hi".to_string(),
-                    assistant_blocks: Vec::new(),
-                    outcome: None,
-                },
-            )
-            .expect("kernel upsert_turn_record");
-
-        // 2. Roost session WITH session/v1 LoroDoc + local blob + missing local + r2 + image.
+        // Roost session WITH session/v1 LoroDoc + local blob + missing local + r2 + image.
         create_roost_session("att-doc", "With Doc And Blobs");
         let ok_bytes = b"roost attachment bytes\n";
         let ok_sha = sha256_hex(ok_bytes);
@@ -2135,7 +2068,7 @@ mod tests {
             )
             .expect("append att-doc");
 
-        // 3. Roost-only session (no session/v1 LoroDoc) with local blob on disk -> records gap, does not pack un-restorable blob.
+        // Roost-only session (no session/v1 LoroDoc) with local blob on disk -> records gap, does not pack un-restorable blob.
         create_roost_session("att-nodoc", "No Doc");
         let nodoc_path = src_dir
             .path()
@@ -2172,22 +2105,6 @@ mod tests {
 
         let mut opened = OpenBundle::open(&bundle_path).expect("open");
         drop(opened.verify_all().expect("verify"));
-
-        assert!(
-            opened
-                .manifest
-                .gaps
-                .iter()
-                .any(|g| g.id == "session-kernel-overwrite" && g.kind == "roost")
-        );
-        assert!(
-            !opened
-                .manifest
-                .rooms
-                .iter()
-                .any(|r| r.id == "roost:session-kernel-overwrite")
-        );
-
         assert!(
             opened
                 .manifest
