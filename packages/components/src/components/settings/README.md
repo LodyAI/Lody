@@ -235,11 +235,12 @@ the capability probe sets them on its session, so the advertised `currentValue` 
 the default; `readAgentStartDefaults` lets them win over the device's last-used run
 configuration when a conversation starts; and the daemon fills whatever a turn leaves
 unset from them, which covers CLI and MCP sessions. A write re-probes each written
-machine. Device-level settings such as the subagent model are editable only when
-supported by the selected machine. The Plugins page toggles the selected
-machine's `mcpDefault` row in device scope (or workspace `enabledByDefault` in
-profile scope), and lists Sorbet's built-in plugins, which Sorbet configures per
-conversation.
+machine; one that some machines refuse names every device it missed, with the store's
+reason, and retries only those devices. Device-level settings such as the subagent
+model are editable only when supported by the selected machine. The Plugins page
+toggles the selected machine's `mcpDefault` row in device scope (or workspace
+`enabledByDefault` in profile scope), and lists Sorbet's built-in plugins, which
+Sorbet configures per conversation.
 
 ## MCP server rows
 
