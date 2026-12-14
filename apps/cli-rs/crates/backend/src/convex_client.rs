@@ -1,8 +1,11 @@
 use crate::cloud_config::CloudSessionConfig;
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
+use lody_core::e2ee::retained_binding::{
+    RetainedModeVerdict, classify_retained_e2ee_mode, validate_workspace_id_component,
+};
 use lody_ports::{
-    BackendNetworkPolicy, ErrorCode, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
-    RemoteCatalogWorkspace,
+    BackendNetworkPolicy, ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult,
+    RemoteCatalogBootstrap, RemoteCatalogWorkspace,
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -73,7 +76,11 @@ fn extract_convex_http_status(env: &ConvexEnvelope) -> Option<u16> {
         .and_then(|code| u16::try_from(code).ok())
 }
 
-fn classify_structured_convex_code(code: &str, msg: &str) -> Option<PortError> {
+fn classify_structured_convex_code(
+    code: &str,
+    msg: &str,
+    retry_after_ms: Option<u64>,
+) -> Option<PortError> {
     match code.to_ascii_uppercase().as_str() {
         "AUTH_EXPIRED" | "TOKEN_EXPIRED" => Some(PortError::auth_expired(msg)),
         "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_REVOKED" => Some(PortError::auth_revoked(msg)),
@@ -82,17 +89,65 @@ fn classify_structured_convex_code(code: &str, msg: &str) -> Option<PortError> {
         "SESSION_NOT_FOUND" => Some(PortError::with_code(ErrorCode::SessionNotFound, msg)),
         "SESSION_ARCHIVED" => Some(PortError::with_code(ErrorCode::SessionArchived, msg)),
         "CONFLICT" => Some(PortError::with_code(ErrorCode::Conflict, msg)),
-        "RATE_LIMITED" | "CAPACITY_EXHAUSTED" => {
-            Some(PortError::with_code(ErrorCode::RateLimited, msg))
-        }
+        "RATE_LIMITED" | "CAPACITY_EXHAUSTED" => Some(
+            PortError::with_code(ErrorCode::RateLimited, msg)
+                .with_disposition(ErrorDisposition::Retryable { retry_after_ms }),
+        ),
         "INVALID_INPUT" => Some(PortError::with_code(ErrorCode::InvalidInput, msg)),
         "ENTITLEMENT_READ_ONLY" => Some(PortError::entitlement_read_only(msg)),
-        "TIMEOUT" => Some(PortError::with_code(ErrorCode::Timeout, msg)),
+        "TIMEOUT" => Some(
+            PortError::with_code(ErrorCode::Timeout, msg)
+                .with_disposition(ErrorDisposition::Retryable { retry_after_ms }),
+        ),
+        _ => classify_e2ee_structured_code(code, msg, retry_after_ms),
+    }
+}
+
+fn classify_e2ee_structured_code(
+    code: &str,
+    msg: &str,
+    retry_after_ms: Option<u64>,
+) -> Option<PortError> {
+    match code {
+        "e2ee_device_revoked"
+        | "e2ee_member_removed"
+        | "e2ee_unauthorized"
+        | "e2ee_account_mismatch"
+        | "e2ee_not_authenticated"
+        | "e2ee_invalid_credential"
+        | "e2ee_pairing_key_revoked"
+        | "e2ee_pairing_mac_invalid" => Some(PortError::auth_revoked(msg)),
+        "e2ee_pairing_forbidden" | "e2ee_pairing_unavailable" => {
+            Some(PortError::with_code(ErrorCode::Forbidden, msg))
+        }
+        "e2ee_conflict"
+        | "e2ee_pairing_claimed_by_another_machine"
+        | "e2ee_pairing_conflict_create_new_command" => {
+            Some(PortError::with_code(ErrorCode::Conflict, msg))
+        }
+        "e2ee_pairing_expired_create_new_command" => {
+            Some(PortError::with_code(ErrorCode::Timeout, msg))
+        }
+        "e2ee_pairing_cancelled_create_new_command"
+        | "e2ee_pairing_superseded_create_new_command"
+        | "e2ee_pairing_invalid_command"
+        | "e2ee_invalid_input" => Some(PortError::with_code(ErrorCode::InvalidInput, msg)),
+        "e2ee_self_service_rate_limited" | "e2ee_account_pairing_rate_limited" => Some(
+            PortError::with_code(ErrorCode::RateLimited, msg)
+                .with_disposition(ErrorDisposition::Retryable { retry_after_ms }),
+        ),
+        "e2ee_not_found" | "e2ee_workspace_missing" | "e2ee_missing_group" => {
+            Some(PortError::with_code(ErrorCode::NotFound, msg))
+        }
+        "e2ee_account_pairing_disabled" | "e2ee_recovery_vault_disabled" => {
+            Some(PortError::capability_unavailable(code))
+        }
+        _ if code.ends_with("_conflict") => Some(PortError::with_code(ErrorCode::Conflict, msg)),
         _ => None,
     }
 }
 
-fn classify_convex_envelope_error(
+pub(crate) fn classify_convex_envelope_error(
     context: &str,
     http_status: Option<StatusCode>,
     retry_after_ms: Option<u64>,
@@ -119,10 +174,15 @@ fn classify_convex_envelope_error(
                 format!("{context} rejected")
             }
         });
-    if let Some(code) = extract_convex_error_code(env)
-        && let Some(err) = classify_structured_convex_code(code, &msg)
-    {
-        return err;
+    if let Some(code) = extract_convex_error_code(env) {
+        let code_msg = if msg.contains(code) {
+            msg.clone()
+        } else {
+            format!("{msg} ({code})")
+        };
+        if let Some(err) = classify_structured_convex_code(code, &code_msg, retry_after_ms) {
+            return err;
+        }
     }
     if let Some(status_u16) = status
         && status_u16 != 200
@@ -146,7 +206,7 @@ fn classify_convex_envelope_error(
     PortError::with_code(default_error_code, msg)
 }
 
-fn classify_non_success_convex_response(
+pub(crate) fn classify_non_success_convex_response(
     context: &str,
     status: StatusCode,
     body: &str,
@@ -337,10 +397,51 @@ pub fn build_blocking_http_client(
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("http client: {e}")))
 }
 
+/// E2EE workspace metadata discovered in the cloud catalog after anti-downgrade validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCatalogE2eeWorkspace {
+    pub workspace_id: String,
+    pub slug: String,
+    pub name: String,
+    pub role: String,
+    pub genesis_hash: [u8; 32],
+    pub content_mode_version: Option<u64>,
+    pub has_retained_binding: bool,
+}
+
+/// Fail-closed conflict emitted when local retained `binding.json` contradicts or cannot be
+/// verified against the cloud catalog listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct E2eeDowngradeConflict {
+    pub workspace_id: String,
+    pub reason: String,
+}
+
+/// Classified cloud catalog discovery splitting plaintext-safe workspaces from verified E2EE
+/// workspaces and fail-closed anti-downgrade conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudCatalogDiscovery {
+    pub bootstrap: RemoteCatalogBootstrap,
+    pub e2ee_workspaces: Vec<RemoteCatalogE2eeWorkspace>,
+    pub downgrade_conflicts: Vec<E2eeDowngradeConflict>,
+}
+
+fn decode_lowercase_genesis_hex(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let decoded = hex::decode(raw).ok()?;
+    decoded.try_into().ok()
+}
+
 pub fn discover_cloud_catalog_blocking(
     cfg: &CloudSessionConfig,
 ) -> PortResult<RemoteCatalogBootstrap> {
-    discover_cloud_catalog_blocking_with_local_e2ee(cfg, None)
+    Ok(discover_cloud_catalog_with_e2ee_blocking(cfg, None)?.bootstrap)
 }
 
 pub(crate) fn discover_cloud_catalog_blocking_for_data_dir(
@@ -348,7 +449,7 @@ pub(crate) fn discover_cloud_catalog_blocking_for_data_dir(
     data_dir: &Path,
     machine_id: &str,
 ) -> PortResult<RemoteCatalogBootstrap> {
-    discover_cloud_catalog_blocking_with_local_e2ee(cfg, Some((data_dir, machine_id)))
+    Ok(discover_cloud_catalog_with_e2ee_blocking(cfg, Some((data_dir, machine_id)))?.bootstrap)
 }
 
 pub(crate) fn build_convex_rpc_url(base_url: &str, kind: &str) -> String {
@@ -367,10 +468,13 @@ pub(crate) fn build_convex_rpc_url(base_url: &str, kind: &str) -> String {
     format!("{trimmed}/api/{kind}")
 }
 
-fn discover_cloud_catalog_blocking_with_local_e2ee(
+/// Discovers the user's cloud workspace catalog, classifying plaintext-safe workspaces into
+/// `bootstrap.workspaces`, validated E2EE workspaces into `e2ee_workspaces`, and any
+/// `binding.json` conflict/unreadable cases into `downgrade_conflicts` (fail-closed).
+pub fn discover_cloud_catalog_with_e2ee_blocking(
     cfg: &CloudSessionConfig,
     local_context: Option<(&Path, &str)>,
-) -> PortResult<RemoteCatalogBootstrap> {
+) -> PortResult<CloudCatalogDiscovery> {
     let client = build_blocking_http_client(&cfg.network)?;
     let url = build_convex_rpc_url(&cfg.convex_base_url, "query");
     let resp = client
@@ -428,69 +532,144 @@ fn discover_cloud_catalog_blocking_with_local_e2ee(
     } else {
         BTreeSet::new()
     };
-    let retained_dir = local_context.map(|(data_dir, _)| {
-        use sha2::{Digest, Sha256};
-        data_dir
-            .join("e2ee")
-            .join(hex::encode(Sha256::digest(user_id.as_bytes())))
-    });
-    let workspaces = parsed
-        .workspaces
-        .into_iter()
-        .filter_map(|workspace| {
-            let fields = &workspace.metadata;
-            let mode = fields.get("contentMode");
-            let version = fields.get("contentModeVersion");
-            let ordinary = match mode {
-                None => retained_dir.is_some() && version.is_none(),
-                Some(value) => value == "plaintext" && version.is_none_or(|v| v == 1),
-            };
-            let has_genesis_binding = fields.contains_key("genesisHash");
-            let has_local_e2ee_binding = local_e2ee_ids.contains(&workspace.id)
-                || retained_dir.as_ref().is_some_and(|root| {
-                    // Match retained-binding.ts even before a Rust catalog exists.
-                    let id = &workspace.id;
-                    if !(1..=128).contains(&id.len())
-                        || !id
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-                    {
-                        return true;
-                    }
-                    !matches!(fs::symlink_metadata(root.join(id).join("binding.json")),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound)
-                });
-            let supports_plaintext_mount = ordinary
-                && !has_genesis_binding
-                && !fields.contains_key("cryptoOrgId")
-                && !fields.contains_key("activation")
-                && !has_local_e2ee_binding;
-            if !supports_plaintext_mount {
+
+    let mut workspaces = Vec::new();
+    let mut e2ee_workspaces = Vec::new();
+    let mut downgrade_conflicts = Vec::new();
+
+    for workspace in parsed.workspaces {
+        let fields = &workspace.metadata;
+        let mode = fields.get("contentMode");
+        let mode_str = mode.and_then(Value::as_str);
+        let version = fields.get("contentModeVersion");
+        let genesis_str = fields.get("genesisHash").and_then(Value::as_str);
+        let valid_ws_id = validate_workspace_id_component(&workspace.id).is_ok();
+
+        let verdict = match local_context {
+            Some((data_dir, _)) => classify_retained_e2ee_mode(
+                data_dir,
+                &user_id,
+                &workspace.id,
+                mode_str,
+                genesis_str,
+            ),
+            None => RetainedModeVerdict::NoBinding,
+        };
+
+        match verdict {
+            RetainedModeVerdict::Conflict {
+                retained_genesis,
+                listed_mode,
+                listed_genesis,
+            } => {
+                let reason = format!(
+                    "retained binding genesis {retained_genesis} conflicts with cloud listing (mode={listed_mode:?}, genesis={listed_genesis:?})"
+                );
                 lody_telemetry::tracing::warn!(
                     workspace_id = %workspace.id,
-                    content_mode = mode.and_then(|v| v.as_str()).unwrap_or("missing"),
-                    has_genesis_hash = has_genesis_binding,
-                    has_local_e2ee_binding,
-                    "skipping workspace that is not safe for plaintext cloud mount"
+                    retained_genesis = %retained_genesis,
+                    listed_mode = ?listed_mode,
+                    listed_genesis = ?listed_genesis,
+                    "e2ee workspace downgrade conflict detected; failing closed"
                 );
-                return None;
+                downgrade_conflicts.push(E2eeDowngradeConflict {
+                    workspace_id: workspace.id,
+                    reason,
+                });
+                continue;
             }
-            Some(RemoteCatalogWorkspace {
-                slug: workspace.slug.unwrap_or_else(|| workspace.id.clone()),
-                role: workspace.role.unwrap_or_else(|| "member".to_string()),
-                name: if workspace.name.trim().is_empty() {
-                    workspace.id.clone()
-                } else {
-                    workspace.name
-                },
-                workspace_id: workspace.id,
-            })
-        })
-        .collect();
-    Ok(RemoteCatalogBootstrap {
-        user_id,
-        machine_name: cfg.credentials.machine_name.clone(),
-        workspaces,
+            RetainedModeVerdict::Unreadable { reason } => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace.id,
+                    reason = %reason,
+                    "retained e2ee binding.json is unreadable; failing closed"
+                );
+                downgrade_conflicts.push(E2eeDowngradeConflict {
+                    workspace_id: workspace.id,
+                    reason,
+                });
+                continue;
+            }
+            RetainedModeVerdict::Consistent | RetainedModeVerdict::NoBinding => {}
+        }
+
+        let slug = workspace.slug.unwrap_or_else(|| workspace.id.clone());
+        let role = workspace.role.unwrap_or_else(|| "member".to_string());
+        let name = if workspace.name.trim().is_empty() {
+            workspace.id.clone()
+        } else {
+            workspace.name
+        };
+
+        if mode_str == Some("e2ee") {
+            let parsed_version = match version {
+                None => Some(None),
+                Some(v) if v.is_null() => Some(None),
+                Some(v) => v.as_u64().map(Some),
+            };
+            if valid_ws_id
+                && let (Some(genesis_hash), Some(content_mode_version)) = (
+                    genesis_str.and_then(decode_lowercase_genesis_hex),
+                    parsed_version,
+                )
+            {
+                e2ee_workspaces.push(RemoteCatalogE2eeWorkspace {
+                    workspace_id: workspace.id,
+                    slug,
+                    name,
+                    role,
+                    genesis_hash,
+                    content_mode_version,
+                    has_retained_binding: matches!(verdict, RetainedModeVerdict::Consistent),
+                });
+            } else {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace.id,
+                    has_valid_workspace_id = valid_ws_id,
+                    has_valid_genesis_hash = genesis_str.and_then(decode_lowercase_genesis_hex).is_some(),
+                    "skipping malformed e2ee workspace listing fail-closed"
+                );
+            }
+            continue;
+        }
+
+        let ordinary = match mode {
+            None => local_context.is_some() && version.is_none(),
+            Some(value) => value == "plaintext" && version.is_none_or(|v| v == 1),
+        };
+        let has_genesis_binding = fields.contains_key("genesisHash");
+        let has_local_e2ee_binding = local_e2ee_ids.contains(&workspace.id) || !valid_ws_id;
+        let supports_plaintext_mount = ordinary
+            && !has_genesis_binding
+            && !fields.contains_key("cryptoOrgId")
+            && !fields.contains_key("activation")
+            && !has_local_e2ee_binding;
+        if !supports_plaintext_mount {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace.id,
+                content_mode = mode_str.unwrap_or("missing"),
+                has_genesis_hash = has_genesis_binding,
+                has_local_e2ee_binding,
+                "skipping workspace that is not safe for plaintext cloud mount"
+            );
+            continue;
+        }
+        workspaces.push(RemoteCatalogWorkspace {
+            workspace_id: workspace.id,
+            name,
+            slug,
+            role,
+        });
+    }
+
+    Ok(CloudCatalogDiscovery {
+        bootstrap: RemoteCatalogBootstrap {
+            user_id,
+            machine_name: cfg.credentials.machine_name.clone(),
+            workspaces,
+        },
+        e2ee_workspaces,
+        downgrade_conflicts,
     })
 }
 
