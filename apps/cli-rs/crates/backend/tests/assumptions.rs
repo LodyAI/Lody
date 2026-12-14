@@ -2171,12 +2171,6 @@ async fn cloud_bridge_syncs_schedule_registry_and_docs_and_resets_generation_on_
         tokio::sync::mpsc::unbounded_channel::<(DataPlaneRoom, RemoteRoomConnectionSyncStatus)>();
     let sync_for_cb = Arc::clone(&sync_port);
 
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
-
     let handle = bridge
         .start(RemoteSyncContext {
             provider_check: None,
@@ -2196,7 +2190,7 @@ async fn cloud_bridge_syncs_schedule_registry_and_docs_and_resets_generation_on_
                 }],
             },
             sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-            local_push_sink: Arc::new(NoopSink),
+            local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(move |ws, room| {
                 let status = sync_for_cb
                     .remote_room_connection_sync_status(ws, room)
@@ -2615,12 +2609,6 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
         tokio::sync::mpsc::unbounded_channel::<(DataPlaneRoom, RemoteRoomConnectionSyncStatus)>();
     let sync_for_cb = Arc::clone(&sync_port);
 
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
-
     let handle = bridge
         .start(RemoteSyncContext {
             provider_check: None,
@@ -2640,7 +2628,7 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
                 }],
             },
             sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-            local_push_sink: Arc::new(NoopSink),
+            local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(move |ws, room| {
                 let status = sync_for_cb
                     .remote_room_connection_sync_status(ws, room)
@@ -3472,12 +3460,6 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
         }
     }
 
-    struct NullSink;
-    impl DataPlanePushSink for NullSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
-
     async fn s_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
         let val = match body.path.as_str() {
             "deviceAuth:listMyWorkspacesForCliToken" => json!({
@@ -3678,7 +3660,7 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
             os: "macos".to_string(),
             bootstrap,
             sync_port: sync_port.clone(),
-            local_push_sink: Arc::new(NullSink),
+            local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(|_, _| {}),
             machine_monitor_sampler: None,
             clock: Arc::new(lody_ports::VirtualClock::new(1_760_000_000_000)),
@@ -3987,11 +3969,6 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             Ok(())
         }
     }
-    struct NoopSink;
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
 
     #[derive(Default)]
     struct BridgeEventVisitor {
@@ -4110,7 +4087,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
             os: "macos".to_string(),
             bootstrap,
             sync_port: Arc::new(NoopSyncPort),
-            local_push_sink: Arc::new(NoopSink),
+            local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(|_, _| {}),
             machine_monitor_sampler: None,
             clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
