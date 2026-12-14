@@ -3,7 +3,8 @@
 use super::process::SignalOnDrop;
 use super::router::route_session_update;
 use super::rpc::{
-    JSONRPC_INVALID_PARAMS_CODE, JSONRPC_INVALID_REQUEST_CODE, RpcChannel, RpcId, SteerWaiter,
+    JSONRPC_INVALID_PARAMS_CODE, JSONRPC_INVALID_REQUEST_CODE, JSONRPC_UNAVAILABLE_CODE,
+    RpcChannel, RpcId, SteerWaiter,
 };
 use super::terminal::{TerminalRpcError, terminate_pid_tree};
 use super::{ConnEffect, ConnEvent, ConnPhase, classify_prompt_rpc_error, execute_effects};
@@ -13,11 +14,97 @@ use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader};
 use std::process::ChildStdout;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const LIVENESS_WATCHDOG_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const MAX_ACP_STDOUT_LINE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_INBOUND_RPC_WORKERS: usize = 8;
+const MAX_INBOUND_RPC_QUEUE: usize = 128;
+
+type InboundRpcTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Bounded worker pool for blocking inbound ACP requests (`terminal/create`,
+/// `terminal/kill`, `terminal/release`, `mcp/message`, `elicitation/create`).
+/// Caps both queued tasks and OS thread count per session, draining cleanly when dropped.
+pub(crate) struct InboundRpcPool {
+    tx: mpsc::SyncSender<InboundRpcTask>,
+    rx: Arc<parking_lot::Mutex<mpsc::Receiver<InboundRpcTask>>>,
+    active_workers: Arc<AtomicUsize>,
+    idle_workers: Arc<AtomicUsize>,
+}
+
+impl InboundRpcPool {
+    pub(crate) fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel(MAX_INBOUND_RPC_QUEUE);
+        Self {
+            tx,
+            rx: Arc::new(parking_lot::Mutex::new(rx)),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            idle_workers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn dispatch<F>(&self, task: F) -> Result<(), &'static str>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if self.idle_workers.load(Ordering::Acquire) == 0 {
+            let claimed = self
+                .active_workers
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    (count < MAX_INBOUND_RPC_WORKERS).then_some(count + 1)
+                })
+                .is_ok();
+            if claimed {
+                let rx = Arc::clone(&self.rx);
+                let active = Arc::clone(&self.active_workers);
+                let idle = Arc::clone(&self.idle_workers);
+                if let Err(err) = thread::Builder::new()
+                    .name("acp-inbound-rpc".to_string())
+                    .spawn(move || {
+                        loop {
+                            idle.fetch_add(1, Ordering::AcqRel);
+                            let next = {
+                                let guard = rx.lock();
+                                guard.recv()
+                            };
+                            idle.fetch_sub(1, Ordering::AcqRel);
+                            match next {
+                                Ok(job) => job(),
+                                Err(_) => break,
+                            }
+                        }
+                        active.fetch_sub(1, Ordering::AcqRel);
+                    })
+                {
+                    let remaining = self.active_workers.fetch_sub(1, Ordering::AcqRel) - 1;
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        active_workers = remaining,
+                        "failed to spawn acp inbound rpc worker thread"
+                    );
+                    if remaining == 0 {
+                        return Err("Inbound RPC worker pool unavailable");
+                    }
+                }
+            }
+        }
+
+        match self.tx.try_send(Box::new(task)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => Err("Inbound RPC worker pool is saturated"),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err("Inbound RPC worker pool is closed"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_worker_count(&self) -> usize {
+        self.active_workers.load(Ordering::Acquire)
+    }
+}
 
 pub(crate) enum BoundedLine {
     Line(Vec<u8>),
@@ -165,8 +252,11 @@ fn run_liveness_watchdog(rpc: Arc<RpcChannel>) {
     }
 }
 
-fn is_jsonrpc_invalid_request(err: &Value) -> bool {
-    err.get("code").and_then(Value::as_i64) == Some(JSONRPC_INVALID_REQUEST_CODE)
+fn is_jsonrpc_client_rejection(err: &Value) -> bool {
+    matches!(
+        err.get("code").and_then(Value::as_i64),
+        Some(JSONRPC_INVALID_REQUEST_CODE | JSONRPC_INVALID_PARAMS_CODE)
+    )
 }
 
 fn handle_steer_rpc_response(rpc: &RpcChannel, rpc_id: u64, msg: &Value) -> bool {
@@ -183,7 +273,7 @@ fn handle_steer_rpc_response(rpc: &RpcChannel, rpc_id: u64, msg: &Value) -> bool
 
         if let Some(err) = msg.get("error") {
             st.steer_waiters.waiters.remove(&key).map(|waiter| {
-                let verdict = if is_jsonrpc_invalid_request(err) {
+                let verdict = if is_jsonrpc_client_rejection(err) {
                     Ok(SteerVerdict::NotApplied)
                 } else {
                     Ok(SteerVerdict::Unknown)
@@ -585,7 +675,33 @@ fn write_terminal_result<T: serde::Serialize>(
     }
 }
 
-fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, params: Value) {
+fn write_unavailable_error(rpc: &RpcChannel, raw_id: Value, message: &str) {
+    rpc.write_json(&json!({
+        "jsonrpc": "2.0",
+        "id": raw_id,
+        "error": {
+            "code": JSONRPC_UNAVAILABLE_CODE,
+            "message": message,
+        }
+    }))
+    .log_warn_if_err("acp.unavailable_reply_write");
+}
+
+fn terminal_unavailable_err(message: impl Into<String>) -> TerminalRpcError {
+    TerminalRpcError {
+        code: JSONRPC_UNAVAILABLE_CODE,
+        message: message.into(),
+        data: None,
+    }
+}
+
+fn handle_terminal_request(
+    rpc: &Arc<RpcChannel>,
+    pool: &InboundRpcPool,
+    method: &str,
+    raw_id: Value,
+    params: Value,
+) {
     let Some(tm) = rpc.terminal_manager.clone() else {
         rpc.reply_method_not_found(raw_id, method);
         return;
@@ -607,7 +723,7 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
                 write_terminal_err(
                     rpc,
                     raw_id,
-                    TerminalRpcError::invalid_params("ACP session is closing or closed"),
+                    terminal_unavailable_err("ACP session is closing or closed"),
                 );
                 return;
             }
@@ -616,7 +732,7 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
                 write_terminal_err(
                     rpc,
                     raw_id,
-                    TerminalRpcError::invalid_params("ACP session is not active yet."),
+                    terminal_unavailable_err("ACP session is not active yet."),
                 );
                 return;
             }
@@ -649,12 +765,15 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
     match method {
         "terminal/create" => {
             let rpc_clone = Arc::clone(rpc);
-            thread::spawn(move || match tm.create(&params) {
+            let reply_id = raw_id.clone();
+            if let Err(msg) = pool.dispatch(move || match tm.create(&params) {
                 Ok(terminal_id) => {
-                    write_terminal_ok(&rpc_clone, raw_id, json!({ "terminalId": terminal_id }))
+                    write_terminal_ok(&rpc_clone, reply_id, json!({ "terminalId": terminal_id }))
                 }
-                Err(err) => write_terminal_err(&rpc_clone, raw_id, err),
-            });
+                Err(err) => write_terminal_err(&rpc_clone, reply_id, err),
+            }) {
+                write_terminal_err(rpc, raw_id, terminal_unavailable_err(msg));
+            }
         }
         "terminal/output" => match tm.output(&params) {
             Ok(res) => write_terminal_result(rpc, raw_id, Ok(res)),
@@ -689,10 +808,13 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
         "terminal/kill" => match tm.prepare_kill(&params) {
             Ok(Some(pid)) => {
                 let rpc_clone = Arc::clone(rpc);
-                thread::spawn(move || {
+                let reply_id = raw_id.clone();
+                if let Err(msg) = pool.dispatch(move || {
                     terminate_pid_tree(pid);
-                    write_terminal_ok(&rpc_clone, raw_id, json!({}));
-                });
+                    write_terminal_ok(&rpc_clone, reply_id, json!({}));
+                }) {
+                    write_terminal_err(rpc, raw_id, terminal_unavailable_err(msg));
+                }
             }
             Ok(None) => write_terminal_ok(rpc, raw_id, json!({})),
             Err(err) => write_terminal_err(rpc, raw_id, err),
@@ -700,10 +822,13 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
         "terminal/release" => match tm.prepare_release(&params) {
             Ok(Some(pid)) => {
                 let rpc_clone = Arc::clone(rpc);
-                thread::spawn(move || {
+                let reply_id = raw_id.clone();
+                if let Err(msg) = pool.dispatch(move || {
                     terminate_pid_tree(pid);
-                    write_terminal_ok(&rpc_clone, raw_id, json!({}));
-                });
+                    write_terminal_ok(&rpc_clone, reply_id, json!({}));
+                }) {
+                    write_terminal_err(rpc, raw_id, terminal_unavailable_err(msg));
+                }
             }
             Ok(None) => write_terminal_ok(rpc, raw_id, json!({})),
             Err(err) => write_terminal_err(rpc, raw_id, err),
@@ -712,28 +837,32 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
     }
 }
 
-fn handle_mcp_message(rpc: &Arc<RpcChannel>, raw_id: Value, params: Value) {
+fn handle_mcp_message(rpc: &Arc<RpcChannel>, pool: &InboundRpcPool, raw_id: Value, params: Value) {
     let server_id = params
         .get("serverId")
         .and_then(Value::as_str)
         .unwrap_or("lody")
         .to_string();
-    let target = rpc.state.lock().mcp_http_bridges.get(&server_id).cloned();
+    let Some(target) = rpc.state.lock().mcp_http_bridges.get(&server_id).cloned() else {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "error": {
+                "code": JSONRPC_INVALID_PARAMS_CODE,
+                "message": format!("Unknown MCP bridge serverId: {server_id}"),
+            }
+        }))
+        .log_warn_if_err("acp.mcp_bridge_reply_write");
+        return;
+    };
     let rpc_clone = Arc::clone(rpc);
+    let reply_id = raw_id.clone();
 
-    thread::spawn(move || {
-        let outcome = match target {
-            Some(t) => rpc_clone.mcp_client.forward(&t, &params),
-            None => json!({
-                "error": {
-                    "code": -32602,
-                    "message": format!("Unknown MCP bridge serverId: {server_id}"),
-                }
-            }),
-        };
+    if let Err(msg) = pool.dispatch(move || {
+        let outcome = rpc_clone.mcp_client.forward(&target, &params);
         let mut reply = serde_json::Map::new();
         reply.insert("jsonrpc".to_string(), json!("2.0"));
-        reply.insert("id".to_string(), raw_id);
+        reply.insert("id".to_string(), reply_id);
         if let Some(err) = outcome.get("error") {
             reply.insert("error".to_string(), err.clone());
         } else {
@@ -745,21 +874,44 @@ fn handle_mcp_message(rpc: &Arc<RpcChannel>, raw_id: Value, params: Value) {
         rpc_clone
             .write_json(&Value::Object(reply))
             .log_warn_if_err("acp.mcp_bridge_reply_write");
-    });
+    }) {
+        write_unavailable_error(rpc, raw_id, msg);
+    }
 }
 
-fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: ReaderCallbacks) {
-    let _stop_watchdog = SignalOnDrop(rpc.supervisor.watchdog_stop_signal());
-    let mut reader = BufReader::new(stdout);
+fn run_stdout_reader_with_limit<R: BufRead>(
+    mut reader: R,
+    rpc: &Arc<RpcChannel>,
+    callbacks: &ReaderCallbacks,
+    pool: &InboundRpcPool,
+    max_line_bytes: usize,
+) {
     loop {
         if matches!(rpc.state.lock().phase, ConnPhase::Closed { .. }) {
             break;
         }
-        let mut line_bytes = Vec::new();
-        match reader.read_until(b'\n', &mut line_bytes) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        let line_bytes = match read_bounded_line(&mut reader, max_line_bytes) {
+            Ok(BoundedLine::Line(bytes)) => bytes,
+            Ok(BoundedLine::Oversized) => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    max_bytes = max_line_bytes,
+                    "acp stdout frame exceeded maximum line size; rejecting oversized line"
+                );
+                continue;
+            }
+            Ok(BoundedLine::Eof) => break,
+            Err(err) => {
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    pid = rpc.supervisor.pid(),
+                    error = %err,
+                    "acp stdout reader stopped on io error"
+                );
+                break;
+            }
+        };
         let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -772,7 +924,7 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
         let is_response = msg.get("method").is_none()
             && (msg.get("result").is_some() || msg.get("error").is_some());
         if is_response {
-            handle_rpc_response(&rpc, &msg);
+            handle_rpc_response(rpc, &msg);
             continue;
         }
 
@@ -780,17 +932,17 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
 
         if method == "$/cancel_request" {
-            handle_remote_cancel_request(&rpc, &params, &callbacks);
+            handle_remote_cancel_request(rpc, &params, callbacks);
             continue;
         }
 
         let normalized_method = normalize_lody_extension_method(method);
-        if try_apply_steer_notification(&rpc, normalized_method, &params) {
+        if try_apply_steer_notification(rpc, normalized_method, &params) {
             continue;
         }
 
         match normalized_method {
-            "session/update" => handle_session_update(&rpc, &params),
+            "session/update" => handle_session_update(rpc, &params),
             "lody/session/activity_update" => {
                 let maybe_activity = {
                     let st = rpc.state.lock();
@@ -809,20 +961,25 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
             }
             "mcp/message" => {
                 if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
-                    handle_mcp_message(&rpc, raw_id, params);
+                    handle_mcp_message(rpc, pool, raw_id, params);
                 }
             }
             "session/request_permission" => {
                 if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
-                    handle_permission_request(&rpc, raw_id, &params);
+                    handle_permission_request(rpc, raw_id, &params);
                 }
             }
             "elicitation/create" => {
                 if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
                     if let Some(handler) = &callbacks.on_elicitation {
                         let handler_clone = Arc::clone(handler);
-                        let rpc_clone = Arc::clone(&rpc);
-                        thread::spawn(move || handler_clone(raw_id, params, rpc_clone));
+                        let rpc_clone = Arc::clone(rpc);
+                        let reply_id = raw_id.clone();
+                        if let Err(err_msg) =
+                            pool.dispatch(move || handler_clone(reply_id, params, rpc_clone))
+                        {
+                            write_unavailable_error(rpc, raw_id, err_msg);
+                        }
                     } else {
                         rpc.write_json(&json!({
                             "jsonrpc": "2.0",
@@ -839,7 +996,7 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
             | "terminal/wait_for_exit"
             | "terminal/kill" => {
                 if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
-                    handle_terminal_request(&rpc, normalized_method, raw_id, params);
+                    handle_terminal_request(rpc, pool, normalized_method, raw_id, params);
                 }
             }
             _ => {
@@ -849,6 +1006,14 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
             }
         }
     }
+}
+
+fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: ReaderCallbacks) {
+    let _stop_watchdog = SignalOnDrop(rpc.supervisor.watchdog_stop_signal());
+    let pool = InboundRpcPool::new();
+    let reader = BufReader::new(stdout);
+    run_stdout_reader_with_limit(reader, &rpc, &callbacks, &pool, MAX_ACP_STDOUT_LINE_BYTES);
+    drop(pool);
 
     let is_closing = matches!(
         rpc.state.lock().phase,
@@ -863,4 +1028,375 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
         )
     };
     finalize_leader_exit(&rpc, exit_code, stderr_tail);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ConnState;
+    use super::super::process::ProcessSupervisor;
+    use super::super::terminal::AcpTerminalManager;
+    use super::*;
+    use lody_ports::{AcpEventSink, AcpUserAction, ErrorDisposition, PortError, PortErrorKind};
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::io::Read;
+    use std::path::Path;
+    use std::sync::atomic::AtomicU64;
+
+    struct RecordingSink {
+        events: Mutex<Vec<AcpInboundEvent>>,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl AcpEventSink for RecordingSink {
+        fn on_acp_event(&self, event: AcpInboundEvent) {
+            self.events.lock().push(event);
+        }
+    }
+
+    /// Streams a huge single line (> `MAX_ACP_STDOUT_LINE_BYTES`) followed by a valid
+    /// JSON-RPC notification without pre-allocating 32+ MiB in the test itself.
+    struct StreamingOversizedThenValid {
+        remaining_oversized: usize,
+        newline_emitted: bool,
+        tail: Vec<u8>,
+        tail_pos: usize,
+    }
+
+    impl Read for StreamingOversizedThenValid {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.remaining_oversized > 0 {
+                let n = self.remaining_oversized.min(buf.len());
+                buf[..n].fill(b'x');
+                self.remaining_oversized -= n;
+                return Ok(n);
+            }
+            if !self.newline_emitted {
+                buf[0] = b'\n';
+                self.newline_emitted = true;
+                return Ok(1);
+            }
+            if self.tail_pos < self.tail.len() {
+                let rem = &self.tail[self.tail_pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.tail_pos += n;
+                return Ok(n);
+            }
+            Ok(0)
+        }
+    }
+
+    fn spawn_idle_rpc(
+        with_terminal: bool,
+    ) -> (Arc<RpcChannel>, Arc<RecordingSink>, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let (supervisor, _stdout) = ProcessSupervisor::spawn(
+            Path::new("node"),
+            &["-e".to_string(), "process.stdin.resume()".to_string()],
+            Some(temp.path()),
+            &BTreeMap::new(),
+            "test-reader",
+        )
+        .expect("spawn idle node child");
+        let state = Arc::new(Mutex::new(ConnState::new("test-reader")));
+        let sink = Arc::new(RecordingSink::new());
+        let tm = with_terminal.then(|| {
+            Arc::new(AcpTerminalManager::new(
+                temp.path().to_path_buf(),
+                BTreeMap::new(),
+            ))
+        });
+        let rpc = RpcChannel::new_with_terminal(supervisor, state, Arc::clone(&sink) as _, tm);
+        (rpc, sink, temp)
+    }
+
+    #[test]
+    fn oversized_stdout_line_is_rejected_boundedly_and_reader_continues() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::Ready {
+                version: AcpProtocolVersion::V1,
+                session_id: "sess-bound".to_string(),
+            };
+        }
+
+        let valid_tail = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "sess-bound",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "survived-oversized" }
+                    }
+                }
+            })
+        );
+        let stream = StreamingOversizedThenValid {
+            remaining_oversized: MAX_ACP_STDOUT_LINE_BYTES + 4096,
+            newline_emitted: false,
+            tail: valid_tail.into_bytes(),
+            tail_pos: 0,
+        };
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(stream),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        rpc.shutdown();
+
+        let events = sink.events.lock();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                AcpInboundEvent::MessageChunk { text } if text == "survived-oversized"
+            )),
+            "reader must reject oversized frame without OOM and continue to subsequent frames: {events:?}"
+        );
+    }
+
+    #[test]
+    fn inbound_rpc_pool_bounds_os_threads_under_concurrent_burst() {
+        let pool = InboundRpcPool::new();
+        let completed = Arc::new(AtomicU64::new(0));
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let gate_rx = Arc::new(Mutex::new(gate_rx));
+
+        for _ in 0..32 {
+            let done = Arc::clone(&completed);
+            let rx = Arc::clone(&gate_rx);
+            pool.dispatch(move || {
+                let closed = rx.lock().recv().is_err();
+                assert!(closed);
+                done.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("dispatch within queue budget");
+            assert!(
+                pool.active_worker_count() <= MAX_INBOUND_RPC_WORKERS,
+                "active workers {} exceeded cap {}",
+                pool.active_worker_count(),
+                MAX_INBOUND_RPC_WORKERS
+            );
+        }
+        drop(gate_tx);
+
+        for _ in 0..200 {
+            if completed.load(Ordering::SeqCst) == 32 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 32);
+        assert!(pool.active_worker_count() <= MAX_INBOUND_RPC_WORKERS);
+    }
+
+    #[test]
+    fn acp_invalid_params_and_unavailable_classify_distinctly() {
+        // 1. Outbound JSON-RPC -32602 (InvalidParams) -> ClientInvalid / InvalidInput / Report (not Retry).
+        let (rpc, _sink, _temp) = spawn_idle_rpc(true);
+        let (tx_invalid, rx_invalid) = mpsc::channel();
+        let (tx_unavail, rx_unavail) = mpsc::channel();
+        {
+            let mut st = rpc.state.lock();
+            st.pending_rpc.waiters.insert(
+                RpcId::Uint(10),
+                super::super::rpc::PendingRpcWaiter {
+                    method: "session/set_mode".to_string(),
+                    tx: tx_invalid,
+                },
+            );
+            st.pending_rpc.waiters.insert(
+                RpcId::Uint(11),
+                super::super::rpc::PendingRpcWaiter {
+                    method: "session/set_mode".to_string(),
+                    tx: tx_unavail,
+                },
+            );
+        }
+
+        handle_rpc_response(
+            &rpc,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "error": { "code": JSONRPC_INVALID_PARAMS_CODE, "message": "Invalid modeId" }
+            }),
+        );
+        handle_rpc_response(
+            &rpc,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": "Backend unavailable" }
+            }),
+        );
+
+        let invalid_fail = rx_invalid.recv().unwrap().unwrap_err();
+        assert_eq!(invalid_fail.port_kind(), PortErrorKind::InvalidInput);
+        assert_eq!(invalid_fail.disposition(), ErrorDisposition::ClientInvalid);
+        assert_eq!(invalid_fail.user_action(), AcpUserAction::Report);
+        let invalid_port: PortError = invalid_fail.into();
+        assert_eq!(invalid_port.kind, PortErrorKind::InvalidInput);
+        assert_eq!(invalid_port.disposition, ErrorDisposition::ClientInvalid);
+
+        let unavail_fail = rx_unavail.recv().unwrap().unwrap_err();
+        assert_eq!(
+            unavail_fail.disposition(),
+            ErrorDisposition::Retryable {
+                retry_after_ms: None
+            }
+        );
+        assert_eq!(unavail_fail.user_action(), AcpUserAction::Retry);
+
+        // 2. Steer response: -32602 InvalidParams -> NotApplied; -32005 Unavailable -> Unknown.
+        let (steer_tx_bad, steer_rx_bad) = mpsc::channel();
+        let (steer_tx_unavail, steer_rx_unavail) = mpsc::channel();
+        {
+            let mut st = rpc.state.lock();
+            st.steer_waiters.waiters.insert(
+                "s-bad".to_string(),
+                SteerWaiter {
+                    session_id: "sess-1".to_string(),
+                    applied_notification_method: "steer/applied".to_string(),
+                    rpc_id: 20,
+                    target_prompt_id: 1,
+                    is_prompt_transport: false,
+                    submission_settled: false,
+                    turn_completed: false,
+                    verdict_tx: steer_tx_bad,
+                },
+            );
+            st.steer_waiters.waiters.insert(
+                "s-unavail".to_string(),
+                SteerWaiter {
+                    session_id: "sess-1".to_string(),
+                    applied_notification_method: "steer/applied".to_string(),
+                    rpc_id: 21,
+                    target_prompt_id: 1,
+                    is_prompt_transport: false,
+                    submission_settled: false,
+                    turn_completed: false,
+                    verdict_tx: steer_tx_unavail,
+                },
+            );
+        }
+        assert!(handle_steer_rpc_response(
+            &rpc,
+            20,
+            &json!({ "jsonrpc": "2.0", "id": 20, "error": { "code": JSONRPC_INVALID_PARAMS_CODE, "message": "bad steer" } })
+        ));
+        assert!(handle_steer_rpc_response(
+            &rpc,
+            21,
+            &json!({ "jsonrpc": "2.0", "id": 21, "error": { "code": JSONRPC_UNAVAILABLE_CODE, "message": "busy" } })
+        ));
+        assert_eq!(
+            steer_rx_bad.recv().unwrap().unwrap(),
+            SteerVerdict::NotApplied
+        );
+        assert_eq!(
+            steer_rx_unavail.recv().unwrap().unwrap(),
+            SteerVerdict::Unknown
+        );
+
+        // 3. Inbound terminal/create when session is Closing -> Unavailable (-32005), not InvalidParams (-32602);
+        //    mismatched sessionId while Ready -> InvalidParams (-32602).
+        let (cap_tx, cap_rx) = mpsc::channel::<String>();
+        let cap_script = r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (line.trim()) process.stdout.write("ECHO:" + line + "\n");
+});
+"#;
+        let temp_cap = tempfile::tempdir().unwrap();
+        let cap_path = temp_cap.path().join("echo.mjs");
+        std::fs::write(&cap_path, cap_script).unwrap();
+        let (sup_cap, stdout_cap) = ProcessSupervisor::spawn(
+            Path::new("node"),
+            &[cap_path.to_string_lossy().into_owned()],
+            Some(temp_cap.path()),
+            &BTreeMap::new(),
+            "test-err-class",
+        )
+        .unwrap();
+        drop(thread::spawn(move || {
+            let mut rdr = BufReader::new(stdout_cap);
+            let mut line = String::new();
+            while rdr.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Some(rest) = line.trim().strip_prefix("ECHO:") {
+                    drop(cap_tx.send(rest.to_string()));
+                }
+                line.clear();
+            }
+        }));
+        let state_cap = Arc::new(Mutex::new(ConnState::new("test-err-class")));
+        let tm_cap = Arc::new(AcpTerminalManager::new(
+            temp_cap.path().to_path_buf(),
+            BTreeMap::new(),
+        ));
+        let rpc_cap = RpcChannel::new_with_terminal(
+            sup_cap,
+            state_cap,
+            Arc::new(RecordingSink::new()),
+            Some(tm_cap),
+        );
+        let pool = InboundRpcPool::new();
+
+        {
+            let mut st = rpc_cap.state.lock();
+            st.phase = ConnPhase::Closing {
+                version: Some(AcpProtocolVersion::V1),
+                session_id: Some("sess-1".to_string()),
+                was_in_flight: false,
+            };
+        }
+        handle_terminal_request(
+            &rpc_cap,
+            &pool,
+            "terminal/create",
+            json!(101),
+            json!({ "sessionId": "sess-1", "command": "echo" }),
+        );
+        let closing_reply: Value =
+            serde_json::from_str(&cap_rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+        assert_eq!(closing_reply["error"]["code"], JSONRPC_UNAVAILABLE_CODE);
+
+        {
+            let mut st = rpc_cap.state.lock();
+            st.phase = ConnPhase::Ready {
+                version: AcpProtocolVersion::V1,
+                session_id: "sess-1".to_string(),
+            };
+        }
+        handle_terminal_request(
+            &rpc_cap,
+            &pool,
+            "terminal/create",
+            json!(102),
+            json!({ "sessionId": "wrong-sess", "command": "echo" }),
+        );
+        let mismatch_reply: Value =
+            serde_json::from_str(&cap_rx.recv_timeout(Duration::from_secs(3)).unwrap()).unwrap();
+        assert_eq!(mismatch_reply["error"]["code"], JSONRPC_INVALID_PARAMS_CODE);
+
+        drop(pool);
+        rpc_cap.shutdown();
+        rpc.shutdown();
+    }
 }
