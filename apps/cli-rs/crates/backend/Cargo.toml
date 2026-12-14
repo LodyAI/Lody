@@ -6,6 +6,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+dev-custody = ["lody-core/dev-custody"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true

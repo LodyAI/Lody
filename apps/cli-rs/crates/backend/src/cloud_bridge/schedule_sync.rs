@@ -1,6 +1,5 @@
 use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId};
 use crate::cloud_link::StreamBackoff;
-use crate::loro_streams::{schedule_doc_stream_url, schedule_registry_stream_url};
 use lody_ports::{ErrorDisposition, PortErrorKind, PortResult};
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::Value;
@@ -21,7 +20,7 @@ impl CloudCoordinator {
         let room = DataPlaneRoom::FlockDoc {
             flock_doc_id: flock_doc_id.clone(),
         };
-        let stream_url = schedule_registry_stream_url(&gateway_base_url, &workspace_id);
+        let stream_url = self.schedule_registry_url_for_workspace(&gateway_base_url, &workspace_id);
         let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, false);
         let Some(initial_gen) = self.start_remote_room_sync_generation(&link, &workspace_id, &room)
         else {
@@ -178,7 +177,11 @@ impl CloudCoordinator {
             let room = DataPlaneRoom::Doc {
                 doc_id: format!("schedule-{schedule_id}"),
             };
-            let url = schedule_doc_stream_url(&snap.gateway_base_url, workspace_id, &schedule_id);
+            let url = self.schedule_doc_url_for_workspace(
+                &snap.gateway_base_url,
+                workspace_id,
+                &schedule_id,
+            );
             let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
             let Some(initial_gen) =
                 self.start_remote_room_sync_generation(&link, workspace_id, &room)

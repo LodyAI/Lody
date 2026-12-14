@@ -241,6 +241,11 @@ impl ConvexE2eeBackend {
         *self.auth_token.write() = sanitize_secret(auth_token);
     }
 
+    /// Updates the optional `cliToken` sent alongside `E2eeDeviceAccess` and history calls.
+    pub fn set_cli_token(&self, cli_token: Option<String>) {
+        *self.cli_token.write() = sanitize_secret(cli_token);
+    }
+
     /// Updates the explicit device credential scoped solely to `self.workspace_id`.
     pub fn set_device_credential(&self, device_credential: Option<String>) {
         self.set_workspace_credential(self.workspace_id.clone(), device_credential);

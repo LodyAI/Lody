@@ -370,6 +370,7 @@ fn build_coordinator(
         presence_instance_id: "inst_test".to_string(),
         root_cancel: root_cancel.clone(),
         auth_revoked: Arc::new(AtomicBool::new(false)),
+        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
         cloud_user_id: Mutex::new(user_id.to_string()),
         workspace_links: Mutex::new(BTreeMap::new()),
         sync_machines: Mutex::new(BTreeMap::new()),

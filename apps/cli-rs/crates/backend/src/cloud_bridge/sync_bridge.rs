@@ -1,5 +1,6 @@
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_link::E2eeWorkspaceAccessProvider;
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_blocking_for_data_dir};
 use crate::loro_streams::StreamsHttpClient;
@@ -7,7 +8,7 @@ use lody_ports::{
     PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteSyncBridge,
     RemoteSyncContext, RemoteSyncHandle,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub struct CloudSyncBridge {
     data_dir: PathBuf,
     convex: Arc<ConvexAsyncClient>,
     auth_revoked: Arc<AtomicBool>,
+    e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
 }
 
 impl CloudSyncBridge {
@@ -34,6 +36,7 @@ impl CloudSyncBridge {
             data_dir: data_dir.to_path_buf(),
             convex,
             auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
         }))
     }
 
@@ -56,7 +59,25 @@ impl CloudSyncBridge {
             data_dir: effective_data_dir.to_path_buf(),
             convex,
             auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
         })))
+    }
+
+    /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
+    /// streams strictly onto the `"lody-ec"` bucket, mint tokens via `e2eeContent:contentStreamsToken`,
+    /// and immediately halt remote pulls when mount safety states require it.
+    pub fn set_e2ee_provider(&self, provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>) {
+        *self.e2ee_provider.write() = provider;
+    }
+
+    /// Builder-style convenience wrapper around [`Self::set_e2ee_provider`].
+    #[must_use]
+    pub fn with_e2ee_provider(
+        self: Arc<Self>,
+        provider: Arc<dyn E2eeWorkspaceAccessProvider>,
+    ) -> Arc<Self> {
+        self.set_e2ee_provider(Some(provider));
+        self
     }
 
     fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
@@ -207,6 +228,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             Arc::clone(&convex),
             ctx.machine_id.clone(),
         )?);
+        roost.set_e2ee_provider(self.e2ee_provider.read().clone());
         let session = CloudSessionRuntime::new(
             convex,
             cfg,
@@ -224,6 +246,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             presence_instance_id,
             root_cancel: root_cancel.clone(),
             auth_revoked: Arc::clone(&self.auth_revoked),
+            e2ee_provider: Arc::clone(&self.e2ee_provider),
             cloud_user_id: Mutex::new(initial_cloud_user_id),
             workspace_links: Mutex::new(BTreeMap::new()),
             sync_machines: Mutex::new(BTreeMap::new()),
