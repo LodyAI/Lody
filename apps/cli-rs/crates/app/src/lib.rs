@@ -14,9 +14,10 @@ pub use lody_ports::{
     AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
     AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
     AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
-    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpModeSummary, AcpModelSummary, AcpPromptBlock,
-    AcpProtocolVersion, AcpSessionMonitorSnapshot, ActiveInvocationContext, AgentConfigRecord,
-    AnchorSyncStatus, AutomationActivityCursor, AutomationActivityPage,
+    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpGoalCapability, AcpGoalControlResult,
+    AcpGoalPromptControl, AcpGoalSnapshot, AcpGoalUpdate, AcpModeSummary, AcpModelSummary,
+    AcpPromptBlock, AcpProtocolVersion, AcpSessionMonitorSnapshot, ActiveInvocationContext,
+    AgentConfigRecord, AnchorSyncStatus, AutomationActivityCursor, AutomationActivityPage,
     AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
     BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CODE_COLLAB_MAX_CHECK_PATHS,
@@ -52,9 +53,11 @@ pub use lody_ports::{
     SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES,
     ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch, ScheduleListResult,
     ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
-    SequentialIdGenerator, SessionAttachmentPort, SessionHistoryReadResult, SessionHistoryRpcPort,
+    SequentialIdGenerator, SessionAttachmentPort, SessionGenerateTitleErrorCode,
+    SessionGenerateTitleOutcome, SessionGenerateTitleRequest, SessionGoalDisposition,
+    SessionGoalOutcome, SessionGoalRequest, SessionHistoryReadResult, SessionHistoryRpcPort,
     SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
-    SessionLiveStatus, SessionMetaSnapshot, SteerVerdict, StorageLeaseMode,
+    SessionLiveStatus, SessionMetaSnapshot, SessionTitleGoalPort, SteerVerdict, StorageLeaseMode,
     TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
     TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
     VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
@@ -1354,6 +1357,9 @@ pub trait ApplicationService: Send + Sync {
         None
     }
     fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {
+        None
+    }
+    fn session_title_goal(&self) -> Option<Arc<dyn SessionTitleGoalPort>> {
         None
     }
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {

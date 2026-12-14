@@ -1,5 +1,6 @@
 //! Modular ACP stdio session lifecycle, single-lock `ConnPhase` FSM, and `AcpSessionPort`.
 
+pub mod goal;
 pub mod handshake;
 pub mod process;
 pub mod reader;
@@ -12,9 +13,9 @@ use crate::protocol::ProtocolVersionCache;
 use crate::quirks::ProviderQuirks;
 use handshake::{NegotiateOptions, negotiate, open_session_with_policy, source_version_hint};
 use lody_ports::{
-    AcpEventSink, AcpFailure, AcpInboundEvent, AcpPhase, AcpPromptBlock, AcpProtocolVersion,
-    AcpSessionPort, AcpSpawnSpec, PermissionDecision, PortError, PortErrorKind, PortResult,
-    SteerVerdict,
+    AcpEventSink, AcpFailure, AcpGoalCapability, AcpGoalControlResult, AcpInboundEvent, AcpPhase,
+    AcpPromptBlock, AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec, PermissionDecision,
+    PortError, PortErrorKind, PortResult, SteerVerdict,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -922,6 +923,7 @@ pub struct StdioAcpSession {
     acp_session_id: String,
     protocol_version: AcpProtocolVersion,
     advertises_session_activity: bool,
+    goal_capability: Option<AcpGoalCapability>,
     steer_capability: Option<AcknowledgedSteerCapability>,
     subagents_cancel: bool,
     pub(crate) rpc: Arc<RpcChannel>,
@@ -1038,6 +1040,7 @@ impl StdioAcpSession {
                     acp_session_id,
                     protocol_version: negotiated.protocol_version,
                     advertises_session_activity: negotiated.advertises_session_activity,
+                    goal_capability: negotiated.goal_capability,
                     steer_capability: negotiated.steer_capability,
                     subagents_cancel: negotiated.subagents_cancel,
                     rpc,
@@ -1279,6 +1282,20 @@ impl AcpSessionPort for StdioAcpSession {
         self.advertises_session_activity
     }
 
+    fn goal_capability(&self) -> Option<AcpGoalCapability> {
+        self.goal_capability.clone()
+    }
+
+    fn control_goal(&self, action: &str) -> PortResult<AcpGoalControlResult> {
+        goal::send_goal_control_request(
+            &self.rpc,
+            &self.acp_session_id,
+            self.goal_capability.as_ref(),
+            action,
+        )
+        .map_err(PortError::from)
+    }
+
     fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
         if self.protocol_version == AcpProtocolVersion::V2 {
             let params = if let Some(b) = value.as_bool() {
@@ -1392,6 +1409,14 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
+        self.send_prompt_blocks_with_meta(blocks, None)
+    }
+
+    fn send_prompt_blocks_with_meta(
+        &self,
+        blocks: &[AcpPromptBlock],
+        meta: Option<&Value>,
+    ) -> PortResult<()> {
         let req_id = self.rpc.allocate_id();
         let prompt_items: Vec<Value> = if blocks.is_empty() {
             vec![json!({ "type": "text", "text": "" })]
@@ -1437,14 +1462,17 @@ impl AcpSessionPort for StdioAcpSession {
                 })
                 .collect()
         };
+        let mut params = serde_json::Map::new();
+        params.insert("sessionId".to_string(), json!(self.acp_session_id));
+        params.insert("prompt".to_string(), json!(prompt_items));
+        if let Some(meta_val) = meta {
+            params.insert("_meta".to_string(), meta_val.clone());
+        }
         let payload = json!({
             "jsonrpc": "2.0",
             "id": req_id,
             "method": "session/prompt",
-            "params": {
-                "sessionId": self.acp_session_id,
-                "prompt": prompt_items,
-            }
+            "params": Value::Object(params),
         });
         let serialized = serialize_json_line(&payload).map_err(PortError::from)?;
 

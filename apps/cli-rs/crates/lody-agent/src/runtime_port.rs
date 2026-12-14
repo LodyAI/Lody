@@ -4,9 +4,9 @@ use crate::{ManagedArtifactInstaller, StdioAcpLauncher, StdioAcpSession};
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
-    AcpEventSink, AcpLauncherPort, AcpPromptBlock, AcpSessionArchiveOutcome, AcpSessionPort,
-    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, PermissionDecision, PortError,
-    PortResult, SteerVerdict,
+    AcpEventSink, AcpGoalCapability, AcpGoalControlResult, AcpLauncherPort, AcpPromptBlock,
+    AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec, AgentConfigRecord,
+    ArtifactRegistryPort, PermissionDecision, PortError, PortResult, SteerVerdict,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -24,6 +24,16 @@ pub trait AgentSessionHandle: Send + Sync {
     /// (for example `_lody/session/activity_update` v1 or ACP v2 `state_update`).
     fn advertises_session_activity(&self) -> bool {
         false
+    }
+
+    /// Returns the advertised goal capability, if any.
+    fn goal_capability(&self) -> Option<AcpGoalCapability> {
+        None
+    }
+
+    /// Sends an out-of-band `_lody/session/goal` control request (`pause` or `clear`).
+    fn control_goal(&self, _action: &str) -> PortResult<AcpGoalControlResult> {
+        Err(PortError::capability_unavailable("goalControl"))
     }
 
     /// Updates a session-scoped ACP configuration option (such as mode or model).
@@ -45,6 +55,15 @@ pub trait AgentSessionHandle: Send + Sync {
             .collect::<Vec<_>>()
             .join("\n");
         self.send_prompt(&combined)
+    }
+
+    /// Sends structured prompt blocks with optional JSON-RPC `_meta` payload.
+    fn send_prompt_blocks_with_meta(
+        &self,
+        blocks: &[AcpPromptBlock],
+        _meta: Option<&Value>,
+    ) -> PortResult<()> {
+        self.send_prompt_blocks(blocks)
     }
 
     /// Attempts to inject live steering guidance into an in-flight turn.
@@ -76,6 +95,14 @@ impl AgentSessionHandle for StdioAcpSession {
         <Self as AcpSessionPort>::advertises_session_activity(self)
     }
 
+    fn goal_capability(&self) -> Option<AcpGoalCapability> {
+        <Self as AcpSessionPort>::goal_capability(self)
+    }
+
+    fn control_goal(&self, action: &str) -> PortResult<AcpGoalControlResult> {
+        <Self as AcpSessionPort>::control_goal(self, action)
+    }
+
     fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
         <Self as AcpSessionPort>::set_config_option(self, config_id, value)
     }
@@ -86,6 +113,14 @@ impl AgentSessionHandle for StdioAcpSession {
 
     fn send_prompt_blocks(&self, blocks: &[AcpPromptBlock]) -> PortResult<()> {
         <Self as AcpSessionPort>::send_prompt_blocks(self, blocks)
+    }
+
+    fn send_prompt_blocks_with_meta(
+        &self,
+        blocks: &[AcpPromptBlock],
+        meta: Option<&Value>,
+    ) -> PortResult<()> {
+        <Self as AcpSessionPort>::send_prompt_blocks_with_meta(self, blocks, meta)
     }
 
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict> {

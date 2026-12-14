@@ -1,6 +1,9 @@
 //! Inbound ACP `session/update` parser, `_meta` retainer, and quirks router.
 
-use crate::extensions::lody_meta_keys::TOOL_NAME;
+use crate::extensions::{
+    lody_meta_keys::{TITLE_SOURCE, TOOL_NAME},
+    read_lody_extension_meta,
+};
 use crate::quirks::ProviderQuirks;
 use lody_ports::{AcpFailure, AcpInboundEvent, AcpNativeActivity};
 use serde_json::{Value, json};
@@ -381,6 +384,24 @@ pub(crate) fn route_session_update(
                 );
             }
             ParsedSessionUpdate::SessionInfoUpdate { title, meta } => {
+                if let Some(goal_update) =
+                    super::goal::decode_goal_from_session_info_meta(session_id, meta.as_ref())
+                {
+                    events.push(AcpInboundEvent::GoalUpdated {
+                        update: goal_update,
+                    });
+                }
+                if let Some(raw_title) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let source = meta
+                        .as_ref()
+                        .and_then(|m| read_lody_extension_meta(m, TITLE_SOURCE, "titleSource"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    events.push(AcpInboundEvent::SessionTitleUpdated {
+                        title: raw_title.to_string(),
+                        source,
+                    });
+                }
                 obs.latest_session_info = Some(json!({
                     "title": title,
                     "_meta": meta,
@@ -502,5 +523,55 @@ mod tests {
             quirks.auto_permission_outcome(&perm_req, false),
             Some(json!({ "outcome": "selected", "optionId": "allow-1" }))
         );
+    }
+
+    #[test]
+    fn routes_session_info_update_goal_and_title_events() {
+        let mut quirks = ProviderQuirks::from_adapter_id("custom");
+        let mut obs = RouterObservationState::default();
+
+        let goal_update = json!({
+            "sessionUpdate": "session_info_update",
+            "title": "Auto Title",
+            "_meta": {
+                "lody": {
+                    "titleSource": "generated",
+                    "goal": {
+                        "objective": "Ship Track B3",
+                        "status": "active",
+                        "tokenBudget": 10000,
+                        "tokensUsed": 1200,
+                        "timeUsedSeconds": 75,
+                        "createdAtEpochSeconds": 1700000000,
+                        "updatedAtEpochSeconds": 1700000075
+                    }
+                }
+            }
+        });
+        let routed = route_session_update(&mut quirks, &mut obs, "acp-s1", &goal_update, false);
+        assert!(routed.events.iter().any(|ev| matches!(
+            ev,
+            AcpInboundEvent::GoalUpdated {
+                update: lody_ports::AcpGoalUpdate::Updated { thread_id, snapshot }
+            } if thread_id == "acp-s1" && snapshot.objective == "Ship Track B3" && snapshot.status == "active"
+        )));
+        assert!(routed.events.iter().any(|ev| matches!(
+            ev,
+            AcpInboundEvent::SessionTitleUpdated { title, source }
+                if title == "Auto Title" && source.as_deref() == Some("generated")
+        )));
+
+        let clear_update = json!({
+            "sessionUpdate": "session_info_update",
+            "_meta": { "lody": { "goal": null } }
+        });
+        let routed_clear =
+            route_session_update(&mut quirks, &mut obs, "acp-s1", &clear_update, false);
+        assert!(routed_clear.events.iter().any(|ev| matches!(
+            ev,
+            AcpInboundEvent::GoalUpdated {
+                update: lody_ports::AcpGoalUpdate::Cleared { thread_id }
+            } if thread_id == "acp-s1"
+        )));
     }
 }

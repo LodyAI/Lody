@@ -277,6 +277,17 @@ pub(crate) async fn handle_machine_rpc(
                 Err(err) => rpc_port_err(&err),
             }
         }
+        "session/generate-title" => {
+            crate::session_title_goal_ipc::handle_session_generate_title_rpc(
+                &st,
+                workspace_id,
+                &params,
+            )
+            .await
+        }
+        "session/goal" => {
+            crate::session_title_goal_ipc::handle_session_goal_rpc(&st, workspace_id, &params).await
+        }
         "session/call-tool" => {
             match crate::session_call_tool::handle_machine_rpc_session_call_tool(
                 &st,

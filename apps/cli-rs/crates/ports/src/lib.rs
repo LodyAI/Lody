@@ -14,6 +14,7 @@ pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod operations;
 pub mod session_history;
+pub mod session_title_goal;
 pub mod storage;
 pub mod workspace_bundle;
 pub mod workspace_catalog;
@@ -125,6 +126,11 @@ pub use operations::{
 pub use session_history::{
     SessionHistoryReadResult, SessionHistoryRpcPort, SessionHistorySubscriptionSink,
     SessionHistoryWriteResult, SessionLiveActivity, SessionLiveStatus,
+};
+pub use session_title_goal::{
+    AcpGoalCapability, AcpGoalControlResult, AcpGoalPromptControl, AcpGoalSnapshot, AcpGoalUpdate,
+    SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome, SessionGenerateTitleRequest,
+    SessionGoalDisposition, SessionGoalOutcome, SessionGoalRequest, SessionTitleGoalPort,
 };
 pub use storage::{
     AdmissionVerdict, AdmittedTurnInput, AutomationActivityCursor, AutomationActivityPage,

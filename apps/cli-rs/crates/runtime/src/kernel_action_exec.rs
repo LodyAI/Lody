@@ -533,6 +533,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     generation: Generation,
     workspace_encrypted: bool,
     replay_prompt_text: Option<&str>,
+    goal_control: Option<&lody_ports::AcpGoalPromptControl>,
 ) -> DispatchPromptOutcome {
     let workspace_id = &sink.workspace_id;
     let session_id = sink.session_id.as_str();
@@ -552,9 +553,17 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
             apply_turn_config_options(&port, turn).await;
             let port_send = Arc::clone(&port);
-            tokio::task::spawn_blocking(move || port_send.send_prompt_blocks(&prompt_blocks))
-                .await
-                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            let goal_control_owned = goal_control.cloned();
+            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
+                Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                    &port_send,
+                    control,
+                    &prompt_blocks,
+                ),
+                None => port_send.send_prompt_blocks(&prompt_blocks),
+            })
+            .await
+            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
         }
         Err(err) => Err(err),
     };
@@ -735,6 +744,7 @@ pub(crate) fn translate_running_acp_event(
                 config_options: Value::Array(config_options),
             });
         }
+        AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1217,6 +1227,8 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::ToolCallDetail { .. }
         | AcpInboundEvent::PlanUpdated { .. }
         | AcpInboundEvent::PermissionRequest { .. }
+        | AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::SessionTitleUpdated { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
