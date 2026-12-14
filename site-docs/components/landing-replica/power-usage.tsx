@@ -10,6 +10,7 @@
  * chart hover tooltips, keyboard grid navigation and the R3F skyline are not replicated.
  */
 
+import { formatCompactNumber, formatUsdAmount } from '@lody/views/lib/format-compact-number';
 import NumberFlow from '@number-flow/react';
 import { Coins, DollarSign, MousePointerClick, X } from 'lucide-react';
 import {
@@ -194,20 +195,11 @@ function useMountedFrame(skip: boolean): boolean {
 }
 
 function formatCompact(value: number, locale: string): string {
-  if (!Number.isFinite(value)) return '0';
-  return new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(
-    value
-  );
+  return formatCompactNumber(value, locale);
 }
 
 function formatUsd(value: number, locale: string): string {
-  const safe = Number.isFinite(value) ? value : 0;
-  const abs = Math.abs(safe);
-  return new Intl.NumberFormat(locale, {
-    style: 'currency',
-    currency: 'USD',
-    maximumFractionDigits: abs > 0 && abs < 1 ? 3 : 2,
-  }).format(safe);
+  return formatUsdAmount(value, locale);
 }
 
 function formatMetric(value: number, metric: UsageMetric, locale: string): string {

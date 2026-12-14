@@ -1,5 +1,13 @@
 import type { ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, ExternalLink, MessageSquarePlus, RotateCw } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ExternalLink,
+  MessageSquarePlus,
+  RotateCw,
+  Share2,
+  X,
+} from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -68,12 +76,15 @@ export interface BrowserPreviewToolbarProps {
   url: string;
   canGoBack?: boolean;
   canGoForward?: boolean;
+  loading?: boolean;
   annotating?: boolean;
   annotateLabel?: string;
+  annotateAriaLabel?: string;
   onBack?: () => void;
   onForward?: () => void;
   onReload?: () => void;
   onToggleAnnotate?: () => void;
+  onShare?: () => void;
   onOpenExternal?: () => void;
   trailingSlot?: ReactNode;
   className?: string;
@@ -83,12 +94,15 @@ export function BrowserPreviewToolbar({
   url,
   canGoBack = false,
   canGoForward = false,
+  loading = false,
   annotating = false,
   annotateLabel,
+  annotateAriaLabel,
   onBack,
   onForward,
   onReload,
   onToggleAnnotate,
+  onShare,
   onOpenExternal,
   trailingSlot,
   className,
@@ -124,9 +138,13 @@ export function BrowserPreviewToolbar({
           size="mini"
           icon
           onClick={onReload}
-          aria-label="Reload"
+          aria-label={loading ? 'Stop loading' : 'Reload'}
         >
-          <RotateCw {...stylex.props(styles.glyph14)} />
+          {loading ? (
+            <X {...stylex.props(styles.glyph14)} />
+          ) : (
+            <RotateCw {...stylex.props(styles.glyph14)} />
+          )}
         </Button>
       </div>
 
@@ -143,10 +161,27 @@ export function BrowserPreviewToolbar({
             type="button"
             variant={annotating ? 'primary' : 'ghost'}
             size="mini"
+            icon={!annotateLabel}
+            aria-label={
+              annotateAriaLabel ?? (annotating ? 'Exit annotation mode' : 'Annotate page')
+            }
+            aria-pressed={annotating}
             onClick={onToggleAnnotate}
           >
             <MessageSquarePlus {...stylex.props(styles.glyph14)} aria-hidden="true" />
             {annotateLabel ? <span>{annotateLabel}</span> : null}
+          </Button>
+        ) : null}
+        {onShare ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="mini"
+            icon
+            onClick={onShare}
+            aria-label="Share preview"
+          >
+            <Share2 {...stylex.props(styles.glyph14)} />
           </Button>
         ) : null}
         {onOpenExternal ? (
