@@ -242,6 +242,22 @@ describe('SQLite Loro repo store', () => {
         streamId: getLoroStreamIdForDocId(workspaceId, deletedRoomId),
       });
       await store.sharedDocumentRemoteCursorStore.save(createCursor(deletedCursorUrl));
+      const setupDb = Reflect.get(store.sqliteStore, 'db') as Database.Database;
+      setupDb.exec(`
+        CREATE TABLE IF NOT EXISTS "cli_process_doc_cursors" (
+          stream_url TEXT PRIMARY KEY,
+          doc_id TEXT NOT NULL,
+          next_offset TEXT NOT NULL,
+          server_lower_bound_version TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+      `);
+      setupDb
+        .prepare(
+          `INSERT INTO "cli_process_doc_cursors" (stream_url, doc_id, next_offset, server_lower_bound_version, updated_at_ms)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .run(deletedCursorUrl, deletedRoomId, '00000000000000000042', '{"1":1}', 123);
 
       const deletedFlockId = getCodeCollabFileIndexFlockDocId(workspaceId, deletedSessionId);
       const deletedFlockHandle = await repo.openFlockDoc(deletedFlockId);
@@ -310,6 +326,9 @@ describe('SQLite Loro repo store', () => {
         db.prepare('SELECT 1 FROM doc_updates WHERE doc_id = ?').get(deletedRoomId)
       ).toBeUndefined();
       expect(await store.sharedDocumentRemoteCursorStore.load(deletedCursorUrl)).toBeNull();
+      expect(
+        db.prepare('SELECT 1 FROM cli_process_doc_cursors WHERE doc_id = ?').get(deletedRoomId)
+      ).toBeUndefined();
       expect(
         db.prepare('SELECT 1 FROM flock_docs WHERE flock_doc_id = ?').get(deletedFlockId)
       ).toBeUndefined();
