@@ -3,6 +3,7 @@ use crate::mcp_session_read_helpers::{
     NormalizedSessionMeta, format_iso_millis, non_empty_str, resolve_logical_parent_id,
     resolve_root_conversation_id,
 };
+use crate::text::non_empty_trimmed_owned;
 use crate::{DaemonDependencies, DaemonRuntime};
 
 #[path = "mcp_chat_recovery.rs"]
@@ -173,12 +174,6 @@ fn parse_deadline_ms(raw: Option<&Value>) -> Result<i64, McpStructuredError> {
     Ok(ms)
 }
 
-fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
-    opt.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
 fn is_valid_operation_id(raw: &str) -> bool {
     let trimmed = raw.trim();
     !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_control)
@@ -212,8 +207,8 @@ fn validate_unsupported_create_fields(req: &McpCreateRequest) -> Result<(), McpS
             false,
         ));
     }
-    if non_empty_trimmed(req.agent_role_id.as_deref()).is_some()
-        || non_empty_trimmed(req.agent_role_machine_id.as_deref()).is_some()
+    if non_empty_trimmed_owned(req.agent_role_id.as_deref()).is_some()
+        || non_empty_trimmed_owned(req.agent_role_machine_id.as_deref()).is_some()
     {
         return Err(err_struct(
             "UNSUPPORTED",
@@ -221,7 +216,7 @@ fn validate_unsupported_create_fields(req: &McpCreateRequest) -> Result<(), McpS
             false,
         ));
     }
-    if non_empty_trimmed(req.session_id.as_deref()).is_some() {
+    if non_empty_trimmed_owned(req.session_id.as_deref()).is_some() {
         return Err(err_struct(
             "UNSUPPORTED",
             "Specifying sessionId on lody_session_create is not supported",
@@ -957,7 +952,7 @@ impl DaemonRuntime {
             ));
         }
 
-        let Some(operation_id) = non_empty_trimmed(req.operation_id.as_deref()) else {
+        let Some(operation_id) = non_empty_trimmed_owned(req.operation_id.as_deref()) else {
             return Ok(err_resp("INVALID_INPUT", "operationId is required", false));
         };
         if !is_valid_operation_id(&operation_id) {
@@ -981,7 +976,7 @@ impl DaemonRuntime {
                 .await;
         }
 
-        let Some(prompt) = non_empty_trimmed(req.prompt.as_deref()) else {
+        let Some(prompt) = non_empty_trimmed_owned(req.prompt.as_deref()) else {
             return Ok(err_resp(
                 "INVALID_INPUT",
                 "prompt must be a non-empty string",
@@ -1011,7 +1006,7 @@ impl DaemonRuntime {
                 }
             };
         let trusted_source_turn_id =
-            non_empty_trimmed(req.source_turn_id.as_deref()).or(invoking_active_tid);
+            non_empty_trimmed_owned(req.source_turn_id.as_deref()).or(invoking_active_tid);
 
         if chain_depth >= CHAIN_DEPTH_MAX {
             return Ok(err_resp(
@@ -1022,7 +1017,7 @@ impl DaemonRuntime {
         }
 
         let local_machine_id = self.deps.machine_id.0.clone();
-        let target_machine_id = non_empty_trimmed(req.machine_id.as_deref())
+        let target_machine_id = non_empty_trimmed_owned(req.machine_id.as_deref())
             .unwrap_or_else(|| local_machine_id.clone());
         let is_remote = target_machine_id != local_machine_id;
 
@@ -1125,7 +1120,7 @@ impl DaemonRuntime {
             None => None,
         };
 
-        let agent_cfg_selector = non_empty_trimmed(req.agent_config_id.as_deref())
+        let agent_cfg_selector = non_empty_trimmed_owned(req.agent_config_id.as_deref())
             .or_else(|| invoking_meta.and_then(|m| m.agent_config_id.clone()));
         let Some(agent_cfg_selector) = agent_cfg_selector else {
             return Ok(err_resp(
@@ -1173,13 +1168,13 @@ impl DaemonRuntime {
                 "prompt": prompt,
                 "workContext": work_context_val,
                 "agentConfigId": agent_cfg_selector,
-                "title": non_empty_trimmed(req.title.as_deref()),
+                "title": non_empty_trimmed_owned(req.title.as_deref()),
                 "standalone": standalone,
                 "parentConversationId": req.parent_conversation_id,
                 "useCurrentSessionAsParent": req.use_current_session_as_parent,
-                "deliveryMode": non_empty_trimmed(req.delivery_mode.as_deref()),
-                "modeId": non_empty_trimmed(req.mode_id.as_deref()),
-                "modelId": non_empty_trimmed(req.model_id.as_deref()),
+                "deliveryMode": non_empty_trimmed_owned(req.delivery_mode.as_deref()),
+                "modeId": non_empty_trimmed_owned(req.mode_id.as_deref()),
+                "modelId": non_empty_trimmed_owned(req.model_id.as_deref()),
                 "configOptionValues": req.config_option_values,
                 "mcpServerIds": req.mcp_server_ids,
                 "deadlineSeconds": req.deadline_seconds,
@@ -1219,10 +1214,12 @@ impl DaemonRuntime {
                         }
                     }
                 } else {
-                    let stored_machine =
-                        non_empty_trimmed(stored_cmd.get("machineId").and_then(Value::as_str));
-                    let stored_agent_cfg =
-                        non_empty_trimmed(stored_cmd.get("agentConfigId").and_then(Value::as_str));
+                    let stored_machine = non_empty_trimmed_owned(
+                        stored_cmd.get("machineId").and_then(Value::as_str),
+                    );
+                    let stored_agent_cfg = non_empty_trimmed_owned(
+                        stored_cmd.get("agentConfigId").and_then(Value::as_str),
+                    );
                     let machine_changed = stored_machine
                         .as_deref()
                         .is_some_and(|stored| stored != target_machine_id);
@@ -1470,13 +1467,13 @@ impl DaemonRuntime {
             "prompt": prompt,
             "workContext": work_context_val,
             "agentConfigId": resolved_agent_config_id,
-            "title": non_empty_trimmed(req.title.as_deref()),
+            "title": non_empty_trimmed_owned(req.title.as_deref()),
             "standalone": standalone,
             "parentConversationId": req.parent_conversation_id,
             "useCurrentSessionAsParent": req.use_current_session_as_parent,
-            "deliveryMode": non_empty_trimmed(req.delivery_mode.as_deref()),
-            "modeId": non_empty_trimmed(req.mode_id.as_deref()),
-            "modelId": non_empty_trimmed(req.model_id.as_deref()),
+            "deliveryMode": non_empty_trimmed_owned(req.delivery_mode.as_deref()),
+            "modeId": non_empty_trimmed_owned(req.mode_id.as_deref()),
+            "modelId": non_empty_trimmed_owned(req.model_id.as_deref()),
             "configOptionValues": req.config_option_values,
             "mcpServerIds": mcp_server_ids,
             "deadlineSeconds": req.deadline_seconds,
@@ -1599,7 +1596,7 @@ impl DaemonRuntime {
 
         let child_chain_depth = chain_depth + 1;
         let now_iso = format_iso_millis(now_ms);
-        let title = non_empty_trimmed(req.title.as_deref())
+        let title = non_empty_trimmed_owned(req.title.as_deref())
             .unwrap_or_else(|| derive_session_title(&prompt));
         let history_backend = if is_remote {
             Some("loro".to_string())
@@ -1652,10 +1649,10 @@ impl DaemonRuntime {
                 None => {}
             }
         }
-        if let Some(m) = non_empty_trimmed(req.mode_id.as_deref()) {
+        if let Some(m) = non_empty_trimmed_owned(req.mode_id.as_deref()) {
             meta_fields.insert("modeId".to_string(), json!(m));
         }
-        if let Some(m) = non_empty_trimmed(req.model_id.as_deref()) {
+        if let Some(m) = non_empty_trimmed_owned(req.model_id.as_deref()) {
             meta_fields.insert("modelId".to_string(), json!(m));
         }
 
@@ -1665,10 +1662,10 @@ impl DaemonRuntime {
         cfg_obj.insert("agentType".to_string(), json!(agent_type));
         cfg_obj.insert("agentConfigId".to_string(), json!(resolved_agent_config_id));
         cfg_obj.insert("chainDepth".to_string(), json!(child_chain_depth));
-        if let Some(m) = non_empty_trimmed(req.mode_id.as_deref()) {
+        if let Some(m) = non_empty_trimmed_owned(req.mode_id.as_deref()) {
             cfg_obj.insert("modeId".to_string(), json!(m));
         }
-        if let Some(m) = non_empty_trimmed(req.model_id.as_deref()) {
+        if let Some(m) = non_empty_trimmed_owned(req.model_id.as_deref()) {
             cfg_obj.insert("modelId".to_string(), json!(m));
         }
         if let Some(cov) = req.config_option_values {
@@ -1819,7 +1816,7 @@ impl DaemonRuntime {
                 McpOrchestrationOutcome::Error { error: err },
             ));
         }
-        let Some(operation_id) = non_empty_trimmed(req.operation_id.as_deref()) else {
+        let Some(operation_id) = non_empty_trimmed_owned(req.operation_id.as_deref()) else {
             return Ok(err_resp("INVALID_INPUT", "operationId is required", false));
         };
         if !is_valid_operation_id(&operation_id) {
@@ -1888,7 +1885,7 @@ impl DaemonRuntime {
                 }
             };
         let trusted_source_turn_id =
-            non_empty_trimmed(req.source_turn_id.as_deref()).or(invoking_active_tid);
+            non_empty_trimmed_owned(req.source_turn_id.as_deref()).or(invoking_active_tid);
 
         if chain_depth >= CHAIN_DEPTH_MAX {
             return Ok(err_resp(
@@ -2002,8 +1999,8 @@ impl DaemonRuntime {
                 "targetSessionId": target_sid,
                 "prompt": prompt,
                 "deliveryMode": delivery_mode,
-                "modeId": non_empty_trimmed(req.mode_id.as_deref()),
-                "modelId": non_empty_trimmed(req.model_id.as_deref()),
+                "modeId": non_empty_trimmed_owned(req.mode_id.as_deref()),
+                "modelId": non_empty_trimmed_owned(req.model_id.as_deref()),
                 "configOptionValues": req.config_option_values,
                 "mcpServerIds": req.mcp_server_ids,
                 "deadlineSeconds": req.deadline_seconds,
@@ -2165,12 +2162,12 @@ impl DaemonRuntime {
             .unwrap_or("")
             .to_string();
         let mcp_server_ids = mcp_server_ids.or(last_mcp);
-        let mode_id = non_empty_trimmed(req.mode_id.as_deref())
+        let mode_id = non_empty_trimmed_owned(req.mode_id.as_deref())
             .or_else(|| {
                 target_raw_fields.and_then(|f| non_empty_str(f, "modeId").map(ToOwned::to_owned))
             })
             .or(last_mode);
-        let model_id = non_empty_trimmed(req.model_id.as_deref())
+        let model_id = non_empty_trimmed_owned(req.model_id.as_deref())
             .or_else(|| {
                 target_raw_fields.and_then(|f| non_empty_str(f, "modelId").map(ToOwned::to_owned))
             })
@@ -2188,8 +2185,8 @@ impl DaemonRuntime {
             "targetSessionId": target_sid,
             "prompt": prompt,
             "deliveryMode": delivery_mode,
-            "modeId": non_empty_trimmed(req.mode_id.as_deref()),
-            "modelId": non_empty_trimmed(req.model_id.as_deref()),
+            "modeId": non_empty_trimmed_owned(req.mode_id.as_deref()),
+            "modelId": non_empty_trimmed_owned(req.model_id.as_deref()),
             "configOptionValues": req.config_option_values,
             "mcpServerIds": req.mcp_server_ids,
             "deadlineSeconds": req.deadline_seconds,

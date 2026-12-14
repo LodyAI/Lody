@@ -8,6 +8,7 @@
 //! an idempotent `agent_switched` notice written after switched meta commits.
 
 use crate::session_history_sink::LoroHistorySink;
+use crate::text::non_empty_trimmed;
 use lody_ports::{
     AgentConfigRecord, DataPlaneSyncPort, LoroMetaSessionInfo, PortError, PortErrorKind,
     PortResult, WorkspaceId,
@@ -920,10 +921,6 @@ pub(crate) fn build_bounded_replay(
         messages_included,
         messages_omitted,
     }
-}
-
-pub(crate) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
 fn build_agent_switched_notice_entry(

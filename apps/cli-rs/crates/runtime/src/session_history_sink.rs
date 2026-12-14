@@ -1,6 +1,7 @@
 use crate::parse_agent_config_record;
 #[path = "session_config_resolution.rs"]
 mod session_config_resolution;
+use crate::text::non_empty_trimmed;
 use async_trait::async_trait;
 use lody_app::HistoryTurnRecord;
 use lody_kernel::{
@@ -1430,10 +1431,6 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
         }
     }
     true
-}
-
-fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|s| !s.is_empty())
 }
 
 pub(crate) fn resolve_explicit_turn_agent_config_id(
