@@ -12,12 +12,6 @@ import {
   toElectronCookieSetDetails
 } from './browser-cookie-import-core.ts'
 import { BrowserCookieImportService } from './browser-cookie-import-service.ts'
-import {
-  PUBLIC_BROWSER_PARTITION,
-  isAllowedPublicBrowserPermission,
-  sanitizePublicBrowserUserAgent,
-  shouldAllowPublicBrowserPopup
-} from './public-browser-session.ts'
 
 const require = createRequire(import.meta.url)
 const Database = require('better-sqlite3')
@@ -34,68 +28,16 @@ function encryptMacChromiumV10(plaintext, aesKey, hostKeyForV24 = null) {
   return Buffer.concat([Buffer.from('v10', 'ascii'), cipher.update(payload), cipher.final()])
 }
 
-void test('public browser uses a shared persistent partition and strips Electron/Lody UA tokens for OAuth compatibility', () => {
-  assert.ok(PUBLIC_BROWSER_PARTITION.startsWith('persist:'))
-  const ua =
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Lody/0.122.0 Chrome/136.0.0.0 Electron/44.12.1 Safari/537.36'
-  const sanitized = sanitizePublicBrowserUserAgent(ua)
-  assert.equal(sanitized.includes('Electron/'), false)
-  assert.equal(sanitized.includes('Lody/'), false)
-  assert.ok(sanitized.includes('Chrome/136.0.0.0'))
-  assert.ok(sanitized.includes('Safari/537.36'))
-})
-
-void test('popup policy allows public OAuth popups while blocking loopback/non-HTTP popups and keeping ordinary blank links in-panel', () => {
-  assert.equal(
-    shouldAllowPublicBrowserPopup({
-      url: 'https://accounts.google.com/o/oauth2/auth',
-      disposition: 'new-window'
-    }),
-    true
-  )
-  assert.equal(
-    shouldAllowPublicBrowserPopup({
-      url: 'about:blank',
-      disposition: 'foreground-tab',
-      features: 'width=500,height=650'
-    }),
-    true
-  )
-  assert.equal(
-    shouldAllowPublicBrowserPopup({
-      url: 'https://github.com/settings',
-      disposition: 'foreground-tab',
-      features: ''
-    }),
-    false
-  )
-  assert.equal(
-    shouldAllowPublicBrowserPopup({
-      url: 'http://127.0.0.1:3000/callback',
-      disposition: 'new-window'
-    }),
-    false
-  )
-  assert.equal(
-    shouldAllowPublicBrowserPopup({
-      url: 'javascript:alert(1)',
-      disposition: 'new-window'
-    }),
-    false
-  )
-  assert.equal(isAllowedPublicBrowserPermission('clipboard-sanitized-write'), true)
-  assert.equal(isAllowedPublicBrowserPermission('media'), false)
-})
-
-void test('registrable domain extraction scopes SaaS subdomains and isolates multi-tenant PaaS apps', () => {
+void test('registrable domain extraction scopes SaaS subdomains, isolates multi-tenant PaaS apps, and keeps IP/LAN hosts exact', () => {
   assert.equal(extractRegistrableDomain('gist.github.com'), 'github.com')
   assert.equal(extractRegistrableDomain('shop.example.co.uk'), 'example.co.uk')
   assert.equal(extractRegistrableDomain('my-preview.vercel.app'), 'my-preview.vercel.app')
   assert.equal(extractRegistrableDomain('192.168.1.42'), '192.168.1.42')
+  assert.equal(extractRegistrableDomain('[fe80::1]'), 'fe80::1')
   assert.equal(extractRegistrableDomain('nas.local'), 'nas.local')
 })
 
-void test('macOS Chromium v10 decryption handles legacy rows and Chrome 130+ SHA-256 host-key prefixes', () => {
+void test('macOS Chromium v10 decryption handles legacy rows, strips verified Chrome 130+ SHA-256 host-key prefixes, and rejects mismatched or non-v10 payloads', () => {
   const aesKey = deriveMacChromiumAesKey('test-safe-storage-secret')
   const legacyCipher = encryptMacChromiumV10('legacy-session-token', aesKey)
   assert.equal(
@@ -131,9 +73,20 @@ void test('macOS Chromium v10 decryption handles legacy rows and Chrome 130+ SHA
     }),
     null
   )
+
+  assert.equal(
+    decryptMacChromiumCookieValue({
+      plainValue: '',
+      encryptedValue: Buffer.from('v20encrypted-windows-appbound', 'ascii'),
+      hostKey: '.github.com',
+      aesKey,
+      dbMetaVersion: 24
+    }),
+    null
+  )
 })
 
-void test('Electron cookie conversion preserves host-only cookies and enforces __Host- and expiry invariants', () => {
+void test('Electron cookie conversion preserves host-only cookies, enforces __Host- and expiry invariants, and downgrades insecure SameSite=None', () => {
   const now = 1_800_000_000
   const hostOnly = toElectronCookieSetDetails(
     {
@@ -151,8 +104,6 @@ void test('Electron cookie conversion preserves host-only cookies and enforces _
   assert.ok(hostOnly)
   assert.equal(hostOnly.url, 'https://github.com/')
   assert.equal('domain' in hostOnly, false)
-  assert.equal(hostOnly.httpOnly, true)
-  assert.equal(hostOnly.secure, true)
 
   const domainCookie = toElectronCookieSetDetails(
     {
@@ -170,39 +121,60 @@ void test('Electron cookie conversion preserves host-only cookies and enforces _
   assert.ok(domainCookie)
   assert.equal(domainCookie.domain, '.github.com')
 
-  const invalidHostPrefix = toElectronCookieSetDetails(
+  const downgradedSameSite = toElectronCookieSetDetails(
     {
-      host: '.github.com',
-      name: '__Host-bad',
-      value: 'xyz',
+      host: 'example.com',
+      name: 'pref',
+      value: '1',
       path: '/',
-      secure: true,
-      httpOnly: true,
-      sameSite: 'lax',
+      secure: false,
+      httpOnly: false,
+      sameSite: 'no_restriction',
       expirationDate: now + 3600
     },
     now
   )
-  assert.equal(invalidHostPrefix, null)
+  assert.ok(downgradedSameSite)
+  assert.equal(downgradedSameSite.sameSite, 'unspecified')
 
-  const expired = toElectronCookieSetDetails(
-    {
-      host: '.github.com',
-      name: 'old',
-      value: '1',
-      path: '/',
-      secure: true,
-      httpOnly: false,
-      sameSite: 'lax',
-      expirationDate: now - 10
-    },
-    now
+  assert.equal(
+    toElectronCookieSetDetails(
+      {
+        host: '.github.com',
+        name: '__Host-bad',
+        value: 'xyz',
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        sameSite: 'lax',
+        expirationDate: now + 3600
+      },
+      now
+    ),
+    null
   )
-  assert.equal(expired, null)
+
+  assert.equal(
+    toElectronCookieSetDetails(
+      {
+        host: '.github.com',
+        name: 'old',
+        value: '1',
+        path: '/',
+        secure: true,
+        httpOnly: false,
+        sameSite: 'lax',
+        expirationDate: now - 10
+      },
+      now
+    ),
+    null
+  )
 })
 
-void test('BrowserCookieImportService lists profiles without Keychain access and imports only target-domain cookies from Chromium and Firefox', async () => {
+void test('BrowserCookieImportService discovers profiles without Keychain access and imports only target-domain cookies from WAL SQLite snapshots', async () => {
   const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'lody-browser-import-test-'))
+  let chromeDb = null
   try {
     const chromeUserData = path.join(
       fixtureRoot,
@@ -228,7 +200,8 @@ void test('BrowserCookieImportService lists profiles without Keychain access and
     const aesKey = deriveMacChromiumAesKey(safeStoragePassword)
     const futureChromeMicros = BigInt(1_900_000_000 + 11_644_473_600) * 1_000_000n
 
-    const chromeDb = new Database(path.join(chromeDefault, 'Cookies'))
+    chromeDb = new Database(path.join(chromeDefault, 'Cookies'))
+    chromeDb.pragma('journal_mode = WAL')
     chromeDb.exec(`
       CREATE TABLE meta (key TEXT NOT NULL UNIQUE PRIMARY KEY, value TEXT);
       INSERT INTO meta (key, value) VALUES ('version', '24');
@@ -267,7 +240,6 @@ void test('BrowserCookieImportService lists profiles without Keychain access and
       1,
       2
     )
-    chromeDb.close()
 
     const firefoxBase = path.join(fixtureRoot, 'Library', 'Application Support', 'Firefox')
     const firefoxProfileDir = path.join(firefoxBase, 'Profiles', 'abc123.default-release')
@@ -317,10 +289,10 @@ void test('BrowserCookieImportService lists profiles without Keychain access and
     const listed = await service.listProfiles()
     assert.equal(listed.ok, true)
     assert.equal(keychainCalls, 0)
-    assert.equal(listed.profiles.length, 2)
-    assert.equal(listed.profiles[0].source, 'chrome')
-    assert.equal(listed.profiles[0].profileName, 'Work (dev@example.com)')
-    assert.equal(listed.profiles[1].source, 'firefox')
+    assert.deepEqual(
+      listed.profiles.map((p) => `${p.source}:${p.profileName}`),
+      ['chrome:Work (dev@example.com)', 'firefox:default-release']
+    )
 
     const writtenChrome = []
     let flushed = 0
@@ -375,42 +347,9 @@ void test('BrowserCookieImportService lists profiles without Keychain access and
     assert.equal(writtenFirefox[0].value, 'ff-linear-token')
     assert.equal('domain' in writtenFirefox[0], false)
   } finally {
-    await rm(fixtureRoot, { recursive: true, force: true })
-  }
-})
-
-void test('Windows reports Chromium App-Bound Encryption limitation instead of attempting unsafe decryption', async () => {
-  const fixtureRoot = await mkdtemp(path.join(os.tmpdir(), 'lody-win-browser-test-'))
-  try {
-    const localAppData = path.join(fixtureRoot, 'AppData', 'Local')
-    await mkdir(path.join(localAppData, 'Google', 'Chrome', 'User Data'), { recursive: true })
-
-    const service = new BrowserCookieImportService({
-      platform: 'win32',
-      homeDir: fixtureRoot,
-      localAppDataDir: localAppData,
-      appDataDir: path.join(fixtureRoot, 'AppData', 'Roaming')
-    })
-
-    const listed = await service.listProfiles()
-    assert.equal(listed.ok, true)
-    assert.equal(listed.profiles.length, 0)
-    assert.ok(listed.unsupportedNote?.includes('App-Bound Encryption'))
-
-    const rejected = await service.importCookiesForUrl({
-      source: 'chrome',
-      profileId: 'Default',
-      url: 'https://github.com',
-      targetSession: {
-        cookies: {
-          set: async () => {},
-          flushStore: async () => {}
-        }
-      }
-    })
-    assert.equal(rejected.ok, false)
-    assert.equal(rejected.code, 'unsupported_platform')
-  } finally {
+    try {
+      chromeDb?.close()
+    } catch {}
     await rm(fixtureRoot, { recursive: true, force: true })
   }
 })

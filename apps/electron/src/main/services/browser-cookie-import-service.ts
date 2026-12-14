@@ -3,8 +3,7 @@ import { access, copyFile, mkdtemp, readdir, readFile, rm } from 'node:fs/promis
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
-import type { BrowserWindow, CookiesSetDetails, Session } from 'electron'
-import { parseBrowserAddress } from '@lody/shared/browser-url'
+import type { CookiesSetDetails } from 'electron'
 import type {
   ElectronPublicBrowserExternalProfile,
   ElectronPublicBrowserExternalSourceKind,
@@ -14,19 +13,19 @@ import type {
 import { runCommandTextLegacy } from '@lody/shared/node/process'
 import { formatUnknownError } from '../utils'
 import {
-  buildDomainSqlPatterns,
   chromeMicrosToUnixSeconds,
   decryptMacChromiumCookieValue,
   deriveMacChromiumAesKey,
   extractRegistrableDomain,
   hostMatchesTargetDomain,
-  mapChromiumSameSite,
-  mapFirefoxSameSite,
+  mapCookieSameSiteCode,
+  normalizeHostname,
   parseChromiumLocalStateProfiles,
   parseFirefoxProfilesIni,
   toElectronCookieSetDetails,
   type RawImportedCookie
 } from './browser-cookie-import-core'
+import { parsePublicWebUrl } from './public-browser-state'
 
 const nodeRequire = createRequire(import.meta.url)
 
@@ -45,8 +44,10 @@ type SqliteDatabaseConstructor = new (
   options?: { readonly?: boolean; fileMustExist?: boolean }
 ) => SqliteDatabase
 
+type MacChromiumSourceKind = Exclude<ElectronPublicBrowserExternalSourceKind, 'firefox'>
+
 type MacChromiumBrowserSpec = {
-  readonly source: Exclude<ElectronPublicBrowserExternalSourceKind, 'firefox'>
+  readonly source: MacChromiumSourceKind
   readonly browserName: string
   readonly relativeUserDataDir: string
   readonly keychainService: string
@@ -110,11 +111,19 @@ const MAC_CHROMIUM_BROWSERS: readonly MacChromiumBrowserSpec[] = [
   }
 ]
 
-type ResolvedExternalProfile = ElectronPublicBrowserExternalProfile & {
+type ResolvedMacChromiumProfile = ElectronPublicBrowserExternalProfile & {
+  readonly source: MacChromiumSourceKind
   readonly cookieDbPath: string
-  readonly keychainService?: string
-  readonly keychainAccount?: string
+  readonly keychainService: string
+  readonly keychainAccount: string
 }
+
+type ResolvedFirefoxProfile = ElectronPublicBrowserExternalProfile & {
+  readonly source: 'firefox'
+  readonly cookieDbPath: string
+}
+
+type ResolvedExternalProfile = ResolvedMacChromiumProfile | ResolvedFirefoxProfile
 
 type ChromiumCookieRow = {
   host_key: string
@@ -139,7 +148,7 @@ type FirefoxCookieRow = {
   sameSite: number
 }
 
-type CookieTargetSession = {
+export type CookieTargetSession = {
   cookies: {
     set: (details: CookiesSetDetails) => Promise<void>
     flushStore: () => Promise<void>
@@ -177,6 +186,11 @@ function isSafeRelativeProfileDir(name: string): boolean {
   return !name.includes('/') && !name.includes('\\') && !name.includes('\0')
 }
 
+function toDomainSqlPatterns(targetDomain: string): [string, string, string] {
+  const normalized = normalizeHostname(targetDomain)
+  return [normalized, `.${normalized}`, `%.${normalized}`]
+}
+
 function isKeychainDeniedResult(exitCode: number | null, stderr: string): boolean {
   const text = stderr.toLowerCase()
   return (
@@ -192,33 +206,32 @@ function isKeychainDeniedResult(exitCode: number | null, stderr: string): boolea
 }
 
 async function defaultReadMacKeychainPassword(service: string, account: string): Promise<string> {
-  const runSecurity = (args: string[]) =>
-    runCommandTextLegacy({
+  const candidates: string[][] = [
+    ['find-generic-password', '-w', '-s', service, '-a', account],
+    ['find-generic-password', '-w', '-s', service]
+  ]
+
+  for (let index = 0; index < candidates.length; index += 1) {
+    const result = await runCommandTextLegacy({
       command: '/usr/bin/security',
-      args,
+      args: candidates[index],
       timeout: 30_000,
       maxOutputBytes: 64 * 1024,
       check: 'none'
     })
-
-  const first = await runSecurity(['find-generic-password', '-w', '-s', service, '-a', account])
-  if (first.code === 0) return first.stdout.replace(/\r?\n$/, '')
-  if (isKeychainDeniedResult(first.code, first.stderr)) {
-    throw new KeychainAccessDeniedError(
-      'macOS Keychain access was denied. Allow access when prompted, or sign in directly in Lody.'
-    )
-  }
-  if (first.stderr.toLowerCase().includes('could not be found')) {
-    const fallback = await runSecurity(['find-generic-password', '-w', '-s', service])
-    if (fallback.code === 0) return fallback.stdout.replace(/\r?\n$/, '')
-    if (isKeychainDeniedResult(fallback.code, fallback.stderr)) {
+    if (result.code === 0) return result.stdout.replace(/\r?\n$/, '')
+    if (isKeychainDeniedResult(result.code, result.stderr)) {
       throw new KeychainAccessDeniedError(
         'macOS Keychain access was denied. Allow access when prompted, or sign in directly in Lody.'
       )
     }
-    throw new Error(fallback.stderr.trim() || `security exited with code ${fallback.code}`)
+    const canRetryWithoutAccount =
+      index === 0 && result.stderr.toLowerCase().includes('could not be found')
+    if (!canRetryWithoutAccount) {
+      throw new Error(result.stderr.trim() || `security exited with code ${result.code}`)
+    }
   }
-  throw new Error(first.stderr.trim() || `security exited with code ${first.code}`)
+  throw new Error(`Keychain entry not found for ${service}`)
 }
 
 let cachedSqliteCtor: SqliteDatabaseConstructor | null = null
@@ -236,8 +249,7 @@ async function withSqliteSnapshot<T>(
   fn: (db: SqliteDatabase) => T
 ): Promise<T> {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'lody-cookie-import-'))
-  const baseName = path.basename(sourceDbPath)
-  const snapshotPath = path.join(tempDir, baseName)
+  const snapshotPath = path.join(tempDir, path.basename(sourceDbPath))
   let db: SqliteDatabase | null = null
   try {
     await copyFile(sourceDbPath, snapshotPath)
@@ -308,29 +320,20 @@ export class BrowserCookieImportService {
     targetSession: CookieTargetSession
     onImported?: () => void
   }): Promise<ElectronPublicBrowserImportCookiesResult> {
-    let targetDomain: string
-    try {
-      const parsedAddress = parseBrowserAddress(input.url)
-      if (parsedAddress.engine !== 'public-web') {
-        return {
-          ok: false,
-          code: 'invalid_url',
-          error: 'Cookie import is only available for public web pages.'
-        }
-      }
-      targetDomain = extractRegistrableDomain(new URL(parsedAddress.logicalUrl).hostname)
-      if (!targetDomain) {
-        return {
-          ok: false,
-          code: 'invalid_url',
-          error: 'Could not determine a valid domain for this page.'
-        }
-      }
-    } catch (error) {
+    const publicUrl = parsePublicWebUrl(input.url)
+    if (!publicUrl) {
       return {
         ok: false,
         code: 'invalid_url',
-        error: formatUnknownError(error)
+        error: 'Cookie import is only available for public web pages.'
+      }
+    }
+    const targetDomain = extractRegistrableDomain(new URL(publicUrl).hostname)
+    if (!targetDomain) {
+      return {
+        ok: false,
+        code: 'invalid_url',
+        error: 'Could not determine a valid domain for this page.'
       }
     }
 
@@ -365,11 +368,7 @@ export class BrowserCookieImportService {
           : await this.readMacChromiumCookies(profile, targetDomain)
     } catch (error) {
       if (error instanceof KeychainAccessDeniedError) {
-        return {
-          ok: false,
-          code: 'keychain_denied',
-          error: error.message
-        }
+        return { ok: false, code: 'keychain_denied', error: error.message }
       }
       return {
         ok: false,
@@ -415,49 +414,26 @@ export class BrowserCookieImportService {
     }
   }
 
-  async importIntoPublicBrowser(input: {
-    ownerWindow: BrowserWindow
-    browserId: string
-    source: ElectronPublicBrowserExternalSourceKind
-    profileId: string
-    url: string
-    getTargetSession: () => Session
-    reloadBrowser: (ownerWindow: BrowserWindow, browserId: string) => void
-  }): Promise<ElectronPublicBrowserImportCookiesResult> {
-    return await this.importCookiesForUrl({
-      source: input.source,
-      profileId: input.profileId,
-      url: input.url,
-      targetSession: input.getTargetSession(),
-      onImported: () => {
-        input.reloadBrowser(input.ownerWindow, input.browserId)
-      }
-    })
-  }
-
   private async discoverProfiles(): Promise<ResolvedExternalProfile[]> {
     const results: ResolvedExternalProfile[] = []
     if (this.platform === 'darwin') {
       for (const spec of MAC_CHROMIUM_BROWSERS) {
-        const discovered = await this.discoverMacChromiumProfiles(spec)
-        results.push(...discovered)
+        results.push(...(await this.discoverMacChromiumProfiles(spec)))
       }
     }
-    const firefoxProfiles = await this.discoverFirefoxProfiles()
-    results.push(...firefoxProfiles)
+    results.push(...(await this.discoverFirefoxProfiles()))
     return results
   }
 
   private async discoverMacChromiumProfiles(
     spec: MacChromiumBrowserSpec
-  ): Promise<ResolvedExternalProfile[]> {
+  ): Promise<ResolvedMacChromiumProfile[]> {
     const userDataDir = path.join(this.homeDir, spec.relativeUserDataDir)
     if (!(await fileExists(userDataDir))) return []
 
     const nameById = new Map<string, string>()
-    const localStatePath = path.join(userDataDir, 'Local State')
     try {
-      const rawLocalState = await readFile(localStatePath, 'utf8')
+      const rawLocalState = await readFile(path.join(userDataDir, 'Local State'), 'utf8')
       for (const entry of parseChromiumLocalStateProfiles(rawLocalState)) {
         if (isSafeRelativeProfileDir(entry.profileId)) {
           nameById.set(entry.profileId, entry.profileName)
@@ -484,7 +460,7 @@ export class BrowserCookieImportService {
       return left.localeCompare(right, undefined, { numeric: true })
     })
 
-    const profiles: ResolvedExternalProfile[] = []
+    const profiles: ResolvedMacChromiumProfile[] = []
     for (const profileId of orderedIds) {
       if (!isSafeRelativeProfileDir(profileId)) continue
       const cookieDbPath = path.join(userDataDir, profileId, 'Cookies')
@@ -512,23 +488,22 @@ export class BrowserCookieImportService {
     return path.join(this.homeDir, '.mozilla', 'firefox')
   }
 
-  private async discoverFirefoxProfiles(): Promise<ResolvedExternalProfile[]> {
+  private async discoverFirefoxProfiles(): Promise<ResolvedFirefoxProfile[]> {
     const baseDir = this.getFirefoxBaseDir()
     if (!(await fileExists(baseDir))) return []
 
-    const profiles: ResolvedExternalProfile[] = []
+    const profiles: ResolvedFirefoxProfile[] = []
     const seenPaths = new Set<string>()
-    const iniPath = path.join(baseDir, 'profiles.ini')
 
     try {
-      const iniText = await readFile(iniPath, 'utf8')
-      const parsed = parseFirefoxProfilesIni(iniText)
+      const parsed = parseFirefoxProfilesIni(
+        await readFile(path.join(baseDir, 'profiles.ini'), 'utf8')
+      )
       parsed.sort((left, right) => Number(right.isDefault) - Number(left.isDefault))
       for (const entry of parsed) {
         const profileDir = entry.isRelative ? path.resolve(baseDir, entry.path) : entry.path
         const cookieDbPath = path.join(profileDir, 'cookies.sqlite')
-        if (seenPaths.has(cookieDbPath)) continue
-        if (!(await fileExists(cookieDbPath))) continue
+        if (seenPaths.has(cookieDbPath) || !(await fileExists(cookieDbPath))) continue
         seenPaths.add(cookieDbPath)
         profiles.push({
           source: 'firefox',
@@ -549,8 +524,7 @@ export class BrowserCookieImportService {
       for (const entry of entries) {
         if (!entry.isDirectory()) continue
         const cookieDbPath = path.join(profilesRoot, entry.name, 'cookies.sqlite')
-        if (seenPaths.has(cookieDbPath)) continue
-        if (!(await fileExists(cookieDbPath))) continue
+        if (seenPaths.has(cookieDbPath) || !(await fileExists(cookieDbPath))) continue
         seenPaths.add(cookieDbPath)
         profiles.push({
           source: 'firefox',
@@ -577,23 +551,21 @@ export class BrowserCookieImportService {
   }
 
   private async getMacChromiumAesKey(service: string, account: string): Promise<Buffer> {
-    const cached = this.macAesKeyCache.get(service)
+    const cacheKey = `${service}\0${account}`
+    const cached = this.macAesKeyCache.get(cacheKey)
     if (cached) return cached
     const password = await this.readMacKeychainPassword(service, account)
     const key = deriveMacChromiumAesKey(password)
-    this.macAesKeyCache.set(service, key)
+    this.macAesKeyCache.set(cacheKey, key)
     return key
   }
 
   private async readMacChromiumCookies(
-    profile: ResolvedExternalProfile,
+    profile: ResolvedMacChromiumProfile,
     targetDomain: string
   ): Promise<RawImportedCookie[]> {
-    if (!profile.keychainService || !profile.keychainAccount) {
-      throw new Error('Missing Keychain metadata for Chromium profile.')
-    }
     const aesKey = await this.getMacChromiumAesKey(profile.keychainService, profile.keychainAccount)
-    const patterns = buildDomainSqlPatterns(targetDomain)
+    const patterns = toDomainSqlPatterns(targetDomain)
 
     return await withSqliteSnapshot(profile.cookieDbPath, this.openSqlite, (db) => {
       let dbMetaVersion = 0
@@ -612,7 +584,7 @@ export class BrowserCookieImportService {
            FROM cookies
            WHERE lower(host_key) = ? OR lower(host_key) = ? OR lower(host_key) LIKE ?`
         )
-        .all(patterns.exact, patterns.dotted, patterns.subdomainLike) as ChromiumCookieRow[]
+        .all(...patterns) as ChromiumCookieRow[]
 
       const results: RawImportedCookie[] = []
       for (const row of rows) {
@@ -631,7 +603,7 @@ export class BrowserCookieImportService {
           path: row.path || '/',
           secure: Boolean(row.is_secure),
           httpOnly: Boolean(row.is_httponly),
-          sameSite: mapChromiumSameSite(row.samesite),
+          sameSite: mapCookieSameSiteCode(row.samesite),
           expirationDate: chromeMicrosToUnixSeconds(row.expires_utc)
         })
       }
@@ -643,7 +615,7 @@ export class BrowserCookieImportService {
     cookieDbPath: string,
     targetDomain: string
   ): Promise<RawImportedCookie[]> {
-    const patterns = buildDomainSqlPatterns(targetDomain)
+    const patterns = toDomainSqlPatterns(targetDomain)
     return await withSqliteSnapshot(cookieDbPath, this.openSqlite, (db) => {
       const rows = db
         .prepare(
@@ -651,7 +623,7 @@ export class BrowserCookieImportService {
            FROM moz_cookies
            WHERE lower(host) = ? OR lower(host) = ? OR lower(host) LIKE ?`
         )
-        .all(patterns.exact, patterns.dotted, patterns.subdomainLike) as FirefoxCookieRow[]
+        .all(...patterns) as FirefoxCookieRow[]
 
       return rows.map((row) => ({
         host: row.host,
@@ -660,7 +632,7 @@ export class BrowserCookieImportService {
         path: row.path || '/',
         secure: Boolean(row.isSecure),
         httpOnly: Boolean(row.isHttpOnly),
-        sameSite: mapFirefoxSameSite(row.sameSite),
+        sameSite: mapCookieSameSiteCode(row.sameSite),
         expirationDate:
           typeof row.expiry === 'number' && Number.isFinite(row.expiry) && row.expiry > 0
             ? row.expiry

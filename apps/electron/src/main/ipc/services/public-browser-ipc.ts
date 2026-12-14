@@ -7,11 +7,10 @@ import {
   ElectronPublicBrowserIdInputSchema,
   ElectronPublicBrowserImportCookiesInputSchema,
   ElectronPublicBrowserNavigateInputSchema,
-  ElectronPublicBrowserUrlInputSchema,
   ElectronPublicBrowserVisibilityInputSchema,
-  type ElectronPublicBrowserActionResult,
   type ElectronPublicBrowserBoundsInput,
   type ElectronPublicBrowserClearSiteDataInput,
+  type ElectronPublicBrowserClearSiteDataResult,
   type ElectronPublicBrowserCreateInput,
   type ElectronPublicBrowserIdInput,
   type ElectronPublicBrowserImportCookiesInput,
@@ -19,7 +18,6 @@ import {
   type ElectronPublicBrowserListProfilesResult,
   type ElectronPublicBrowserNavigateInput,
   type ElectronPublicBrowserResult,
-  type ElectronPublicBrowserUrlInput,
   type ElectronPublicBrowserVisibilityInput
 } from '@lody/shared/electron-ipc'
 import { getDetachedPanelWindow } from '../../detached-panel-windows'
@@ -122,28 +120,15 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
   }
 
   @IpcMethod()
-  async openExternal(
-    raw: ElectronPublicBrowserUrlInput
-  ): Promise<ElectronPublicBrowserActionResult> {
-    const input = ElectronPublicBrowserUrlInputSchema.parse(raw)
-    return await getIpcServiceDeps().publicBrowserService.openExternal(input.url)
-  }
-
-  @IpcMethod()
   async clearSiteData(
     raw: ElectronPublicBrowserClearSiteDataInput
-  ): Promise<ElectronPublicBrowserActionResult> {
+  ): Promise<ElectronPublicBrowserClearSiteDataResult> {
     const input = ElectronPublicBrowserClearSiteDataInputSchema.parse(raw)
     return await getIpcServiceDeps().publicBrowserService.clearSiteData(
       this.getSenderWindow(),
       input.browserId,
       input.url
     )
-  }
-
-  @IpcMethod()
-  async clearAllData(): Promise<ElectronPublicBrowserActionResult> {
-    return await getIpcServiceDeps().publicBrowserService.clearAllBrowserData()
   }
 
   @IpcMethod()
@@ -156,16 +141,15 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
     raw: ElectronPublicBrowserImportCookiesInput
   ): Promise<ElectronPublicBrowserImportCookiesResult> {
     const input = ElectronPublicBrowserImportCookiesInputSchema.parse(raw)
-    const deps = getIpcServiceDeps()
-    return await deps.browserCookieImportService.importIntoPublicBrowser({
-      ownerWindow: this.getSenderWindow(),
-      browserId: input.browserId,
+    const ownerWindow = this.getSenderWindow()
+    const { browserCookieImportService, publicBrowserService } = getIpcServiceDeps()
+    return await browserCookieImportService.importCookiesForUrl({
       source: input.source,
       profileId: input.profileId,
       url: input.url,
-      getTargetSession: () => deps.publicBrowserService.getSharedSession(),
-      reloadBrowser: (ownerWindow, browserId) => {
-        deps.publicBrowserService.reload(ownerWindow, browserId)
+      targetSession: publicBrowserService.getSharedSession(),
+      onImported: () => {
+        publicBrowserService.reload(ownerWindow, input.browserId)
       }
     })
   }

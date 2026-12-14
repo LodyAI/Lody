@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Globe2, KeyRound, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
@@ -21,28 +21,6 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: space[2],
-  },
-  header: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
-  },
-  title: {
-    fontSize: '13px',
-    lineHeight: '18px',
-    fontWeight: 600,
-    color: colors.label,
-    margin: 0,
-  },
-  subtitle: {
-    fontSize: '11.5px',
-    lineHeight: '16px',
-    color: colors.secondaryLabel,
-    margin: 0,
-  },
-  domainTag: {
-    fontFamily: 'monospace',
-    color: colors.label,
   },
   list: {
     display: 'flex',
@@ -148,12 +126,6 @@ const styles = stylex.create({
     backgroundColor: colors.separator,
     marginBlock: '2px',
   },
-  footer: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: space[2],
-  },
   clearButton: {
     width: '100%',
     justifyContent: 'flex-start',
@@ -179,9 +151,7 @@ const rememberLastProfileKey = (key: string): void => {
     if (typeof window !== 'undefined') {
       window.localStorage.setItem(LAST_PROFILE_STORAGE_KEY, key);
     }
-  } catch {
-    // Ignore storage errors in restricted contexts.
-  }
+  } catch {}
 };
 
 const getDisplayHost = (rawUrl: string): string => {
@@ -212,16 +182,19 @@ export function PublicBrowserSessionMenu({
   const [importingKey, setImportingKey] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
   const [lastUsedKey, setLastUsedKey] = useState<string | null>(() => readLastProfileKey());
+  const loadSeqRef = useRef(0);
 
   const host = useMemo(() => getDisplayHost(url), [url]);
 
   const loadProfiles = useCallback(async () => {
     const bridge = getPublicBrowserBridge();
     if (!bridge) return;
+    const seq = ++loadSeqRef.current;
     setLoadingProfiles(true);
     setError(null);
     try {
       const result = await bridge.listExternalProfiles();
+      if (seq !== loadSeqRef.current) return;
       if (!result.ok) {
         setError(result.error);
         setProfiles([]);
@@ -231,16 +204,21 @@ export function PublicBrowserSessionMenu({
         setUnsupportedNote(result.unsupportedNote ?? null);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
       setProfiles([]);
     } finally {
-      setLoadingProfiles(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingProfiles(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (open) {
       void loadProfiles();
+    } else {
+      loadSeqRef.current += 1;
     }
   }, [open, loadProfiles]);
 
@@ -318,7 +296,7 @@ export function PublicBrowserSessionMenu({
       }
       toast.success(
         t('sessions.browser.session.clearedSiteData', 'Cleared cookies and data for {{domain}}', {
-          domain: result.domain ?? host,
+          domain: result.domain,
         })
       );
       setOpen(false);
@@ -358,18 +336,18 @@ export function PublicBrowserSessionMenu({
       </Tooltip.Root>
       <Popover.Content align="end" width={300}>
         <div {...stylex.props(styles.content)}>
-          <div {...stylex.props(styles.header)}>
-            <p {...stylex.props(styles.title)}>
+          <Popover.Header>
+            <Popover.Title>
               {t('sessions.browser.session.title', 'Reuse browser login')}
-            </p>
-            <p {...stylex.props(styles.subtitle)}>
+            </Popover.Title>
+            <Popover.Description>
               {t(
                 'sessions.browser.session.description',
                 'Import cookies for {{host}} from a local browser. Logins inside Lody also stay saved across sessions.',
                 { host }
               )}
-            </p>
-          </div>
+            </Popover.Description>
+          </Popover.Header>
 
           {error ? (
             <div role="alert" {...stylex.props(styles.errorBox)}>
@@ -430,21 +408,19 @@ export function PublicBrowserSessionMenu({
           {unsupportedNote ? <p {...stylex.props(styles.note)}>{unsupportedNote}</p> : null}
 
           <div {...stylex.props(styles.divider)} />
-          <div {...stylex.props(styles.footer)}>
-            <Button
-              type="button"
-              variant="ghost"
-              size="small"
-              disabled={busy}
-              xstyle={styles.clearButton}
-              onClick={() => void handleClearSiteData()}
-            >
-              {clearing ? <Spinner label={null} size="small" /> : <Trash2 size={14} aria-hidden />}
-              {t('sessions.browser.session.clearSite', 'Clear cookies & data for {{host}}', {
-                host,
-              })}
-            </Button>
-          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="small"
+            disabled={busy}
+            xstyle={styles.clearButton}
+            onClick={() => void handleClearSiteData()}
+          >
+            {clearing ? <Spinner label={null} size="small" /> : <Trash2 size={14} aria-hidden />}
+            {t('sessions.browser.session.clearSite', 'Clear cookies & data for {{host}}', {
+              host,
+            })}
+          </Button>
         </div>
       </Popover.Content>
     </Popover.Root>

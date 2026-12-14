@@ -211,9 +211,7 @@ export function getPublicBrowserBridge() {
         ...(trackInteraction === undefined ? {} : { trackInteraction }),
       }),
     destroy: (browserId: string) => pub.destroy({ browserId }),
-    openExternal: (url: string) => pub.openExternal({ url }),
     clearSiteData: (browserId: string, url: string) => pub.clearSiteData({ browserId, url }),
-    clearAllData: () => pub.clearAllData(),
     listExternalProfiles: () => pub.listExternalProfiles(),
     importCookies: (
       browserId: string,

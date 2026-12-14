@@ -9,6 +9,7 @@ import { toast } from '@/lib/toast';
 import { writeTextToClipboard } from '@/lib/clipboard';
 import { isElectronRenderer } from '@/lib/electron';
 import { getPublicBrowserBridge } from '@/lib/electron-ipc-client';
+import { openExternalUrl } from '@/lib/native-browser';
 import { usePopupWindow } from '@/lib/popup-window-portal';
 import { exitPreviewFocus, usePreviewFocusCaptured } from '@/lib/commands/preview-focus-capture';
 import { useSessionDoc } from '@/hooks/use-session-doc';
@@ -743,13 +744,8 @@ function SessionBrowserPanelController(props: PanelProps) {
   const onOpenExternal =
     isElectronRenderer() && isPub && s.cur?.logicalUrl
       ? () => {
-          const bridge = getPublicBrowserBridge();
           const targetUrl = s.cur?.logicalUrl;
-          if (!bridge || !targetUrl) return;
-          void bridge.openExternal(targetUrl).then(
-            (res) => !res.ok && setErr(res.error),
-            (e: unknown) => setErr(errMsg(e))
-          );
+          if (targetUrl) void openExternalUrl(targetUrl);
         }
       : undefined;
   const publicBrowserSession =

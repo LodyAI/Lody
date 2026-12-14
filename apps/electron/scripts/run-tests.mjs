@@ -44,6 +44,7 @@ export const ELECTRON_TEST_GROUPS = [
       'src/main/services/local-path-launcher-core.test.mjs',
       'src/main/services/native-session-read.test.mjs',
       'src/main/services/notification-delivery.test.mjs',
+      'src/main/services/browser-cookie-import.test.mjs',
       'src/main/services/public-browser-state.test.mjs',
       'src/main/services/app-updater-linux-install.test.mjs',
       'src/main/services/app-updater-sparkle-policy.test.mjs',

@@ -9,7 +9,7 @@ import {
   type DesktopLocalResetMode
 } from '@lody/shared/node/desktop-local-reset'
 import { mainPlatformKind } from '../platform'
-import { PUBLIC_BROWSER_PARTITION } from './public-browser-session'
+import { PUBLIC_BROWSER_PARTITION } from './public-browser-state'
 
 /**
  * Set when a `cache` reset was armed, read exactly once by the renderer through

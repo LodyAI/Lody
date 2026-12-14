@@ -70,6 +70,16 @@ const MULTI_LABEL_PUBLIC_SUFFIXES = new Set<string>([
 
 const IPV4_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/
 
+export type HostOnlyCookieSetDetails = Omit<CookiesSetDetails, 'domain'> & {
+  readonly domain?: never
+}
+
+export type DomainCookieSetDetails = CookiesSetDetails & {
+  readonly domain: `.${string}`
+}
+
+export type ElectronCookieSetDetails = HostOnlyCookieSetDetails | DomainCookieSetDetails
+
 export function normalizeHostname(rawHost: string): string {
   const trimmed = rawHost.trim().toLowerCase().replace(/^\.+/, '').replace(/\.+$/, '')
   return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed
@@ -97,17 +107,16 @@ export function hostMatchesTargetDomain(cookieHost: string, targetDomain: string
   return normalizedHost === normalizedTarget || normalizedHost.endsWith(`.${normalizedTarget}`)
 }
 
-export function buildDomainSqlPatterns(targetDomain: string): {
-  exact: string
-  dotted: string
-  subdomainLike: string
-} {
-  const normalized = normalizeHostname(targetDomain)
-  return {
-    exact: normalized,
-    dotted: `.${normalized}`,
-    subdomainLike: `%.${normalized}`
-  }
+export function buildElectronCookieUrl(
+  rawHost: string,
+  cookiePath: string | undefined,
+  secure: boolean
+): string | null {
+  const cleanHost = normalizeHostname(rawHost)
+  if (!cleanHost) return null
+  const normalizedPath = cookiePath && cookiePath.startsWith('/') ? cookiePath : '/'
+  const urlHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost
+  return `${secure ? 'https' : 'http'}://${urlHost}${normalizedPath}`
 }
 
 export function deriveMacChromiumAesKey(safeStoragePassword: string): Buffer {
@@ -133,10 +142,7 @@ export function decryptMacChromiumCookieValue(input: {
   const buf = Buffer.isBuffer(input.encryptedValue)
     ? input.encryptedValue
     : Buffer.from(input.encryptedValue)
-  if (buf.length <= 3) return null
-
-  const prefix = buf.subarray(0, 3).toString('ascii')
-  if (prefix !== 'v10') return null
+  if (buf.length <= 3 || buf.subarray(0, 3).toString('ascii') !== 'v10') return null
 
   try {
     const decipher = crypto.createDecipheriv('aes-128-cbc', input.aesKey, MAC_CHROMIUM_IV)
@@ -178,22 +184,7 @@ export type RawImportedCookie = {
   expirationDate?: number
 }
 
-export function mapChromiumSameSite(
-  value: number | null | undefined
-): RawImportedCookie['sameSite'] {
-  switch (value) {
-    case 0:
-      return 'no_restriction'
-    case 1:
-      return 'lax'
-    case 2:
-      return 'strict'
-    default:
-      return 'unspecified'
-  }
-}
-
-export function mapFirefoxSameSite(
+export function mapCookieSameSiteCode(
   value: number | null | undefined
 ): RawImportedCookie['sameSite'] {
   switch (value) {
@@ -211,7 +202,7 @@ export function mapFirefoxSameSite(
 export function toElectronCookieSetDetails(
   cookie: RawImportedCookie,
   nowUnixSeconds: number = Math.floor(Date.now() / 1000)
-): CookiesSetDetails | null {
+): ElectronCookieSetDetails | null {
   if (!cookie.name || !cookie.host) return null
   if (cookie.expirationDate !== undefined && cookie.expirationDate <= nowUnixSeconds) {
     return null
@@ -220,9 +211,9 @@ export function toElectronCookieSetDetails(
   const rawHost = cookie.host.trim()
   const isDomainCookie = rawHost.startsWith('.')
   const cleanHost = normalizeHostname(rawHost)
-  if (!cleanHost) return null
-
   const cookiePath = cookie.path && cookie.path.startsWith('/') ? cookie.path : '/'
+  const url = buildElectronCookieUrl(rawHost, cookiePath, cookie.secure)
+  if (!cleanHost || !url) return null
 
   if (cookie.name.startsWith('__Host-')) {
     if (!cookie.secure || cookiePath !== '/' || isDomainCookie) return null
@@ -233,26 +224,22 @@ export function toElectronCookieSetDetails(
 
   const sameSite: CookiesSetDetails['sameSite'] =
     cookie.sameSite === 'no_restriction' && !cookie.secure ? 'unspecified' : cookie.sameSite
-  const urlHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost
-  const scheme = cookie.secure ? 'https' : 'http'
 
-  const details: CookiesSetDetails = {
-    url: `${scheme}://${urlHost}${cookiePath}`,
+  const base = {
+    url,
     name: cookie.name,
     value: cookie.value,
     path: cookiePath,
     secure: cookie.secure,
     httpOnly: cookie.httpOnly,
-    sameSite
+    sameSite,
+    ...(cookie.expirationDate !== undefined ? { expirationDate: cookie.expirationDate } : {})
   }
 
   if (isDomainCookie) {
-    details.domain = `.${cleanHost}`
+    return { ...base, domain: `.${cleanHost}` as `.${string}` }
   }
-  if (cookie.expirationDate !== undefined) {
-    details.expirationDate = cookie.expirationDate
-  }
-  return details
+  return base
 }
 
 export type ParsedChromiumProfile = {
@@ -264,14 +251,7 @@ export function parseChromiumLocalStateProfiles(localStateJson: string): ParsedC
   try {
     const parsed = JSON.parse(localStateJson) as {
       profile?: {
-        info_cache?: Record<
-          string,
-          {
-            name?: unknown
-            gaia_name?: unknown
-            user_name?: unknown
-          }
-        >
+        info_cache?: Record<string, { name?: unknown; user_name?: unknown }>
       }
     }
     const infoCache = parsed?.profile?.info_cache
@@ -283,8 +263,10 @@ export function parseChromiumLocalStateProfiles(localStateJson: string): ParsedC
         typeof info.name === 'string' && info.name.trim() ? info.name.trim() : profileId
       const email =
         typeof info.user_name === 'string' && info.user_name.trim() ? info.user_name.trim() : ''
-      const profileName = email && email !== primary ? `${primary} (${email})` : primary
-      results.push({ profileId, profileName })
+      results.push({
+        profileId,
+        profileName: email && email !== primary ? `${primary} (${email})` : primary
+      })
     }
     return results
   } catch {
@@ -320,8 +302,7 @@ export function parseFirefoxProfilesIni(iniText: string): ParsedFirefoxProfile[]
     if (!line || line.startsWith(';') || line.startsWith('#')) continue
     if (line.startsWith('[') && line.endsWith(']')) {
       flush()
-      const section = line.slice(1, -1)
-      if (/^Profile\d+$/i.test(section)) {
+      if (/^Profile\d+$/i.test(line.slice(1, -1))) {
         current = { isRelative: true, isDefault: false }
       }
       continue

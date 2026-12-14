@@ -8,32 +8,37 @@ import {
   type MenuItemConstructorOptions,
   type Rectangle,
   type Session,
-  type WebContents
+  type WebContents,
+  type WebPreferences
 } from 'electron'
 import {
   IPC_PUSH_CHANNELS,
-  type ElectronPublicBrowserActionResult,
   type ElectronPublicBrowserBounds,
+  type ElectronPublicBrowserClearSiteDataResult,
   type ElectronPublicBrowserResult,
   type ElectronPublicBrowserState
 } from '@lody/shared/electron-ipc'
-import { parseBrowserAddress } from '@lody/shared/browser-url'
+import { resolveContextMenuLabels } from '../context-menu'
+import { buildContextMenuTemplate } from '../context-menu-template'
+import { translateMenu } from '../menu'
 import { formatUnknownError } from '../utils'
 import { windowShortcuts, type DockedFocusLease } from '../window-shortcuts'
 import {
+  buildElectronCookieUrl,
   extractRegistrableDomain,
-  hostMatchesTargetDomain,
-  normalizeHostname
+  hostMatchesTargetDomain
 } from './browser-cookie-import-core'
 import {
   PUBLIC_BROWSER_PARTITION,
+  assertPublicWebUrl,
   isAllowedPublicBrowserPermission,
+  isNavigationAbortError,
   isPopupNavigationAllowed,
-  isPublicWebDestination,
+  mergePublicBrowserState,
+  parsePublicWebUrl,
   sanitizePublicBrowserUserAgent,
   shouldAllowPublicBrowserPopup
-} from './public-browser-session'
-import { isNavigationAbortError, mergePublicBrowserState } from './public-browser-state'
+} from './public-browser-state'
 import { observePublicBrowserInteraction } from './public-browser-interaction'
 
 type PublicBrowserRecord = {
@@ -50,6 +55,17 @@ type PublicBrowserRecord = {
 }
 
 const MAX_PUBLIC_BROWSER_RECORDS = 16
+
+const PUBLIC_BROWSER_WEB_PREFERENCES: Readonly<WebPreferences> = {
+  partition: PUBLIC_BROWSER_PARTITION,
+  nodeIntegration: false,
+  contextIsolation: true,
+  sandbox: true,
+  webSecurity: true,
+  allowRunningInsecureContent: false,
+  disableBlinkFeatures: 'WebRTC',
+  spellcheck: false
+}
 
 const toState = (
   record: PublicBrowserRecord,
@@ -85,14 +101,6 @@ const toState = (
  * reader — agent DOM access, screenshots, a preload bridge — that guard must come back,
  * attached to the agent-driven path rather than to human navigation.
  */
-const assertPublicUrl = (rawUrl: string): string => {
-  const parsed = parseBrowserAddress(rawUrl)
-  if (parsed.engine !== 'public-web') {
-    throw new Error('Public browser only accepts public HTTP(S) destinations.')
-  }
-  return parsed.logicalUrl
-}
-
 const normalizeBounds = (window: BrowserWindow, bounds: ElectronPublicBrowserBounds): Rectangle => {
   const [contentWidth, contentHeight] = window.getContentSize()
   const normalized = {
@@ -163,18 +171,7 @@ export class PublicBrowserService {
       const capacityFailure = this.evictHiddenRecordAtCapacity()
       if (capacityFailure) return { ok: false, error: capacityFailure }
       const normalizedBounds = normalizeBounds(hostWindow, bounds)
-      const view = new WebContentsView({
-        webPreferences: {
-          partition: PUBLIC_BROWSER_PARTITION,
-          nodeIntegration: false,
-          contextIsolation: true,
-          sandbox: true,
-          webSecurity: true,
-          allowRunningInsecureContent: false,
-          disableBlinkFeatures: 'WebRTC',
-          spellcheck: false
-        }
-      })
+      const view = new WebContentsView({ webPreferences: PUBLIC_BROWSER_WEB_PREFERENCES })
       const record: PublicBrowserRecord = {
         browserId,
         view,
@@ -194,7 +191,7 @@ export class PublicBrowserService {
       }
       createdRecord = record
       this.setRecord(ownerWindow, record)
-      this.configureSession(record)
+      this.ensureSessionConfigured(record.view.webContents.session)
       this.configureWebContents(record)
       hostWindow.contentView.addChildView(view)
       view.setBounds(normalizedBounds)
@@ -219,7 +216,7 @@ export class PublicBrowserService {
     const navigationSequence = ++record.navigationSequence
     try {
       record.lastUsedAt = performance.now()
-      const url = assertPublicUrl(rawUrl)
+      const url = assertPublicWebUrl(rawUrl)
       if (record.navigationSequence !== navigationSequence) {
         return { ok: true, state: record.state }
       }
@@ -334,23 +331,13 @@ export class PublicBrowserService {
     for (const record of [...this.allRecords]) this.disposeRecord(record)
   }
 
-  async openExternal(rawUrl: string): Promise<ElectronPublicBrowserActionResult> {
-    try {
-      const url = assertPublicUrl(rawUrl)
-      await shell.openExternal(url)
-      return { ok: true }
-    } catch (error) {
-      return { ok: false, error: formatUnknownError(error) }
-    }
-  }
-
   async clearSiteData(
     ownerWindow: BrowserWindow,
     browserId: string,
     rawUrl: string
-  ): Promise<ElectronPublicBrowserActionResult> {
+  ): Promise<ElectronPublicBrowserClearSiteDataResult> {
     try {
-      const logicalUrl = assertPublicUrl(rawUrl)
+      const logicalUrl = assertPublicWebUrl(rawUrl)
       const parsedUrl = new URL(logicalUrl)
       const domain = extractRegistrableDomain(parsedUrl.hostname)
       const browserSession = this.getSharedSession()
@@ -359,13 +346,10 @@ export class PublicBrowserService {
       let clearedCount = 0
       for (const cookie of allCookies) {
         if (!cookie.domain || !hostMatchesTargetDomain(cookie.domain, domain)) continue
-        const cleanHost = normalizeHostname(cookie.domain)
-        if (!cleanHost) continue
-        const urlHost = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost
-        const scheme = cookie.secure ? 'https' : 'http'
-        const cookiePath = cookie.path && cookie.path.startsWith('/') ? cookie.path : '/'
+        const cookieUrl = buildElectronCookieUrl(cookie.domain, cookie.path, Boolean(cookie.secure))
+        if (!cookieUrl) continue
         try {
-          await browserSession.cookies.remove(`${scheme}://${urlHost}${cookiePath}`, cookie.name)
+          await browserSession.cookies.remove(cookieUrl, cookie.name)
           clearedCount += 1
         } catch {}
       }
@@ -379,18 +363,6 @@ export class PublicBrowserService {
         record.view.webContents.reload()
       }
       return { ok: true, domain, clearedCount }
-    } catch (error) {
-      return { ok: false, error: formatUnknownError(error) }
-    }
-  }
-
-  async clearAllBrowserData(): Promise<ElectronPublicBrowserActionResult> {
-    try {
-      const browserSession = this.getSharedSession()
-      await browserSession.clearStorageData()
-      await browserSession.clearCache()
-      await browserSession.cookies.flushStore()
-      return { ok: true }
     } catch (error) {
       return { ok: false, error: formatUnknownError(error) }
     }
@@ -411,10 +383,6 @@ export class PublicBrowserService {
     }
     ownerRecords.set(record.browserId, record)
     this.allRecords.add(record)
-  }
-
-  private configureSession(record: PublicBrowserRecord): void {
-    this.ensureSessionConfigured(record.view.webContents.session)
   }
 
   private ensureSessionConfigured(browserSession: Session): void {
@@ -438,8 +406,9 @@ export class PublicBrowserService {
     popupContents.on('will-navigate', enforcePopupRouting)
     popupContents.on('will-redirect', enforcePopupRouting)
     popupContents.setWindowOpenHandler((details) => {
-      if (isPublicWebDestination(details.url)) {
-        void popupContents.loadURL(assertPublicUrl(details.url)).catch(() => {})
+      const safeUrl = parsePublicWebUrl(details.url)
+      if (safeUrl) {
+        void popupContents.loadURL(safeUrl).catch(() => {})
       }
       return { action: 'deny' }
     })
@@ -451,59 +420,52 @@ export class PublicBrowserService {
       if (record.hostWindow.isDestroyed() || contents.isDestroyed()) return
       const template: MenuItemConstructorOptions[] = [
         {
-          label: 'Back',
+          label: translateMenu('sessions.browser.back', 'Back'),
           enabled: contents.navigationHistory.canGoBack(),
-          click: () => contents.navigationHistory.goBack()
+          click: () => {
+            this.goBack(record.ownerWindow, record.browserId)
+          }
         },
         {
-          label: 'Forward',
+          label: translateMenu('sessions.browser.forward', 'Forward'),
           enabled: contents.navigationHistory.canGoForward(),
-          click: () => contents.navigationHistory.goForward()
+          click: () => {
+            this.goForward(record.ownerWindow, record.browserId)
+          }
         },
         {
-          label: 'Reload',
-          click: () => contents.reload()
+          label: translateMenu('sessions.browser.reload', 'Reload'),
+          click: () => {
+            this.reload(record.ownerWindow, record.browserId)
+          }
         }
       ]
 
-      if (params.isEditable) {
-        template.push(
-          { type: 'separator' },
-          { role: 'cut', enabled: params.editFlags.canCut },
-          { role: 'copy', enabled: params.editFlags.canCopy },
-          { role: 'paste', enabled: params.editFlags.canPaste },
-          { role: 'selectAll', enabled: params.editFlags.canSelectAll }
-        )
-      } else if (params.selectionText.trim().length > 0) {
-        template.push({ type: 'separator' }, { role: 'copy' })
-      }
-
-      if (params.linkURL && isPublicWebDestination(params.linkURL)) {
-        const safeLinkUrl = assertPublicUrl(params.linkURL)
-        template.push(
-          { type: 'separator' },
-          {
-            label: 'Copy Link Address',
-            click: () => clipboard.writeText(safeLinkUrl)
-          },
-          {
-            label: 'Open Link in Default Browser',
-            click: () => {
-              void shell.openExternal(safeLinkUrl)
+      const editItems = buildContextMenuTemplate(params, resolveContextMenuLabels())
+      if (editItems.length > 0) {
+        template.push({ type: 'separator' })
+        for (const item of editItems) {
+          if ('action' in item) {
+            const safeLink = parsePublicWebUrl(params.linkURL)
+            if (safeLink) {
+              template.push({ label: item.label, click: () => clipboard.writeText(safeLink) })
             }
+          } else {
+            template.push(item)
           }
-        )
+        }
       }
 
-      const currentUrl = contents.getURL()
-      if (currentUrl && isPublicWebDestination(currentUrl)) {
-        const safeCurrentUrl = assertPublicUrl(currentUrl)
+      const safeLinkUrl = parsePublicWebUrl(params.linkURL)
+      const safePageUrl = parsePublicWebUrl(contents.getURL())
+      const externalUrl = safeLinkUrl ?? safePageUrl
+      if (externalUrl) {
         template.push(
           { type: 'separator' },
           {
-            label: 'Open Page in Default Browser',
+            label: translateMenu('sessions.browser.openExternal', 'Open in default browser'),
             click: () => {
-              void shell.openExternal(safeCurrentUrl)
+              void shell.openExternal(externalUrl)
             }
           }
         )
@@ -592,21 +554,13 @@ export class PublicBrowserService {
             width: 520,
             height: 680,
             autoHideMenuBar: true,
-            webPreferences: {
-              partition: PUBLIC_BROWSER_PARTITION,
-              nodeIntegration: false,
-              contextIsolation: true,
-              sandbox: true,
-              webSecurity: true,
-              allowRunningInsecureContent: false,
-              disableBlinkFeatures: 'WebRTC',
-              spellcheck: false
-            }
+            webPreferences: PUBLIC_BROWSER_WEB_PREFERENCES
           }
         }
       }
-      if (isPublicWebDestination(details.url)) {
-        void this.navigate(record.ownerWindow, record.browserId, details.url)
+      const safeUrl = parsePublicWebUrl(details.url)
+      if (safeUrl) {
+        void this.navigate(record.ownerWindow, record.browserId, safeUrl)
       }
       return { action: 'deny' }
     })
@@ -618,11 +572,7 @@ export class PublicBrowserService {
     // would otherwise commit here — the engine split has to hold for the hop the
     // server chose, not only the one the page did.
     const enforceEngineRouting = (details: { url: string; preventDefault: () => void }): void => {
-      try {
-        if (parseBrowserAddress(details.url).engine === 'public-web') return
-      } catch {
-        // The structured error is published below.
-      }
+      if (parsePublicWebUrl(details.url)) return
       details.preventDefault()
       this.publish(record, {
         phase: 'error',

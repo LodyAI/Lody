@@ -118,12 +118,6 @@ export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserI
   { visible: z.boolean(), trackInteraction: z.boolean().optional() }
 ).strict();
 
-export const ElectronPublicBrowserUrlInputSchema = z
-  .object({
-    url: z.string().trim().min(1).max(16_384),
-  })
-  .strict();
-
 export const ElectronPublicBrowserExternalSourceKindSchema = z.enum([
   'chrome',
   'chrome-canary',
@@ -164,7 +158,6 @@ export type ElectronPublicBrowserBoundsInput = z.infer<
 export type ElectronPublicBrowserVisibilityInput = z.infer<
   typeof ElectronPublicBrowserVisibilityInputSchema
 >;
-export type ElectronPublicBrowserUrlInput = z.infer<typeof ElectronPublicBrowserUrlInputSchema>;
 export type ElectronPublicBrowserExternalSourceKind = z.infer<
   typeof ElectronPublicBrowserExternalSourceKindSchema
 >;
@@ -212,8 +205,8 @@ export type ElectronPublicBrowserImportCookiesResult =
       error: string;
     };
 
-export type ElectronPublicBrowserActionResult =
-  | { ok: true; domain?: string; clearedCount?: number }
+export type ElectronPublicBrowserClearSiteDataResult =
+  | { ok: true; domain: string; clearedCount: number }
   | { ok: false; error: string };
 
 export type ElectronPublicBrowserPhase = 'idle' | 'loading' | 'ready' | 'error' | 'crashed';

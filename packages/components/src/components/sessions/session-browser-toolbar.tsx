@@ -318,7 +318,7 @@ export function SessionBrowserToolbar({
         {onOpenExternal ? (
           <ToolbarButton
             label={t('sessions.browser.openExternal', 'Open in default browser')}
-            disabled={!shareAvailable || busy}
+            disabled={busy}
             onClick={onOpenExternal}
           >
             <ExternalLink {...stylex.props(styles.icon)} />
