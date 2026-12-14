@@ -174,6 +174,7 @@ import {
   resolveTurnDispatchConfig,
   readSessionMcpIdsForAuthoring,
   sendSessionChatResult,
+  SESSION_CHAT_DELIVERY_MODES,
   type SessionChatDelivery,
   toSessionTranscriptEntry,
   validateSessionChatTarget,
@@ -853,7 +854,7 @@ const MAX_CHAT_QUOTES = 3;
 const MAX_QUOTE_CHARS = 2_000;
 
 const ChatDeliveryModeInputSchema = z
-  .enum(['queue', 'steer', 'interrupt'])
+  .enum(SESSION_CHAT_DELIVERY_MODES)
   .optional()
   .describe(
     'queue (default) waits. steer redirects a supported active turn. interrupt queues first and explicitly requests a stop of the observed turn.'
