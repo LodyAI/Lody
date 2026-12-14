@@ -576,6 +576,19 @@ pub trait AcpSessionPort: Send + Sync {
         Err(PortError::capability_unavailable("subagentCancel"))
     }
     fn terminate(&self) -> PortResult<()>;
+    /// Most recent adapter turn id (`_meta.lody.turnId`) observed on a `session/update`,
+    /// used as the exact `forkAtTurn` boundary when the turn was not persisted as `acpTurnId`.
+    fn last_adapter_turn_id(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Native ACP `session/fork` source: the parent ACP session and optional exact turn boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpForkRequest {
+    pub source_session_id: String,
+    #[serde(default)]
+    pub fork_at_turn_id: Option<String>,
 }
 
 pub trait AcpLauncherPort: Send + Sync {
@@ -594,6 +607,16 @@ pub trait AcpLauncherPort: Send + Sync {
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
         self.launch_session(spec, sink)
+    }
+    /// Launches an ACP process and opens its session with native `session/fork` from
+    /// `fork.source_session_id` instead of `session/new`/resume; never falls back to a fresh session.
+    fn launch_session_fork(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _fork: &AcpForkRequest,
+        _sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        Err(PortError::capability_unavailable("sessionFork"))
     }
     fn set_session_archived(
         &self,
@@ -880,6 +903,10 @@ pub trait WorktreePort: Send + Sync {
         self.acquire_worktree(project_id, project_root, session_id, base_branch)
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
+    /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
+    fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
+        Ok(false)
+    }
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()
     }

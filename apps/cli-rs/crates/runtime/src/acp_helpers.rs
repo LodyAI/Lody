@@ -313,6 +313,9 @@ pub(crate) fn build_acp_capability_cache_entry(
     }
     if outcome.session_fork {
         entry.insert("sessionFork".to_string(), json!(true));
+        // Desktop enables "Fork to new worktree" only from this flag; the daemon
+        // serves both fork targets whenever the agent forks natively.
+        entry.insert("sessionForkWorktree".to_string(), json!(true));
     }
     if outcome.session_title {
         entry.insert("sessionTitle".to_string(), json!(true));
@@ -609,6 +612,15 @@ mod tests {
         assert_eq!(
             supported.get("acknowledgedSteer").and_then(Value::as_bool),
             Some(true)
+        );
+        assert!(unsupported.get("sessionForkWorktree").is_none());
+        outcome.session_fork = true;
+        let forkable = build_acp_capability_cache_entry(&outcome, 1_000);
+        assert_eq!(forkable["sessionFork"], json!(true));
+        assert_eq!(
+            forkable["sessionForkWorktree"],
+            json!(true),
+            "native fork must enable the desktop worktree fork menu"
         );
     }
 

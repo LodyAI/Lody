@@ -32,9 +32,10 @@ pub use sorbet::{
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
-    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionArchiveOutcome, AcpSessionPort,
-    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort, IdGeneratorPort,
-    InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError, PortErrorKind, PortResult,
+    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpSessionArchiveOutcome,
+    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort,
+    IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError,
+    PortErrorKind, PortResult,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -463,6 +464,24 @@ impl AcpLauncherPort for StdioAcpLauncher {
         let timeout = self.effective_handshake_timeout(spec);
         let session = StdioAcpSession::spawn_strict_resume_with_cache(
             spec,
+            sink,
+            timeout,
+            Some(&self.version_cache),
+        )
+        .map_err(PortError::from)?;
+        Ok(Box::new(session))
+    }
+
+    fn launch_session_fork(
+        &self,
+        spec: &AcpSpawnSpec,
+        fork: &AcpForkRequest,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        let timeout = self.effective_handshake_timeout(spec);
+        let session = StdioAcpSession::spawn_fork_with_cache(
+            spec,
+            fork,
             sink,
             timeout,
             Some(&self.version_cache),

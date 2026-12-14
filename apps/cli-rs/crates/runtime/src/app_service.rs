@@ -242,6 +242,12 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn session_fork(&self) -> Option<Arc<dyn lody_app::SessionForkPort>> {
+        Some(Arc::new(crate::session_fork::RuntimeSessionFork::new(
+            self.clone(),
+        )))
+    }
+
     fn code_collab_rpc(&self) -> Option<Arc<dyn lody_app::CodeCollabRpcPort>> {
         Some(Arc::new(code_collab_rpc::RuntimeCodeCollabRpc::new(
             self.clone(),

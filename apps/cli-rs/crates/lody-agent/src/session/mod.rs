@@ -11,11 +11,14 @@ pub mod terminal;
 use crate::extensions::{AcknowledgedSteerCapability, SteerTransport};
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::ProviderQuirks;
-use handshake::{NegotiateOptions, negotiate, open_session_with_policy, source_version_hint};
+use handshake::{
+    NegotiateOptions, fork_session_over_channel, negotiate, open_session_with_policy,
+    source_version_hint,
+};
 use lody_ports::{
-    AcpEventSink, AcpFailure, AcpGoalCapability, AcpGoalControlResult, AcpInboundEvent, AcpPhase,
-    AcpPromptBlock, AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec, PermissionDecision,
-    PortError, PortErrorKind, PortResult, SteerVerdict,
+    AcpEventSink, AcpFailure, AcpForkRequest, AcpGoalCapability, AcpGoalControlResult,
+    AcpInboundEvent, AcpPhase, AcpPromptBlock, AcpProtocolVersion, AcpSessionPort, AcpSpawnSpec,
+    PermissionDecision, PortError, PortErrorKind, PortResult, SteerVerdict,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -227,6 +230,8 @@ pub(crate) struct ConnState {
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub mcp_http_bridges: HashMap<String, HttpMcpBridgeTarget>,
     pub v2_child_session_ids: BTreeSet<String>,
+    /// Latest `_meta.lody.turnId` seen on an active-session `session/update`.
+    pub last_adapter_turn_id: Option<String>,
 }
 
 impl ConnState {
@@ -244,6 +249,7 @@ impl ConnState {
             steer_capability: None,
             mcp_http_bridges: HashMap::new(),
             v2_child_session_ids: BTreeSet::new(),
+            last_adapter_turn_id: None,
         }
     }
 
@@ -961,6 +967,7 @@ impl StdioAcpSession {
             version_cache,
             terminal_enabled_override,
             true,
+            None,
         )
     }
 
@@ -970,7 +977,34 @@ impl StdioAcpSession {
         handshake_timeout: Duration,
         version_cache: Option<&ProtocolVersionCache>,
     ) -> Result<Self, AcpFailure> {
-        Self::spawn_with_policy(spec, sink, handshake_timeout, version_cache, None, false)
+        Self::spawn_with_policy(
+            spec,
+            sink,
+            handshake_timeout,
+            version_cache,
+            None,
+            false,
+            None,
+        )
+    }
+
+    /// Spawns the agent and opens its session with native `session/fork` from `fork`.
+    pub fn spawn_fork_with_cache(
+        spec: &AcpSpawnSpec,
+        fork: &AcpForkRequest,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+    ) -> Result<Self, AcpFailure> {
+        Self::spawn_with_policy(
+            spec,
+            sink,
+            handshake_timeout,
+            version_cache,
+            None,
+            false,
+            Some(fork),
+        )
     }
 
     fn spawn_with_policy(
@@ -980,6 +1014,7 @@ impl StdioAcpSession {
         version_cache: Option<&ProtocolVersionCache>,
         terminal_enabled_override: Option<bool>,
         allow_resume_fallback: bool,
+        fork: Option<&AcpForkRequest>,
     ) -> Result<Self, AcpFailure> {
         let quirks = ProviderQuirks::from_adapter_id(&spec.adapter_id);
         let terminal_enabled =
@@ -1017,13 +1052,18 @@ impl StdioAcpSession {
                     },
                     cache_tuple,
                 )?;
-                let sid = open_session_with_policy(
-                    &rpc,
-                    spec,
-                    &negotiated,
-                    handshake_timeout,
-                    allow_resume_fallback,
-                )?;
+                let sid = match fork {
+                    Some(fork) => {
+                        fork_session_over_channel(&rpc, spec, &negotiated, fork, handshake_timeout)?
+                    }
+                    None => open_session_with_policy(
+                        &rpc,
+                        spec,
+                        &negotiated,
+                        handshake_timeout,
+                        allow_resume_fallback,
+                    )?,
+                };
                 Ok((sid, negotiated))
             })();
 
@@ -1276,6 +1316,10 @@ impl Drop for StdioAcpSession {
 impl AcpSessionPort for StdioAcpSession {
     fn acp_session_id(&self) -> &str {
         &self.acp_session_id
+    }
+
+    fn last_adapter_turn_id(&self) -> Option<String> {
+        self.rpc.state.lock().last_adapter_turn_id.clone()
     }
 
     fn advertises_session_activity(&self) -> bool {
