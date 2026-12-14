@@ -363,7 +363,11 @@ impl ProcessSupervisor {
             return;
         }
         #[cfg(unix)]
-        send_pgid_signal(self.pid, "-TERM", "acp.cleanup_pgid_term");
+        send_pgid_signal(
+            self.pid,
+            rustix::process::Signal::TERM,
+            "acp.cleanup_pgid_term",
+        );
         #[cfg(windows)]
         if self.pid > 0 {
             let pid_str = self.pid.to_string();
@@ -484,25 +488,30 @@ fn wait_child_until_exited(child: &Mutex<Child>, timeout: Duration) -> bool {
     matches!(child.lock().try_wait(), Ok(Some(_)))
 }
 
+/// Signals the whole process group led by `pid` (spawned with its own PGID).
 #[cfg(unix)]
-fn send_pgid_signal(pid: u32, signal: &str, event: &'static str) {
-    if pid == 0 {
-        return;
+pub(crate) fn send_pgid_signal(pid: u32, signal: rustix::process::Signal, event: &'static str) {
+    if let Some(pgid) = pgid_of(pid) {
+        rustix::process::kill_process_group(pgid, signal).log_trace_if_err(event);
     }
-    let neg_pgid = format!("-{pid}");
-    // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
-    Command::new("/bin/kill")
-        .args([signal, "--", &neg_pgid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .log_trace_if_err(event);
+}
+
+/// Returns true while any process in the group led by `pid` still exists.
+#[cfg(unix)]
+pub(crate) fn pgid_alive(pid: u32) -> bool {
+    pgid_of(pid).is_some_and(|pgid| rustix::process::test_kill_process_group(pgid).is_ok())
+}
+
+#[cfg(unix)]
+fn pgid_of(pid: u32) -> Option<rustix::process::Pid> {
+    i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
 }
 
 fn terminate_child_tree_locked(child: &Mutex<Child>, pid: u32) {
     #[cfg(unix)]
-    send_pgid_signal(pid, "-TERM", "acp.sigterm_pgid");
+    send_pgid_signal(pid, rustix::process::Signal::TERM, "acp.sigterm_pgid");
 
     #[cfg(windows)]
     if pid > 0 {
@@ -521,7 +530,7 @@ fn terminate_child_tree_locked(child: &Mutex<Child>, pid: u32) {
     }
 
     #[cfg(unix)]
-    send_pgid_signal(pid, "-KILL", "acp.sigkill_pgid");
+    send_pgid_signal(pid, rustix::process::Signal::KILL, "acp.sigkill_pgid");
 
     #[cfg(windows)]
     if pid > 0 {
@@ -543,7 +552,11 @@ fn terminate_child_tree_locked(child: &Mutex<Child>, pid: u32) {
 
 pub(crate) fn cleanup_standalone_pgid(pid: u32) {
     #[cfg(unix)]
-    send_pgid_signal(pid, "-TERM", "acp.standalone_pgid_term");
+    send_pgid_signal(
+        pid,
+        rustix::process::Signal::TERM,
+        "acp.standalone_pgid_term",
+    );
     #[cfg(windows)]
     if pid > 0 {
         let pid_str = pid.to_string();
@@ -756,7 +769,11 @@ mod tests {
             "grandchild must be alive before KILL"
         );
 
-        send_pgid_signal(supervisor.pid, "-KILL", "test.sigkill_pgid");
+        send_pgid_signal(
+            supervisor.pid,
+            rustix::process::Signal::KILL,
+            "test.sigkill_pgid",
+        );
         assert!(wait_child_until_exited(
             &supervisor.child,
             FORCE_KILL_WAIT_TIMEOUT

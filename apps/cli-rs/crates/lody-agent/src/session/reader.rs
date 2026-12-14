@@ -5,7 +5,7 @@ use super::router::route_session_update;
 use super::rpc::{
     JSONRPC_INVALID_PARAMS_CODE, JSONRPC_INVALID_REQUEST_CODE, RpcChannel, RpcId, SteerWaiter,
 };
-use super::terminal::{TerminalRpcError, TerminalWaitRegistration, terminate_pid_tree};
+use super::terminal::{TerminalRpcError, terminate_pid_tree};
 use super::{ConnEffect, ConnEvent, ConnPhase, classify_prompt_rpc_error, execute_effects};
 use crate::extensions::{normalize_lody_extension_method, parse_session_activity_update};
 use lody_ports::{AcpFailure, AcpInboundEvent, AcpProtocolVersion, SteerVerdict};
@@ -572,6 +572,19 @@ fn write_terminal_err(rpc: &RpcChannel, raw_id: Value, err: TerminalRpcError) {
     .log_warn_if_err("acp.terminal_err_reply_write");
 }
 
+fn write_terminal_result<T: serde::Serialize>(
+    rpc: &Arc<RpcChannel>,
+    raw_id: Value,
+    res: Result<T, TerminalRpcError>,
+) {
+    match res.and_then(|v| {
+        serde_json::to_value(v).map_err(|e| TerminalRpcError::internal(e.to_string()))
+    }) {
+        Ok(val) => write_terminal_ok(rpc, raw_id, val),
+        Err(err) => write_terminal_err(rpc, raw_id, err),
+    }
+}
+
 fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, params: Value) {
     let Some(tm) = rpc.terminal_manager.clone() else {
         rpc.reply_method_not_found(raw_id, method);
@@ -643,20 +656,10 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
                 Err(err) => write_terminal_err(&rpc_clone, raw_id, err),
             });
         }
-        "terminal/output" => {
-            let rpc_clone = Arc::clone(rpc);
-            thread::spawn(move || match tm.output(&params) {
-                Ok(res) => match serde_json::to_value(res) {
-                    Ok(val) => write_terminal_ok(&rpc_clone, raw_id, val),
-                    Err(e) => write_terminal_err(
-                        &rpc_clone,
-                        raw_id,
-                        TerminalRpcError::internal(e.to_string()),
-                    ),
-                },
-                Err(err) => write_terminal_err(&rpc_clone, raw_id, err),
-            });
-        }
+        "terminal/output" => match tm.output(&params) {
+            Ok(res) => write_terminal_result(rpc, raw_id, Ok(res)),
+            Err(err) => write_terminal_err(rpc, raw_id, err),
+        },
         "terminal/wait_for_exit" => {
             let Some(rpc_id) = RpcId::from_value(Some(&raw_id)) else {
                 write_terminal_err(
@@ -670,37 +673,17 @@ fn handle_terminal_request(rpc: &Arc<RpcChannel>, method: &str, raw_id: Value, p
                 );
                 return;
             };
-            match tm.register_wait_for_exit(&params, rpc_id) {
-                Ok(TerminalWaitRegistration::Immediate(status)) => {
-                    match serde_json::to_value(status) {
-                        Ok(val) => write_terminal_ok(rpc, raw_id, val),
-                        Err(e) => write_terminal_err(
-                            rpc,
-                            raw_id,
-                            TerminalRpcError::internal(e.to_string()),
-                        ),
-                    }
+            // Parked waiters live inside the terminal manager the channel owns; a weak
+            // handle keeps that from forming an `RpcChannel` <-> manager cycle.
+            let rpc_weak = Arc::downgrade(rpc);
+            let reply_id = raw_id.clone();
+            let reply = Box::new(move |res| {
+                if let Some(rpc) = rpc_weak.upgrade() {
+                    write_terminal_result(&rpc, reply_id, res);
                 }
-                Ok(TerminalWaitRegistration::Pending(rx)) => {
-                    let rpc_clone = Arc::clone(rpc);
-                    thread::spawn(move || match rx.recv() {
-                        Ok(Ok(status)) => match serde_json::to_value(status) {
-                            Ok(val) => write_terminal_ok(&rpc_clone, raw_id, val),
-                            Err(e) => write_terminal_err(
-                                &rpc_clone,
-                                raw_id,
-                                TerminalRpcError::internal(e.to_string()),
-                            ),
-                        },
-                        Ok(Err(err)) => write_terminal_err(&rpc_clone, raw_id, err),
-                        Err(_) => write_terminal_err(
-                            &rpc_clone,
-                            raw_id,
-                            TerminalRpcError::internal("Terminal wait disconnected"),
-                        ),
-                    });
-                }
-                Err(err) => write_terminal_err(rpc, raw_id, err),
+            });
+            if let Err(err) = tm.register_wait_for_exit(&params, rpc_id, reply) {
+                write_terminal_err(rpc, raw_id, err);
             }
         }
         "terminal/kill" => match tm.prepare_kill(&params) {
