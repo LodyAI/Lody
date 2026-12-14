@@ -364,8 +364,6 @@ export type CreateOptions = CommonOptions &
     workspaceMetaPrewriteSatisfied?: boolean;
   };
 
-export type CliSessionChatDeliveryMode = 'queue' | 'steer';
-
 export type ChatOptions = CommonOptions &
   PromptOptions & {
     mode?: string;
@@ -629,7 +627,7 @@ export function resolveChatDeliveryMode(options: {
   deliveryMode?: string;
   steer?: boolean;
   wait?: boolean;
-}): CliSessionChatDeliveryMode {
+}): Exclude<SessionChatDeliveryMode, 'interrupt'> {
   const normalizedDeliveryMode = normalizeCliValue(options.deliveryMode);
   if (
     options.deliveryMode !== undefined &&
@@ -643,7 +641,7 @@ export function resolveChatDeliveryMode(options: {
   if (options.steer && normalizedDeliveryMode === 'queue') {
     throw new Error('Cannot combine --steer with --delivery-mode queue.');
   }
-  const deliveryMode: CliSessionChatDeliveryMode =
+  const deliveryMode: Exclude<SessionChatDeliveryMode, 'interrupt'> =
     options.steer || normalizedDeliveryMode === 'steer' ? 'steer' : 'queue';
   if (deliveryMode === 'steer' && options.wait) {
     throw new Error(
@@ -652,13 +650,6 @@ export function resolveChatDeliveryMode(options: {
     );
   }
   return deliveryMode;
-}
-
-export function formatSessionChatHumanOutput(result: {
-  userTurnId: string;
-  delivery?: SessionChatDelivery;
-}): string {
-  return result.delivery ? `${result.userTurnId}\ndelivery: ${result.delivery}` : result.userTurnId;
 }
 
 export function shouldWaitForSessionCompletion(options: {
@@ -4959,6 +4950,9 @@ async function validateSessionChatTargetForRequester(args: {
 // Cold token/gateway lookup and subscription setup need more time than an offer.
 const REMOTE_STEER_CONNECT_TIMEOUT_MS = 15_000;
 
+export const SESSION_CHAT_DELIVERY_MODES = ['queue', 'steer', 'interrupt'] as const;
+export type SessionChatDeliveryMode = (typeof SESSION_CHAT_DELIVERY_MODES)[number];
+
 /**
  * What actually happened to an Agent chat at send time. Advisory: absent when
  * the outcome is uncertain or was decided by an earlier attempt or replay.
@@ -5004,6 +4998,41 @@ async function requestRemoteChatInterrupt(
   return response?.success === true && response.sessionId === sessionId;
 }
 
+type SessionChatStructuredOutput = {
+  outputMode: StructuredSessionOutputMode;
+  timeoutMs: number;
+  onEvent?: (event: SessionTurnOutputEvent) => void;
+};
+
+type SessionChatOrchestrationOptions<
+  DeliveryMode extends SessionChatDeliveryMode = SessionChatDeliveryMode,
+> = {
+  userTurnId?: string;
+  chainDepth?: number;
+  bypassSessionQuota?: boolean;
+  /** Only the original chat request may steer or interrupt. Replays omit the mode. */
+  deliveryMode?: DeliveryMode;
+  workspaceMetaPrewriteSatisfied?: boolean;
+  prevalidatedTarget?: SessionMeta;
+};
+
+type SessionChatResult = {
+  sessionId: SessionId;
+  machineId: MachineId;
+  workspaceId: WorkspaceId;
+  userTurnId: string;
+  delivery?: SessionChatDelivery;
+  completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
+};
+
+/**
+ * Steered messages inject into an already-running assistant turn and return
+ * without creating a new assistant turn, so `structuredOutput` completion waits
+ * are forbidden with `deliveryMode: 'steer'` at both compile time and runtime.
+ * Out-of-process callers (`!localHost`, including standalone CLI targeting the
+ * same machine) route steers via Machine RPC and await `persistDispatchedSessionWrite`
+ * before returning so writes do not strand on one-shot transport teardown.
+ */
 export async function sendSessionChatResult(
   auth: AuthContext,
   workspace: WorkspaceSummary,
@@ -5011,31 +5040,41 @@ export async function sendSessionChatResult(
   sessionId: SessionId,
   prompt: string,
   dispatchConfig: ResolvedTurnDispatchConfig,
-  structuredOutput?: {
-    outputMode: StructuredSessionOutputMode;
-    timeoutMs: number;
-    onEvent?: (event: SessionTurnOutputEvent) => void;
-  },
+  structuredOutput?: SessionChatStructuredOutput,
   requesterUserIdOverride?: string,
-  orchestration?: {
-    userTurnId?: string;
-    chainDepth?: number;
-    bypassSessionQuota?: boolean;
-    /** Only the original chat request may steer or interrupt. Replays omit the mode. */
-    deliveryMode?: 'queue' | 'steer' | 'interrupt';
-    workspaceMetaPrewriteSatisfied?: boolean;
-    prevalidatedTarget?: SessionMeta;
-  },
+  orchestration?: SessionChatOrchestrationOptions<Exclude<SessionChatDeliveryMode, 'steer'>>,
   delegatedRequester?: DelegatedSessionRequester,
   input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
-): Promise<{
-  sessionId: SessionId;
-  machineId: MachineId;
-  workspaceId: WorkspaceId;
-  userTurnId: string;
-  delivery?: SessionChatDelivery;
-  completionPromise?: Promise<Awaited<ReturnType<typeof waitForTurnCompletion>>>;
-}> {
+): Promise<SessionChatResult>;
+export async function sendSessionChatResult(
+  auth: AuthContext,
+  workspace: WorkspaceSummary,
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  prompt: string,
+  dispatchConfig: ResolvedTurnDispatchConfig,
+  structuredOutput: undefined,
+  requesterUserIdOverride?: string,
+  orchestration?: SessionChatOrchestrationOptions,
+  delegatedRequester?: DelegatedSessionRequester,
+  input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
+): Promise<SessionChatResult>;
+export async function sendSessionChatResult(
+  auth: AuthContext,
+  workspace: WorkspaceSummary,
+  manager: LoroDocumentManager,
+  sessionId: SessionId,
+  prompt: string,
+  dispatchConfig: ResolvedTurnDispatchConfig,
+  structuredOutput?: SessionChatStructuredOutput,
+  requesterUserIdOverride?: string,
+  orchestration?: SessionChatOrchestrationOptions,
+  delegatedRequester?: DelegatedSessionRequester,
+  input?: { paths?: string[]; attachments?: SessionInputAttachment[] }
+): Promise<SessionChatResult> {
+  if (structuredOutput && orchestration?.deliveryMode === 'steer') {
+    throw new Error('Cannot combine structured completion waiting with steer delivery.');
+  }
   const requester = resolveSessionRequester(auth, requesterUserIdOverride, delegatedRequester);
   const requesterUserId = requester.userId;
   const author = resolveSessionInputAuthor(requesterUserId, delegatedRequester);
@@ -5141,7 +5180,8 @@ export async function sendSessionChatResult(
         : {}),
     }));
   const inputBlocks = buildCommandInputBlocks(prompt, attachments);
-  const localHost = daemonTarget.localHost;
+  const remoteMachine = session.machineId !== auth.machineId;
+  const localHost = remoteMachine ? undefined : daemonTarget.localHost;
   const derivedInputId = orchestration?.userTurnId ?? uuidV4();
   const derivation = await classifyDelegatedEncryptedInput(
     manager,
@@ -5151,11 +5191,9 @@ export async function sendSessionChatResult(
   );
   const derivedFrom = derivation?.derivedFrom;
   const maySteer = derivation?.principal !== 'member';
-  const remoteMachine = session.machineId !== auth.machineId;
-  const hasLocalHost = !remoteMachine && Boolean(localHost);
   const activeTurnId = maySteer
-    ? hasLocalHost
-      ? localHost!.readActiveTurnId(sessionId)
+    ? localHost
+      ? localHost.readActiveTurnId(sessionId)
       : resolveActiveAssistantTurnId(historyForDefaults)
     : undefined;
   // A shared member's derivation never steers another principal's running turn.
@@ -5201,7 +5239,7 @@ export async function sendSessionChatResult(
   // Local steer recovery stays execution-owned. A remote or out-of-process replay
   // may instead be an orphan left by a sender crash or failed fallback write; never offer it twice.
   if (userTurn.existingStatus === 'pending_apply') {
-    if (hasLocalHost) return result;
+    if (localHost) return result;
     const promoted = await backend.applyHistoryAction({
       kind: 'user-status',
       turnId: userTurnId,
@@ -5210,6 +5248,13 @@ export async function sendSessionChatResult(
     });
     if (!promoted.matched) return result;
   }
+  const persistWrite = () =>
+    persistDispatchedSessionWrite({
+      sameReplica: daemonTarget.sameReplica,
+      manager,
+      sessionDoc,
+      reason: `session.chat:${sessionId}:${userTurnId}`,
+    });
   const steerInputConfig =
     userTurn.inputConfig && !hasExplicitRunConfigOverride
       ? (() => {
@@ -5225,12 +5270,7 @@ export async function sendSessionChatResult(
   const chatActivityOptions = delegatedRequester
     ? ({ skipReadReceipt: true, alertUser: false } as const)
     : undefined;
-  if (
-    !hasLocalHost &&
-    steerTurnId !== undefined &&
-    userTurn.existingStatus === undefined &&
-    steerInputConfig
-  ) {
+  if (steerTurnId !== undefined && userTurn.existingStatus === undefined && steerInputConfig) {
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await updateSessionActivityTimestampsBestEffort(
       manager,
@@ -5238,6 +5278,17 @@ export async function sendSessionChatResult(
       undefined,
       chatActivityOptions
     );
+    if (localHost) {
+      const response = await localHost.steerSession({
+        sessionId,
+        expectedTurnId: steerTurnId,
+        userTurnId,
+        userId: requesterUserId,
+        timestamp: userTurn.timestamp,
+        inputConfig: steerInputConfig,
+      });
+      return withDelivery(result, deliveryFromSteerResponse(response));
+    }
     // Bound setup separately: cold connections must not consume the offer's
     // five-second response budget. Late setup must never send after fallback.
     let accepting = true;
@@ -5268,29 +5319,17 @@ export async function sendSessionChatResult(
     );
     try {
       const response = await Promise.race([request, setupTimeout]);
-      if (response?.applied) {
-        await backend.applyHistoryAction({
-          kind: 'user-status',
-          turnId: userTurnId,
-          status: 'processing',
-          deliveredSteer: true,
-          onlyPendingApply: true,
-        });
-        await persistDispatchedSessionWrite({
-          sameReplica: daemonTarget.sameReplica,
-          manager,
-          sessionDoc,
-          reason: `session.chat:${sessionId}:${userTurnId}`,
-        });
-        return { ...result, delivery: 'steered' };
-      }
-      if (response?.recoveryOwned) {
-        await persistDispatchedSessionWrite({
-          sameReplica: daemonTarget.sameReplica,
-          manager,
-          sessionDoc,
-          reason: `session.chat:${sessionId}:${userTurnId}`,
-        });
+      if (response?.applied || response?.recoveryOwned) {
+        if (response.applied) {
+          await backend.applyHistoryAction({
+            kind: 'user-status',
+            turnId: userTurnId,
+            status: 'processing',
+            deliveredSteer: true,
+            onlyPendingApply: true,
+          });
+        }
+        await persistWrite();
         return withDelivery(result, deliveryFromSteerResponse(response));
       }
     } catch {
@@ -5314,30 +5353,6 @@ export async function sendSessionChatResult(
     const current = await readHistoryEntry(backend, userTurnId);
     if (!promoted.matched && current?.status !== 'pending' && current?.status !== 'seen')
       return result;
-  }
-  if (
-    steerTurnId !== undefined &&
-    userTurn.existingStatus === undefined &&
-    hasLocalHost &&
-    localHost &&
-    steerInputConfig
-  ) {
-    if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
-    await updateSessionActivityTimestampsBestEffort(
-      manager,
-      sessionId,
-      undefined,
-      chatActivityOptions
-    );
-    const response = await localHost.steerSession({
-      sessionId,
-      expectedTurnId: steerTurnId,
-      userTurnId,
-      userId: requesterUserId,
-      timestamp: userTurn.timestamp,
-      inputConfig: steerInputConfig,
-    });
-    return withDelivery(result, deliveryFromSteerResponse(response));
   }
   // Retries and replays must never steer or interrupt a successor.
   let ordinaryDelivery: SessionChatDelivery | undefined =
@@ -5372,12 +5387,7 @@ export async function sendSessionChatResult(
     if (!delegatedRequester) sessionDoc.recordHumanInputReceipt(userTurnId, requesterUserId);
     await writeDispatchPointer({ manager, sessionId, userTurnId });
     dispatched = true;
-    await persistDispatchedSessionWrite({
-      sameReplica: daemonTarget.sameReplica,
-      manager,
-      sessionDoc,
-      reason: `session.chat:${sessionId}:${userTurnId}`,
-    });
+    await persistWrite();
     const machineAccepted = await dispatchTurnFastPath({
       auth,
       manager,
@@ -6074,180 +6084,190 @@ const sessionCreateCommand = new Command('create')
     });
   });
 
-export function createSessionChatCommand(deps?: {
-  sendChat?: typeof sendSessionChatResult;
-}): Command {
-  const sendChat = deps?.sendChat ?? sendSessionChatResult;
-  return new Command('chat')
-    .description('Send a new user prompt to an existing session')
-    .option('--workspace <selector>', 'Target workspace id, slug, or name')
-    .option('--mode <modeId>', 'ACP mode override')
-    .option('--mcp-server-ids <json>', 'MCP ids as a JSON array; [] disables all')
-    .option('--model <modelId>', 'ACP model override')
-    .option(
-      '--config-option <keyValue>',
-      'ACP config option override in key=value form; repeatable',
-      collectListOption,
-      []
-    )
-    .option('--attach <path>', 'Attach a file from this machine; repeatable', collectListOption, [])
-    .option('--delivery-mode <mode>', 'Delivery mode for a busy target session: queue or steer')
-    .option(
-      '--steer',
-      'Steer an active turn instead of queueing (shorthand for --delivery-mode steer)'
-    )
-    .option('--prompt <text>', 'Prompt text')
-    .option('--prompt-file <path>', 'Read prompt text from file, or - for stdin')
-    .option('--json', 'Print JSON output')
-    .option('--jsonl', 'Print JSON Lines output')
-    .option('--wait', 'Wait for the assistant turn to complete before exiting')
-    .option('--timeout <seconds>', 'Wait timeout in seconds for --wait', parsePositiveIntOption)
-    .option('--debug', 'Enable debug output')
-    .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
-    .argument('[prompt]', 'Prompt text')
-    .action(
-      async (
-        sessionIdArg: string | undefined,
-        promptArg: string | undefined,
-        options: ChatOptions
-      ) => {
-        await runSessionCommand(options, async () => {
-          const outputMode = resolveStructuredOutputMode(options);
-          const deliveryMode = resolveChatDeliveryMode(options);
-          const auth = getAuthContextOrThrow();
-          const stdinState = shouldReadStdinForChatArgResolution({
-            sessionIdArg,
-            promptArg,
-            envSessionId: process.env.LODY_SESSION_ID,
-            prompt: options.prompt,
-            promptFile: options.promptFile,
-            stdinIsTty: process.stdin.isTTY,
-          })
-            ? await readPromptStdinState()
-            : { wasRead: false };
-          const { sessionId: rawSessionId, positionalPrompt } = resolveChatArgs({
-            sessionIdArg,
-            promptArg,
-            envSessionId: process.env.LODY_SESSION_ID,
-            hasNonPositionalPromptSource:
-              Boolean(options.attach?.length) ||
-              hasNonPositionalPromptSource({
-                prompt: options.prompt,
-                promptFile: options.promptFile,
-                stdinText: stdinState.text,
-              }),
-          });
-          const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+const sessionChatCommand = new Command('chat')
+  .description('Send a new user prompt to an existing session')
+  .option('--workspace <selector>', 'Target workspace id, slug, or name')
+  .option('--mode <modeId>', 'ACP mode override')
+  .option('--mcp-server-ids <json>', 'MCP ids as a JSON array; [] disables all')
+  .option('--model <modelId>', 'ACP model override')
+  .option(
+    '--config-option <keyValue>',
+    'ACP config option override in key=value form; repeatable',
+    collectListOption,
+    []
+  )
+  .option('--attach <path>', 'Attach a file from this machine; repeatable', collectListOption, [])
+  .option('--delivery-mode <mode>', 'Delivery mode for a busy target session: queue or steer')
+  .option(
+    '--steer',
+    'Steer an active turn instead of queueing (shorthand for --delivery-mode steer)'
+  )
+  .option('--prompt <text>', 'Prompt text')
+  .option('--prompt-file <path>', 'Read prompt text from file, or - for stdin')
+  .option('--json', 'Print JSON output')
+  .option('--jsonl', 'Print JSON Lines output')
+  .option('--wait', 'Wait for the assistant turn to complete before exiting')
+  .option('--timeout <seconds>', 'Wait timeout in seconds for --wait', parsePositiveIntOption)
+  .option('--debug', 'Enable debug output')
+  .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
+  .argument('[prompt]', 'Prompt text')
+  .action(
+    async (
+      sessionIdArg: string | undefined,
+      promptArg: string | undefined,
+      options: ChatOptions
+    ) => {
+      await runSessionCommand(options, async () => {
+        const outputMode = resolveStructuredOutputMode(options);
+        const deliveryMode = resolveChatDeliveryMode(options);
+        const auth = getAuthContextOrThrow();
+        const stdinState = shouldReadStdinForChatArgResolution({
+          sessionIdArg,
+          promptArg,
+          envSessionId: process.env.LODY_SESSION_ID,
+          prompt: options.prompt,
+          promptFile: options.promptFile,
+          stdinIsTty: process.stdin.isTTY,
+        })
+          ? await readPromptStdinState()
+          : { wasRead: false };
+        const { sessionId: rawSessionId, positionalPrompt } = resolveChatArgs({
+          sessionIdArg,
+          promptArg,
+          envSessionId: process.env.LODY_SESSION_ID,
+          hasNonPositionalPromptSource:
+            Boolean(options.attach?.length) ||
+            hasNonPositionalPromptSource({
+              prompt: options.prompt,
+              promptFile: options.promptFile,
+              stdinText: stdinState.text,
+            }),
+        });
+        const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
 
-          const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
-            workspace: options.workspace,
-            linkWorkspaceId,
-            reason: 'session-chat',
-          });
-          const prompt = await readPromptText(options, positionalPrompt, stdinState);
+        const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
+          workspace: options.workspace,
+          linkWorkspaceId,
+          reason: 'session-chat',
+        });
+        const prompt = await readPromptText(options, positionalPrompt, stdinState);
 
-          await withWorkspaceManager(auth, workspace, async (manager) => {
-            const dispatchConfig = resolveTurnDispatchConfig({
-              mode: options.mode,
-              model: options.model,
-              configOption: options.configOption,
-              mcpServerIds: options.mcpServerIds,
-            });
-            const shouldWaitForCompletion = shouldWaitForSessionCompletion(options);
-            const result = await sendChat(
-              auth,
-              workspace,
-              manager,
-              sessionId,
-              prompt,
-              dispatchConfig,
-              shouldWaitForCompletion
-                ? {
+        await withWorkspaceManager(auth, workspace, async (manager) => {
+          const dispatchConfig = resolveTurnDispatchConfig({
+            mode: options.mode,
+            model: options.model,
+            configOption: options.configOption,
+            mcpServerIds: options.mcpServerIds,
+          });
+          const shouldWaitForCompletion = shouldWaitForSessionCompletion(options);
+          const result =
+            shouldWaitForCompletion && deliveryMode === 'queue'
+              ? await sendSessionChatResult(
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId,
+                  prompt,
+                  dispatchConfig,
+                  {
                     outputMode: outputMode === 'human' ? 'json' : outputMode,
                     timeoutMs: resolveStructuredOutputTimeoutMs(options.timeout),
                     onEvent: outputMode === 'jsonl' ? (event) => printJson(event) : undefined,
-                  }
-                : undefined,
-              undefined,
-              { deliveryMode },
-              undefined,
-              { paths: options.attach }
-            );
-            const completionPromise = result.completionPromise;
-            const response = {
-              ok: true,
-              sessionId: result.sessionId,
-              workspaceId: result.workspaceId,
-              machineId: result.machineId,
-              userTurnId: result.userTurnId,
-              ...(result.delivery ? { delivery: result.delivery } : {}),
-            };
-
-            if (!shouldWaitForCompletion) {
-              if (outputMode === 'human') {
-                console.log(formatSessionChatHumanOutput(result));
-              } else {
-                printJson(response);
-              }
-              return;
-            }
-
-            if (outputMode === 'json') {
-              try {
-                if (!completionPromise) {
-                  throw new Error('Missing completion promise for structured session chat output.');
-                }
-                const completedTurn = await completionPromise;
-                printJson({
-                  ...response,
-                  turnId: completedTurn.turnId,
-                  content: completedTurn.content,
-                  durationMs: completedTurn.durationMs,
-                });
-              } catch (error) {
-                throw buildStructuredWaitError(
-                  outputMode,
-                  result.sessionId,
-                  result.userTurnId,
-                  error
+                  },
+                  undefined,
+                  { deliveryMode },
+                  undefined,
+                  { paths: options.attach }
+                )
+              : await sendSessionChatResult(
+                  auth,
+                  workspace,
+                  manager,
+                  sessionId,
+                  prompt,
+                  dispatchConfig,
+                  undefined,
+                  undefined,
+                  { deliveryMode },
+                  undefined,
+                  { paths: options.attach }
                 );
-              }
-              return;
-            }
+          const completionPromise = result.completionPromise;
+          const response = {
+            ok: true,
+            sessionId: result.sessionId,
+            workspaceId: result.workspaceId,
+            machineId: result.machineId,
+            userTurnId: result.userTurnId,
+            ...(result.delivery ? { delivery: result.delivery } : {}),
+          };
 
-            if (outputMode === 'jsonl') {
-              try {
-                if (!completionPromise) {
-                  throw new Error('Missing completion promise for structured session chat output.');
-                }
-                await completionPromise;
-              } catch (error) {
-                throw buildStructuredWaitError(
-                  outputMode,
-                  result.sessionId,
-                  result.userTurnId,
-                  error
-                );
-              }
-              return;
+          if (!shouldWaitForCompletion) {
+            if (outputMode === 'human') {
+              console.log(
+                result.delivery
+                  ? `${result.userTurnId}\ndelivery: ${result.delivery}`
+                  : result.userTurnId
+              );
+            } else {
+              printJson(response);
             }
+            return;
+          }
 
+          if (outputMode === 'json') {
             try {
               if (!completionPromise) {
-                throw new Error('Missing completion promise for session chat --wait output.');
+                throw new Error('Missing completion promise for structured session chat output.');
               }
               const completedTurn = await completionPromise;
-              console.log(renderAssistantTurnCompletion(completedTurn.content));
+              printJson({
+                ...response,
+                turnId: completedTurn.turnId,
+                content: completedTurn.content,
+                durationMs: completedTurn.durationMs,
+              });
             } catch (error) {
-              throw buildStructuredWaitError('json', result.sessionId, result.userTurnId, error);
+              throw buildStructuredWaitError(
+                outputMode,
+                result.sessionId,
+                result.userTurnId,
+                error
+              );
             }
-          });
-        });
-      }
-    );
-}
+            return;
+          }
 
-const sessionChatCommand = createSessionChatCommand();
+          if (outputMode === 'jsonl') {
+            try {
+              if (!completionPromise) {
+                throw new Error('Missing completion promise for structured session chat output.');
+              }
+              await completionPromise;
+            } catch (error) {
+              throw buildStructuredWaitError(
+                outputMode,
+                result.sessionId,
+                result.userTurnId,
+                error
+              );
+            }
+            return;
+          }
+
+          try {
+            if (!completionPromise) {
+              throw new Error('Missing completion promise for session chat --wait output.');
+            }
+            const completedTurn = await completionPromise;
+            console.log(renderAssistantTurnCompletion(completedTurn.content));
+          } catch (error) {
+            throw buildStructuredWaitError('json', result.sessionId, result.userTurnId, error);
+          }
+        });
+      });
+    }
+  );
 
 /** Cancel a Session's running turn through the caller's workspace manager. */
 export async function cancelSessionTurn(args: {
