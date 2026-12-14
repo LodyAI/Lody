@@ -187,7 +187,7 @@ export const MINIMAX_ACP_ADAPTER_VERSION = minimaxPackageJson.version;
 const BUILTIN_MINIMAX_CAPABILITY_SOURCE_VERSION = `builtin-minimax-acp:${MINIMAX_ACP_ADAPTER_VERSION}+local-mcode`;
 // This identifies the delivered connector; ACP initialize identifies the running service.
 const SORBET_ACP_PACKAGE_NAME = '@sorbetai/acp';
-const SORBET_ACP_VERSION = '0.1.0-alpha.43';
+const SORBET_ACP_VERSION = '0.1.0-alpha.44';
 
 // Serve npx launches from the local cache when the package is already
 // installed; go to the registry only on a cache miss. Registry agent specs are
