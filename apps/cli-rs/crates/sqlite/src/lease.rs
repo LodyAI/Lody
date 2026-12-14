@@ -91,8 +91,8 @@ impl HeldFdLock {
         let Ok(file) = File::options().read(true).write(true).open(lock_path) else {
             return false;
         };
-        let mut lock = RwLock::new(file);
-        match lock.try_write() {
+        let lock = RwLock::new(file);
+        match lock.try_read() {
             Ok(guard) => {
                 drop(guard);
                 false
@@ -152,11 +152,21 @@ impl FileStorageLease {
 
         match mode {
             StorageLeaseMode::OnlineHost => {
-                let Some(online_guard) = HeldFdLock::try_acquire(&online_lock_path)? else {
-                    return Err(PortError::new(
-                        PortErrorKind::Conflict,
-                        "an online lody daemon already holds the host lease",
-                    ));
+                // Retry briefly so a concurrent `StorageOnly::yield_requested()` probe
+                // holding a microsecond shared lock on `online-host.lock` never causes a
+                // spurious Conflict during OnlineHost startup.
+                let probe_grace_deadline = clock.now_monotonic_ms().add_ms(wait_ms.min(25));
+                let online_guard = loop {
+                    if let Some(guard) = HeldFdLock::try_acquire(&online_lock_path)? {
+                        break guard;
+                    }
+                    if clock.now_monotonic_ms() >= probe_grace_deadline {
+                        return Err(PortError::new(
+                            PortErrorKind::Conflict,
+                            "an online lody daemon already holds the host lease",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
                 };
 
                 fs::write(&yield_signal_path, std::process::id().to_string())
