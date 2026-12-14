@@ -920,8 +920,8 @@ impl SessionHistorySink for LoroHistorySink {
         user_id: Option<&str>,
         now_iso: &str,
     ) {
-        if !self
-            .mutate_doc_checked(LoroSessionDocMutation::AppendInterruptedContinuation {
+        if let Err(detail) = self
+            .mutate_doc_result(LoroSessionDocMutation::AppendInterruptedContinuation {
                 interrupted_turn_id: interrupted_turn_id.to_string(),
                 continuation_turn_id: continuation_turn_id.to_string(),
                 user_id: user_id.map(ToOwned::to_owned),
@@ -930,6 +930,7 @@ impl SessionHistorySink for LoroHistorySink {
             })
             .await
         {
+            self.record_unconfirmed_write_error("append_interrupted_continuation", detail);
             return;
         }
         let mut meta = BTreeMap::new();
@@ -940,7 +941,12 @@ impl SessionHistorySink for LoroHistorySink {
         );
         meta.insert("latestUserMsgId".to_string(), json!(continuation_turn_id));
         meta.insert("status".to_string(), json!({ "type": "idle" }));
-        self.update_meta(meta).await;
+        if !self.update_meta_checked(meta).await {
+            self.record_unconfirmed_write_error(
+                "append_interrupted_continuation_meta",
+                "failed to update session meta".to_string(),
+            );
+        }
         self.notify_doc_room();
         self.notify_meta_room();
     }
@@ -1669,7 +1675,12 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     else {
         return false;
     };
-    if entry["role"] != "user" || entry["status"] != "processing" {
+    if entry["role"] != "user"
+        || matches!(
+            entry["status"].as_str(),
+            Some("handled" | "canceled" | "failed" | "error")
+        )
+    {
         return false;
     }
     let user_id = entry["userId"].as_str().or(meta.owner_user_id.as_deref());
@@ -1711,14 +1722,17 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             let end_ok = sink
                 .end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
                 .await;
-            if let Some(cont_id) = continuation_turn_id {
+            let cont_ok = if let Some(cont_id) = continuation_turn_id {
                 sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
                     .await;
-            }
+                !sink.has_unconfirmed_write_error()
+            } else {
+                true
+            };
             if outcome_ok {
                 sink.set_idle_meta_and_presence(now_ms, false).await;
             }
-            outcome_ok && end_ok
+            outcome_ok && end_ok && cont_ok
         }
         StartupProcessingRecoveryAction::EncryptedMarkFailedAndClearProcessing {
             turn_id: tid,

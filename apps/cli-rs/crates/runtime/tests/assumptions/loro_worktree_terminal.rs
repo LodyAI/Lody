@@ -1986,3 +1986,277 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn permanently_deleting_archived_worktree_session_cleans_disk_and_protects_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo_root = temp.path().join("repo-delete");
+    let data_dir = temp.path().join("data");
+    let fake_home = temp.path().join("home");
+    let repos_root = temp.path().join("repos");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+    init_git_repo_on_main(&repo_root);
+    let repo_canon = std::fs::canonicalize(&repo_root).unwrap();
+
+    let mid = "m-wt-perm-del";
+    let ws = WorkspaceId("local".to_string());
+    let hub =
+        LoroEngineHub::open_dir(data_dir.join("engine"), MachineId(mid.to_string())).expect("hub");
+    let projects = FlockProjectStore::local(Arc::clone(&hub));
+    let wt_project = projects
+        .register_project("proj-perm-del", &repo_canon)
+        .expect("register project");
+
+    let acp_state = Arc::new(ScriptedWorkdirAcpState::default());
+    let term_sink = Arc::new(RecordingTerminalSink::default());
+    let runtime = build_real_loro_runtime(
+        &hub,
+        &data_dir,
+        &fake_home,
+        &repos_root,
+        mid,
+        Arc::clone(&acp_state),
+        term_sink,
+    );
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    let parent_sid = "s-perm-del-parent";
+    let child_sid = "s-perm-del-child";
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        parent_sid,
+        json!({
+            "kind": "local",
+            "localProjectId": wt_project.project_id.0,
+            "localProjectPath": repo_canon.to_string_lossy().to_string(),
+            "useWorktree": true,
+        }),
+        vec![("latestUserMsgId", json!("t-del-1"))],
+    );
+    hub.roost_append_raw_entry(
+        &ws,
+        parent_sid,
+        &json!({
+            "id": "t-del-1",
+            "role": "user",
+            "userId": "user-local",
+            "status": "pending",
+            "timestamp": "2026-12-14T00:00:00Z",
+            "items": [{ "type": "text", "text": "create worktree" }],
+        }),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    assert_eq!(
+        wait_for_roost_turn_settled(&hub, &ws, parent_sid, "t-del-1").await,
+        "handled"
+    );
+
+    let wt_path = repos_root
+        .join(&wt_project.project_id.0)
+        .join("worktrees")
+        .join(parent_sid);
+    assert!(wt_path.is_dir(), "worktree must exist before archive");
+
+    // Child session sharing the parent's worktree: deleting the child must NOT remove parent's worktree.
+    seed_loro_session_and_config(
+        &hub,
+        &ws,
+        mid,
+        child_sid,
+        json!({
+            "kind": "local",
+            "localProjectId": wt_project.project_id.0,
+            "localProjectPath": repo_canon.to_string_lossy().to_string(),
+            "useWorktree": true,
+        }),
+        vec![
+            ("parentSessionId", json!(parent_sid)),
+            ("isWorktree", json!(true)),
+        ],
+    );
+    DataPlaneSyncPort::flock_delete_key(
+        hub.as_ref(),
+        &ws,
+        &DataPlaneRoom::Meta,
+        &["e", &format!("session-{child_sid}")],
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::task::yield_now().await;
+    assert!(
+        wt_path.is_dir(),
+        "deleting child session must preserve parent worktree"
+    );
+
+    // Archive the parent first (evicts runtime slot, preserves worktree on disk).
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ArchiveSession {
+                workspace_id: ws.clone(),
+                session_id: SessionId(parent_sid.to_string()),
+            },
+        )
+        .await
+        .expect("archive parent");
+    assert!(
+        wt_path.is_dir(),
+        "archiving parent must preserve worktree until permanent delete"
+    );
+
+    // Permanently delete via deleteDoc (removes `e["session-<id>"]`, leaving `m["session-<id>"]`).
+    DataPlaneSyncPort::flock_delete_key(
+        hub.as_ref(),
+        &ws,
+        &DataPlaneRoom::Meta,
+        &["e", &format!("session-{parent_sid}")],
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while wt_path.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "permanently deleted worktree path still exists: {}",
+            wt_path.display()
+        )
+    });
+
+    // Re-notifying Meta after deletion must remain idempotent.
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful_and_hard_kill() {
+    let temp = tempfile::tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let fake_home = temp.path().join("home");
+    let repos_root = temp.path().join("repos");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::create_dir_all(&repos_root).unwrap();
+
+    let mid = "m-roost-restart";
+    let ws = WorkspaceId("local".to_string());
+
+    for (case_idx, is_graceful) in [(1, true), (2, false)] {
+        let sid = format!("s-roost-recover-{case_idx}");
+        let tid = format!("t-hold-{case_idx}");
+        let cont_id = format!("lody-continue-{tid}");
+
+        // Phase 1: open disk hub, run turn into processing + assistant output, then restart.
+        {
+            let hub_1 =
+                LoroEngineHub::open_dir(&data_dir, MachineId(mid.to_string())).expect("open hub_1");
+            seed_loro_session_and_config(
+                &hub_1,
+                &ws,
+                mid,
+                &sid,
+                json!(null),
+                vec![
+                    ("latestUserMsgId", json!(&tid)),
+                    ("processingUserMsgId", json!(&tid)),
+                ],
+            );
+            // Case 1 simulates `status: "processing"`, Case 2 simulates `status: "pending"` when
+            // `SetUserTurnStatus` raced with crash after `processingUserMsgId` was claimed.
+            let initial_status = if is_graceful { "processing" } else { "pending" };
+            hub_1
+                .roost_append_raw_entry(
+                    &ws,
+                    &sid,
+                    &json!({
+                        "id": tid,
+                        "role": "user",
+                        "userId": "user-local",
+                        "status": initial_status,
+                        "timestamp": "2026-12-14T00:00:01Z",
+                        "items": [{ "type": "text", "text": "[LODY-TURN-003:HOLD] work" }],
+                        "inputConfig": {
+                            "agentConfigId": "cfg-codex",
+                            "cliType": "custom",
+                            "agentType": "ok",
+                            "prompt": "[LODY-TURN-003:HOLD] work",
+                        },
+                    }),
+                )
+                .unwrap();
+            hub_1
+                .roost_append_raw_entry(
+                    &ws,
+                    &sid,
+                    &json!({
+                        "id": format!("assistant-{tid}"),
+                        "userTurnId": tid,
+                        "role": "assistant",
+                        "timestamp": "2026-12-14T00:00:02Z",
+                        "startedAt": 1000,
+                        "finished": false,
+                        "items": [{ "type": "text", "text": "Synthetic long-running work started." }],
+                    }),
+                )
+                .unwrap();
+            if is_graceful {
+                let acp_1 = Arc::new(ScriptedWorkdirAcpState::default());
+                let term_1 = Arc::new(RecordingTerminalSink::default());
+                let rt_1 = build_real_loro_runtime(
+                    &hub_1,
+                    &data_dir,
+                    &fake_home,
+                    &repos_root,
+                    mid,
+                    acp_1,
+                    term_1,
+                );
+                rt_1.shutdown().await;
+            }
+            // Drop hub_1 to release directory lock and simulate full process restart.
+        }
+
+        // Phase 2: cold reopen from disk and verify automatic continuation runs and settles.
+        let hub_2 =
+            LoroEngineHub::open_dir(&data_dir, MachineId(mid.to_string())).expect("reopen hub_2");
+        let acp_2 = Arc::new(ScriptedWorkdirAcpState::default());
+        let term_2 = Arc::new(RecordingTerminalSink::default());
+        let rt_2 = build_real_loro_runtime(
+            &hub_2,
+            &data_dir,
+            &fake_home,
+            &repos_root,
+            mid,
+            Arc::clone(&acp_2),
+            term_2,
+        );
+        rt_2.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+        assert_eq!(
+            wait_for_roost_turn_settled(&hub_2, &ws, &sid, &cont_id).await,
+            "handled",
+            "case {case_idx} (graceful={is_graceful}) must auto-continue and settle {cont_id}"
+        );
+        let meta_after = hub_2
+            .read_session_meta_entry(&ws, &sid)
+            .unwrap()
+            .expect("meta after recovery");
+        assert!(meta_after.processing_user_msg_id.is_none());
+        assert_eq!(
+            meta_after.last_handled_user_msg_id.as_deref(),
+            Some(cont_id.as_str())
+        );
+        rt_2.shutdown().await;
+    }
+}

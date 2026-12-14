@@ -315,9 +315,12 @@ pub(crate) fn build_acp_capability_cache_entry(
     if outcome.session_title {
         entry.insert("sessionTitle".to_string(), json!(true));
     }
-    if outcome.acknowledged_steer {
-        entry.insert("acknowledgedSteer".to_string(), json!(true));
-    }
+    // Always publish an explicit boolean so clients can distinguish confirmed
+    // unsupported native steer (`false`) from unprobed (`undefined`).
+    entry.insert(
+        "acknowledgedSteer".to_string(),
+        json!(outcome.acknowledged_steer),
+    );
     if !outcome.goal_actions.is_empty() {
         entry.insert("goalActions".to_string(), json!(outcome.goal_actions));
     }
@@ -442,5 +445,42 @@ mod tests {
             Some("agent")
         );
         assert!(json_methods[0].get("description").is_none());
+    }
+
+    #[test]
+    fn capability_cache_entry_publishes_explicit_acknowledged_steer_boolean() {
+        let mut outcome = lody_ports::AcpCapabilityRefreshOutcome {
+            config_id: "cfg-1".to_string(),
+            cli_type: "custom".to_string(),
+            agent_type: "custom".to_string(),
+            success: true,
+            source_version: "1.0.0".to_string(),
+            modes: Vec::new(),
+            models: Vec::new(),
+            config_options: Vec::new(),
+            observed_model_config_options: std::collections::BTreeMap::new(),
+            available_commands: Vec::new(),
+            auth_required: false,
+            auth_methods: Vec::new(),
+            session_fork: false,
+            session_title: false,
+            acknowledged_steer: false,
+            goal_actions: Vec::new(),
+            error: None,
+        };
+        let unsupported = build_acp_capability_cache_entry(&outcome, 1_000);
+        assert_eq!(
+            unsupported
+                .get("acknowledgedSteer")
+                .and_then(Value::as_bool),
+            Some(false),
+            "unsupported steer must publish explicit false so desktop force-interrupt activates"
+        );
+        outcome.acknowledged_steer = true;
+        let supported = build_acp_capability_cache_entry(&outcome, 1_000);
+        assert_eq!(
+            supported.get("acknowledgedSteer").and_then(Value::as_bool),
+            Some(true)
+        );
     }
 }

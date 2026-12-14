@@ -221,10 +221,16 @@ impl LoroSessionRunner {
                 .await
                 .is_err()
             {
-                for task in &bg_tasks {
-                    task.abort();
+                let mut pending = Vec::new();
+                for task in bg_tasks {
+                    if !task.is_finished() {
+                        task.abort();
+                        pending.push(task);
+                    }
                 }
-                drop(join_all(bg_tasks).await);
+                if !pending.is_empty() {
+                    drop(join_all(pending).await);
+                }
             }
         }
     }
