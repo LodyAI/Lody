@@ -8098,6 +8098,8 @@
   "harness.providers.groupLocalHint": "Models on the paired device.",
   "harness.providers.groupCustom": "Custom endpoints",
   "harness.providers.groupCustomHint": "Any OpenAI- or Anthropic-compatible base URL.",
+  "harness.providers.subtitle.openai": "Key or subscription, OpenAI backend. Lists every OpenAI model; use this row for a key or non-Codex models.",
+  "harness.providers.subtitle.openaiCodex": "Subscription only, Codex backend.",
   "harness.mirror.ageJustNow": "just now",
   "harness.mirror.ageMinutes": "{{count}} min ago",
   "harness.mirror.ageHours": "{{count}} h ago",

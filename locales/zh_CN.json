@@ -8097,6 +8097,8 @@
   "harness.providers.groupLocalHint": "运行在所选配对设备本地的模型。",
   "harness.providers.groupCustom": "自定义网关",
   "harness.providers.groupCustomHint": "支持任意兼容 OpenAI 或 Anthropic 协议的 API 地址。",
+  "harness.providers.subtitle.openai": "密钥或订阅，OpenAI 后端。列出全部 OpenAI 模型；有密钥或要非 Codex 模型用这行。",
+  "harness.providers.subtitle.openaiCodex": "仅订阅，Codex 后端。",
   "harness.mirror.ageJustNow": "刚刚",
   "harness.mirror.ageMinutes": "{{count}} 分钟前",
   "harness.mirror.ageHours": "{{count}} 小时前",

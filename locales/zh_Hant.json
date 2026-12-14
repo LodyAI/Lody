@@ -8101,6 +8101,8 @@
   "harness.providers.groupLocalHint": "執行於所選配對裝置本機的模型。",
   "harness.providers.groupCustom": "自訂閘道",
   "harness.providers.groupCustomHint": "支援任意相容 OpenAI 或 Anthropic 協定的 API 位址。",
+  "harness.providers.subtitle.openai": "金鑰或訂閱，OpenAI 後端。列出全部 OpenAI 模型；有金鑰或要非 Codex 模型用這行。",
+  "harness.providers.subtitle.openaiCodex": "僅訂閱，Codex 後端。",
   "harness.mirror.ageJustNow": "剛剛",
   "harness.mirror.ageMinutes": "{{count}} 分鐘前",
   "harness.mirror.ageHours": "{{count}} 小時前",

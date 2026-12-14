@@ -745,6 +745,55 @@ describe('harness providers page: custom endpoints', () => {
     expect(container.querySelector('form')).toBeNull();
   });
 
+  it('names the backend on the two OpenAI rows instead of their auth methods', async () => {
+    act(() =>
+      harness.applyAuthentication(
+        [
+          {
+            id: 'sorbet:openai:api_key',
+            providerId: 'openai',
+            providerName: 'OpenAI',
+            type: 'api_key',
+            name: 'OpenAI API key',
+            isCustom: false,
+          },
+          {
+            id: 'sorbet:openai:oauth',
+            providerId: 'openai',
+            providerName: 'OpenAI',
+            type: 'oauth',
+            name: 'OpenAI (ChatGPT subscription)',
+            isCustom: false,
+          },
+          {
+            id: 'sorbet:openai-codex:oauth',
+            providerId: 'openai-codex',
+            providerName: 'OpenAI Codex',
+            type: 'oauth',
+            name: 'OpenAI (ChatGPT Plus/Pro)',
+            isCustom: false,
+          },
+          {
+            id: 'sorbet:anthropic:oauth',
+            providerId: 'anthropic',
+            providerName: 'Anthropic',
+            type: 'oauth',
+            name: 'Anthropic (Claude Pro/Max)',
+            isCustom: false,
+          },
+        ],
+        'ready'
+      )
+    );
+    await render();
+
+    expect(container.textContent).toContain('Lists every OpenAI model');
+    expect(container.textContent).toContain('Subscription only, Codex backend');
+    expect(container.textContent).not.toContain('OpenAI (ChatGPT subscription)');
+    // Rows with one obvious method keep saying what it is.
+    expect(container.textContent).toContain('Anthropic (Claude Pro/Max)');
+  });
+
   it('offers no edit on a daemon without endpoint updates', async () => {
     machine.supportsEdit = false;
     await render();

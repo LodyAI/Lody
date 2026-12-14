@@ -51,6 +51,7 @@ import {
   // GUARDED_ACTIONS,
   providerAppearance,
   providerRows,
+  providerSubtitleKey,
   type AuthenticationMethod,
   type Autonomy,
   type Provider,
@@ -685,6 +686,14 @@ function localizeMethodSummary(name: string, t: TFunction): string {
   return name;
 }
 
+/** What this row's sign-in offers. Method names are the fallback for rows whose
+ * one method already says it; rows that hold two backends ship their own copy. */
+function providerSubtitle(provider: Provider, t: TFunction): string {
+  const methods = provider.methods.map((method) => localizeMethodSummary(method.name, t));
+  const key = providerSubtitleKey(provider.id);
+  return key === undefined ? methods.join(' · ') : t(key, methods.join(' · '));
+}
+
 function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
   const state = useHarness();
   const { t } = useTranslation();
@@ -732,7 +741,7 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
             ? [localizeMethodSummary(credential.account, t), modelsCountText]
                 .filter(Boolean)
                 .join(' · ')
-            : provider.methods.map((method) => localizeMethodSummary(method.name, t)).join(' · ')}
+            : providerSubtitle(provider, t)}
         </div>
       </div>
 

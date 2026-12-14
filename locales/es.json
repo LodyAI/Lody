@@ -8101,6 +8101,8 @@
   "harness.providers.groupLocalHint": "Modelos ejecutados en el dispositivo vinculado.",
   "harness.providers.groupCustom": "Endpoints personalizados",
   "harness.providers.groupCustomHint": "Cualquier URL base compatible con OpenAI o Anthropic.",
+  "harness.providers.subtitle.openai": "Clave o suscripción, backend de OpenAI. Muestra todos los modelos de OpenAI; usa esta fila si tienes clave o necesitas modelos que no son Codex.",
+  "harness.providers.subtitle.openaiCodex": "Solo suscripción, backend de Codex.",
   "harness.mirror.ageJustNow": "justo ahora",
   "harness.mirror.ageMinutes": "hace {{count}} min",
   "harness.mirror.ageHours": "hace {{count}} h",

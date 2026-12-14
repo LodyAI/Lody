@@ -8101,6 +8101,8 @@
   "harness.providers.groupLocalHint": "페어링된 기기에서 직접 실행되는 모델입니다.",
   "harness.providers.groupCustom": "사용자 지정 엔드포인트",
   "harness.providers.groupCustomHint": "OpenAI 또는 Anthropic 호환 베이스 URL을 지원합니다.",
+  "harness.providers.subtitle.openai": "키 또는 구독, OpenAI 백엔드. 모든 OpenAI 모델을 표시하며, 키를 쓰거나 Codex 외 모델이 필요할 때 이 행을 사용하세요.",
+  "harness.providers.subtitle.openaiCodex": "구독 전용, Codex 백엔드.",
   "harness.mirror.ageJustNow": "방금 전",
   "harness.mirror.ageMinutes": "{{count}}분 전",
   "harness.mirror.ageHours": "{{count}}시간 전",

@@ -8241,6 +8241,8 @@
   "harness.providers.groupLocalHint": "Модели, работающие локально на подключённом устройстве.",
   "harness.providers.groupCustom": "Пользовательские шлюзы",
   "harness.providers.groupCustomHint": "Любой базовый URL, совместимый с OpenAI или Anthropic.",
+  "harness.providers.subtitle.openai": "Ключ или подписка, бэкенд OpenAI. Показывает все модели OpenAI; эта строка — для ключа или моделей не из Codex.",
+  "harness.providers.subtitle.openaiCodex": "Только подписка, бэкенд Codex.",
   "harness.mirror.ageJustNow": "только что",
   "harness.mirror.ageMinutes": "{{count}} мин назад",
   "harness.mirror.ageHours": "{{count}} ч назад",

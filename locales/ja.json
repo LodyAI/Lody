@@ -8101,6 +8101,8 @@
   "harness.providers.groupLocalHint": "ペアリング済みデバイス上のローカルモデル。",
   "harness.providers.groupCustom": "カスタムエンドポイント",
   "harness.providers.groupCustomHint": "OpenAI または Anthropic 互換の任意のベース URL。",
+  "harness.providers.subtitle.openai": "キーまたはサブスクリプション、OpenAI バックエンド。すべての OpenAI モデルを表示します。キーを使う場合や Codex 以外のモデルが必要な場合はこちら。",
+  "harness.providers.subtitle.openaiCodex": "サブスクリプションのみ、Codex バックエンド。",
   "harness.mirror.ageJustNow": "たった今",
   "harness.mirror.ageMinutes": "{{count}} 分前",
   "harness.mirror.ageHours": "{{count}} 時間前",
