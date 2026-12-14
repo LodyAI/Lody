@@ -2,13 +2,28 @@ use crate::DaemonRuntime;
 use crate::loro_workdir::ts_local_repo_keys;
 use crate::project_ops;
 use lody_app::{
-    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabListDirOk, CodeCollabOpenTextOk,
-    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
-    LocalProjectId, PortResult, SessionId, VerifiedPrincipal, WorkspaceId,
+    CodeCollabCallContext, CodeCollabCheckPathsOk, CodeCollabCheckPathsRequest,
+    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk,
+    CodeCollabInitDirectoryRequest, CodeCollabListDirOk, CodeCollabOpenDiffManifestRequest,
+    CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk, CodeCollabReadBlobOk,
+    CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest, CodeCollabRefreshTextResponse,
+    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSaveTextRequest,
+    CodeCollabSaveTextResponse, CodeCollabSearchFilesOk, LocalProjectId, PortResult, SessionId,
+    VerifiedPrincipal, WorkspaceId,
 };
-use lody_ports::SessionRunStatus;
+use lody_ports::{CodeCollabAllChangesScope, CodeCollabFilesPort, SessionRunStatus};
 use serde_json::Value;
 use std::path::PathBuf;
+
+mod diff;
+
+/// An authorized session file root.
+struct ResolvedCodeCollabSession {
+    owner_session_id: String,
+    root: PathBuf,
+    /// `Branch` for worktree and repository sessions, `Uncommitted` otherwise.
+    default_scope: CodeCollabAllChangesScope,
+}
 
 pub(crate) struct RuntimeCodeCollabRpc {
     runtime: DaemonRuntime,
@@ -27,6 +42,25 @@ impl RuntimeCodeCollabRpc {
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
     ) -> PortResult<CodeCollabRpcResult<(String, PathBuf)>> {
+        Ok(self
+            .resolve_session(
+                caller,
+                workspace_id,
+                session_id,
+                owner_session_id_hint,
+                root_id,
+            )?
+            .map(|r| (r.owner_session_id, r.root)))
+    }
+
+    fn resolve_session(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        owner_session_id_hint: Option<&str>,
+        root_id: Option<&str>,
+    ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
         if let Err(err) = authorize_caller(caller, workspace_id) {
             return Ok(Err(err));
         }
@@ -100,9 +134,83 @@ impl RuntimeCodeCollabRpc {
             )));
         }
 
+        let default_scope = if owner_meta.use_worktree
+            || owner_meta.is_worktree
+            || owner_meta.repo_full_name.is_some()
+        {
+            CodeCollabAllChangesScope::Branch
+        } else {
+            CodeCollabAllChangesScope::Uncommitted
+        };
         match self.resolve_owner_workspace_root(workspace_id, &owner_session_id, &owner_meta)? {
-            Ok(root) => Ok(Ok((owner_session_id, root))),
+            Ok(root) => Ok(Ok(ResolvedCodeCollabSession {
+                owner_session_id,
+                root,
+                default_scope,
+            })),
             Err(err) => Ok(Err(err)),
+        }
+    }
+
+    fn files(&self) -> CodeCollabRpcResult<&dyn CodeCollabFilesPort> {
+        self.runtime
+            .deps
+            .worktree
+            .code_collab_files()
+            .ok_or_else(|| {
+                CodeCollabRpcError::new(
+                    CodeCollabErrorCode::WorkspaceRootUnavailable,
+                    "Code Collab file operations are unavailable.",
+                )
+            })
+    }
+
+    /// Resolves the session root and runs `op` against the filesystem port.
+    fn with_session_files<T>(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        session_id: &str,
+        root_id: Option<&str>,
+        op: impl FnOnce(
+            &dyn CodeCollabFilesPort,
+            &ResolvedCodeCollabSession,
+            &SessionId,
+        ) -> PortResult<CodeCollabRpcResult<T>>,
+    ) -> PortResult<CodeCollabRpcResult<T>> {
+        let sid = SessionId(session_id.trim().to_string());
+        let resolved = match self.resolve_session(
+            ctx.caller,
+            ctx.workspace_id,
+            &sid,
+            ctx.owner_session_id_hint,
+            root_id,
+        )? {
+            Ok(resolved) => resolved,
+            Err(err) => return Ok(Err(err)),
+        };
+        let files = match self.files() {
+            Ok(files) => files,
+            Err(err) => return Ok(Err(err)),
+        };
+        op(files, &resolved, &sid)
+    }
+
+    fn diff_context<'a>(
+        &'a self,
+        files: &'a dyn CodeCollabFilesPort,
+        ctx: CodeCollabCallContext<'a>,
+        resolved: &'a ResolvedCodeCollabSession,
+        session_id: &'a SessionId,
+    ) -> diff::DiffContext<'a> {
+        diff::DiffContext {
+            files,
+            diff_store: self.runtime.deps.diff_store.as_ref(),
+            workspace_id: ctx.workspace_id,
+            session_id,
+            owner_session_id: &resolved.owner_session_id,
+            root: &resolved.root,
+            default_scope: resolved.default_scope,
+            now_ms: self.runtime.deps.clock.now_epoch_ms().as_i64(),
         }
     }
 
@@ -397,6 +505,95 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             .deps
             .worktree
             .code_collab_open_text(&root, path))
+    }
+
+    fn refresh_text(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabRefreshTextRequest,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabRefreshTextResponse>> {
+        self.with_session_files(
+            ctx,
+            &req.session_id,
+            req.root_id.as_deref(),
+            |files, r, _| Ok(files.refresh_text(&r.root, &req.path, &req.digest)),
+        )
+    }
+
+    fn save_text(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabSaveTextRequest,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabSaveTextResponse>> {
+        self.with_session_files(
+            ctx,
+            &req.session_id,
+            req.root_id.as_deref(),
+            |files, r, _| {
+                Ok(files.save_text(
+                    &r.root,
+                    &req.path,
+                    &req.base_digest,
+                    &req.text,
+                    req.format.as_ref(),
+                ))
+            },
+        )
+    }
+
+    fn init_directory(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabInitDirectoryRequest,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabInitDirectoryOk>> {
+        self.with_session_files(
+            ctx,
+            &req.session_id,
+            req.root_id.as_deref(),
+            |files, r, _| Ok(files.init_directory(&r.root, &req.path)),
+        )
+    }
+
+    fn check_paths(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabCheckPathsRequest,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabCheckPathsOk>> {
+        self.with_session_files(
+            ctx,
+            &req.session_id,
+            req.root_id.as_deref(),
+            |files, r, _| Ok(files.check_paths(&r.root, &req.paths)),
+        )
+    }
+
+    fn open_diff_manifest(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabOpenDiffManifestRequest,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabOpenDiffManifestResponse>> {
+        self.with_session_files(
+            ctx,
+            &req.session_id,
+            req.root_id.as_deref(),
+            |files, r, sid| {
+                self.diff_context(files, ctx, r, sid)
+                    .open_diff_manifest(req)
+            },
+        )
+    }
+
+    fn read_blob(
+        &self,
+        ctx: CodeCollabCallContext<'_>,
+        req: &CodeCollabReadBlobRequest,
+    ) -> PortResult<CodeCollabRpcResult<CodeCollabReadBlobOk>> {
+        self.with_session_files(
+            ctx,
+            &req.session_id,
+            req.root_id.as_deref(),
+            |files, r, sid| Ok(self.diff_context(files, ctx, r, sid).read_blob(req)),
+        )
     }
 }
 

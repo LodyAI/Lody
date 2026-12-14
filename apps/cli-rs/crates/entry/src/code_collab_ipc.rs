@@ -2,8 +2,10 @@ use crate::error_map;
 use crate::ipc::ServerState;
 use crate::machine_rpc_ipc::{rpc_err_200, rpc_ok, validate_strict_outer_envelope};
 use lody_app::{
-    CodeCollabRpcPort, PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal,
-    WorkspaceId,
+    CODE_COLLAB_MAX_CHECK_PATHS, CodeCollabCallContext, CodeCollabCheckPathsRequest,
+    CodeCollabInitDirectoryRequest, CodeCollabOpenDiffManifestRequest, CodeCollabReadBlobRequest,
+    CodeCollabRefreshTextRequest, CodeCollabRpcPort, CodeCollabSaveTextRequest, PortError,
+    PortErrorKind, PortResult, SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,8 @@ const MAX_SEARCH_LIMIT: usize = 200;
 const MAX_LIST_DIR_PATH_LEN: usize = 4096;
 const MAX_LIST_DIR_LIMIT: usize = 5000;
 const MAX_CURSOR_LEN: usize = 64;
+const MAX_MANIFEST_CURSOR_LEN: usize = 256;
+const MAX_CHECK_PATH_LEN: usize = 4096;
 
 fn invalid_input(msg: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, msg)
@@ -123,6 +127,49 @@ fn validate_max_chars(value: &str, key: &str, max: usize) -> PortResult<()> {
     Ok(())
 }
 
+fn is_lower_hex(raw: &str, lens: &[usize]) -> bool {
+    lens.contains(&raw.len()) && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_file_digest(digest: &str, key: &str) -> PortResult<()> {
+    if digest
+        .strip_prefix("sha256:")
+        .is_some_and(|h| is_lower_hex(h, &[64]))
+    {
+        Ok(())
+    } else {
+        Err(invalid_input(format!(
+            "params.{key} must be a sha256 digest"
+        )))
+    }
+}
+
+/// Mirrors `CodeCollabDiffBlobKeySchema`: `git:<40|64 hex>` or `sha256:<64 hex>`.
+fn validate_blob_key(key: &str) -> PortResult<()> {
+    let ok = match key.strip_prefix("git:") {
+        Some(oid) => is_lower_hex(oid, &[40, 64]),
+        None => key
+            .strip_prefix("sha256:")
+            .is_some_and(|h| is_lower_hex(h, &[64])),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid_input("params.key is not a diff blob key"))
+    }
+}
+
+fn require_non_empty(value: &str, key: &str) -> PortResult<()> {
+    if value.is_empty() {
+        return Err(invalid_input(format!("params.{key} must not be empty")));
+    }
+    Ok(())
+}
+
+fn validate_optional_non_empty(value: Option<&str>, key: &str) -> PortResult<()> {
+    value.map_or(Ok(()), |v| require_non_empty(v, key))
+}
+
 async fn run_blocking_rpc<T, F>(rpc: Arc<dyn CodeCollabRpcPort>, op: F) -> axum::response::Response
 where
     T: Serialize + Send + 'static,
@@ -159,6 +206,18 @@ pub(crate) async fn handle_code_collab_machine_rpc(
     match dispatch_code_collab(rpc, caller, workspace_id, owner_session_id, method, params) {
         Ok(fut) => fut.await,
         Err(err) => error_map::http_json_error(&err),
+    }
+}
+
+fn ctx<'a>(
+    caller: &'a VerifiedPrincipal,
+    workspace_id: &'a WorkspaceId,
+    owner_session_id_hint: Option<&'a str>,
+) -> CodeCollabCallContext<'a> {
+    CodeCollabCallContext {
+        caller,
+        workspace_id,
+        owner_session_id_hint,
     }
 }
 
@@ -249,6 +308,86 @@ fn dispatch_code_collab(
                     p.root_id.as_deref(),
                     &p.path,
                 )
+            }))
+        }
+        "code-collab/refresh-text" => {
+            let p: CodeCollabRefreshTextRequest = parse_params(params)?;
+            session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            require_non_empty(&p.path, "path")?;
+            validate_file_digest(&p.digest, "digest")?;
+            Box::pin(run_blocking_rpc(rpc, move |port| {
+                port.refresh_text(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
+            }))
+        }
+        "code-collab/save-text" => {
+            let p: CodeCollabSaveTextRequest = parse_params(params)?;
+            session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            require_non_empty(&p.path, "path")?;
+            require_non_empty(p.requested_by_user_id.trim(), "requestedByUserId")?;
+            validate_file_digest(&p.base_digest, "baseDigest")?;
+            Box::pin(run_blocking_rpc(rpc, move |port| {
+                port.save_text(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
+            }))
+        }
+        "code-collab/init-directory" => {
+            let p: CodeCollabInitDirectoryRequest = parse_params(params)?;
+            session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            require_non_empty(&p.path, "path")?;
+            Box::pin(run_blocking_rpc(rpc, move |port| {
+                port.init_directory(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
+            }))
+        }
+        "code-collab/check-paths" => {
+            let p: CodeCollabCheckPathsRequest = parse_params(params)?;
+            session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            if p.paths.is_empty() || p.paths.len() > CODE_COLLAB_MAX_CHECK_PATHS {
+                return Err(invalid_input(format!(
+                    "params.paths must contain between 1 and {CODE_COLLAB_MAX_CHECK_PATHS} entries"
+                )));
+            }
+            for path in &p.paths {
+                require_non_empty(path, "paths[]")?;
+                validate_max_chars(path, "paths[]", MAX_CHECK_PATH_LEN)?;
+            }
+            Box::pin(run_blocking_rpc(rpc, move |port| {
+                port.check_paths(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
+            }))
+        }
+        "code-collab/open-diff-manifest" => {
+            let p: CodeCollabOpenDiffManifestRequest = parse_params(params)?;
+            session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            validate_optional_non_empty(p.path.as_deref(), "path")?;
+            validate_optional_non_empty(p.turn_id.as_deref(), "turnId")?;
+            validate_optional_non_empty(p.focus_path.as_deref(), "focusPath")?;
+            validate_optional_non_empty(p.cursor.as_deref(), "cursor")?;
+            if let Some(cursor) = &p.cursor {
+                validate_max_chars(cursor, "cursor", MAX_MANIFEST_CURSOR_LEN)?;
+            }
+            if p.limit == Some(0) {
+                return Err(invalid_input("params.limit must be positive"));
+            }
+            Box::pin(run_blocking_rpc(rpc, move |port| {
+                port.open_diff_manifest(
+                    ctx(&caller, &workspace_id, owner_session_id.as_deref()),
+                    &p,
+                )
+            }))
+        }
+        "code-collab/read-blob" => {
+            let p: CodeCollabReadBlobRequest = parse_params(params)?;
+            session_id(&p.session_id)?;
+            validate_root_id(p.root_id.as_deref())?;
+            validate_blob_key(&p.key)?;
+            if p.length == 0 {
+                return Err(invalid_input("params.length must be positive"));
+            }
+            Box::pin(run_blocking_rpc(rpc, move |port| {
+                port.read_blob(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
             }))
         }
         _ => {

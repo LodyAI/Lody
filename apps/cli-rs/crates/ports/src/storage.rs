@@ -386,7 +386,30 @@ pub struct TurnDiffSummary {
     pub files: Vec<DiffFileEntry>,
 }
 
+/// One file's stored old/new texts for a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnFileTexts {
+    Ready {
+        old_text: Option<String>,
+        new_text: Option<String>,
+    },
+    TooLarge,
+    Unavailable,
+}
+
 pub trait DiffStorePort: Send + Sync {
+    /// Reads the stored texts of `path` in a turn; `Unavailable` when not recorded.
+    fn read_turn_file_texts(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _turn_id: &TurnId,
+        _path: &str,
+        _now_ms: i64,
+        _max_raw_bytes: usize,
+    ) -> PortResult<TurnFileTexts> {
+        Ok(TurnFileTexts::Unavailable)
+    }
     fn capture_turn_snapshot(
         &self,
         workspace_id: &WorkspaceId,

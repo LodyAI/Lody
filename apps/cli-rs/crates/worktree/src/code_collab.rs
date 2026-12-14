@@ -21,11 +21,16 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 
+mod files;
+pub use files::LocalCodeCollabFiles;
+
 pub const CODE_COLLAB_MAX_SUPPORTED_FILES: usize = 100_000;
 pub const CODE_COLLAB_DEFAULT_SEARCH_LIMIT: usize = 100;
 pub const CODE_COLLAB_MAX_SEARCH_LIMIT: usize = 200;
 pub const CODE_COLLAB_DEFAULT_LIST_DIR_LIMIT: usize = 1_000;
 pub const CODE_COLLAB_MAX_LIST_DIR_LIMIT: usize = 5_000;
+/// Serialized byte ceiling of one `list-dir` page; wide directories continue via `nextCursor`.
+pub const CODE_COLLAB_LIST_DIR_PAGE_BYTES: usize = 256 * 1024;
 pub const CODE_COLLAB_PLAIN_TEXT_BYTES: usize = 64 * 1024;
 pub const CODE_COLLAB_MAX_COMPRESSED_BYTES: usize = 1024 * 1024;
 pub const CODE_COLLAB_MAX_RAW_TEXT_BYTES: usize = 10 * 1024 * 1024;
@@ -406,9 +411,14 @@ pub fn code_collab_list_dir(
     });
 
     let clamped_offset = offset.min(visible.len());
-    let end = clamped_offset
+    let limit_end = clamped_offset
         .saturating_add(bounded_limit)
         .min(visible.len());
+    let end = clamped_offset
+        + byte_budgeted_entry_count(
+            &visible[clamped_offset..limit_end],
+            CODE_COLLAB_LIST_DIR_PAGE_BYTES.saturating_sub(normalized_rel.len() + 128),
+        );
     let truncated = end < visible.len();
     let next_cursor = truncated.then(|| end.to_string());
     let page = visible[clamped_offset..end].to_vec();
@@ -420,6 +430,20 @@ pub fn code_collab_list_dir(
         truncated,
         next_cursor,
     })
+}
+
+/// Number of leading entries whose serialized JSON fits `budget`; always at least one so
+/// a page makes progress.
+fn byte_budgeted_entry_count(entries: &[CodeCollabListDirEntry], budget: usize) -> usize {
+    let mut used = 0usize;
+    for (idx, entry) in entries.iter().enumerate() {
+        let entry_bytes = serde_json::to_string(entry).map_or(usize::MAX, |s| s.len() + 1);
+        used = used.saturating_add(entry_bytes);
+        if used > budget && idx > 0 {
+            return idx;
+        }
+    }
+    entries.len()
 }
 
 fn normalize_lexical_absolute_str(raw: &str) -> Option<String> {
@@ -630,6 +654,58 @@ fn detect_eol(text: &str) -> &'static str {
     }
 }
 
+fn sha256_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+fn detect_text_format(bytes: &[u8], text: &str) -> CodeCollabTextFormat {
+    CodeCollabTextFormat {
+        encoding: "utf8".to_string(),
+        bom: Some(bytes.starts_with(&[0xEF, 0xBB, 0xBF])),
+        eol: Some(detect_eol(text).to_string()),
+    }
+}
+
+fn gzip_bytes(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
+
+/// Encodes UTF-8 text as `plain` up to 64 KiB and `gzip-base64` above it.
+fn encode_text_payload(
+    bytes: &[u8],
+    text: &str,
+    path_label: &str,
+) -> CodeCollabRpcResult<CodeCollabEncodedTextPayload> {
+    if bytes.len() <= CODE_COLLAB_PLAIN_TEXT_BYTES {
+        return Ok(CodeCollabEncodedTextPayload::Plain {
+            text: text.to_string(),
+            raw_bytes: bytes.len(),
+        });
+    }
+    let compressed = gzip_bytes(bytes).map_err(|err| {
+        CodeCollabRpcError::with_path(
+            CodeCollabErrorCode::TransientIo,
+            format!("Failed to compress file content: {err}"),
+            path_label,
+        )
+        .with_retryable(true)
+    })?;
+    if compressed.len() > CODE_COLLAB_MAX_COMPRESSED_BYTES {
+        return Err(CodeCollabRpcError::with_path(
+            CodeCollabErrorCode::TooLarge,
+            format!("Compressed text payload exceeds {CODE_COLLAB_MAX_COMPRESSED_BYTES} bytes."),
+            path_label,
+        ));
+    }
+    Ok(CodeCollabEncodedTextPayload::GzipBase64 {
+        data: BASE64_STANDARD.encode(&compressed),
+        raw_bytes: bytes.len(),
+        compressed_bytes: compressed.len(),
+    })
+}
+
 pub fn code_collab_open_text(
     root: &Path,
     requested_path: &str,
@@ -699,53 +775,9 @@ pub fn code_collab_open_text(
         )
     })?;
 
-    let digest = format!("sha256:{}", hex::encode(Sha256::digest(&bytes)));
-    let bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-    let eol = detect_eol(text_str).to_string();
-    let format = CodeCollabTextFormat {
-        encoding: "utf8".to_string(),
-        bom: Some(bom),
-        eol: Some(eol),
-    };
-
-    let payload = if bytes.len() <= CODE_COLLAB_PLAIN_TEXT_BYTES {
-        CodeCollabEncodedTextPayload::Plain {
-            text: text_str.to_string(),
-            raw_bytes: bytes.len(),
-        }
-    } else {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&bytes).map_err(|err| {
-            CodeCollabRpcError::with_path(
-                CodeCollabErrorCode::TransientIo,
-                format!("Failed to compress file content: {err}"),
-                &workspace_path,
-            )
-            .with_retryable(true)
-        })?;
-        let compressed = encoder.finish().map_err(|err| {
-            CodeCollabRpcError::with_path(
-                CodeCollabErrorCode::TransientIo,
-                format!("Failed to finish gzip compression: {err}"),
-                &workspace_path,
-            )
-            .with_retryable(true)
-        })?;
-        if compressed.len() > CODE_COLLAB_MAX_COMPRESSED_BYTES {
-            return Err(CodeCollabRpcError::with_path(
-                CodeCollabErrorCode::TooLarge,
-                format!(
-                    "Compressed text payload exceeds {CODE_COLLAB_MAX_COMPRESSED_BYTES} bytes."
-                ),
-                &workspace_path,
-            ));
-        }
-        CodeCollabEncodedTextPayload::GzipBase64 {
-            data: BASE64_STANDARD.encode(&compressed),
-            raw_bytes: bytes.len(),
-            compressed_bytes: compressed.len(),
-        }
-    };
+    let digest = sha256_digest(&bytes);
+    let format = detect_text_format(&bytes, text_str);
+    let payload = encode_text_payload(&bytes, text_str, &workspace_path)?;
 
     Ok(CodeCollabOpenTextOk {
         status: "ok".to_string(),

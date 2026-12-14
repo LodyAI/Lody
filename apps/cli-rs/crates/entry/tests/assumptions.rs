@@ -221,6 +221,8 @@ fn live_daemon_enforces_mcp_http_guards_serves_mcp_tools_and_caps_terminal_socke
         probe_json["protocolCapabilities"]["localProjectFileSearch"],
         true
     );
+    // Electron switches Review/All Changes to manifest + blob reads on this flag.
+    assert_eq!(probe_json["protocolCapabilities"]["codeCollabDiffBlobs"], 1);
 
     let (git_status_code, git_status_body) = send_unix_http(
         Path::new(&meta.control_socket_path),
@@ -2661,6 +2663,102 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
     assert_eq!(
         open_json["result"]["text"]["text"],
         "export function greet() {\n  return 'hello';\n}\n"
+    );
+
+    // 1b. Modern write and content-addressed diff methods route through /machine-rpc.
+    let hello_digest = open_json["result"]["digest"].as_str().unwrap().to_string();
+    let (save_code, save_body) = post_rpc(
+        token,
+        "code-collab/save-text",
+        fixed_machine_id,
+        json!({
+            "sessionId": sid,
+            "requestedByUserId": "local:user",
+            "path": "src/hello.ts",
+            "baseDigest": hello_digest,
+            "text": { "encoding": "plain", "text": "export const greet = 1;\n", "rawBytes": 24 }
+        }),
+    );
+    assert_eq!(save_code, 200, "{save_body}");
+    let save_json: Value = serde_json::from_str(&save_body).unwrap();
+    assert_eq!(save_json["result"]["status"], "ok", "{save_json}");
+    assert_eq!(
+        fs::read_to_string(project_dir.join("src/hello.ts")).unwrap(),
+        "export const greet = 1;\n"
+    );
+    let (refresh_code, refresh_body) = post_rpc(
+        token,
+        "code-collab/refresh-text",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts", "digest": hello_digest }),
+    );
+    assert_eq!(refresh_code, 200, "{refresh_body}");
+    let refresh_json: Value = serde_json::from_str(&refresh_body).unwrap();
+    assert_eq!(
+        refresh_json["result"]["status"], "updated",
+        "{refresh_json}"
+    );
+    assert_eq!(
+        refresh_json["result"]["digest"],
+        save_json["result"]["digest"]
+    );
+
+    let (manifest_code, manifest_body) = post_rpc(
+        token,
+        "code-collab/open-diff-manifest",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(manifest_code, 200, "{manifest_body}");
+    let manifest_json: Value = serde_json::from_str(&manifest_body).unwrap();
+    assert_eq!(manifest_json["result"]["status"], "ok", "{manifest_json}");
+    assert_eq!(manifest_json["result"]["nextCursor"], Value::Null);
+    let entry = &manifest_json["result"]["entries"][0];
+    assert_eq!(entry["status"], "ok", "{manifest_json}");
+    let head_key = entry["head"]["key"].as_str().unwrap();
+    let (blob_code, blob_body) = post_rpc(
+        token,
+        "code-collab/read-blob",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "key": head_key, "offset": 0, "length": 1024 }),
+    );
+    assert_eq!(blob_code, 200, "{blob_body}");
+    let blob_json: Value = serde_json::from_str(&blob_body).unwrap();
+    assert_eq!(
+        blob_json["result"]["encoding"], "gzip-base64",
+        "{blob_json}"
+    );
+    assert_eq!(blob_json["result"]["totalBytes"], 24);
+
+    let (check_code, check_body) = post_rpc(
+        token,
+        "code-collab/check-paths",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "paths": ["src/hello.ts", "src", "nope"] }),
+    );
+    assert_eq!(check_code, 200, "{check_body}");
+    let check_json: Value = serde_json::from_str(&check_body).unwrap();
+    assert_eq!(check_json["result"]["existing"], json!(["src/hello.ts"]));
+    assert_eq!(check_json["result"]["directories"], json!(["src"]));
+    let too_many: Vec<String> = (0..129).map(|i| format!("p{i}")).collect();
+    let (bounded_code, _) = post_rpc(
+        token,
+        "code-collab/check-paths",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "paths": too_many }),
+    );
+    assert_eq!(bounded_code, 400);
+
+    let (init_code, init_body) = post_rpc(
+        token,
+        "code-collab/init-directory",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src" }),
+    );
+    assert_eq!(init_code, 200, "{init_body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&init_body).unwrap()["result"]["status"],
+        "ok"
     );
 
     // 2. HTTP / schema guards (401, 403, 400).
