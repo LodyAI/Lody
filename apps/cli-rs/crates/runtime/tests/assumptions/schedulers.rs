@@ -2932,16 +2932,13 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
     std::fs::remove_file(e2ee_ws_dir.join("binding.json")).unwrap();
     std::fs::write(e2ee_ws_dir.join("removed.json"), r#"{"reason":"revoked"}"#).unwrap();
     runtime.notify_data_plane_room_changed(&ws_plain, &DataPlaneRoom::Meta);
-    for _ in 0..200 {
-        if list_mounted().is_empty() {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !list_mounted().is_empty() {
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        list_mounted().is_empty(),
-        "removed/wiped cloud workspaces must detach"
-    );
+    })
+    .await
+    .expect("removed/wiped cloud workspaces must detach");
 
     // Standalone remote_sync_runner (no remote_sync_handle) also detaches on auth revocation.
     let runtime_revoked =
@@ -2963,30 +2960,22 @@ async fn cloud_workspace_mounts_on_room_change_preserves_e2ee_and_detaches_on_re
         None
     );
     assert!(sync_state.lock().revoked);
-    for _ in 0..200 {
-        let AppResponse::AttachedWorkspacesListed { workspaces } = runtime_revoked
-            .query(&caller, AppQuery::ListAttachedWorkspaces)
-            .unwrap()
-        else {
-            panic!("expected AttachedWorkspacesListed");
-        };
-        if workspaces.is_empty() {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let AppResponse::AttachedWorkspacesListed { workspaces } = runtime_revoked
+                .query(&caller, AppQuery::ListAttachedWorkspaces)
+                .unwrap()
+            else {
+                panic!("expected AttachedWorkspacesListed");
+            };
+            if workspaces.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
-    let AppResponse::AttachedWorkspacesListed {
-        workspaces: after_revoke,
-    } = runtime_revoked
-        .query(&caller, AppQuery::ListAttachedWorkspaces)
-        .unwrap()
-    else {
-        panic!("expected AttachedWorkspacesListed");
-    };
-    assert!(
-        after_revoke.is_empty(),
-        "auth-revoked cloud workspace must detach"
-    );
+    })
+    .await
+    .expect("auth-revoked cloud workspace must detach");
 
     runtime_local.shutdown().await;
     runtime.shutdown().await;

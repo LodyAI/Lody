@@ -264,6 +264,9 @@ impl AcpLauncherPort for RecordingAcpLauncher {
         spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        if let Some(title_session) = maybe_launch_test_title_session(spec, &sink) {
+            return Ok(title_session);
+        }
         self.state
             .mcp_mounts
             .lock()

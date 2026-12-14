@@ -645,6 +645,9 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
             spec: &AcpSpawnSpec,
             sink: Arc<dyn AcpEventSink>,
         ) -> PortResult<Box<dyn AcpSessionPort>> {
+            if let Some(title_session) = maybe_launch_test_title_session(spec, &sink) {
+                return Ok(title_session);
+            }
             if self.state.fail_next_launch.swap(false, Ordering::SeqCst) {
                 return Err(PortError::new(
                     lody_ports::PortErrorKind::Unavailable,
@@ -2440,6 +2443,7 @@ mod wave_b_controls {
 
     struct WaveBAcpSession {
         acp_session_id: String,
+        acknowledged_steer: bool,
         state: Arc<WaveBAcpState>,
         sink: Arc<dyn AcpEventSink>,
     }
@@ -2447,6 +2451,29 @@ mod wave_b_controls {
     impl AcpSessionPort for WaveBAcpSession {
         fn acp_session_id(&self) -> &str {
             &self.acp_session_id
+        }
+        fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
+            Some(lody_ports::AcpObservedSessionCapabilities {
+                modes: vec![AcpModeSummary {
+                    id: "default".to_string(),
+                    name: "Default".to_string(),
+                    description: None,
+                }],
+                models: vec![AcpModelSummary {
+                    model_id: "model-x".to_string(),
+                    name: "Model X".to_string(),
+                    description: None,
+                }],
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: true,
+                acknowledged_steer: self.acknowledged_steer,
+                session_title: true,
+                goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                source_version: "custom-live-1.0".to_string(),
+                auth_methods: Vec::new(),
+            })
         }
         fn send_prompt(&self, prompt: &str) -> PortResult<()> {
             self.state
@@ -2483,7 +2510,10 @@ mod wave_b_controls {
         }
     }
 
-    struct WaveBAcpLauncher(Arc<WaveBAcpState>);
+    struct WaveBAcpLauncher {
+        state: Arc<WaveBAcpState>,
+        acknowledged_steer: bool,
+    }
     impl AcpLauncherPort for WaveBAcpLauncher {
         fn max_concurrent_starts(&self) -> usize {
             4
@@ -2493,21 +2523,25 @@ mod wave_b_controls {
             spec: &AcpSpawnSpec,
             sink: Arc<dyn AcpEventSink>,
         ) -> PortResult<Box<dyn AcpSessionPort>> {
-            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(title_session) = maybe_launch_test_title_session(spec, &sink) {
+                return Ok(title_session);
+            }
+            let seq = self.state.seq.fetch_add(1, Ordering::SeqCst) + 1;
             let acp_sid = format!("acp-wave-b-{seq}");
-            self.0.launches.lock().expect("launches").push((
+            self.state.launches.lock().expect("launches").push((
                 acp_sid.clone(),
                 spec.command.clone(),
                 spec.resume_session_id.clone(),
             ));
-            self.0
+            self.state
                 .sinks_by_id
                 .lock()
                 .expect("sinks")
                 .insert(acp_sid.clone(), Arc::clone(&sink));
             Ok(Box::new(WaveBAcpSession {
                 acp_session_id: acp_sid,
-                state: Arc::clone(&self.0),
+                acknowledged_steer: self.acknowledged_steer,
+                state: Arc::clone(&self.state),
                 sink,
             }))
         }
@@ -2719,7 +2753,10 @@ mod wave_b_controls {
                     state: Arc::clone(&acp_state),
                     acknowledged_steer,
                 }),
-                acp: Arc::new(WaveBAcpLauncher(Arc::clone(&acp_state))),
+                acp: Arc::new(WaveBAcpLauncher {
+                    state: Arc::clone(&acp_state),
+                    acknowledged_steer,
+                }),
                 pty: Arc::new(lody_ports::UnavailablePtyPort),
                 worktree: Arc::new(RecordingWorktree::default()),
                 backend: None,
@@ -2815,12 +2852,18 @@ mod wave_b_controls {
         assert_eq!(cached["cacheVersion"], json!(14));
         assert_eq!(cached["provenance"], json!("runtime"));
         assert_eq!(cached["sessionFork"], json!(true));
+        assert_eq!(cached["sessionForkWorktree"], json!(true));
         assert_eq!(cached["sessionTitle"], json!(true));
         assert_eq!(cached["goalActions"], json!(["approve", "reject"]));
         assert_eq!(cached["modes"][0]["id"], json!("default"));
         assert_eq!(cached["models"][0]["modelId"], json!("model-x"));
-        assert!(cached["fetchedAt"].as_u64().is_some_and(|v| v > 0));
-        assert_eq!(acp_state.probe_count.load(Ordering::SeqCst), 1);
+        let first_fetched_at = cached["fetchedAt"].as_u64().expect("fetchedAt > 0");
+        assert!(first_fetched_at > 0);
+        assert_eq!(
+            acp_state.probe_count.load(Ordering::SeqCst),
+            0,
+            "session startup must populate live capabilities from the opened session without spawning a duplicate probe process"
+        );
 
         finish_prompt(&acp_state, &acp_sid_1, "done 1");
         wait_for_settled(&hub, &push_sig, &ws, sid, "t1").await;
@@ -2856,8 +2899,17 @@ mod wave_b_controls {
         let (acp_sid_2, _) = wait_for_prompt_count(&acp_state, 2).await;
         assert_eq!(
             acp_state.probe_count.load(Ordering::SeqCst),
-            1,
-            "fresh v14 acpCapability cache must prevent redundant probes on subsequent starts"
+            0,
+            "subsequent starts must never spawn a duplicate probe process"
+        );
+        let cached_after = hub
+            .flock_get_value(&ws, &mf_room, &["acpCapability", "cfg-queue-unprobed"])
+            .unwrap()
+            .expect("v14 capability entry remains intact");
+        assert_eq!(
+            cached_after["fetchedAt"].as_u64(),
+            Some(first_fetched_at),
+            "fresh v14 acpCapability cache must not be overwritten on subsequent starts"
         );
         finish_prompt(&acp_state, &acp_sid_2, "done 2");
         wait_for_settled(&hub, &push_sig, &ws, sid2, "t2").await;

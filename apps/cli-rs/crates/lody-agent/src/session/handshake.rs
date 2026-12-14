@@ -534,7 +534,7 @@ pub(crate) fn open_session_with_policy(
     negotiated: &NegotiatedAcpCapabilities,
     timeout: Duration,
     allow_resume_fallback: bool,
-) -> Result<String, AcpFailure> {
+) -> Result<(String, Value), AcpFailure> {
     rpc.apply_and_run(ConnEvent::BeginOpening)
         .map_err(|e| AcpFailure::ProtocolNegotiation {
             detail: e.to_string(),
@@ -678,7 +678,7 @@ pub(crate) fn open_session_with_policy(
         detail: e.to_string(),
     })?;
 
-    Ok(sid)
+    Ok((sid, session_resp))
 }
 
 /// Reads the adapter-assigned turn id from `update._meta.lody.turnId`, matching TS
@@ -742,7 +742,7 @@ pub(crate) fn fork_session_over_channel(
     negotiated: &NegotiatedAcpCapabilities,
     fork: &AcpForkRequest,
     timeout: Duration,
-) -> Result<String, AcpFailure> {
+) -> Result<(String, Value), AcpFailure> {
     if !negotiated.session_fork {
         return Err(AcpFailure::Unsupported(AcpOp::Other(
             "session/fork".to_string(),
@@ -785,7 +785,7 @@ pub(crate) fn fork_session_over_channel(
     .map_err(|e| AcpFailure::ProtocolNegotiation {
         detail: e.to_string(),
     })?;
-    Ok(sid)
+    Ok((sid, res))
 }
 
 pub(crate) fn set_session_archived_over_channel(

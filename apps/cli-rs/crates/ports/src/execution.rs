@@ -213,6 +213,47 @@ pub struct AcpCapabilityRefreshOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpObservedSessionCapabilities {
+    pub modes: Vec<AcpModeSummary>,
+    pub models: Vec<AcpModelSummary>,
+    pub config_options: Vec<AcpConfigOptionSummary>,
+    #[serde(default)]
+    pub observed_model_config_options: BTreeMap<String, Vec<AcpConfigOptionSummary>>,
+    pub available_commands: Vec<AcpCommandSummary>,
+    pub session_fork: bool,
+    pub acknowledged_steer: bool,
+    pub session_title: bool,
+    pub goal_actions: Vec<String>,
+    pub source_version: String,
+    pub auth_methods: Vec<AcpAuthMethodSummary>,
+}
+
+impl AcpObservedSessionCapabilities {
+    pub fn into_refresh_outcome(self, cfg: &AgentConfigRecord) -> AcpCapabilityRefreshOutcome {
+        AcpCapabilityRefreshOutcome {
+            config_id: cfg.id.clone(),
+            cli_type: cfg.cli_type.clone(),
+            agent_type: cfg.agent_type.clone(),
+            success: true,
+            modes: self.modes,
+            models: self.models,
+            config_options: self.config_options,
+            observed_model_config_options: self.observed_model_config_options,
+            available_commands: self.available_commands,
+            session_fork: self.session_fork,
+            acknowledged_steer: self.acknowledged_steer,
+            session_title: self.session_title,
+            goal_actions: self.goal_actions,
+            source_version: self.source_version,
+            auth_required: false,
+            auth_methods: self.auth_methods,
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "kebab-case")]
 pub enum AcpAuthenticateAction {
@@ -579,6 +620,11 @@ pub trait AcpSessionPort: Send + Sync {
     /// Most recent adapter turn id (`_meta.lody.turnId`) observed on a `session/update`,
     /// used as the exact `forkAtTurn` boundary when the turn was not persisted as `acpTurnId`.
     fn last_adapter_turn_id(&self) -> Option<String> {
+        None
+    }
+    /// Capabilities observed directly during this session's `initialize` and open/resume/fork
+    /// handshake, allowing Machine Flock writeback without spawning a duplicate probe process.
+    fn observed_capabilities(&self) -> Option<AcpObservedSessionCapabilities> {
         None
     }
 }

@@ -193,6 +193,7 @@ pub struct DaemonRuntime {
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
+    auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     settling_timeout: Duration,
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
@@ -289,6 +290,9 @@ impl DaemonRuntime {
             workspaces,
             archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
+            auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
+                std::collections::BTreeSet::new(),
+            )),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
             cancel_drain_timeout: Duration::from_millis(

@@ -4,9 +4,10 @@ use crate::{ManagedArtifactInstaller, StdioAcpLauncher, StdioAcpSession};
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
-    AcpEventSink, AcpGoalCapability, AcpGoalControlResult, AcpLauncherPort, AcpPromptBlock,
-    AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec, AgentConfigRecord,
-    ArtifactRegistryPort, PermissionDecision, PortError, PortResult, SteerVerdict,
+    AcpEventSink, AcpGoalCapability, AcpGoalControlResult, AcpLauncherPort,
+    AcpObservedSessionCapabilities, AcpPromptBlock, AcpSessionArchiveOutcome, AcpSessionPort,
+    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, PermissionDecision, PortError,
+    PortResult, SteerVerdict,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -84,6 +85,11 @@ pub trait AgentSessionHandle: Send + Sync {
 
     /// Terminates the underlying agent process and cleans up its process group.
     fn terminate(&self) -> PortResult<()>;
+
+    /// Capabilities observed directly from this session's initial handshake.
+    fn observed_capabilities(&self) -> Option<AcpObservedSessionCapabilities> {
+        None
+    }
 }
 
 impl AgentSessionHandle for StdioAcpSession {
@@ -141,6 +147,10 @@ impl AgentSessionHandle for StdioAcpSession {
 
     fn terminate(&self) -> PortResult<()> {
         <Self as AcpSessionPort>::terminate(self)
+    }
+
+    fn observed_capabilities(&self) -> Option<AcpObservedSessionCapabilities> {
+        <Self as AcpSessionPort>::observed_capabilities(self)
     }
 }
 

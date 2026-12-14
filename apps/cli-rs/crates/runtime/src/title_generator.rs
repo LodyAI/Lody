@@ -1,21 +1,24 @@
 //! Isolated scratch ACP session title generation (first-turn automatic titles +
 //! on-demand `session/generate-title` RPC over recent conversation history).
 
-use crate::DaemonRuntime;
 use crate::acp_helpers::parse_agent_config_record;
 use crate::loro_session_runner::LoroTurnSettlement;
+use crate::task_scope::{TaskScope, TaskSpawner};
+use crate::{DaemonDependencies, DaemonRuntime};
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpSpawnSpec, AgentConfigRecord, DataPlaneRoom,
-    DataPlaneSyncPort, PortError, PortResult, SessionGenerateTitleErrorCode,
-    SessionGenerateTitleOutcome, SessionGenerateTitleRequest, WorkspaceId,
+    AcpEventSink, AcpInboundEvent, AcpSessionPort, AcpSpawnSpec, AgentConfigRecord,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError, PortResult,
+    SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome, SessionGenerateTitleRequest,
+    WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 pub const TITLE_TASK_PROMPT_MAX_CHARS: usize = 4_000;
 pub const TITLE_HISTORY_MAX_CHARS: usize = 5_000;
@@ -82,18 +85,47 @@ Requirements:
 - Output only the title.
 - No explanation, answer, Markdown, quotes, or ending punctuation.";
 
-fn in_flight_auto_titles() -> &'static Mutex<BTreeSet<(String, String)>> {
-    static SET: OnceLock<Mutex<BTreeSet<(String, String)>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(BTreeSet::new()))
+/// Cycle-free execution context for background automatic title generation.
+///
+/// Deliberately omits `DaemonRuntime`, `RoostHistoryService`, and `LoroSessionRunner` so
+/// storing it inside the runner's turn-settlement hook never creates a reference cycle.
+#[derive(Clone)]
+pub(crate) struct AutoTitleContext {
+    deps: Arc<DaemonDependencies>,
+    data_plane: Arc<dyn DataPlaneSyncPort>,
+    push_sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    root_spawner: Option<TaskSpawner>,
+    shutdown_token: CancellationToken,
+    in_flight: Arc<Mutex<BTreeSet<(String, String)>>>,
+    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+}
+
+impl AutoTitleContext {
+    pub(crate) fn from_runtime(
+        runtime: &DaemonRuntime,
+        data_plane: Arc<dyn DataPlaneSyncPort>,
+    ) -> Self {
+        let root_spawner = runtime.root_scope.lock().as_ref().map(TaskScope::spawner);
+        Self {
+            deps: Arc::clone(&runtime.deps),
+            data_plane,
+            push_sink_slot: Arc::clone(&runtime.push_sink_slot),
+            root_spawner,
+            shutdown_token: runtime.root_cancel.clone(),
+            in_flight: Arc::clone(&runtime.auto_title_in_flight),
+            owned_tokio: runtime.owned_tokio.clone(),
+        }
+    }
 }
 
 struct InFlightAutoTitleGuard {
+    in_flight: Arc<Mutex<BTreeSet<(String, String)>>>,
     key: (String, String),
 }
 
 impl Drop for InFlightAutoTitleGuard {
     fn drop(&mut self) {
-        in_flight_auto_titles().lock().remove(&self.key);
+        self.in_flight.lock().remove(&self.key);
     }
 }
 
@@ -518,8 +550,120 @@ impl AcpEventSink for TitleCollectorSink {
     }
 }
 
+struct AsyncTitleCollectorSink {
+    collected: Mutex<String>,
+    done_tx: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+}
+
+impl AsyncTitleCollectorSink {
+    fn new() -> (
+        Arc<Self>,
+        tokio::sync::oneshot::Receiver<Result<(), String>>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (
+            Arc::new(Self {
+                collected: Mutex::new(String::new()),
+                done_tx: Mutex::new(Some(tx)),
+            }),
+            rx,
+        )
+    }
+
+    fn finish(&self, outcome: Result<(), String>) {
+        if let Some(tx) = self.done_tx.lock().take() {
+            drop(tx.send(outcome));
+        }
+    }
+
+    fn take_text(&self) -> String {
+        self.collected.lock().clone()
+    }
+}
+
+impl AcpEventSink for AsyncTitleCollectorSink {
+    fn on_acp_event(&self, event: AcpInboundEvent) {
+        match event {
+            AcpInboundEvent::MessageChunk { text } => {
+                self.collected.lock().push_str(&text);
+            }
+            AcpInboundEvent::PromptFinished { .. } => {
+                self.finish(Ok(()));
+            }
+            AcpInboundEvent::PromptFailed { message, .. } => {
+                self.finish(Err(message));
+            }
+            AcpInboundEvent::ProcessExited {
+                exit_code,
+                prompt_was_in_flight,
+            } => {
+                if prompt_was_in_flight {
+                    self.finish(Err(format!(
+                        "Title agent exited while prompt was in flight (exit={exit_code:?})"
+                    )));
+                } else {
+                    self.finish(Ok(()));
+                }
+            }
+            AcpInboundEvent::ThoughtChunk { .. }
+            | AcpInboundEvent::ToolStatus { .. }
+            | AcpInboundEvent::ToolCallDetail { .. }
+            | AcpInboundEvent::PlanUpdated { .. }
+            | AcpInboundEvent::PermissionRequest { .. }
+            | AcpInboundEvent::SessionActivity { .. }
+            | AcpInboundEvent::AvailableCommandsUpdated { .. }
+            | AcpInboundEvent::ConfigOptionsUpdated { .. }
+            | AcpInboundEvent::GoalUpdated { .. }
+            | AcpInboundEvent::SessionTitleUpdated { .. } => {}
+        }
+    }
+}
+
+fn has_builtin_runtime_override_values(overrides: Option<&Value>) -> bool {
+    let Some(obj) = overrides.and_then(Value::as_object) else {
+        return false;
+    };
+    obj.values().any(|v| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        Value::Bool(b) => *b,
+        Value::Number(_) => true,
+    })
+}
+
+fn acp_owns_session_title_generation(
+    cfg: &AgentConfigRecord,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> bool {
+    if cfg.cli_type == "builtin" && cfg.agent_type == "codex" {
+        return false;
+    }
+    let advertised_session_title = if cfg.id.trim().is_empty() {
+        false
+    } else {
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{machine_id}", workspace_id.0),
+        };
+        dp.flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("sessionTitle").and_then(Value::as_bool))
+            == Some(true)
+    };
+    if advertised_session_title {
+        return true;
+    }
+    !has_builtin_runtime_override_values(cfg.runtime_overrides.as_ref())
+        && cfg.cli_type == "builtin"
+        && matches!(cfg.agent_type.as_str(), "claude" | "grok")
+}
+
 fn resolve_session_agent_config(
-    runtime: &DaemonRuntime,
+    deps: &DaemonDependencies,
     dp: &Arc<dyn DataPlaneSyncPort>,
     workspace_id: &WorkspaceId,
     meta_fields: &serde_json::Map<String, Value>,
@@ -529,10 +673,14 @@ fn resolve_session_agent_config(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Ok(Some(raw)) =
-            dp.read_agent_config(workspace_id, &runtime.deps.machine_id.0, config_id)
     {
-        return Ok(parse_agent_config_record(config_id, &raw));
+        return match dp.read_agent_config(workspace_id, &deps.machine_id.0, config_id) {
+            Ok(Some(raw)) => Ok(parse_agent_config_record(config_id, &raw)),
+            Ok(None) => Err(
+                "The session provider configuration is unavailable on this machine.".to_string(),
+            ),
+            Err(err) => Err(err.message),
+        };
     }
     let cli_type = meta_fields
         .get("cliType")
@@ -603,6 +751,12 @@ fn run_isolated_title_prompt(
     prompt_text: &str,
     timeout: Duration,
 ) -> Result<Option<String>, (SessionGenerateTitleErrorCode, String)> {
+    if runtime.root_cancel.is_cancelled() {
+        return Err((
+            SessionGenerateTitleErrorCode::InternalError,
+            "Daemon is shutting down.".to_string(),
+        ));
+    }
     let unique = runtime.deps.ids.next_uuid();
     let workdir = std::env::temp_dir().join(format!("lody-title-agent-{unique}"));
     if let Err(err) = std::fs::create_dir_all(&workdir) {
@@ -631,14 +785,33 @@ fn run_isolated_title_prompt(
         .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
 
     let (sink, done_rx) = TitleCollectorSink::new();
+    let cancel_watcher = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let sink_cancel = Arc::clone(&sink);
+        let cancel = runtime.root_cancel.clone();
+        Some(handle.spawn(async move {
+            cancel.cancelled().await;
+            sink_cancel.finish(Err("Daemon is shutting down.".to_string()));
+        }))
+    } else {
+        None
+    };
+
     let session = runtime
         .deps
         .acp
         .launch_session(&spec, sink.clone())
-        .map_err(|err| (SessionGenerateTitleErrorCode::GenerationFailed, err.message))?;
+        .map_err(|err| {
+            if let Some(w) = &cancel_watcher {
+                w.abort();
+            }
+            (SessionGenerateTitleErrorCode::GenerationFailed, err.message)
+        })?;
 
     let send_res = session.send_prompt(prompt_text);
     if let Err(err) = send_res {
+        if let Some(w) = cancel_watcher {
+            w.abort();
+        }
         session
             .terminate()
             .log_debug_if_err("title_generator.terminate_after_send_err");
@@ -659,6 +832,9 @@ fn run_isolated_title_prompt(
             Ok(sanitize_generated_title(&sink.take_text()))
         }
     };
+    if let Some(w) = cancel_watcher {
+        w.abort();
+    }
 
     session
         .terminate()
@@ -717,7 +893,12 @@ pub(crate) fn generate_session_title_rpc(
         ));
     }
 
-    let cfg = match resolve_session_agent_config(runtime, dp, &request.workspace_id, &meta_fields) {
+    let cfg = match resolve_session_agent_config(
+        &runtime.deps,
+        dp,
+        &request.workspace_id,
+        &meta_fields,
+    ) {
         Ok(cfg) => cfg,
         Err(msg) => {
             return Ok(SessionGenerateTitleOutcome::err(
@@ -791,14 +972,308 @@ pub(crate) fn persist_agent_pushed_title(
     }
 }
 
-/// Spawns asynchronous first-turn title generation after a turn succeeds.
-///
-/// Non-blocking: runs on a background blocking task, skips if the session already has a
-/// user/explicit/generated title, and re-checks before writing so concurrent renames win.
-pub(crate) fn maybe_spawn_auto_title(runtime: &DaemonRuntime, settlement: &LoroTurnSettlement) {
-    if !settlement.succeeded {
+async fn run_isolated_title_prompt_async(
+    deps: Arc<DaemonDependencies>,
+    cfg: AgentConfigRecord,
+    prompt_text: String,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Option<Result<Option<String>, (SessionGenerateTitleErrorCode, String)>> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let unique = deps.ids.next_uuid();
+    let workdir = std::env::temp_dir().join(format!("lody-title-agent-{unique}"));
+    if let Err(err) = std::fs::create_dir_all(&workdir) {
+        return Some(Err((
+            SessionGenerateTitleErrorCode::InternalError,
+            format!("Failed to create temporary title workdir: {err}"),
+        )));
+    }
+    let _workdir_guard = TempWorkdirGuard {
+        path: workdir.clone(),
+    };
+
+    let (sink, done_rx) = AsyncTitleCollectorSink::new();
+    let launch_deps = Arc::clone(&deps);
+    let launch_workdir = workdir.clone();
+    let launch_sink = Arc::clone(&sink);
+    let launch_res = tokio::task::spawn_blocking(move || {
+        let mut spec: AcpSpawnSpec = launch_deps
+            .artifacts
+            .resolve_acp_launch_spec(&cfg, &launch_workdir, Vec::new())
+            .map_err(|err| {
+                (
+                    SessionGenerateTitleErrorCode::ProviderUnavailable,
+                    err.message,
+                )
+            })?;
+        spec.resume_session_id = None;
+        spec.mcp_mounts.clear();
+        spec.env
+            .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+        let session = launch_deps
+            .acp
+            .launch_session(&spec, launch_sink)
+            .map_err(|err| (SessionGenerateTitleErrorCode::GenerationFailed, err.message))?;
+        if let Err(err) = session.send_prompt(&prompt_text) {
+            session
+                .terminate()
+                .log_debug_if_err("title_generator.terminate_after_send_err");
+            return Err((SessionGenerateTitleErrorCode::GenerationFailed, err.message));
+        }
+        Ok(Arc::<dyn AcpSessionPort>::from(session))
+    })
+    .await;
+
+    let session = match launch_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => return Some(Err(err)),
+        Err(err) => {
+            return Some(Err((
+                SessionGenerateTitleErrorCode::InternalError,
+                format!("title launch task join failed: {err}"),
+            )));
+        }
+    };
+
+    let outcome = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        _ = tokio::time::sleep(timeout) => Some(Err((
+            SessionGenerateTitleErrorCode::Timeout,
+            format!(
+                "Session title generation exceeded {}ms",
+                timeout.as_millis()
+            ),
+        ))),
+        res = done_rx => Some(match res {
+            Ok(Ok(())) => Ok(sanitize_generated_title(&sink.take_text())),
+            Ok(Err(msg)) => Err((SessionGenerateTitleErrorCode::GenerationFailed, msg)),
+            Err(_) => Ok(sanitize_generated_title(&sink.take_text())),
+        }),
+    };
+
+    drop(
+        tokio::task::spawn_blocking(move || {
+            session
+                .terminate()
+                .log_debug_if_err("title_generator.terminate_after_prompt");
+        })
+        .await,
+    );
+    outcome
+}
+
+async fn run_auto_title_async(
+    ctx: AutoTitleContext,
+    workspace_id: WorkspaceId,
+    session_id: String,
+    key: (String, String),
+    cancel: CancellationToken,
+) {
+    let _guard = InFlightAutoTitleGuard {
+        in_flight: Arc::clone(&ctx.in_flight),
+        key,
+    };
+    if cancel.is_cancelled() {
         return;
     }
+
+    let prep_dp = Arc::clone(&ctx.data_plane);
+    let prep_deps = Arc::clone(&ctx.deps);
+    let prep_ws = workspace_id.clone();
+    let prep_sid = session_id.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let Ok(Some(meta_fields)) = prep_dp.read_session_meta_fields_map(&prep_ws, &prep_sid)
+        else {
+            return None;
+        };
+        if meta_fields.get("isDeleted").and_then(Value::as_bool) == Some(true)
+            || meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        let owner_machine = meta_fields
+            .get("machineId")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !owner_machine.is_empty() && owner_machine != prep_deps.machine_id.0 {
+            return None;
+        }
+        if !can_auto_title_overwrite(&meta_fields) {
+            return None;
+        }
+        let entries = read_session_history_for_title(&prep_dp, &prep_ws, &prep_sid, &meta_fields);
+        let first_user_prompt = entries.iter().find_map(|entry| {
+            if entry.get("role").and_then(Value::as_str) != Some("user") {
+                return None;
+            }
+            if matches!(
+                entry.get("status").and_then(Value::as_str),
+                Some("canceled" | "cancelled")
+            ) {
+                return None;
+            }
+            extract_title_history_turn_text(entry).map(|(_, text)| text)
+        })?;
+        let cfg = match resolve_session_agent_config(&prep_deps, &prep_dp, &prep_ws, &meta_fields) {
+            Ok(cfg) => cfg,
+            Err(msg) => {
+                lody_telemetry::tracing::debug!(
+                    session_id = %prep_sid,
+                    reason = %msg,
+                    "skipping auto title generation: provider unavailable"
+                );
+                return None;
+            }
+        };
+        if acp_owns_session_title_generation(&cfg, &prep_dp, &prep_ws, &prep_deps.machine_id.0) {
+            return None;
+        }
+        Some((cfg, first_user_prompt))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    let Some((cfg, task_prompt)) = prepared else {
+        return;
+    };
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let timeout = if cfg.cli_type == "builtin" && cfg.agent_type == "codex" {
+        CODEX_TITLE_TIMEOUT
+    } else {
+        DEFAULT_AUTO_TITLE_TIMEOUT
+    };
+    let prompt = build_title_prompt(&task_prompt);
+    let Some(result) = run_isolated_title_prompt_async(
+        Arc::clone(&ctx.deps),
+        cfg,
+        prompt,
+        timeout,
+        cancel.clone(),
+    )
+    .await
+    else {
+        return;
+    };
+    if cancel.is_cancelled() {
+        return;
+    }
+
+    let generated = match result {
+        Ok(Some(title)) => Some(title),
+        Ok(None) => sanitize_generated_title(&task_prompt),
+        Err((_, msg)) => {
+            lody_telemetry::tracing::debug!(
+                session_id = %session_id,
+                error = %msg,
+                "isolated auto title generation failed; falling back to sanitized prompt"
+            );
+            sanitize_generated_title(&task_prompt)
+        }
+    };
+    let Some(title) = generated else {
+        return;
+    };
+
+    let write_dp = Arc::clone(&ctx.data_plane);
+    let write_push = Arc::clone(&ctx.push_sink_slot);
+    let write_ws = workspace_id;
+    let write_sid = session_id;
+    drop(
+        tokio::task::spawn_blocking(move || {
+            // Conditional write: never overwrite a user rename or agent-pushed title that landed in flight.
+            let Ok(Some(fresh_meta)) = write_dp.read_session_meta_fields_map(&write_ws, &write_sid)
+            else {
+                return;
+            };
+            if !can_auto_title_overwrite(&fresh_meta) {
+                return;
+            }
+            let mut fields = BTreeMap::new();
+            fields.insert("title".to_string(), json!(title));
+            fields.insert("titleSource".to_string(), json!("generated"));
+            if write_dp
+                .update_loro_session_meta_fields(&write_ws, &write_sid, &fields)
+                .is_ok()
+                && let Some(sink) = write_push.read().as_ref()
+            {
+                sink.notify_room_updated(&write_ws.0, DataPlaneRoom::Meta);
+            }
+        })
+        .await,
+    );
+}
+
+/// Spawns asynchronous first-turn title generation after a turn succeeds using a
+/// cycle-free [`AutoTitleContext`] tracked by the runtime's root [`TaskScope`].
+pub(crate) fn maybe_spawn_auto_title_with_ctx(
+    ctx: &AutoTitleContext,
+    settlement: &LoroTurnSettlement,
+) {
+    if !settlement.succeeded || ctx.shutdown_token.is_cancelled() {
+        return;
+    }
+    let key = (
+        settlement.workspace_id.0.clone(),
+        settlement.session_id.clone(),
+    );
+    {
+        let mut set = ctx.in_flight.lock();
+        if !set.insert(key.clone()) {
+            return;
+        }
+    }
+    let ctx_owned = ctx.clone();
+    let workspace_id = settlement.workspace_id.clone();
+    let session_id = settlement.session_id.clone();
+
+    if let Some(spawner) = ctx_owned.root_spawner.clone() {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(spawner.spawn_cooperative(move |cancel| {
+                run_auto_title_async(ctx_owned, workspace_id, session_id, key, cancel)
+            }));
+            return;
+        }
+        if let Some(rt) = ctx_owned.owned_tokio.clone() {
+            let _enter = rt.enter();
+            drop(spawner.spawn_cooperative(move |cancel| {
+                run_auto_title_async(ctx_owned, workspace_id, session_id, key, cancel)
+            }));
+            return;
+        }
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let cancel = ctx_owned.shutdown_token.clone();
+        drop(handle.spawn(run_auto_title_async(
+            ctx_owned,
+            workspace_id,
+            session_id,
+            key,
+            cancel,
+        )));
+    } else if let Some(rt) = ctx_owned.owned_tokio.clone() {
+        let cancel = ctx_owned.shutdown_token.clone();
+        drop(rt.spawn(run_auto_title_async(
+            ctx_owned,
+            workspace_id,
+            session_id,
+            key,
+            cancel,
+        )));
+    } else {
+        ctx.in_flight.lock().remove(&key);
+    }
+}
+
+/// Convenience wrapper for tests calling auto-title generation directly with a `DaemonRuntime`.
+#[cfg(test)]
+pub(crate) fn maybe_spawn_auto_title(runtime: &DaemonRuntime, settlement: &LoroTurnSettlement) {
     let Some(dp) = runtime
         .data_plane
         .as_ref()
@@ -807,116 +1282,8 @@ pub(crate) fn maybe_spawn_auto_title(runtime: &DaemonRuntime, settlement: &LoroT
     else {
         return;
     };
-    let key = (
-        settlement.workspace_id.0.clone(),
-        settlement.session_id.clone(),
-    );
-    {
-        let mut set = in_flight_auto_titles().lock();
-        if !set.insert(key.clone()) {
-            return;
-        }
-    }
-    let runtime_owned = runtime.clone();
-    let workspace_id = settlement.workspace_id.clone();
-    let session_id = settlement.session_id.clone();
-
-    let run_task = move || {
-        let _guard = InFlightAutoTitleGuard { key };
-        let Ok(Some(meta_fields)) = dp.read_session_meta_fields_map(&workspace_id, &session_id)
-        else {
-            return;
-        };
-        if meta_fields.get("isDeleted").and_then(Value::as_bool) == Some(true)
-            || meta_fields.get("isArchived").and_then(Value::as_bool) == Some(true)
-        {
-            return;
-        }
-        let owner_machine = meta_fields
-            .get("machineId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !owner_machine.is_empty() && owner_machine != runtime_owned.deps.machine_id.0 {
-            return;
-        }
-        if !can_auto_title_overwrite(&meta_fields) {
-            return;
-        }
-
-        let entries = read_session_history_for_title(&dp, &workspace_id, &session_id, &meta_fields);
-        let first_user_prompt = entries.iter().find_map(|entry| {
-            if entry.get("role").and_then(Value::as_str) != Some("user") {
-                return None;
-            }
-            extract_title_history_turn_text(entry).map(|(_, text)| text)
-        });
-        let Some(task_prompt) = first_user_prompt else {
-            return;
-        };
-
-        let cfg =
-            match resolve_session_agent_config(&runtime_owned, &dp, &workspace_id, &meta_fields) {
-                Ok(cfg) => cfg,
-                Err(msg) => {
-                    lody_telemetry::tracing::debug!(
-                        session_id = %session_id,
-                        reason = %msg,
-                        "skipping auto title generation: provider unavailable"
-                    );
-                    return;
-                }
-            };
-
-        let timeout = if cfg.cli_type == "builtin" && cfg.agent_type == "codex" {
-            CODEX_TITLE_TIMEOUT
-        } else {
-            DEFAULT_AUTO_TITLE_TIMEOUT
-        };
-        let prompt = build_title_prompt(&task_prompt);
-        let generated = match run_isolated_title_prompt(&runtime_owned, &cfg, &prompt, timeout) {
-            Ok(Some(title)) => Some(title),
-            Ok(None) => sanitize_generated_title(&task_prompt),
-            Err((_, msg)) => {
-                lody_telemetry::tracing::debug!(
-                    session_id = %session_id,
-                    error = %msg,
-                    "isolated auto title generation failed; falling back to sanitized prompt"
-                );
-                sanitize_generated_title(&task_prompt)
-            }
-        };
-        let Some(title) = generated else {
-            return;
-        };
-
-        // Conditional write: never overwrite a user rename or agent-pushed title that landed in flight.
-        let Ok(Some(fresh_meta)) = dp.read_session_meta_fields_map(&workspace_id, &session_id)
-        else {
-            return;
-        };
-        if !can_auto_title_overwrite(&fresh_meta) {
-            return;
-        }
-
-        let mut fields = BTreeMap::new();
-        fields.insert("title".to_string(), json!(title));
-        fields.insert("titleSource".to_string(), json!("generated"));
-        if dp
-            .update_loro_session_meta_fields(&workspace_id, &session_id, &fields)
-            .is_ok()
-            && let Some(sink) = runtime_owned.push_sink_slot.read().as_ref()
-        {
-            sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
-        }
-    };
-
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        drop(handle.spawn_blocking(run_task));
-    } else if let Some(rt) = &runtime.owned_tokio {
-        drop(rt.spawn_blocking(run_task));
-    } else {
-        drop(std::thread::spawn(run_task));
-    }
+    let ctx = AutoTitleContext::from_runtime(runtime, dp);
+    maybe_spawn_auto_title_with_ctx(&ctx, settlement);
 }
 
 /// Ensures `PortError` import stays used if callers map errors.
@@ -1285,7 +1652,7 @@ mod tests {
 
     fn build_runtime(
         dp: Arc<TestDataPlane>,
-        launcher: Arc<RecordingTitleLauncher>,
+        launcher: Arc<dyn AcpLauncherPort>,
         push_sink: Arc<StubPushSink>,
     ) -> DaemonRuntime {
         let deps = DaemonDependencies {
@@ -1401,7 +1768,7 @@ mod tests {
         });
         let runtime = build_runtime(
             Arc::clone(&dp),
-            Arc::clone(&launcher),
+            Arc::clone(&launcher) as Arc<dyn AcpLauncherPort>,
             Arc::clone(&push_sink),
         );
 
@@ -1501,7 +1868,11 @@ mod tests {
             events: Mutex::new(Vec::new()),
             notify_tx,
         });
-        let runtime = build_runtime(Arc::clone(&dp), Arc::clone(&launcher), push_sink);
+        let runtime = build_runtime(
+            Arc::clone(&dp),
+            Arc::clone(&launcher) as Arc<dyn AcpLauncherPort>,
+            push_sink,
+        );
 
         let out = generate_session_title_rpc(
             &runtime,
@@ -1547,5 +1918,131 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_title_cancels_immediately_on_runtime_shutdown_without_leaking_session_or_workdir()
+    {
+        struct HangingTitleSession {
+            terminated: Arc<std::sync::atomic::AtomicBool>,
+            started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        }
+        impl AcpSessionPort for HangingTitleSession {
+            fn acp_session_id(&self) -> &str {
+                "acp-hanging-title"
+            }
+            fn send_prompt(&self, _prompt: &str) -> PortResult<()> {
+                if let Some(tx) = self.started_tx.lock().take() {
+                    let _sent = tx.send(());
+                }
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+                Ok(SteerVerdict::NotApplied)
+            }
+            fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+                Ok(())
+            }
+            fn cancel_turn(&self) -> PortResult<()> {
+                Ok(())
+            }
+            fn terminate(&self) -> PortResult<()> {
+                self.terminated
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        struct HangingTitleLauncher {
+            terminated: Arc<std::sync::atomic::AtomicBool>,
+            started_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+            workdir: Mutex<Option<PathBuf>>,
+        }
+        impl AcpLauncherPort for HangingTitleLauncher {
+            fn max_concurrent_starts(&self) -> usize {
+                2
+            }
+            fn launch_session(
+                &self,
+                spec: &AcpSpawnSpec,
+                _sink: Arc<dyn AcpEventSink>,
+            ) -> PortResult<Box<dyn AcpSessionPort>> {
+                *self.workdir.lock() = Some(spec.cwd.clone());
+                Ok(Box::new(HangingTitleSession {
+                    terminated: Arc::clone(&self.terminated),
+                    started_tx: Mutex::new(self.started_tx.lock().take()),
+                }))
+            }
+        }
+
+        let dp = Arc::new(TestDataPlane::default());
+        let ws = WorkspaceId("ws-shutdown".to_string());
+        dp.meta.lock().insert(
+            (ws.0.clone(), "sess-hang".to_string()),
+            BTreeMap::from([
+                ("machineId".to_string(), json!("m-1")),
+                ("cliType".to_string(), json!("custom")),
+                ("agentType".to_string(), json!("scripted")),
+            ]),
+        );
+        dp.history.lock().insert(
+            (ws.0.clone(), "sess-hang".to_string()),
+            vec![json!({
+                "role": "user",
+                "items": [{ "type": "text", "text": "Long running title test" }]
+            })],
+        );
+
+        let terminated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let launcher = Arc::new(HangingTitleLauncher {
+            terminated: Arc::clone(&terminated),
+            started_tx: Mutex::new(Some(started_tx)),
+            workdir: Mutex::new(None),
+        });
+        let (notify_tx, _notify_rx) = mpsc::channel();
+        let push_sink = Arc::new(StubPushSink {
+            events: Mutex::new(Vec::new()),
+            notify_tx,
+        });
+        let runtime = build_runtime(
+            Arc::clone(&dp),
+            Arc::clone(&launcher) as Arc<dyn AcpLauncherPort>,
+            push_sink,
+        );
+
+        maybe_spawn_auto_title(
+            &runtime,
+            &LoroTurnSettlement {
+                workspace_id: ws.clone(),
+                session_id: "sess-hang".to_string(),
+                turn_ids: vec!["t-1".to_string()],
+                assistant_id: "a-1".to_string(),
+                succeeded: true,
+                cancelled: false,
+                user_stop: false,
+                error_message: None,
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .expect("title prompt started")
+            .expect("started signal");
+
+        tokio::time::timeout(Duration::from_secs(2), runtime.shutdown())
+            .await
+            .expect("runtime.shutdown must abort in-flight auto-title without hanging 60s");
+        assert!(
+            terminated.load(std::sync::atomic::Ordering::SeqCst),
+            "scratch title agent must be terminated on runtime shutdown"
+        );
+        let workdir = launcher.workdir.lock().clone().expect("workdir captured");
+        assert!(
+            !workdir.exists(),
+            "temporary title workdir must be cleaned up on shutdown"
+        );
+        assert!(
+            !dp.meta.lock()[&(ws.0, "sess-hang".to_string())].contains_key("title"),
+            "cancelled shutdown must not write a fallback title"
+        );
     }
 }
