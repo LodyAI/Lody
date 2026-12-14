@@ -16,6 +16,7 @@ pub mod operations;
 pub mod session_history;
 pub mod storage;
 pub mod workspace_bundle;
+pub mod workspace_catalog;
 
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
 pub use attachments::{
@@ -139,4 +140,7 @@ pub use workspace_bundle::{
     WorkspaceBundlePlanRoom, WorkspaceBundlePlannedRoom, WorkspaceBundlePort,
     WorkspaceBundleRoomModel, bundle_codec_traits, bundle_room_matches_id, classify_bundle_room,
     map_bundle_room_id,
+};
+pub use workspace_catalog::{
+    PURE_LOCAL_FORBIDDEN_FILES, has_e2ee_catalog_evidence, pure_local_catalog_owner,
 };

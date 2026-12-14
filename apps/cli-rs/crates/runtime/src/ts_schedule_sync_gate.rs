@@ -2,7 +2,9 @@ use crate::DaemonRuntime;
 use lody_app::{UserId, WorkspaceId};
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, MachineAccessCheck, MachineAccessDecision,
-    RemoteRoomConnectionSyncStatus, StorageLeaseMode, TsExecutableSchedule, WorkspaceSecurityMode,
+    PURE_LOCAL_FORBIDDEN_FILES, RemoteRoomConnectionSyncStatus, StorageLeaseMode,
+    TsExecutableSchedule, WorkspaceSecurityMode, has_e2ee_catalog_evidence,
+    pure_local_catalog_owner,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -36,20 +38,25 @@ pub(crate) fn is_workspace_service_principal(user_id: &str, workspace_id: &Works
     !workspace_id.0.is_empty() && user_id == format!("svc_ws_{}", workspace_id.0)
 }
 
-pub(crate) fn has_e2ee_catalog_evidence(ws: &Value) -> bool {
-    ws.get("contentMode").and_then(Value::as_str) == Some("e2ee")
-        || ws
-            .get("genesisHash")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        || ["e2eeBinding", "e2ee", "encryption"]
-            .iter()
-            .any(|k| ws.get(*k).is_some_and(|v| !v.is_null()))
-}
-
 pub(crate) fn read_json_file(path: &Path) -> Option<Value> {
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn read_pure_local_owner(
+    data_dir: &Path,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+) -> Option<String> {
+    if PURE_LOCAL_FORBIDDEN_FILES
+        .iter()
+        .any(|f| data_dir.join(f).try_exists().unwrap_or(true))
+    {
+        return None;
+    }
+    let identity = read_json_file(&data_dir.join("local-identity.json"))?;
+    let catalog = read_json_file(&data_dir.join("workspace-catalog.json"))?;
+    pure_local_catalog_owner(&identity, &catalog, workspace_id, machine_id)
 }
 
 fn is_safe_workspace_segment(id: &str) -> bool {
@@ -257,75 +264,7 @@ pub(crate) fn verify_pure_local_ts_workspace_owner(
     }
 
     let data_dir = runtime.project_catalog_data_dir.as_deref()?;
-    for forbidden in [
-        "credentials.json",
-        "workspace-catalog.json.e2ee",
-        "workspace-catalog.json.e2ee-invalid",
-    ] {
-        if data_dir.join(forbidden).try_exists().unwrap_or(true) {
-            return None;
-        }
-    }
-
-    let identity_doc = read_json_file(&data_dir.join("local-identity.json"))?;
-    let local_uid = identity_doc
-        .get("userId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| s.starts_with("local:") && s.len() > "local:".len())?
-        .to_string();
-
-    let catalog_doc = read_json_file(&data_dir.join("workspace-catalog.json"))?;
-    let catalog_uid = catalog_doc
-        .pointer("/identity/userId")
-        .and_then(Value::as_str)
-        .map(str::trim)?;
-    if catalog_uid != local_uid {
-        return None;
-    }
-    if let Some(catalog_mid) = catalog_doc
-        .pointer("/machine/machineId")
-        .and_then(Value::as_str)
-        && catalog_mid != runtime.deps.machine_id.0
-    {
-        return None;
-    }
-
-    let workspaces = catalog_doc.get("workspaces").and_then(Value::as_array)?;
-    let mut matched_local = false;
-    for ws in workspaces {
-        let Some(id) = ws.get("workspaceId").and_then(Value::as_str) else {
-            continue;
-        };
-        let state = ws.get("state").and_then(Value::as_str).unwrap_or("");
-        let slug = ws.get("slug").and_then(Value::as_str);
-        if state == "active" && (!id.starts_with("lw_") || slug != Some("local")) {
-            return None;
-        }
-        if id != workspace_id.0 {
-            continue;
-        }
-        if slug != Some("local")
-            || state != "active"
-            || ws.get("role").and_then(Value::as_str) != Some("owner")
-            || has_e2ee_catalog_evidence(ws)
-            || ws.get("accessSnapshot").is_some_and(|v| !v.is_null())
-            || ws
-                .get("memberAccessSnapshots")
-                .is_some_and(|v| !v.is_null())
-        {
-            return None;
-        }
-        match ws.get("contentMode") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(mode)) if mode == "plaintext" => {}
-            _ => return None,
-        }
-        matched_local = true;
-    }
-    if !matched_local {
-        return None;
-    }
+    let local_uid = read_pure_local_owner(data_dir, workspace_id, &runtime.deps.machine_id.0)?;
 
     if let Ok(Some(mode_val)) = dp.flock_get_value(
         workspace_id,
