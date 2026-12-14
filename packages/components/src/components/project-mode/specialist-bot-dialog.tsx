@@ -3,6 +3,7 @@ import {
   createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   createSpecialistBotId,
+  DEFAULT_BOT_TONE,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
   readSessionBotProfile,
@@ -260,11 +261,30 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: space[1.5],
   },
+  fieldLabelRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
   fieldLabel: {
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     fontWeight: 600,
     color: colors.label,
+  },
+  resetFieldBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: { default: 'transparent', ':hover': SUBTLE_HOVER },
+    color: { default: colors.tertiaryLabel, ':hover': colors.label },
+    fontSize: 11,
+    cursor: 'pointer',
   },
   inlineRow: {
     display: 'flex',
@@ -468,13 +488,9 @@ export function SpecialistBotDialog({
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
   const { servers: workspaceMcpServers } = useWorkspaceCatalog();
-  const {
-    createSession,
-    addSessionHistory,
-    updateSessionMetadata,
-    updateSessionBotConfig,
-    archiveSession,
-  } = useSessionActions();
+  const { createSession, updateSessionMetadata, updateSessionBotConfig, archiveSession } =
+    useSessionActions();
+  const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { doc: editSessionDoc } = useSessionDoc(
@@ -530,7 +546,8 @@ export function SpecialistBotDialog({
   const [activeTab, setActiveTab] = useState<SpecialistBotTab>('general');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [customPrompt, setCustomPrompt] = useState('');
+  const [tone, setTone] = useState(defaultToneText);
+  const [instructions, setInstructions] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [visibility, setVisibility] = useState<SessionBotVisibility>('private');
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(null);
@@ -558,7 +575,8 @@ export function SpecialistBotDialog({
     if (mode === 'edit' && editSession && editProfile) {
       setName(editProfile.name);
       setDescription(editProfile.description ?? '');
-      setCustomPrompt(editProfile.customPrompt ?? '');
+      setTone(editProfile.tone?.trim() || defaultToneText);
+      setInstructions(editProfile.instructions ?? editProfile.customPrompt ?? '');
       setAvatarUrl(editProfile.avatarUrl ?? null);
       setVisibility(editProfile.visibility);
       setSelectedMachineId(editSession.machineId ?? null);
@@ -571,7 +589,8 @@ export function SpecialistBotDialog({
     } else {
       setName('');
       setDescription('');
-      setCustomPrompt('');
+      setTone(defaultToneText);
+      setInstructions('');
       setAvatarUrl(null);
       setVisibility('private');
       const defaultMachineCandidate =
@@ -584,6 +603,7 @@ export function SpecialistBotDialog({
       setSkillNames([]);
     }
   }, [
+    defaultToneText,
     editProfile,
     editSession,
     editSessionDoc.botConfig,
@@ -600,10 +620,11 @@ export function SpecialistBotDialog({
     hydratedBotConfigKeyRef.current = editSession.id;
     const merged = readSessionBotProfile(editSession, editSessionDoc.botConfig);
     if (!merged) return;
-    setCustomPrompt(merged.customPrompt ?? '');
+    setTone(merged.tone?.trim() || defaultToneText);
+    setInstructions(merged.instructions ?? merged.customPrompt ?? '');
     setMcpServerIds(merged.mcpServerIds ? [...merged.mcpServerIds] : []);
     setSkillNames(merged.skillNames ? [...merged.skillNames] : []);
-  }, [editSession, editSessionDoc.botConfig, mode, open]);
+  }, [defaultToneText, editSession, editSessionDoc.botConfig, mode, open]);
 
   const selectedMachineAgents = useMemo(
     () => machineCandidates.find((m) => m.id === selectedMachineId)?.agents ?? [],
@@ -708,7 +729,8 @@ export function SpecialistBotDialog({
           updateSessionBotConfig(
             editSession.id,
             createSessionBotConfigDoc({
-              customPrompt,
+              tone,
+              instructions,
               mcpServerIds,
               skillNames,
             })
@@ -762,48 +784,20 @@ export function SpecialistBotDialog({
       });
 
       const botConfigDoc = createSessionBotConfigDoc({
-        customPrompt,
+        tone,
+        instructions,
         mcpServerIds,
         skillNames,
       });
       if (
-        botConfigDoc.customPrompt ||
+        botConfigDoc.tone ||
+        botConfigDoc.instructions ||
         botConfigDoc.mcpServerIds?.length ||
         botConfigDoc.skillNames?.length
       ) {
         await updateSessionBotConfig(created.sessionId, botConfigDoc);
       }
 
-      const welcomeBody = description.trim()
-        ? t(
-            'bot.specialist.welcomeWithDesc',
-            'Hi! I am {{name}}, your specialist Bot for: {{description}}. Tell me what to handle or mount connectors in the right panel.',
-            { name: cleanName, description: description.trim() }
-          )
-        : t(
-            'bot.specialist.welcomeMessage',
-            'Hi! I am {{name}}, your dedicated specialist Bot. Tell me what to handle or mount connectors in the right panel.',
-            { name: cleanName }
-          );
-      await addSessionHistory(
-        created.sessionId,
-        {
-          role: 'assistant',
-          timestamp: new Date().toISOString(),
-          finished: true,
-          read: true,
-          fileDiff: [],
-          items: [
-            {
-              type: 'coordinator_message',
-              id: 'bot-welcome',
-              body: welcomeBody,
-              createdAt: Date.now(),
-            },
-          ],
-        },
-        { dispatch: false }
-      );
       toast.success(
         t('bot.specialist.createdToast', 'Specialist Bot “{{name}}” created', { name: cleanName })
       );
@@ -979,13 +973,44 @@ export function SpecialistBotDialog({
 
                 <div {...stylex.props(styles.sectionCard)}>
                   <div {...stylex.props(styles.fieldBlock)}>
+                    <div {...stylex.props(styles.fieldLabelRow)}>
+                      <span {...stylex.props(styles.fieldLabel)}>
+                        {t('bot.tone.label', 'Tone & Voice')}
+                      </span>
+                      {tone.trim() !== defaultToneText.trim() ? (
+                        <button
+                          type="button"
+                          onClick={() => setTone(defaultToneText)}
+                          {...stylex.props(styles.resetFieldBtn)}
+                        >
+                          <RotateCcw size={10} aria-hidden="true" />
+                          {t('bot.tone.resetDefault', 'Reset to default')}
+                        </button>
+                      ) : null}
+                    </div>
+                    <Textarea
+                      rows={2}
+                      value={tone}
+                      data-specialist-tone-input=""
+                      onChange={(event) => setTone(event.target.value)}
+                    />
+                    <span {...stylex.props(styles.sectionHint)}>
+                      {t(
+                        'bot.tone.hint',
+                        'Controls how your Bot talks to you. Pre-filled with a natural default—edit or replace freely.'
+                      )}
+                    </span>
+                  </div>
+
+                  <div {...stylex.props(styles.fieldBlock)}>
                     <span {...stylex.props(styles.fieldLabel)}>
-                      {t('bot.specialist.promptLabel', 'Instructions (Optional)')}
+                      {t('bot.instructions.label', 'Working instructions (optional)')}
                     </span>
                     <Textarea
                       rows={3}
-                      value={customPrompt}
-                      onChange={(event) => setCustomPrompt(event.target.value)}
+                      value={instructions}
+                      data-specialist-instructions-input=""
+                      onChange={(event) => setInstructions(event.target.value)}
                       placeholder={t(
                         'bot.specialist.promptPlaceholder',
                         'Describe workflow rules, reporting style, or guardrails for this Bot…'

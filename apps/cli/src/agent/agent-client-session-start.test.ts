@@ -1006,16 +1006,26 @@ describe('AgentClient session startup', () => {
     connectionMocks.resumeSession.mockResolvedValue({});
     connectionMocks.forkSession.mockResolvedValue({ sessionId: 'acp-session-2' });
     const systemPrompt = resolveSessionSystemPrompt('v1');
-    expect(systemPrompt).toBe(COORDINATOR_SYSTEM_PROMPT);
+    expect(systemPrompt).toContain(COORDINATOR_SYSTEM_PROMPT);
+    expect(systemPrompt).not.toContain('You are Lody Bot');
+    expect(systemPrompt).toContain('peer-level teammate');
+
     const customizedPrompt = resolveSessionSystemPrompt('v1', {
       botKind: 'primary',
       visibility: 'workspace',
-      name: 'Momo',
-      customPrompt: 'Always respond with concise bullet points.',
+      name: '塞尔达',
+      tone: '你是塞尔达公主，称呼我为林克，用海拉鲁王国的口吻与我对话。',
+      instructions: 'Always respond with concise bullet points.',
     });
     expect(customizedPrompt).toContain(COORDINATOR_SYSTEM_PROMPT);
-    expect(customizedPrompt).toContain('Your name is "Momo"');
+    expect(customizedPrompt).toContain('Your name is "塞尔达"');
+    expect(customizedPrompt).toContain(
+      '你是塞尔达公主，称呼我为林克，用海拉鲁王国的口吻与我对话。'
+    );
     expect(customizedPrompt).toContain('Always respond with concise bullet points.');
+    expect(customizedPrompt).not.toContain('peer-level teammate');
+    expect(customizedPrompt).not.toContain('You are Lody Bot');
+    expect(customizedPrompt).toContain('Voice reminder:');
 
     const specialistPrompt = resolveSessionSystemPrompt('v1', {
       botId: 'bot:spec:user-1:abc',
@@ -1027,13 +1037,14 @@ describe('AgentClient session startup', () => {
       customPrompt: 'Confirm tag versions before dispatching.',
     });
     expect(specialistPrompt).toContain('Your name is "Release Bot"');
-    expect(specialistPrompt).toContain('dedicated Specialist Bot owned by the user');
+    expect(specialistPrompt).toContain('Dedicated specialist role');
+    expect(specialistPrompt).not.toContain('owned by the user');
     expect(specialistPrompt).toContain('Own release branches and publish checklists.');
     expect(specialistPrompt).toContain('release-checklist, changelog-sync');
     expect(specialistPrompt).toContain('Confirm tag versions before dispatching.');
     const expected = {
       mode: 'append',
-      content: [{ type: 'text', text: COORDINATOR_SYSTEM_PROMPT }],
+      content: [{ type: 'text', text: systemPrompt! }],
     };
     const createClient = () =>
       new AgentClient({

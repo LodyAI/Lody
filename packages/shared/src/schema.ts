@@ -597,6 +597,11 @@ export type SessionCoordinatorMarker = {
 
 /** Per-Bot runtime configuration stored inside the Bot's own Session Doc (`SessionDoc.botConfig`). */
 export type SessionBotConfigDoc = {
+  /** User-editable voice & persona; replaces the built-in default Bot voice when set. */
+  tone?: string;
+  /** User-editable working instructions appended alongside the hidden coordinator protocol. */
+  instructions?: string;
+  /** @deprecated Legacy pre-split field kept read-only for older sessions; prefer `instructions`. */
   customPrompt?: string;
   mcpServerIds?: McpServerId[];
   skillNames?: string[];

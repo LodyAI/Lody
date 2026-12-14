@@ -3,6 +3,7 @@ import {
   createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
+  DEFAULT_BOT_TONE,
   readSessionBotProfile,
   type SessionId,
 } from '@lody/shared';
@@ -106,11 +107,32 @@ const styles = stylex.create({
     width: 'min(280px, 100%)',
   },
   promptWrap: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[1.5],
     width: 'min(360px, 100%)',
   },
   promptTextarea: {
-    minHeight: 96,
+    minHeight: 88,
     resize: 'vertical',
+  },
+  resetFieldRow: {
+    display: 'flex',
+    justifyContent: 'flex-end',
+  },
+  resetFieldBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: { default: colors.tertiaryLabel, ':hover': colors.label },
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    cursor: 'pointer',
   },
   footerRow: {
     display: 'flex',
@@ -155,7 +177,8 @@ const styles = stylex.create({
 export interface BotSettingViewProps {
   readonly hasBot: boolean;
   readonly initialName: string;
-  readonly initialCustomPrompt: string;
+  readonly initialTone: string;
+  readonly initialInstructions: string;
   readonly initialAvatarUrl: string | null;
   readonly machineName?: string | null;
   readonly agentName?: string | null;
@@ -163,7 +186,8 @@ export interface BotSettingViewProps {
   readonly creatingNewConversation?: boolean;
   readonly onSave: (next: {
     name: string;
-    customPrompt: string;
+    tone: string;
+    instructions: string;
     avatarUrl: string | null;
   }) => Promise<void> | void;
   readonly onNewConversation?: () => void;
@@ -171,11 +195,12 @@ export interface BotSettingViewProps {
   readonly onStartOnboarding?: () => void;
 }
 
-/** Pure Bot settings editor for avatar, name, custom prompt, and runtime summary. */
+/** Pure Bot settings editor for avatar, name, tone, working instructions, and runtime summary. */
 export function BotSettingView({
   hasBot,
   initialName,
-  initialCustomPrompt,
+  initialTone,
+  initialInstructions,
   initialAvatarUrl,
   machineName,
   agentName,
@@ -187,24 +212,30 @@ export function BotSettingView({
   onStartOnboarding,
 }: BotSettingViewProps) {
   const { t } = useTranslation();
+  const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
+  const resolvedInitialTone = initialTone.trim() || defaultToneText;
   const [name, setName] = useState(initialName);
-  const [customPrompt, setCustomPrompt] = useState(initialCustomPrompt);
+  const [tone, setTone] = useState(resolvedInitialTone);
+  const [instructions, setInstructions] = useState(initialInstructions);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(initialAvatarUrl);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setName(initialName);
-    setCustomPrompt(initialCustomPrompt);
+    setTone(resolvedInitialTone);
+    setInstructions(initialInstructions);
     setAvatarUrl(initialAvatarUrl);
-  }, [initialAvatarUrl, initialCustomPrompt, initialName]);
+  }, [initialAvatarUrl, initialInstructions, initialName, resolvedInitialTone]);
 
   const normalizedName = name.trim() || DEFAULT_BOT_NAME;
-  const normalizedPrompt = customPrompt.trim();
+  const normalizedTone = tone.trim();
+  const normalizedInstructions = instructions.trim();
   const normalizedAvatar = avatarUrl?.trim() || null;
 
   const isDirty =
     normalizedName !== (initialName.trim() || DEFAULT_BOT_NAME) ||
-    normalizedPrompt !== initialCustomPrompt.trim() ||
+    normalizedTone !== resolvedInitialTone.trim() ||
+    normalizedInstructions !== initialInstructions.trim() ||
     normalizedAvatar !== (initialAvatarUrl?.trim() || null);
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -224,7 +255,8 @@ export function BotSettingView({
     if (saving || !isDirty) return;
     void onSave({
       name: normalizedName,
-      customPrompt: normalizedPrompt,
+      tone: normalizedTone,
+      instructions: normalizedInstructions,
       avatarUrl: normalizedAvatar,
     });
   };
@@ -351,10 +383,7 @@ export function BotSettingView({
 
         <CompactRow
           label={t('settings.bot.nameLabel', 'Name')}
-          helper={t(
-            'settings.bot.nameHelper',
-            'Displayed in the sidebar and chat, and included in the system prompt.'
-          )}
+          helper={t('settings.bot.nameHelper', 'Displayed in the sidebar and conversation header.')}
         >
           <div {...stylex.props(styles.nameInputWrap)}>
             <Input
@@ -370,23 +399,55 @@ export function BotSettingView({
 
         <CompactRow
           alignTop
-          label={t('bot.onboarding.promptLabel', 'Custom prompt (optional)')}
+          label={t('bot.tone.label', 'Tone & Voice')}
           helper={t(
-            'bot.onboarding.promptHint',
-            'Both the name and prompt are added to your Bot system prompt.'
+            'bot.tone.hint',
+            'Controls how your Bot talks to you. Pre-filled with a natural default—edit or replace freely.'
           )}
         >
           <div {...stylex.props(styles.promptWrap)}>
             <Textarea
-              value={customPrompt}
-              placeholder={t(
-                'bot.onboarding.promptPlaceholder',
-                'Describe tone, language preferences, or working habits—for example: keep updates concise and highlight decisions that need my input.'
-              )}
-              aria-label={t('bot.onboarding.promptLabel', 'Custom prompt (optional)')}
-              data-bot-settings-prompt-input=""
+              value={tone}
+              aria-label={t('bot.tone.label', 'Tone & Voice')}
+              data-bot-settings-tone-input=""
               xstyle={styles.promptTextarea}
-              onChange={(event) => setCustomPrompt(event.target.value)}
+              onChange={(event) => setTone(event.target.value)}
+            />
+            {tone.trim() !== defaultToneText.trim() ? (
+              <div {...stylex.props(styles.resetFieldRow)}>
+                <button
+                  type="button"
+                  data-bot-settings-tone-reset=""
+                  onClick={() => setTone(defaultToneText)}
+                  {...stylex.props(styles.resetFieldBtn)}
+                >
+                  <RotateCcw size={11} aria-hidden="true" />
+                  {t('bot.tone.resetDefault', 'Reset to default')}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </CompactRow>
+
+        <CompactRow
+          alignTop
+          label={t('bot.instructions.label', 'Working instructions (optional)')}
+          helper={t(
+            'bot.instructions.hint',
+            'Optional working rules and preferences your Bot follows across tasks.'
+          )}
+        >
+          <div {...stylex.props(styles.promptWrap)}>
+            <Textarea
+              value={instructions}
+              placeholder={t(
+                'bot.instructions.placeholder',
+                'Guide how your Bot handles tasks—for example: keep updates concise, highlight decisions that need my input, or always run tests before reporting done.'
+              )}
+              aria-label={t('bot.instructions.label', 'Working instructions (optional)')}
+              data-bot-settings-instructions-input=""
+              xstyle={styles.promptTextarea}
+              onChange={(event) => setInstructions(event.target.value)}
             />
           </div>
         </CompactRow>
@@ -487,11 +548,13 @@ export function BotSetting() {
 
   const handleSave = async ({
     name,
-    customPrompt,
+    tone,
+    instructions,
     avatarUrl,
   }: {
     name: string;
-    customPrompt: string;
+    tone: string;
+    instructions: string;
     avatarUrl: string | null;
   }) => {
     if (!botSession || saving) return;
@@ -513,7 +576,8 @@ export function BotSetting() {
         updateSessionBotConfig(
           botSession.id,
           createSessionBotConfigDoc({
-            customPrompt,
+            tone,
+            instructions,
             mcpServerIds: profile?.mcpServerIds,
             skillNames: profile?.skillNames,
           })
@@ -567,7 +631,8 @@ export function BotSetting() {
     <BotSettingView
       hasBot={Boolean(botSession)}
       initialName={profile?.name ?? DEFAULT_BOT_NAME}
-      initialCustomPrompt={profile?.customPrompt ?? ''}
+      initialTone={profile?.tone ?? ''}
+      initialInstructions={profile?.instructions ?? profile?.customPrompt ?? ''}
       initialAvatarUrl={profile?.avatarUrl ?? null}
       machineName={machineName}
       agentName={agentName}

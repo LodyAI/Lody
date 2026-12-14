@@ -93,6 +93,7 @@ type WorktreeForkPreparedInput = {
   historyResult: NonNullable<ReturnType<typeof cloneHistoryThroughTurn>>;
   sourceSnapshot: SessionBackendForkSnapshot;
   sourceRuntimeConfig?: ForkRuntimeConfig;
+  sourceBotConfig?: import('@lody/shared').SessionBotConfigDoc;
   agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
   operation: SessionForkOperation;
   acpStrategy: AcpForkStrategy;
@@ -737,6 +738,7 @@ export class SessionForkService {
         historyResult,
         sourceSnapshot,
         sourceRuntimeConfig,
+        sourceBotConfig: sourceControlState?.botConfig,
         agentConfig,
         acpStrategy,
       });
@@ -749,6 +751,7 @@ export class SessionForkService {
       historyResult,
       sourceSnapshot,
       sourceRuntimeConfig,
+      sourceBotConfig: sourceControlState?.botConfig,
       agentConfig,
       acpStrategy,
     });
@@ -759,6 +762,7 @@ export class SessionForkService {
     source: SessionMeta;
     targetMeta: SessionMeta;
     history: SessionHistoryInput[];
+    sourceBotConfig?: import('@lody/shared').SessionBotConfigDoc;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     user: { name: string; email: string };
     parentSessionId?: SessionId;
@@ -770,8 +774,17 @@ export class SessionForkService {
       workdir?: string;
     };
   }): SessionConfig {
-    const { spec, source, targetMeta, history, agentConfig, user, parentSessionId, worktree } =
-      input;
+    const {
+      spec,
+      source,
+      targetMeta,
+      history,
+      sourceBotConfig,
+      agentConfig,
+      user,
+      parentSessionId,
+      worktree,
+    } = input;
     return {
       workspaceId: this.deps.workspaceId as WorkspaceId,
       requesterUserId: executionRequester(spec),
@@ -780,7 +793,7 @@ export class SessionForkService {
       agentCliType: source.cliType,
       agentType: source.agentType,
       coordinator: readSessionCoordinatorKind(source),
-      coordinatorProfile: readSessionBotProfile(source) ?? undefined,
+      coordinatorProfile: readSessionBotProfile(source, sourceBotConfig) ?? undefined,
       memory: resolveSessionConversationConfig(history).memory,
       mcpServerIds: resolveSessionMcpSelection(history),
       customAcp: agentConfig.customAcp,
@@ -812,6 +825,7 @@ export class SessionForkService {
     targetMeta: SessionMeta;
     outcome: Exclude<ForkAcpCommitOutcome, { kind: 'unrecovered' }>;
     sourceRuntimeConfig?: ForkRuntimeConfig;
+    sourceBotConfig?: import('@lody/shared').SessionBotConfigDoc;
     historyImport?: {
       sourceSnapshot: SessionBackendForkSnapshot;
       history: SessionHistoryInput[];
@@ -841,6 +855,9 @@ export class SessionForkService {
         acpSessionId: patchAcpSessionId,
       });
     }
+    if (input.sourceBotConfig) {
+      input.targetDoc.setBotConfig(input.sourceBotConfig);
+    }
     if (input.clearForkOperation) {
       input.targetDoc.setForkOperation(undefined);
     }
@@ -860,6 +877,7 @@ export class SessionForkService {
     historyResult: NonNullable<ReturnType<typeof cloneHistoryThroughTurn>>;
     sourceSnapshot: SessionBackendForkSnapshot;
     sourceRuntimeConfig?: ForkRuntimeConfig;
+    sourceBotConfig?: import('@lody/shared').SessionBotConfigDoc;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     acpStrategy: AcpForkStrategy;
   }): Promise<SessionForkResponse> {
@@ -1047,6 +1065,7 @@ export class SessionForkService {
       historyResult: input.historyResult,
       sourceSnapshot: input.sourceSnapshot,
       sourceRuntimeConfig: input.sourceRuntimeConfig,
+      sourceBotConfig: input.sourceBotConfig,
       agentConfig: input.agentConfig,
       operation,
       acpStrategy,
@@ -1074,6 +1093,7 @@ export class SessionForkService {
     historyResult: NonNullable<ReturnType<typeof cloneHistoryThroughTurn>>;
     sourceSnapshot: SessionBackendForkSnapshot;
     sourceRuntimeConfig?: ForkRuntimeConfig;
+    sourceBotConfig?: import('@lody/shared').SessionBotConfigDoc;
     agentConfig: NonNullable<Awaited<ReturnType<LoroDocumentManager['getAgentConfigById']>>>;
     acpStrategy: AcpForkStrategy;
   }): Promise<SessionForkResponse> {
@@ -1136,6 +1156,7 @@ export class SessionForkService {
           targetMeta,
           outcome: { kind: 'deferred', pendingAcpFork: acpStrategy.pendingAcpFork },
           sourceRuntimeConfig,
+          sourceBotConfig: input.sourceBotConfig,
           historyImport: { sourceSnapshot, history: historyResult.history },
         });
         return {
@@ -1170,6 +1191,7 @@ export class SessionForkService {
             source,
             targetMeta,
             history: historyResult.history,
+            sourceBotConfig: input.sourceBotConfig,
             agentConfig,
             user: acpStrategy.user,
             parentSessionId,
@@ -1230,6 +1252,7 @@ export class SessionForkService {
           targetMeta,
           outcome: { kind: 'materialized', acpSessionId: targetSession.acpSessionId },
           sourceRuntimeConfig,
+          sourceBotConfig: input.sourceBotConfig,
         });
       } catch (error) {
         throw new SessionForkOperationError(
@@ -1370,6 +1393,7 @@ export class SessionForkService {
             source,
             targetMeta,
             history: historyResult.history,
+            sourceBotConfig: input.sourceBotConfig,
             agentConfig,
             user: acpStrategy.user,
             worktree: {
@@ -1418,6 +1442,7 @@ export class SessionForkService {
           targetMeta,
           outcome,
           sourceRuntimeConfig,
+          sourceBotConfig: input.sourceBotConfig,
           historyImport: { sourceSnapshot, history: historyResult.history },
           clearForkOperation: true,
           metaOverrides: { branchName },

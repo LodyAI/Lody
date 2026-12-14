@@ -561,6 +561,8 @@ export const coordinatorTriggersDocSchema = schema
 /** Per-Bot runtime configuration stored inside the Bot's own Session Doc (absent on ordinary sessions). */
 export const sessionBotConfigDocSchema = schema.LoroMap(
   {
+    tone: schema.String({ required: false }),
+    instructions: schema.String({ required: false }),
     customPrompt: schema.String({ required: false }),
     mcpServerIds: schema.LoroList(schema.String<McpServerId>(), undefined, { required: false }),
     skillNames: schema.LoroList(schema.String(), undefined, { required: false }),

@@ -512,6 +512,7 @@ import { sessionUnsentNewConversationAtomFamily } from '@/atoms/session-send-sta
 import { useDisplayedContentSyncState } from '@/hooks/use-displayed-content-sync-state';
 import { resolveSessionContentSyncState } from '@/lib/session-content-sync-state';
 import { ChildTabEmptyState } from './child-tab-empty-state';
+import { BotConversationEmptyState } from '@/components/project-mode/bot-conversation-empty-state';
 import {
   SessionConversationPage,
   SessionConversationPageHeader,
@@ -6489,6 +6490,8 @@ export const SessionChatInterface = memo(
           pendingMessages.trailingContent
         ) : contentSyncState === 'cold' ? (
           <ConversationSkeleton />
+        ) : sessionBotProfile ? (
+          <BotConversationEmptyState profile={sessionBotProfile} />
         ) : isChildSession ? (
           <ChildTabEmptyState onSuggest={handleChildEmptyStateSuggest} />
         ) : (
@@ -6499,6 +6502,7 @@ export const SessionChatInterface = memo(
         handleChildEmptyStateSuggest,
         isChildSession,
         pendingMessages.trailingContent,
+        sessionBotProfile,
         unsentFirstMessage,
       ]
     );

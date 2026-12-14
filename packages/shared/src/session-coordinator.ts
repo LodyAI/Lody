@@ -11,6 +11,8 @@ import type {
 } from './schema';
 
 export const DEFAULT_BOT_NAME = 'Lody';
+export const DEFAULT_BOT_TONE =
+  'Speak naturally and directly like a trusted, peer-level teammate. Match the user’s language and register (in Chinese, default to "你" rather than "您"), and avoid customer-service filler or overly deferential assistant phrasing.';
 export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
@@ -28,6 +30,11 @@ export type SessionBotProfile = {
   readonly botKind: SessionBotKind;
   readonly name: string;
   readonly description?: string;
+  /** User-authored voice/persona; replaces the default Bot voice when set. */
+  readonly tone?: string;
+  /** User-authored working instructions appended alongside the internal protocol. */
+  readonly instructions?: string;
+  /** @deprecated Legacy pre-split alias; kept readable when `instructions` is absent. */
   readonly customPrompt?: string;
   readonly avatarUrl?: string;
   readonly visibility: SessionBotVisibility;
@@ -116,15 +123,19 @@ export const stripArchivedBotCoordinatorMarker = (
 
 /** Builds the normalized per-Bot runtime config stored in `SessionDoc.botConfig`. */
 export const createSessionBotConfigDoc = (config?: {
+  tone?: string | null;
+  instructions?: string | null;
   customPrompt?: string | null;
   mcpServerIds?: readonly McpServerId[] | null;
   skillNames?: readonly string[] | null;
 }): SessionBotConfigDoc => {
-  const customPrompt = config?.customPrompt?.trim();
+  const tone = config?.tone?.trim();
+  const instructions = config?.instructions?.trim() || config?.customPrompt?.trim();
   const mcpServerIds = normalizeStringList(config?.mcpServerIds) as McpServerId[] | undefined;
   const skillNames = normalizeStringList(config?.skillNames);
   return {
-    ...(customPrompt ? { customPrompt } : {}),
+    ...(tone ? { tone } : {}),
+    ...(instructions ? { instructions } : {}),
     ...(mcpServerIds ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
   };
@@ -133,11 +144,15 @@ export const createSessionBotConfigDoc = (config?: {
 export const readSessionBotConfigDoc = (raw: unknown): SessionBotConfigDoc | undefined => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const record = raw as {
+    tone?: unknown;
+    instructions?: unknown;
     customPrompt?: unknown;
     mcpServerIds?: unknown;
     skillNames?: unknown;
   };
   return createSessionBotConfigDoc({
+    tone: typeof record.tone === 'string' ? record.tone : undefined,
+    instructions: typeof record.instructions === 'string' ? record.instructions : undefined,
     customPrompt: typeof record.customPrompt === 'string' ? record.customPrompt : undefined,
     mcpServerIds: normalizeStringList(record.mcpServerIds) as McpServerId[] | undefined,
     skillNames: normalizeStringList(record.skillNames),
@@ -207,9 +222,10 @@ export const readSessionBotProfile = (
         ? 'private'
         : 'workspace';
   const parsedDocConfig = readSessionBotConfigDoc(botConfig);
-  const customPrompt =
+  const tone = parsedDocConfig?.tone;
+  const instructions =
     parsedDocConfig !== undefined
-      ? parsedDocConfig.customPrompt
+      ? parsedDocConfig.instructions
       : typeof marker?.customPrompt === 'string' && marker.customPrompt.trim()
         ? marker.customPrompt.trim()
         : undefined;
@@ -226,7 +242,8 @@ export const readSessionBotProfile = (
     botKind,
     name: rawName || DEFAULT_BOT_NAME,
     ...(rawDescription ? { description: rawDescription } : {}),
-    ...(customPrompt ? { customPrompt } : {}),
+    ...(tone ? { tone } : {}),
+    ...(instructions ? { instructions, customPrompt: instructions } : {}),
     ...(rawAvatarUrl ? { avatarUrl: rawAvatarUrl } : {}),
     visibility,
     ...(mcpServerIds ? { mcpServerIds } : {}),

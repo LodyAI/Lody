@@ -6028,6 +6028,21 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
     });
   }
 
+  setBotConfig(botConfig: import('@lody/shared').SessionBotConfigDoc | undefined): void {
+    if (!this.mirror) throw new Error('SessionDocument not initialized');
+    this.mirror.setState((draft) => {
+      draft.botConfig = botConfig
+        ? {
+            tone: botConfig.tone,
+            instructions: botConfig.instructions,
+            customPrompt: botConfig.customPrompt,
+            mcpServerIds: botConfig.mcpServerIds,
+            skillNames: botConfig.skillNames,
+          }
+        : undefined;
+    });
+  }
+
   /** Trusted human send only; generic history writes/imports never author this outbox. */
   recordHumanInputReceipt(inputId: string, userId: string): void {
     if (!this.mirror) throw new Error('SessionDocument not initialized');

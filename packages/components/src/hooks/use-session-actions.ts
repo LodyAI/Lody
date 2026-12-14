@@ -643,7 +643,9 @@ export function useSessionActions(): SessionActions {
       await runtime.sendResources.withSessionStore(sessionId, (sessionStore) => {
         sessionStore.setState((draft: SessionDocDraft) => {
           draft.botConfig = {
-            customPrompt: normalized.customPrompt,
+            tone: normalized.tone,
+            instructions: normalized.instructions,
+            customPrompt: undefined,
             mcpServerIds: normalized.mcpServerIds,
             skillNames: normalized.skillNames,
           };

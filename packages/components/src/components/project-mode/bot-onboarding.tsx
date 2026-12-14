@@ -3,6 +3,7 @@ import {
   createSessionBotConfigDoc,
   createSessionCoordinatorMarker,
   DEFAULT_BOT_NAME,
+  DEFAULT_BOT_TONE,
   derivePrimaryBotId,
   getBotAgentProviderLabel,
   isSupportedBotAgentConfig,
@@ -263,17 +264,37 @@ const styles = stylex.create({
     gap: space[1.5],
     minWidth: 0,
   },
+  fieldLabelRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
   fieldLabel: {
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
     fontWeight: 600,
     color: colors.label,
   },
+  resetFieldBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    paddingBlock: 2,
+    paddingInline: 6,
+    borderWidth: 0,
+    borderRadius: radius.small,
+    backgroundColor: { default: 'transparent', ':hover': colors.hoverFill },
+    color: { default: colors.tertiaryLabel, ':hover': colors.label },
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    cursor: 'pointer',
+  },
   promptTextarea: {
     boxSizing: 'border-box',
     width: '100%',
-    minHeight: 112,
-    maxHeight: 220,
+    minHeight: 84,
+    maxHeight: 200,
     resize: 'vertical',
     paddingBlock: 10,
     paddingInline: 12,
@@ -465,8 +486,8 @@ export type BotOnboardingMachineOption = {
 
 /**
  * Pure presentation + interaction surface for the 2-step Bot onboarding flow.
- * Step 1 configures the Bot's name (default "Lody") and custom system prompt.
- * Step 2 picks the host machine and a Lody Agent (`builtin:sorbet`) config.
+ * Step 1 configures the Bot's name (default "Lody"), speaking tone, and optional working instructions.
+ * Step 2 picks the host machine and a supported Bot agent config (Lody Agent or Pi).
  */
 export function BotOnboardingView({
   machines,
@@ -481,17 +502,20 @@ export function BotOnboardingView({
   onOpenLodyAgentSettings?: () => void;
   onComplete: (params: {
     name: string;
-    customPrompt: string;
+    tone: string;
+    instructions: string;
     avatarUrl?: string;
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
   }) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
+  const defaultToneText = t('bot.tone.defaultText', DEFAULT_BOT_TONE);
   const [step, setStep] = useState<1 | 2>(1);
   const [botName, setBotName] = useState(DEFAULT_BOT_NAME);
   const [editingName, setEditingName] = useState(false);
-  const [customPrompt, setCustomPrompt] = useState('');
+  const [tone, setTone] = useState(defaultToneText);
+  const [instructions, setInstructions] = useState('');
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
@@ -649,7 +673,7 @@ export function BotOnboardingView({
               </div>
               <div {...stylex.props(styles.identityCol)}>
                 <span {...stylex.props(styles.identityEyebrow)}>
-                  {t('bot.onboarding.step1Eyebrow', 'Your personal assistant in Lody')}
+                  {t('bot.onboarding.step1Eyebrow', 'Your Bot in Lody')}
                 </span>
                 {editingName ? (
                   <input
@@ -691,24 +715,56 @@ export function BotOnboardingView({
             </div>
 
             <div {...stylex.props(styles.fieldSection)}>
-              <label htmlFor="bot-onboarding-prompt" {...stylex.props(styles.fieldLabel)}>
-                {t('bot.onboarding.promptLabel', 'Custom prompt (optional)')}
-              </label>
+              <div {...stylex.props(styles.fieldLabelRow)}>
+                <label htmlFor="bot-onboarding-tone" {...stylex.props(styles.fieldLabel)}>
+                  {t('bot.tone.label', 'Tone & Voice')}
+                </label>
+                {tone.trim() !== defaultToneText.trim() ? (
+                  <button
+                    type="button"
+                    data-bot-onboarding-tone-reset=""
+                    onClick={() => setTone(defaultToneText)}
+                    {...stylex.props(styles.resetFieldBtn)}
+                  >
+                    <RotateCcw size={11} aria-hidden="true" />
+                    {t('bot.tone.resetDefault', 'Reset to default')}
+                  </button>
+                ) : null}
+              </div>
               <textarea
-                id="bot-onboarding-prompt"
-                value={customPrompt}
-                onChange={(event) => setCustomPrompt(event.target.value)}
-                placeholder={t(
-                  'bot.onboarding.promptPlaceholder',
-                  'Describe tone, language preferences, or working habits—for example: keep updates concise and highlight decisions that need my input.'
-                )}
-                data-bot-onboarding-prompt=""
+                id="bot-onboarding-tone"
+                value={tone}
+                onChange={(event) => setTone(event.target.value)}
+                data-bot-onboarding-tone=""
                 {...stylex.props(styles.promptTextarea)}
               />
               <p {...stylex.props(styles.fieldHint)}>
                 {t(
-                  'bot.onboarding.promptHint',
-                  'Both the name and prompt are added to your Bot system prompt.'
+                  'bot.tone.hint',
+                  'Controls how your Bot talks to you. Pre-filled with a natural default—edit or replace freely.'
+                )}
+              </p>
+            </div>
+
+            <div {...stylex.props(styles.fieldSection)}>
+              <label htmlFor="bot-onboarding-instructions" {...stylex.props(styles.fieldLabel)}>
+                {t('bot.instructions.label', 'Working instructions (optional)')}
+              </label>
+              <textarea
+                id="bot-onboarding-instructions"
+                value={instructions}
+                onChange={(event) => setInstructions(event.target.value)}
+                placeholder={t(
+                  'bot.instructions.placeholder',
+                  'Guide how your Bot handles tasks—for example: keep updates concise, highlight decisions that need my input, or always run tests before reporting done.'
+                )}
+                data-bot-onboarding-instructions=""
+                {...stylex.props(styles.promptTextarea)}
+              />
+              <p {...stylex.props(styles.fieldHint)}>
+                {t(
+                  'bot.instructions.hint',
+                  'Optional working rules and preferences your Bot follows across tasks.'
                 )}
               </p>
             </div>
@@ -878,7 +934,8 @@ export function BotOnboardingView({
                   if (!selectedMachineId || !selectedAgentConfig) return;
                   void onComplete({
                     name: effectiveName,
-                    customPrompt: customPrompt.trim(),
+                    tone: tone.trim(),
+                    instructions: instructions.trim(),
                     ...(avatarUrl ? { avatarUrl } : {}),
                     machineId: selectedMachineId,
                     agentConfig: selectedAgentConfig,
@@ -902,9 +959,9 @@ export function BotOnboardingView({
 
 /**
  * Creates a fresh underlying Bot conversation carrying over the existing Bot's
- * name, avatar, custom prompt, machine, and Lody Agent configuration, seeds the
- * initial greeting bubble, best-effort archives the previous Bot shell (leaving
- * child worker tasks untouched), and navigates straight to the new conversation.
+ * name, avatar, tone, instructions, machine, and agent configuration, best-effort
+ * archives the previous Bot shell (leaving child worker tasks untouched), and
+ * navigates straight to the new conversation (which renders a UI-only empty state).
  */
 export function useResetBotConversation() {
   const { t } = useTranslation();
@@ -914,7 +971,6 @@ export function useResetBotConversation() {
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const {
     createSession,
-    addSessionHistory,
     archiveSession,
     readSessionBotConfig,
     updateSessionBotConfig,
@@ -970,55 +1026,19 @@ export function useResetBotConversation() {
         });
 
         const nextBotConfig = createSessionBotConfigDoc({
-          customPrompt: profile?.customPrompt,
+          tone: profile?.tone,
+          instructions: profile?.instructions ?? profile?.customPrompt,
           mcpServerIds: profile?.mcpServerIds,
           skillNames: profile?.skillNames,
         });
         if (
-          nextBotConfig.customPrompt ||
+          nextBotConfig.tone ||
+          nextBotConfig.instructions ||
           nextBotConfig.mcpServerIds?.length ||
           nextBotConfig.skillNames?.length
         ) {
           await updateSessionBotConfig(created.sessionId, nextBotConfig);
         }
-
-        const welcomeBody =
-          profile?.botKind === 'specialist'
-            ? profile.description
-              ? t(
-                  'bot.specialist.welcomeWithDesc',
-                  'Hi! I am {{name}}, your specialist Bot for: {{description}}. Tell me what to handle or mount connectors in the right panel.',
-                  { name, description: profile.description }
-                )
-              : t(
-                  'bot.specialist.welcomeMessage',
-                  'Hi! I am {{name}}, your dedicated specialist Bot. Tell me what to handle or mount connectors in the right panel.',
-                  { name }
-                )
-            : t(
-                'bot.welcomeMessage',
-                '你好呀，我是 {{name}}，是 Lody 中的你的私人助手，你有什么事情需要我帮你处理吗？',
-                { name }
-              );
-        await addSessionHistory(
-          created.sessionId,
-          {
-            role: 'assistant',
-            timestamp: new Date().toISOString(),
-            finished: true,
-            read: true,
-            fileDiff: [],
-            items: [
-              {
-                type: 'coordinator_message',
-                id: 'bot-welcome',
-                body: welcomeBody,
-                createdAt: Date.now(),
-              },
-            ],
-          },
-          { dispatch: false }
-        );
 
         const strippedPrevMarker = stripArchivedBotCoordinatorMarker(currentSession);
         if (strippedPrevMarker) {
@@ -1049,7 +1069,6 @@ export function useResetBotConversation() {
       }
     },
     [
-      addSessionHistory,
       allExecutorConfigs,
       archiveSession,
       createSession,
@@ -1069,8 +1088,8 @@ export function useResetBotConversation() {
 
 /**
  * Connected workspace Bot onboarding host. Creates the unbound Bot session on
- * the chosen Lody Agent, seeds the initial greeting bubble directly into
- * history, and navigates straight into the Bot conversation.
+ * the chosen agent and navigates straight into the Bot conversation (which
+ * displays a UI-only empty state before the first user turn).
  */
 export function BotOnboarding({
   workspaceSlug,
@@ -1087,7 +1106,7 @@ export function BotOnboarding({
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
   const { machines } = useVisibleMachineMetas({ includeMachineFlock: false });
   const onlineMachines = useOnlineMachines();
-  const { createSession, addSessionHistory, updateSessionBotConfig } = useSessionActions();
+  const { createSession, updateSessionBotConfig } = useSessionActions();
   const [submitting, setSubmitting] = useState(false);
 
   const onlineIdSet = useMemo(() => new Set(onlineMachines.map((m) => m.id)), [onlineMachines]);
@@ -1109,13 +1128,15 @@ export function BotOnboarding({
 
   const handleComplete = async ({
     name,
-    customPrompt,
+    tone,
+    instructions,
     avatarUrl,
     machineId,
     agentConfig,
   }: {
     name: string;
-    customPrompt: string;
+    tone: string;
+    instructions: string;
     avatarUrl?: string;
     machineId: MachineId;
     agentConfig: AgentConfigMeta;
@@ -1142,35 +1163,10 @@ export function BotOnboarding({
         coordinator,
       });
 
-      const initialBotConfig = createSessionBotConfigDoc({ customPrompt });
-      if (initialBotConfig.customPrompt) {
+      const initialBotConfig = createSessionBotConfigDoc({ tone, instructions });
+      if (initialBotConfig.tone || initialBotConfig.instructions) {
         await updateSessionBotConfig(created.sessionId, initialBotConfig);
       }
-
-      const welcomeBody = t(
-        'bot.welcomeMessage',
-        '你好呀，我是 {{name}}，是 Lody 中的你的私人助手，你有什么事情需要我帮你处理吗？',
-        { name }
-      );
-      await addSessionHistory(
-        created.sessionId,
-        {
-          role: 'assistant',
-          timestamp: new Date().toISOString(),
-          finished: true,
-          read: true,
-          fileDiff: [],
-          items: [
-            {
-              type: 'coordinator_message',
-              id: 'bot-welcome',
-              body: welcomeBody,
-              createdAt: Date.now(),
-            },
-          ],
-        },
-        { dispatch: false }
-      );
 
       if (onCreated) {
         onCreated(created.sessionId);

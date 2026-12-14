@@ -17,6 +17,7 @@ import {
 } from '../src/components/project-mode/coordinator-bubble-avatar';
 import type { AgentConfigMeta, MachineId, SessionHistory, SessionId } from '@lody/shared';
 import { BotOnboardingView } from '../src/components/project-mode/bot-onboarding';
+import { BotConversationEmptyState } from '../src/components/project-mode/bot-conversation-empty-state';
 import { BotSessionTopBar, BotSidebarAvatar } from '../src/components/project-mode/lody-bot-icon';
 import { BotSettingView } from '../src/components/settings/bot-setting';
 import { WINDOW_DRAG_EXEMPT_CLASS } from '../src/ui/window-drag-region';
@@ -980,11 +981,12 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     vi.useRealTimers();
   });
 
-  it('walks through the 2-step Bot onboarding flow with custom avatar upload, restricts agent selection to Lody Agent, and renders custom identity across Bot UI', async () => {
+  it('walks through the 2-step Bot onboarding flow with custom avatar upload, pre-filled tone and instructions, and renders custom identity across Bot UI', async () => {
     await initI18n('zh_CN');
     const completions: Array<{
       name: string;
-      customPrompt: string;
+      tone: string;
+      instructions: string;
       avatarUrl?: string;
       machineId: MachineId;
       agentId: string;
@@ -1020,10 +1022,11 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         React.createElement(BotOnboardingView, {
           machines: [{ id: machineA, name: 'Mac Studio', isOnline: true }],
           lodyAgentConfigs: configs,
-          onComplete: ({ name, customPrompt, avatarUrl, machineId, agentConfig }) => {
+          onComplete: ({ name, tone, instructions, avatarUrl, machineId, agentConfig }) => {
             completions.push({
               name,
-              customPrompt,
+              tone,
+              instructions,
               avatarUrl,
               machineId,
               agentId: agentConfig.id,
@@ -1032,6 +1035,8 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         })
       );
     });
+
+    expect(container!.textContent).not.toContain('系统提示词');
 
     const avatarInput = container!.querySelector<HTMLInputElement>(
       '[data-bot-onboarding-avatar-input]'
@@ -1072,18 +1077,26 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
       nameInput!.blur();
     });
 
-    const promptArea = container!.querySelector<HTMLTextAreaElement>(
-      '[data-bot-onboarding-prompt]'
+    const toneArea = container!.querySelector<HTMLTextAreaElement>('[data-bot-onboarding-tone]');
+    const instructionsArea = container!.querySelector<HTMLTextAreaElement>(
+      '[data-bot-onboarding-instructions]'
     );
+    expect(toneArea?.value).toContain('长期协作者');
+    expect(container!.querySelector('[data-bot-onboarding-tone-reset]')).toBeNull();
+
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(
         window.HTMLTextAreaElement.prototype,
         'value'
       )?.set;
-      setter?.call(promptArea, '简洁直接，优先标注需要我确认的风险');
-      promptArea!.dispatchEvent(new Event('input', { bubbles: true }));
-      promptArea!.dispatchEvent(new Event('change', { bubbles: true }));
+      setter?.call(toneArea, '你是塞尔达公主，称呼我为林克。');
+      toneArea!.dispatchEvent(new Event('input', { bubbles: true }));
+      toneArea!.dispatchEvent(new Event('change', { bubbles: true }));
+      setter?.call(instructionsArea, '简洁直接，优先标注需要我确认的风险');
+      instructionsArea!.dispatchEvent(new Event('input', { bubbles: true }));
+      instructionsArea!.dispatchEvent(new Event('change', { bubbles: true }));
     });
+    expect(container!.querySelector('[data-bot-onboarding-tone-reset]')).not.toBeNull();
 
     const nextBtn = container!.querySelector<HTMLButtonElement>('[data-bot-onboarding-next]');
     await act(async () => {
@@ -1111,7 +1124,8 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
 
     expect(completions).toHaveLength(1);
     expect(completions[0]?.name).toBe('塞尔达');
-    expect(completions[0]?.customPrompt).toBe('简洁直接，优先标注需要我确认的风险');
+    expect(completions[0]?.tone).toBe('你是塞尔达公主，称呼我为林克。');
+    expect(completions[0]?.instructions).toBe('简洁直接，优先标注需要我确认的风险');
     expect(completions[0]?.avatarUrl).toMatch(/^data:image\/png;base64,/);
     expect(completions[0]?.machineId).toBe(machineA);
     expect(completions[0]?.agentId).toBe('cfg-pi-agent');
@@ -1206,9 +1220,14 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     expect(onRightClick).toHaveBeenCalledTimes(1);
   });
 
-  it('edits Bot name, custom circular avatar, and prompt in BotSettingView and opens settings from BotSessionTopBar', async () => {
+  it('edits Bot name, custom circular avatar, tone, and instructions in BotSettingView and renders BotConversationEmptyState', async () => {
     await initI18n('zh_CN');
-    const saved: Array<{ name: string; customPrompt: string; avatarUrl: string | null }> = [];
+    const saved: Array<{
+      name: string;
+      tone: string;
+      instructions: string;
+      avatarUrl: string | null;
+    }> = [];
     const onIdentityClick = vi.fn();
     const onTopBarNewChat = vi.fn();
     const onSettingsNewChat = vi.fn();
@@ -1222,14 +1241,23 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
             botName: '塞尔达',
             machineName: 'Mac Studio',
             onIdentityClick,
-            identityTitle: '个人助手',
+            identityTitle: 'Bot 设置',
             onNewConversation: onTopBarNewChat,
             newConversationLabel: '新建对话',
+          }),
+          React.createElement(BotConversationEmptyState, {
+            profile: {
+              botKind: 'specialist',
+              visibility: 'private',
+              name: '发布助手',
+              description: '负责版本发布与检查清单',
+            },
           }),
           React.createElement(BotSettingView, {
             hasBot: true,
             initialName: '塞尔达',
-            initialCustomPrompt: '旧提示词',
+            initialTone: '',
+            initialInstructions: '旧指令',
             initialAvatarUrl: null,
             machineName: 'Mac Studio',
             agentName: 'Lody Agent 主配置',
@@ -1241,6 +1269,11 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         )
       );
     });
+
+    const emptyState = container!.querySelector('[data-testid="bot-conversation-empty-state"]');
+    expect(emptyState?.textContent).toContain('发布助手');
+    expect(emptyState?.textContent).toContain('负责版本发布与检查清单');
+    expect(emptyState?.textContent).not.toContain('私人助手');
 
     const topBarSettingsBtn = container!.querySelector<HTMLButtonElement>(
       '[data-bot-topbar-settings]'
@@ -1284,9 +1317,14 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
     ).toMatch(/^data:image\/png;base64,/);
 
     const nameInput = container!.querySelector<HTMLInputElement>('[data-bot-settings-name-input]');
-    const promptInput = container!.querySelector<HTMLTextAreaElement>(
-      '[data-bot-settings-prompt-input]'
+    const toneInput = container!.querySelector<HTMLTextAreaElement>(
+      '[data-bot-settings-tone-input]'
     );
+    const instructionsInput = container!.querySelector<HTMLTextAreaElement>(
+      '[data-bot-settings-instructions-input]'
+    );
+    expect(toneInput?.value).toContain('长期协作者');
+
     await act(async () => {
       const inputSetter = Object.getOwnPropertyDescriptor(
         window.HTMLInputElement.prototype,
@@ -1300,9 +1338,13 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
         window.HTMLTextAreaElement.prototype,
         'value'
       )?.set;
-      areaSetter?.call(promptInput, '保持简洁，优先列出风险');
-      promptInput!.dispatchEvent(new Event('input', { bubbles: true }));
-      promptInput!.dispatchEvent(new Event('change', { bubbles: true }));
+      areaSetter?.call(toneInput, '用海拉鲁骑士的简洁口吻沟通');
+      toneInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      toneInput!.dispatchEvent(new Event('change', { bubbles: true }));
+
+      areaSetter?.call(instructionsInput, '保持简洁，优先列出风险');
+      instructionsInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      instructionsInput!.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
     expect(saveBtn?.disabled).toBe(false);
@@ -1312,7 +1354,8 @@ describe('CoordinatorBubbleAvatar and vector Lottie player', () => {
 
     expect(saved).toHaveLength(1);
     expect(saved[0]?.name).toBe('林克');
-    expect(saved[0]?.customPrompt).toBe('保持简洁，优先列出风险');
+    expect(saved[0]?.tone).toBe('用海拉鲁骑士的简洁口吻沟通');
+    expect(saved[0]?.instructions).toBe('保持简洁，优先列出风险');
     expect(saved[0]?.avatarUrl).toMatch(/^data:image\/png;base64,/);
   });
 

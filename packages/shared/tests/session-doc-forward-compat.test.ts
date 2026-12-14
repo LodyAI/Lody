@@ -498,7 +498,8 @@ describe('createSessionControlPlaneMirror', () => {
     const mirror = createSessionMirror(doc);
     mirror.setState((draft) => {
       draft.botConfig = createSessionBotConfigDoc({
-        customPrompt: 'Confirm tag versions before publishing.',
+        tone: 'Speak concisely like a calm release engineer.',
+        instructions: 'Confirm tag versions before publishing.',
         mcpServerIds: ['mcp-github' as McpServerId],
         skillNames: ['release-checklist', 'changelog-sync'],
       });
@@ -509,7 +510,8 @@ describe('createSessionControlPlaneMirror', () => {
     const readerMirror = createSessionMirror(reopened);
     const persistedBotConfig = readerMirror.getState().botConfig;
     expect(persistedBotConfig).toEqual({
-      customPrompt: 'Confirm tag versions before publishing.',
+      tone: 'Speak concisely like a calm release engineer.',
+      instructions: 'Confirm tag versions before publishing.',
       mcpServerIds: ['mcp-github'],
       skillNames: ['release-checklist', 'changelog-sync'],
     });
@@ -525,15 +527,20 @@ describe('createSessionControlPlaneMirror', () => {
       },
     };
     expect(readSessionBotProfile(legacyMeta)).toMatchObject({
+      instructions: 'Legacy prompt in workspace meta',
       customPrompt: 'Legacy prompt in workspace meta',
       mcpServerIds: ['mcp-old'],
       skillNames: ['old-skill'],
     });
     expect(readSessionBotProfile(legacyMeta, persistedBotConfig)).toMatchObject({
+      tone: 'Speak concisely like a calm release engineer.',
+      instructions: 'Confirm tag versions before publishing.',
       customPrompt: 'Confirm tag versions before publishing.',
       mcpServerIds: ['mcp-github'],
       skillNames: ['release-checklist', 'changelog-sync'],
     });
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('tone');
+    expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('instructions');
     expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('customPrompt');
     expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('mcpServerIds');
     expect(readSessionBotProfile(legacyMeta, {})).not.toHaveProperty('skillNames');
