@@ -403,19 +403,17 @@ mod cases {
         let sid = "s_roost_page";
         let total = 4_105usize;
 
-        for i in 0..total {
-            roost_append_raw_entry(
-                &hub,
-                &ws,
-                sid,
-                &json!({
+        let entries: Vec<Value> = (0..total)
+            .map(|i| {
+                json!({
                     "id": format!("turn-{i:04}"),
                     "role": "user",
                     "seq": i,
-                }),
-            )
-            .expect("append roost entry");
-        }
+                })
+            })
+            .collect();
+        roost::roost_seed_raw_entries_batch(&hub, &ws, sid, &entries)
+            .expect("batch seed roost entries");
 
         let stored = roost_read_stored_entries(&hub, &ws, sid).expect("read all roost entries");
         assert_eq!(

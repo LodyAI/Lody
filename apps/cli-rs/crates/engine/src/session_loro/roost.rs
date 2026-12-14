@@ -2456,6 +2456,40 @@ pub(crate) fn roost_append_raw_entry(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn roost_seed_raw_entries_batch(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    entries: &[Value],
+) -> PortResult<()> {
+    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
+    let seed = hub.roost_writer_seed_b64().to_string();
+    for chunk in entries.chunks(512) {
+        let mut writes = Vec::with_capacity(chunk.len());
+        for entry in chunk {
+            let business_id = entry_business_id(entry).ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "roost_seed_raw_entries_batch requires entry id",
+                )
+            })?;
+            let envelope = build_lody_message_envelope(business_id, "primary", entry);
+            let key_b64 = lody_message_binding_key_b64("message", business_id, "primary");
+            let content_json = serde_json::to_string(&envelope)
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            writes.push(RoostBatchWrite::CreateOnce {
+                key_b64,
+                parents: Vec::new(),
+                content_json,
+            });
+        }
+        execute_batch(hub, workspace_id, &room, &seed, writes)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn roost_upsert_raw_entry_with_seal(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,

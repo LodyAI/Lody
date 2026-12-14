@@ -16,33 +16,71 @@ use std::time::{Duration, Instant};
 const A: &str = "cloud-a";
 const B: &str = "cloud-b";
 
-fn lody_binary() -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let profile = std::env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            exe.ancestors()
-                .skip(1)
-                .find(|p| {
-                    p.join(".cargo-lock").is_file()
-                        || p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| matches!(n, "debug" | "release"))
-                })
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_else(|| root.join("target").join("debug"));
-    let mut build = Command::new(env!("CARGO"));
-    build
-        .current_dir(&root)
-        .args(["build", "--locked", "-p", "lody"]);
-    if profile.file_name().and_then(|n| n.to_str()) == Some("release") {
-        build.arg("--release");
+fn lody_binary_is_fresh(bin_path: &Path, stamp_path: &Path) -> bool {
+    let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(exe_mtime) = std::env::current_exe()
+        .and_then(fs::metadata)
+        .and_then(|m| m.modified())
+    else {
+        return false;
+    };
+    if bin_mtime >= exe_mtime {
+        return true;
     }
-    assert!(build.status().unwrap().success());
-    let bin = profile.join(if cfg!(windows) { "lody.exe" } else { "lody" });
-    assert!(bin.exists(), "expected lody binary at {}", bin.display());
-    bin
+    fs::metadata(stamp_path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|stamp_mtime| stamp_mtime >= exe_mtime)
+}
+
+fn lody_binary() -> PathBuf {
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let profile = std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                exe.ancestors()
+                    .skip(1)
+                    .find(|p| {
+                        p.join(".cargo-lock").is_file()
+                            || p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| matches!(n, "debug" | "release"))
+                    })
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_else(|| root.join("target").join("debug"));
+        let bin = profile.join(if cfg!(windows) { "lody.exe" } else { "lody" });
+        let stamp = profile.join(".lody-test-bin-lody.stamp");
+        if !lody_binary_is_fresh(&bin, &stamp) {
+            let lock_path = profile.join(".lody-test-bin-lody.lock");
+            let lock_file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .expect("open lody build lock");
+            let mut lock = fd_lock::RwLock::new(lock_file);
+            let _lock_guard = lock.write().expect("acquire lody build lock");
+            if !lody_binary_is_fresh(&bin, &stamp) {
+                let mut build = Command::new(env!("CARGO"));
+                build
+                    .current_dir(&root)
+                    .args(["build", "--locked", "-p", "lody"]);
+                if profile.file_name().and_then(|n| n.to_str()) == Some("release") {
+                    build.arg("--release");
+                }
+                assert!(build.status().unwrap().success());
+                drop(fs::write(&stamp, b"ok"));
+            }
+        }
+        assert!(bin.exists(), "expected lody binary at {}", bin.display());
+        bin
+    })
+    .clone()
 }
 
 struct TestMachine {

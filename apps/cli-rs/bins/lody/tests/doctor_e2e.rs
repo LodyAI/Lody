@@ -612,12 +612,21 @@ fn roost_idle_steer_takes_ownership_over_machine_rpc_and_prevents_replay_across_
             .expect("apps/cli-rs dir");
         let lody_bin = Path::new(env!("CARGO_BIN_EXE_lody"));
         let profile_dir = lody_bin.parent().expect("bin profile dir");
-        let acp_bin = profile_dir.join("lody-scripted-acp");
-        let mut cmd = Command::new(env!("CARGO"));
-        cmd.current_dir(&cli_rs_dir)
-            .args(["build", "-j", "2", "-p", "lody-scripted-acp"]);
-        let status = cmd.status().expect("cargo build scripted-acp");
-        assert!(status.success(), "cargo build lody-scripted-acp failed");
+        let acp_bin = profile_dir.join(if cfg!(windows) {
+            "lody-scripted-acp.exe"
+        } else {
+            "lody-scripted-acp"
+        });
+        if !acp_bin.exists() {
+            let mut cmd = Command::new(env!("CARGO"));
+            cmd.current_dir(&cli_rs_dir)
+                .args(["build", "--locked", "-p", "lody-scripted-acp"]);
+            if profile_dir.file_name().and_then(|n| n.to_str()) == Some("release") {
+                cmd.arg("--release");
+            }
+            let status = cmd.status().expect("cargo build scripted-acp");
+            assert!(status.success(), "cargo build lody-scripted-acp failed");
+        }
         assert!(acp_bin.exists(), "missing scripted acp at {:?}", acp_bin);
         acp_bin
     }
@@ -673,7 +682,7 @@ fn roost_idle_steer_takes_ownership_over_machine_rpc_and_prevents_replay_across_
                         if let Some(m) = probe_live_daemon(data_dir) {
                             return m;
                         }
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                 })
                 .await
@@ -838,7 +847,7 @@ fn roost_idle_steer_takes_ownership_over_machine_rpc_and_prevents_replay_across_
                     if user_done && let Some(a) = asst {
                         return a.clone();
                     }
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             })
             .await
