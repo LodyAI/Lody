@@ -69,7 +69,8 @@ export const toLegacyRequestPermission = (
       ? domainToolContentToLegacy(
           tc.content
             .map(mapV2ToolContentBlock)
-            .filter((block): block is DomainToolCallContentBlock => block !== null)
+            .filter((block): block is DomainToolCallContentBlock => block !== null),
+          exactFileDiffTextFromToolResult(tc.rawOutput)
         )
       : undefined;
     const mappedLocations = Array.isArray(tc.locations)
@@ -286,54 +287,81 @@ const domainContentBlockToLegacy = (block: DomainContentBlock): Record<string, u
   }
 };
 
+interface ExactFileDiffText {
+  readonly path: string;
+  readonly oldText: string | null;
+  readonly newText: string;
+}
+
+/**
+ * V2 diff content carries operations plus an optional git patch, not the file's
+ * full before/after text. A completed edit/write tool result, however, carries
+ * exact `details.oldText` / `details.newText`. Prefer those strings over either
+ * the patch or the empty change placeholders: projecting the patch as `newText`
+ * turns every modified file into a whole-file addition in turn diffs.
+ */
+const exactFileDiffTextFromToolResult = (rawOutput: unknown): ExactFileDiffText | undefined => {
+  if (!isPlainRecord(rawOutput)) return undefined;
+  const details = isPlainRecord(rawOutput.details) ? rawOutput.details : undefined;
+  if (details === undefined) return undefined;
+  const path =
+    typeof details.absolutePath === 'string' && details.absolutePath.length > 0
+      ? details.absolutePath
+      : typeof details.path === 'string' && details.path.length > 0
+        ? details.path
+        : undefined;
+  const newText = typeof details.newText === 'string' ? details.newText : undefined;
+  const oldText =
+    details.oldText === null
+      ? null
+      : typeof details.oldText === 'string'
+        ? details.oldText
+        : undefined;
+  if (path === undefined || newText === undefined || oldText === undefined) return undefined;
+  return { path, oldText, newText };
+};
+
+const legacyDiffBlock = (diff: ExactFileDiffText): Record<string, unknown> => ({
+  type: 'diff',
+  path: diff.path,
+  oldText: diff.oldText,
+  newText: diff.newText,
+});
+
 const domainToolContentToLegacy = (
-  blocks: readonly DomainToolCallContentBlock[] | undefined
+  blocks: readonly DomainToolCallContentBlock[] | undefined,
+  exactDiff?: ExactFileDiffText
 ): Array<Record<string, unknown>> | undefined => {
-  if (blocks === undefined) return undefined;
+  if (blocks === undefined && exactDiff === undefined) return undefined;
+  // An explicit empty list is a clear, even when the result carries diff details.
+  if (blocks !== undefined && blocks.length === 0) return [];
   const out: Array<Record<string, unknown>> = [];
-  for (const item of blocks) {
+  let emittedExactDiff = false;
+  let skippedUnrepresentableDiff = false;
+  for (const item of blocks ?? []) {
     if (item.type === 'content') {
       const inner = domainContentBlockToLegacy(item.content);
       if (inner) out.push({ type: 'content', content: inner });
     } else if (item.type === 'diff') {
-      const diff = item.diff;
-      if (diff.kind === 'git_patch') {
-        const changes = diff.changes ?? [];
-        if (changes.length === 0) {
-          if (diff.patch) {
-            out.push({ type: 'diff', path: 'patch', oldText: '', newText: diff.patch });
-          }
-        } else {
-          for (let idx = 0; idx < changes.length; idx += 1) {
-            const ch = changes[idx]!;
-            const changePath = ch.type === 'rename' ? ch.newPath : ch.path;
-            out.push({
-              type: 'diff',
-              path: changePath,
-              oldText: ch.type === 'create' ? null : '',
-              newText: idx === 0 ? diff.patch : '',
-            });
-          }
-        }
+      // A canonical v2 diff has no full file text. Keep exactly one exact diff
+      // from the tool result; never project a patch or empty placeholder as the
+      // file's newText.
+      if (exactDiff !== undefined && !emittedExactDiff) {
+        out.push(legacyDiffBlock(exactDiff));
+        emittedExactDiff = true;
       } else {
-        for (const ch of diff.changes) {
-          if (ch.type === 'create') {
-            out.push({ type: 'diff', path: ch.path, oldText: null, newText: ch.newText });
-          } else if (ch.type === 'delete') {
-            out.push({ type: 'diff', path: ch.path, oldText: ch.oldText, newText: '' });
-          } else if (ch.type === 'modify') {
-            out.push({ type: 'diff', path: ch.path, oldText: ch.oldText, newText: ch.newText });
-          } else if (ch.type === 'rename') {
-            out.push({ type: 'diff', path: ch.newPath, oldText: '', newText: '' });
-          } else {
-            out.push({ type: 'diff', path: ch.path, oldText: '', newText: '' });
-          }
-        }
+        skippedUnrepresentableDiff = true;
       }
     } else if (item.type === 'terminal') {
       out.push({ type: 'terminal', terminalId: item.terminalId });
     }
   }
+  if (exactDiff !== undefined && !emittedExactDiff) {
+    out.push(legacyDiffBlock(exactDiff));
+  }
+  // Preserve an explicit empty content list (a clear), but a diff we could not
+  // represent leaves the earlier content untouched instead of clearing it.
+  if (out.length === 0) return blocks === undefined || skippedUnrepresentableDiff ? undefined : [];
   return out;
 };
 
@@ -432,7 +460,8 @@ const buildLegacyToolCallUpdatePayload = (
   linkedTerminal: StoredTerminalSnapshot | undefined,
   isChild: boolean
 ): Record<string, unknown> => {
-  const legacyContent = domainToolContentToLegacy(entity.content);
+  const exactDiff = exactFileDiffTextFromToolResult(entity.rawOutput);
+  const legacyContent = domainToolContentToLegacy(entity.content, exactDiff);
   const contentWithTerminal =
     !isChild &&
     linkedTerminal &&

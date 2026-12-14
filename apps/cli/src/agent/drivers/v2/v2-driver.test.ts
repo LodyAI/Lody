@@ -1491,7 +1491,50 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     setRootWireSession(store, asAgentWireSessionId('v2-unit-1'));
     const transitions = domainDiffEvents.map((ev) => applyDomainEventToEntityStore(store, ev));
     const legacyProjected = projectEntityTransitionsToLegacyNotifications(transitions, 'v2-unit-1');
-    expect(legacyProjected).toEqual([
+    // A patch has no full file text: the legacy projection must not turn it (or
+    // the empty change placeholders) into a whole-file diff. The completed tool
+    // result's exact details.oldText/newText is the only safe source.
+    expect(legacyProjected).toHaveLength(1);
+    expect(legacyProjected[0]?.update).toMatchObject({ sessionUpdate: 'tool_call' });
+    expect(legacyProjected[0]?.update).not.toHaveProperty('content');
+  });
+
+  it('projects exact edit details to a legacy diff instead of the v2 git patch', () => {
+    const scope = rootSessionScope(asAgentWireSessionId('v2-unit-exact-diff'));
+    const update: v2.UpdateSessionNotification = {
+      sessionId: 'v2-unit-exact-diff',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-exact-diff',
+        title: 'Edit src/a.ts',
+        content: [
+          {
+            type: 'diff',
+            changes: [{ operation: 'modify', path: 'src/a.ts' }],
+            patch: { format: 'git', text: 'diff --git a/src/a.ts b/src/a.ts' },
+          },
+        ],
+        rawOutput: {
+          details: {
+            path: 'src/a.ts',
+            absolutePath: 'src/a.ts',
+            oldText: 'before\n',
+            newText: 'after\n',
+          },
+        },
+      },
+    };
+
+    const events = mapV2SessionNotification(update, () => scope);
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId('v2-unit-exact-diff'));
+    const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
+    const projected = projectEntityTransitionsToLegacyNotifications(
+      transitions,
+      'v2-unit-exact-diff'
+    );
+
+    expect(projected).toEqual([
       expect.objectContaining({
         update: expect.objectContaining({
           sessionUpdate: 'tool_call',
@@ -1499,14 +1542,60 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
             {
               type: 'diff',
               path: 'src/a.ts',
-              oldText: null,
-              newText: 'diff --git a/src/a.ts b/src/a.ts',
+              oldText: 'before\n',
+              newText: 'after\n',
             },
+          ],
+        }),
+      }),
+    ]);
+  });
+
+  it('projects exact write details with a null pre-image as a create diff', () => {
+    const scope = rootSessionScope(asAgentWireSessionId('v2-unit-exact-create'));
+    const update: v2.UpdateSessionNotification = {
+      sessionId: 'v2-unit-exact-create',
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-exact-create',
+        title: 'Write src/new.ts',
+        content: [
+          {
+            type: 'diff',
+            changes: [{ operation: 'add', path: 'src/new.ts' }],
+            patch: { format: 'git', text: 'diff --git a/src/new.ts b/src/new.ts' },
+          },
+        ],
+        rawOutput: {
+          details: {
+            path: 'src/new.ts',
+            absolutePath: 'src/new.ts',
+            oldText: null,
+            newText: 'export const value = 1;\n',
+          },
+        },
+      },
+    };
+
+    const events = mapV2SessionNotification(update, () => scope);
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId('v2-unit-exact-create'));
+    const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
+    const projected = projectEntityTransitionsToLegacyNotifications(
+      transitions,
+      'v2-unit-exact-create'
+    );
+
+    expect(projected).toEqual([
+      expect.objectContaining({
+        update: expect.objectContaining({
+          sessionUpdate: 'tool_call',
+          content: [
             {
               type: 'diff',
-              path: 'src/b.ts',
-              oldText: '',
-              newText: '',
+              path: 'src/new.ts',
+              oldText: null,
+              newText: 'export const value = 1;\n',
             },
           ],
         }),
@@ -2084,7 +2173,7 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     );
   });
 
-  it('preserves V2 request_permission toolCall content, locations, description, and tool name in legacy projection', () => {
+  it('preserves V2 request_permission locations, description, and tool name without fabricating file text from a patch', () => {
     const legacy = toLegacyRequestPermission('req-perm-1', {
       sessionId: 'v2-sess',
       title: 'Edit file',
@@ -2115,19 +2204,14 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
       title: 'Edit file',
       kind: 'edit',
       locations: [{ path: '/repo/src/app.ts', line: 42 }],
-      content: [
-        {
-          type: 'diff',
-          path: '/repo/src/app.ts',
-          oldText: '',
-          newText: '@@ -1 +1 @@\n-old\n+new\n',
-        },
-      ],
       _meta: {
         'ai.lody/tool_name': 'Edit',
         lody: { toolName: 'Edit' },
       },
     });
+    // The patch has no full before/after text, so it cannot become a legacy
+    // diff block; the permission card keeps locations and reason instead.
+    expect(legacy.toolCall).not.toHaveProperty('content');
     expect(legacy._meta).toEqual({
       permission: { description: 'Apply schema migration outside workspace root' },
     });
