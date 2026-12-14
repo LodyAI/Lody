@@ -15,7 +15,7 @@ import { FloatingFocusManager, type VirtualElement } from '@floating-ui/react';
 import * as stylex from '@stylexjs/stylex';
 import * as React from 'react';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { getDataState, useMentionContext } from './mention-root';
 import { MentionMobilePanel, useIsMentionMobile } from './mention-mobile-content';
 

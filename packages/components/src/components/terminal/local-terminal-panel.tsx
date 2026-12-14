@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal, type ILink } from '@xterm/xterm';
 import { useAtomValue } from 'jotai';

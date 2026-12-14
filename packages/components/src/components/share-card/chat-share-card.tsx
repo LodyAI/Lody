@@ -1,9 +1,9 @@
 import { Fragment, type CSSProperties, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { readMessageQuote, sanitizeMessageTextSpans, type MessageTextSpan } from '@lody/shared';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { MarkdownRenderer } from '@/components/ai-gui/markdown-renderer';
-import { scopedConversationTheme } from '@/components/ai-gui/conversation.tokens.stylex';
+import { scopedConversationTheme } from '@lody/views/conversation/tokens.stylex';
 import {
   getMentionKindIcon,
   MENTION_CHIP_CLASS_NAME,

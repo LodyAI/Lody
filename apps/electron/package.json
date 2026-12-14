@@ -91,6 +91,7 @@
     "@electron-toolkit/tsconfig": "^2.0.0",
     "@lody/components": "workspace:*",
     "@lody/ui": "workspace:*",
+    "@lody/views": "workspace:*",
     "@lody/configs": "workspace:*",
     "@types/node": "catalog:",
     "@types/react": "catalog:",

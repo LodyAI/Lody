@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { MoreHorizontal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { themeColors } from '../../style/theme-colors.stylex';
 import { themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import type { SessionFileMenuItem } from '@/hooks/use-session-file-actions';

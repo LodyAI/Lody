@@ -46,7 +46,7 @@ import {
   type SessionPullRequestMeta,
   type SessionPullRequestView,
 } from '@lody/shared';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
 import { writeTextToClipboard } from '@/lib/clipboard';
@@ -1132,9 +1132,7 @@ export function ContextChip({
   const StatusIcon = statusMeta?.icon ?? LocationIcon;
   const parsedPr = pr ? parsePullRequestUrl(pr.url) : null;
   const prProvider = parsedPr?.provider ?? 'github';
-  const prNumber = pr
-    ? (parsedPr?.number ?? getSessionPullRequestLegacyFields(pr).number)
-    : null;
+  const prNumber = pr ? (parsedPr?.number ?? getSessionPullRequestLegacyFields(pr).number) : null;
   const value = pr
     ? prNumber
       ? formatPullRequestNumber(prProvider, prNumber)

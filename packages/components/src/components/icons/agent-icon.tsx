@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { Bot, SquareTerminal } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   REGISTRY_ACP_AGENTS,
   getBuiltinAgentByAgentType,

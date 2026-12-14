@@ -15,7 +15,10 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // Directories to scan for translation key usage
-const scanDirs = [path.join(repoRoot, 'packages', 'components', 'src')];
+const scanDirs = [
+  path.join(repoRoot, 'packages', 'components', 'src'),
+  path.join(repoRoot, 'packages', 'views', 'src'),
+];
 
 // Translation files to check
 const translationFiles = [

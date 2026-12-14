@@ -28,7 +28,7 @@ import {
   runImagePreviewContextMenu,
   type ImagePreviewExportOutcome,
 } from '@/lib/image-preview-export';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import 'react-photo-view/dist/react-photo-view.css';
 import './zoomable-image-viewer.css';
 

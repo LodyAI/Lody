@@ -14,7 +14,7 @@ import { Button } from '@lody/ui/button';
 import { isDomNode } from '@lody/ui/dom-realm';
 import { useModalContainerElement } from '@lody/ui/popup-container';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { themeSpace } from '../../style/theme-scale.stylex';
 import { WINDOW_CAPTION_CLEAR_TOP } from '@/ui/window-drag-region';
 
@@ -238,7 +238,8 @@ export function computeAnchoredScrollCorrection({
 const measureViewport = (surface: HTMLElement | null) => {
   const ownerWindow = surface?.ownerDocument?.defaultView ?? window;
   return {
-    containerWidth: surface && surface.clientWidth > 0 ? surface.clientWidth : ownerWindow.innerWidth,
+    containerWidth:
+      surface && surface.clientWidth > 0 ? surface.clientWidth : ownerWindow.innerWidth,
     containerHeight:
       surface && surface.clientHeight > 0 ? surface.clientHeight : ownerWindow.innerHeight,
   };

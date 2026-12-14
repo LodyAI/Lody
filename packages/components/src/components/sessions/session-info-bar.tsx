@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { space } from '@lody/ui/tokens/scales.stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { LockKeyhole, MonitorPlay, Smartphone } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
@@ -438,7 +438,12 @@ export function SessionInfoBar({
     switch (key) {
       case 'status':
         return status ? (
-          <StatusChip key={key} state={status} onWakeCloudMachine={onWakeCloudMachine} {...itemMode} />
+          <StatusChip
+            key={key}
+            state={status}
+            onWakeCloudMachine={onWakeCloudMachine}
+            {...itemMode}
+          />
         ) : null;
       case 'goal':
         return hasGoal && goal ? (

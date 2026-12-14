@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { runtimeAtom } from '@/atoms/runtime';
 import { useEffect, useMemo, useState } from 'react';
 import { useAtomValue } from 'jotai';

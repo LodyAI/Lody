@@ -1,7 +1,7 @@
 import { useRef, useState, type ComponentType, type ReactNode, type SVGProps } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Popover } from '@lody/ui/popover';
 import { INFO_BAR_TEXT_CLASS } from './info-bar-type';
 import { themeColors } from '../../style/theme-colors.stylex';
