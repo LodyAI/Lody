@@ -1302,6 +1302,9 @@ impl SessionActor {
                 // Preserve worktree, ignored files, and session branch across archive (deferred
                 // to grace-window GC like TS); drop only the in-memory lease holder.
                 drop(self.worktree_lease.take());
+                // Close control_rx before replying so `handle.is_closed()` is synchronously
+                // true as soon as `handle.archive().await` returns.
+                self.control_rx.close();
                 reply
                     .send(Ok(()))
                     .log_trace_opaque("actor.archive_reply_send");
