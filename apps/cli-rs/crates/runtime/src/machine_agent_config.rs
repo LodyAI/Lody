@@ -125,8 +125,9 @@ fn verify_workspace_and_owner(
     let mut catalog_owner: Option<String> = None;
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
-        catalog_owner = read_catalog_or_local_owner(dir)?;
-        if let Some(catalog) = read_workspace_catalog(dir)? {
+        let catalog = read_workspace_catalog(dir)?;
+        catalog_owner = read_catalog_or_local_owner(dir, catalog.as_ref())?;
+        if let Some(catalog) = catalog {
             let rows = catalog["workspaces"].as_array().ok_or_else(|| {
                 PortError::new(
                     PortErrorKind::Unavailable,
@@ -266,8 +267,11 @@ fn read_workspace_catalog(data_dir: &Path) -> PortResult<Option<Value>> {
     }
 }
 
-fn read_catalog_or_local_owner(data_dir: &Path) -> PortResult<Option<String>> {
-    if let Some(catalog) = read_workspace_catalog(data_dir)?
+fn read_catalog_or_local_owner(
+    data_dir: &Path,
+    catalog: Option<&Value>,
+) -> PortResult<Option<String>> {
+    if let Some(catalog) = catalog
         && let Some(uid) = non_empty_str(catalog.pointer("/identity/userId"))
     {
         return Ok(Some(uid.to_string()));
