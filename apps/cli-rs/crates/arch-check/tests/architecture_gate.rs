@@ -639,6 +639,34 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Files pulled in only through `#[cfg(test)] #[path = "..."] mod ...;` are
+/// test modules, not production source.
+fn cfg_test_path_modules(files: &[PathBuf]) -> std::collections::BTreeSet<PathBuf> {
+    let mut modules = std::collections::BTreeSet::new();
+    for file in files {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        let Some(dir) = file.parent() else {
+            continue;
+        };
+        let mut previous_is_cfg_test = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if previous_is_cfg_test
+                && let Some(rel) = line
+                    .strip_prefix("#[path = \"")
+                    .and_then(|rest| rest.strip_suffix("\"]"))
+            {
+                let joined = dir.join(rel);
+                modules.insert(fs::canonicalize(&joined).unwrap_or(joined));
+            }
+            previous_is_cfg_test = line == "#[cfg(test)]";
+        }
+    }
+    modules
+}
+
 fn production_src_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut results = Vec::new();
     for group in ["crates", "bins"] {
@@ -663,8 +691,12 @@ fn production_src_files(root: &Path) -> Vec<(String, PathBuf)> {
             }
             let mut files = Vec::new();
             collect_rs_files(&src, &mut files);
+            let test_modules = cfg_test_path_modules(&files);
             for file in files {
-                if file.file_name().and_then(|n| n.to_str()) == Some("loro_runner_tests.rs") {
+                if file.file_name().and_then(|n| n.to_str()) == Some("loro_runner_tests.rs")
+                    || test_modules
+                        .contains(&fs::canonicalize(&file).unwrap_or_else(|_| file.clone()))
+                {
                     continue;
                 }
                 results.push((name.to_string(), file));
