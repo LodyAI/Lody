@@ -3531,6 +3531,7 @@
   "projectMode.childAttention.replyPlaceholder": "Répondre directement à cette tâche…",
   "projectMode.coordinator.defaultStatus": "Analyse en cours…",
   "projectMode.coordinator.name": "Assistant",
+  "projectMode.globalNeedsYouToast.failed": "Nécessite votre attention",
   "projectMode.needsYouIsland.button": "En attente de décision",
   "projectMode.needsYouIsland.count": "{{count}} vous attendent",
   "projectMode.needsYouIsland.inputPlaceholder": "Aucune ne convient ? Écrivez votre propre réponse…",

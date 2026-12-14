@@ -587,6 +587,10 @@ export type SessionCoordinatorMarker = {
   description?: string;
   avatarUrl?: string;
   visibility?: SessionBotVisibility;
+  /** Timestamp (ms) of the latest decision/action card emitted by this Bot for cross-view alerts. */
+  pendingDecisionAt?: number;
+  /** Bounded single-line title of that pending decision card (<= 80 chars). */
+  pendingDecisionTitle?: string;
   /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */
   customPrompt?: string;
   /** @deprecated Legacy pre-decoupling field kept read-only for older sessions; write to `SessionDoc.botConfig`. */

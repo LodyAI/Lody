@@ -16,6 +16,7 @@ export const DEFAULT_BOT_TONE =
 export const BOT_NAME_MAX_CHARS = 120;
 export const BOT_DESCRIPTION_MAX_CHARS = 280;
 export const BOT_AVATAR_URL_MAX_CHARS = 24_000;
+export const BOT_PENDING_DECISION_TITLE_MAX_CHARS = 80;
 
 export const SESSION_COORDINATOR_MARKER: SessionCoordinatorMarker = { version: 1 };
 
@@ -38,6 +39,8 @@ export type SessionBotProfile = {
   readonly customPrompt?: string;
   readonly avatarUrl?: string;
   readonly visibility: SessionBotVisibility;
+  readonly pendingDecisionAt?: number;
+  readonly pendingDecisionTitle?: string;
   readonly mcpServerIds?: readonly McpServerId[];
   readonly skillNames?: readonly string[];
 };
@@ -76,6 +79,8 @@ export const createSessionCoordinatorMarker = (profile?: {
   description?: string | null;
   avatarUrl?: string | null;
   visibility?: SessionBotVisibility | null;
+  pendingDecisionAt?: number | null;
+  pendingDecisionTitle?: string | null;
 }): SessionCoordinatorMarker => {
   const botId = profile?.botId?.trim();
   const botKind: SessionBotKind = profile?.botKind === 'specialist' ? 'specialist' : 'primary';
@@ -90,6 +95,15 @@ export const createSessionCoordinatorMarker = (profile?: {
       : botKind === 'specialist'
         ? 'private'
         : 'workspace';
+  const pendingDecisionAt =
+    typeof profile?.pendingDecisionAt === 'number' &&
+    Number.isFinite(profile.pendingDecisionAt) &&
+    profile.pendingDecisionAt > 0
+      ? profile.pendingDecisionAt
+      : undefined;
+  const pendingDecisionTitle = pendingDecisionAt
+    ? normalizeBoundedText(profile?.pendingDecisionTitle, BOT_PENDING_DECISION_TITLE_MAX_CHARS)
+    : undefined;
   return {
     version: 1,
     mode: 'bot',
@@ -99,6 +113,8 @@ export const createSessionCoordinatorMarker = (profile?: {
     ...(description ? { description } : {}),
     ...(avatarUrl ? { avatarUrl } : {}),
     ...(visibility !== (botKind === 'specialist' ? 'private' : 'workspace') ? { visibility } : {}),
+    ...(pendingDecisionAt ? { pendingDecisionAt } : {}),
+    ...(pendingDecisionTitle ? { pendingDecisionTitle } : {}),
   };
 };
 
@@ -204,6 +220,8 @@ export const readSessionBotProfile = (
         customPrompt?: unknown;
         avatarUrl?: unknown;
         visibility?: unknown;
+        pendingDecisionAt?: unknown;
+        pendingDecisionTitle?: unknown;
         mcpServerIds?: unknown;
         skillNames?: unknown;
       }
@@ -221,6 +239,15 @@ export const readSessionBotProfile = (
       : botKind === 'specialist'
         ? 'private'
         : 'workspace';
+  const pendingDecisionAt =
+    typeof marker?.pendingDecisionAt === 'number' &&
+    Number.isFinite(marker.pendingDecisionAt) &&
+    marker.pendingDecisionAt > 0
+      ? marker.pendingDecisionAt
+      : undefined;
+  const pendingDecisionTitle = pendingDecisionAt
+    ? normalizeBoundedText(marker?.pendingDecisionTitle, BOT_PENDING_DECISION_TITLE_MAX_CHARS)
+    : undefined;
   const parsedDocConfig = readSessionBotConfigDoc(botConfig);
   const tone = parsedDocConfig?.tone;
   const instructions =
@@ -246,6 +273,8 @@ export const readSessionBotProfile = (
     ...(instructions ? { instructions, customPrompt: instructions } : {}),
     ...(rawAvatarUrl ? { avatarUrl: rawAvatarUrl } : {}),
     visibility,
+    ...(pendingDecisionAt ? { pendingDecisionAt } : {}),
+    ...(pendingDecisionTitle ? { pendingDecisionTitle } : {}),
     ...(mcpServerIds ? { mcpServerIds } : {}),
     ...(skillNames ? { skillNames } : {}),
   };

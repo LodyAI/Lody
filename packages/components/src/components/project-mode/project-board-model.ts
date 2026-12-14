@@ -212,6 +212,41 @@ export function advanceBotUnreadTracker(
   return prev;
 }
 
+export type BotUnreadTrackerMap = Readonly<Record<string, BotUnreadTrackerState>>;
+
+/**
+ * Advances unread counters for a collection of Bot sessions (e.g. all active
+ * Specialist Bots) while pruning removed/archived IDs and keeping referential
+ * identity when nothing changed.
+ */
+export function advanceBotUnreadTrackers(
+  prev: BotUnreadTrackerMap,
+  sessions: readonly BotUnreadSessionInput[],
+  nowMs?: number
+): BotUnreadTrackerMap {
+  let changed = false;
+  const next: Record<string, BotUnreadTrackerState> = {};
+  const liveIds = new Set<string>();
+  for (const session of sessions) {
+    liveIds.add(session.id);
+    const existing = prev[session.id] ?? EMPTY_BOT_UNREAD_TRACKER;
+    const updated = advanceBotUnreadTracker(existing, session, nowMs);
+    next[session.id] = updated;
+    if (updated !== existing || !(session.id in prev)) {
+      changed = true;
+    }
+  }
+  if (!changed) {
+    for (const id of Object.keys(prev)) {
+      if (!liveIds.has(id)) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  return changed ? next : prev;
+}
+
 /**
  * Resolves the sidebar unread/attention badge count for the Bot row immediately
  * on the current render (no 1-frame delay when unread state toggles).

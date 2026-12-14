@@ -4,6 +4,7 @@ import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { ChevronDown, ChevronRight, Globe, Plus, Settings2 } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { themeColors } from '../../style/theme-colors.stylex';
 import { BotSidebarAvatar } from './lody-bot-icon';
 
 const SUBTLE_HOVER = `color-mix(in oklab, transparent, ${colors.label} 6%)`;
@@ -117,15 +118,23 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    minWidth: 16,
-    height: 16,
+    minWidth: 18,
+    height: 18,
     paddingInline: 5,
     borderRadius: radius.full,
-    backgroundColor: ACCENT_SOFT,
-    color: colors.accent,
-    fontSize: 10,
+    backgroundColor: themeColors.primary,
+    color: themeColors.primaryForeground,
+    fontSize: 11,
     fontWeight: 600,
+    lineHeight: 1,
     fontVariantNumeric: 'tabular-nums',
+    userSelect: 'none',
+    flexShrink: 0,
+  },
+  headerActions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
     flexShrink: 0,
   },
   editBtn: {
@@ -200,6 +209,11 @@ export function SidebarSpecialistBotsSection({
     });
   };
 
+  const totalUnread = items.reduce(
+    (sum, item) => sum + (item.badgeCount && item.badgeCount > 0 ? item.badgeCount : 0),
+    0
+  );
+
   return (
     <div {...stylex.props(styles.section)} data-sidebar-specialist-bots="">
       <div {...stylex.props(styles.headerRow)}>
@@ -217,16 +231,23 @@ export function SidebarSpecialistBotsSection({
           ) : null}
         </button>
 
-        <button
-          type="button"
-          onClick={onCreateBot}
-          title={t('bot.specialist.createTitle', 'New Specialist Bot')}
-          aria-label={t('bot.specialist.createTitle', 'New Specialist Bot')}
-          data-sidebar-create-specialist-bot=""
-          {...stylex.props(styles.addIconBtn)}
-        >
-          <Plus size={13} />
-        </button>
+        <div {...stylex.props(styles.headerActions)}>
+          {collapsed && totalUnread > 0 ? (
+            <span data-sidebar-specialist-bots-collapsed-badge="" {...stylex.props(styles.badge)}>
+              {totalUnread > 99 ? '99+' : totalUnread}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            onClick={onCreateBot}
+            title={t('bot.specialist.createTitle', 'New Specialist Bot')}
+            aria-label={t('bot.specialist.createTitle', 'New Specialist Bot')}
+            data-sidebar-create-specialist-bot=""
+            {...stylex.props(styles.addIconBtn)}
+          >
+            <Plus size={13} />
+          </button>
+        </div>
       </div>
 
       {!collapsed ? (
@@ -266,7 +287,12 @@ export function SidebarSpecialistBotsSection({
                       />
                     ) : null}
                     {item.badgeCount && item.badgeCount > 0 ? (
-                      <span {...stylex.props(styles.badge)}>{item.badgeCount}</span>
+                      <span
+                        data-sidebar-specialist-bot-badge={item.id}
+                        {...stylex.props(styles.badge)}
+                      >
+                        {item.badgeCount > 99 ? '99+' : item.badgeCount}
+                      </span>
                     ) : null}
                   </button>
                   <button

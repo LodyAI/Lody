@@ -3553,6 +3553,7 @@
   "projectMode.childAttention.replyPlaceholder": "Ответить напрямую в эту задачу…",
   "projectMode.coordinator.defaultStatus": "Изучаю…",
   "projectMode.coordinator.name": "Ассистент",
+  "projectMode.globalNeedsYouToast.failed": "Требует вашего внимания",
   "projectMode.needsYouIsland.button": "Требует решения",
   "projectMode.needsYouIsland.count": "Ждут вас: {{count}}",
   "projectMode.needsYouIsland.inputPlaceholder": "Ничего не подходит? Напишите свой ответ на это сообщение…",

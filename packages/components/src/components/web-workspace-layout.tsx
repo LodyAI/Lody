@@ -24,6 +24,7 @@ import {
   getNavigationSidebarMinWidth,
 } from '@/lib/boot-shell-script';
 import { CompactNavigationDialog } from './compact-navigation-dialog';
+import { GlobalNeedsYouToastHost } from './project-mode/global-needs-you-toast';
 import { WorkspaceCard } from './workspace-frame';
 import { todayPinnedAtom } from '@/atoms/sidebar-state';
 
@@ -102,6 +103,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
       <div className={getWebWorkspaceLayoutRootClassName({ settingsRoute: true })}>
         <WindowDragStrip />
         <div {...stylex.props(styles.settingsPane)}>
+          <GlobalNeedsYouToastHost />
           <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
             {children}
           </ErrorBoundary>
@@ -192,6 +194,7 @@ export function WebWorkspaceLayout({ children }: { children: ReactNode }) {
         className={stylex.props(styles.content).className}
       >
         <WindowDragStrip />
+        <GlobalNeedsYouToastHost />
         <ErrorBoundary name="AppContent" variant="section" resetKeys={[pathname]}>
           {/* Beside a pinned Today card the main card anchors to it, as it does to the
               sidebar: the Today card's own rim keeps 4px of ground between them. */}
@@ -221,6 +224,7 @@ const styles = stylex.create({
   },
   /** The settings route's single pane, under the window drag strip. */
   settingsPane: {
+    position: 'relative',
     minHeight: 0,
     flexGrow: 1,
     flexShrink: 1,

@@ -3531,6 +3531,7 @@
   "projectMode.childAttention.replyPlaceholder": "Reply directly to this task…",
   "projectMode.coordinator.defaultStatus": "Looking into it…",
   "projectMode.coordinator.name": "Assistant",
+  "projectMode.globalNeedsYouToast.failed": "Needs attention",
   "projectMode.needsYouIsland.button": "Needs your input",
   "projectMode.needsYouIsland.count": "{{count}} need you",
   "projectMode.needsYouIsland.inputPlaceholder": "None of these? Type your own reply to this message…",

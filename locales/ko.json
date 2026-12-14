@@ -3531,6 +3531,7 @@
   "projectMode.childAttention.replyPlaceholder": "이 작업에 직접 답장하기…",
   "projectMode.coordinator.defaultStatus": "살펴보는 중…",
   "projectMode.coordinator.name": "어시스턴트",
+  "projectMode.globalNeedsYouToast.failed": "확인이 필요합니다",
   "projectMode.needsYouIsland.button": "확인이 필요한 작업",
   "projectMode.needsYouIsland.count": "{{count}}건이 기다리는 중",
   "projectMode.needsYouIsland.inputPlaceholder": "다른 의견이 있나요? 이 메시지에 직접 답장 입력…",

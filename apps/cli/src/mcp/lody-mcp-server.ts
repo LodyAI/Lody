@@ -7091,6 +7091,25 @@ export function buildSessionToolServer(
         await sessionDoc.setLastMessageAt(now);
         const totalActionCount =
           (normalizedCard?.actions.length ?? 0) + (normalizedActions?.length ?? 0);
+        if (totalActionCount > 0 && meta?.coordinator) {
+          const decisionRawTitle =
+            normalizedCard?.title?.trim() ||
+            (output.markdown ?? '')
+              .split('\n')
+              .map((line) => line.replace(/[*_`#>]/g, '').trim())
+              .find(Boolean) ||
+            '';
+          const decisionTitle = decisionRawTitle.slice(0, 80).trim();
+          await daemon.manager.repo
+            .upsertDocMeta(getSessionRoomId(ctx.sessionId), {
+              coordinator: {
+                ...meta.coordinator,
+                pendingDecisionAt: now,
+                ...(decisionTitle ? { pendingDecisionTitle: decisionTitle } : {}),
+              },
+            })
+            .catch(() => {});
+        }
         return jsonTextResult({
           ok: true,
           messageId,

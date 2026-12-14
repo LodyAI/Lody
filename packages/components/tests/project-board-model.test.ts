@@ -11,6 +11,7 @@ import type {
 import { buildCoordinatorObservabilitySnapshot } from '../src/components/project-mode/coordinator-observability-model';
 import {
   advanceBotUnreadTracker,
+  advanceBotUnreadTrackers,
   buildProjectBoard,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
@@ -21,7 +22,12 @@ import {
   resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
   summarizeProjectBoardPullRequests,
+  type BotUnreadTrackerMap,
 } from '../src/components/project-mode/project-board-model';
+import {
+  collectGlobalNeedsYouItems,
+  extractActiveSessionIdFromPathname,
+} from '../src/components/project-mode/global-needs-you-toast';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
 
 const machineId = 'machine-1' as MachineId;
@@ -977,5 +983,128 @@ describe('project board', () => {
       resolveBotSidebarBadgeCount({ session: replacementUnread, tracker, needsYouCount: 0 })
     ).toBe(1);
     expect(advanceBotUnreadTracker(tracker, null)).toBe(EMPTY_BOT_UNREAD_TRACKER);
+  });
+
+  it('tracks independent unread counters across multiple specialist Bots and prunes removed sessions', () => {
+    const specA = session('spec-a', {
+      coordinator: { version: 1, mode: 'bot', botKind: 'specialist', name: 'Release Bot' },
+      project: undefined,
+      lastMessageAt: 100,
+      lastReadAt: 100,
+    });
+    const specB = session('spec-b', {
+      coordinator: { version: 1, mode: 'bot', botKind: 'specialist', name: 'Triage Bot' },
+      project: undefined,
+      lastMessageAt: 150,
+      lastReadAt: 50,
+    });
+
+    let trackers: BotUnreadTrackerMap = advanceBotUnreadTrackers({}, [specA, specB]);
+    expect(trackers['spec-a']?.unreadCount).toBe(0);
+    expect(trackers['spec-b']?.unreadCount).toBe(1);
+    expect(advanceBotUnreadTrackers(trackers, [specA, specB])).toBe(trackers);
+
+    const specBNext = session('spec-b', { ...specB, lastMessageAt: 220 });
+    trackers = advanceBotUnreadTrackers(trackers, [specA, specBNext]);
+    expect(trackers['spec-b']?.unreadCount).toBe(2);
+    expect(
+      resolveBotSidebarBadgeCount({
+        session: specBNext,
+        tracker: trackers['spec-b'] ?? EMPTY_BOT_UNREAD_TRACKER,
+        needsYouCount: 0,
+      })
+    ).toBe(2);
+
+    const specBRead = session('spec-b', { ...specBNext, lastReadAt: 220 });
+    trackers = advanceBotUnreadTrackers(trackers, [specBRead]);
+    expect('spec-a' in trackers).toBe(false);
+    expect(trackers['spec-b']?.unreadCount).toBe(0);
+  });
+
+  it('collects off-screen Bot decision cards and waiting tasks while suppressing the active session or owning Bot view', () => {
+    expect(extractActiveSessionIdFromPathname('/acme/sessions/sess-123')).toBe('sess-123');
+    expect(extractActiveSessionIdFromPathname('/acme/today')).toBeNull();
+
+    const primaryBot = session('bot-primary', {
+      coordinator: {
+        version: 1,
+        mode: 'bot',
+        name: '塞尔达',
+        pendingDecisionAt: 500,
+        pendingDecisionTitle: '发布分支已切好，是否推送 TestFlight？',
+      },
+      project: undefined,
+      lastMessageAt: 500,
+      lastReadAt: 200,
+    });
+    const specialistBot = session('bot-release', {
+      coordinator: { version: 1, mode: 'bot', botKind: 'specialist', name: '发布助手' },
+      project: undefined,
+      lastMessageAt: 300,
+      lastReadAt: 300,
+    });
+    const waitingChild = session('child-1', {
+      title: '构建 iOS Release 包',
+      openedBySessionId: specialistBot.id as never,
+      awaitingUserSince: 600,
+    });
+    const standaloneFailed = session('solo-1', {
+      title: '修复登录回调',
+      lastMessageAt: 400,
+    });
+
+    const all = [primaryBot, specialistBot, waitingChild, standaloneFailed];
+    const childMap = buildChildSessionsByParent(all);
+    const liveStatuses = new Map<string, SessionStatus>([
+      [waitingChild.id, { type: 'requestPermission' }],
+    ]);
+
+    // On Today (no active session): all 3 items are visible (unsuppressed), newest first.
+    const onToday = collectGlobalNeedsYouItems({
+      sessions: all,
+      childSessionsByParent: childMap,
+      currentUserId: 'user-1',
+      liveSessionStatuses: liveStatuses,
+      sendStates: { [standaloneFailed.id]: 'failed' },
+      currentSessionId: null,
+    });
+    expect(
+      onToday.map((item) => [item.targetSessionId, item.kind, item.suppressedOnCurrentView])
+    ).toEqual([
+      [waitingChild.id, 'permission', false],
+      [primaryBot.id, 'decision', false],
+      [standaloneFailed.id, 'failed', false],
+    ]);
+    expect(onToday[0]?.botName).toBe('发布助手');
+    expect(onToday[1]?.botName).toBe('塞尔达');
+
+    // Inside specialistBot: waitingChild is suppressed because specialistBot's Dynamic Island handles it,
+    // while primaryBot's decision card still surfaces!
+    const inSpecialist = collectGlobalNeedsYouItems({
+      sessions: all,
+      childSessionsByParent: childMap,
+      currentUserId: 'user-1',
+      liveSessionStatuses: liveStatuses,
+      sendStates: { [standaloneFailed.id]: 'failed' },
+      currentSessionId: specialistBot.id,
+    });
+    expect(
+      inSpecialist.find((i) => i.targetSessionId === waitingChild.id)?.suppressedOnCurrentView
+    ).toBe(true);
+    expect(
+      inSpecialist.find((i) => i.targetSessionId === primaryBot.id)?.suppressedOnCurrentView
+    ).toBe(false);
+
+    // Once primaryBot is read past pendingDecisionAt, its decision card disappears cleanly.
+    const readPrimary = session('bot-primary', { ...primaryBot, lastReadAt: 500 });
+    const afterRead = collectGlobalNeedsYouItems({
+      sessions: [readPrimary, specialistBot, waitingChild, standaloneFailed],
+      childSessionsByParent: childMap,
+      currentUserId: 'user-1',
+      liveSessionStatuses: liveStatuses,
+      sendStates: {},
+      currentSessionId: null,
+    });
+    expect(afterRead.some((i) => i.targetSessionId === primaryBot.id)).toBe(false);
   });
 });

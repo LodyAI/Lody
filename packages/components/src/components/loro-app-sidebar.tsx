@@ -416,11 +416,13 @@ import {
 import { SpecialistBotDialog } from '@/components/project-mode/specialist-bot-dialog';
 import {
   advanceBotUnreadTracker,
+  advanceBotUnreadTrackers,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
   findWorkspaceBotSession,
   listWorkspaceSpecialistBotSessions,
   resolveBotSidebarBadgeCount,
+  type BotUnreadTrackerMap,
   type BotUnreadTrackerState,
 } from '@/components/project-mode/project-board-model';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -3973,6 +3975,11 @@ export function LoroAppSidebar({
         : null,
     [specialistBotDialog, specialistBotSessions]
   );
+  const [specialistBotUnreadTrackers, setSpecialistBotUnreadTrackers] =
+    useState<BotUnreadTrackerMap>({});
+  useEffect(() => {
+    setSpecialistBotUnreadTrackers((prev) => advanceBotUnreadTrackers(prev, specialistBotSessions));
+  }, [specialistBotSessions]);
   const specialistBotItems = useMemo<SidebarSpecialistBotItem[]>(
     () =>
       specialistBotSessions.map((session) => {
@@ -3985,13 +3992,18 @@ export function LoroAppSidebar({
           liveSessionStatuses,
           sendStates,
         });
+        const badgeCount = resolveBotSidebarBadgeCount({
+          session,
+          tracker: specialistBotUnreadTrackers[session.id] ?? EMPTY_BOT_UNREAD_TRACKER,
+          needsYouCount: needsYou,
+        });
         return {
           id: session.id,
           name: profile?.name ?? session.title ?? 'Bot',
           description: profile?.description,
           avatarUrl: profile?.avatarUrl ?? null,
           isPublic: profile?.visibility === 'workspace',
-          badgeCount: needsYou > 0 ? needsYou : undefined,
+          badgeCount: badgeCount > 0 ? badgeCount : undefined,
         };
       }),
     [
@@ -4001,6 +4013,7 @@ export function LoroAppSidebar({
       myAccountId,
       sendStates,
       specialistBotSessions,
+      specialistBotUnreadTrackers,
     ]
   );
   const workspaceBotProfile = useMemo(

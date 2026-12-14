@@ -3531,6 +3531,7 @@
   "projectMode.childAttention.replyPlaceholder": "直接回覆此子對話…",
   "projectMode.coordinator.defaultStatus": "正在查看…",
   "projectMode.coordinator.name": "助手",
+  "projectMode.globalNeedsYouToast.failed": "需要你處理",
   "projectMode.needsYouIsland.button": "需要你的任務",
   "projectMode.needsYouIsland.count": "{{count}} 件事等你",
   "projectMode.needsYouIsland.inputPlaceholder": "都不合適？直接輸入你的想法回覆這則訊息…",

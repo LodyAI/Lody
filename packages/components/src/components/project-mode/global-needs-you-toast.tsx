@@ -1,0 +1,578 @@
+import * as stylex from '@stylexjs/stylex';
+import {
+  isSessionOwnedByCoordinatorWorkItems,
+  isStandaloneBotSession,
+  readSessionBotProfile,
+  type SessionBotProfile,
+  type SessionMeta,
+  type SessionStatus,
+} from '@lody/shared';
+import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
+import { corner, duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
+import { useLocation, useRouter } from '@tanstack/react-router';
+import { useAtomValue } from 'jotai';
+import { Hand, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import coordinatorIdleAvatarUrl from '../../assets/coordinator-avatar/idle.png';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
+import { sessionLiveStatusesAtom } from '@/atoms/presence';
+import { sessionSendStatesAtom } from '@/atoms/session-send-status';
+import { getEffectiveSessionActivitySummary } from '@/components/sessions/session-list-rows';
+import { useMySessionScope, useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
+import type { SessionSendState } from '@/lib/session-send-status';
+import { isSessionInMyScope } from '@/lib/session-visibility';
+
+/** How long a newly arrived global Needs-You toast stays visible before settling. */
+export const GLOBAL_NEEDS_YOU_TOAST_MS = 8000;
+
+const REDUCED_MOTION = '@media (prefers-reduced-motion: reduce)';
+const SPRING = 'cubic-bezier(0.34, 1.56, 0.64, 1)';
+const INK_HOVER = `color-mix(in oklab, ${colors.label}, ${colors.background} 10%)`;
+const INK_MUTED = `color-mix(in oklab, ${colors.background} 65%, ${colors.label})`;
+const DISMISS_HOVER = `color-mix(in oklab, ${colors.background} 16%, transparent)`;
+
+const toastPopIn = stylex.keyframes({
+  '0%': { opacity: 0, transform: 'translateY(-8px) scale(0.92)' },
+  '65%': { opacity: 1, transform: 'translateY(0) scale(1.015)' },
+  '100%': { opacity: 1, transform: 'translateY(0) scale(1)' },
+});
+
+const dotPulse = stylex.keyframes({
+  '0%': { boxShadow: `0 0 0 0 color-mix(in oklab, transparent, ${colors.warning} 70%)` },
+  '70%': { boxShadow: `0 0 0 6px color-mix(in oklab, transparent, ${colors.warning} 0%)` },
+  '100%': { boxShadow: `0 0 0 0 color-mix(in oklab, transparent, ${colors.warning} 0%)` },
+});
+
+const styles = stylex.create({
+  anchorTopLeft: {
+    position: 'absolute',
+    top: 52,
+    left: 16,
+    zIndex: 45,
+    maxWidth: 'min(420px, calc(100% - 32px))',
+    pointerEvents: 'none',
+  },
+  toastShell: {
+    pointerEvents: 'auto',
+    boxSizing: 'border-box',
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    maxWidth: '100%',
+    minWidth: 0,
+    paddingBlock: 6,
+    paddingInlineStart: 8,
+    paddingInlineEnd: 8,
+    borderRadius: 24,
+    cornerShape: corner.round,
+    backgroundColor: colors.label,
+    boxShadow: shadow.large,
+    color: colors.background,
+    transformOrigin: 'top left',
+    animationName: { default: toastPopIn, [REDUCED_MOTION]: 'none' },
+    animationDuration: '420ms',
+    animationTimingFunction: SPRING,
+  },
+  toastMainBtn: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    flex: 1,
+    minWidth: 0,
+    paddingBlock: 2,
+    paddingInlineStart: 0,
+    paddingInlineEnd: 4,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    backgroundColor: { default: 'transparent', ':hover': INK_HOVER },
+    color: 'inherit',
+    fontFamily: 'inherit',
+    textAlign: 'start',
+    cursor: 'pointer',
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+  },
+  avatar: {
+    width: 32,
+    height: 32,
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: `color-mix(in oklab, ${colors.background} 92%, transparent)`,
+    objectFit: 'contain',
+  },
+  avatarCover: {
+    objectFit: 'cover',
+  },
+  iconCircle: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 32,
+    height: 32,
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: `color-mix(in oklab, ${colors.warning} 20%, transparent)`,
+    color: colors.warning,
+  },
+  body: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 1,
+    flex: 1,
+    minWidth: 0,
+  },
+  eyebrow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    color: colors.warning,
+  },
+  eyebrowText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  pulseDot: {
+    width: 6,
+    height: 6,
+    flexShrink: 0,
+    borderRadius: radius.full,
+    backgroundColor: colors.warning,
+    animationName: { default: dotPulse, [REDUCED_MOTION]: 'none' },
+    animationDuration: '2s',
+    animationIterationCount: 'infinite',
+  },
+  extraBadge: {
+    flexShrink: 0,
+    paddingInline: 5,
+    paddingBlock: 1,
+    borderRadius: radius.full,
+    backgroundColor: `color-mix(in oklab, ${colors.background} 16%, transparent)`,
+    color: colors.background,
+    fontSize: 10,
+    lineHeight: '14px',
+    fontWeight: 600,
+    fontVariantNumeric: 'tabular-nums',
+  },
+  title: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 500,
+  },
+  actionChip: {
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: 26,
+    paddingInline: 11,
+    borderRadius: radius.full,
+    backgroundColor: `color-mix(in oklab, ${colors.background} 18%, transparent)`,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 600,
+  },
+  dismissBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 24,
+    height: 24,
+    flexShrink: 0,
+    padding: 0,
+    borderWidth: 0,
+    borderRadius: radius.full,
+    backgroundColor: { default: 'transparent', ':hover': DISMISS_HOVER },
+    color: { default: INK_MUTED, ':hover': colors.background },
+    cursor: 'pointer',
+    transitionProperty: 'background-color, color',
+    transitionDuration: duration.fast,
+  },
+});
+
+export type GlobalNeedsYouKind = 'decision' | 'permission' | 'failed';
+
+export interface GlobalNeedsYouItem {
+  readonly key: string;
+  readonly kind: GlobalNeedsYouKind;
+  readonly targetSessionId: string;
+  readonly botSessionId: string | null;
+  readonly botName: string | null;
+  readonly botAvatarUrl: string | null;
+  readonly title: string;
+  readonly createdAt: number;
+  /** True when the user is already viewing this session or its owning Bot conversation. */
+  readonly suppressedOnCurrentView: boolean;
+}
+
+/** Extracts the active session ID from a workspace session route pathname. */
+export function extractActiveSessionIdFromPathname(pathname: string): string | null {
+  const match = pathname.match(/\/sessions\/([^/?#]+)/);
+  return match?.[1] ? decodeURIComponent(match[1]) : null;
+}
+
+/**
+ * Collects off-screen tasks and Bot decisions currently waiting on the user.
+ * Automatically suppresses items belonging to the currently viewed session or
+ * Bot conversation (where the top-center Needs-You Dynamic Island is already active).
+ */
+export function collectGlobalNeedsYouItems(options: {
+  sessions: readonly SessionMeta[];
+  childSessionsByParent: Map<string, SessionMeta[]>;
+  currentUserId: string | null | undefined;
+  liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
+  sendStates: Readonly<Record<string, SessionSendState>>;
+  currentSessionId: string | null;
+}): GlobalNeedsYouItem[] {
+  const {
+    sessions,
+    childSessionsByParent,
+    currentUserId,
+    liveSessionStatuses,
+    sendStates,
+    currentSessionId,
+  } = options;
+
+  const botsById = new Map<string, { session: SessionMeta; profile: SessionBotProfile }>();
+  if (currentUserId) {
+    for (const session of sessions) {
+      if (session.isArchived || session.parentSessionId) continue;
+      if (session.userId !== currentUserId) continue;
+      if (!isStandaloneBotSession(session)) continue;
+      const profile = readSessionBotProfile(session);
+      if (profile) {
+        botsById.set(session.id, { session, profile });
+      }
+    }
+  }
+
+  const out: GlobalNeedsYouItem[] = [];
+
+  // 1. Bot decision cards emitted since the user last read that Bot.
+  for (const { session: botSession, profile } of botsById.values()) {
+    const decisionAt = profile.pendingDecisionAt;
+    if (typeof decisionAt !== 'number' || decisionAt <= 0) continue;
+    const lastReadAt = typeof botSession.lastReadAt === 'number' ? botSession.lastReadAt : 0;
+    if (decisionAt <= lastReadAt) continue;
+    out.push({
+      key: `decision:${botSession.id}:${decisionAt}`,
+      kind: 'decision',
+      targetSessionId: botSession.id,
+      botSessionId: botSession.id,
+      botName: profile.name,
+      botAvatarUrl: profile.avatarUrl ?? null,
+      title: profile.pendingDecisionTitle?.trim() || botSession.title?.trim() || profile.name,
+      createdAt: decisionAt,
+      suppressedOnCurrentView: currentSessionId === botSession.id,
+    });
+  }
+
+  // 2. Active sessions / Bot child tasks waiting on permission, user input, or failed send.
+  for (const session of sessions) {
+    if (session.isArchived) continue;
+    if (!isSessionInMyScope(session, currentUserId)) continue;
+
+    // Identify owning Bot (if any) so we show its identity and suppress when already viewing that Bot.
+    let ownerBot: { session: SessionMeta; profile: SessionBotProfile } | null = null;
+    const directOwnerId = session.openedBySessionId ?? session.parentSessionId;
+    if (directOwnerId && botsById.has(directOwnerId)) {
+      ownerBot = botsById.get(directOwnerId)!;
+    } else if (botsById.size > 0) {
+      for (const candidate of botsById.values()) {
+        if (isSessionOwnedByCoordinatorWorkItems(session, candidate.session.id)) {
+          ownerBot = candidate;
+          break;
+        }
+      }
+    }
+
+    const activity = getEffectiveSessionActivitySummary(
+      session,
+      childSessionsByParent,
+      liveSessionStatuses
+    );
+    const sendState = sendStates[session.id] ?? null;
+    const awaitingUserSince =
+      typeof session.awaitingUserSince === 'number' && session.awaitingUserSince > 0
+        ? session.awaitingUserSince
+        : null;
+    const isFailed = sendState === 'failed';
+    const isWaitingPermission = activity.isWaitingPermission;
+
+    if (!isFailed && !isWaitingPermission && awaitingUserSince === null) {
+      continue;
+    }
+
+    const kind: GlobalNeedsYouKind = isFailed ? 'failed' : 'permission';
+    const key = isFailed
+      ? `failed:${session.id}`
+      : `await:${session.id}:${awaitingUserSince ?? 'live'}`;
+    const createdAt =
+      awaitingUserSince ?? activity.latestMessageAt ?? (Date.parse(session.createdAt) || 0);
+    const suppressedOnCurrentView =
+      currentSessionId === session.id ||
+      (ownerBot !== null && currentSessionId === ownerBot.session.id);
+
+    out.push({
+      key,
+      kind,
+      targetSessionId: session.id,
+      botSessionId: ownerBot?.session.id ?? null,
+      botName: ownerBot?.profile.name ?? null,
+      botAvatarUrl: ownerBot?.profile.avatarUrl ?? null,
+      title: session.title?.trim() || '',
+      createdAt,
+      suppressedOnCurrentView,
+    });
+  }
+
+  out.sort((a, b) => b.createdAt - a.createdAt || a.key.localeCompare(b.key));
+  return out;
+}
+
+export interface GlobalNeedsYouToastViewProps {
+  readonly item: GlobalNeedsYouItem;
+  readonly extraCount?: number;
+  readonly onOpen: (item: GlobalNeedsYouItem) => void;
+  readonly onDismiss: () => void;
+  readonly onHoverChange?: (hovered: boolean) => void;
+}
+
+/**
+ * Pure presentation surface for the desktop top-left Needs-You floating toast,
+ * matching the Bot Dynamic Island peek visual language.
+ */
+export function GlobalNeedsYouToastView({
+  item,
+  extraCount = 0,
+  onOpen,
+  onDismiss,
+  onHoverChange,
+}: GlobalNeedsYouToastViewProps) {
+  const { t } = useTranslation();
+
+  const statusLabel =
+    item.kind === 'decision'
+      ? t('projectMode.needsYouIsland.peekEyebrow', 'Needs your call')
+      : item.kind === 'failed'
+        ? t('projectMode.globalNeedsYouToast.failed', 'Needs attention')
+        : t('projectMode.board.statusPermission', 'Waiting for you to approve a request');
+
+  const eyebrow = item.botName ? `${item.botName} · ${statusLabel}` : statusLabel;
+  const displayTitle = item.title || t('sessions.untitled', 'Untitled session');
+
+  return (
+    <div {...stylex.props(styles.anchorTopLeft)} data-global-needs-you-toast-anchor="">
+      <div
+        role="status"
+        aria-live="polite"
+        data-global-needs-you-toast={item.key}
+        onMouseEnter={() => onHoverChange?.(true)}
+        onMouseLeave={() => onHoverChange?.(false)}
+        {...stylex.props(styles.toastShell)}
+      >
+        <button
+          type="button"
+          data-global-needs-you-toast-open=""
+          aria-label={`${eyebrow}: ${displayTitle}`}
+          onClick={() => onOpen(item)}
+          {...stylex.props(styles.toastMainBtn)}
+        >
+          {item.botSessionId ? (
+            <img
+              src={item.botAvatarUrl || coordinatorIdleAvatarUrl}
+              alt=""
+              width={32}
+              height={32}
+              draggable={false}
+              {...stylex.props(styles.avatar, Boolean(item.botAvatarUrl) && styles.avatarCover)}
+            />
+          ) : (
+            <span {...stylex.props(styles.iconCircle)} aria-hidden="true">
+              <Hand size={15} />
+            </span>
+          )}
+          <span {...stylex.props(styles.body)}>
+            <span {...stylex.props(styles.eyebrow)}>
+              <span {...stylex.props(styles.pulseDot)} aria-hidden="true" />
+              <span {...stylex.props(styles.eyebrowText)}>{eyebrow}</span>
+              {extraCount > 0 ? (
+                <span {...stylex.props(styles.extraBadge)}>+{extraCount}</span>
+              ) : null}
+            </span>
+            <span {...stylex.props(styles.title)}>{displayTitle}</span>
+          </span>
+          <span {...stylex.props(styles.actionChip)}>
+            {t('projectMode.needsYouIsland.peekAction', 'View')}
+          </span>
+        </button>
+        <button
+          type="button"
+          data-global-needs-you-toast-dismiss=""
+          aria-label={t('common.dismiss', 'Dismiss')}
+          title={t('common.dismiss', 'Dismiss')}
+          onClick={onDismiss}
+          {...stylex.props(styles.dismissBtn)}
+        >
+          <X size={13} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Tracks newly arriving off-screen Needs-You items in the current workspace and
+ * surfaces a single Dynamic Island–style toast in the top-left of the desktop
+ * content pane without re-announcing historical pre-mount items.
+ */
+export function useGlobalNeedsYouToastController(options: {
+  workspaceId: string | null;
+  items: readonly GlobalNeedsYouItem[];
+}) {
+  const { workspaceId, items } = options;
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const seenKeysRef = useRef<Set<string> | null>(null);
+  const seenWorkspaceRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (seenWorkspaceRef.current !== workspaceId) {
+      seenWorkspaceRef.current = workspaceId;
+      seenKeysRef.current = null;
+      setActiveKey(null);
+      setHovered(false);
+    }
+  }, [workspaceId]);
+
+  useEffect(() => {
+    const seen = seenKeysRef.current;
+    if (seen === null) {
+      seenKeysRef.current = new Set(items.map((item) => item.key));
+      return;
+    }
+    let newestAnnounceable: string | null = null;
+    for (const item of items) {
+      if (!seen.has(item.key)) {
+        seen.add(item.key);
+        if (!item.suppressedOnCurrentView && newestAnnounceable === null) {
+          newestAnnounceable = item.key;
+        }
+      }
+    }
+    if (newestAnnounceable) {
+      setActiveKey(newestAnnounceable);
+    }
+  }, [items]);
+
+  const visibleItems = useMemo(
+    () => items.filter((item) => !item.suppressedOnCurrentView),
+    [items]
+  );
+
+  const activeItem = useMemo(
+    () => (activeKey ? (visibleItems.find((item) => item.key === activeKey) ?? null) : null),
+    [activeKey, visibleItems]
+  );
+
+  useEffect(() => {
+    if (!activeItem || hovered) return undefined;
+    const timer = setTimeout(() => setActiveKey(null), GLOBAL_NEEDS_YOU_TOAST_MS);
+    return () => clearTimeout(timer);
+  }, [activeItem, hovered]);
+
+  const dismiss = useCallback(() => {
+    setActiveKey(null);
+    setHovered(false);
+  }, []);
+
+  return {
+    activeItem,
+    extraCount: activeItem ? Math.max(0, visibleItems.length - 1) : 0,
+    dismiss,
+    setHovered,
+  };
+}
+
+/** Connected workspace host mounted in the desktop content pane. */
+export function GlobalNeedsYouToastHost() {
+  const router = useRouter();
+  const pathname = useLocation({ select: (l) => l.pathname });
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const { allActiveSessions } = useVisibleSessionMetas();
+  const { currentUserId } = useMySessionScope();
+  const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
+  const sendStates = useAtomValue(sessionSendStatesAtom);
+
+  const currentSessionId = useMemo(() => extractActiveSessionIdFromPathname(pathname), [pathname]);
+
+  const childSessionsByParent = useMemo(() => {
+    const map = new Map<string, SessionMeta[]>();
+    for (const session of allActiveSessions) {
+      if (!session.parentSessionId) continue;
+      const list = map.get(session.parentSessionId);
+      if (list) list.push(session);
+      else map.set(session.parentSessionId, [session]);
+    }
+    return map;
+  }, [allActiveSessions]);
+
+  const items = useMemo(
+    () =>
+      collectGlobalNeedsYouItems({
+        sessions: allActiveSessions,
+        childSessionsByParent,
+        currentUserId,
+        liveSessionStatuses,
+        sendStates,
+        currentSessionId,
+      }),
+    [
+      allActiveSessions,
+      childSessionsByParent,
+      currentSessionId,
+      currentUserId,
+      liveSessionStatuses,
+      sendStates,
+    ]
+  );
+
+  const { activeItem, extraCount, dismiss, setHovered } = useGlobalNeedsYouToastController({
+    workspaceId: workspaceId ?? null,
+    items,
+  });
+
+  const handleOpen = useCallback(
+    (item: GlobalNeedsYouItem) => {
+      dismiss();
+      if (!workspaceSlug) return;
+      void router.navigate({
+        to: '/$workspaceName/sessions/$sessionId',
+        params: { workspaceName: workspaceSlug, sessionId: item.targetSessionId },
+      });
+    },
+    [dismiss, router, workspaceSlug]
+  );
+
+  if (!activeItem) return null;
+
+  return (
+    <GlobalNeedsYouToastView
+      item={activeItem}
+      extraCount={extraCount}
+      onOpen={handleOpen}
+      onDismiss={dismiss}
+      onHoverChange={setHovered}
+    />
+  );
+}

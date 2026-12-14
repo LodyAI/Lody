@@ -3531,6 +3531,7 @@
   "projectMode.childAttention.replyPlaceholder": "このタスクに直接返信…",
   "projectMode.coordinator.defaultStatus": "確認しています…",
   "projectMode.coordinator.name": "アシスタント",
+  "projectMode.globalNeedsYouToast.failed": "対応が必要です",
   "projectMode.needsYouIsland.button": "確認待ちタスク",
   "projectMode.needsYouIsland.count": "{{count}} 件があなた待ち",
   "projectMode.needsYouIsland.inputPlaceholder": "他に希望がありますか？このメッセージへの返信を入力…",
