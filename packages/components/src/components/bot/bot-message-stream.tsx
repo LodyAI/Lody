@@ -6,8 +6,9 @@ import {
   parseBotTriggerWakePrompt,
   parseBotWatchdogWakePrompt,
   type AgentRoleProposalMeta,
-  type ClientToServer,
+  type BotTriggerReceiptMeta,
   type BotTriggerWakeHeader,
+  type ClientToServer,
   type MessageContent,
   type ScheduleEditProposalMeta,
   type ScheduleProposalMeta,
@@ -138,6 +139,7 @@ import { useBotConversation } from './bot-conversation';
 import { isBotReadGroupExpanded, toggleBotReadGroupExpanded } from './bot-read-bubbles';
 import { BotBubbleSideActions, BotInlineQuoteChip, BotThreadReplyCountPill } from './bot-reply-ui';
 import { resolveAssistantCausalTurnId } from './bot-thread-model';
+import { BotTriggerReceiptRow } from './bot-trigger-receipt-row';
 import { ConnectorBrandLogo } from './bot-triggers-panel';
 
 const CONVERSATION_OVERSCAN = 800;
@@ -1986,6 +1988,14 @@ export function BotSystemMessageRow({
             sessionId={sessionId}
             entryId={message.id}
             itemIndex={itemIndex}
+          />
+        ) : item.type === 'system_notice' && item.name === 'bot_trigger_receipt' && item.meta ? (
+          <BotTriggerReceiptRow
+            key={`trigger-receipt-${itemIndex}`}
+            meta={item.meta as BotTriggerReceiptMeta}
+            turnId={message.id}
+            onOpenTask={coordinator?.openTask}
+            onNavigateSession={onNavigateSession}
           />
         ) : item.type === 'system_notice' ? (
           <SystemNoticeView

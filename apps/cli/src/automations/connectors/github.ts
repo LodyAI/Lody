@@ -104,13 +104,26 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
   GitHubConnectorCursor
 > = {
   pluginId: 'github',
+  deliveryMode: 'poll',
 
-  async checkAuth(ctx, repoHint = 'LodyAI/Lody') {
-    const cred = await ctx.resolveGitHubCredential(repoHint);
-    if (!cred) return { status: 'needs_auth' };
+  getPollIntervalMs(config) {
+    return config.pollIntervalSec * 1_000;
+  },
+
+  async checkAuth(ctx, hints) {
+    const suggestedRepos = hints?.suggestedRepos ?? [];
+    const repoHint = suggestedRepos[0] ?? 'LodyAI/Lody';
+    const cred = await ctx.resolveCredential('github', repoHint);
+    if (!cred) {
+      return {
+        status: 'needs_auth',
+        hints: { suggestedRepos },
+      };
+    }
     return {
       status: cred.source === 'gh' ? 'local_cli' : 'connected',
-      source: cred.source,
+      ...(cred.source ? { source: cred.source } : {}),
+      hints: { suggestedRepos },
     };
   },
 
@@ -144,7 +157,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
       }
     }
 
-    const credential = await ctx.resolveGitHubCredential(config.repoFullName);
+    const credential = await ctx.resolveCredential('github', config.repoFullName);
     if (!credential) {
       throw new Error(
         `GitHub credential unavailable for ${config.repoFullName}. Connect GitHub in Settings or run "gh auth login".`
@@ -381,7 +394,7 @@ export const githubConnectorPlugin: ConnectorPluginRuntime<
       }
     } catch (error) {
       if (error instanceof Error && error.message.includes('authentication expired')) {
-        ctx.invalidateGitHubCredential(repo, credential);
+        ctx.invalidateCredential('github', repo, credential);
       }
       throw error;
     }

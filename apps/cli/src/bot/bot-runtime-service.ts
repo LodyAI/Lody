@@ -11,7 +11,10 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import type { BotTriggerService } from '@/automations/connectors/service';
+import type {
+  BotTriggerService,
+  BotTriggerTurnOutcomeInput,
+} from '@/automations/connectors/service';
 import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
 import { classifyMachinePresence } from '@/commands/session-machine-presence';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
@@ -203,6 +206,17 @@ export class BotRuntimeService {
 
   getTriggers(): BotTriggerService | undefined {
     return this.triggerService;
+  }
+
+  async onTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<void> {
+    if (!this.triggerService) return;
+    try {
+      await this.triggerService.handleTurnOutcome(input);
+    } catch (error) {
+      this.deps.logger.debug(
+        `[${input.sessionId}] Bot trigger turn settlement skipped: ${formatErrorMessage(error)}`
+      );
+    }
   }
 
   readDiagnostics(sessionId: SessionId) {

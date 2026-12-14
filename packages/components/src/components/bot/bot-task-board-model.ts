@@ -11,6 +11,8 @@ import {
   type BotExternalRef,
   type BotWorkItemDoc,
   type BotWorkItemStage,
+  type ConnectorPluginId,
+  type SessionId,
   type SessionMeta,
   type SessionPullRequestView,
   type SessionStatus,
@@ -324,6 +326,10 @@ export type BotTaskBoardRow = {
   pullRequests: readonly SessionPullRequestView[];
   /** Cross-project / cross-machine origin of the lead task session, if any. */
   origin?: BotTaskOrigin | null;
+  /** Isolated background context session executing this WorkItem, if trigger-originated. */
+  contextSessionId?: SessionId | null;
+  /** Connector plugin that triggered this WorkItem, if any. */
+  triggerPluginId?: ConnectorPluginId | null;
 };
 
 export type BotTaskBoardPullRequestSummary = {
@@ -592,6 +598,8 @@ export function buildBotTaskBoard(options: {
       latestMessageAt,
       pullRequest: null,
       pullRequests: [],
+      contextSessionId: workItemDoc.contextSessionId ?? null,
+      triggerPluginId: workItemDoc.pluginId ?? null,
     });
   }
 

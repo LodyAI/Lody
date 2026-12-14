@@ -8902,5 +8902,16 @@
   "workspace.usage.window.total.short": "All",
   "workspace.usage.window.week.long": "Last 7 days",
   "workspace.usage.window.week.short": "7d",
-  "workspace.usage.workspaceRequired": "Select a workspace to view usage"
+  "workspace.usage.workspaceRequired": "Select a workspace to view usage",
+  "bot.triggers.receipt.needsDecision": "Needs you",
+  "bot.triggers.receipt.inspect": "Details",
+  "bot.triggers.webhook.newTitle": "Add Webhook Connector",
+  "bot.triggers.webhook.editTitle": "Edit Webhook Connector",
+  "bot.triggers.webhook.sourceLabel": "Source Name (Optional)",
+  "bot.triggers.webhook.sourcePlaceholder": "e.g. Sentry, CI, Linear, Internal Script",
+  "bot.triggers.webhook.eventFilterLabel": "Event Kind Filter (Optional)",
+  "bot.triggers.webhook.eventFilterPlaceholder": "e.g. alert.*, deploy.failed (leave empty for all)",
+  "bot.triggers.webhook.triggerIdLabel": "Trigger ID (for push ingestion)",
+  "bot.triggers.webhook.defaultInstruction": "When incoming webhook events arrive, summarize the key facts and escalate with a decision card if action is needed.",
+  "bot.triggers.webhook.pushBadge": "Push ready"
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { extractLinkedSessionIdsFromText } from './bot-threads';
-import type { BotId } from './ids';
+import { ConnectorPluginIdSchema, type ConnectorPluginId } from './bot-triggers';
+import type { BotId, SessionId } from './ids';
 
 export const WORK_ITEM_ID_MAX_CHARS = 128;
 export const WORK_ITEM_TITLE_MAX_CHARS = 160;
@@ -23,6 +24,9 @@ export type BotCollaborationMode = z.infer<typeof BotCollaborationModeSchema>;
 export const BotWorkItemStageSchema = z.enum(['proposed', 'working', 'blocked', 'review', 'done']);
 export type BotWorkItemStage = z.infer<typeof BotWorkItemStageSchema>;
 
+export const BotWorkItemOriginSchema = z.enum(['chat', 'trigger']);
+export type BotWorkItemOrigin = z.infer<typeof BotWorkItemOriginSchema>;
+
 export const BotExternalRefSchema = z
   .object({
     kind: z.string().trim().min(1).max(WORK_ITEM_EXTERNAL_REF_KIND_MAX_CHARS),
@@ -38,6 +42,11 @@ export type BotWorkItemDoc = {
   taskNumber?: number;
   title?: string;
   stage?: BotWorkItemStage;
+  origin?: BotWorkItemOrigin;
+  triggerId?: string;
+  pluginId?: ConnectorPluginId;
+  /** Background Bot context session executing this WorkItem, when run outside main chat. */
+  contextSessionId?: SessionId;
   summary?: string;
   progressNote?: string;
   pendingAction?: string;
@@ -124,6 +133,16 @@ export function normalizeBotWorkItemDoc(
       ? rec.title.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_TITLE_MAX_CHARS)
       : undefined;
   const stageParsed = BotWorkItemStageSchema.safeParse(rec.stage);
+  const originParsed = BotWorkItemOriginSchema.safeParse(rec.origin);
+  const triggerId =
+    typeof rec.triggerId === 'string' && rec.triggerId.trim().length > 0
+      ? rec.triggerId.trim().slice(0, WORK_ITEM_ID_MAX_CHARS)
+      : undefined;
+  const pluginParsed = ConnectorPluginIdSchema.safeParse(rec.pluginId);
+  const contextSessionId =
+    typeof rec.contextSessionId === 'string' && rec.contextSessionId.trim().length > 0
+      ? (rec.contextSessionId.trim() as SessionId)
+      : undefined;
   const summary =
     typeof rec.summary === 'string' && rec.summary.trim().length > 0
       ? rec.summary.replace(/\s+/g, ' ').trim().slice(0, WORK_ITEM_SUMMARY_MAX_CHARS)
@@ -155,6 +174,10 @@ export function normalizeBotWorkItemDoc(
     ...(taskNumber !== undefined ? { taskNumber } : {}),
     ...(title ? { title } : {}),
     ...(stageParsed.success ? { stage: stageParsed.data } : {}),
+    ...(originParsed.success ? { origin: originParsed.data } : {}),
+    ...(triggerId ? { triggerId } : {}),
+    ...(pluginParsed.success ? { pluginId: pluginParsed.data } : {}),
+    ...(contextSessionId ? { contextSessionId } : {}),
     ...(summary ? { summary } : {}),
     ...(progressNote ? { progressNote } : {}),
     ...(pendingAction ? { pendingAction } : {}),

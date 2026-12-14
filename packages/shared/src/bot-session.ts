@@ -1,7 +1,12 @@
 import type { AcpCapabilityCacheEntry } from './ai';
 import type { BotId } from './ids';
 import { machineSupportsBotSessions } from './machine-protocol-capabilities';
-import type { AgentConfigMeta, SessionBotMarker, SessionMeta } from './schema';
+import type {
+  AgentConfigMeta,
+  SessionBotContextKind,
+  SessionBotMarker,
+  SessionMeta,
+} from './schema';
 import { BOT_PENDING_DECISION_TITLE_MAX_CHARS } from './workspace-bot';
 
 export const SESSION_BOT_MARKER: SessionBotMarker = { version: 1 };
@@ -21,10 +26,17 @@ const normalizePendingDecisionTitle = (raw: unknown): string | undefined => {
  */
 export const createSessionBotMarker = (options?: {
   botId?: BotId | string | null;
+  contextKind?: SessionBotContextKind | null;
+  contextKey?: string | null;
   pendingDecisionAt?: number | null;
   pendingDecisionTitle?: string | null;
 }): SessionBotMarker => {
   const botId = options?.botId?.trim();
+  const contextKind =
+    options?.contextKind === 'trigger' || options?.contextKind === 'chat'
+      ? options.contextKind
+      : undefined;
+  const contextKey = options?.contextKey?.trim();
   const pendingDecisionAt =
     typeof options?.pendingDecisionAt === 'number' &&
     Number.isFinite(options.pendingDecisionAt) &&
@@ -37,10 +49,25 @@ export const createSessionBotMarker = (options?: {
   return {
     version: 1,
     ...(botId ? { botId: botId as BotId } : {}),
+    ...(contextKind && contextKind !== 'chat' ? { contextKind } : {}),
+    ...(contextKey ? { contextKey } : {}),
     ...(pendingDecisionAt ? { pendingDecisionAt } : {}),
     ...(pendingDecisionTitle ? { pendingDecisionTitle } : {}),
   };
 };
+
+/** Returns the Bot execution context role (`'chat'` by default, or `'trigger'` for isolated background runs). */
+export const readSessionBotContextKind = (
+  meta: Pick<SessionMeta, 'bot'> | null | undefined
+): SessionBotContextKind => {
+  if (readSessionBotKind(meta) !== 'v1') return 'chat';
+  return meta?.bot?.contextKind === 'trigger' ? 'trigger' : 'chat';
+};
+
+/** True when `meta` is an isolated background Bot context (such as a Trigger execution session). */
+export const isBotBackgroundContextSession = (
+  meta: Pick<SessionMeta, 'bot'> | null | undefined
+): boolean => isBotSession(meta) && readSessionBotContextKind(meta) !== 'chat';
 
 /** Extracts the owning `BotId` from a session's Bot marker, if linked to a Bot. */
 export const readSessionBotId = (

@@ -1747,11 +1747,25 @@ export class LodyFleet {
             userId: this.userId,
             manager: startedLody.documentManager,
             logger: workspaceLogger,
-            resolveGitHubCredential: async (repoFullName) =>
-              (await prPollerWorkspace?.resolveCredential(repoFullName)) ?? null,
-            invalidateGitHubCredential: (repoFullName, credential) => {
-              prPollerWorkspace?.invalidateCredential(repoFullName, credential);
-            },
+            credentialProviders: [
+              {
+                authKind: 'github',
+                resolve: async (repoFullName) => {
+                  const cred = await prPollerWorkspace?.resolveCredential(repoFullName);
+                  return cred ? { token: cred.token, source: cred.source, raw: cred } : null;
+                },
+                invalidate: (repoFullName, credential) => {
+                  if (credential.raw) {
+                    prPollerWorkspace?.invalidateCredential(
+                      repoFullName,
+                      credential.raw as Parameters<
+                        NonNullable<typeof prPollerWorkspace>['invalidateCredential']
+                      >[1]
+                    );
+                  }
+                },
+              },
+            ],
           });
           startedLody.setBotTriggers?.(botTriggers);
           botTriggers.start();

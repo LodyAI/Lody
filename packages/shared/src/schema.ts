@@ -574,10 +574,20 @@ export type SessionHistoryBackendKind = 'loro' | 'roost';
  * underlying conversation session to its first-class `WorkspaceBot` entity in
  * Workspace Flock (`['bot', botId]`).
  */
+export type SessionBotContextKind = 'chat' | 'trigger';
+
 export type SessionBotMarker = {
   version: 1;
   /** First-class Bot entity ID in Workspace Flock (`['bot', botId]`). */
   botId?: BotId;
+  /**
+   * Execution context role of this Bot session:
+   * - `'chat'` (or omitted): interactive primary conversation (`bot.activeSessionId`).
+   * - `'trigger'`: isolated background context driven by a Trigger / Connector.
+   */
+  contextKind?: SessionBotContextKind;
+  /** Stable routing key for reusable background contexts (e.g. `trigger:<triggerId>`). */
+  contextKey?: string;
   /** Timestamp (ms) of the latest decision/action card emitted by this Bot for cross-view alerts. */
   pendingDecisionAt?: number;
   /** Bounded single-line title of that pending decision card (<= 80 chars). */

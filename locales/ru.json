@@ -9045,5 +9045,16 @@
   "workspace.usage.window.total.short": "Всё",
   "workspace.usage.window.week.long": "За последние 7 дней",
   "workspace.usage.window.week.short": "7 дн.",
-  "workspace.usage.workspaceRequired": "Выберите рабочее пространство для просмотра статистики"
+  "workspace.usage.workspaceRequired": "Выберите рабочее пространство для просмотра статистики",
+  "bot.triggers.receipt.needsDecision": "Требует внимания",
+  "bot.triggers.receipt.inspect": "Подробнее",
+  "bot.triggers.webhook.newTitle": "Добавить коннектор Webhook",
+  "bot.triggers.webhook.editTitle": "Редактировать коннектор Webhook",
+  "bot.triggers.webhook.sourceLabel": "Название источника (необязательно)",
+  "bot.triggers.webhook.sourcePlaceholder": "напр. Sentry, CI, Linear, внутренний скрипт",
+  "bot.triggers.webhook.eventFilterLabel": "Фильтр типов событий (необязательно)",
+  "bot.triggers.webhook.eventFilterPlaceholder": "напр. alert.*, deploy.failed (пусто — все)",
+  "bot.triggers.webhook.triggerIdLabel": "Trigger ID (для push-отправки)",
+  "bot.triggers.webhook.defaultInstruction": "При получении событий webhook кратко резюмируй суть и добавь карточку решения, если требуется действие.",
+  "bot.triggers.webhook.pushBadge": "Готов (push)"
 }

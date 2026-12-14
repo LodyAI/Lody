@@ -1213,4 +1213,56 @@ describe('project board', () => {
       botName: 'Chief',
     });
   });
+
+  it('surfaces trigger-originated standalone WorkItems with contextSessionId while keeping hidden trigger context sessions off the child list', () => {
+    const botId = 'bot:primary:ws-1:user-1' as BotId;
+    const primarySessionId = 'bot-primary-1' as SessionId;
+    const triggerCtxSessionId = 'bot-trigger-ctx-1' as SessionId;
+
+    const primarySession = session(primarySessionId, {
+      bot: { version: 1, botId },
+    });
+    const triggerContextSession = session(triggerCtxSessionId, {
+      bot: { version: 1, botId, contextKind: 'trigger', contextKey: 'trigger:trg_wh_1' },
+      openedByBotId: botId,
+    });
+
+    const board = buildBotTaskBoard({
+      sessions: [primarySession, triggerContextSession],
+      childSessionsByParent: new Map(),
+      coordinatorSessionId: primarySessionId,
+      botId,
+      currentUserId: 'user-1',
+      liveSessionStatuses: new Map(),
+      sendStates: {},
+      workItems: {
+        trg_wh_1_run1: {
+          id: 'trg_wh_1_run1',
+          title: 'Payment API 500 spike',
+          stage: 'blocked',
+          origin: 'trigger',
+          triggerId: 'trg_wh_1',
+          pluginId: 'webhook',
+          contextSessionId: triggerCtxSessionId,
+          summary: 'Sentry P0 alert escalated for confirmation.',
+          pendingAction: 'Confirm rollback?',
+          createdAt: 1000,
+          updatedAt: 2000,
+        },
+      },
+    });
+
+    // Hidden trigger context session is NOT duplicated as a separate session-backed task row.
+    expect(board.working).toHaveLength(0);
+    expect(board.review).toHaveLength(0);
+    // Instead, the standalone trigger WorkItem appears in needsYou with drill-down contextSessionId.
+    expect(board.needsYou).toHaveLength(1);
+    expect(board.needsYou[0]).toMatchObject({
+      workItemId: 'trg_wh_1_run1',
+      isStandalone: true,
+      contextSessionId: triggerCtxSessionId,
+      triggerPluginId: 'webhook',
+      pendingAction: 'Confirm rollback?',
+    });
+  });
 });

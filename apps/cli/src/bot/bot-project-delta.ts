@@ -294,10 +294,17 @@ export async function resolveBotProjectFactsDelta(args: {
   );
 
   const priorCursors = args.cursorStore.readBotCursors(args.coordinatorSessionId);
-  const aliveIds = new Set(managedMetas.map((m) => m.id));
-  const removedTargetIds = [...priorCursors.keys()].filter((id) => !aliveIds.has(id as SessionId));
+  const sessionBackedWorkItemIds = new Set(managedMetas.map((m) => resolveEffectiveWorkItemId(m)));
+  const standaloneWorkItems = Object.values(workItems).filter(
+    (doc) => doc.origin === 'trigger' && !sessionBackedWorkItemIds.has(doc.id) && !doc.archivedAt
+  );
+  const aliveIds = new Set<string>([
+    ...managedMetas.map((m) => m.id),
+    ...standaloneWorkItems.map((doc) => `workitem:${doc.id}`),
+  ]);
+  const removedTargetIds = [...priorCursors.keys()].filter((id) => !aliveIds.has(id));
 
-  if (managedMetas.length === 0) {
+  if (managedMetas.length === 0 && standaloneWorkItems.length === 0) {
     args.cursorStore.commitBotTurnDelta({
       coordinatorSessionId: args.coordinatorSessionId,
       userTurnId: args.userTurnId,
@@ -471,10 +478,86 @@ export async function resolveBotProjectFactsDelta(args: {
     candidateBlocks.push({ candidate, block: entryBlock, tailDeferred });
   }
 
+  const standaloneBlocks: Array<{
+    cursor: BotReadCursorInput;
+    block: string;
+    updatedAt: number;
+  }> = [];
+  for (const doc of standaloneWorkItems) {
+    const cursorId = `workitem:${doc.id}`;
+    const signature = [
+      doc.stage ?? '',
+      doc.updatedAt ?? 0,
+      doc.summary ?? '',
+      doc.pendingAction ?? '',
+      doc.acceptedAt ?? 0,
+    ].join('|');
+    const nextCursor: BotReadCursorInput = {
+      targetSessionId: cursorId,
+      lastMessageAt: doc.updatedAt || doc.createdAt || 0,
+      statusSignature: signature,
+      prSignature: '',
+    };
+    const prior = priorCursors.get(cursorId);
+    const changed = prior ? prior.statusSignature !== signature : true;
+    if (!changed) {
+      committedCursorsById.set(cursorId, nextCursor);
+      continue;
+    }
+
+    const taskNumber = taskNumbers.get(doc.id);
+    const attrs = [
+      ...(taskNumber !== undefined ? [`task="T${taskNumber}"`] : []),
+      `work_item_id="${escapeXmlAttr(doc.id)}"`,
+      `origin="${doc.origin ?? 'chat'}"`,
+      ...(doc.pluginId ? [`plugin="${escapeXmlAttr(doc.pluginId)}"`] : []),
+      ...(doc.triggerId ? [`trigger_id="${escapeXmlAttr(doc.triggerId)}"`] : []),
+      `stage="${doc.stage ?? 'working'}"`,
+      `title="${escapeXmlAttr(truncatePlainText(doc.title || doc.id, 100))}"`,
+      ...(doc.contextSessionId
+        ? [
+            `context_session="${escapeXmlAttr(`lody://session/${doc.contextSessionId}?workspace=${args.workspaceId}`)}"`,
+          ]
+        : []),
+    ];
+    const detailLines: string[] = [];
+    if (doc.summary) {
+      detailLines.push(`  summary: ${truncatePlainText(doc.summary, 220)}`);
+    }
+    if (doc.pendingAction) {
+      detailLines.push(`  pending_action: ${truncatePlainText(doc.pendingAction, 160)}`);
+    }
+    if (doc.externalRefs?.length) {
+      detailLines.push(
+        `  refs: ${doc.externalRefs
+          .slice(0, 4)
+          .map((ref) => (ref.label ? `${ref.label} (${ref.uri})` : ref.uri))
+          .join('; ')}`
+      );
+    }
+    const block =
+      detailLines.length > 0
+        ? `<work_item_update ${attrs.join(' ')}>\n${detailLines.join('\n')}\n</work_item_update>`
+        : `<work_item_update ${attrs.join(' ')} />`;
+
+    standaloneBlocks.push({
+      cursor: nextCursor,
+      block,
+      updatedAt: doc.updatedAt || doc.createdAt || 0,
+    });
+  }
+  standaloneBlocks.sort((a, b) => b.updatedAt - a.updatedAt);
+
   let deltaText = '';
-  if (candidateBlocks.length > 0) {
+  if (candidateBlocks.length > 0 || standaloneBlocks.length > 0) {
     const assembled: string[] = ['<project_facts_delta>'];
     let currentLen = assembled[0]!.length + '\n</project_facts_delta>'.length;
+    for (const { cursor, block } of standaloneBlocks) {
+      if (currentLen + block.length + 1 > MAX_DELTA_BLOCK_CHARS) break;
+      assembled.push(block);
+      currentLen += block.length + 1;
+      committedCursorsById.set(cursor.targetSessionId, cursor);
+    }
     for (const { candidate, block, tailDeferred } of candidateBlocks) {
       if (currentLen + block.length + 1 > MAX_DELTA_BLOCK_CHARS) break;
       assembled.push(block);

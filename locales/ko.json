@@ -8905,5 +8905,16 @@
   "workspace.usage.window.total.short": "전체",
   "workspace.usage.window.week.long": "최근 7일",
   "workspace.usage.window.week.short": "7일",
-  "workspace.usage.workspaceRequired": "사용량을 보려면 워크스페이스를 선택해 주세요"
+  "workspace.usage.workspaceRequired": "사용량을 보려면 워크스페이스를 선택해 주세요",
+  "bot.triggers.receipt.needsDecision": "확인 필요",
+  "bot.triggers.receipt.inspect": "자세히",
+  "bot.triggers.webhook.newTitle": "Webhook 커넥터 추가",
+  "bot.triggers.webhook.editTitle": "Webhook 커넥터 편집",
+  "bot.triggers.webhook.sourceLabel": "소스 이름 (선택)",
+  "bot.triggers.webhook.sourcePlaceholder": "예: Sentry, CI, Linear, 내부 스크립트",
+  "bot.triggers.webhook.eventFilterLabel": "이벤트 유형 필터 (선택)",
+  "bot.triggers.webhook.eventFilterPlaceholder": "예: alert.*, deploy.failed (비우면 전체 수신)",
+  "bot.triggers.webhook.triggerIdLabel": "Trigger ID (외부 푸시 연동용)",
+  "bot.triggers.webhook.defaultInstruction": "웹훅 이벤트가 도착하면 핵심 내용을 요약하고, 조치가 필요하면 결정 카드로 알려주세요.",
+  "bot.triggers.webhook.pushBadge": "수신 대기"
 }

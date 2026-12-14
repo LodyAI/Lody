@@ -14,10 +14,12 @@ export type ConnectorPluginId = z.infer<typeof ConnectorPluginIdSchema>;
 
 export type ConnectorPluginCategory = 'builtin' | 'code' | 'project' | 'communication' | 'mail';
 export type ConnectorAuthStatus = 'builtin' | 'connected' | 'local_cli' | 'needs_auth';
+export type ConnectorDeliveryMode = 'poll' | 'push' | 'hybrid';
 
 export interface ConnectorPluginManifest {
   readonly id: ConnectorPluginId;
   readonly category: ConnectorPluginCategory;
+  readonly deliveryMode: ConnectorDeliveryMode;
   readonly status: 'available' | 'coming_soon';
   readonly authKind: 'none' | 'github' | 'oauth' | 'secret';
   readonly titleKey: string;
@@ -30,6 +32,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
   {
     id: 'schedule',
     category: 'builtin',
+    deliveryMode: 'push',
     status: 'available',
     authKind: 'none',
     titleKey: 'bot.triggers.plugins.schedule.title',
@@ -40,6 +43,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
   {
     id: 'github',
     category: 'code',
+    deliveryMode: 'poll',
     status: 'available',
     authKind: 'github',
     titleKey: 'bot.triggers.plugins.github.title',
@@ -48,8 +52,21 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     defaultDescription: 'Monitor new issues, comments, pull requests, CI failures, and releases.',
   },
   {
+    id: 'webhook',
+    category: 'builtin',
+    deliveryMode: 'push',
+    status: 'available',
+    authKind: 'none',
+    titleKey: 'bot.triggers.plugins.webhook.title',
+    defaultTitle: 'Webhook',
+    descriptionKey: 'bot.triggers.plugins.webhook.description',
+    defaultDescription:
+      'Receive external push events from CI pipelines, alerts, or custom scripts.',
+  },
+  {
     id: 'linear',
     category: 'project',
+    deliveryMode: 'hybrid',
     status: 'coming_soon',
     authKind: 'oauth',
     titleKey: 'bot.triggers.plugins.linear.title',
@@ -60,6 +77,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
   {
     id: 'slack',
     category: 'communication',
+    deliveryMode: 'hybrid',
     status: 'coming_soon',
     authKind: 'oauth',
     titleKey: 'bot.triggers.plugins.slack.title',
@@ -70,22 +88,13 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
   {
     id: 'gmail',
     category: 'mail',
+    deliveryMode: 'poll',
     status: 'coming_soon',
     authKind: 'oauth',
     titleKey: 'bot.triggers.plugins.gmail.title',
     defaultTitle: 'Google Mail',
     descriptionKey: 'bot.triggers.plugins.gmail.description',
     defaultDescription: 'Summarize important incoming emails by sender, label, or query.',
-  },
-  {
-    id: 'webhook',
-    category: 'builtin',
-    status: 'coming_soon',
-    authKind: 'secret',
-    titleKey: 'bot.triggers.plugins.webhook.title',
-    defaultTitle: 'Webhook',
-    descriptionKey: 'bot.triggers.plugins.webhook.description',
-    defaultDescription: 'Receive signed HTTP events from CI pipelines, alerts, or custom scripts.',
   },
 ];
 
@@ -119,8 +128,19 @@ export const GitHubTriggerConfigSchema = z
 
 export type GitHubTriggerConfig = z.infer<typeof GitHubTriggerConfigSchema>;
 
+export const WebhookTriggerConfigSchema = z
+  .object({
+    pluginId: z.literal('webhook'),
+    sourceLabel: z.string().trim().min(1).max(80).optional(),
+    eventFilter: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  })
+  .strict();
+
+export type WebhookTriggerConfig = z.infer<typeof WebhookTriggerConfigSchema>;
+
 export const ConnectorTriggerConfigSchema = z.discriminatedUnion('pluginId', [
   GitHubTriggerConfigSchema,
+  WebhookTriggerConfigSchema,
 ]);
 export type ConnectorTriggerConfig = z.infer<typeof ConnectorTriggerConfigSchema>;
 
@@ -165,6 +185,14 @@ export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): s
       const labelsSuffix =
         config.labels && config.labels.length > 0 ? ` [${config.labels.join(', ')}]` : '';
       return `${config.repoFullName} · ${config.events.join(', ')}${labelsSuffix}`;
+    }
+    case 'webhook': {
+      const source = config.sourceLabel?.trim() || 'Webhook';
+      const filterSuffix =
+        config.eventFilter && config.eventFilter.length > 0
+          ? ` · ${config.eventFilter.join(', ')}`
+          : '';
+      return `${source}${filterSuffix}`;
     }
   }
 }
@@ -245,17 +273,21 @@ export function normalizeBotTriggersMap(raw: unknown): Record<string, BotTrigger
   return out;
 }
 
-export interface NormalizedTriggerEvent {
-  dedupKey: string;
-  eventKind: string;
-  occurredAt: number;
-  actor?: string;
-  isBot?: boolean;
-  title: string;
-  cleanBody?: string;
-  url?: string;
-  externalRefLabel?: string;
-}
+export const NormalizedTriggerEventSchema = z
+  .object({
+    dedupKey: z.string().trim().min(1).max(256),
+    eventKind: z.string().trim().min(1).max(80),
+    occurredAt: z.number().finite().nonnegative(),
+    actor: z.string().trim().min(1).max(120).optional(),
+    isBot: z.boolean().optional(),
+    title: z.string().trim().min(1).max(320),
+    cleanBody: z.string().max(4000).optional(),
+    url: z.string().trim().min(1).max(1024).optional(),
+    externalRefLabel: z.string().trim().min(1).max(120).optional(),
+  })
+  .strict();
+
+export type NormalizedTriggerEvent = z.infer<typeof NormalizedTriggerEventSchema>;
 
 export interface BotTriggerWakeHeader {
   v: 1;
@@ -439,14 +471,39 @@ export const BotTriggerActionSchema = z.discriminatedUnion('kind', [
       policy: BotTriggerPolicySchema,
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal('ingest_events'),
+      triggerId: z.string().trim().min(1).max(128),
+      events: z.array(NormalizedTriggerEventSchema).min(1).max(25),
+      immediateFlush: z.boolean().optional(),
+    })
+    .strict(),
 ]);
 
 export type BotTriggerAction = z.infer<typeof BotTriggerActionSchema>;
 
+export const ConnectorPluginStatusSchema = z
+  .object({
+    status: z.enum(['builtin', 'connected', 'local_cli', 'needs_auth']),
+    source: z.string().trim().min(1).max(64).optional(),
+    hints: z
+      .object({
+        suggestedRepos: z.array(z.string()).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+export type ConnectorPluginStatus = z.infer<typeof ConnectorPluginStatusSchema>;
+
+export const BotConnectorStatusSummarySchema = z
+  .object({
+    plugins: z.record(z.string(), ConnectorPluginStatusSchema),
+  })
+  .strict();
+
 export interface BotConnectorStatusSummary {
-  github: {
-    status: ConnectorAuthStatus;
-    source?: 'managed' | 'gh';
-    suggestedRepos: string[];
-  };
+  plugins: Partial<Record<ConnectorPluginId, ConnectorPluginStatus>>;
 }

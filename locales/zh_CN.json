@@ -8901,5 +8901,16 @@
   "workspace.usage.window.total.short": "全部",
   "workspace.usage.window.week.long": "最近 7 天",
   "workspace.usage.window.week.short": "7 天",
-  "workspace.usage.workspaceRequired": "请选择一个工作区以查看统计"
+  "workspace.usage.workspaceRequired": "请选择一个工作区以查看统计",
+  "bot.triggers.receipt.needsDecision": "待确认",
+  "bot.triggers.receipt.inspect": "详情",
+  "bot.triggers.webhook.newTitle": "添加 Webhook 连接器",
+  "bot.triggers.webhook.editTitle": "编辑 Webhook 连接器",
+  "bot.triggers.webhook.sourceLabel": "来源名称（可选）",
+  "bot.triggers.webhook.sourcePlaceholder": "例如 Sentry、CI、Linear 或内部脚本",
+  "bot.triggers.webhook.eventFilterLabel": "事件类型过滤（可选）",
+  "bot.triggers.webhook.eventFilterPlaceholder": "例如 alert.*, deploy.failed（留空则接收全部）",
+  "bot.triggers.webhook.triggerIdLabel": "Trigger ID（用于外部推送接入）",
+  "bot.triggers.webhook.defaultInstruction": "收到推送事件时，提炼关键信息；若需要人工介入则附上决策卡片提醒我。",
+  "bot.triggers.webhook.pushBadge": "就绪"
 }

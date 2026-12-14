@@ -16,11 +16,17 @@ import {
   BotReplyRefSchema,
 } from './bot-threads';
 import {
+  BotProactiveCardSpecSchema,
   normalizeBotActionResolutions,
   normalizeBotActionSpecs,
   normalizeBotProactiveCard,
 } from './bot-actions';
-import { BotTriggerActionSchema } from './bot-triggers';
+import {
+  BotConnectorStatusSummarySchema,
+  BotTriggerActionSchema,
+  ConnectorPluginIdSchema,
+} from './bot-triggers';
+import { BotExternalRefSchema } from './bot-work-items';
 import { AgentRoleSnapshotSchema } from './message-author';
 import { z } from 'zod';
 import { SessionHistoryContentPatchSchema } from './session-data/history-patches';
@@ -2737,18 +2743,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       error: z.string().optional(),
       triggerId: z.string().optional(),
       matchedCount: z.number().optional(),
-      connectors: z
-        .object({
-          github: z
-            .object({
-              status: z.enum(['builtin', 'connected', 'local_cli', 'needs_auth']),
-              source: z.enum(['managed', 'gh']).optional(),
-              suggestedRepos: z.array(z.string()),
-            })
-            .strict(),
-        })
-        .strict()
-        .optional(),
+      connectors: BotConnectorStatusSummarySchema.optional(),
     })
     .strict(),
 ]);
@@ -4398,6 +4393,29 @@ export const SystemNoticeSchema = z.discriminatedUnion('name', [
     type: z.literal('system_notice'),
     name: z.literal('agent_switched'),
     meta: AgentSwitchedMetaSchema.optional(),
+  }),
+  z.object({
+    type: z.literal('system_notice'),
+    name: z.literal('bot_trigger_receipt'),
+    meta: z
+      .object({
+        receiptId: SharedTrimmedNonEmptyStringSchema,
+        triggerId: SharedTrimmedNonEmptyStringSchema,
+        pluginId: ConnectorPluginIdSchema,
+        triggerTitle: SharedStringSchema,
+        workItemId: SharedTrimmedNonEmptyStringSchema,
+        contextSessionId: SessionIdSchema,
+        contextTurnId: SharedOptionalStringSchema,
+        outcome: z.enum(['completed', 'needs_decision', 'failed']),
+        eventCount: z.number().int().nonnegative(),
+        summary: SharedStringSchema,
+        detailMarkdown: SharedOptionalStringSchema,
+        card: BotProactiveCardSpecSchema.optional(),
+        externalRefs: z.array(BotExternalRefSchema).optional(),
+        createdAt: z.number(),
+      })
+      .strict()
+      .optional(),
   }),
 ]);
 

@@ -35,6 +35,7 @@ import { Provider, createStore } from 'jotai';
 import { scheduleRegistryAtom } from '../src/atoms/schedules';
 import { BotObservabilityHeaderButton } from '../src/components/bot/bot-observability-panel';
 import { BotConnectorsPanel } from '../src/components/bot/bot-triggers-panel';
+import { BotTriggerReceiptRow } from '../src/components/bot/bot-trigger-receipt-row';
 import { BotTaskBoardView } from '../src/components/bot/bot-task-board';
 import { SidebarSpecialistBotsSection } from '../src/components/bot/sidebar-specialist-bots-section';
 import {
@@ -629,19 +630,123 @@ describe('BotBubbleAvatar and vector Lottie player', () => {
 
     expect(scheduleCard?.disabled).toBe(false);
     expect(githubCard?.disabled).toBe(false);
+    expect(webhookCard?.disabled).toBe(false);
     expect(linearCard?.disabled).toBe(true);
     expect(slackCard?.disabled).toBe(true);
     expect(gmailCard?.disabled).toBe(true);
-    expect(webhookCard?.disabled).toBe(true);
     expect(linearCard?.textContent).toContain('即将推出');
 
     await act(async () => {
-      githubCard!.click();
+      webhookCard!.click();
+    });
+    expect(panel!.textContent).toContain('添加 Webhook 连接器');
+    expect(panel!.textContent).toContain('来源名称（可选）');
+
+    const backToCatalog = panel!.querySelector<HTMLButtonElement>('button[aria-label]');
+    await act(async () => {
+      backToCatalog!.click();
+    });
+    const githubCardAgain = panel!.querySelector<HTMLButtonElement>(
+      '[data-connector-card="github"]'
+    );
+    await act(async () => {
+      githubCardAgain!.click();
     });
 
     expect(panel!.textContent).toContain('添加 GitHub 连接器');
     expect(panel!.textContent).toContain('仅总结提醒（默认）');
     expect(panel!.textContent).toContain('允许自动创建子对话');
+  });
+
+  it('renders BotTriggerReceiptRow collapsed for routine runs and expanded with decision card for needs_decision', async () => {
+    await initI18n('zh_CN');
+    const opened: string[] = [];
+    const onOpenTask = (sid: string) => opened.push(sid);
+
+    await act(async () => {
+      root!.render(
+        React.createElement(
+          'div',
+          null,
+          React.createElement(BotTriggerReceiptRow, {
+            turnId: 'turn-rcpt-1',
+            onOpenTask,
+            meta: {
+              receiptId: 'rcpt-routine',
+              triggerId: 'trg-gh-1',
+              pluginId: 'github',
+              triggerTitle: 'GitHub Bug 监控',
+              workItemId: 'trg_gh_1_aaa',
+              contextSessionId: 'ctx-bg-1' as never,
+              outcome: 'completed',
+              eventCount: 1,
+              summary: 'Issue #42 已归档分析。',
+              detailMarkdown: '完整背景分析：Windows 观测面板空指针，影响较小。',
+              createdAt: 1000,
+            },
+          }),
+          React.createElement(BotTriggerReceiptRow, {
+            turnId: 'turn-rcpt-2',
+            onOpenTask,
+            meta: {
+              receiptId: 'rcpt-decision',
+              triggerId: 'trg-wh-1',
+              pluginId: 'webhook',
+              triggerTitle: 'Sentry 告警',
+              workItemId: 'trg_wh_1_bbb',
+              contextSessionId: 'ctx-bg-2' as never,
+              outcome: 'needs_decision',
+              eventCount: 1,
+              summary: 'Payment API 500 飙升至 12%。',
+              card: {
+                kind: 'decision',
+                title: '是否立即回滚？',
+                summary: 'Sentry P0 告警',
+                actions: [
+                  {
+                    id: 'rollback',
+                    label: '立即回滚',
+                    tone: 'primary',
+                    intent: { kind: 'bot_prompt', prompt: '回滚 Payment API', mode: 'send' },
+                  },
+                ],
+              },
+              createdAt: 2000,
+            },
+          })
+        )
+      );
+    });
+
+    const routineEl = container!.querySelector('[data-testid="bot-trigger-receipt-rcpt-routine"]')!;
+    expect(routineEl.textContent).toContain('GitHub Bug 监控');
+    expect(routineEl.textContent).toContain('Issue #42 已归档分析。');
+    // Routine receipt is collapsed by default.
+    expect(routineEl.textContent).not.toContain('完整背景分析');
+
+    // Clicking inspect routes straight to the background contextSessionId.
+    const inspectBtn = routineEl.querySelector<HTMLButtonElement>(
+      '[data-bot-trigger-receipt-inspect="ctx-bg-1"]'
+    )!;
+    await act(async () => {
+      inspectBtn.click();
+    });
+    expect(opened).toEqual(['ctx-bg-1']);
+
+    // Expanding routine receipt reveals details inline.
+    const toggleBtn = routineEl.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await act(async () => {
+      toggleBtn.click();
+    });
+    expect(routineEl.textContent).toContain('完整背景分析');
+
+    // Decision receipt is expanded by default with badge and inline action button.
+    const decisionEl = container!.querySelector(
+      '[data-testid="bot-trigger-receipt-rcpt-decision"]'
+    )!;
+    expect(decisionEl.textContent).toContain('待确认');
+    expect(decisionEl.textContent).toContain('是否立即回滚？');
+    expect(decisionEl.textContent).toContain('立即回滚');
   });
 
   it('caps and ellipsizes long coordinator reply quotes so user bubbles never overflow', async () => {

@@ -8905,5 +8905,16 @@
   "workspace.usage.window.total.short": "すべて",
   "workspace.usage.window.week.long": "過去 7 日間",
   "workspace.usage.window.week.short": "7日",
-  "workspace.usage.workspaceRequired": "使用量を表示するにはワークスペースを選択してください"
+  "workspace.usage.workspaceRequired": "使用量を表示するにはワークスペースを選択してください",
+  "bot.triggers.receipt.needsDecision": "要確認",
+  "bot.triggers.receipt.inspect": "詳細",
+  "bot.triggers.webhook.newTitle": "Webhook コネクタを追加",
+  "bot.triggers.webhook.editTitle": "Webhook コネクタを編集",
+  "bot.triggers.webhook.sourceLabel": "ソース名（任意）",
+  "bot.triggers.webhook.sourcePlaceholder": "例: Sentry, CI, Linear, 内部スクリプト",
+  "bot.triggers.webhook.eventFilterLabel": "イベント種別フィルタ（任意）",
+  "bot.triggers.webhook.eventFilterPlaceholder": "例: alert.*, deploy.failed（空欄ですべて受信）",
+  "bot.triggers.webhook.triggerIdLabel": "Trigger ID（プッシュ連携用）",
+  "bot.triggers.webhook.defaultInstruction": "Webhook イベントを受信したら要点をまとめ、判断が必要な場合はアクションカードで確認を求めてください。",
+  "bot.triggers.webhook.pushBadge": "受信待機中"
 }

@@ -15,6 +15,7 @@ import {
   type BotId,
   type ConnectorPluginId,
   type ConnectorPluginManifest,
+  type ConnectorPluginStatus,
   type BotConnectorStatusSummary,
   type BotTriggerAction,
   type BotTriggerDoc,
@@ -52,7 +53,14 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import { v4 as uuid } from 'uuid';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
@@ -692,8 +700,7 @@ export function ConnectorBrandLogo({
 type PanelView =
   | { kind: 'list' }
   | { kind: 'catalog' }
-  | { kind: 'github'; editDoc?: BotTriggerDoc }
-  | { kind: 'schedule' };
+  | { kind: 'plugin'; pluginId: ConnectorPluginId; editDoc?: BotTriggerDoc };
 
 type ConnectorItemStatusTone = 'success' | 'accent' | 'warning' | 'danger' | 'muted';
 
@@ -701,6 +708,687 @@ type ConnectorItemStatus = {
   readonly label: string;
   readonly tone: ConnectorItemStatusTone;
   readonly detail?: string;
+};
+
+type RoleOption = {
+  readonly id: string;
+  readonly name: string;
+};
+
+type ScheduleSaveDraft = {
+  readonly title: string;
+  readonly recurrence: ScheduleRecurrence;
+  readonly prompt: string;
+  readonly policyMode: BotTriggerPolicyMode;
+};
+
+interface ConnectorPluginFormProps {
+  readonly editDoc?: BotTriggerDoc;
+  readonly pluginStatus?: ConnectorPluginStatus;
+  readonly roles: readonly RoleOption[];
+  readonly machineTimeZone: string;
+  readonly saving: boolean;
+  readonly onSavingChange: (saving: boolean) => void;
+  readonly onDispatchTriggerAction: (
+    action: BotTriggerAction
+  ) => Promise<SessionBotTriggersResponse | null>;
+  readonly onSaveSchedule: (draft: ScheduleSaveDraft) => Promise<boolean>;
+  readonly onSaved: () => void;
+  readonly onCancel: () => void;
+  readonly renderPermissionModeCards: (
+    selected: BotTriggerPolicyMode,
+    onSelect: (next: BotTriggerPolicyMode) => void
+  ) => ReactNode;
+}
+
+interface ConnectorPluginUiDefinition {
+  readonly newTitleKey: string;
+  readonly defaultNewTitle: string;
+  readonly editTitleKey?: string;
+  readonly defaultEditTitle?: string;
+  readonly supportsEdit: boolean;
+  readonly Form: ComponentType<ConnectorPluginFormProps>;
+}
+
+const CONNECTOR_MANIFEST_BY_ID = new Map<ConnectorPluginId, ConnectorPluginManifest>(
+  CONNECTOR_PLUGIN_CATALOG.map((manifest) => [manifest.id, manifest])
+);
+
+function AllowedRolesField({
+  policyMode,
+  roles,
+  selectedIds,
+  onChange,
+}: {
+  policyMode: BotTriggerPolicyMode;
+  roles: readonly RoleOption[];
+  selectedIds: readonly string[];
+  onChange: (next: string[]) => void;
+}) {
+  const { t } = useTranslation();
+  if (policyMode !== 'auto_delegate' || roles.length === 0) return null;
+  return (
+    <div {...stylex.props(styles.fieldBlock)}>
+      <span {...stylex.props(styles.fieldLabel)}>
+        {t(
+          'bot.triggers.policy.allowedRolesLabel',
+          'Restrict Auto-Delegated Agent Roles (Optional)'
+        )}
+      </span>
+      <div {...stylex.props(styles.chipRow)}>
+        {roles.map((role) => {
+          const selected = selectedIds.includes(role.id);
+          return (
+            <button
+              key={role.id}
+              type="button"
+              onClick={() =>
+                onChange(
+                  selected ? selectedIds.filter((id) => id !== role.id) : [...selectedIds, role.id]
+                )
+              }
+              {...stylex.props(styles.selectChip, selected && styles.selectChipActive)}
+            >
+              {selected ? <Check size={12} /> : null}
+              {role.name}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function GitHubConnectorForm({
+  editDoc,
+  pluginStatus,
+  roles,
+  saving,
+  onSavingChange,
+  onDispatchTriggerAction,
+  onSaved,
+  onCancel,
+  renderPermissionModeCards,
+}: ConnectorPluginFormProps) {
+  const { t } = useTranslation();
+  const parsed = useMemo(
+    () => (editDoc ? parseConnectorTriggerConfig(editDoc.configJson) : null),
+    [editDoc]
+  );
+  const suggestedRepos = pluginStatus?.hints?.suggestedRepos ?? [];
+
+  const [title, setTitle] = useState(() => editDoc?.title ?? '');
+  const [repo, setRepo] = useState(() =>
+    parsed?.pluginId === 'github' ? parsed.repoFullName : (suggestedRepos[0] ?? '')
+  );
+  const [events, setEvents] = useState<GitHubTriggerEventKind[]>(() =>
+    parsed?.pluginId === 'github' ? [...parsed.events] : ['issue.opened']
+  );
+  const [labelsInput, setLabelsInput] = useState(() =>
+    parsed?.pluginId === 'github' && parsed.labels ? parsed.labels.join(', ') : ''
+  );
+  const [excludeBots, setExcludeBots] = useState(() =>
+    parsed?.pluginId === 'github' ? parsed.excludeBots : true
+  );
+  const [instruction, setInstruction] = useState(() =>
+    editDoc
+      ? editDoc.instruction
+      : t(
+          'bot.triggers.github.defaultInstruction',
+          'When new matching GitHub activity arrives, summarize the key points, impact, and suggested next step for me.'
+        )
+  );
+  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>(
+    () => editDoc?.policyMode ?? 'summarize_and_notify'
+  );
+  const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
+    editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
+
+  const eventLabels: Record<GitHubTriggerEventKind, string> = {
+    'issue.opened': t('bot.triggers.github.events.issueOpened', 'New Issue'),
+    'issue.commented': t('bot.triggers.github.events.issueCommented', 'Issue Comment'),
+    'pr.opened': t('bot.triggers.github.events.prOpened', 'New Pull Request'),
+    'pr.review_requested': t('bot.triggers.github.events.prReviewRequested', 'Review Requested'),
+    'workflow_run.failed': t('bot.triggers.github.events.workflowFailed', 'CI Failed'),
+    'release.published': t('bot.triggers.github.events.releasePublished', 'Release Published'),
+  };
+
+  const toggleEvent = (eventKind: GitHubTriggerEventKind) => {
+    setEvents((prev) =>
+      prev.includes(eventKind)
+        ? prev.length > 1
+          ? prev.filter((item) => item !== eventKind)
+          : prev
+        : [...prev, eventKind]
+    );
+  };
+
+  const handleSave = async () => {
+    const cleanRepo = repo.trim();
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) {
+      toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
+      return;
+    }
+    if (!instruction.trim()) {
+      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
+      return;
+    }
+    const labels = labelsInput
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const resolvedTitle =
+      title.trim() || `${t('bot.triggers.plugins.github.title', 'GitHub')} · ${cleanRepo}`;
+
+    onSavingChange(true);
+    try {
+      const reply = await onDispatchTriggerAction({
+        kind: 'upsert',
+        payload: {
+          ...(editDoc ? { triggerId: editDoc.id } : {}),
+          title: resolvedTitle,
+          enabled: editDoc ? editDoc.enabled : true,
+          config: {
+            pluginId: 'github',
+            repoFullName: cleanRepo,
+            events,
+            ...(labels.length > 0 ? { labels } : {}),
+            excludeBots,
+            pollIntervalSec: 60,
+          },
+          instruction: instruction.trim(),
+          policy: {
+            mode: policyMode,
+            ...(policyMode === 'auto_delegate' && allowedRoles.length > 0
+              ? { allowedRoleIds: allowedRoles }
+              : {}),
+            maxChildrenPerRun: 2,
+          },
+        },
+      });
+      if (reply) {
+        toast.success(
+          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', { title: resolvedTitle })
+        );
+        onSaved();
+      }
+    } finally {
+      onSavingChange(false);
+    }
+  };
+
+  return (
+    <>
+      <div {...stylex.props(styles.bodyScroll)}>
+        <div {...stylex.props(styles.formStack)}>
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.github.repoLabel', 'GitHub Repository')}
+            </span>
+            <Input
+              value={repo}
+              onChange={(event) => setRepo(event.target.value)}
+              placeholder="owner/repo"
+            />
+            {suggestedRepos.length > 0 ? (
+              <div {...stylex.props(styles.chipRow)}>
+                {suggestedRepos.map((candidate) => (
+                  <button
+                    key={candidate}
+                    type="button"
+                    onClick={() => setRepo(candidate)}
+                    {...stylex.props(
+                      styles.selectChip,
+                      repo.trim() === candidate && styles.selectChipActive
+                    )}
+                  >
+                    {candidate}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.github.eventsLabel', 'Events to Monitor')}
+            </span>
+            <div {...stylex.props(styles.chipRow)}>
+              {GITHUB_TRIGGER_EVENT_KINDS.map((kind) => {
+                const activeEvent = events.includes(kind);
+                return (
+                  <button
+                    key={kind}
+                    type="button"
+                    onClick={() => toggleEvent(kind)}
+                    {...stylex.props(styles.selectChip, activeEvent && styles.selectChipActive)}
+                  >
+                    {activeEvent ? <Check size={12} /> : null}
+                    {eventLabels[kind]}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
+            </span>
+            <Input
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder={repo.trim() ? `GitHub · ${repo.trim()}` : 'GitHub Issue Monitor'}
+            />
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.github.labelsFilter', 'Filter by Labels (Optional)')}
+            </span>
+            <Input
+              value={labelsInput}
+              onChange={(event) => setLabelsInput(event.target.value)}
+              placeholder={t(
+                'bot.triggers.github.labelsPlaceholder',
+                'e.g. bug, regression, priority:high'
+              )}
+            />
+          </div>
+
+          <div {...stylex.props(styles.inlineSwitchRow)}>
+            <div {...stylex.props(styles.titleStack)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('bot.triggers.github.excludeBots', 'Ignore Bot Accounts')}
+              </span>
+              <span {...stylex.props(styles.fieldHint)}>
+                {t(
+                  'bot.triggers.github.excludeBotsHint',
+                  'Skips noisy automated comments and PRs from dependabot, github-actions, etc.'
+                )}
+              </span>
+            </div>
+            <Switch checked={excludeBots} onCheckedChange={(checked) => setExcludeBots(checked)} />
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
+            </span>
+            <div {...stylex.props(styles.chipRow)}>
+              <button
+                type="button"
+                onClick={() =>
+                  setInstruction(
+                    t(
+                      'bot.triggers.github.tplSummarizeIssue',
+                      'Summarize each new Issue concisely (problem, impact area, urgency) and ask if I want to spin up a child conversation.'
+                    )
+                  )
+                }
+                {...stylex.props(styles.templateChip)}
+              >
+                {t('bot.triggers.github.tplChipIssue', 'Summarize new Issues')}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setInstruction(
+                    t(
+                      'bot.triggers.github.tplCiFail',
+                      'When CI fails, summarize the failing workflow and likely cause, and offer a one-click action to investigate.'
+                    )
+                  )
+                }
+                {...stylex.props(styles.templateChip)}
+              >
+                {t('bot.triggers.github.tplChipCi', 'Triage CI failures')}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setInstruction(
+                    t(
+                      'bot.triggers.github.tplPrReview',
+                      'Summarize newly opened or review-requested Pull Requests with key changes and risk areas.'
+                    )
+                  )
+                }
+                {...stylex.props(styles.templateChip)}
+              >
+                {t('bot.triggers.github.tplChipPr', 'Summarize PR reviews')}
+              </button>
+            </div>
+            <Textarea
+              rows={3}
+              value={instruction}
+              onChange={(event) => setInstruction(event.target.value)}
+            />
+          </div>
+
+          {renderPermissionModeCards(policyMode, setPolicyMode)}
+
+          <AllowedRolesField
+            policyMode={policyMode}
+            roles={roles}
+            selectedIds={allowedRoles}
+            onChange={setAllowedRoles}
+          />
+        </div>
+      </div>
+
+      <div {...stylex.props(styles.footerBar)}>
+        <Button variant="ghost" onClick={onCancel} disabled={saving}>
+          {t('common.cancel', 'Cancel')}
+        </Button>
+        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
+          {saving
+            ? t('common.saving', 'Saving…')
+            : t('bot.triggers.saveAndEnable', 'Save & Enable')}
+        </Button>
+      </div>
+    </>
+  );
+}
+
+function WebhookConnectorForm({
+  editDoc,
+  roles,
+  saving,
+  onSavingChange,
+  onDispatchTriggerAction,
+  onSaved,
+  onCancel,
+  renderPermissionModeCards,
+}: ConnectorPluginFormProps) {
+  const { t } = useTranslation();
+  const parsed = useMemo(
+    () => (editDoc ? parseConnectorTriggerConfig(editDoc.configJson) : null),
+    [editDoc]
+  );
+
+  const [title, setTitle] = useState(() => editDoc?.title ?? '');
+  const [sourceLabel, setSourceLabel] = useState(() =>
+    parsed?.pluginId === 'webhook' ? (parsed.sourceLabel ?? '') : ''
+  );
+  const [eventFilterInput, setEventFilterInput] = useState(() =>
+    parsed?.pluginId === 'webhook' && parsed.eventFilter ? parsed.eventFilter.join(', ') : ''
+  );
+  const [instruction, setInstruction] = useState(() =>
+    editDoc
+      ? editDoc.instruction
+      : t(
+          'bot.triggers.webhook.defaultInstruction',
+          'When incoming webhook events arrive, summarize the key facts and escalate with a decision card if action is needed.'
+        )
+  );
+  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>(
+    () => editDoc?.policyMode ?? 'summarize_and_notify'
+  );
+  const [allowedRoles, setAllowedRoles] = useState<string[]>(() =>
+    editDoc?.allowedRoleIds ? [...editDoc.allowedRoleIds] : []
+  );
+
+  const handleSave = async () => {
+    if (!instruction.trim()) {
+      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
+      return;
+    }
+    const cleanSource = sourceLabel.trim();
+    const eventFilter = eventFilterInput
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const resolvedTitle =
+      title.trim() ||
+      (cleanSource
+        ? `${t('bot.triggers.plugins.webhook.title', 'Webhook')} · ${cleanSource}`
+        : t('bot.triggers.plugins.webhook.title', 'Webhook'));
+
+    onSavingChange(true);
+    try {
+      const reply = await onDispatchTriggerAction({
+        kind: 'upsert',
+        payload: {
+          ...(editDoc ? { triggerId: editDoc.id } : {}),
+          title: resolvedTitle,
+          enabled: editDoc ? editDoc.enabled : true,
+          config: {
+            pluginId: 'webhook',
+            ...(cleanSource ? { sourceLabel: cleanSource } : {}),
+            ...(eventFilter.length > 0 ? { eventFilter } : {}),
+          },
+          instruction: instruction.trim(),
+          policy: {
+            mode: policyMode,
+            ...(policyMode === 'auto_delegate' && allowedRoles.length > 0
+              ? { allowedRoleIds: allowedRoles }
+              : {}),
+            maxChildrenPerRun: 2,
+          },
+        },
+      });
+      if (reply) {
+        toast.success(
+          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', { title: resolvedTitle })
+        );
+        onSaved();
+      }
+    } finally {
+      onSavingChange(false);
+    }
+  };
+
+  return (
+    <>
+      <div {...stylex.props(styles.bodyScroll)}>
+        <div {...stylex.props(styles.formStack)}>
+          {editDoc ? (
+            <div {...stylex.props(styles.fieldBlock)}>
+              <span {...stylex.props(styles.fieldLabel)}>
+                {t('bot.triggers.webhook.triggerIdLabel', 'Trigger ID (for push ingestion)')}
+              </span>
+              <Input value={editDoc.id} readOnly />
+            </div>
+          ) : null}
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.webhook.sourceLabel', 'Source Name (Optional)')}
+            </span>
+            <Input
+              value={sourceLabel}
+              onChange={(event) => setSourceLabel(event.target.value)}
+              placeholder={t(
+                'bot.triggers.webhook.sourcePlaceholder',
+                'e.g. Sentry, CI, Linear, Internal Script'
+              )}
+            />
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.webhook.eventFilterLabel', 'Event Kind Filter (Optional)')}
+            </span>
+            <Input
+              value={eventFilterInput}
+              onChange={(event) => setEventFilterInput(event.target.value)}
+              placeholder={t(
+                'bot.triggers.webhook.eventFilterPlaceholder',
+                'e.g. alert.*, deploy.failed (leave empty for all)'
+              )}
+            />
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
+            </span>
+            <Input
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder={sourceLabel.trim() ? `Webhook · ${sourceLabel.trim()}` : 'Webhook'}
+            />
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
+            </span>
+            <Textarea
+              rows={3}
+              value={instruction}
+              onChange={(event) => setInstruction(event.target.value)}
+            />
+          </div>
+
+          {renderPermissionModeCards(policyMode, setPolicyMode)}
+
+          <AllowedRolesField
+            policyMode={policyMode}
+            roles={roles}
+            selectedIds={allowedRoles}
+            onChange={setAllowedRoles}
+          />
+        </div>
+      </div>
+
+      <div {...stylex.props(styles.footerBar)}>
+        <Button variant="ghost" onClick={onCancel} disabled={saving}>
+          {t('common.cancel', 'Cancel')}
+        </Button>
+        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
+          {saving
+            ? t('common.saving', 'Saving…')
+            : t('bot.triggers.saveAndEnable', 'Save & Enable')}
+        </Button>
+      </div>
+    </>
+  );
+}
+
+function ScheduleConnectorForm({
+  machineTimeZone,
+  saving,
+  onSavingChange,
+  onSaveSchedule,
+  onSaved,
+  onCancel,
+  renderPermissionModeCards,
+}: ConnectorPluginFormProps) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState('');
+  const [recurrence, setRecurrence] = useState<ScheduleRecurrence>(() =>
+    defaultScheduleRecurrence(machineTimeZone)
+  );
+  const [prompt, setPrompt] = useState(() =>
+    t(
+      'bot.triggers.schedule.defaultPrompt',
+      'Review current project tasks and open pull requests, and send me a concise progress summary.'
+    )
+  );
+  const [policyMode, setPolicyMode] = useState<BotTriggerPolicyMode>('summarize_and_notify');
+
+  const handleSave = async () => {
+    const cleanPrompt = prompt.trim();
+    if (!cleanPrompt) {
+      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
+      return;
+    }
+    onSavingChange(true);
+    try {
+      const ok = await onSaveSchedule({
+        title: title.trim() || t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in'),
+        recurrence,
+        prompt: cleanPrompt,
+        policyMode,
+      });
+      if (ok) onSaved();
+    } finally {
+      onSavingChange(false);
+    }
+  };
+
+  return (
+    <>
+      <div {...stylex.props(styles.bodyScroll)}>
+        <div {...stylex.props(styles.formStack)}>
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
+            </span>
+            <Input
+              value={title}
+              onChange={(event) => setTitle(event.target.value)}
+              placeholder={t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in')}
+            />
+          </div>
+
+          <div {...stylex.props(styles.recurrenceBox)}>
+            <ScheduleRecurrenceEditor
+              value={recurrence}
+              onChange={setRecurrence}
+              now={getServerNow()}
+              timeZone={machineTimeZone}
+            />
+          </div>
+
+          <div {...stylex.props(styles.fieldBlock)}>
+            <span {...stylex.props(styles.fieldLabel)}>
+              {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
+            </span>
+            <Textarea rows={3} value={prompt} onChange={(event) => setPrompt(event.target.value)} />
+          </div>
+
+          {renderPermissionModeCards(policyMode, setPolicyMode)}
+        </div>
+      </div>
+
+      <div {...stylex.props(styles.footerBar)}>
+        <Button variant="ghost" onClick={onCancel} disabled={saving}>
+          {t('common.cancel', 'Cancel')}
+        </Button>
+        <Button variant="primary" disabled={saving} onClick={() => void handleSave()}>
+          {saving
+            ? t('common.saving', 'Saving…')
+            : t('bot.triggers.saveAndEnable', 'Save & Enable')}
+        </Button>
+      </div>
+    </>
+  );
+}
+
+/**
+ * Pluggable UI form registry keyed by `ConnectorPluginId`.
+ * Adding a new connector (Slack, Linear, Gmail, etc.) only requires adding
+ * its Form component here without modifying `BotConnectorsPanel`.
+ */
+const CONNECTOR_PLUGIN_UI_REGISTRY: Partial<
+  Record<ConnectorPluginId, ConnectorPluginUiDefinition>
+> = {
+  github: {
+    newTitleKey: 'bot.triggers.github.newTitle',
+    defaultNewTitle: 'Add GitHub Connector',
+    editTitleKey: 'bot.triggers.github.editTitle',
+    defaultEditTitle: 'Edit GitHub Connector',
+    supportsEdit: true,
+    Form: GitHubConnectorForm,
+  },
+  webhook: {
+    newTitleKey: 'bot.triggers.webhook.newTitle',
+    defaultNewTitle: 'Add Webhook Connector',
+    editTitleKey: 'bot.triggers.webhook.editTitle',
+    defaultEditTitle: 'Edit Webhook Connector',
+    supportsEdit: true,
+    Form: WebhookConnectorForm,
+  },
+  schedule: {
+    newTitleKey: 'bot.triggers.schedule.newTitle',
+    defaultNewTitle: 'Add Schedule Connector',
+    supportsEdit: false,
+    Form: ScheduleConnectorForm,
+  },
 };
 
 type UnifiedMountedItem =
@@ -763,25 +1451,9 @@ export function BotConnectorsPanel({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const [ghTitle, setGhTitle] = useState('');
-  const [ghRepo, setGhRepo] = useState('');
-  const [ghEvents, setGhEvents] = useState<GitHubTriggerEventKind[]>(['issue.opened']);
-  const [ghLabels, setGhLabels] = useState('');
-  const [ghExcludeBots, setGhExcludeBots] = useState(true);
-  const [ghInstruction, setGhInstruction] = useState('');
-  const [ghPolicyMode, setGhPolicyMode] = useState<BotTriggerPolicyMode>('summarize_and_notify');
-  const [ghAllowedRoles, setGhAllowedRoles] = useState<string[]>([]);
-
   const effectiveMachineId = (machineId ?? coordinatorSession?.machineId) as MachineId | undefined;
   const targetMachine = effectiveMachineId ? machines.get(effectiveMachineId) : undefined;
   const machineTimeZone = targetMachine?.timeZone ?? getDeviceTimeZone();
-  const [schedTitle, setSchedTitle] = useState('');
-  const [schedRecurrence, setSchedRecurrence] = useState<ScheduleRecurrence>(() =>
-    defaultScheduleRecurrence(machineTimeZone)
-  );
-  const [schedPrompt, setSchedPrompt] = useState('');
-  const [schedPolicyMode, setSchedPolicyMode] =
-    useState<BotTriggerPolicyMode>('summarize_and_notify');
 
   useEffect(() => {
     setView({ kind: 'list' });
@@ -913,220 +1585,111 @@ export function BotConnectorsPanel({
     };
   }, [active, coordinatorSessionId, effectiveMachineId, workspaceId]);
 
-  const openGitHubForm = useCallback(
-    (editDoc?: BotTriggerDoc) => {
-      if (editDoc) {
-        const parsed = parseConnectorTriggerConfig(editDoc.configJson);
-        setGhTitle(editDoc.title);
-        setGhRepo(parsed?.pluginId === 'github' ? parsed.repoFullName : '');
-        setGhEvents(parsed?.pluginId === 'github' ? [...parsed.events] : ['issue.opened']);
-        setGhLabels(parsed?.pluginId === 'github' && parsed.labels ? parsed.labels.join(', ') : '');
-        setGhExcludeBots(parsed?.pluginId === 'github' ? parsed.excludeBots : true);
-        setGhInstruction(editDoc.instruction);
-        setGhPolicyMode(editDoc.policyMode);
-        setGhAllowedRoles(editDoc.allowedRoleIds ? [...editDoc.allowedRoleIds] : []);
-      } else {
-        const defaultRepo = connectorsStatus?.github.suggestedRepos[0] ?? '';
-        setGhTitle('');
-        setGhRepo(defaultRepo);
-        setGhEvents(['issue.opened']);
-        setGhLabels('');
-        setGhExcludeBots(true);
-        setGhInstruction(
-          t(
-            'bot.triggers.github.defaultInstruction',
-            'When new matching GitHub activity arrives, summarize the key points, impact, and suggested next step for me.'
-          )
-        );
-        setGhPolicyMode('summarize_and_notify');
-        setGhAllowedRoles([]);
-      }
-      setView({ kind: 'github', editDoc });
-    },
-    [connectorsStatus?.github.suggestedRepos, t]
-  );
-
-  const openScheduleForm = useCallback(() => {
-    setSchedTitle('');
-    setSchedRecurrence(defaultScheduleRecurrence(machineTimeZone));
-    setSchedPrompt(
-      t(
-        'bot.triggers.schedule.defaultPrompt',
-        'Review current project tasks and open pull requests, and send me a concise progress summary.'
-      )
-    );
-    setSchedPolicyMode('summarize_and_notify');
-    setView({ kind: 'schedule' });
-  }, [machineTimeZone, t]);
-
   const handleSelectPlugin = (plugin: ConnectorPluginManifest) => {
     if (plugin.status !== 'available') return;
-    if (plugin.id === 'github') {
-      openGitHubForm();
-      return;
-    }
-    if (plugin.id === 'schedule') {
-      openScheduleForm();
-    }
+    if (!CONNECTOR_PLUGIN_UI_REGISTRY[plugin.id]) return;
+    setView({ kind: 'plugin', pluginId: plugin.id });
   };
 
-  const toggleGitHubEvent = (eventKind: GitHubTriggerEventKind) => {
-    setGhEvents((prev) =>
-      prev.includes(eventKind)
-        ? prev.length > 1
-          ? prev.filter((item) => item !== eventKind)
-          : prev
-        : [...prev, eventKind]
-    );
-  };
-
-  const handleSaveGitHub = async () => {
-    const repo = ghRepo.trim();
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-      toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
-      return;
-    }
-    if (!ghInstruction.trim()) {
-      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
-      return;
-    }
-    const labels = ghLabels
-      .split(',')
-      .map((entry) => entry.trim())
-      .filter(Boolean);
-    const title = ghTitle.trim() || `${t('bot.triggers.plugins.github.title', 'GitHub')} · ${repo}`;
-
-    setSaving(true);
-    try {
-      const editDoc = view.kind === 'github' ? view.editDoc : undefined;
-      const reply = await dispatchTriggerAction({
-        kind: 'upsert',
-        payload: {
-          ...(editDoc ? { triggerId: editDoc.id } : {}),
-          title,
-          enabled: editDoc ? editDoc.enabled : true,
-          config: {
-            pluginId: 'github',
-            repoFullName: repo,
-            events: ghEvents,
-            ...(labels.length > 0 ? { labels } : {}),
-            excludeBots: ghExcludeBots,
-            pollIntervalSec: 60,
-          },
-          instruction: ghInstruction.trim(),
-          policy: {
-            mode: ghPolicyMode,
-            ...(ghPolicyMode === 'auto_delegate' && ghAllowedRoles.length > 0
-              ? { allowedRoleIds: ghAllowedRoles }
-              : {}),
-            maxChildrenPerRun: 2,
-          },
-        },
-      });
-      if (reply) {
-        toast.success(t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', { title }));
-        setView({ kind: 'list' });
+  const handleSaveSchedule = useCallback(
+    async (draft: ScheduleSaveDraft): Promise<boolean> => {
+      if (!runtime || !currentUser || !coordinatorSession) {
+        toast.error(t('bot.triggers.daemonUnavailable', 'Local daemon unavailable'));
+        return false;
       }
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleSaveSchedule = async () => {
-    if (!runtime || !currentUser || !coordinatorSession) {
-      toast.error(t('bot.triggers.daemonUnavailable', 'Local daemon unavailable'));
-      return;
-    }
-    const cleanTitle =
-      schedTitle.trim() || t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in');
-    const cleanPrompt = schedPrompt.trim();
-    if (!cleanPrompt) {
-      toast.error(t('bot.triggers.requireInstruction', 'Describe what the assistant should do.'));
-      return;
-    }
-    setSaving(true);
-    try {
-      const history = await runtime.withSessionStore(coordinatorSessionId, (store) =>
-        readSessionHistoryMetadata(store.sessionData.history)
-      );
-      const runConfig = resolveSessionConversationConfig(history);
-      const scheduleId = uuid();
-      const now = getServerNow();
-      const trigger = applyScheduleRecurrence(
-        withScheduleRecurrenceTimeZone(schedRecurrence, machineTimeZone),
-        now
-      );
-      const resolved = resolveScheduleProposalTarget({
-        meta: {
-          proposalId: scheduleId,
-          title: cleanTitle,
-          prompt: cleanPrompt,
-          rule: { kind: 'daily', hour: 9, minute: 0 },
-          destination: { kind: 'existing_session', sessionId: coordinatorSessionId },
-        },
-        conversation: {
-          session: coordinatorSession,
-          runConfig: {
-            modeId: runConfig.modeId,
-            modelId: runConfig.modelId,
-            configOptionValues: runConfig.configOptionValues,
+      try {
+        const history = await runtime.withSessionStore(coordinatorSessionId, (store) =>
+          readSessionHistoryMetadata(store.sessionData.history)
+        );
+        const runConfig = resolveSessionConversationConfig(history);
+        const scheduleId = uuid();
+        const now = getServerNow();
+        const trigger = applyScheduleRecurrence(
+          withScheduleRecurrenceTimeZone(draft.recurrence, machineTimeZone),
+          now
+        );
+        const resolved = resolveScheduleProposalTarget({
+          meta: {
+            proposalId: scheduleId,
+            title: draft.title,
+            prompt: draft.prompt,
+            rule: { kind: 'daily', hour: 9, minute: 0 },
+            destination: { kind: 'existing_session', sessionId: coordinatorSessionId },
           },
-        },
-        agents,
-        roles,
-      });
-      if (!resolved.ok) {
-        toast.error(t('schedules.saveError', 'The schedule could not be saved.'));
-        return;
-      }
-      const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
-      await runtime.withScheduleStore(
-        scheduleId,
-        () =>
-          new ScheduleRepository(runtime.repo, runtime.workspaceId, {
-            protectedContent: runtime.contentMode === 'e2ee',
-            signDeclaration: runtime.signScheduleDeclaration,
-          }).save({
-            scheduleId,
-            activationId: uuid(),
-            activityId: `coord-trigger-${scheduleId}`,
-            actorId: currentUser.id,
-            now,
-            create: true,
-            draft: {
-              title: cleanTitle,
-              prompt: cleanPrompt,
-              trigger,
-              machineId: resolved.target.agentConfig.machineId,
-              agent: resolved.target.agent,
-              ...(resolved.target.project ? { project: resolved.target.project } : {}),
-              destination: { kind: 'existing_session', sessionId: coordinatorSessionId },
-              misfirePolicy: { kind: 'run_once' },
-              overlapPolicy: 'queue_one',
-              retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+          conversation: {
+            session: coordinatorSession,
+            runConfig: {
+              modeId: runConfig.modeId,
+              modelId: runConfig.modelId,
+              configOptionValues: runConfig.configOptionValues,
             },
-          }),
-        { create: true }
-      );
-      await dispatchTriggerAction({
-        kind: 'set_policy',
-        triggerId: schedulePolicyTriggerId(scheduleId),
-        scheduleId,
-        title: cleanTitle,
-        policy: { mode: schedPolicyMode, maxChildrenPerRun: 2 },
-      });
-      toast.success(
-        t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
-          title: cleanTitle,
-        })
-      );
-      setView({ kind: 'list' });
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
-  };
+          },
+          agents,
+          roles,
+        });
+        if (!resolved.ok) {
+          toast.error(t('schedules.saveError', 'The schedule could not be saved.'));
+          return false;
+        }
+        const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
+        await runtime.withScheduleStore(
+          scheduleId,
+          () =>
+            new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+              protectedContent: runtime.contentMode === 'e2ee',
+              signDeclaration: runtime.signScheduleDeclaration,
+            }).save({
+              scheduleId,
+              activationId: uuid(),
+              activityId: `bot-trigger-${scheduleId}`,
+              actorId: currentUser.id,
+              now,
+              create: true,
+              draft: {
+                title: draft.title,
+                prompt: draft.prompt,
+                trigger,
+                machineId: resolved.target.agentConfig.machineId,
+                agent: resolved.target.agent,
+                ...(resolved.target.project ? { project: resolved.target.project } : {}),
+                destination: { kind: 'existing_session', sessionId: coordinatorSessionId },
+                misfirePolicy: { kind: 'run_once' },
+                overlapPolicy: 'queue_one',
+                retryPolicy: { dispatchMaxAttempts: 5, dispatchMaxAgeMs: 86_400_000 },
+              },
+            }),
+          { create: true }
+        );
+        await dispatchTriggerAction({
+          kind: 'set_policy',
+          triggerId: schedulePolicyTriggerId(scheduleId),
+          scheduleId,
+          title: draft.title,
+          policy: { mode: draft.policyMode, maxChildrenPerRun: 2 },
+        });
+        toast.success(
+          t('bot.triggers.enabledToast', 'Connector “{{title}}” enabled', {
+            title: draft.title,
+          })
+        );
+        return true;
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+        return false;
+      }
+    },
+    [
+      agents,
+      coordinatorSession,
+      coordinatorSessionId,
+      currentUser,
+      dispatchTriggerAction,
+      machineTimeZone,
+      roles,
+      runtime,
+      t,
+    ]
+  );
 
   const handleToggleItem = async (item: UnifiedMountedItem) => {
     setBusyId(item.id);
@@ -1275,97 +1838,93 @@ export function BotConnectorsPanel({
           detail: item.lastError,
         };
       }
-      if (item.pluginId === 'github') {
-        const gh = connectorsStatus?.github;
-        if (gh?.status === 'needs_auth') {
-          return {
-            label: t('bot.triggers.status.needsAuth', 'Sign in required'),
-            tone: 'warning',
-          };
-        }
-        if (gh?.status === 'connected' || gh?.status === 'local_cli') {
-          return {
-            label:
-              gh.source === 'gh'
-                ? t('bot.triggers.status.ghCli', 'GitHub CLI')
-                : t('bot.triggers.status.connected', 'Connected'),
-            tone: 'success',
-          };
-        }
+      const pluginStatus = connectorsStatus?.plugins[item.pluginId];
+      if (pluginStatus?.status === 'needs_auth') {
+        return {
+          label: t('bot.triggers.status.needsAuth', 'Sign in required'),
+          tone: 'warning',
+        };
+      }
+      if (pluginStatus?.status === 'connected' || pluginStatus?.status === 'local_cli') {
+        return {
+          label:
+            pluginStatus.source === 'gh'
+              ? t('bot.triggers.status.ghCli', 'GitHub CLI')
+              : t('bot.triggers.status.connected', 'Connected'),
+          tone: 'success',
+        };
+      }
+      const manifest = CONNECTOR_MANIFEST_BY_ID.get(item.pluginId);
+      if (manifest?.deliveryMode === 'push') {
+        return {
+          label: t('bot.triggers.webhook.pushBadge', 'Push ready'),
+          tone: 'success',
+        };
       }
       return {
         label: t('bot.triggers.status.active', 'Active'),
         tone: 'success',
       };
     },
-    [connectorsStatus?.github, i18n.language, stableNow, t]
+    [connectorsStatus?.plugins, i18n.language, stableNow, t]
   );
 
-  const eventLabels: Record<GitHubTriggerEventKind, string> = {
-    'issue.opened': t('bot.triggers.github.events.issueOpened', 'New Issue'),
-    'issue.commented': t('bot.triggers.github.events.issueCommented', 'Issue Comment'),
-    'pr.opened': t('bot.triggers.github.events.prOpened', 'New Pull Request'),
-    'pr.review_requested': t('bot.triggers.github.events.prReviewRequested', 'Review Requested'),
-    'workflow_run.failed': t('bot.triggers.github.events.workflowFailed', 'CI Failed'),
-    'release.published': t('bot.triggers.github.events.releasePublished', 'Release Published'),
-  };
-
-  const renderPermissionModeCards = (
-    selected: BotTriggerPolicyMode,
-    onSelect: (next: BotTriggerPolicyMode) => void
-  ) => (
-    <div {...stylex.props(styles.fieldBlock)}>
-      <span {...stylex.props(styles.fieldLabel)}>
-        {t('bot.triggers.policy.label', 'Execution & Delegation Policy')}
-      </span>
-      <div {...stylex.props(styles.modeGrid)}>
-        <button
-          type="button"
-          onClick={() => onSelect('summarize_and_notify')}
-          {...stylex.props(
-            styles.modeCard,
-            selected === 'summarize_and_notify' && styles.modeCardSelected
-          )}
-        >
-          <div {...stylex.props(styles.modeCardHeader)}>
-            <span {...stylex.props(styles.modeCardTitle)}>
-              <Bell size={14} />
-              {t('bot.triggers.policy.notifyTitle', 'Summarize & Notify Only')}
-            </span>
-            {selected === 'summarize_and_notify' ? <Check size={14} /> : null}
-          </div>
-          <span {...stylex.props(styles.modeCardDesc)}>
-            {t(
-              'bot.triggers.policy.notifyDesc',
-              'Default. Your assistant summarizes the update without automatically creating child conversations; offers a 1-click card when action is needed.'
+  const renderPermissionModeCards = useCallback(
+    (selected: BotTriggerPolicyMode, onSelect: (next: BotTriggerPolicyMode) => void) => (
+      <div {...stylex.props(styles.fieldBlock)}>
+        <span {...stylex.props(styles.fieldLabel)}>
+          {t('bot.triggers.policy.label', 'Execution & Delegation Policy')}
+        </span>
+        <div {...stylex.props(styles.modeGrid)}>
+          <button
+            type="button"
+            onClick={() => onSelect('summarize_and_notify')}
+            {...stylex.props(
+              styles.modeCard,
+              selected === 'summarize_and_notify' && styles.modeCardSelected
             )}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onSelect('auto_delegate')}
-          {...stylex.props(
-            styles.modeCard,
-            selected === 'auto_delegate' && styles.modeCardSelected
-          )}
-        >
-          <div {...stylex.props(styles.modeCardHeader)}>
-            <span {...stylex.props(styles.modeCardTitle)}>
-              <Sparkles size={14} />
-              {t('bot.triggers.policy.delegateTitle', 'Allow Auto-Creating Child Tasks')}
+          >
+            <div {...stylex.props(styles.modeCardHeader)}>
+              <span {...stylex.props(styles.modeCardTitle)}>
+                <Bell size={14} />
+                {t('bot.triggers.policy.notifyTitle', 'Summarize & Notify Only')}
+              </span>
+              {selected === 'summarize_and_notify' ? <Check size={14} /> : null}
+            </div>
+            <span {...stylex.props(styles.modeCardDesc)}>
+              {t(
+                'bot.triggers.policy.notifyDesc',
+                'Default. Your assistant summarizes the update without automatically creating child conversations; offers a 1-click card when action is needed.'
+              )}
             </span>
-            {selected === 'auto_delegate' ? <Check size={14} /> : null}
-          </div>
-          <span {...stylex.props(styles.modeCardDesc)}>
-            {t(
-              'bot.triggers.policy.delegateDesc',
-              'Allows your assistant to automatically spawn child conversations (up to 2 per wake) when your instruction criteria are met.'
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelect('auto_delegate')}
+            {...stylex.props(
+              styles.modeCard,
+              selected === 'auto_delegate' && styles.modeCardSelected
             )}
-          </span>
-        </button>
+          >
+            <div {...stylex.props(styles.modeCardHeader)}>
+              <span {...stylex.props(styles.modeCardTitle)}>
+                <Sparkles size={14} />
+                {t('bot.triggers.policy.delegateTitle', 'Allow Auto-Creating Child Tasks')}
+              </span>
+              {selected === 'auto_delegate' ? <Check size={14} /> : null}
+            </div>
+            <span {...stylex.props(styles.modeCardDesc)}>
+              {t(
+                'bot.triggers.policy.delegateDesc',
+                'Allows your assistant to automatically spawn child conversations (up to 2 per wake) when your instruction criteria are met.'
+              )}
+            </span>
+          </button>
+        </div>
       </div>
-    </div>
+    ),
+    [t]
   );
 
   const renderPluginStatusBadge = (plugin: ConnectorPluginManifest) => {
@@ -1376,32 +1935,29 @@ export function BotConnectorsPanel({
         </span>
       );
     }
-    if (plugin.id === 'schedule') {
+    const status = connectorsStatus?.plugins[plugin.id];
+    if (status?.status === 'builtin' || (!status && plugin.authKind === 'none')) {
       return (
         <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
           {t('bot.triggers.status.builtin', 'Built-in')}
         </span>
       );
     }
-    if (plugin.id === 'github') {
-      const gh = connectorsStatus?.github;
-      if (!gh) return null;
-      if (gh.status === 'connected' || gh.status === 'local_cli') {
-        return (
-          <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
-            {gh.source === 'gh'
-              ? t('bot.triggers.status.ghCli', 'GitHub CLI')
-              : t('bot.triggers.status.connected', 'Connected')}
-          </span>
-        );
-      }
+    if (!status) return null;
+    if (status.status === 'connected' || status.status === 'local_cli') {
       return (
-        <span {...stylex.props(styles.statusPill, styles.statusPillWarn)}>
-          {t('bot.triggers.status.needsAuth', 'Sign in required')}
+        <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
+          {status.source === 'gh'
+            ? t('bot.triggers.status.ghCli', 'GitHub CLI')
+            : t('bot.triggers.status.connected', 'Connected')}
         </span>
       );
     }
-    return null;
+    return (
+      <span {...stylex.props(styles.statusPill, styles.statusPillWarn)}>
+        {t('bot.triggers.status.needsAuth', 'Sign in required')}
+      </span>
+    );
   };
 
   const renderStatusPill = (status: ConnectorItemStatus) => {
@@ -1423,19 +1979,16 @@ export function BotConnectorsPanel({
     );
   };
 
+  const activePluginUi =
+    view.kind === 'plugin' ? CONNECTOR_PLUGIN_UI_REGISTRY[view.pluginId] : undefined;
+
   const handleBack = () => {
-    if (view.kind === 'github' && !view.editDoc) {
-      setView({ kind: 'catalog' });
-      return;
-    }
-    if (view.kind === 'schedule') {
+    if (view.kind === 'plugin' && !view.editDoc) {
       setView({ kind: 'catalog' });
       return;
     }
     setView({ kind: 'list' });
   };
-
-  const isFormView = view.kind === 'github' || view.kind === 'schedule';
 
   return (
     <div {...stylex.props(styles.panel)} data-testid="coordinator-connectors-panel">
@@ -1446,7 +1999,7 @@ export function BotConnectorsPanel({
               type="button"
               onClick={handleBack}
               aria-label={
-                view.kind === 'catalog' || (view.kind === 'github' && view.editDoc)
+                view.kind === 'catalog' || (view.kind === 'plugin' && view.editDoc)
                   ? t('bot.triggers.backToList', 'Back to connectors')
                   : t('bot.triggers.backToHub', 'Back to connector catalog')
               }
@@ -1465,11 +2018,11 @@ export function BotConnectorsPanel({
               <span {...stylex.props(styles.titleMain)}>
                 {view.kind === 'catalog'
                   ? t('bot.triggers.addConnector', 'Add Connector')
-                  : view.kind === 'github'
-                    ? view.editDoc
-                      ? t('bot.triggers.github.editTitle', 'Edit GitHub Connector')
-                      : t('bot.triggers.github.newTitle', 'Add GitHub Connector')
-                    : t('bot.triggers.schedule.newTitle', 'Add Schedule Connector')}
+                  : activePluginUi
+                    ? view.editDoc && activePluginUi.editTitleKey
+                      ? t(activePluginUi.editTitleKey, activePluginUi.defaultEditTitle ?? '')
+                      : t(activePluginUi.newTitleKey, activePluginUi.defaultNewTitle)
+                    : t('bot.triggers.addConnector', 'Add Connector')}
               </span>
               <span {...stylex.props(styles.titleSub)}>
                 {view.kind === 'catalog'
@@ -1499,431 +2052,226 @@ export function BotConnectorsPanel({
         ) : null}
       </div>
 
-      <div {...stylex.props(styles.bodyScroll)}>
-        {view.kind === 'list' ? (
-          mountedItems.length === 0 ? (
-            <div {...stylex.props(styles.emptyBox)}>
-              <span {...stylex.props(styles.emptyIconTile)}>
-                <Plug size={18} />
-              </span>
-              <p {...stylex.props(styles.emptyText)}>
-                {t(
-                  'bot.triggers.emptyMounted',
-                  'No connectors added yet. Click "Add Connector" to connect schedules, GitHub, or other sources.'
-                )}
-              </p>
-              <Button
-                variant="primary"
-                onClick={() => setView({ kind: 'catalog' })}
-                data-coordinator-empty-add-connector=""
-              >
-                <Plus size={14} />
-                {t('bot.triggers.addConnector', 'Add Connector')}
-              </Button>
-            </div>
-          ) : (
-            <div {...stylex.props(styles.mountedList)}>
-              {mountedItems.map((item) => {
-                const isBusy = busyId === item.id;
-                const isDelegate = item.policyMode === 'auto_delegate';
-                const status = resolveItemStatus(item);
-                const metaParts: string[] = [];
-                if (item.kind === 'connector') {
-                  if (item.lastCheckAt) {
-                    metaParts.push(
-                      t('bot.triggers.meta.lastChecked', 'Checked {{time}}', {
-                        time: formatLocalizedRelativeTime(item.lastCheckAt, t, stableNow),
-                      })
-                    );
+      {view.kind === 'plugin' && activePluginUi ? (
+        <activePluginUi.Form
+          key={`${view.pluginId}:${view.editDoc?.id ?? 'new'}`}
+          editDoc={view.editDoc}
+          pluginStatus={connectorsStatus?.plugins[view.pluginId]}
+          roles={roles}
+          machineTimeZone={machineTimeZone}
+          saving={saving}
+          onSavingChange={setSaving}
+          onDispatchTriggerAction={dispatchTriggerAction}
+          onSaveSchedule={handleSaveSchedule}
+          onSaved={() => setView({ kind: 'list' })}
+          onCancel={handleBack}
+          renderPermissionModeCards={renderPermissionModeCards}
+        />
+      ) : (
+        <div {...stylex.props(styles.bodyScroll)}>
+          {view.kind === 'list' ? (
+            mountedItems.length === 0 ? (
+              <div {...stylex.props(styles.emptyBox)}>
+                <span {...stylex.props(styles.emptyIconTile)}>
+                  <Plug size={18} />
+                </span>
+                <p {...stylex.props(styles.emptyText)}>
+                  {t(
+                    'bot.triggers.emptyMounted',
+                    'No connectors added yet. Click "Add Connector" to connect schedules, GitHub, or other sources.'
+                  )}
+                </p>
+                <Button
+                  variant="primary"
+                  onClick={() => setView({ kind: 'catalog' })}
+                  data-coordinator-empty-add-connector=""
+                >
+                  <Plus size={14} />
+                  {t('bot.triggers.addConnector', 'Add Connector')}
+                </Button>
+              </div>
+            ) : (
+              <div {...stylex.props(styles.mountedList)}>
+                {mountedItems.map((item) => {
+                  const isBusy = busyId === item.id;
+                  const isDelegate = item.policyMode === 'auto_delegate';
+                  const status = resolveItemStatus(item);
+                  const manifest = CONNECTOR_MANIFEST_BY_ID.get(item.pluginId);
+                  const pluginUi = CONNECTOR_PLUGIN_UI_REGISTRY[item.pluginId];
+                  const canManualCheck =
+                    item.kind === 'schedule' || manifest?.deliveryMode !== 'push';
+                  const metaParts: string[] = [];
+                  if (item.kind === 'connector') {
+                    if (item.lastCheckAt) {
+                      metaParts.push(
+                        t('bot.triggers.meta.lastChecked', 'Checked {{time}}', {
+                          time: formatLocalizedRelativeTime(item.lastCheckAt, t, stableNow),
+                        })
+                      );
+                    }
+                    if (item.lastTriggeredAt) {
+                      metaParts.push(
+                        t('bot.triggers.meta.lastTriggered', 'Last triggered {{time}}', {
+                          time: formatLocalizedRelativeTime(item.lastTriggeredAt, t, stableNow),
+                        })
+                      );
+                    }
                   }
-                  if (item.lastTriggeredAt) {
-                    metaParts.push(
-                      t('bot.triggers.meta.lastTriggered', 'Last triggered {{time}}', {
-                        time: formatLocalizedRelativeTime(item.lastTriggeredAt, t, stableNow),
-                      })
-                    );
-                  }
-                }
-                return (
-                  <div
-                    key={item.id}
-                    data-testid={`mounted-connector-${item.id}`}
-                    {...stylex.props(
-                      styles.connectorCard,
-                      !item.enabled && styles.connectorCardPaused
-                    )}
-                  >
-                    <div {...stylex.props(styles.connectorTopRow)}>
-                      <div {...stylex.props(styles.connectorIdentity)}>
-                        <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
-                          <ConnectorBrandLogo pluginId={item.pluginId} size={17} />
-                        </span>
-                        <div {...stylex.props(styles.connectorText)}>
-                          <div {...stylex.props(styles.connectorTitleRow)}>
-                            <span {...stylex.props(styles.connectorTitle)}>{item.title}</span>
-                            {renderStatusPill(status)}
-                          </div>
-                          <span {...stylex.props(styles.connectorSummary)}>{item.summary}</span>
-                          {metaParts.length > 0 ? (
-                            <div {...stylex.props(styles.connectorMetaRow)}>
-                              <span>{metaParts.join(' · ')}</span>
+                  return (
+                    <div
+                      key={item.id}
+                      data-testid={`mounted-connector-${item.id}`}
+                      {...stylex.props(
+                        styles.connectorCard,
+                        !item.enabled && styles.connectorCardPaused
+                      )}
+                    >
+                      <div {...stylex.props(styles.connectorTopRow)}>
+                        <div {...stylex.props(styles.connectorIdentity)}>
+                          <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
+                            <ConnectorBrandLogo pluginId={item.pluginId} size={17} />
+                          </span>
+                          <div {...stylex.props(styles.connectorText)}>
+                            <div {...stylex.props(styles.connectorTitleRow)}>
+                              <span {...stylex.props(styles.connectorTitle)}>{item.title}</span>
+                              {renderStatusPill(status)}
                             </div>
-                          ) : null}
-                          {status.detail ? (
-                            <span {...stylex.props(styles.connectorError)}>
-                              <AlertCircle size={11} />
-                              {status.detail}
-                            </span>
-                          ) : null}
+                            <span {...stylex.props(styles.connectorSummary)}>{item.summary}</span>
+                            {metaParts.length > 0 ? (
+                              <div {...stylex.props(styles.connectorMetaRow)}>
+                                <span>{metaParts.join(' · ')}</span>
+                              </div>
+                            ) : null}
+                            {status.detail ? (
+                              <span {...stylex.props(styles.connectorError)}>
+                                <AlertCircle size={11} />
+                                {status.detail}
+                              </span>
+                            ) : null}
+                          </div>
                         </div>
+
+                        <Switch
+                          checked={item.enabled}
+                          disabled={isBusy}
+                          onCheckedChange={() => void handleToggleItem(item)}
+                          aria-label={item.title}
+                        />
                       </div>
 
-                      <Switch
-                        checked={item.enabled}
-                        disabled={isBusy}
-                        onCheckedChange={() => void handleToggleItem(item)}
-                        aria-label={item.title}
-                      />
-                    </div>
-
-                    <div {...stylex.props(styles.connectorFooter)}>
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleFlipPolicy(item)}
-                        title={t(
-                          'bot.triggers.policy.clickToSwitch',
-                          'Click to switch between Notify Only and Auto-Delegate'
-                        )}
-                        {...stylex.props(
-                          styles.policyChip,
-                          isDelegate && styles.policyChipDelegate
-                        )}
-                      >
-                        {isDelegate ? <Sparkles size={11} /> : <Bell size={11} />}
-                        {isDelegate
-                          ? t('bot.triggers.policy.badgeDelegate', 'Auto-delegate')
-                          : t('bot.triggers.policy.badgeNotify', 'Notify only')}
-                      </button>
-
-                      <div {...stylex.props(styles.connectorActions)}>
+                      <div {...stylex.props(styles.connectorFooter)}>
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void handleRunNow(item)}
-                          title={
-                            item.kind === 'connector'
-                              ? t('bot.triggers.checkNow', 'Check now')
-                              : t('bot.triggers.runNow', 'Run now')
-                          }
-                          {...stylex.props(styles.iconActionBtn)}
+                          onClick={() => void handleFlipPolicy(item)}
+                          title={t(
+                            'bot.triggers.policy.clickToSwitch',
+                            'Click to switch between Notify Only and Auto-Delegate'
+                          )}
+                          {...stylex.props(
+                            styles.policyChip,
+                            isDelegate && styles.policyChipDelegate
+                          )}
                         >
-                          {item.kind === 'connector' ? <RefreshCw size={13} /> : <Play size={13} />}
+                          {isDelegate ? <Sparkles size={11} /> : <Bell size={11} />}
+                          {isDelegate
+                            ? t('bot.triggers.policy.badgeDelegate', 'Auto-delegate')
+                            : t('bot.triggers.policy.badgeNotify', 'Notify only')}
                         </button>
 
-                        {item.kind === 'connector' && item.pluginId === 'github' ? (
+                        <div {...stylex.props(styles.connectorActions)}>
+                          {canManualCheck ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleRunNow(item)}
+                              title={
+                                item.kind === 'connector'
+                                  ? t('bot.triggers.checkNow', 'Check now')
+                                  : t('bot.triggers.runNow', 'Run now')
+                              }
+                              {...stylex.props(styles.iconActionBtn)}
+                            >
+                              {item.kind === 'connector' ? (
+                                <RefreshCw size={13} />
+                              ) : (
+                                <Play size={13} />
+                              )}
+                            </button>
+                          ) : null}
+
+                          {item.kind === 'connector' && pluginUi?.supportsEdit ? (
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                setView({
+                                  kind: 'plugin',
+                                  pluginId: item.pluginId,
+                                  editDoc: item.doc,
+                                })
+                              }
+                              title={t('common.edit', 'Edit')}
+                              {...stylex.props(styles.iconActionBtn)}
+                            >
+                              <Pencil size={13} />
+                            </button>
+                          ) : null}
+
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => openGitHubForm(item.doc)}
-                            title={t('common.edit', 'Edit')}
-                            {...stylex.props(styles.iconActionBtn)}
+                            onClick={() => void handleDeleteItem(item)}
+                            title={t('common.delete', 'Delete')}
+                            {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
                           >
-                            <Pencil size={13} />
+                            <Trash2 size={13} />
                           </button>
-                        ) : null}
-
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleDeleteItem(item)}
-                          title={t('common.delete', 'Delete')}
-                          {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
-          )
-        ) : view.kind === 'catalog' ? (
-          <div {...stylex.props(styles.catalogList)} data-testid="connector-plugin-grid">
-            {CONNECTOR_PLUGIN_CATALOG.map((plugin) => {
-              const available = plugin.status === 'available';
-              return (
-                <button
-                  key={plugin.id}
-                  type="button"
-                  disabled={!available}
-                  data-connector-card={plugin.id}
-                  onClick={() => handleSelectPlugin(plugin)}
-                  {...stylex.props(styles.pluginCard, !available && styles.pluginCardDisabled)}
-                >
-                  <div {...stylex.props(styles.pluginCardTop)}>
-                    <span {...stylex.props(styles.logoTile)}>
-                      <ConnectorBrandLogo pluginId={plugin.id} size={20} />
-                    </span>
-                    {renderPluginStatusBadge(plugin)}
-                  </div>
-                  <div {...stylex.props(styles.pluginCardBody)}>
-                    <div {...stylex.props(styles.pluginCardTitleRow)}>
-                      <span {...stylex.props(styles.pluginCardTitle)}>
-                        {t(plugin.titleKey, plugin.defaultTitle)}
-                      </span>
-                      {available ? <ChevronRight size={14} /> : null}
-                    </div>
-                    <span {...stylex.props(styles.pluginCardDesc)}>
-                      {t(plugin.descriptionKey, plugin.defaultDescription)}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        ) : view.kind === 'github' ? (
-          <div {...stylex.props(styles.formStack)}>
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.github.repoLabel', 'GitHub Repository')}
-              </span>
-              <Input
-                value={ghRepo}
-                onChange={(event) => setGhRepo(event.target.value)}
-                placeholder="owner/repo"
-              />
-              {connectorsStatus?.github.suggestedRepos.length ? (
-                <div {...stylex.props(styles.chipRow)}>
-                  {connectorsStatus.github.suggestedRepos.map((repo) => (
-                    <button
-                      key={repo}
-                      type="button"
-                      onClick={() => setGhRepo(repo)}
-                      {...stylex.props(
-                        styles.selectChip,
-                        ghRepo.trim() === repo && styles.selectChipActive
-                      )}
-                    >
-                      {repo}
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.github.eventsLabel', 'Events to Monitor')}
-              </span>
-              <div {...stylex.props(styles.chipRow)}>
-                {GITHUB_TRIGGER_EVENT_KINDS.map((kind) => {
-                  const activeEvent = ghEvents.includes(kind);
-                  return (
-                    <button
-                      key={kind}
-                      type="button"
-                      onClick={() => toggleGitHubEvent(kind)}
-                      {...stylex.props(styles.selectChip, activeEvent && styles.selectChipActive)}
-                    >
-                      {activeEvent ? <Check size={12} /> : null}
-                      {eventLabels[kind]}
-                    </button>
                   );
                 })}
               </div>
+            )
+          ) : (
+            <div {...stylex.props(styles.catalogList)} data-testid="connector-plugin-grid">
+              {CONNECTOR_PLUGIN_CATALOG.map((plugin) => {
+                const available =
+                  plugin.status === 'available' && Boolean(CONNECTOR_PLUGIN_UI_REGISTRY[plugin.id]);
+                return (
+                  <button
+                    key={plugin.id}
+                    type="button"
+                    disabled={!available}
+                    data-connector-card={plugin.id}
+                    onClick={() => handleSelectPlugin(plugin)}
+                    {...stylex.props(styles.pluginCard, !available && styles.pluginCardDisabled)}
+                  >
+                    <div {...stylex.props(styles.pluginCardTop)}>
+                      <span {...stylex.props(styles.logoTile)}>
+                        <ConnectorBrandLogo pluginId={plugin.id} size={20} />
+                      </span>
+                      {renderPluginStatusBadge(plugin)}
+                    </div>
+                    <div {...stylex.props(styles.pluginCardBody)}>
+                      <div {...stylex.props(styles.pluginCardTitleRow)}>
+                        <span {...stylex.props(styles.pluginCardTitle)}>
+                          {t(plugin.titleKey, plugin.defaultTitle)}
+                        </span>
+                        {available ? <ChevronRight size={14} /> : null}
+                      </div>
+                      <span {...stylex.props(styles.pluginCardDesc)}>
+                        {t(plugin.descriptionKey, plugin.defaultDescription)}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
-
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
-              </span>
-              <Input
-                value={ghTitle}
-                onChange={(event) => setGhTitle(event.target.value)}
-                placeholder={ghRepo.trim() ? `GitHub · ${ghRepo.trim()}` : 'GitHub Issue Monitor'}
-              />
-            </div>
-
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.github.labelsFilter', 'Filter by Labels (Optional)')}
-              </span>
-              <Input
-                value={ghLabels}
-                onChange={(event) => setGhLabels(event.target.value)}
-                placeholder={t(
-                  'bot.triggers.github.labelsPlaceholder',
-                  'e.g. bug, regression, priority:high'
-                )}
-              />
-            </div>
-
-            <div {...stylex.props(styles.inlineSwitchRow)}>
-              <div {...stylex.props(styles.titleStack)}>
-                <span {...stylex.props(styles.fieldLabel)}>
-                  {t('bot.triggers.github.excludeBots', 'Ignore Bot Accounts')}
-                </span>
-                <span {...stylex.props(styles.fieldHint)}>
-                  {t(
-                    'bot.triggers.github.excludeBotsHint',
-                    'Skips noisy automated comments and PRs from dependabot, github-actions, etc.'
-                  )}
-                </span>
-              </div>
-              <Switch
-                checked={ghExcludeBots}
-                onCheckedChange={(checked) => setGhExcludeBots(checked)}
-              />
-            </div>
-
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
-              </span>
-              <div {...stylex.props(styles.chipRow)}>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setGhInstruction(
-                      t(
-                        'bot.triggers.github.tplSummarizeIssue',
-                        'Summarize each new Issue concisely (problem, impact area, urgency) and ask if I want to spin up a child conversation.'
-                      )
-                    )
-                  }
-                  {...stylex.props(styles.templateChip)}
-                >
-                  {t('bot.triggers.github.tplChipIssue', 'Summarize new Issues')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setGhInstruction(
-                      t(
-                        'bot.triggers.github.tplCiFail',
-                        'When CI fails, summarize the failing workflow and likely cause, and offer a one-click action to investigate.'
-                      )
-                    )
-                  }
-                  {...stylex.props(styles.templateChip)}
-                >
-                  {t('bot.triggers.github.tplChipCi', 'Triage CI failures')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setGhInstruction(
-                      t(
-                        'bot.triggers.github.tplPrReview',
-                        'Summarize newly opened or review-requested Pull Requests with key changes and risk areas.'
-                      )
-                    )
-                  }
-                  {...stylex.props(styles.templateChip)}
-                >
-                  {t('bot.triggers.github.tplChipPr', 'Summarize PR reviews')}
-                </button>
-              </div>
-              <Textarea
-                rows={3}
-                value={ghInstruction}
-                onChange={(event) => setGhInstruction(event.target.value)}
-              />
-            </div>
-
-            {renderPermissionModeCards(ghPolicyMode, setGhPolicyMode)}
-
-            {ghPolicyMode === 'auto_delegate' && roles.length > 0 ? (
-              <div {...stylex.props(styles.fieldBlock)}>
-                <span {...stylex.props(styles.fieldLabel)}>
-                  {t(
-                    'bot.triggers.policy.allowedRolesLabel',
-                    'Restrict Auto-Delegated Agent Roles (Optional)'
-                  )}
-                </span>
-                <div {...stylex.props(styles.chipRow)}>
-                  {roles.map((role) => {
-                    const selected = ghAllowedRoles.includes(role.id);
-                    return (
-                      <button
-                        key={role.id}
-                        type="button"
-                        onClick={() =>
-                          setGhAllowedRoles((prev) =>
-                            prev.includes(role.id)
-                              ? prev.filter((id) => id !== role.id)
-                              : [...prev, role.id]
-                          )
-                        }
-                        {...stylex.props(styles.selectChip, selected && styles.selectChipActive)}
-                      >
-                        {selected ? <Check size={12} /> : null}
-                        {role.name}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <div {...stylex.props(styles.formStack)}>
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.titleLabel', 'Connector Name (Optional)')}
-              </span>
-              <Input
-                value={schedTitle}
-                onChange={(event) => setSchedTitle(event.target.value)}
-                placeholder={t('bot.triggers.schedule.defaultTitle', 'Scheduled Check-in')}
-              />
-            </div>
-
-            <div {...stylex.props(styles.recurrenceBox)}>
-              <ScheduleRecurrenceEditor
-                value={schedRecurrence}
-                onChange={setSchedRecurrence}
-                now={getServerNow()}
-                timeZone={machineTimeZone}
-              />
-            </div>
-
-            <div {...stylex.props(styles.fieldBlock)}>
-              <span {...stylex.props(styles.fieldLabel)}>
-                {t('bot.triggers.instructionLabel', 'Assistant Instruction')}
-              </span>
-              <Textarea
-                rows={3}
-                value={schedPrompt}
-                onChange={(event) => setSchedPrompt(event.target.value)}
-              />
-            </div>
-
-            {renderPermissionModeCards(schedPolicyMode, setSchedPolicyMode)}
-          </div>
-        )}
-      </div>
-
-      {isFormView ? (
-        <div {...stylex.props(styles.footerBar)}>
-          <Button variant="ghost" onClick={handleBack} disabled={saving}>
-            {t('common.cancel', 'Cancel')}
-          </Button>
-          <Button
-            variant="primary"
-            disabled={saving}
-            onClick={() =>
-              void (view.kind === 'github' ? handleSaveGitHub() : handleSaveSchedule())
-            }
-          >
-            {saving
-              ? t('common.saving', 'Saving…')
-              : t('bot.triggers.saveAndEnable', 'Save & Enable')}
-          </Button>
+          )}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }

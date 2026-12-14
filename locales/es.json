@@ -8905,5 +8905,16 @@
   "workspace.usage.window.total.short": "Todo",
   "workspace.usage.window.week.long": "Últimos 7 días",
   "workspace.usage.window.week.short": "7d",
-  "workspace.usage.workspaceRequired": "Selecciona un espacio de trabajo para ver el uso"
+  "workspace.usage.workspaceRequired": "Selecciona un espacio de trabajo para ver el uso",
+  "bot.triggers.receipt.needsDecision": "Requiere atención",
+  "bot.triggers.receipt.inspect": "Detalles",
+  "bot.triggers.webhook.newTitle": "Agregar conector Webhook",
+  "bot.triggers.webhook.editTitle": "Editar conector Webhook",
+  "bot.triggers.webhook.sourceLabel": "Nombre de la fuente (opcional)",
+  "bot.triggers.webhook.sourcePlaceholder": "p. ej. Sentry, CI, Linear, script interno",
+  "bot.triggers.webhook.eventFilterLabel": "Filtro de tipo de evento (opcional)",
+  "bot.triggers.webhook.eventFilterPlaceholder": "p. ej. alert.*, deploy.failed (vacío para todos)",
+  "bot.triggers.webhook.triggerIdLabel": "ID de disparador (para eventos push)",
+  "bot.triggers.webhook.defaultInstruction": "Cuando lleguen eventos webhook, resume los puntos clave y escala con una tarjeta de decisión si se requiere acción.",
+  "bot.triggers.webhook.pushBadge": "Listo para push"
 }

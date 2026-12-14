@@ -25,6 +25,7 @@ import {
   extractActionLinkedSessionIds,
   extractLinkedSessionIdsFromText,
   isContainedSession,
+  isBotBackgroundContextSession,
   isBotSession,
   normalizeBotActionSpecs,
   normalizeBotProactiveCard,
@@ -81,9 +82,11 @@ import {
   parseGitHubPullRequestUrl,
   BOT_CLIENT_COMMANDS,
   BotTriggerPolicyModeSchema,
+  ConnectorTriggerConfigSchema,
   formatConnectorTriggerSummary,
   GitHubTriggerEventKindSchema,
   type BotTriggerUpsertPayload,
+  type ConnectorTriggerConfig,
 } from '@lody/shared';
 import {
   resolveOrPrepareSessionAttachments,
@@ -628,7 +631,7 @@ const BotTriggerToolInputSchema = z
     action: z
       .enum(['list', 'propose', 'pause'])
       .describe(
-        '"list" reads mounted triggers and GitHub connector status; "propose" presents an interactive confirmation card to enable or update a GitHub trigger; "pause" pauses an existing trigger.'
+        '"list" reads mounted triggers and connector status; "propose" presents an interactive confirmation card to enable or update a connector trigger; "pause" pauses an existing trigger.'
       ),
     triggerId: z
       .string()
@@ -648,38 +651,41 @@ const BotTriggerToolInputSchema = z
       .describe(
         'Short human-readable trigger title in the user language (required for "propose").'
       ),
+    config: ConnectorTriggerConfigSchema.optional().describe(
+      'Plugin-specific connector config (e.g. { pluginId: "github", repoFullName, events, ... } or { pluginId: "webhook", sourceLabel, eventFilter }). When omitted, GitHub shorthand fields (repoFullName + events) may be passed instead.'
+    ),
     repoFullName: z
       .string()
       .trim()
       .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
       .optional()
-      .describe('GitHub repository "owner/repo" to monitor (required for "propose").'),
+      .describe('Shorthand for GitHub connector: repository "owner/repo" to monitor.'),
     events: z
       .array(GitHubTriggerEventKindSchema)
       .min(1)
       .max(6)
       .optional()
       .describe(
-        'GitHub events to watch: "issue.opened", "issue.commented", "pr.opened", "pr.review_requested", "workflow_run.failed", "release.published" (required for "propose").'
+        'Shorthand for GitHub connector: events to watch ("issue.opened", "issue.commented", "pr.opened", "pr.review_requested", "workflow_run.failed", "release.published").'
       ),
     labels: z
       .array(z.string().trim().min(1).max(64))
       .max(12)
       .optional()
       .describe(
-        'Optional GitHub label filter (matches items carrying at least one of these labels).'
+        'Shorthand for GitHub connector: optional label filter (matches items carrying at least one of these labels).'
       ),
     excludeBots: z
       .boolean()
       .optional()
-      .describe('Exclude bot accounts such as dependabot or github-actions (defaults to true).'),
+      .describe('Shorthand for GitHub connector: exclude bot accounts (defaults to true).'),
     pollIntervalSec: z
       .number()
       .int()
       .min(30)
       .max(3600)
       .optional()
-      .describe('Polling interval in seconds (defaults to 60).'),
+      .describe('Shorthand for GitHub connector: polling interval in seconds (defaults to 60).'),
     instruction: z
       .string()
       .trim()
@@ -687,7 +693,7 @@ const BotTriggerToolInputSchema = z
       .max(8192)
       .optional()
       .describe(
-        'Clear instruction for what you (the coordinator) should summarize or do when matching events arrive (required for "propose").'
+        'Clear instruction for what the Bot should summarize or do when matching events arrive (required for "propose").'
       ),
     policyMode: BotTriggerPolicyModeSchema.optional().describe(
       'Recommended permission mode: default to "summarize_and_notify" (Notify Only) unless the user explicitly asked to automatically create child conversations ("auto_delegate").'
@@ -7095,7 +7101,7 @@ export function buildSessionToolServer(
         await sessionDoc.setLastMessageAt(now);
         const totalActionCount =
           (normalizedCard?.actions.length ?? 0) + (normalizedActions?.length ?? 0);
-        if (totalActionCount > 0 && meta?.bot) {
+        if (totalActionCount > 0 && meta?.bot && !isBotBackgroundContextSession(meta)) {
           const decisionRawTitle =
             normalizedCard?.title?.trim() ||
             (output.markdown ?? '')
@@ -7406,10 +7412,10 @@ export function buildSessionToolServer(
       BOT_TRIGGER_TOOL_NAME,
       {
         summary:
-          'List mounted coordinator triggers, propose a GitHub monitor trigger for user confirmation, or pause a trigger.',
-        title: 'Manage coordinator triggers',
+          'List mounted Bot triggers, propose a connector trigger (GitHub, Webhook, etc.) for user confirmation, or pause a trigger.',
+        title: 'Manage Bot triggers',
         description:
-          'Manage standing event triggers on this coordinator conversation. Actions: "list" (inspect active triggers and GitHub connection status), "propose" (send an interactive confirmation card to enable a GitHub trigger; nothing runs until the user confirms), and "pause" (pause an existing trigger). For time-based recurring triggers, use lody_schedule propose with destination { kind: "existing_session", sessionId } targeting this coordinator. Ready to call directly without lody_help.',
+          'Manage standing event triggers on this Bot. Actions: "list" (inspect active triggers and connector connection status), "propose" (send an interactive confirmation card to enable a connector trigger via config or GitHub shorthand; nothing runs until the user confirms), and "pause" (pause an existing trigger). For time-based recurring triggers, use lody_schedule propose with destination { kind: "existing_session", sessionId } targeting this Bot. Ready to call directly without lody_help.',
         inputSchema: BotTriggerToolInputSchema,
         exemptFromHelp: true,
       },
@@ -7464,20 +7470,27 @@ export function buildSessionToolServer(
             return jsonTextResult({ ok: true, triggerId: args.triggerId, enabled: false });
           }
 
-          if (!args.title || !args.repoFullName || !args.events?.length || !args.instruction) {
+          if (!args.title || !args.instruction) {
+            throw new Error('title and instruction are required when proposing a Bot trigger');
+          }
+          let config: ConnectorTriggerConfig;
+          if (args.config) {
+            config = args.config;
+          } else if (args.repoFullName && args.events?.length) {
+            config = {
+              pluginId: 'github',
+              repoFullName: args.repoFullName,
+              events: args.events,
+              ...(args.labels?.length ? { labels: args.labels } : {}),
+              excludeBots: args.excludeBots ?? true,
+              pollIntervalSec: args.pollIntervalSec ?? 60,
+            };
+          } else {
             throw new Error(
-              'title, repoFullName, events, and instruction are required when proposing a GitHub trigger'
+              'Provide either config ({ pluginId, ... }) or GitHub shorthand (repoFullName and events) when proposing a trigger'
             );
           }
           const triggerId = args.triggerId ?? `trg_${randomUUID().slice(0, 12)}`;
-          const config = {
-            pluginId: 'github' as const,
-            repoFullName: args.repoFullName,
-            events: args.events,
-            ...(args.labels?.length ? { labels: args.labels } : {}),
-            excludeBots: args.excludeBots ?? true,
-            pollIntervalSec: args.pollIntervalSec ?? 60,
-          };
           const recommendedMode = args.policyMode ?? 'summarize_and_notify';
           const basePayload: BotTriggerUpsertPayload = {
             triggerId,

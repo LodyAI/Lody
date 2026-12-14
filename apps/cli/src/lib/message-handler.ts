@@ -4294,6 +4294,17 @@ export class MessageHandler {
             }
             return;
           }
+          await this.botRuntime.onTurnOutcome({
+            sessionId: fact.sessionId,
+            turnId: fact.turnId,
+            assistantTurnId: fact.assistantTurnId,
+            originTurnIds: fact.originTurnIds,
+            outcomeKind: fact.outcome.kind,
+            errorMessage:
+              'message' in fact.outcome && typeof fact.outcome.message === 'string'
+                ? fact.outcome.message
+                : undefined,
+          });
           const attention = projectTurnAttention(fact);
           if (!attention) {
             if (fact.scope.recipientId) {

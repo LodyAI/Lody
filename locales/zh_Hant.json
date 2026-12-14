@@ -8905,5 +8905,16 @@
   "workspace.usage.window.total.short": "全部",
   "workspace.usage.window.week.long": "最近 7 天",
   "workspace.usage.window.week.short": "7 天",
-  "workspace.usage.workspaceRequired": "請選擇一個工作區以檢視用量"
+  "workspace.usage.workspaceRequired": "請選擇一個工作區以檢視用量",
+  "bot.triggers.receipt.needsDecision": "待確認",
+  "bot.triggers.receipt.inspect": "詳情",
+  "bot.triggers.webhook.newTitle": "新增 Webhook 連接器",
+  "bot.triggers.webhook.editTitle": "編輯 Webhook 連接器",
+  "bot.triggers.webhook.sourceLabel": "來源名稱（選填）",
+  "bot.triggers.webhook.sourcePlaceholder": "例如 Sentry、CI、Linear 或內部腳本",
+  "bot.triggers.webhook.eventFilterLabel": "事件類型篩選（選填）",
+  "bot.triggers.webhook.eventFilterPlaceholder": "例如 alert.*, deploy.failed（留空接收全部）",
+  "bot.triggers.webhook.triggerIdLabel": "Trigger ID（供外部推送接入）",
+  "bot.triggers.webhook.defaultInstruction": "收到推送事件時，整理關鍵資訊；若需要人工介入則附上決策卡片提醒我。",
+  "bot.triggers.webhook.pushBadge": "就緒"
 }

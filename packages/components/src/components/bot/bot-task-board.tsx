@@ -979,7 +979,8 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
   const statusLine = useTaskStatusLine(row);
 
   const isProposed = row.stage === 'proposed';
-  const primarySessionId = row.session?.id ?? row.members[0]?.session.id ?? null;
+  const primarySessionId =
+    row.session?.id ?? row.members[0]?.session.id ?? row.contextSessionId ?? null;
   const taskRefLabel = `${taskLabel} [workItemId=${row.workItemId}]`;
   const primaryMember =
     row.members.find((member) => member.session.id === primarySessionId) ?? null;

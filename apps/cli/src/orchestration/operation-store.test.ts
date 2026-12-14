@@ -2087,6 +2087,53 @@ describe('coordinator read cursors and <project_facts_delta>', () => {
       expect(turn2).toContain('child-b-1');
       expect(turn2).toContain('task="T2"');
       expect(store.readBotCursors(coordinatorId).has('child-b-1')).toBe(true);
+
+      // Trigger-originated standalone WorkItems ARE injected into <project_facts_delta>
+      // so the main Bot learns what its background trigger context discovered.
+      const triggerWorkItems = {
+        ...workItems,
+        trg_gh_1_abcd: {
+          id: 'trg_gh_1_abcd',
+          title: '[Issue #42] Crash on Windows',
+          stage: 'done' as const,
+          origin: 'trigger' as const,
+          triggerId: 'trg_gh_1',
+          pluginId: 'github' as const,
+          contextSessionId: 'ctx-trigger-1' as SessionId,
+          summary: 'Analyzed crash stack trace and logged follow-up.',
+          createdAt: 25_000,
+          updatedAt: 26_000,
+        },
+      };
+      const turn3 = await resolveBotProjectFactsDelta({
+        workspaceId,
+        coordinatorSessionId: coordinatorId,
+        coordinatorUserId: 'user-owner',
+        userTurnId: 'budget-turn-3',
+        allSessionMetas: childMetas,
+        rawWorkItems: triggerWorkItems,
+        cursorStore: store,
+        readChildTail: readTail,
+      });
+      expect(turn3).toContain('<work_item_update');
+      expect(turn3).toContain('origin="trigger"');
+      expect(turn3).toContain('plugin="github"');
+      expect(turn3).toContain('trg_gh_1_abcd');
+      expect(turn3).toContain('ctx-trigger-1');
+
+      // Unchanged trigger WorkItem is not re-emitted on the following turn.
+      const turn4 = await resolveBotProjectFactsDelta({
+        workspaceId,
+        coordinatorSessionId: coordinatorId,
+        coordinatorUserId: 'user-owner',
+        userTurnId: 'budget-turn-4',
+        allSessionMetas: childMetas,
+        rawWorkItems: triggerWorkItems,
+        cursorStore: store,
+        readChildTail: readTail,
+      });
+      expect(turn4).toBeUndefined();
+
       store.close();
     } finally {
       await rm(dir, { recursive: true, force: true });

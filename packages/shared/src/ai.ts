@@ -1504,7 +1504,8 @@ export type SystemNoticeName =
   | 'plugin_proposal'
   | 'agent_role_proposal'
   | 'session_fork_origin'
-  | 'agent_switched';
+  | 'agent_switched'
+  | 'bot_trigger_receipt';
 
 /**
  * Metadata for the agent_switched system notice emitted when a session switches to another agent.
@@ -1722,6 +1723,28 @@ export type ScheduleEditProposalMeta = {
 };
 
 /**
+ * Compact main-chat receipt emitted when a Bot's isolated background trigger
+ * context settles a run. Routine outcomes render as a quiet 1-line collapsible
+ * strip; runs needing human input surface their decision card inline.
+ */
+export type BotTriggerReceiptMeta = {
+  readonly receiptId: string;
+  readonly triggerId: string;
+  readonly pluginId: import('./bot-triggers').ConnectorPluginId;
+  readonly triggerTitle: string;
+  readonly workItemId: string;
+  readonly contextSessionId: SessionId;
+  readonly contextTurnId?: string;
+  readonly outcome: 'completed' | 'needs_decision' | 'failed';
+  readonly eventCount: number;
+  readonly summary: string;
+  readonly detailMarkdown?: string;
+  readonly card?: import('./bot-actions').BotProactiveCardSpec;
+  readonly externalRefs?: import('./bot-work-items').BotExternalRef[];
+  readonly createdAt: number;
+};
+
+/**
  * System notice metadata by notice name
  */
 export type SystemNoticeMeta = {
@@ -1735,6 +1758,7 @@ export type SystemNoticeMeta = {
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
+  bot_trigger_receipt: BotTriggerReceiptMeta;
 };
 
 export const SESSION_IMAGE_MAX_SIZE_BYTES = 5 * 1024 * 1024;
