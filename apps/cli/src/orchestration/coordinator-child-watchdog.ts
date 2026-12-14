@@ -3,6 +3,7 @@ import {
   isCoordinatorSession,
   isSessionOwnedByCoordinatorWorkItems,
   normalizeCoordinatorWorkItemsMap,
+  readSessionBotId,
   type CoordinatorWatchdogReason,
   type CoordinatorWatchdogWakePayload,
   type MachineId,
@@ -248,12 +249,13 @@ export class CoordinatorChildWatchdog {
         continue;
       }
       const workItems = normalizeCoordinatorWorkItemsMap(rawWorkItems);
+      const coordinatorBotId = readSessionBotId(coordinator);
       const activeChildren = allMetas.filter(
         (child) =>
           child.userId === coordinator.userId &&
           !child.isArchived &&
           Boolean(child.processingUserMsgId) &&
-          isSessionOwnedByCoordinatorWorkItems(child, coordinator.id, workItems)
+          isSessionOwnedByCoordinatorWorkItems(child, coordinator.id, workItems, coordinatorBotId)
       );
 
       for (const child of activeChildren) {

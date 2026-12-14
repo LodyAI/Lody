@@ -1,5 +1,6 @@
 import type { SessionMeta, SessionStatus, WorkspaceBot } from '@lody/shared';
 import { useEffect, useMemo, useState } from 'react';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import type { SessionSendState } from '@/lib/session-send-status';
 import {
@@ -40,6 +41,7 @@ export function useWorkspaceBots({
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): WorkspaceBotsState {
+  const { botWorkItemsByBotId } = useWorkspaceCatalog();
   const { primaryBot: catalogPrimaryBot, specialistBots: catalogSpecialistBots } =
     useWorkspaceBotsCatalog();
 
@@ -87,6 +89,8 @@ export function useWorkspaceBots({
             sessions: allActiveSessions,
             childSessionsByParent,
             botSessionId: primaryBot.activeSessionId,
+            botId: primaryBot.id,
+            workItems: botWorkItemsByBotId[primaryBot.id],
             currentUserId,
             liveSessionStatuses,
             sendStates,
@@ -94,6 +98,7 @@ export function useWorkspaceBots({
         : 0,
     [
       allActiveSessions,
+      botWorkItemsByBotId,
       childSessionsByParent,
       currentUserId,
       enabled,
@@ -123,6 +128,8 @@ export function useWorkspaceBots({
           sessions: allActiveSessions,
           childSessionsByParent,
           botSessionId: bot.activeSessionId,
+          botId: bot.id,
+          workItems: botWorkItemsByBotId[bot.id],
           currentUserId,
           liveSessionStatuses,
           sendStates,
@@ -143,6 +150,7 @@ export function useWorkspaceBots({
       }),
     [
       allActiveSessions,
+      botWorkItemsByBotId,
       childSessionsByParent,
       currentUserId,
       liveSessionStatuses,

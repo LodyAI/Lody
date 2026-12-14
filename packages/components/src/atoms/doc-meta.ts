@@ -145,6 +145,7 @@ const SESSION_LIST_VISIBLE_KEYS: readonly (keyof SessionMeta)[] = [
   'parentConversationId',
   'openedBySessionId',
   'openedByRootSessionId',
+  'openedByBotId',
   'latestUserMsgId',
   'lastHandledUserMsgId',
   'lastFailedUserMsgId',

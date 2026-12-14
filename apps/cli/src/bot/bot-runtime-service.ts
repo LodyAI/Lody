@@ -30,7 +30,12 @@ import type { LodyOperationCoordinator } from '@/orchestration/operation-coordin
 import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
-import { resolveBotSessionBootstrap, type BotSessionBootstrap } from './bot-catalog';
+import {
+  readMergedCoordinatorWorkItems,
+  resolveBotSessionBootstrap,
+  resolveSessionBotIdFromRepo,
+  type BotSessionBootstrap,
+} from './bot-catalog';
 
 export interface BotTurnPromptHeaders {
   readonly replyContextHeader?: string;
@@ -72,9 +77,19 @@ export class BotRuntimeService {
         return row?.meta && !isLoroRepoDocDeleted(row) ? (row.meta as SessionMeta) : undefined;
       },
       readCoordinatorWorkItems: async (coordinatorSessionId) => {
-        const doc = await deps.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId);
+        const [metaRow, doc] = await Promise.all([
+          deps.workspaceDocument.repo
+            .getDocMeta(getSessionRoomId(coordinatorSessionId))
+            .catch(() => undefined),
+          deps.workspaceDocument.getOrCreateSessionDoc(coordinatorSessionId),
+        ]);
         const state = await doc.getDocState();
-        return state?.workItems;
+        return await readMergedCoordinatorWorkItems({
+          repo: deps.workspaceDocument.repo,
+          workspaceId: deps.workspaceId,
+          meta: metaRow?.meta as SessionMeta | undefined,
+          sessionWorkItems: state?.workItems,
+        });
       },
       hasLocalActiveTurn: deps.hasLocalActiveTurn,
       readMachinePresence: async (targetMachineId) =>
@@ -282,18 +297,26 @@ export class BotRuntimeService {
       if (!isCoordinatorSession(ownMeta) || !ownMeta?.userId) return undefined;
       const cursorStore = this.deps.operationCoordinator.getCoordinatorCursorStore();
       if (!cursorStore) return undefined;
-      const [sessionDoc, aliveSessions] = await Promise.all([
+      const [sessionDoc, aliveSessions, coordinatorBotId] = await Promise.all([
         this.deps.workspaceDocument.getOrCreateSessionDoc(sessionId),
         listAliveSessionMetas(this.deps.workspaceDocument),
+        resolveSessionBotIdFromRepo(this.deps.workspaceDocument.repo, workspaceId, ownMeta),
       ]);
       const docState = await sessionDoc.getDocState();
+      const mergedWorkItems = await readMergedCoordinatorWorkItems({
+        repo: this.deps.workspaceDocument.repo,
+        workspaceId,
+        meta: ownMeta,
+        sessionWorkItems: docState?.workItems,
+      });
       return await resolveCoordinatorProjectFactsDelta({
         workspaceId,
         coordinatorSessionId: sessionId,
+        coordinatorBotId,
         coordinatorUserId: ownMeta.userId,
         userTurnId,
         allSessionMetas: aliveSessions.map((entry) => entry.meta),
-        rawWorkItems: docState?.workItems,
+        rawWorkItems: mergedWorkItems,
         cursorStore,
         readChildTail: async (childSessionId, previousLatestUserMsgId) => {
           const childMetaRow = await this.deps.workspaceDocument.repo

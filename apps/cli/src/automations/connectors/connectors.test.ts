@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest';
+import { LoroRepo } from 'loro-repo';
 import {
+  WORKSPACE_BOT_VERSION,
+  derivePrimaryBotId,
   getSessionRoomId,
+  getWorkspaceFlockDocId,
   normalizeCoordinatorTriggersMap,
   parseCoordinatorTriggerWakePrompt,
+  readWorkspaceBotTriggersFromFlock,
   schedulePolicyTriggerId,
   SessionStatusFactory,
+  writeWorkspaceBotToFlock,
+  type BotId,
   type MachineId,
   type SessionId,
   type SessionMeta,
@@ -404,5 +411,203 @@ describe('CoordinatorTriggerService & GitHub connector', () => {
     ).resolves.toBeUndefined();
 
     h.service.dispose();
+  });
+
+  it('binds triggers to botId in Workspace Flock and routes wakes to the Bot activeSessionId after conversation reset', async () => {
+    const workspaceId = 'workspace-bot-reset' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const botId: BotId = derivePrimaryBotId(workspaceId, 'user-owner');
+    const oldSessionId = 'bot-sess-old' as SessionId;
+    const newSessionId = 'bot-sess-new' as SessionId;
+    let now = Date.parse('2026-12-10T02:00:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'user-owner',
+      visibility: 'workspace',
+      name: 'Chief',
+      machineId,
+      activeSessionId: oldSessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        oldSessionId,
+        {
+          id: oldSessionId,
+          machineId,
+          userId: 'user-owner',
+          coordinator: { version: 1, botId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      openFlockDoc: (docId: string) => loroRepo.openFlockDoc(docId),
+      listDoc: async () =>
+        [...metaMap.values()].map((meta) => ({ docId: getSessionRoomId(meta.id), meta })),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+      },
+      flush: async () => {},
+    };
+
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => {
+        let doc = docs.get(id);
+        if (!doc) {
+          doc = new SessionDocument(repo as never, id, async () => {}, logger);
+          composeTestSessionDoc(doc);
+          docs.set(id, doc);
+        }
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    const fetchImpl: typeof fetch = async () =>
+      new Response(
+        JSON.stringify([
+          {
+            number: 77,
+            title: 'Post-reset issue should wake the new Bot session',
+            created_at: '2026-12-10T02:01:00.000Z',
+            updated_at: '2026-12-10T02:01:00.000Z',
+            html_url: 'https://github.com/LodyAI/Lody/issues/77',
+            user: { login: 'alice', type: 'User' },
+            labels: [],
+          },
+        ]),
+        { status: 200 }
+      );
+
+    const service = new CoordinatorTriggerService({
+      workspaceId,
+      machineId,
+      userId: 'user-owner',
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      fetchImpl,
+      resolveGitHubCredential: async () => ({
+        source: 'managed',
+        token: 'ghs_test_token',
+        expiresAt: now + 3_600_000,
+      }),
+      invalidateGitHubCredential: async () => {},
+    });
+
+    const upsertRes = await service.handleAction(oldSessionId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_bot_survives_reset',
+        title: 'Bot Issue Watch',
+        enabled: true,
+        config: {
+          pluginId: 'github',
+          repoFullName: 'LodyAI/Lody',
+          events: ['issue.opened'],
+          excludeBots: true,
+          pollIntervalSec: 60,
+        },
+        instruction: 'Triage new issues.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+    expect(upsertRes.ok).toBe(true);
+
+    // Projected under `['botTrigger', botId, triggerId]` in Workspace Flock.
+    expect(readWorkspaceBotTriggersFromFlock(flockHandle.flock, botId)).toMatchObject({
+      trg_bot_survives_reset: { id: 'trg_bot_survives_reset', title: 'Bot Issue Watch' },
+    });
+
+    // Simulate Bot "New chat" reset: archive old session, register new activeSessionId.
+    metaMap.set(oldSessionId, { ...metaMap.get(oldSessionId)!, isArchived: true });
+    metaMap.set(newSessionId, {
+      id: newSessionId,
+      machineId,
+      userId: 'user-owner',
+      coordinator: { version: 1, botId },
+      cliType: 'builtin',
+      agentType: 'claude',
+      status: SessionStatusFactory.idle(),
+      isArchived: false,
+    } as SessionMeta);
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId: 'user-owner',
+      visibility: 'workspace',
+      name: 'Chief',
+      machineId,
+      activeSessionId: newSessionId,
+      createdAt: now,
+      updatedAt: now + 1000,
+      revision: 2,
+    });
+
+    // Listing & mutating from the new session still finds the Bot's trigger.
+    expect(service.listForSession(newSessionId, botId).map((t) => t.id)).toEqual([
+      'trg_bot_survives_reset',
+    ]);
+
+    now += 61_000;
+    await service.runPass();
+    now += 11_000;
+    await service.runPass();
+
+    const oldDoc = await manager.getOrCreateSessionDoc(oldSessionId);
+    const newDoc = await manager.getOrCreateSessionDoc(newSessionId);
+    expect((await oldDoc.getDocState()).mq).toHaveLength(0);
+    expect((await newDoc.getDocState()).mq).toHaveLength(1);
+    const wakeHeader = parseCoordinatorTriggerWakePrompt(
+      (await newDoc.getDocState()).mq[0]!.acpSessionConfig.prompt
+    );
+    expect(wakeHeader?.triggerId).toBe('trg_bot_survives_reset');
+
+    // Deleting from the new session removes the Flock projection cleanly.
+    const deleteRes = await service.handleAction(newSessionId, {
+      kind: 'delete',
+      triggerId: 'trg_bot_survives_reset',
+    });
+    expect(deleteRes.ok).toBe(true);
+    expect(readWorkspaceBotTriggersFromFlock(flockHandle.flock, botId)).toEqual({});
+
+    service.dispose();
   });
 });

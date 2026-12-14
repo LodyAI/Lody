@@ -12,6 +12,7 @@ import {
   resolveSessionConversationConfig,
   schedulePolicyTriggerId,
   withScheduleRecurrenceTimeZone,
+  type BotId,
   type ConnectorPluginId,
   type ConnectorPluginManifest,
   type CoordinatorConnectorStatusSummary,
@@ -70,6 +71,7 @@ import { useSchedules } from '@/hooks/use-schedules';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
+import { useWorkspaceBotById, useWorkspaceBotTriggers } from '@/hooks/use-workspace-bots-catalog';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { toast } from '@/lib/toast';
@@ -730,10 +732,12 @@ type UnifiedMountedItem =
 
 export function CoordinatorConnectorsPanel({
   coordinatorSessionId,
+  botId,
   machineId,
   active = true,
 }: {
   coordinatorSessionId: SessionId;
+  botId?: BotId;
   machineId?: string;
   active?: boolean;
 }) {
@@ -742,6 +746,9 @@ export function CoordinatorConnectorsPanel({
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const currentUser = useAtomValue(userAtom);
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const resolvedBot = useWorkspaceBotById(botId ?? coordinatorSessionId);
+  const effectiveBotId = botId ?? resolvedBot?.id;
+  const flockTriggers = useWorkspaceBotTriggers(effectiveBotId);
   const coordinatorSession = useAtomValue(
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))
   ) as SessionMeta | undefined;
@@ -783,7 +790,11 @@ export function CoordinatorConnectorsPanel({
   }, [coordinatorSessionId]);
 
   const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
-    const triggersMap = normalizeCoordinatorTriggersMap(coordinatorDoc.triggers);
+    const legacyTriggers = normalizeCoordinatorTriggersMap(coordinatorDoc.triggers);
+    const triggersMap =
+      Object.keys(flockTriggers).length > 0
+        ? { ...legacyTriggers, ...flockTriggers }
+        : legacyTriggers;
     const runtimeByScheduleId = new Map<string, ScheduleRuntimeRow>();
     for (const rt of schedules.runtimes) {
       if (!runtimeByScheduleId.has(rt.scheduleId)) {
@@ -810,12 +821,11 @@ export function CoordinatorConnectorsPanel({
     }
 
     for (const row of schedules.rows) {
-      if (
+      const policyDoc = triggersMap[schedulePolicyTriggerId(row.scheduleId)];
+      const targetsCurrentSession =
         row.destination.kind === 'existing_session' &&
-        row.destination.sessionId === coordinatorSessionId &&
-        !row.scheduledMessage
-      ) {
-        const policyDoc = triggersMap[schedulePolicyTriggerId(row.scheduleId)];
+        row.destination.sessionId === coordinatorSessionId;
+      if ((targetsCurrentSession || Boolean(policyDoc)) && !row.scheduledMessage) {
         items.push({
           kind: 'schedule',
           id: schedulePolicyTriggerId(row.scheduleId),
@@ -838,6 +848,7 @@ export function CoordinatorConnectorsPanel({
   }, [
     coordinatorDoc.triggers,
     coordinatorSessionId,
+    flockTriggers,
     i18n.language,
     schedules.rows,
     schedules.runtimes,
@@ -1111,15 +1122,13 @@ export function CoordinatorConnectorsPanel({
           }),
         { create: true }
       );
-      if (schedPolicyMode === 'auto_delegate') {
-        await dispatchTriggerAction({
-          kind: 'set_policy',
-          triggerId: schedulePolicyTriggerId(scheduleId),
-          scheduleId,
-          title: cleanTitle,
-          policy: { mode: 'auto_delegate', maxChildrenPerRun: 2 },
-        });
-      }
+      await dispatchTriggerAction({
+        kind: 'set_policy',
+        triggerId: schedulePolicyTriggerId(scheduleId),
+        scheduleId,
+        title: cleanTitle,
+        policy: { mode: schedPolicyMode, maxChildrenPerRun: 2 },
+      });
       toast.success(
         t('projectMode.triggers.enabledToast', 'Connector “{{title}}” enabled', {
           title: cleanTitle,
@@ -1753,9 +1762,7 @@ export function CoordinatorConnectorsPanel({
               <Input
                 value={ghTitle}
                 onChange={(event) => setGhTitle(event.target.value)}
-                placeholder={
-                  ghRepo.trim() ? `GitHub · ${ghRepo.trim()}` : 'GitHub Issue Monitor'
-                }
+                placeholder={ghRepo.trim() ? `GitHub · ${ghRepo.trim()}` : 'GitHub Issue Monitor'}
               />
             </div>
 

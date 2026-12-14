@@ -7,6 +7,8 @@ import {
   toBotProfile,
   type BotId,
   type BotProfile,
+  type CoordinatorTriggerDoc,
+  type CoordinatorWorkItemDoc,
   type SessionId,
   type SessionMeta,
   type WorkspaceBot,
@@ -16,7 +18,12 @@ import { useCallback, useMemo } from 'react';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
-import { deleteWorkspaceBot, writeWorkspaceBot } from '@/lib/workspace-catalog-write';
+import {
+  deleteWorkspaceBot,
+  deleteWorkspaceBotWorkItem,
+  writeWorkspaceBot,
+  writeWorkspaceBotWorkItem,
+} from '@/lib/workspace-catalog-write';
 
 export type WorkspaceBotsCatalogSnapshot = {
   /** All active Bots visible to the current user (own Bots + workspace-visible Bots). */
@@ -102,6 +109,47 @@ export function useWorkspaceBotActions(): {
     async (id: BotId) => {
       if (!runtime) throw new Error('Workspace runtime is unavailable');
       await deleteWorkspaceBot(runtime, id);
+    },
+    [runtime]
+  );
+  return { upsert, remove };
+}
+
+const EMPTY_BOT_WORK_ITEMS: Readonly<Record<string, CoordinatorWorkItemDoc>> = Object.freeze({});
+const EMPTY_BOT_TRIGGERS: Readonly<Record<string, CoordinatorTriggerDoc>> = Object.freeze({});
+
+/** Reactive WorkItems owned by `botId` in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
+export function useWorkspaceBotWorkItems(
+  botId: BotId | string | null | undefined
+): Readonly<Record<string, CoordinatorWorkItemDoc>> {
+  const { botWorkItemsByBotId } = useWorkspaceCatalog();
+  return (botId ? botWorkItemsByBotId[botId] : undefined) ?? EMPTY_BOT_WORK_ITEMS;
+}
+
+/** Reactive trigger projections owned by `botId` in Workspace Flock (`['botTrigger', botId, triggerId]`). */
+export function useWorkspaceBotTriggers(
+  botId: BotId | string | null | undefined
+): Readonly<Record<string, CoordinatorTriggerDoc>> {
+  const { botTriggersByBotId } = useWorkspaceCatalog();
+  return (botId ? botTriggersByBotId[botId] : undefined) ?? EMPTY_BOT_TRIGGERS;
+}
+
+export function useWorkspaceBotWorkItemActions(): {
+  upsert: (botId: BotId, workItem: CoordinatorWorkItemDoc) => Promise<void>;
+  remove: (botId: BotId, workItemId: string) => Promise<void>;
+} {
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const upsert = useCallback(
+    async (botId: BotId, workItem: CoordinatorWorkItemDoc) => {
+      if (!runtime) throw new Error('Workspace runtime is unavailable');
+      await writeWorkspaceBotWorkItem(runtime, botId, workItem);
+    },
+    [runtime]
+  );
+  const remove = useCallback(
+    async (botId: BotId, workItemId: string) => {
+      if (!runtime) throw new Error('Workspace runtime is unavailable');
+      await deleteWorkspaceBotWorkItem(runtime, botId, workItemId);
     },
     [runtime]
   );

@@ -33,7 +33,12 @@ import {
   type CoordinatorProactiveCardSpec,
   type ScheduleCommand,
 } from '@lody/shared';
-import { readWorkspaceBotsFromRepo } from '@/bot/bot-catalog';
+import {
+  readBotWorkItemsFromRepo,
+  readWorkspaceBotsFromRepo,
+  resolveSessionBotIdFromRepo,
+  upsertBotWorkItemInRepo,
+} from '@/bot/bot-catalog';
 import {
   resolveCoordinatorOperationOriginThreadId,
   resolveCoordinatorOutboundReplyRef,
@@ -7269,9 +7274,14 @@ export function buildSessionToolServer(
             resolvedMembers[0]?.sessionId ??
             `wi-${randomUUID().slice(0, 12)}`;
 
-          const sessionDoc = await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
-          const docState = await sessionDoc.getDocState();
-          const currentMap = docState?.workItems ?? {};
+          const workspaceId = getMcpWorkspaceId(ctx) as WorkspaceId;
+          const botId = await resolveSessionBotIdFromRepo(daemon.manager.repo, workspaceId, meta);
+          const sessionDoc = botId
+            ? null
+            : await daemon.manager.getOrCreateSessionDoc(ctx.sessionId);
+          const currentMap = botId
+            ? await readBotWorkItemsFromRepo(daemon.manager.repo, workspaceId, botId)
+            : ((await sessionDoc!.getDocState())?.workItems ?? {});
           if (
             !currentMap[workItemId] &&
             Object.keys(currentMap).length >= COORDINATOR_WORK_ITEMS_MAX_COUNT
@@ -7313,7 +7323,9 @@ export function buildSessionToolServer(
               ? normalizeCoordinatorExternalRefs(args.externalRefs)
               : undefined;
 
-          const updatedWorkItem = sessionDoc.upsertCoordinatorWorkItem(workItemId, (existing) => {
+          const buildUpdatedWorkItem = (
+            existing: import('@lody/shared').CoordinatorWorkItemDoc | undefined
+          ) => {
             const nextStage = args.stage ?? existing?.stage;
             const nextSummary =
               normalizedSummary !== undefined ? normalizedSummary : existing?.summary;
@@ -7363,12 +7375,23 @@ export function buildSessionToolServer(
                 : earliestMemberCreatedAt,
               updatedAt: now,
             };
-          });
+          };
+
+          const updatedWorkItem = botId
+            ? await upsertBotWorkItemInRepo(
+                daemon.manager.repo,
+                workspaceId,
+                botId,
+                workItemId,
+                buildUpdatedWorkItem
+              )
+            : sessionDoc!.upsertCoordinatorWorkItem(workItemId, buildUpdatedWorkItem);
 
           for (const member of resolvedMembers) {
             await daemon.manager.repo.upsertDocMeta(getSessionRoomId(member.sessionId), {
               workItemId,
               ...(member.role !== undefined ? { workItemRole: member.role } : {}),
+              ...(botId ? { openedByBotId: botId } : {}),
             });
           }
 
@@ -7419,10 +7442,15 @@ export function buildSessionToolServer(
           }
 
           if (args.action === 'list') {
+            const botId = await resolveSessionBotIdFromRepo(
+              daemon.manager.repo,
+              daemon.workspaceId,
+              meta
+            );
             const statusRes = await triggerService.handleAction(sessionId, { kind: 'status' });
             return jsonTextResult({
               ok: true,
-              triggers: triggerService.listForSession(sessionId),
+              triggers: triggerService.listForSession(sessionId, botId),
               connectors: statusRes.connectors,
             });
           }

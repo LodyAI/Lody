@@ -14,7 +14,10 @@ import {
 } from '@lody/shared';
 import {
   useBotProfileForSession,
+  useWorkspaceBotById,
   useWorkspaceBotsCatalog,
+  useWorkspaceBotWorkItemActions,
+  useWorkspaceBotWorkItems,
 } from '@/hooks/use-workspace-bots-catalog';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue } from 'jotai';
@@ -490,10 +493,25 @@ export function useCompleteStandaloneWorkItem(
 ): (workItemId: string) => void {
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { t } = useTranslation();
+  const bot = useWorkspaceBotById(coordinatorSessionId);
+  const botWorkItems = useWorkspaceBotWorkItems(bot?.id);
+  const { upsert: upsertBotWorkItem } = useWorkspaceBotWorkItemActions();
   return useCallback(
     (workItemId) => {
       if (!runtime || !coordinatorSessionId) return;
       const doneAt = getServerNow();
+      const flockItem = bot ? botWorkItems[workItemId] : undefined;
+      if (bot && flockItem) {
+        void upsertBotWorkItem(bot.id, {
+          ...flockItem,
+          stage: 'done',
+          acceptedAt: doneAt,
+          updatedAt: doneAt,
+        }).catch(() => {
+          toast.error(t('projectMode.board.acceptFailed', 'Could not accept the task'));
+        });
+        return;
+      }
       void runtime.sendResources
         .withSessionStore(coordinatorSessionId as SessionId, (store) => {
           store.setState((draft: SessionDocDraft) => {
@@ -508,7 +526,7 @@ export function useCompleteStandaloneWorkItem(
           toast.error(t('projectMode.board.acceptFailed', 'Could not accept the task'));
         });
     },
-    [coordinatorSessionId, runtime, t]
+    [bot, botWorkItems, coordinatorSessionId, runtime, t, upsertBotWorkItem]
   );
 }
 
@@ -549,6 +567,8 @@ function useProjectBoardDataInternal(
     () => coordinatorSessionId ?? primaryBot?.activeSessionId ?? null,
     [coordinatorSessionId, primaryBot?.activeSessionId]
   );
+  const owningBot = useWorkspaceBotById(resolvedCoordinatorSessionId);
+  const flockWorkItems = useWorkspaceBotWorkItems(owningBot?.id);
 
   const { doc: coordinatorDoc } = useSessionDoc(
     (resolvedCoordinatorSessionId as SessionId | null) ?? EMPTY_SESSION_ID,
@@ -557,6 +577,13 @@ function useProjectBoardDataInternal(
       syncEnabled: false,
     }
   );
+  const effectiveWorkItems = useMemo(() => {
+    const hasFlock = Object.keys(flockWorkItems).length > 0;
+    const sessionItems = resolvedCoordinatorSessionId ? coordinatorDoc.workItems : undefined;
+    if (!hasFlock) return sessionItems;
+    if (!sessionItems || Object.keys(sessionItems).length === 0) return flockWorkItems;
+    return { ...sessionItems, ...flockWorkItems };
+  }, [coordinatorDoc.workItems, flockWorkItems, resolvedCoordinatorSessionId]);
 
   const liveStatuses = useMemo(() => {
     const map = new Map<string, SessionStatus>();
@@ -603,10 +630,11 @@ function useProjectBoardDataInternal(
         sessions: boardSessions,
         childSessionsByParent,
         coordinatorSessionId: resolvedCoordinatorSessionId,
+        botId: owningBot?.id ?? null,
         currentUserId,
         liveSessionStatuses: liveStatuses,
         sendStates,
-        workItems: resolvedCoordinatorSessionId ? coordinatorDoc.workItems : undefined,
+        workItems: effectiveWorkItems,
         numberingSessions: allSessionsIncludingArchived,
         includeArchived,
         machineNamesById,
@@ -616,12 +644,13 @@ function useProjectBoardDataInternal(
       allSessionsIncludingArchived,
       boardSessions,
       childSessionsByParent,
-      coordinatorDoc.workItems,
       currentUserId,
+      effectiveWorkItems,
       includeArchived,
       liveStatuses,
       localProjectNamesByKey,
       machineNamesById,
+      owningBot?.id,
       resolvedCoordinatorSessionId,
       sendStates,
     ]

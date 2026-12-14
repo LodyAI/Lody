@@ -40,6 +40,7 @@ import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
 import { lodyPresenceNowMsAtom, lodyPresenceStatesAtom } from '@/atoms/presence';
 import { useSessionDoc } from '@/hooks/use-session-doc';
+import { useWorkspaceBotById, useWorkspaceBotWorkItems } from '@/hooks/use-workspace-bots-catalog';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { openExternalUrl } from '@/lib/native-browser';
 import { buildSupersededCoordinatorCardKeys } from './coordinator-action-engine';
@@ -1047,6 +1048,17 @@ export function CoordinatorObservabilityDialog({
     [coordinatorSessionId, effectiveHistory, tasksById]
   );
 
+  const owningBot = useWorkspaceBotById(coordinatorSessionId);
+  const botWorkItems = useWorkspaceBotWorkItems(owningBot?.id);
+  const mergedWorkItems = useMemo(() => {
+    const hasFlock = Object.keys(botWorkItems).length > 0;
+    if (!hasFlock) return coordinatorDoc.workItems;
+    if (!coordinatorDoc.workItems || Object.keys(coordinatorDoc.workItems).length === 0) {
+      return botWorkItems;
+    }
+    return { ...coordinatorDoc.workItems, ...botWorkItems };
+  }, [botWorkItems, coordinatorDoc.workItems]);
+
   const snapshot = useMemo(
     () =>
       buildCoordinatorObservabilitySnapshot({
@@ -1054,18 +1066,18 @@ export function CoordinatorObservabilityDialog({
         currentUserId: currentUser?.id ?? null,
         history: effectiveHistory,
         tasksById,
-        rawWorkItems: coordinatorDoc.workItems,
+        rawWorkItems: mergedWorkItems,
         presenceStates,
         supersededCardKeys,
         diagnostics,
         nowMs: presenceNowMs || Date.now(),
       }),
     [
-      coordinatorDoc.workItems,
       coordinatorSessionId,
       currentUser?.id,
       diagnostics,
       effectiveHistory,
+      mergedWorkItems,
       presenceNowMs,
       presenceStates,
       supersededCardKeys,

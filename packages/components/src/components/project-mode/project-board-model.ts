@@ -6,6 +6,7 @@ import {
   resolveEffectiveWorkItemId,
   resolveSessionPrimaryPullRequest,
   resolveSessionPullRequestViews,
+  type BotId,
   type CoordinatorCollaborationMode,
   type CoordinatorExternalRef,
   type CoordinatorWorkItemDoc,
@@ -74,17 +75,19 @@ export function countBotNeedsYouTasks(options: {
   sessions: readonly SessionMeta[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   botSessionId: string | null;
+  botId?: BotId | null;
+  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>> | null;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
 }): number {
-  const { botSessionId } = options;
-  if (!botSessionId) return 0;
+  const { botSessionId, botId, workItems } = options;
+  if (!botSessionId && !botId) return 0;
   let count = 0;
   for (const session of options.sessions) {
     if (session.isArchived) continue;
     if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByCoordinatorWorkItems(session, botSessionId)) continue;
+    if (!isSessionOwnedByCoordinatorWorkItems(session, botSessionId, workItems, botId)) continue;
     const activity = getEffectiveSessionActivitySummary(
       session,
       options.childSessionsByParent,
@@ -379,9 +382,10 @@ export type ProjectBoard = Record<ProjectBoardBucket, ProjectBoardRow[]>;
 export function buildCoordinatorTaskNumbers(
   sessions: readonly SessionMeta[],
   coordinatorSessionId: string | null,
-  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>>
+  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>>,
+  botId?: BotId | null
 ): Map<string, number> {
-  return resolveCoordinatorWorkItemNumbers(sessions, coordinatorSessionId, workItems);
+  return resolveCoordinatorWorkItemNumbers(sessions, coordinatorSessionId, workItems, botId);
 }
 
 /** Accepted only while nothing happened in the task after the user accepted it. */
@@ -416,6 +420,7 @@ export function buildProjectBoard(options: {
   sessions: readonly SessionMeta[];
   childSessionsByParent: Map<string, SessionMeta[]>;
   coordinatorSessionId: string | null;
+  botId?: BotId | null;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
   sendStates: Readonly<Record<string, SessionSendState>>;
@@ -429,21 +434,29 @@ export function buildProjectBoard(options: {
   localProjectNamesByKey?: ReadonlyMap<string, string>;
 }): ProjectBoard {
   const board: ProjectBoard = { needsYou: [], working: [], review: [], accepted: [] };
-  const { coordinatorSessionId } = options;
+  const { coordinatorSessionId, botId } = options;
   const normalizedWorkItems = options.workItems
     ? normalizeCoordinatorWorkItemsMap(options.workItems)
     : {};
   const taskNumbers = buildCoordinatorTaskNumbers(
     options.numberingSessions ?? options.sessions,
     coordinatorSessionId,
-    normalizedWorkItems
+    normalizedWorkItems,
+    botId
   );
 
   const membersByWorkItem = new Map<string, ProjectBoardSessionMember[]>();
 
   for (const session of options.sessions) {
     if (!isSessionInMyScope(session, options.currentUserId)) continue;
-    if (!isSessionOwnedByCoordinatorWorkItems(session, coordinatorSessionId, normalizedWorkItems)) {
+    if (
+      !isSessionOwnedByCoordinatorWorkItems(
+        session,
+        coordinatorSessionId,
+        normalizedWorkItems,
+        botId
+      )
+    ) {
       continue;
     }
     const workItemId = resolveEffectiveWorkItemId(session);

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   parseCoordinatorWatchdogWakePrompt,
+  type BotId,
   type CoordinatorWatchdogWakePayload,
   type MachineId,
   type SessionHistoryInput,
@@ -293,5 +294,49 @@ describe('CoordinatorChildWatchdog', () => {
     now += 120_000;
     await raceWatchdog.scanOnce();
     expect(raceWakes).toHaveLength(0);
+  });
+
+  it('continues watching an active child via openedByBotId after the Bot resets to a new session', async () => {
+    let now = 30_000_000;
+    const botId = 'bot:primary:ws-1:user-1' as BotId;
+    const archivedOldCoord = makeMeta({
+      id: COORD_ID,
+      coordinator: { version: 1, botId },
+      isArchived: true,
+    });
+    const activeNewCoord = makeMeta({
+      id: 'coord-reset-2' as SessionId,
+      coordinator: { version: 1, botId },
+      isArchived: false,
+    });
+    const childFromOldTurn = makeMeta({
+      id: CHILD_ID,
+      openedBySessionId: COORD_ID,
+      openedByBotId: botId,
+      processingUserMsgId: 'turn-survives-reset',
+    });
+
+    const wokenCoordinators: SessionId[] = [];
+    const watchdog = new CoordinatorChildWatchdog({
+      machineId: MACHINE_LOCAL,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      listSessionMetas: async () => [archivedOldCoord, activeNewCoord, childFromOldTurn],
+      readSessionMeta: async () => childFromOldTurn,
+      readCoordinatorWorkItems: async () => ({}),
+      hasLocalActiveTurn: () => false,
+      readMachinePresence: () => 'online',
+      isOwnerViewingSession: () => false,
+      readChildTurnSnapshot: async (_sid, _tid, meta) =>
+        buildChildTurnWatchdogSnapshot(undefined, meta),
+      dispatchWake: async ({ coordinator }) => {
+        wokenCoordinators.push(coordinator.id);
+      },
+    });
+
+    await watchdog.scanOnce();
+    now += 95_000;
+    await watchdog.scanOnce();
+    expect(wokenCoordinators).toEqual(['coord-reset-2']);
   });
 });

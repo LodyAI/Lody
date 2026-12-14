@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { extractLinkedSessionIdsFromText } from './coordinator-threads';
+import type { BotId } from './ids';
 
 export const WORK_ITEM_ID_MAX_CHARS = 128;
 export const WORK_ITEM_TITLE_MAX_CHARS = 160;
@@ -263,6 +264,7 @@ export type CoordinatorWorkItemSessionRef = {
   readonly parentSessionId?: string;
   readonly openedBySessionId?: string;
   readonly openedByRootSessionId?: string;
+  readonly openedByBotId?: BotId;
   readonly workItemId?: string;
   readonly createdAt?: string;
   readonly coordinator?: unknown;
@@ -279,22 +281,28 @@ export function resolveEffectiveWorkItemId(
  * Unified membership rule shared across the Project Board, `<project_facts_delta>`,
  * `coordinator.workItems` watch adapter, and group acceptance.
  *
- * A conversation belongs to a coordinator's WorkItem set iff it is a top-level
- * non-coordinator conversation that was either opened by that coordinator OR
- * explicitly bound to one of that coordinator's Blackboard `workItems`.
+ * A conversation belongs to a Bot / coordinator's WorkItem set iff it is a top-level
+ * non-coordinator conversation that was opened by that Bot (`openedByBotId`), opened
+ * by that coordinator session (`openedBySessionId` / `openedByRootSessionId`), OR
+ * explicitly bound to one of that Bot / coordinator's Blackboard `workItems`.
  */
 export function isSessionOwnedByCoordinatorWorkItems(
   session: CoordinatorWorkItemSessionRef,
   coordinatorSessionId: string | null,
-  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>> | null
+  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>> | null,
+  botId?: BotId | null
 ): boolean {
-  if (!coordinatorSessionId) return false;
+  if (!coordinatorSessionId && !botId) return false;
   if (session.parentSessionId) return false;
-  if (session.id === coordinatorSessionId) return false;
+  if (coordinatorSessionId && session.id === coordinatorSessionId) return false;
   if (session.coordinator) return false;
+  if (botId && session.openedByBotId === botId) {
+    return true;
+  }
   if (
-    session.openedBySessionId === coordinatorSessionId ||
-    session.openedByRootSessionId === coordinatorSessionId
+    coordinatorSessionId &&
+    (session.openedBySessionId === coordinatorSessionId ||
+      session.openedByRootSessionId === coordinatorSessionId)
   ) {
     return true;
   }
@@ -317,12 +325,14 @@ function workItemSessionCreatedMs(createdAt: string | undefined): number {
 export function resolveCoordinatorWorkItemNumbers(
   sessions: readonly CoordinatorWorkItemSessionRef[],
   coordinatorSessionId: string | null,
-  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>> | null
+  workItems?: Readonly<Record<string, CoordinatorWorkItemDoc>> | null,
+  botId?: BotId | null
 ): Map<string, number> {
   const groups = new Map<string, { earliestMs: number; memberIds: string[] }>();
 
   for (const session of sessions) {
-    if (!isSessionOwnedByCoordinatorWorkItems(session, coordinatorSessionId, workItems)) continue;
+    if (!isSessionOwnedByCoordinatorWorkItems(session, coordinatorSessionId, workItems, botId))
+      continue;
     const workItemId = resolveEffectiveWorkItemId(session);
     const ts = workItemSessionCreatedMs(session.createdAt);
     const existing = groups.get(workItemId);

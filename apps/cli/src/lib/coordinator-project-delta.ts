@@ -6,6 +6,7 @@ import {
   readMessageAuthor,
   resolveCoordinatorWorkItemNumbers,
   resolveEffectiveWorkItemId,
+  type BotId,
   type CoordinatorWorkItemDoc,
   type SessionId,
   type SessionMeta,
@@ -268,6 +269,7 @@ async function mapWithConcurrency<T, R>(
 export async function resolveCoordinatorProjectFactsDelta(args: {
   workspaceId: WorkspaceId;
   coordinatorSessionId: SessionId;
+  coordinatorBotId?: BotId | null;
   coordinatorUserId: string;
   userTurnId: string;
   allSessionMetas: readonly SessionMeta[];
@@ -293,7 +295,12 @@ export async function resolveCoordinatorProjectFactsDelta(args: {
     (meta) =>
       Boolean(meta) &&
       meta.userId === args.coordinatorUserId &&
-      isSessionOwnedByCoordinatorWorkItems(meta, args.coordinatorSessionId, workItems)
+      isSessionOwnedByCoordinatorWorkItems(
+        meta,
+        args.coordinatorSessionId,
+        workItems,
+        args.coordinatorBotId
+      )
   );
 
   const priorCursors = args.cursorStore.readCoordinatorCursors(args.coordinatorSessionId);
@@ -314,7 +321,8 @@ export async function resolveCoordinatorProjectFactsDelta(args: {
   const taskNumbers = resolveCoordinatorWorkItemNumbers(
     managedMetas,
     args.coordinatorSessionId,
-    workItems
+    workItems,
+    args.coordinatorBotId
   );
 
   type CandidateSession = {

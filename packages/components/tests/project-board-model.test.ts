@@ -1122,4 +1122,95 @@ describe('project board', () => {
     expect(extractActiveSessionIdFromPathname('/my-ws/bots/new')).toBeNull();
     expect(extractActiveSessionIdFromPathname('/my-ws/chat')).toBeNull();
   });
+
+  it('retains Bot WorkItems, openedByBotId child tasks, and Needs-You badges after a Bot resets to a new activeSessionId', () => {
+    const botId = 'bot:primary:ws-1:user-1' as BotId;
+    const oldSessionId = 'bot-sess-old' as SessionId;
+    const newSessionId = 'bot-sess-new' as SessionId;
+
+    const botEntity: WorkspaceBot = {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      ownerUserId: 'user-1',
+      kind: 'primary',
+      visibility: 'workspace',
+      name: 'Chief',
+      machineId,
+      activeSessionId: newSessionId,
+      createdAt: 100,
+      updatedAt: 500,
+      revision: 2,
+    };
+
+    const newBotSession = session(newSessionId, {
+      coordinator: { version: 1, botId },
+      project: undefined,
+    });
+    const childFromOldChat = session('worker-survives-reset', {
+      title: 'Implement OAuth callback',
+      openedBySessionId: oldSessionId,
+      openedByBotId: botId,
+      awaitingUserSince: 700,
+    });
+
+    const botWorkItems = {
+      'wi-standalone': {
+        id: 'wi-standalone',
+        title: 'Prepare release checklist',
+        stage: 'working' as const,
+        createdAt: 50,
+        updatedAt: 400,
+      },
+    };
+
+    const allSessions = [newBotSession, childFromOldChat];
+    const childMap = buildChildSessionsByParent(allSessions);
+    const liveStatuses = new Map<string, SessionStatus>([
+      [childFromOldChat.id, { type: 'requestPermission' }],
+    ]);
+
+    const board = buildProjectBoard({
+      sessions: allSessions,
+      childSessionsByParent: childMap,
+      coordinatorSessionId: newSessionId,
+      botId,
+      currentUserId: 'user-1',
+      liveSessionStatuses: liveStatuses,
+      sendStates: {},
+      workItems: botWorkItems,
+    });
+    expect(board.needsYou.map((row) => row.workItemId)).toEqual(['worker-survives-reset']);
+    expect(board.working.map((row) => row.workItemId)).toEqual(['wi-standalone']);
+
+    expect(
+      countBotNeedsYouTasks({
+        sessions: allSessions,
+        childSessionsByParent: childMap,
+        botSessionId: newSessionId,
+        botId,
+        workItems: botWorkItems,
+        currentUserId: 'user-1',
+        liveSessionStatuses: liveStatuses,
+        sendStates: {},
+      })
+    ).toBe(1);
+
+    const toastItems = collectGlobalNeedsYouItems({
+      sessions: allSessions,
+      bots: [botEntity],
+      botWorkItemsByBotId: { [botId]: botWorkItems },
+      childSessionsByParent: childMap,
+      currentUserId: 'user-1',
+      liveSessionStatuses: liveStatuses,
+      sendStates: {},
+      currentSessionId: null,
+    });
+    expect(toastItems).toHaveLength(1);
+    expect(toastItems[0]).toMatchObject({
+      targetSessionId: 'worker-survives-reset',
+      botId,
+      botSessionId: newSessionId,
+      botName: 'Chief',
+    });
+  });
 });

@@ -759,6 +759,8 @@ export type SessionMeta = SessionPullRequestRecordFields & {
   pendingAgentSwitchHandover?: SessionPendingAgentSwitchHandover;
   /** Exact Session or child Tab that created/opened this session, when known. */
   openedBySessionId?: SessionId;
+  /** First-class Bot that opened this child session, surviving Bot conversation resets. */
+  openedByBotId?: BotId;
   /**
    * Root Session that owns `openedBySessionId` when the opener is a child Tab.
    * Omitted when the exact opener is already a root Session. Keeping this

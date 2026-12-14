@@ -15,7 +15,14 @@ import {
   type AutomationOrigin,
   type AutomationWait,
 } from '@lody/shared/automations';
-import { getSessionRoomId, type SessionId, type SessionMeta } from '@lody/shared';
+import {
+  getSessionRoomId,
+  readSessionBotId,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
+import { readMergedCoordinatorWorkItems } from '@/bot/bot-catalog';
 import { platformLayer } from '@/platform/process-options';
 import type { Lody } from '@/lib/lody';
 import type { AuthContext } from '@/lib/command-runtime';
@@ -338,14 +345,30 @@ export async function createAutomationWorkspaceLegacy(options: {
         ledger.invalidateReads(COORDINATOR_WORK_ITEMS_RESOURCE, meta.openedBySessionId, wakeAt);
       }
       const explicitWid = meta.workItemId?.trim();
-      if (explicitWid) {
+      const childBotId = meta.openedByBotId;
+      if (explicitWid || childBotId) {
         for (const coordinatorId of watchers) {
           if (coordinatorId === meta.openedBySessionId) continue;
+          const coordMetaRow = await lody.documentManager.repo
+            .getDocMeta(getSessionRoomId(coordinatorId as SessionId))
+            .catch(() => undefined);
+          const coordMeta = coordMetaRow?.meta as SessionMeta | undefined;
+          if (childBotId && readSessionBotId(coordMeta) === childBotId) {
+            ledger.invalidateReads(COORDINATOR_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
+            continue;
+          }
+          if (!explicitWid) continue;
           const doc = await lody.documentManager
             .getOrCreateSessionDoc(coordinatorId as SessionId)
             .catch(() => undefined);
           const state = await doc?.getDocState().catch(() => undefined);
-          if (state?.workItems && explicitWid in state.workItems) {
+          const mergedWorkItems = await readMergedCoordinatorWorkItems({
+            repo: lody.documentManager.repo,
+            workspaceId: ledger.workspaceId as WorkspaceId,
+            meta: coordMeta,
+            sessionWorkItems: state?.workItems,
+          });
+          if (explicitWid in mergedWorkItems) {
             ledger.invalidateReads(COORDINATOR_WORK_ITEMS_RESOURCE, coordinatorId, wakeAt);
           }
         }

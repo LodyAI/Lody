@@ -2,7 +2,6 @@ import {
   deriveSessionPullRequestReadiness,
   isSessionOwnedByCoordinatorWorkItems,
   LODY_PRESENCE_TTL_MS,
-  normalizeCoordinatorWorkItemsMap,
   resolveCoordinatorWorkItemNumbers,
   resolveEffectiveWorkItemId,
   resolveSessionPullRequests,
@@ -10,12 +9,14 @@ import {
   type CoordinatorWorkItemDoc,
   type LodyPresenceStateMap,
   type SessionMeta,
+  type WorkspaceId,
 } from '@lody/shared';
 import type {
   AutomationCoordinatorWorkItemsReadParameters,
   AutomationResult,
 } from '@lody/shared/automations';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
+import { readMergedCoordinatorWorkItems, resolveSessionBotIdFromRepo } from '@/bot/bot-catalog';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import { pullRequestCheckpointId } from '../sources/pull-requests';
 import type { AutomationLedger } from '../storage/ledger';
@@ -102,12 +103,18 @@ export async function readCoordinatorWorkItemsSnapshot(args: {
   now: number;
 }): Promise<ObservedCoordinatorWorkItem[]> {
   const { ledger, manager, coordinatorMeta, ownerUserId, parameters, now } = args;
-  const [coordinatorDoc, aliveRows] = await Promise.all([
+  const [coordinatorDoc, aliveRows, coordinatorBotId] = await Promise.all([
     manager.getOrCreateSessionDoc(coordinatorMeta.id),
     listAliveSessionMetas(manager),
+    resolveSessionBotIdFromRepo(manager.repo, ledger.workspaceId as WorkspaceId, coordinatorMeta),
   ]);
   const docState = await coordinatorDoc.getDocState();
-  const workItems = normalizeCoordinatorWorkItemsMap(docState?.workItems);
+  const workItems = await readMergedCoordinatorWorkItems({
+    repo: manager.repo,
+    workspaceId: ledger.workspaceId as WorkspaceId,
+    meta: coordinatorMeta,
+    sessionWorkItems: docState?.workItems,
+  });
 
   const managedMetas = aliveRows
     .map((row) => row.meta)
@@ -115,7 +122,7 @@ export async function readCoordinatorWorkItemsSnapshot(args: {
       (child): child is SessionMeta =>
         Boolean(child) &&
         child.userId === ownerUserId &&
-        isSessionOwnedByCoordinatorWorkItems(child, coordinatorMeta.id, workItems)
+        isSessionOwnedByCoordinatorWorkItems(child, coordinatorMeta.id, workItems, coordinatorBotId)
     );
 
   const presenceStates = manager.getPresenceStates() ?? {};
@@ -130,7 +137,8 @@ export async function readCoordinatorWorkItemsSnapshot(args: {
   const taskNumbers = resolveCoordinatorWorkItemNumbers(
     managedMetas,
     coordinatorMeta.id,
-    workItems
+    workItems,
+    coordinatorBotId
   );
   const grouped = new Map<string, { earliestMs: number; members: SessionMeta[] }>();
   for (const child of managedMetas) {

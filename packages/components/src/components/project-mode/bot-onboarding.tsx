@@ -5,6 +5,7 @@ import {
   DEFAULT_BOT_TONE,
   derivePrimaryBotId,
   getBotAgentProviderLabel,
+  getServerNow,
   isSupportedBotAgentConfig,
   type AgentConfigMeta,
   type BotId,
@@ -12,6 +13,9 @@ import {
   type SessionId,
   type WorkspaceBot,
 } from '@lody/shared';
+import { v4 as uuid } from 'uuid';
+import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { useSchedules } from '@/hooks/use-schedules';
 import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Spinner } from '@lody/ui/spinner';
@@ -965,7 +969,9 @@ export function useResetBotConversation() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const userId = useWorkspaceLocalAccountId();
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const allExecutorConfigs = useAtomValue(getAllAgentConfigAtom);
+  const schedules = useSchedules();
   const { createSession, archiveSession } = useSessionActions();
   const { upsert: upsertBot } = useWorkspaceBotActions();
   const [creating, setCreating] = useState(false);
@@ -978,6 +984,7 @@ export function useResetBotConversation() {
       if (creating || !userId) return null;
       setCreating(true);
       try {
+        const previousSessionId = bot.activeSessionId;
         const matchedConfig =
           (bot.agentConfigId
             ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
@@ -1008,7 +1015,63 @@ export function useResetBotConversation() {
           revision: bot.revision + 1,
         });
 
-        void archiveSession(bot.activeSessionId, { includeOpenedSessions: false }).catch(() => {});
+        // Retarget any standing Schedules owned by this user that pointed at the
+        // Bot's previous conversation so scheduled triggers follow the new session.
+        if (runtime) {
+          const attachedSchedules = schedules.rows.filter(
+            (row) =>
+              row.ownerId === userId &&
+              !row.scheduledMessage &&
+              row.destination.kind === 'existing_session' &&
+              row.destination.sessionId === previousSessionId
+          );
+          if (attachedSchedules.length > 0) {
+            void (async () => {
+              try {
+                const { ScheduleRepository } = await import('@lody/shared/schedule-repository');
+                const repo = new ScheduleRepository(runtime.repo, runtime.workspaceId, {
+                  protectedContent: runtime.contentMode === 'e2ee',
+                  signDeclaration: runtime.signScheduleDeclaration,
+                });
+                const now = getServerNow();
+                for (const row of attachedSchedules) {
+                  await runtime
+                    .withScheduleStore(row.scheduleId, async () => {
+                      const doc = await repo.owned(row.scheduleId, userId);
+                      const def = doc.definition;
+                      await repo.save({
+                        scheduleId: row.scheduleId,
+                        actorId: userId,
+                        now,
+                        activationId: uuid(),
+                        activityId: `bot-reset-${row.scheduleId}`,
+                        draft: {
+                          title: def.title,
+                          prompt: doc.prompt,
+                          trigger: def.trigger,
+                          machineId: def.machineId,
+                          agent: def.agent,
+                          ...(def.project ? { project: def.project } : {}),
+                          ...(def.mcpServerIds !== undefined
+                            ? { mcpServerIds: def.mcpServerIds }
+                            : {}),
+                          destination: { kind: 'existing_session', sessionId: created.sessionId },
+                          misfirePolicy: def.misfirePolicy,
+                          overlapPolicy: def.overlapPolicy,
+                          retryPolicy: def.retryPolicy,
+                        },
+                      });
+                    })
+                    .catch(() => {});
+                }
+              } catch {
+                // Best-effort retargeting; never block Bot conversation reset.
+              }
+            })();
+          }
+        }
+
+        void archiveSession(previousSessionId, { includeOpenedSessions: false }).catch(() => {});
 
         if (options?.onCreated) {
           options.onCreated(bot.id);
@@ -1030,7 +1093,18 @@ export function useResetBotConversation() {
         setCreating(false);
       }
     },
-    [allExecutorConfigs, archiveSession, createSession, creating, navigate, t, upsertBot, userId]
+    [
+      allExecutorConfigs,
+      archiveSession,
+      createSession,
+      creating,
+      navigate,
+      runtime,
+      schedules.rows,
+      t,
+      upsertBot,
+      userId,
+    ]
   );
 
   return { resetBotConversation, creating };

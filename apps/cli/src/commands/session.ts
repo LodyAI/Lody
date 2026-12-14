@@ -3,6 +3,8 @@ import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
 import {
   isDefaultGitHubRemoteRepo,
   isManagedRemoteProject,
+  readSessionBotId,
+  type BotId,
   type RemoteRepoRef,
 } from '@lody/shared';
 import { getDefaultGitHostService } from '@/lib/git-hosts';
@@ -501,6 +503,7 @@ type ResolvedCreateContext = {
   parentSessionId?: SessionId;
   openedBySessionId?: SessionId;
   openedByRootSessionId?: SessionId;
+  openedByBotId?: BotId;
 };
 
 type SessionActivityTimestampManager = {
@@ -3985,14 +3988,16 @@ export function resolveCreateCurrentSessionId(
 }
 
 export function resolveOpenedBySessionRelation(
-  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId'> | undefined
-): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId } {
+  currentSession: Pick<SessionMeta, 'id' | 'parentSessionId' | 'coordinator'> | undefined
+): { openedBySessionId?: SessionId; openedByRootSessionId?: SessionId; openedByBotId?: BotId } {
   if (!currentSession) return {};
+  const openedByBotId = readSessionBotId(currentSession) ?? undefined;
   return {
     openedBySessionId: currentSession.id,
     ...(currentSession.parentSessionId
       ? { openedByRootSessionId: currentSession.parentSessionId }
       : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
   };
 }
 
@@ -4490,6 +4495,7 @@ export async function prepareSessionInput(
     parentSessionId,
     openedBySessionId,
     openedByRootSessionId,
+    openedByBotId,
   } = resolved;
   const authoredDispatchOverrides: Pick<
     ResolvedTurnDispatchConfig,
@@ -4633,6 +4639,7 @@ export async function prepareSessionInput(
     ...(parentSessionId ? { parentSessionId } : {}),
     ...(openedBySessionId ? { openedBySessionId } : {}),
     ...(openedByRootSessionId ? { openedByRootSessionId } : {}),
+    ...(openedByBotId ? { openedByBotId } : {}),
     ...(logicalParentConversationId !== undefined
       ? { parentConversationId: logicalParentConversationId }
       : {}),

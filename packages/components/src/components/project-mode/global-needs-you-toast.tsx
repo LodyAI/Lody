@@ -3,10 +3,12 @@ import {
   isSessionOwnedByCoordinatorWorkItems,
   readSessionPendingDecision,
   type BotId,
+  type CoordinatorWorkItemDoc,
   type SessionMeta,
   type SessionStatus,
   type WorkspaceBot,
 } from '@lody/shared';
+import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceBotsCatalog } from '@/hooks/use-workspace-bots-catalog';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -233,6 +235,7 @@ export function extractActiveSessionIdFromPathname(pathname: string): string | n
 export function collectGlobalNeedsYouItems(options: {
   sessions: readonly SessionMeta[];
   bots?: readonly WorkspaceBot[];
+  botWorkItemsByBotId?: Readonly<Record<string, Readonly<Record<string, CoordinatorWorkItemDoc>>>>;
   childSessionsByParent: Map<string, SessionMeta[]>;
   currentUserId: string | null | undefined;
   liveSessionStatuses: ReadonlyMap<string, SessionStatus>;
@@ -242,6 +245,7 @@ export function collectGlobalNeedsYouItems(options: {
   const {
     sessions,
     bots = [],
+    botWorkItemsByBotId,
     childSessionsByParent,
     currentUserId,
     liveSessionStatuses,
@@ -255,12 +259,15 @@ export function collectGlobalNeedsYouItems(options: {
   }
 
   const botsByActiveSessionId = new Map<string, { bot: WorkspaceBot; session: SessionMeta }>();
+  const botsById = new Map<string, { bot: WorkspaceBot; session: SessionMeta }>();
   if (currentUserId) {
     for (const bot of bots) {
       if (bot.isArchived || bot.ownerUserId !== currentUserId) continue;
       const session = sessionsById.get(bot.activeSessionId);
       if (!session || session.isArchived) continue;
-      botsByActiveSessionId.set(session.id, { bot, session });
+      const entry = { bot, session };
+      botsByActiveSessionId.set(session.id, entry);
+      botsById.set(bot.id, entry);
     }
   }
 
@@ -293,14 +300,25 @@ export function collectGlobalNeedsYouItems(options: {
 
     // Identify owning Bot (if any) so we show its identity and suppress when already viewing that Bot.
     let ownerBot: { bot: WorkspaceBot; session: SessionMeta } | null = null;
-    const directOwnerId = session.openedBySessionId ?? session.parentSessionId;
-    if (directOwnerId && botsByActiveSessionId.has(directOwnerId)) {
-      ownerBot = botsByActiveSessionId.get(directOwnerId)!;
-    } else if (botsByActiveSessionId.size > 0) {
-      for (const candidate of botsByActiveSessionId.values()) {
-        if (isSessionOwnedByCoordinatorWorkItems(session, candidate.session.id)) {
-          ownerBot = candidate;
-          break;
+    if (session.openedByBotId && botsById.has(session.openedByBotId)) {
+      ownerBot = botsById.get(session.openedByBotId)!;
+    } else {
+      const directOwnerId = session.openedBySessionId ?? session.parentSessionId;
+      if (directOwnerId && botsByActiveSessionId.has(directOwnerId)) {
+        ownerBot = botsByActiveSessionId.get(directOwnerId)!;
+      } else if (botsByActiveSessionId.size > 0) {
+        for (const candidate of botsByActiveSessionId.values()) {
+          if (
+            isSessionOwnedByCoordinatorWorkItems(
+              session,
+              candidate.session.id,
+              botWorkItemsByBotId?.[candidate.bot.id],
+              candidate.bot.id
+            )
+          ) {
+            ownerBot = candidate;
+            break;
+          }
         }
       }
     }
@@ -522,6 +540,7 @@ export function GlobalNeedsYouToastHost() {
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
   const { allActiveSessions } = useVisibleSessionMetas();
+  const { botWorkItemsByBotId } = useWorkspaceCatalog();
   const { bots } = useWorkspaceBotsCatalog();
   const { currentUserId } = useMySessionScope();
   const liveSessionStatuses = useAtomValue(sessionLiveStatusesAtom);
@@ -545,6 +564,7 @@ export function GlobalNeedsYouToastHost() {
       collectGlobalNeedsYouItems({
         sessions: allActiveSessions,
         bots,
+        botWorkItemsByBotId,
         childSessionsByParent,
         currentUserId,
         liveSessionStatuses,
@@ -553,6 +573,7 @@ export function GlobalNeedsYouToastHost() {
       }),
     [
       allActiveSessions,
+      botWorkItemsByBotId,
       bots,
       childSessionsByParent,
       currentSessionId,

@@ -5,6 +5,7 @@ import {
   machineFlockKeys,
   normalizeMcpDefaultSelection,
   normalizeMemberGitIdentityPreference,
+  normalizeCoordinatorWorkItemDoc,
   normalizePinSection,
   serializeAgentRoleRow,
   serializeMemberGitIdentityRow,
@@ -14,6 +15,7 @@ import {
   type AgentRole,
   type AgentRoleId,
   type BotId,
+  type CoordinatorWorkItemDoc,
   type MachineId,
   type McpServerId,
   type MemberGitIdentityPreference,
@@ -142,6 +144,23 @@ export const writeWorkspaceBot = (
 
 export const deleteWorkspaceBot = (deps: WorkspaceCatalogWriteDeps, id: BotId): Promise<void> =>
   deleteRow(deps, workspaceFlockKeys.bot(id));
+
+/** Write a Bot-owned WorkItem row (`['botWorkItem', botId, workItemId]`) in Workspace Flock. */
+export const writeWorkspaceBotWorkItem = (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  workItem: CoordinatorWorkItemDoc
+): Promise<void> => {
+  const normalized = normalizeCoordinatorWorkItemDoc(workItem, workItem.id);
+  if (!normalized) throw new Error('Invalid Bot WorkItem');
+  return putRow(deps, workspaceFlockKeys.botWorkItem(botId, normalized.id), normalized);
+};
+
+export const deleteWorkspaceBotWorkItem = (
+  deps: WorkspaceCatalogWriteDeps,
+  botId: BotId,
+  workItemId: string
+): Promise<void> => deleteRow(deps, workspaceFlockKeys.botWorkItem(botId, workItemId));
 
 /** Write a Project group — created or edited. Each content change bumps `revision`. */
 export const writeWorkspaceProject = (

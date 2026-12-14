@@ -13,17 +13,27 @@ import type {
 import {
   applyWorkspaceFlockRowEvents,
   deleteWorkspaceBotFromFlock,
+  deleteWorkspaceBotTriggerFromFlock,
+  deleteWorkspaceBotWorkItemFromFlock,
   deleteWorkspaceMemberGitIdentityFromFlock,
+  getAllWorkspaceBotTriggers,
+  getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
   getWorkspaceBot,
+  getWorkspaceBotTriggers,
+  getWorkspaceBotWorkItems,
   getWorkspaceMemberGitIdentity,
   listWorkspaceAgentRoles,
   listWorkspaceBots,
   listWorkspacePinSections,
   readWorkspaceBotFromFlock,
+  readWorkspaceBotTriggersFromFlock,
+  readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
   writeWorkspaceBotToFlock,
+  writeWorkspaceBotTriggerToFlock,
+  writeWorkspaceBotWorkItemToFlock,
   writeWorkspaceMemberGitIdentityToFlock,
   listWorkspaceMcpServers,
   readWorkspaceFlockRowsFromFlock,
@@ -32,6 +42,12 @@ import {
   type WorkspaceFlockKey,
   type WorkspaceFlockWritableFlock,
 } from '../src/workspace-flock';
+import {
+  isSessionOwnedByCoordinatorWorkItems,
+  resolveCoordinatorWorkItemNumbers,
+  type CoordinatorWorkItemDoc,
+} from '../src/coordinator-work-items';
+import type { CoordinatorTriggerDoc } from '../src/coordinator-triggers';
 import {
   BOT_AVATAR_URL_MAX_CHARS,
   BOT_DESCRIPTION_MAX_CHARS,
@@ -515,5 +531,93 @@ describe('WorkspaceBot first-class catalog rows', () => {
       { key: workspaceFlockKeys.bot(teammateId) },
     ]);
     expect(getWorkspaceBot(afterRemoteDelete, teammateId)).toBeUndefined();
+  });
+
+  it('stores Bot-owned WorkItems and Trigger projections in 3-tuple Flock rows and matches openedByBotId across resets', () => {
+    const flock = new FakeWorkspaceFlock();
+    const botA = 'bot:primary:ws-1:user-1' as BotId;
+    const botB = 'bot:spec:user-1:release' as BotId;
+
+    const wiA: CoordinatorWorkItemDoc = {
+      id: 'wi-auth',
+      title: 'Ship OAuth callback fix',
+      stage: 'working',
+      summary: 'Waiting on backend tests',
+      createdAt: 100,
+      updatedAt: 120,
+    };
+    const wiB: CoordinatorWorkItemDoc = {
+      id: 'wi-release',
+      title: 'Cut v1.4.0',
+      stage: 'proposed',
+      pendingAction: 'Confirm release tag',
+      createdAt: 200,
+      updatedAt: 200,
+    };
+    const trigA: CoordinatorTriggerDoc = {
+      id: 'trg_gh_1',
+      pluginId: 'github',
+      title: 'PR Review Monitor',
+      enabled: true,
+      instruction: 'Review open PRs',
+      policyMode: 'summarize_and_notify',
+      createdAt: 300,
+      updatedAt: 300,
+    };
+
+    expect(writeWorkspaceBotWorkItemToFlock(flock, botA, wiA)).toBe(true);
+    expect(writeWorkspaceBotWorkItemToFlock(flock, botA, wiA)).toBe(false);
+    expect(writeWorkspaceBotWorkItemToFlock(flock, botB, wiB)).toBe(true);
+    expect(writeWorkspaceBotTriggerToFlock(flock, botA, trigA)).toBe(true);
+    expect(writeWorkspaceBotTriggerToFlock(flock, botA, trigA)).toBe(false);
+
+    expect(readWorkspaceBotWorkItemsFromFlock(flock, botA)).toEqual({ 'wi-auth': wiA });
+    expect(readWorkspaceBotWorkItemsFromFlock(flock, botB)).toEqual({ 'wi-release': wiB });
+    expect(readWorkspaceBotTriggersFromFlock(flock, botA)).toEqual({ trg_gh_1: trigA });
+    expect(readWorkspaceBotTriggersFromFlock(flock, botB)).toEqual({});
+
+    const rows = readWorkspaceFlockRowsFromFlock(flock);
+    expect(getWorkspaceBotWorkItems(rows, botA)).toEqual({ 'wi-auth': wiA });
+    expect(getAllWorkspaceBotWorkItems(rows)).toEqual({
+      [botA]: { 'wi-auth': wiA },
+      [botB]: { 'wi-release': wiB },
+    });
+    expect(getWorkspaceBotTriggers(rows, botA)).toEqual({ trg_gh_1: trigA });
+    expect(getAllWorkspaceBotTriggers(rows)).toEqual({ [botA]: { trg_gh_1: trigA } });
+
+    // A child opened during an earlier Bot session still belongs to the Bot after reset via openedByBotId.
+    const childFromOldSession = {
+      id: 'worker-1',
+      openedBySessionId: 'bot-sess-old',
+      openedByBotId: botA,
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    expect(
+      isSessionOwnedByCoordinatorWorkItems(childFromOldSession, 'bot-sess-new', undefined, botA)
+    ).toBe(true);
+    expect(
+      isSessionOwnedByCoordinatorWorkItems(childFromOldSession, 'bot-sess-new', undefined, botB)
+    ).toBe(false);
+    const numbers = resolveCoordinatorWorkItemNumbers(
+      [childFromOldSession],
+      'bot-sess-new',
+      { 'wi-auth': wiA },
+      botA
+    );
+    expect(numbers.get('wi-auth')).toBe(1);
+    expect(numbers.get('worker-1')).toBe(2);
+
+    expect(deleteWorkspaceBotWorkItemFromFlock(flock, botA, 'wi-auth')).toBe(true);
+    expect(deleteWorkspaceBotWorkItemFromFlock(flock, botA, 'wi-auth')).toBe(false);
+    expect(deleteWorkspaceBotTriggerFromFlock(flock, botA, 'trg_gh_1')).toBe(true);
+    expect(readWorkspaceBotWorkItemsFromFlock(flock, botA)).toEqual({});
+    expect(readWorkspaceBotTriggersFromFlock(flock, botA)).toEqual({});
+
+    const afterRemoteEvents = applyWorkspaceFlockRowEvents(rows, [
+      { key: workspaceFlockKeys.botWorkItem(botB, 'wi-release') },
+      { key: workspaceFlockKeys.botTrigger(botA, 'trg_gh_1') },
+    ]);
+    expect(getWorkspaceBotWorkItems(afterRemoteEvents, botB)).toEqual({});
+    expect(getWorkspaceBotTriggers(afterRemoteEvents, botA)).toEqual({});
   });
 });

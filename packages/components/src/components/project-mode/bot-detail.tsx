@@ -795,6 +795,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       >
         <CoordinatorConnectorsPanel
           coordinatorSessionId={activeSession.id}
+          botId={bot?.id}
           machineId={activeSession.machineId}
           active={visible && activePanelTabId === PROJECT_CONNECTORS_PANEL_TAB_ID}
         />

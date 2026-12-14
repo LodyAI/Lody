@@ -181,56 +181,68 @@ export function parseConnectorTriggerConfig(
   }
 }
 
+export function normalizeCoordinatorTriggerDoc(
+  raw: unknown,
+  fallbackId?: string
+): CoordinatorTriggerDoc | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const item = raw as Record<string, unknown>;
+  const id =
+    typeof item.id === 'string' && item.id.trim()
+      ? item.id.trim()
+      : typeof fallbackId === 'string' && fallbackId.trim()
+        ? fallbackId.trim()
+        : '';
+  const pluginParsed = ConnectorPluginIdSchema.safeParse(item.pluginId);
+  if (!id || !pluginParsed.success) return undefined;
+  const policyParsed = CoordinatorTriggerPolicyModeSchema.safeParse(item.policyMode);
+  return {
+    id,
+    pluginId: pluginParsed.data,
+    ...(typeof item.scheduleId === 'string' && item.scheduleId.trim()
+      ? { scheduleId: item.scheduleId.trim() }
+      : {}),
+    title: typeof item.title === 'string' ? item.title : id,
+    enabled: item.enabled !== false,
+    ...(typeof item.summary === 'string' && item.summary ? { summary: item.summary } : {}),
+    ...(typeof item.configJson === 'string' && item.configJson
+      ? { configJson: item.configJson }
+      : {}),
+    instruction: typeof item.instruction === 'string' ? item.instruction : '',
+    policyMode: policyParsed.success ? policyParsed.data : 'summarize_and_notify',
+    ...(Array.isArray(item.allowedRoleIds)
+      ? {
+          allowedRoleIds: item.allowedRoleIds.filter(
+            (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0
+          ),
+        }
+      : {}),
+    ...(typeof item.maxChildrenPerRun === 'number' && Number.isFinite(item.maxChildrenPerRun)
+      ? { maxChildrenPerRun: item.maxChildrenPerRun }
+      : {}),
+    ...(typeof item.lastCheckAt === 'number' && Number.isFinite(item.lastCheckAt)
+      ? { lastCheckAt: item.lastCheckAt }
+      : {}),
+    ...(typeof item.lastTriggeredAt === 'number' && Number.isFinite(item.lastTriggeredAt)
+      ? { lastTriggeredAt: item.lastTriggeredAt }
+      : {}),
+    ...(typeof item.lastError === 'string' && item.lastError ? { lastError: item.lastError } : {}),
+    createdAt:
+      typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : 0,
+    updatedAt:
+      typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+  };
+}
+
 export function normalizeCoordinatorTriggersMap(
   raw: unknown
 ): Record<string, CoordinatorTriggerDoc> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const out: Record<string, CoordinatorTriggerDoc> = {};
   for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
-    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
-    const item = val as Record<string, unknown>;
-    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : key.trim();
-    const pluginParsed = ConnectorPluginIdSchema.safeParse(item.pluginId);
-    if (!id || !pluginParsed.success) continue;
-    const policyParsed = CoordinatorTriggerPolicyModeSchema.safeParse(item.policyMode);
-    out[id] = {
-      id,
-      pluginId: pluginParsed.data,
-      ...(typeof item.scheduleId === 'string' && item.scheduleId.trim()
-        ? { scheduleId: item.scheduleId.trim() }
-        : {}),
-      title: typeof item.title === 'string' ? item.title : id,
-      enabled: item.enabled !== false,
-      ...(typeof item.summary === 'string' && item.summary ? { summary: item.summary } : {}),
-      ...(typeof item.configJson === 'string' && item.configJson
-        ? { configJson: item.configJson }
-        : {}),
-      instruction: typeof item.instruction === 'string' ? item.instruction : '',
-      policyMode: policyParsed.success ? policyParsed.data : 'summarize_and_notify',
-      ...(Array.isArray(item.allowedRoleIds)
-        ? {
-            allowedRoleIds: item.allowedRoleIds.filter(
-              (entry): entry is string => typeof entry === 'string' && entry.trim().length > 0
-            ),
-          }
-        : {}),
-      ...(typeof item.maxChildrenPerRun === 'number' && Number.isFinite(item.maxChildrenPerRun)
-        ? { maxChildrenPerRun: item.maxChildrenPerRun }
-        : {}),
-      ...(typeof item.lastCheckAt === 'number' && Number.isFinite(item.lastCheckAt)
-        ? { lastCheckAt: item.lastCheckAt }
-        : {}),
-      ...(typeof item.lastTriggeredAt === 'number' && Number.isFinite(item.lastTriggeredAt)
-        ? { lastTriggeredAt: item.lastTriggeredAt }
-        : {}),
-      ...(typeof item.lastError === 'string' && item.lastError
-        ? { lastError: item.lastError }
-        : {}),
-      createdAt:
-        typeof item.createdAt === 'number' && Number.isFinite(item.createdAt) ? item.createdAt : 0,
-      updatedAt:
-        typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
-    };
+    const doc = normalizeCoordinatorTriggerDoc(val, key);
+    if (!doc) continue;
+    out[doc.id] = doc;
   }
   return out;
 }

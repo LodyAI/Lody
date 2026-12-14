@@ -5,6 +5,7 @@ import {
   makeLodyError,
   normalizeCoordinatorWorkItemsMap,
   readMessageAuthor,
+  readSessionBotId,
   resolveEffectiveWorkItemId,
   type LodyOperationCompletion,
   type LodyOperationItemResult,
@@ -182,11 +183,12 @@ export class CoordinatorWorkflow {
               .pipe(Effect.orElseSucceed(() => undefined))
           : undefined;
         const workItems = normalizeCoordinatorWorkItemsMap(rawWorkItems);
+        const coordinatorBotId = readSessionBotId(coordinator);
         const children = allMetas.filter(
           (meta) =>
             meta.userId === coordinator.userId &&
             !meta.isArchived &&
-            isSessionOwnedByCoordinatorWorkItems(meta, coordinator.id, workItems)
+            isSessionOwnedByCoordinatorWorkItems(meta, coordinator.id, workItems, coordinatorBotId)
         );
         if (children.length === 0) continue;
         const watermarks = yield* this.operations.readCoordinatorChildWatermarks(coordinator.id);
