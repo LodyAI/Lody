@@ -1,6 +1,6 @@
 //! Consolidated Lody `_lody/*` wire extension constants and `ai.lody/*` `_meta` codecs.
 
-use lody_ports::{AcpNativeActivity, AcpProtocolVersion, AcpSessionArchiveMode};
+use lody_ports::{AcpGoalCapability, AcpNativeActivity, AcpProtocolVersion, AcpSessionArchiveMode};
 use serde_json::{Value, json};
 
 pub mod lody_extension_methods {
@@ -104,6 +104,7 @@ pub struct LodyExtensionCapabilities {
     pub archive_mode: Option<AcpSessionArchiveMode>,
     pub acknowledged_steer: Option<AcknowledgedSteerCapability>,
     pub goal_actions: Vec<String>,
+    pub goal_capability: Option<AcpGoalCapability>,
     pub session_fork_at_turn: bool,
     pub session_title: bool,
     pub subagents_cancel: bool,
@@ -130,19 +131,38 @@ pub fn build_v1_client_extension_meta() -> Value {
         "lody": {
             "elicitation": { "version": 1, "answerNotes": true },
             "subagentEvents": { "version": 1 },
-            "promptSuggestions": { "version": 1 }
+            "promptSuggestions": { "version": 1 },
+            "goal": {
+                "version": 1,
+                "actions": ["set", "pause", "resume", "clear"],
+                "controlActions": ["pause", "clear"],
+                "promptActions": ["set", "pause", "resume", "clear"]
+            }
         }
     })
 }
 
 pub fn build_v2_client_extension_meta() -> Value {
+    let goal = json!({
+        "version": 1,
+        "actions": ["set", "pause", "resume", "clear"],
+        "controlActions": ["pause", "clear"],
+        "promptActions": ["set", "pause", "resume", "clear"]
+    });
     json!({
         lody_meta_keys::ELICITATION: { "version": 1, "answerNotes": true },
         lody_meta_keys::PROMPT_SUGGESTIONS: { "version": 1 },
+        lody_meta_keys::GOAL: goal,
         "lody": {
             "elicitation": { "version": 1, "answerNotes": true },
             "subagentEvents": { "version": 1 },
-            "promptSuggestions": { "version": 1 }
+            "promptSuggestions": { "version": 1 },
+            "goal": {
+                "version": 1,
+                "actions": ["set", "pause", "resume", "clear"],
+                "controlActions": ["pause", "clear"],
+                "promptActions": ["set", "pause", "resume", "clear"]
+            }
         }
     })
 }
@@ -172,21 +192,37 @@ pub fn handshake_capabilities_meta(
     }
 }
 
-pub fn parse_goal_actions(meta: Option<&Value>) -> Vec<String> {
-    let Some(m) = meta else {
-        return Vec::new();
-    };
-    let Some(goal) = read_lody_extension_meta(m, lody_meta_keys::GOAL, "goal") else {
-        return Vec::new();
-    };
-    goal.get("actions")
-        .and_then(Value::as_array)
-        .map(|arr| {
+pub fn parse_goal_capability(meta: Option<&Value>) -> Option<AcpGoalCapability> {
+    let m = meta?;
+    let goal = read_lody_extension_meta(m, lody_meta_keys::GOAL, "goal")?;
+    let version = goal
+        .get("version")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(1);
+    let parse_str_list = |key: &str| -> Option<Vec<String>> {
+        goal.get(key).and_then(Value::as_array).map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
                 .map(ToOwned::to_owned)
                 .collect()
         })
+    };
+    let actions = parse_str_list("actions").unwrap_or_default();
+    if actions.is_empty() {
+        return None;
+    }
+    Some(AcpGoalCapability {
+        version,
+        actions,
+        control_actions: parse_str_list("controlActions"),
+        prompt_actions: parse_str_list("promptActions"),
+    })
+}
+
+pub fn parse_goal_actions(meta: Option<&Value>) -> Vec<String> {
+    parse_goal_capability(meta)
+        .map(|cap| cap.actions)
         .unwrap_or_default()
 }
 
@@ -277,12 +313,17 @@ pub fn parse_lody_extension_capabilities(
 ) -> LodyExtensionCapabilities {
     let meta = handshake_capabilities_meta(protocol_version, init_res);
     let acknowledged_steer = parse_acknowledged_steer_capability(meta);
-    let goal_actions = parse_goal_actions(meta);
+    let goal_capability = parse_goal_capability(meta);
+    let goal_actions = goal_capability
+        .as_ref()
+        .map(|cap| cap.actions.clone())
+        .unwrap_or_default();
 
     let Some(m) = meta else {
         return LodyExtensionCapabilities {
             acknowledged_steer,
             goal_actions,
+            goal_capability,
             ..LodyExtensionCapabilities::default()
         };
     };
@@ -322,6 +363,7 @@ pub fn parse_lody_extension_capabilities(
         archive_mode,
         acknowledged_steer,
         goal_actions,
+        goal_capability,
         session_fork_at_turn,
         session_title,
         subagents_cancel,
@@ -412,5 +454,38 @@ mod tests {
             Some("native")
         );
         assert_eq!(parse_goal_actions(Some(&meta)), vec!["set", "pause"]);
+    }
+
+    #[test]
+    fn client_extension_meta_advertises_v1_goal_capability_and_parses_full_capability() {
+        let expected_goal = json!({
+            "version": 1,
+            "actions": ["set", "pause", "resume", "clear"],
+            "controlActions": ["pause", "clear"],
+            "promptActions": ["set", "pause", "resume", "clear"]
+        });
+        let v1 = build_v1_client_extension_meta();
+        assert_eq!(v1["lody"]["goal"], expected_goal);
+
+        let v2 = build_v2_client_extension_meta();
+        assert_eq!(v2[lody_meta_keys::GOAL], expected_goal);
+        assert_eq!(v2["lody"]["goal"], expected_goal);
+
+        let parsed = parse_goal_capability(Some(&v2)).expect("parse goal capability");
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.actions, vec!["set", "pause", "resume", "clear"]);
+        assert_eq!(
+            parsed.control_actions,
+            Some(vec!["pause".to_string(), "clear".to_string()])
+        );
+        assert_eq!(
+            parsed.prompt_actions,
+            Some(vec![
+                "set".to_string(),
+                "pause".to_string(),
+                "resume".to_string(),
+                "clear".to_string()
+            ])
+        );
     }
 }

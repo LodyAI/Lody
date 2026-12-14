@@ -6,6 +6,7 @@ use crate::code_collab::{
 };
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
+use crate::session_title_goal::{AcpGoalCapability, AcpGoalControlResult, AcpGoalUpdate};
 use crate::storage::{AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -484,6 +485,14 @@ pub enum AcpInboundEvent {
     ConfigOptionsUpdated {
         config_options: Vec<Value>,
     },
+    GoalUpdated {
+        update: AcpGoalUpdate,
+    },
+    SessionTitleUpdated {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
     PromptFinished {
         stop_reason: String,
     },
@@ -532,6 +541,12 @@ pub trait AcpSessionPort: Send + Sync {
     fn advertises_session_activity(&self) -> bool {
         false
     }
+    fn goal_capability(&self) -> Option<AcpGoalCapability> {
+        None
+    }
+    fn control_goal(&self, _action: &str) -> PortResult<AcpGoalControlResult> {
+        Err(PortError::capability_unavailable("goalControl"))
+    }
     fn set_config_option(&self, _config_id: &str, _value: &Value) -> PortResult<()> {
         Ok(())
     }
@@ -546,6 +561,13 @@ pub trait AcpSessionPort: Send + Sync {
             .collect::<Vec<_>>()
             .join("\n");
         self.send_prompt(&combined)
+    }
+    fn send_prompt_blocks_with_meta(
+        &self,
+        blocks: &[AcpPromptBlock],
+        _meta: Option<&Value>,
+    ) -> PortResult<()> {
+        self.send_prompt_blocks(blocks)
     }
     fn steer(&self, prompt_text: &str) -> PortResult<SteerVerdict>;
     fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()>;

@@ -248,6 +248,12 @@ impl ApplicationService for DaemonRuntime {
         )))
     }
 
+    fn session_title_goal(&self) -> Option<Arc<dyn lody_app::SessionTitleGoalPort>> {
+        Some(Arc::new(
+            crate::session_goal::RuntimeSessionTitleGoalPort::new(self.clone()),
+        ))
+    }
+
     fn session_attachments(&self) -> Option<Arc<dyn SessionAttachmentPort>> {
         Some(Arc::clone(&self.attachments) as Arc<dyn SessionAttachmentPort>)
     }

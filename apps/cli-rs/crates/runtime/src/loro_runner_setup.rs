@@ -23,12 +23,16 @@ impl DaemonRuntime {
         )
         .with_data_dir(self.project_catalog_data_dir.clone());
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
-        runner.set_turn_settlement_hook(
-            crate::mcp_session_orchestration::build_turn_settlement_hook(
-                Arc::clone(&self.deps),
-                dp_for_hook,
-            ),
+        let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
+            Arc::clone(&self.deps),
+            dp_for_hook,
         );
+        let runtime_for_auto_title = self.clone();
+        // Hook: asynchronously generate a session title after turn settlement when no explicit title exists.
+        runner.set_turn_settlement_hook(Arc::new(move |settlement| {
+            crate::title_generator::maybe_spawn_auto_title(&runtime_for_auto_title, &settlement);
+            mcp_settlement_hook(settlement);
+        }));
         let workspaces_for_wake = Arc::clone(&self.workspaces);
         runner.set_supervisor_wake_callback(Arc::new(move |ws| {
             if let Some(wake) = workspaces_for_wake

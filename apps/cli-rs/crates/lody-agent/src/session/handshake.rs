@@ -10,8 +10,8 @@ use crate::extensions::{
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::OpenPreference;
 use lody_ports::{
-    AcpAuthMethodSummary, AcpFailure, AcpOp, AcpProtocolVersion, AcpSessionArchiveMode,
-    AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
+    AcpAuthMethodSummary, AcpFailure, AcpGoalCapability, AcpOp, AcpProtocolVersion,
+    AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSpawnSpec, McpServerTransport,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -36,6 +36,7 @@ pub struct NegotiatedAcpCapabilities {
     pub mcp_stdio: bool,
     pub acknowledged_steer: bool,
     pub goal_actions: Vec<String>,
+    pub goal_capability: Option<AcpGoalCapability>,
     pub advertises_session_activity: bool,
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub archive_mode: Option<AcpSessionArchiveMode>,
@@ -195,6 +196,7 @@ pub fn extract_negotiated_capabilities(
                 .unwrap_or(true),
             acknowledged_steer,
             goal_actions: parse_goal_actions(meta),
+            goal_capability: lody_ext.goal_capability,
             advertises_session_activity: true,
             steer_capability: lody_ext.acknowledged_steer,
             archive_mode: lody_ext.archive_mode,
@@ -253,6 +255,7 @@ pub fn extract_negotiated_capabilities(
         mcp_stdio: true,
         acknowledged_steer,
         goal_actions: parse_goal_actions(meta),
+        goal_capability: lody_ext.goal_capability,
         advertises_session_activity: lody_ext.session_activity,
         steer_capability: lody_ext.acknowledged_steer,
         archive_mode: lody_ext.archive_mode,

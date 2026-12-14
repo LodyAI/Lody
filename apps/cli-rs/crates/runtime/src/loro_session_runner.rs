@@ -97,6 +97,7 @@ pub(crate) struct LoroSessionRunner {
     steer_locks: SteerLockMap,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
+    goal_prompt_controls: Arc<Mutex<BTreeMap<String, lody_ports::AcpGoalPromptControl>>>,
     terminal_turns: Arc<Mutex<TerminalTurnMap>>,
     pre_start_canceled_turns: Arc<Mutex<PreStartCanceledMap>>,
     seen_cancel_markers: SeenCancelMarkerMap,
@@ -142,6 +143,7 @@ impl LoroSessionRunner {
             steer_locks: Arc::new(Mutex::new(BTreeMap::new())),
             known_workspaces: Arc::new(Mutex::new(BTreeSet::new())),
             rpc_pending_turns: Arc::new(Mutex::new(BTreeMap::new())),
+            goal_prompt_controls: Arc::new(Mutex::new(BTreeMap::new())),
             terminal_turns: Arc::new(Mutex::new(BTreeMap::new())),
             pre_start_canceled_turns: Arc::new(Mutex::new(BTreeMap::new())),
             seen_cancel_markers: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1908,6 +1910,7 @@ impl LoroSessionRunner {
                                     .as_ref()
                                     .map(|r| r.replay_prompt_text.as_str())
                             });
+                        let goal_control = self.take_goal_prompt_control(&turn.turn_id);
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
@@ -1918,6 +1921,7 @@ impl LoroSessionRunner {
                             generation,
                             workspace_encrypted,
                             active_replay,
+                            goal_control.as_ref(),
                         )
                         .await
                         {
@@ -2192,6 +2196,10 @@ impl LoroSessionRunner {
                         }
 
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        if self.handle_session_info_acp_event(workspace_id, session_id, &ev, now_ms)
+                        {
+                            continue;
+                        }
                         let pending_events = match translate_running_acp_event(
                             ev,
                             slot,
@@ -2828,6 +2836,14 @@ impl LoroSessionRunner {
                             continue;
                         }
                         let now_ms = runner.deps.clock.now_epoch_ms().as_u64();
+                        if runner.handle_session_info_acp_event(
+                            &workspace_id,
+                            &session_id,
+                            &ev,
+                            now_ms,
+                        ) {
+                            continue;
+                        }
                         let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
                             if let Some(w) = slot_for_task.lock().warm.as_ref() {
                                 w.exited.store(true, Ordering::SeqCst);

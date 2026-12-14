@@ -8,7 +8,10 @@ use crate::loro_session_lifecycle::{
 };
 use futures_util::future::join_all;
 use lody_kernel::{KernelAction, KernelEvent};
-use lody_ports::{DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId};
+use lody_ports::{
+    AcpGoalPromptControl, AcpInboundEvent, AcpSessionPort, DataPlanePushSink, DataPlaneRoom,
+    DataPlaneSyncPort, WorkspaceId,
+};
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -43,6 +46,74 @@ impl LoroSessionRunner {
         self.slots
             .lock()
             .contains_key(&(workspace_id.0.clone(), session_id.to_string()))
+    }
+
+    pub(crate) fn live_warm_acp_port(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Option<Arc<dyn AcpSessionPort>> {
+        let slot = self
+            .slots
+            .lock()
+            .get(&(workspace_id.0.clone(), session_id.to_string()))
+            .cloned()?;
+        let guard = slot.lock();
+        let warm = guard.warm.as_ref()?;
+        if warm.exited.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(Arc::clone(&warm.port))
+    }
+
+    pub(crate) fn register_goal_prompt_control(
+        &self,
+        turn_id: &str,
+        control: AcpGoalPromptControl,
+    ) {
+        self.goal_prompt_controls
+            .lock()
+            .insert(turn_id.to_string(), control);
+    }
+
+    pub(crate) fn take_goal_prompt_control(&self, turn_id: &str) -> Option<AcpGoalPromptControl> {
+        self.goal_prompt_controls.lock().remove(turn_id)
+    }
+
+    pub(crate) fn handle_session_info_acp_event(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        ev: &AcpInboundEvent,
+        now_ms: u64,
+    ) -> bool {
+        match ev {
+            AcpInboundEvent::GoalUpdated { update } => {
+                let push_sink = self.push_sink.read().clone();
+                crate::session_goal::persist_goal_update(
+                    &self.data_plane,
+                    push_sink.as_ref(),
+                    workspace_id,
+                    session_id,
+                    update,
+                    now_ms,
+                );
+                true
+            }
+            AcpInboundEvent::SessionTitleUpdated { title, source } => {
+                let push_sink = self.push_sink.read().clone();
+                crate::title_generator::persist_agent_pushed_title(
+                    &self.data_plane,
+                    push_sink.as_ref(),
+                    workspace_id,
+                    session_id,
+                    title,
+                    source.as_deref(),
+                );
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn notify_room_public(&self, workspace_id: &str, room: DataPlaneRoom) {
