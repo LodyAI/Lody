@@ -272,7 +272,7 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

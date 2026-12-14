@@ -323,7 +323,7 @@ pub fn execute_managed_upgrade_step(
                 request_graceful_stop_and_confirm(
                     &cfg.data_dir,
                     &mut cand_child,
-                    Duration::from_secs(2),
+                    cfg.drain_timeout.min(Duration::from_secs(2)),
                     clock,
                 );
                 candidate_failure_reason = "candidate failed local health probe".to_string();
@@ -387,7 +387,7 @@ pub fn execute_managed_upgrade_step(
                 request_graceful_stop_and_confirm(
                     &cfg.data_dir,
                     &mut rollback_child,
-                    Duration::from_secs(2),
+                    cfg.drain_timeout.min(Duration::from_secs(2)),
                     clock,
                 );
                 lody_telemetry::tracing::error!(

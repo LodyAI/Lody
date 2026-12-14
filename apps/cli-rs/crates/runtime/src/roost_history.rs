@@ -1141,7 +1141,7 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                     .revision
             }
         };
-        {
+        let superseded = {
             let mut subs = self.subscriptions.lock();
             subs.insert(
                 subscription_id.to_string(),
@@ -1150,7 +1150,12 @@ impl SessionHistoryRpcPort for RoostHistoryService {
                     session_id: session_id.0.clone(),
                     sink: Arc::clone(&sink),
                 },
-            );
+            )
+        };
+        if let Some(old_sub) = superseded
+            && !Arc::ptr_eq(&old_sub.sink, &sink)
+        {
+            (old_sub.sink)(build_closed_frame(&old_sub.session_id, subscription_id));
         }
         sink(build_publication_frame(
             &session_id.0,
@@ -1172,6 +1177,27 @@ impl SessionHistoryRpcPort for RoostHistoryService {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    fn unregister_subscription_if_sink_matches(
+        &self,
+        _session_id: &SessionId,
+        subscription_id: &str,
+        sink: &SessionHistorySubscriptionSink,
+    ) -> PortResult<bool> {
+        let mut subs = self.subscriptions.lock();
+        if subs
+            .get(subscription_id)
+            .is_some_and(|existing| Arc::ptr_eq(&existing.sink, sink))
+        {
+            subs.remove(subscription_id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn active_subscription_count(&self) -> usize {
+        self.subscriptions.lock().len()
     }
 
     fn checkpoint_generation(&self) -> Option<&str> {
@@ -2181,5 +2207,53 @@ mod tests {
             dp.entries.lock()[1]["items"][0]["outcome"],
             json!({ "outcome": "selected", "optionId": "allow_once" })
         );
+    }
+
+    #[test]
+    fn unregister_if_sink_matches_preserves_reopened_subscription_and_tracks_count() {
+        let svc = RoostHistoryService::with_generation("gen-sub-cleanup");
+        let ws = WorkspaceId("ws-sub".to_string());
+        let sid = SessionId("sess-sub".to_string());
+
+        let frames_a: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames_a_cb = Arc::clone(&frames_a);
+        let sink_a: SessionHistorySubscriptionSink =
+            Arc::new(move |frame| frames_a_cb.lock().push(frame));
+
+        let frames_b: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let frames_b_cb = Arc::clone(&frames_b);
+        let sink_b: SessionHistorySubscriptionSink =
+            Arc::new(move |frame| frames_b_cb.lock().push(frame));
+
+        assert_eq!(svc.active_subscription_count(), 0);
+        svc.open_subscription(&ws, &sid, "sub-reuse", Arc::clone(&sink_a))
+            .expect("open sink_a");
+        assert_eq!(svc.active_subscription_count(), 1);
+
+        // Re-opening the same subscription_id supersedes sink_a cleanly.
+        svc.open_subscription(&ws, &sid, "sub-reuse", Arc::clone(&sink_b))
+            .expect("open sink_b");
+        assert_eq!(svc.active_subscription_count(), 1);
+        assert!(
+            frames_a
+                .lock()
+                .iter()
+                .any(|f| f.get("event").and_then(Value::as_str) == Some("closed")),
+            "superseded sink_a must receive closed frame"
+        );
+
+        // Stale drop of sink_a must NOT evict active sink_b.
+        assert!(
+            !svc.unregister_subscription_if_sink_matches(&sid, "sub-reuse", &sink_a)
+                .expect("unregister stale sink_a")
+        );
+        assert_eq!(svc.active_subscription_count(), 1);
+
+        // Matching unregister removes sink_b and drops active count to 0.
+        assert!(
+            svc.unregister_subscription_if_sink_matches(&sid, "sub-reuse", &sink_b)
+                .expect("unregister sink_b")
+        );
+        assert_eq!(svc.active_subscription_count(), 0);
     }
 }

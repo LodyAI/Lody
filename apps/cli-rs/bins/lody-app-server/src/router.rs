@@ -320,6 +320,42 @@ pub struct AppServerState {
     pub outbound_config: OutboundQueueConfig,
     pub cas_bypass_threshold_bytes: usize,
     pub shutdown: ShutdownCoordinator,
+    /// In-process `RepoClient` created by assembly; closed during shutdown so the duplex server task exits.
+    pub(crate) owned_in_process_repo_client: Option<Arc<loro_repo_client::RepoClient>>,
+    /// Owned `LoroEngineHub` created by assembly; suspended during shutdown to release `loro/files.lock`.
+    pub(crate) owned_engine_hub: Option<Arc<lody_engine::LoroEngineHub>>,
+    /// Process-level storage lease acquired before opening `LoroEngineHub` and SQLite stores.
+    /// Kept last so `ports`, `agent_subsystem`, and `owned_engine_hub` drop all storage handles before releasing locks.
+    pub storage_lease: Option<Arc<dyn lody_ports::StorageLeasePort>>,
+}
+
+impl AppServerState {
+    /// Stops the client port, closes any assembly-owned in-process `RepoClient`, and suspends
+    /// `LoroEngineHub` so `loro/files.lock` and namespace SQLite handles release before locks drop.
+    pub async fn shutdown_storage(&self) {
+        if let Err(err) = self.ports.client_port.stop().await {
+            lody_telemetry::tracing::debug!(
+                error = %err,
+                "client_port stop returned error during app-server storage shutdown"
+            );
+        }
+        if let Some(client) = &self.owned_in_process_repo_client
+            && let Err(err) = client.close().await
+        {
+            lody_telemetry::tracing::debug!(
+                error = %err,
+                "in-process RepoClient close returned error during app-server storage shutdown"
+            );
+        }
+        if let Some(hub) = &self.owned_engine_hub
+            && let Err(err) = hub.suspend_storage().await
+        {
+            lody_telemetry::tracing::warn!(
+                error = %err,
+                "LoroEngineHub suspend_storage failed during app-server storage shutdown"
+            );
+        }
+    }
 }
 
 /// Control directive returned to the transport loop after processing a frame.

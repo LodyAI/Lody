@@ -80,10 +80,10 @@ use automation_runner::{
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, AttachedWorkspaceView, CapabilitySet, CustomCommandSpec,
-    DaemonStatusView, HistoryTurnRecord, LocalProjectId, MachineId, McpHttpEndpointConfig,
-    PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch, SessionId,
-    SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
-    WorkspaceSecurityMode, enforce_query_policy,
+    DaemonStatusView, ErrorCode, HistoryTurnRecord, LocalProjectId, MachineId,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, ProfileId, ScheduleEditPatch,
+    SessionId, SessionRuntimeStatus, StorageLeaseMode, TurnId, UserId, VerifiedPrincipal,
+    WorkspaceId, WorkspaceSecurityMode, enforce_query_policy,
 };
 use lody_kernel::SessionPhase;
 use lody_ports::{
@@ -105,6 +105,7 @@ pub use remote_sync_runner::{
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
+pub use session_history_sink::UnsavedTurnSummary;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -139,7 +140,6 @@ pub struct DaemonDependencies {
     pub agent_env_builder: Arc<AgentEnvBuilder>,
     pub terminal_env_builder: Arc<TerminalEnvBuilder>,
     pub storage_lease_mode: StorageLeaseMode,
-    pub storage_lease: Option<Arc<dyn StorageLeasePort>>,
     pub engine: Arc<dyn EnginePort>,
     pub history: Arc<dyn HistoryPort>,
     pub inbox: Arc<dyn InboxStorePort>,
@@ -158,11 +158,12 @@ pub struct DaemonDependencies {
     pub backend: Option<Arc<dyn BackendPort>>,
     pub clock: Arc<dyn ClockPort>,
     pub ids: Arc<dyn IdGeneratorPort>,
+    // Keep last so SQLite handles and `LoroEngineHub` (`loro/files.lock`) drop before releasing `storage.lock`.
+    pub storage_lease: Option<Arc<dyn StorageLeasePort>>,
 }
 
 #[derive(Clone)]
 pub struct DaemonRuntime {
-    pub(crate) deps: Arc<DaemonDependencies>,
     machine_monitor: Arc<dyn MachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
@@ -191,6 +192,8 @@ pub struct DaemonRuntime {
     cancel_drain_timeout: Duration,
     launch_mode: String,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
+    pub(crate) deps: Arc<DaemonDependencies>,
 }
 
 pub(crate) fn ignore_unwired(res: PortResult<()>) -> PortResult<()> {
@@ -992,6 +995,28 @@ impl DaemonRuntime {
         caller: &VerifiedPrincipal,
         cmd: AppCommand,
     ) -> PortResult<AppResponse> {
+        let cmd = match cmd {
+            AppCommand::ArchiveSession {
+                workspace_id,
+                session_id,
+            } if !matches!(caller, VerifiedPrincipal::AgentSession { .. })
+                && (workspace_id.0.trim().is_empty() || workspace_id.0 == "*") =>
+            {
+                let resolved_ws =
+                    self.resolve_session_workspace_id(&session_id)?
+                        .ok_or_else(|| {
+                            PortError::with_code(
+                                ErrorCode::SessionNotFound,
+                                format!("session '{}' not found", session_id.0),
+                            )
+                        })?;
+                AppCommand::ArchiveSession {
+                    workspace_id: resolved_ws,
+                    session_id,
+                }
+            }
+            other => other,
+        };
         self.enforce_command_policy_for_workspace(caller, &cmd)?;
 
         match cmd {
@@ -2348,8 +2373,17 @@ impl DaemonRuntime {
                 workspace_id,
                 session_id,
             } => {
-                let turns = if workspace_id.0.is_empty() || workspace_id.0 == "*" {
-                    self.deps.history.read_turns_by_session_id(&session_id)?
+                let turns = if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" {
+                    if let Some(ws) = self.resolve_session_workspace_id_fast(&session_id)? {
+                        let fast_turns = self.deps.history.read_session_turns(&ws, &session_id)?;
+                        if !fast_turns.is_empty() {
+                            fast_turns
+                        } else {
+                            self.deps.history.read_turns_by_session_id(&session_id)?
+                        }
+                    } else {
+                        self.deps.history.read_turns_by_session_id(&session_id)?
+                    }
                 } else {
                     self.deps
                         .history
@@ -2362,12 +2396,30 @@ impl DaemonRuntime {
                 session_id,
                 turn_id,
             } => {
-                let diff = self.deps.diff_store.read_turn_diff(
-                    &workspace_id,
-                    &session_id,
-                    &turn_id,
-                    self.deps.clock.now_epoch_ms().as_i64(),
-                )?;
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                let diff = if workspace_id.0.trim().is_empty() || workspace_id.0 == "*" {
+                    if let Some(resolved_ws) = self.resolve_session_workspace_id(&session_id)? {
+                        self.deps.diff_store.read_turn_diff(
+                            &resolved_ws,
+                            &session_id,
+                            &turn_id,
+                            now_ms,
+                        )?
+                    } else {
+                        self.deps.diff_store.read_turn_diff_by_session_id(
+                            &session_id,
+                            &turn_id,
+                            now_ms,
+                        )?
+                    }
+                } else {
+                    self.deps.diff_store.read_turn_diff(
+                        &workspace_id,
+                        &session_id,
+                        &turn_id,
+                        now_ms,
+                    )?
+                };
                 Ok(AppResponse::TurnDiff { diff })
             }
             AppQuery::ScanProjectFiles { root_path } => {

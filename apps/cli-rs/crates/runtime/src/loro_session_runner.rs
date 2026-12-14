@@ -41,7 +41,6 @@ use crate::session_history_sink::{
     reconcile_loro_session_startup_processing, settle_gen_or,
 };
 use crate::{DaemonDependencies, McpStdioMountBuilder};
-use futures_util::future::join_all;
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
     FinalizationContext, FrozenTurnInvocation, Generation, KernelAction, KernelEvent,
@@ -107,6 +106,8 @@ pub(crate) struct LoroSessionRunner {
     archived_sessions: Arc<RwLock<Option<ArchiveTombstoneMap>>>,
     warm_agent_seq: Arc<AtomicU64>,
     rpc_offer_seq: Arc<AtomicU64>,
+    background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
+    next_background_task_id: Arc<AtomicU64>,
     shutdown_token: CancellationToken,
 }
 
@@ -150,6 +151,8 @@ impl LoroSessionRunner {
             archived_sessions: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             rpc_offer_seq: Arc::new(AtomicU64::new(0)),
+            background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
+            next_background_task_id: Arc::new(AtomicU64::new(1)),
             shutdown_token: CancellationToken::new(),
         }
     }
@@ -240,6 +243,7 @@ impl LoroSessionRunner {
             session_id: session_id.to_string(),
             is_roost,
             writer: None,
+            unconfirmed_write_error: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -309,7 +313,7 @@ impl LoroSessionRunner {
         let ws = workspace_id.clone();
         let room_owned = room.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+            self.spawn_tracked_task(&handle, async move {
                 runner.handle_room_changed(ws, room_owned).await;
             });
         }
@@ -848,42 +852,6 @@ impl LoroSessionRunner {
         )
     }
 
-    pub(crate) async fn shutdown(&self) {
-        self.shutdown_token.cancel();
-        let slots: Vec<(WorkspaceId, String, Arc<Mutex<SessionSlot>>)> = {
-            let map = self.slots.lock();
-            map.iter()
-                .map(|((ws, sid), s)| (WorkspaceId(ws.clone()), sid.clone(), Arc::clone(s)))
-                .collect()
-        };
-        let mut terminate_tasks = Vec::new();
-        for (_, sid, slot) in slots {
-            let actions = self.step_slot(&slot, &sid, KernelEvent::ShutdownRequested, "shutdown");
-            let mut guard = slot.lock();
-            if let Some(pump) = guard.idle_pump.take() {
-                pump.stop_notify.notify_one();
-                pump.join.abort();
-            }
-            guard.turn_cancel.cancel();
-            guard.resolve_cancel_waiters();
-            guard.drain_wake.notify_one();
-            let _retired = actions
-                .iter()
-                .any(|a| matches!(a, KernelAction::RetireAgent { .. }));
-            let warm = guard.warm.take();
-            drop(guard);
-            if let Some(w) = warm {
-                w.active_generation.store(0, Ordering::SeqCst);
-                let port = w.port;
-                terminate_tasks.push(tokio::task::spawn_blocking(move || {
-                    port.terminate()
-                        .log_debug_if_err("loro_runner.shutdown_terminate");
-                }));
-            }
-        }
-        drop(join_all(terminate_tasks).await);
-    }
-
     /// Run recovery on the same serialized drain that will consume the next input.
     /// Metadata and history can arrive separately after a restart.
     async fn reconcile_session_startup_processing(
@@ -1005,11 +973,13 @@ impl LoroSessionRunner {
             return;
         }
         let runner = self.clone();
-        tokio::spawn(async move {
-            runner
-                .drain_session_loop(workspace_id, session_id, slot)
-                .await;
-        });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.spawn_tracked_task(&handle, async move {
+                runner
+                    .drain_session_loop(workspace_id, session_id, slot)
+                    .await;
+            });
+        }
     }
 
     fn mark_slot_ownership_lost(
@@ -2704,40 +2674,59 @@ impl LoroSessionRunner {
         };
 
         let settled_error_text = error_text.clone();
-        drop(
-            run_finalization_pipeline(
-                FinalizationRunnerInput {
-                    workspace_id,
-                    session_id,
-                    turn_id,
-                    assistant_id,
-                    outcome,
-                    reason: &reason,
-                    finalization_ctx,
-                    error_text,
-                    workdir,
-                    diff_scope: DiffCaptureScopeFallback::default_scope(),
-                    diff_store: &self.deps.diff_store,
-                    clock: &self.deps.clock,
-                    sink: sink_ref,
-                    cancel_signal: Some(&turn_cancel),
-                    phase_before: "settling",
-                    phase_after: "idle",
-                    budgets,
-                },
-                hooks,
-            )
-            .await,
-        );
-        self.emit_settling_outcome(
-            workspace_id,
-            session_id,
-            turn_id,
-            assistant_id,
-            outcome,
-            settled_error_text,
-            slot,
-        );
+        let report = run_finalization_pipeline(
+            FinalizationRunnerInput {
+                workspace_id,
+                session_id,
+                turn_id,
+                assistant_id,
+                outcome,
+                reason: &reason,
+                finalization_ctx,
+                error_text,
+                workdir,
+                diff_scope: DiffCaptureScopeFallback::default_scope(),
+                diff_store: &self.deps.diff_store,
+                clock: &self.deps.clock,
+                sink: sink_ref,
+                cancel_signal: Some(&turn_cancel),
+                phase_before: "settling",
+                phase_after: "idle",
+                budgets,
+            },
+            hooks,
+        )
+        .await;
+        if report.history_persist_failed {
+            let persist_err = sink.unconfirmed_write_error().unwrap_or_else(|| {
+                "history persistence failed during turn finalization".to_string()
+            });
+            lody_telemetry::tracing::error!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id,
+                turn_id = %turn_id,
+                error = %persist_err,
+                "loro_session_runner: history persistence failed; withholding handled turn settlement"
+            );
+            let turn_ids = take_settled_turn_ids(slot, turn_id);
+            self.emit_turn_settlement(LoroTurnSettlement::failed(
+                workspace_id,
+                session_id,
+                turn_ids,
+                assistant_id,
+                persist_err,
+            ));
+        } else {
+            self.emit_settling_outcome(
+                workspace_id,
+                session_id,
+                turn_id,
+                assistant_id,
+                outcome,
+                settled_error_text,
+                slot,
+            );
+        }
         notify_supervisor_wake(&self.supervisor_wake, workspace_id);
     }
 

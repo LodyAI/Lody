@@ -1955,6 +1955,37 @@ impl InboxStorePort for SqliteStore {
         operations::list_active_operations(&conn)
     }
 
+    fn find_session_workspace(&self, session_id: &SessionId) -> PortResult<Option<WorkspaceId>> {
+        if session_id.0.trim().is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock();
+        let from_sessions: Option<String> = conn
+            .query_row(
+                "SELECT workspace_id FROM inbox_sessions
+                 WHERE session_id = ?1 AND trim(workspace_id) != '' AND workspace_id != '*'
+                 LIMIT 1",
+                params![&session_id.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if let Some(ws) = from_sessions {
+            return Ok(Some(WorkspaceId(ws)));
+        }
+        let from_inputs: Option<String> = conn
+            .query_row(
+                "SELECT workspace_id FROM inbox_inputs
+                 WHERE session_id = ?1 AND trim(workspace_id) != '' AND workspace_id != '*'
+                 LIMIT 1",
+                params![&session_id.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(from_inputs.map(WorkspaceId))
+    }
+
     fn erase_workspace_inbox(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         let mut conn = self.conn.lock();
         let tx = conn

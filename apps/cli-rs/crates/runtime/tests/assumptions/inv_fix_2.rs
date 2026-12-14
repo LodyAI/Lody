@@ -951,18 +951,16 @@ async fn l02_actor_steer_applied_persists_assistant_output_to_replacement_turn()
         stop_reason: "end_turn".to_string(),
     });
 
-    let mut settled = false;
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            settled = true;
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        settled,
-        "actor did not settle to idle after steer completion"
-    );
+    })
+    .await
+    .expect("actor did not settle to idle after steer completion");
 
     let turns = history
         .read_session_turns(&ws, &sid)
@@ -1169,12 +1167,16 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
         .expect("cancel");
 
     let handle = runtime.session_handle(&ws, &sid).expect("handle");
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("actor did not settle to idle");
     // Issue an extra CancelSession while Idle before next turn starts.
     runtime
         .execute_async(
@@ -1223,12 +1225,16 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("actor did not settle to idle");
 
     assert!(
         !diff.scopes.lock().expect("scopes").is_empty(),
@@ -1410,12 +1416,16 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
     sink.on_acp_event(AcpInboundEvent::PromptFinished {
         stop_reason: "end_turn".to_string(),
     });
-    for _ in 0..200 {
-        if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("actor did not settle to idle");
 
     // Re-enable persistence and verify next turn IS marked durable.
     history.fail_upsert.store(false, Ordering::SeqCst);
@@ -1610,12 +1620,16 @@ async fn c02_loro_drain_loop_rescan_never_loses_wakeup_and_unwinds_cleanly_on_pa
     // Part A: panic unwind inside drain loop must reset `drain_active` via DrainActiveGuard.
     dp.enqueue_user_turn(&ws.0, sid, "u_c02_panic", "trigger panic");
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    for _ in 0..200 {
-        if acp_state.launch_count.load(Ordering::SeqCst) >= 1 {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if acp_state.launch_count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("acp launch did not start");
     acp_state
         .panic_on_first_launch
         .store(false, Ordering::SeqCst);
@@ -1776,4 +1790,312 @@ async fn c06_loro_shutdown_with_blocked_terminate_returns_within_budget_and_is_t
     );
 
     let _sent = term_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds_shutdown() {
+    struct ConfigurableFailHistory {
+        fail_kind: Mutex<Option<PortErrorKind>>,
+        block_on_upsert: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        ok_tx: tokio::sync::watch::Sender<usize>,
+        fail_tx: tokio::sync::watch::Sender<usize>,
+        inner: MemoryHistory,
+    }
+
+    impl ConfigurableFailHistory {
+        fn new(initial_fail: Option<PortErrorKind>) -> Self {
+            let (ok_tx, _) = tokio::sync::watch::channel(0usize);
+            let (fail_tx, _) = tokio::sync::watch::channel(0usize);
+            Self {
+                fail_kind: Mutex::new(initial_fail),
+                block_on_upsert: Mutex::new(None),
+                ok_tx,
+                fail_tx,
+                inner: MemoryHistory::default(),
+            }
+        }
+    }
+
+    impl HistoryPort for ConfigurableFailHistory {
+        fn backend_name(&self) -> &'static str {
+            "roost"
+        }
+        fn is_user_turn_durable(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            tid: &TurnId,
+        ) -> PortResult<bool> {
+            self.inner.is_user_turn_durable(ws, sid, tid)
+        }
+        fn read_session_turns(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+        ) -> PortResult<Vec<HistoryTurnRecord>> {
+            self.inner.read_session_turns(ws, sid)
+        }
+        fn upsert_turn_record(
+            &self,
+            ws: &WorkspaceId,
+            sid: &SessionId,
+            record: &HistoryTurnRecord,
+        ) -> PortResult<()> {
+            let blocker = self.block_on_upsert.lock().expect("block").take();
+            if let Some(rx) = blocker {
+                let _unblocked = rx.recv();
+            }
+            if let Some(kind) = *self.fail_kind.lock().expect("fail_kind") {
+                let next = *self.fail_tx.borrow() + 1;
+                let _sent = self.fail_tx.send(next);
+                return Err(PortError::new(
+                    kind,
+                    format!("injected roost write failure ({kind:?})"),
+                ));
+            }
+            let res = self.inner.upsert_turn_record(ws, sid, record);
+            if res.is_ok() {
+                let next = *self.ok_tx.borrow() + 1;
+                let _sent = self.ok_tx.send(next);
+            }
+            res
+        }
+        fn erase_workspace_turns(&self, ws: &WorkspaceId) -> PortResult<()> {
+            self.inner.erase_workspace_turns(ws)
+        }
+    }
+
+    // 1. Verify BOTH Internal (storage error) and Unavailable (transient engine error)
+    //    keep `dirty` set, withhold inbox `Finished` settlement, expose the error, and
+    //    recover cleanly once writes succeed.
+    for (idx, err_kind) in [PortErrorKind::Internal, PortErrorKind::Unavailable]
+        .into_iter()
+        .enumerate()
+    {
+        let acp_state = Arc::new(ControlledAcpState::default());
+        let history = Arc::new(ConfigurableFailHistory::new(None));
+        let inbox = Arc::new(MemoryInbox::default());
+        let runtime = DaemonRuntime::with_settling_timeout(
+            build_deps(
+                Arc::new(ControlledAcpLauncher {
+                    state: Arc::clone(&acp_state),
+                }),
+                Arc::new(TestEngine::default()),
+                Arc::clone(&history) as Arc<dyn HistoryPort>,
+                Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+                Arc::new(RecordingDiff::default()),
+                Arc::new(VirtualClock::new(110_000)),
+            ),
+            Duration::from_millis(80),
+        );
+        let caller = local_caller();
+        let ws = WorkspaceId(format!("ws_p0_fail_{idx}"));
+        let sid = SessionId(format!("s_p0_fail_{idx}"));
+        let tid = TurnId(format!("t_p0_fail_{idx}"));
+
+        let p1 = acp_state.prompt_notify.subscribe_next();
+        runtime
+            .execute_async(
+                &caller,
+                AppCommand::CreateSession {
+                    mcp_server_ids: Vec::new(),
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    turn_id: tid.clone(),
+                    local_project_id: None,
+                    base_branch: None,
+                    use_worktree: false,
+                    adapter_id: "ok".to_string(),
+                    custom_acp: None,
+                    prompt: "must not lose reply".to_string(),
+                },
+            )
+            .await
+            .expect("create ok");
+        tokio::time::timeout(Duration::from_secs(2), p1)
+            .await
+            .expect("prompt 1 sent");
+
+        // Inject Roost persistence failure before the assistant streams and finishes.
+        let mut fail_rx = history.fail_tx.subscribe();
+        let fails_before = *fail_rx.borrow();
+        *history.fail_kind.lock().expect("fail_kind") = Some(err_kind);
+
+        let sink = acp_state.sinks.lock().expect("sinks")[0].clone();
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "final answer that must not be lost".to_string(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "end_turn".to_string(),
+        });
+
+        let handle = runtime.session_handle(&ws, &sid).expect("handle");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fail_rx.wait_for(|&n| n > fails_before),
+        )
+        .await
+        .expect("flush failure observed")
+        .expect("watch open");
+        while !matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+            tokio::task::yield_now().await;
+        }
+        // One more control round-trip ensures FinalizeTurn has completed after Idle transition.
+        assert!(matches!(
+            handle.inspect_phase().await,
+            Ok(SessionPhase::Idle { .. })
+        ));
+
+        let unsaved = handle
+            .unsaved_turn_summary()
+            .expect("dirty turn must remain unsaved on write failure");
+        assert_eq!(unsaved.turn_id, tid);
+        assert!(unsaved.unflushed_bytes > 0);
+        assert!(
+            unsaved
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("injected roost write failure")),
+            "write failure must be explicitly observable: {:?}",
+            unsaved.last_error
+        );
+        assert_ne!(
+            inbox.input_presence(&ws, &sid, &tid).expect("presence"),
+            Some(lody_ports::InboxInputPresence::Finished),
+            "inbox must NOT mark turn finished when Roost write failed ({err_kind:?})"
+        );
+        let turns_before_recovery = history.read_session_turns(&ws, &sid).expect("read");
+        assert!(
+            turns_before_recovery
+                .iter()
+                .all(|t| t.assistant_blocks.is_empty()),
+            "failed write must not have persisted assistant reply yet"
+        );
+
+        // Once storage recovers, waking the inbox flushes the dirty reply and settles the turn.
+        let mut ok_rx = history.ok_tx.subscribe();
+        let oks_before = *ok_rx.borrow();
+        *history.fail_kind.lock().expect("fail_kind") = None;
+        handle.wake_inbox().await.expect("wake inbox");
+        tokio::time::timeout(Duration::from_secs(2), ok_rx.wait_for(|&n| n > oks_before))
+            .await
+            .expect("deferred recovery flush observed")
+            .expect("watch open");
+        // Control round-trip ensures actor finished post-flush inbox settlement before assertions.
+        let _phase = handle.inspect_phase().await.expect("phase after recovery");
+        assert_eq!(handle.unsaved_turn_summary(), None);
+        assert_eq!(
+            inbox.input_presence(&ws, &sid, &tid).expect("presence"),
+            Some(lody_ports::InboxInputPresence::Finished),
+            "turn should settle once deferred flush succeeds"
+        );
+        let turns = history.read_session_turns(&ws, &sid).expect("read");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            turns[0].assistant_blocks,
+            vec![lody_ports::HistoryBlock::Text {
+                text: "final answer that must not be lost".to_string(),
+            }]
+        );
+
+        runtime.shutdown().await;
+    }
+
+    // 2. Bounded shutdown: when final flush blocks past the shutdown budget, shutdown
+    //    must still return promptly while exposing unsaved state and keeping inbox unsettled.
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let history = Arc::new(ConfigurableFailHistory::new(None));
+    let inbox = Arc::new(MemoryInbox::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_deps(
+            Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            Arc::new(TestEngine::default()),
+            Arc::clone(&history) as Arc<dyn HistoryPort>,
+            Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            Arc::new(RecordingDiff::default()),
+            Arc::new(VirtualClock::new(120_000)),
+        ),
+        Duration::from_millis(60),
+    );
+    let caller = local_caller();
+    let ws = WorkspaceId("ws_p0_shutdown".to_string());
+    let sid = SessionId("s_p0_shutdown".to_string());
+    let tid = TurnId("t_p0_shutdown".to_string());
+
+    let p1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: tid.clone(),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "shutdown bounded".to_string(),
+            },
+        )
+        .await
+        .expect("create ok");
+    tokio::time::timeout(Duration::from_secs(2), p1)
+        .await
+        .expect("prompt sent");
+
+    let mut fail_rx = history.fail_tx.subscribe();
+    let fails_before = *fail_rx.borrow();
+    *history.fail_kind.lock().expect("fail_kind") = Some(PortErrorKind::Internal);
+
+    let sink = acp_state.sinks.lock().expect("sinks")[0].clone();
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "unsaved shutdown output".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+
+    let handle = runtime.session_handle(&ws, &sid).expect("handle");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fail_rx.wait_for(|&n| n > fails_before),
+    )
+    .await
+    .expect("flush failure observed before shutdown")
+    .expect("watch open");
+    while !matches!(handle.inspect_phase().await, Ok(SessionPhase::Idle { .. })) {
+        tokio::task::yield_now().await;
+    }
+
+    // Arm a blocking gate on the next flush attempt during shutdown.
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel();
+    *history.block_on_upsert.lock().expect("block") = Some(unblock_rx);
+
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        runtime.shutdown_with_budget(Duration::from_millis(120)),
+    )
+    .await
+    .expect("shutdown must finish within bounded budget even when final flush hangs");
+
+    let unsaved_after_shutdown = handle
+        .unsaved_turn_summary()
+        .expect("unsaved state must remain observable after timed-out shutdown flush");
+    assert_eq!(unsaved_after_shutdown.turn_id, tid);
+    assert!(unsaved_after_shutdown.unflushed_bytes > 0);
+    assert!(
+        unsaved_after_shutdown.last_error.is_some(),
+        "shutdown timeout/failure must record an observable error"
+    );
+    assert_ne!(
+        inbox.input_presence(&ws, &sid, &tid).expect("presence"),
+        Some(lody_ports::InboxInputPresence::Finished),
+        "inbox must remain unsettled after bounded shutdown with unsaved history"
+    );
+
+    let _released = unblock_tx.send(());
 }

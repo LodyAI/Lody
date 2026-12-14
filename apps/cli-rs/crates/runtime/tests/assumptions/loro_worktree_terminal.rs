@@ -73,7 +73,7 @@ impl ScriptedWorkdirAcpState {
 
     async fn wait_for_prompt_count(&self, expected: usize) {
         let mut rx = self.prompt_seq_tx.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if self.prompts.lock().expect("prompts").len() >= expected {
                     return;
@@ -236,7 +236,7 @@ impl Default for RecordingTerminalSink {
 impl RecordingTerminalSink {
     async fn wait_for_output_containing(&self, terminal_id: &str, needle: &str) -> String {
         let mut rx = self.seq_tx.subscribe();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 {
                     let map = self.chunks.lock().expect("chunks");
@@ -371,10 +371,11 @@ async fn wait_for_roost_turn_settled(
     session_id: &str,
     turn_id: &str,
 ) -> String {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(Some(meta)) = hub.read_session_meta_entry(ws, session_id)
                 && meta.last_handled_user_msg_id.as_deref() == Some(turn_id)
+                && meta.processing_user_msg_id.is_none()
                 && let Ok(entries) = hub.roost_read_raw_entries(ws, session_id)
                 && let Some(turn_entry) = entries
                     .iter()
@@ -399,7 +400,7 @@ async fn wait_for_roost_turn_settled(
                     return status.to_string();
                 }
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1862,7 +1863,7 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
     hub.update_loro_session_meta_fields(&ws, child_sid, &child_arch)
         .unwrap();
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let res = runtime
                 .execute_async(

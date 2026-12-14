@@ -27,6 +27,9 @@ subtle.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 rusqlite.workspace = true
 sha2.workspace = true

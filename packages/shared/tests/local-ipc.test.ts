@@ -27,7 +27,10 @@ import {
   readLocalDaemonRunFile,
   writeLocalDaemonRunFile,
 } from '../src/node/local-ipc';
-import { getLocalTerminalSocketPath } from '../src/node/local-terminal';
+import {
+  getLocalTerminalSocketPath,
+  resolveLocalTerminalSocketPath,
+} from '../src/node/local-terminal';
 
 const servers: http.Server[] = [];
 const tempDirs: string[] = [];
@@ -508,7 +511,91 @@ describe('local IPC socket client', () => {
     const require = createRequire(import.meta.url);
     const cjs = require('../src/node/local-terminal.cjs') as {
       getLocalTerminalSocketPath: () => string;
+      resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
     };
     expect(cjs.getLocalTerminalSocketPath()).toBe(getLocalTerminalSocketPath());
+
+    const tmpDir = makeTempDir('lody-terminal-run-file-');
+    const runFilePath = path.join(tmpDir, 'run', 'daemon.json');
+    const publishedTerminalSocket = path.join(tmpDir, 'priv', 't.sock');
+    writeLocalDaemonRunFile(
+      {
+        pid: 456,
+        socketPath: '/tmp/lody-probe-test.sock',
+        controlSocketPath: '/tmp/lody-control-test.sock',
+        version: '0.0.0-test',
+        startedAt: '2026-06-29T00:00:00.000Z',
+        terminalSocketPath: publishedTerminalSocket,
+      },
+      runFilePath
+    );
+
+    expect(resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedTerminalSocket);
+    expect(cjs.resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(
+      publishedTerminalSocket
+    );
+
+    // Backward compatibility: older Node daemon.json without terminalSocketPath falls back
+    // to the default private run-dir socket path.
+    const legacyRunFilePath = path.join(tmpDir, 'legacy-run', 'daemon.json');
+    writeLocalDaemonRunFile(
+      {
+        pid: 789,
+        socketPath: '/tmp/lody-probe-legacy.sock',
+        controlSocketPath: '/tmp/lody-control-legacy.sock',
+        version: '0.0.0-test',
+        startedAt: '2026-06-29T00:00:00.000Z',
+      },
+      legacyRunFilePath
+    );
+    expect(resolveLocalTerminalSocketPath(undefined, legacyRunFilePath)).toBe(
+      getLocalTerminalSocketPath()
+    );
+    expect(cjs.resolveLocalTerminalSocketPath(undefined, legacyRunFilePath)).toBe(
+      getLocalTerminalSocketPath()
+    );
   });
+
+  it.skipIf(process.platform === 'win32')(
+    'discovers long-path terminal sockets via daemon.json without throwing sun_path overflow',
+    () => {
+      const deepRoot = makeTempDir('lody-long-data-dir-');
+      const deepDataDir = path.join(
+        deepRoot,
+        'segment-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        'segment-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+      );
+      const previousDataDir = process.env.LODY_DATA_DIR;
+      process.env.LODY_DATA_DIR = deepDataDir;
+      try {
+        expect(() => getLocalTerminalSocketPath()).toThrow(/local_ipc_socket_path_too_long/);
+        const runFilePath = getLocalDaemonRunFilePath();
+        const publishedSocket = path.join(deepRoot, 'priv-rt', 't.sock');
+        writeLocalDaemonRunFile(
+          {
+            pid: 999,
+            socketPath: path.join(deepRoot, 'priv-rt', 'p.sock'),
+            controlSocketPath: path.join(deepRoot, 'priv-rt', 'c.sock'),
+            version: '0.0.0-test',
+            startedAt: '2026-06-29T00:00:00.000Z',
+            terminalSocketPath: publishedSocket,
+          },
+          runFilePath
+        );
+        expect(resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedSocket);
+
+        const require = createRequire(import.meta.url);
+        const cjs = require('../src/node/local-terminal.cjs') as {
+          resolveLocalTerminalSocketPath: (platform?: string, runFilePath?: string) => string;
+        };
+        expect(cjs.resolveLocalTerminalSocketPath(undefined, runFilePath)).toBe(publishedSocket);
+      } finally {
+        if (previousDataDir === undefined) {
+          delete process.env.LODY_DATA_DIR;
+        } else {
+          process.env.LODY_DATA_DIR = previousDataDir;
+        }
+      }
+    }
+  );
 });

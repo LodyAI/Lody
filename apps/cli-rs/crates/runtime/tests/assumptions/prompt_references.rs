@@ -330,15 +330,24 @@ async fn loro_and_roost_dispatch_align_references_local_images_attachments_and_c
             let entries = hub
                 .read_loro_session_history_entries(&ws, sid_loro)
                 .unwrap_or_default();
-            if entries
+            let entry_failed = entries
                 .iter()
                 .find(|e| e["id"] == "turn-loro-missing-img")
                 .and_then(|e| e["status"].as_str())
-                == Some("failed")
-            {
+                == Some("failed");
+            let meta_failed = hub
+                .flock_get_value(
+                    &ws,
+                    &DataPlaneRoom::Meta,
+                    &["m", &format!("session-{sid_loro}"), "lastFailedUserMsgId"],
+                )
+                .ok()
+                .flatten()
+                == Some(json!("turn-loro-missing-img"));
+            if entry_failed && meta_failed {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

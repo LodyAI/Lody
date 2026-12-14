@@ -38,7 +38,7 @@ use lody_ports::{
     BackendPort, BackendProfile, ClockPort, ControlPlanePort, EntitlementPort, EntitlementStatus,
     IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId, MachineIdentityPort,
     PortError, PortErrorKind, PortResult, PreviewCandidateRecord, SessionId, StorageLeaseMode,
-    StreamsSyncToken, UserId, WorkspaceId, WorkspaceSecurityMode,
+    StorageLeasePort, StreamsSyncToken, UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_runtime::{DaemonRuntime, E2eeWorkspaceTrustPort};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
@@ -142,6 +142,10 @@ pub struct DaemonSubsystemConfig {
     pub e2ee_remote_control_enabled: bool,
     pub mirror_workspaces: Vec<WorkspaceId>,
     pub backend: Option<Arc<dyn BackendPort>>,
+    /// Pre-acquired storage lease owned by the outer `lody-app-server` process so
+    /// `LocalDaemonSubsystemFactory` never re-acquires `storage.lock`.
+    /// Declared after `in_memory_hub` so the hub (`loro/files.lock`) drops before the lease.
+    pub preacquired_storage_lease: Option<Arc<dyn StorageLeasePort>>,
 }
 
 impl DaemonSubsystemConfig {
@@ -165,6 +169,7 @@ impl DaemonSubsystemConfig {
             e2ee_remote_control_enabled: true,
             mirror_workspaces: Vec::new(),
             backend: None,
+            preacquired_storage_lease: None,
         }
     }
 }
@@ -195,6 +200,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         cfg.backend = self.config.backend.clone();
         cfg.storage_lease_mode = self.config.storage_lease_mode;
         cfg.use_storage_lease = self.config.use_storage_lease;
+        cfg.preacquired_storage_lease = self.config.preacquired_storage_lease.clone();
         cfg.default_cwd = Some(self.config.data_dir.clone());
         cfg.enable_mcp_stdio_mount = false;
         cfg.launch_mode = Some("electron".to_string());
@@ -1700,58 +1706,7 @@ pub async fn build_assembled_server_state(
         )
     })?;
 
-    let tokens = Arc::new(TokenRegistry::new(
-        config.host_secret,
-        config.startup_runner_token,
-    )?);
-    let coordinator = Arc::new(DesktopHostCoordinator::new(config.reverse_rpc_timeout));
-    let cas = Arc::new(CasStore::new(config.data_dir.join("cas"))?);
-    let replays = Arc::new(ReplayRegistry::default());
-
     let mut daemon_config = config.daemon_config;
-    let host_bridge: Arc<dyn ClientHostBridge> =
-        Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
-    let repo_client = match config.repo_client {
-        Some(client) => client,
-        None => {
-            let engine_hub = match &daemon_config.in_memory_hub {
-                Some(hub) => Arc::clone(hub),
-                None => {
-                    let ctx =
-                        lody_entry::prepare_daemon_host_context(lody_entry::DaemonHostConfig {
-                            effective_data_dir: config.data_dir.clone(),
-                            host_env: daemon_config.host_env.clone(),
-                            has_isolated_backend_profile: daemon_config
-                                .has_isolated_backend_profile,
-                            backend: None,
-                            storage_lease_mode: daemon_config.storage_lease_mode,
-                            use_storage_lease: false,
-                            clock: Arc::clone(&config.clock),
-                            ids: Arc::clone(&config.ids),
-                            default_cwd: Some(config.data_dir.clone()),
-                            enable_mcp_stdio_mount: false,
-                            launch_mode: Some("electron".to_string()),
-                        })?;
-                    let identity_store = LocalMachineIdentityStore::new(MachineIdentityConfig {
-                        data_dir: config.data_dir.clone(),
-                        is_default_data_dir: ctx.is_default_data_dir,
-                        namespace: ctx.host_env.platform.namespace().to_string(),
-                        user_identity: ctx.host_env.user_identity.clone(),
-                        state_anchor_dir: ctx.host_env.state_anchor_dir.clone(),
-                        platform: HostEnv::os_platform_tag(),
-                    })
-                    .with_clock(Arc::clone(&config.clock));
-                    let machine_id = identity_store.get_or_create_machine_id()?;
-                    let hub = LoroEngineHub::open_dir(&config.data_dir, machine_id)?;
-                    daemon_config.in_memory_hub = Some(Arc::clone(&hub));
-                    hub
-                }
-            };
-            engine_hub
-                .engine()
-                .connect_in_process(ClientOptions::default())
-        }
-    };
     let saved_profile = if config.server_profile.is_none() {
         lody_core::profile::load_server_profile(&config.data_dir)
             .ok()
@@ -1764,6 +1719,78 @@ pub async fn build_assembled_server_state(
     if let Some(ref profile) = resolved_profile {
         daemon_config.has_isolated_backend_profile = !profile.server_id.is_official_cloud();
     }
+
+    // Acquire the process-wide storage lease before opening `LoroEngineHub`, `SqliteE2eeStore`,
+    // `CasStore`, or starting the daemon subsystem, matching `lody`'s canonical lock order:
+    // `app-server.lock` -> `online-host.lock` -> `storage.lock` -> `loro/files.lock` & SQLite.
+    let host_ctx = lody_entry::prepare_daemon_host_context(lody_entry::DaemonHostConfig {
+        effective_data_dir: config.data_dir.clone(),
+        host_env: daemon_config.host_env.clone(),
+        has_isolated_backend_profile: daemon_config.has_isolated_backend_profile,
+        backend: None,
+        storage_lease_mode: daemon_config.storage_lease_mode,
+        use_storage_lease: daemon_config.use_storage_lease,
+        preacquired_storage_lease: daemon_config.preacquired_storage_lease.clone(),
+        clock: Arc::clone(&config.clock),
+        ids: Arc::clone(&config.ids),
+        default_cwd: Some(config.data_dir.clone()),
+        enable_mcp_stdio_mount: false,
+        launch_mode: Some("electron".to_string()),
+    })?;
+    let storage_lease: Option<Arc<dyn StorageLeasePort>> =
+        if let Some(lease) = host_ctx.preacquired_storage_lease {
+            Some(lease)
+        } else if host_ctx.use_storage_lease {
+            Some(Arc::new(lody_sqlite::FileStorageLease::acquire(
+                &host_ctx.locks_dir,
+                host_ctx.lease_mode,
+                host_ctx.lease_wait_timeout,
+                config.clock.as_ref(),
+            )?) as Arc<dyn StorageLeasePort>)
+        } else {
+            None
+        };
+    // Share the already-held lease with `LocalDaemonSubsystemFactory` so daemon start/restart
+    // cycles never re-acquire `storage.lock` (preventing self-deadlock).
+    daemon_config.preacquired_storage_lease = storage_lease.clone();
+
+    let tokens = Arc::new(TokenRegistry::new(
+        config.host_secret,
+        config.startup_runner_token,
+    )?);
+    let coordinator = Arc::new(DesktopHostCoordinator::new(config.reverse_rpc_timeout));
+    let cas = Arc::new(CasStore::new(config.data_dir.join("cas"))?);
+    let replays = Arc::new(ReplayRegistry::default());
+
+    let host_bridge: Arc<dyn ClientHostBridge> =
+        Arc::new(RemoteDesktopHostBridge::new(Arc::clone(&coordinator)));
+    let (repo_client, owned_in_process_repo_client, owned_engine_hub) = match config.repo_client {
+        Some(client) => (client, None, None),
+        None => {
+            let (engine_hub, owned_hub) = match &daemon_config.in_memory_hub {
+                Some(hub) => (Arc::clone(hub), None),
+                None => {
+                    let identity_store = LocalMachineIdentityStore::new(MachineIdentityConfig {
+                        data_dir: config.data_dir.clone(),
+                        is_default_data_dir: host_ctx.is_default_data_dir,
+                        namespace: host_ctx.host_env.platform.namespace().to_string(),
+                        user_identity: host_ctx.host_env.user_identity.clone(),
+                        state_anchor_dir: host_ctx.host_env.state_anchor_dir.clone(),
+                        platform: HostEnv::os_platform_tag(),
+                    })
+                    .with_clock(Arc::clone(&config.clock));
+                    let machine_id = identity_store.get_or_create_machine_id()?;
+                    let hub = LoroEngineHub::open_dir(&config.data_dir, machine_id)?;
+                    daemon_config.in_memory_hub = Some(Arc::clone(&hub));
+                    (Arc::clone(&hub), Some(hub))
+                }
+            };
+            let client = engine_hub
+                .engine()
+                .connect_in_process(ClientOptions::default());
+            (Arc::clone(&client), Some(client), owned_hub)
+        }
+    };
     #[cfg(feature = "connected")]
     let resolved_bearer_token = config.bearer_token.clone().or_else(|| {
         resolved_profile
@@ -1902,6 +1929,9 @@ pub async fn build_assembled_server_state(
         outbound_config: OutboundQueueConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
+        owned_in_process_repo_client,
+        owned_engine_hub,
+        storage_lease,
     }))
 }
 

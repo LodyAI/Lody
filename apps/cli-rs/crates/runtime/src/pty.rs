@@ -11,9 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 const SCROLLBACK_MAX_BYTES: usize = 512 * 1024;
 const TITLE_PARSE_TAIL_BYTES: usize = 4096;
+#[cfg(unix)]
+const PTY_KILL_WAIT_MS: u64 = 500;
 
 struct TerminalEntry {
     session_id: SessionId,
@@ -128,24 +131,54 @@ fn broadcast_event(sinks: &[Arc<dyn TerminalEventSink>], event: TerminalOutbound
     }
 }
 
+#[cfg(unix)]
+fn pgid_of(pid: u32) -> Option<rustix::process::Pid> {
+    i32::try_from(pid)
+        .ok()
+        .filter(|&raw| raw > 0)
+        .and_then(rustix::process::Pid::from_raw)
+}
+
+#[cfg(unix)]
+fn send_pgid_signal(
+    pgid: rustix::process::Pid,
+    signal: rustix::process::Signal,
+    event: &'static str,
+) {
+    use lody_telemetry::ResultObserveExt as _;
+    rustix::process::kill_process_group(pgid, signal).log_trace_if_err(event);
+}
+
+#[cfg(unix)]
+fn pgid_alive(pgid: rustix::process::Pid) -> bool {
+    rustix::process::test_kill_process_group(pgid).is_ok()
+}
+
 fn terminate_entry(mut entry: TerminalEntry) {
     use lody_telemetry::ResultObserveExt as _;
     drop(entry.writer.take());
-    entry.killer.kill().log_trace_if_err("pty.terminate_kill");
     #[cfg(unix)]
-    if let Some(pid) = entry.pid
-        && pid > 0
-    {
-        let neg_pgid = format!("-{pid}");
-        // Pass `--` before the negative PGID so procps-ng >= 4 treats `-<pgid>` as a PGID, not flags.
-        std::process::Command::new("/bin/kill")
-            .args(["-HUP", "--", &neg_pgid])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .log_trace_if_err("pty.terminate_hup_pgid");
+    if let Some(pgid) = entry.pid.and_then(pgid_of) {
+        use rustix::process::Signal;
+        send_pgid_signal(pgid, Signal::HUP, "pty.terminate_hup_pgid");
+        send_pgid_signal(pgid, Signal::TERM, "pty.terminate_term_pgid");
+        let steps = PTY_KILL_WAIT_MS.div_ceil(15).max(1);
+        let mut exited = false;
+        for _ in 0..steps {
+            if !pgid_alive(pgid) {
+                exited = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        if !exited {
+            send_pgid_signal(pgid, Signal::KILL, "pty.terminate_kill_pgid");
+            entry.killer.kill().log_trace_if_err("pty.terminate_kill");
+        }
+        return;
     }
+
+    entry.killer.kill().log_trace_if_err("pty.terminate_kill");
 }
 
 fn decode_streaming_utf8(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
@@ -518,5 +551,75 @@ impl PtyPort for PortablePtyManager {
 
     fn unregister_sink(&self, sink_id: u64) {
         self.shared.lock().sinks.remove(&sink_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn pgid_of_rejects_zero_and_overflow_pids() {
+        assert!(pgid_of(0).is_none());
+        assert!(pgid_of(u32::MAX).is_none());
+        assert!(pgid_of(1).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_terminal_reclaims_process_group_ignoring_sighup() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mgr = PortablePtyManager::new();
+
+        let script = format!(
+            "trap '' HUP; /bin/sh -c 'trap \"\" HUP; exec sleep 30' & echo $! > {:?}; wait",
+            pid_file
+        );
+        let outcome = mgr
+            .open_terminal(TerminalOpenSpec {
+                session_id: SessionId("sess-pty-hup".to_string()),
+                cwd: dir.path().to_path_buf(),
+                shell_program: "/bin/sh".to_string(),
+                shell_args: vec!["-c".to_string(), script],
+                env: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+            })
+            .expect("open pty terminal");
+
+        let mut gc_pid = None;
+        for _ in 0..100 {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<u32>()
+            {
+                gc_pid = Some(parsed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let gc_pid = gc_pid.expect("grandchild pid file written");
+        let gc_rustix_pid = pgid_of(gc_pid).expect("valid grandchild pid");
+        assert!(
+            rustix::process::test_kill_process(gc_rustix_pid).is_ok(),
+            "grandchild {gc_pid} must be alive before close_terminal"
+        );
+
+        mgr.close_terminal(&outcome.terminal_id)
+            .expect("close terminal");
+
+        let mut reaped = false;
+        for _ in 0..100 {
+            if rustix::process::test_kill_process(gc_rustix_pid).is_err() {
+                reaped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            reaped,
+            "SIGHUP-ignoring grandchild {gc_pid} survived close_terminal process-group escalation"
+        );
     }
 }

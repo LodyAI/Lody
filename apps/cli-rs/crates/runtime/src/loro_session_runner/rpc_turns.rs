@@ -317,14 +317,15 @@ impl LoroSessionRunner {
             Some(&resolved.marker),
         ));
         self.record_pre_start_canceled(workspace_id, session_id, turn_id);
+        let should_pause = resolved.pause_inbox && resolved.target_turn_id.is_none();
         {
             let mut guard = slot.lock();
-            guard.interrupt_cancel = !resolved.pause_inbox;
-            if resolved.pause_inbox {
+            guard.interrupt_cancel = !should_pause;
+            if should_pause {
                 guard.state.inbox.paused = true;
             }
         }
-        if resolved.pause_inbox {
+        if should_pause {
             persist_pause_inbox_and_mq(&self.deps, workspace_id, session_id);
         }
         true

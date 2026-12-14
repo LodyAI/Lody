@@ -39,9 +39,13 @@ impl DaemonRuntime {
                 wake.notify_one();
             }
         }));
-        let roost_cb = Arc::clone(&self.roost_history);
+        // Use a weak ref to break the `LoroSessionRunner -> RoostHistoryService -> LoroSessionRunner`
+        // cycle so dropping `DaemonRuntime` releases `LoroEngineHub` (`loro/files.lock`) and `FileStorageLease`.
+        let roost_cb = Arc::downgrade(&self.roost_history);
         runner.set_roost_mutated_callback(Arc::new(move |ws, sid| {
-            roost_cb.notify_external_change(ws, &SessionId(sid.to_string()));
+            if let Some(roost) = roost_cb.upgrade() {
+                roost.notify_external_change(ws, &SessionId(sid.to_string()));
+            }
         }));
         let runner_for_roost = runner.clone();
         self.roost_history

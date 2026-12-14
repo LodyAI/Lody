@@ -2,10 +2,19 @@ use super::{
     ArchiveTombstoneMap, DaemonDependencies, LocalProjectDeleteCoordinator, LoroSessionRunner,
     RoostMutatedCallback,
 };
-use crate::loro_session_lifecycle::{SupervisorWakeCallback, collect_active_session_ids};
+use crate::kernel_action_exec::SessionSlot;
+use crate::loro_session_lifecycle::{
+    SupervisorWakeCallback, collect_active_session_ids, wait_for_slot_drain_finish,
+};
+use futures_util::future::join_all;
+use lody_kernel::{KernelAction, KernelEvent};
 use lody_ports::{DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, WorkspaceId};
+use lody_telemetry::ResultObserveExt as _;
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 impl LoroSessionRunner {
@@ -52,6 +61,34 @@ impl LoroSessionRunner {
         self.known_workspaces.lock().iter().cloned().collect()
     }
 
+    pub(crate) fn find_session_workspace(&self, session_id: &str) -> Option<WorkspaceId> {
+        {
+            let slots = self.slots.lock();
+            for (ws, sid) in slots.keys() {
+                if sid == session_id && !ws.trim().is_empty() && ws != "*" {
+                    return Some(WorkspaceId(ws.clone()));
+                }
+            }
+        }
+        {
+            let pending = self.rpc_pending_turns.lock();
+            for (ws, sid) in pending.keys() {
+                if sid == session_id && !ws.trim().is_empty() && ws != "*" {
+                    return Some(WorkspaceId(ws.clone()));
+                }
+            }
+        }
+        {
+            let recovered = self.startup_recovered_sessions.lock();
+            for (ws, sid, _) in recovered.iter() {
+                if sid == session_id && !ws.trim().is_empty() && ws != "*" {
+                    return Some(WorkspaceId(ws.clone()));
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn is_session_archived(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
         self.slots
             .lock()
@@ -94,5 +131,101 @@ impl LoroSessionRunner {
 
     pub(crate) fn active_session_ids(&self) -> Vec<String> {
         collect_active_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
+    }
+
+    pub(super) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let task_id = self.next_background_task_id.fetch_add(1, Ordering::Relaxed);
+        let tasks = Arc::clone(&self.background_tasks);
+        let mut map = self.background_tasks.lock();
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let join = handle.spawn(async move {
+            struct TaskCleanup {
+                tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
+                task_id: u64,
+            }
+            impl Drop for TaskCleanup {
+                fn drop(&mut self) {
+                    self.tasks.lock().remove(&self.task_id);
+                }
+            }
+            let _cleanup = TaskCleanup { tasks, task_id };
+            fut.await;
+        });
+        map.insert(task_id, join);
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.shutdown_token.cancel();
+        let slots: Vec<(WorkspaceId, String, Arc<Mutex<SessionSlot>>)> = {
+            let map = self.slots.lock();
+            map.iter()
+                .map(|((ws, sid), s)| (WorkspaceId(ws.clone()), sid.clone(), Arc::clone(s)))
+                .collect()
+        };
+        let mut idle_pumps = Vec::new();
+        let mut terminate_tasks = Vec::new();
+        let mut drain_slots = Vec::with_capacity(slots.len());
+        for (_, sid, slot) in slots {
+            let actions = self.step_slot(&slot, &sid, KernelEvent::ShutdownRequested, "shutdown");
+            let mut guard = slot.lock();
+            if let Some(pump) = guard.idle_pump.take() {
+                pump.stop_notify.notify_one();
+                pump.join.abort();
+                idle_pumps.push(pump.join);
+            }
+            guard.turn_cancel.cancel();
+            guard.resolve_cancel_waiters();
+            guard.drain_wake.notify_one();
+            let _retired = actions
+                .iter()
+                .any(|a| matches!(a, KernelAction::RetireAgent { .. }));
+            let warm = guard.warm.take();
+            drop(guard);
+            drain_slots.push(slot);
+            if let Some(w) = warm {
+                w.active_generation.store(0, Ordering::SeqCst);
+                let port = w.port;
+                terminate_tasks.push(tokio::task::spawn_blocking(move || {
+                    port.terminate()
+                        .log_debug_if_err("loro_runner.shutdown_terminate");
+                }));
+            }
+        }
+        drop(join_all(idle_pumps).await);
+        drop(join_all(terminate_tasks).await);
+        // Wait for in-flight `drain_session_loop` tasks (including post-turn
+        // `set_idle_meta_and_presence` writes) to exit so a stopped runtime
+        // cannot clobber subsequent meta updates after `shutdown().await`.
+        let drain_budget = self.settling_timeout.max(self.cancel_drain_timeout);
+        drop(
+            join_all(
+                drain_slots
+                    .iter()
+                    .map(|slot| wait_for_slot_drain_finish(slot, drain_budget)),
+            )
+            .await,
+        );
+        let bg_tasks: Vec<tokio::task::JoinHandle<()>> = {
+            let mut map = self.background_tasks.lock();
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        if !bg_tasks.is_empty() {
+            let grace = self.settling_timeout.min(Duration::from_millis(500));
+            let mut bg_tasks = bg_tasks;
+            if tokio::time::timeout(grace, join_all(bg_tasks.iter_mut()))
+                .await
+                .is_err()
+            {
+                for task in &bg_tasks {
+                    task.abort();
+                }
+                drop(join_all(bg_tasks).await);
+            }
+        }
     }
 }

@@ -1549,7 +1549,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Vec<(String, serde_json::Map<String, Value>)>> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(Vec::new());
+        }
         crate::session_read::list_workspace_session_meta_fields(self, workspace_id)
+    }
+
+    fn list_known_workspace_ids(&self) -> Vec<WorkspaceId> {
+        self.candidate_workspace_ids()
     }
 
     fn read_session_meta_fields_map(
@@ -1557,6 +1564,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         workspace_id: &WorkspaceId,
         session_id: &str,
     ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(None);
+        }
         crate::session_read::read_session_meta_fields_map(self, workspace_id, session_id)
     }
 
@@ -1565,6 +1575,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         workspace_id: &WorkspaceId,
         session_id: &str,
     ) -> PortResult<Option<SessionDocReadSnapshot>> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(None);
+        }
         crate::session_read::read_session_doc_snapshot_fields(self, workspace_id, session_id)
     }
 

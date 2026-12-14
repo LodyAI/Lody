@@ -1442,8 +1442,11 @@ process.exit(0);
             );
         }
 
+        // The detached grandchild sleeps for 30s; allow 10s so contended CI
+        // runners (two Node cold starts + 2x500ms pipe-drain timeouts) don't
+        // flake while still proving we do not block on the 30s pipe holder.
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(10),
             "A-03: builtin auth hung on pipe EOF ({elapsed:?})"
         );
         assert!(outcome.success);

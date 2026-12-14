@@ -207,14 +207,25 @@ impl LoroSessionRunner {
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         if outcome == TurnOutcome::Canceled {
             let user_stop = !slot.lock().interrupt_cancel;
-            sink.persist_user_turn_outcome(turn_id, "canceled", true)
+            let outcome_ok = sink
+                .persist_user_turn_outcome(turn_id, "canceled", true)
                 .await;
-            sink.end_assistant_turn(turn_id, assistant_id, now_ms, None)
+            let end_ok = sink
+                .end_assistant_turn(turn_id, assistant_id, now_ms, None)
                 .await;
-            sink.set_idle_meta_and_presence(now_ms, true).await;
+            sink.set_idle_meta_and_presence(now_ms, outcome_ok).await;
             let turn_ids = take_settled_turn_ids(slot, turn_id);
-            for tid in &turn_ids {
-                self.record_terminal_turn(ws, session_id, tid, "canceled", false);
+            if outcome_ok && end_ok {
+                for tid in &turn_ids {
+                    self.record_terminal_turn(ws, session_id, tid, "canceled", false);
+                }
+            } else {
+                lody_telemetry::tracing::error!(
+                    workspace_id = %ws.0,
+                    session_id = %session_id,
+                    turn_id = %turn_id,
+                    "loro_session_runner.finalize_turn_step history persistence failed; withholding terminal turn record"
+                );
             }
             slot.lock().resolve_cancel_waiters();
             self.emit_turn_settlement(LoroTurnSettlement::canceled(
@@ -251,14 +262,25 @@ impl LoroSessionRunner {
         }
         let user_stop = !slot.lock().interrupt_cancel;
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        sink.persist_user_turn_outcome(turn_id, "canceled", false)
+        let outcome_ok = sink
+            .persist_user_turn_outcome(turn_id, "canceled", false)
             .await;
-        sink.end_assistant_turn(turn_id, assistant_id, now_ms, None)
+        let end_ok = sink
+            .end_assistant_turn(turn_id, assistant_id, now_ms, None)
             .await;
-        sink.set_idle_meta_and_presence(now_ms, true).await;
+        sink.set_idle_meta_and_presence(now_ms, outcome_ok).await;
         let turn_ids = take_settled_turn_ids(slot, turn_id);
-        for tid in &turn_ids {
-            self.record_terminal_turn(ws, session_id, tid, "canceled", false);
+        if outcome_ok && end_ok {
+            for tid in &turn_ids {
+                self.record_terminal_turn(ws, session_id, tid, "canceled", false);
+            }
+        } else {
+            lody_telemetry::tracing::error!(
+                workspace_id = %ws.0,
+                session_id = %session_id,
+                turn_id = %turn_id,
+                "loro_session_runner.finish_pre_submit_canceled history persistence failed; withholding terminal turn record"
+            );
         }
         slot.lock().resolve_cancel_waiters();
         self.emit_turn_settlement(LoroTurnSettlement::canceled(
@@ -286,10 +308,20 @@ impl LoroSessionRunner {
             slot.lock().resolve_cancel_waiters();
             return;
         }
-        finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
+        let persisted =
+            finish_loro_simple_failure(sink, &self.deps.clock, turn_id, assistant_id, msg).await;
         let turn_ids = take_settled_turn_ids(slot, turn_id);
-        for tid in &turn_ids {
-            self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
+        if persisted {
+            for tid in &turn_ids {
+                self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
+            }
+        } else {
+            lody_telemetry::tracing::error!(
+                workspace_id = %workspace_id.0,
+                session_id = %session_id,
+                turn_id = %turn_id,
+                "loro_session_runner.finish_simple_failure history persistence failed; withholding terminal turn record"
+            );
         }
         slot.lock().resolve_cancel_waiters();
         self.emit_turn_settlement(LoroTurnSettlement::failed(

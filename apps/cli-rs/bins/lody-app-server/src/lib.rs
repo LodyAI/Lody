@@ -175,6 +175,9 @@ pub fn build_server_state_with_data_dir_and_ports(
         outbound_config: OutboundQueueConfig::default(),
         cas_bypass_threshold_bytes: CAS_BYPASS_THRESHOLD_BYTES,
         shutdown: ShutdownCoordinator::default(),
+        owned_in_process_repo_client: None,
+        owned_engine_hub: None,
+        storage_lease: None,
     }))
 }
 

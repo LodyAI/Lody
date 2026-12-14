@@ -106,6 +106,15 @@ async fn shutdown_agent_subsystem_with_timeout(state: &lody_app_server::router::
             "agent_subsystem shutdown exceeded drain_timeout_ms; exiting"
         );
     }
+    if tokio::time::timeout(drain_timeout, state.shutdown_storage())
+        .await
+        .is_err()
+    {
+        lody_telemetry::tracing::warn!(
+            drain_timeout_ms = drain_timeout.as_millis() as u64,
+            "app-server storage shutdown exceeded drain_timeout_ms; exiting"
+        );
+    }
     state.shutdown.shutdown_scope(drain_timeout).await;
 }
 
@@ -133,11 +142,22 @@ async fn run_server_until_exit(
             rpc_shutdown = true;
         }
         fatal = server.wait_fatal() => {
-            fatal_failure = true;
-            state.shutdown.advance_to_stopped();
-            match fatal {
-                Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
-                None => eprintln!("app-server listener task stopped unexpectedly"),
+            if fatal.is_none()
+                && !matches!(
+                    state.shutdown.phase(),
+                    lody_app_server::router::ServerPhase::Serving
+                )
+            {
+                // Listener exited cleanly because an RPC shutdown already moved the
+                // coordinator out of `Serving` before `drive_drain_to_stopped` returned.
+                rpc_shutdown = true;
+            } else {
+                fatal_failure = true;
+                state.shutdown.advance_to_stopped();
+                match fatal {
+                    Some(reason) => eprintln!("app-server listener exited fatally: {reason}"),
+                    None => eprintln!("app-server listener task stopped unexpectedly"),
+                }
             }
         }
     }
@@ -148,6 +168,7 @@ async fn run_server_until_exit(
         server.shutdown().await;
     }
     shutdown_agent_subsystem_with_timeout(&state).await;
+    drop(state);
     drop(data_dir_lock);
     if fatal_failure {
         ExitCode::FAILURE
@@ -291,48 +312,52 @@ async fn main() -> ExitCode {
             let pid = std::process::id();
             match target {
                 ListenTarget::Stdio => {
-                    let stdio_state = Arc::clone(&state);
-                    let stdio_fut = async move {
-                        let out =
-                            lody_app_server::transport::serve_stdio(Arc::clone(&stdio_state)).await;
-                        stdio_state.shutdown.advance_to_stopped();
-                        out
-                    };
-                    let driver_state = Arc::clone(&state);
-                    let driver_fut = async move {
-                        tokio::select! {
-                            _ = wait_for_termination_signal() => {
-                                driver_state.shutdown.advance_to_stopped();
-                            }
-                            _ = async {
-                                if driver_state.shutdown.wait_draining().await.is_some() {
-                                    driver_state
-                                        .shutdown
-                                        .drive_drain_to_stopped(
-                                            &driver_state.diagnostics,
-                                            driver_state.ports.clock.as_ref(),
-                                        )
-                                        .await;
-                                }
-                            } => {}
-                            _ = driver_state.shutdown.wait_stopped() => {}
-                        }
-                    };
-                    tokio::pin!(stdio_fut);
-                    tokio::pin!(driver_fut);
-                    let res = tokio::select! {
-                        out = &mut stdio_fut => {
-                            driver_fut.await;
+                    let res = {
+                        let stdio_state = Arc::clone(&state);
+                        let stdio_fut = async move {
+                            let out =
+                                lody_app_server::transport::serve_stdio(Arc::clone(&stdio_state))
+                                    .await;
+                            stdio_state.shutdown.advance_to_stopped();
                             out
-                        }
-                        () = &mut driver_fut => {
-                            let budget = configured_drain_timeout(&state).min(Duration::from_millis(250));
-                            tokio::time::timeout(budget, &mut stdio_fut)
-                                .await
-                                .unwrap_or(Ok(()))
+                        };
+                        let driver_state = Arc::clone(&state);
+                        let driver_fut = async move {
+                            tokio::select! {
+                                _ = wait_for_termination_signal() => {
+                                    driver_state.shutdown.advance_to_stopped();
+                                }
+                                _ = async {
+                                    if driver_state.shutdown.wait_draining().await.is_some() {
+                                        driver_state
+                                            .shutdown
+                                            .drive_drain_to_stopped(
+                                                &driver_state.diagnostics,
+                                                driver_state.ports.clock.as_ref(),
+                                            )
+                                            .await;
+                                    }
+                                } => {}
+                                _ = driver_state.shutdown.wait_stopped() => {}
+                            }
+                        };
+                        tokio::pin!(stdio_fut);
+                        tokio::pin!(driver_fut);
+                        tokio::select! {
+                            out = &mut stdio_fut => {
+                                driver_fut.await;
+                                out
+                            }
+                            () = &mut driver_fut => {
+                                let budget = configured_drain_timeout(&state).min(Duration::from_millis(250));
+                                tokio::time::timeout(budget, &mut stdio_fut)
+                                    .await
+                                    .unwrap_or(Ok(()))
+                            }
                         }
                     };
                     shutdown_agent_subsystem_with_timeout(&state).await;
+                    drop(state);
                     drop(data_dir_lock);
                     if let Err(err) = res {
                         eprintln!("stdio transport failed: {err}");
@@ -346,6 +371,8 @@ async fn main() -> ExitCode {
                         Err(err) => {
                             eprintln!("failed to start UDS raw pipe server: {err}");
                             state.agent_subsystem.shutdown().await;
+                            state.shutdown_storage().await;
+                            drop(state);
                             drop(data_dir_lock);
                             return ExitCode::FAILURE;
                         }
@@ -363,6 +390,8 @@ async fn main() -> ExitCode {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
                         state.agent_subsystem.shutdown().await;
+                        state.shutdown_storage().await;
+                        drop(state);
                         drop(data_dir_lock);
                         return ExitCode::FAILURE;
                     }
@@ -390,6 +419,8 @@ async fn main() -> ExitCode {
                         Err(err) => {
                             eprintln!("failed to start Named Pipe raw server: {err}");
                             state.agent_subsystem.shutdown().await;
+                            state.shutdown_storage().await;
+                            drop(state);
                             drop(data_dir_lock);
                             return ExitCode::FAILURE;
                         }
@@ -407,6 +438,8 @@ async fn main() -> ExitCode {
                         eprintln!("failed to write app-server.json: {err}");
                         server.shutdown().await;
                         state.agent_subsystem.shutdown().await;
+                        state.shutdown_storage().await;
+                        drop(state);
                         drop(data_dir_lock);
                         return ExitCode::FAILURE;
                     }

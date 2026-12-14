@@ -397,37 +397,39 @@ mod cases {
     }
 
     #[test]
-    fn roost_pagination_reads_over_4100_entries_and_upserts_via_edit_turn() {
+    fn roost_pagination_reads_multiple_pages_and_upserts_via_edit_turn() {
         let hub = LoroEngineHub::in_memory(MachineId("m_roost_page".to_string()));
         let ws = WorkspaceId("ws_roost_page".to_string());
         let sid = "s_roost_page";
-        let total = 4_105usize;
+        // Cross 3 full pages of `ROOST_READ_PAGE_LIMIT` (256) to verify multi-page
+        // header pagination, batch turn reads, and cross-page `RoostEditTurn` upsert
+        // without seeding thousands of redundant turns.
+        let total = roost::ROOST_READ_PAGE_LIMIT * 2 + 9;
+        let target_idx = roost::ROOST_READ_PAGE_LIMIT * 2 + 4;
+        let target_id = format!("turn-{target_idx:04}");
 
-        for i in 0..total {
-            roost_append_raw_entry(
-                &hub,
-                &ws,
-                sid,
-                &json!({
+        let entries: Vec<Value> = (0..total)
+            .map(|i| {
+                json!({
                     "id": format!("turn-{i:04}"),
                     "role": "user",
                     "seq": i,
-                }),
-            )
-            .expect("append roost entry");
-        }
+                })
+            })
+            .collect();
+        roost::roost_seed_raw_entries_batch(&hub, &ws, sid, &entries)
+            .expect("batch seed roost entries");
 
         let stored = roost_read_stored_entries(&hub, &ws, sid).expect("read all roost entries");
         assert_eq!(
             stored.len(),
             total,
-            "roost_read_stored_entries must paginate beyond 4096 without truncation"
+            "roost_read_stored_entries must paginate across multiple pages without truncation"
         );
-        let target_idx = 4_100usize;
         let target_before = stored
             .iter()
-            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
-            .expect("4100th entry must be present");
+            .find(|s| s.entry.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
+            .expect("entry on third page must be present");
         let original_turn_id = target_before.roost_turn_id.clone();
         let original_next_seq = roost_test_turn_next_seq(&hub, &ws, sid, &original_turn_id)
             .expect("read original next_seq");
@@ -437,18 +439,18 @@ mod cases {
             &ws,
             sid,
             &json!({
-                "id": "turn-4100",
+                "id": target_id,
                 "role": "user",
                 "seq": target_idx,
                 "edited": true,
             }),
             false,
         )
-        .expect("upsert 4100th entry");
+        .expect("upsert entry on third page");
 
         assert_eq!(
             updated.roost_turn_id, original_turn_id,
-            "upsert of entry beyond 4096 must take RoostEditTurn path, not create a duplicate turn"
+            "upsert of entry on later page must take RoostEditTurn path, not create a duplicate turn"
         );
         let updated_next_seq = roost_test_turn_next_seq(&hub, &ws, sid, &updated.roost_turn_id)
             .expect("read updated next_seq");
@@ -458,7 +460,7 @@ mod cases {
         assert_eq!(after.len(), total, "upsert must not create duplicate entry");
         let matching: Vec<_> = after
             .iter()
-            .filter(|s| s.entry.get("id").and_then(Value::as_str) == Some("turn-4100"))
+            .filter(|s| s.entry.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
             .collect();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].entry.get("edited"), Some(&json!(true)));
@@ -1008,7 +1010,7 @@ mod cases {
         };
 
         // Simulate post-write `commit_roost_head` Storage failure after room event_cursor changed:
-        // must propagate `Unavailable` rather than converting into `applied: false`.
+        // must propagate `Internal` rather than converting into `applied: false` or `Unavailable`.
         let storage_err = roost_test_repair_with_conditional_write_override(
             &hub,
             &ws,
@@ -1033,7 +1035,7 @@ mod cases {
             &mut || Err(RepoError::Storage("commit_roost_head disk failure".into())),
         )
         .expect_err("storage error after cursor advance must propagate");
-        assert_eq!(storage_err.kind, lody_ports::PortErrorKind::Unavailable);
+        assert_eq!(storage_err.kind, lody_ports::PortErrorKind::Internal);
 
         // Reset clean unsealed turn without cursor interference and check other error mappings.
         let sid2 = "sess-err-kinds";
@@ -1113,7 +1115,7 @@ mod cases {
                     kind: RoostErrorKind::Unauthorized,
                     message: "unauthorized".into(),
                 },
-                lody_ports::PortErrorKind::Unavailable,
+                lody_ports::PortErrorKind::Forbidden,
             ),
         ] {
             let err = roost_test_repair_with_conditional_write_override(
@@ -1302,5 +1304,533 @@ mod cases {
         )
         .expect("vetoed promote returns Ok");
         assert_eq!(vetoed, None);
+    }
+
+    #[test]
+    fn map_v2_err_distinguishes_storage_conflict_auth_and_unsupported_errors() {
+        use crate::hub::map_v2_err;
+        use loro_repo_types::RoostErrorKind;
+
+        assert_eq!(
+            map_v2_err(RepoError::Storage("disk full".into())).kind,
+            PortErrorKind::Internal
+        );
+        assert_eq!(
+            map_v2_err(RepoError::Protocol("bad frame".into())).kind,
+            PortErrorKind::Internal
+        );
+        assert_eq!(
+            map_v2_err(RepoError::Unsupported("not enabled".into())).kind,
+            PortErrorKind::CapabilityUnavailable
+        );
+        assert_eq!(
+            map_v2_err(RepoError::RoostError {
+                kind: RoostErrorKind::Stale,
+                message: "stale".into(),
+            })
+            .kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(
+            map_v2_err(RepoError::RoostError {
+                kind: RoostErrorKind::Conflict,
+                message: "conflict".into(),
+            })
+            .kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(
+            map_v2_err(RepoError::RoostError {
+                kind: RoostErrorKind::Sealed,
+                message: "sealed".into(),
+            })
+            .kind,
+            PortErrorKind::Conflict
+        );
+        assert_eq!(
+            map_v2_err(RepoError::RoostError {
+                kind: RoostErrorKind::Unauthorized,
+                message: "denied".into(),
+            })
+            .kind,
+            PortErrorKind::Forbidden
+        );
+        assert_eq!(
+            map_v2_err(RepoError::RoostError {
+                kind: RoostErrorKind::Invalid,
+                message: "bad".into(),
+            })
+            .kind,
+            PortErrorKind::InvalidInput
+        );
+        assert_eq!(
+            map_v2_err(RepoError::RoostError {
+                kind: RoostErrorKind::Pending,
+                message: "pending".into(),
+            })
+            .kind,
+            PortErrorKind::Unavailable
+        );
+        assert_eq!(
+            map_v2_err(RepoError::CursorStale("cursor moved".into())).kind,
+            PortErrorKind::Conflict
+        );
+    }
+
+    #[test]
+    fn roost_cas_retry_rereads_and_reapplies_delta_without_overwriting_concurrent_edit_or_seal() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_cas_retry".to_string()));
+        let ws = WorkspaceId("ws-cas-retry".to_string());
+
+        // 1. Concurrent in-place edit between read and write: CAS retry must re-read
+        //    the concurrent text and re-apply our delta instead of overwriting.
+        let sid_edit = "sess-cas-edit";
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid_edit,
+            &json!({
+                "id": "a-1",
+                "userTurnId": "u-1",
+                "role": "assistant",
+                "timestamp": "2026-12-14T00:00:00Z",
+                "finished": false,
+                "items": [{ "type": "text", "text": "hello" }],
+                "fileDiff": [],
+            }),
+            false,
+        )
+        .expect("seed assistant turn");
+
+        let mut hook_attempts = 0usize;
+        let updated = roost_test_update_entry_with_after_read_hook(
+            &hub,
+            &ws,
+            sid_edit,
+            "a-1",
+            |entry| {
+                append_json_streaming_text(entry, "text", " world");
+                true
+            },
+            &mut |attempt| {
+                hook_attempts += 1;
+                if attempt == 0 {
+                    // Simulate another writer advancing next_seq before our CAS commit.
+                    let _next = roost_test_edit_turn_at_seq(
+                        &hub,
+                        &ws,
+                        sid_edit,
+                        "a-1",
+                        1,
+                        &json!({
+                            "id": "a-1",
+                            "userTurnId": "u-1",
+                            "role": "assistant",
+                            "timestamp": "2026-12-14T00:00:00Z",
+                            "finished": false,
+                            "items": [{ "type": "text", "text": "hello [concurrent]" }],
+                            "fileDiff": [],
+                        }),
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .expect("CAS retry must succeed after re-reading concurrent edit");
+        assert!(updated);
+        assert_eq!(hook_attempts, 2, "must retry once after CAS conflict");
+        let entries = roost_read_raw_entries(&hub, &ws, sid_edit).expect("read after edit retry");
+        assert_eq!(
+            entries[0]["items"][0]["text"], "hello [concurrent] world",
+            "retry must preserve concurrent update and re-apply delta"
+        );
+
+        // 2. Concurrent primary seal between read and write: CAS retry must observe the
+        //    sealed primary and fall back to a writer-scoped state segment without losing data.
+        let sid_seal = "sess-cas-seal";
+        roost_append_raw_entry_with_seal(
+            &hub,
+            &ws,
+            sid_seal,
+            &json!({
+                "id": "a-2",
+                "userTurnId": "u-2",
+                "role": "assistant",
+                "timestamp": "2026-12-14T00:00:01Z",
+                "finished": false,
+                "items": [{ "type": "text", "text": "part1" }],
+                "fileDiff": [],
+            }),
+            false,
+        )
+        .expect("seed unsealed turn");
+
+        let mut seal_attempts = 0usize;
+        let updated_seal = roost_test_update_entry_with_after_read_hook(
+            &hub,
+            &ws,
+            sid_seal,
+            "a-2",
+            |entry| {
+                append_json_streaming_text(entry, "text", "+part2");
+                true
+            },
+            &mut |attempt| {
+                seal_attempts += 1;
+                if attempt == 0 {
+                    // Seal the primary directly via engine writer (bypassing session_doc_lock
+                    // just like remote sync import).
+                    let _next = roost_test_edit_turn_at_seq(
+                        &hub,
+                        &ws,
+                        sid_seal,
+                        "a-2",
+                        1,
+                        &json!({
+                            "id": "a-2",
+                            "userTurnId": "u-2",
+                            "role": "assistant",
+                            "timestamp": "2026-12-14T00:00:01Z",
+                            "finished": false,
+                            "items": [{ "type": "text", "text": "part1+sealed" }],
+                            "fileDiff": [],
+                        }),
+                    )?;
+                    let room = resolve_roost_active_room(&hub, &ws, sid_seal)?;
+                    let stored = roost_read_stored_entries(&hub, &ws, sid_seal)?;
+                    let turn_id_hex = stored[0].roost_turn_id.clone();
+                    let next_seq = roost_test_turn_next_seq(&hub, &ws, sid_seal, &turn_id_hex)?;
+                    let _res = hub.execute(loro_repo_engine::ClientRequest::RoostWriteBatch {
+                        namespace: ws.0.clone(),
+                        room,
+                        writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                        writes: vec![loro_repo_types::RoostBatchWrite::Seal {
+                            turn_id_hex,
+                            expected_next_seq: next_seq,
+                        }],
+                        index_puts: Vec::new(),
+                        expected_event_cursor: None,
+                        expected_indexes: Vec::new(),
+                        receipt_checks: Vec::new(),
+                        commit_metadata: None,
+                        derived_indexes: None,
+                        exclusive: false,
+                        writer: None,
+                    })?;
+                }
+                Ok(())
+            },
+        )
+        .expect("CAS retry must switch to state segment after concurrent seal");
+        assert!(updated_seal);
+        assert_eq!(seal_attempts, 2);
+        let sealed_entries =
+            roost_read_raw_entries(&hub, &ws, sid_seal).expect("read after seal retry");
+        assert_eq!(sealed_entries[0]["items"][0]["text"], "part1+sealed+part2");
+
+        // 3. Foreign-owner primary with concurrent foreign state update between read and write.
+        let sid_foreign = "sess-cas-foreign";
+        let foreign_seed_b64 = STANDARD.encode([0x55u8; 32]);
+        roost_test_create_turn_with_seed(
+            &hub,
+            &ws,
+            sid_foreign,
+            &foreign_seed_b64,
+            &json!({
+                "id": "u-foreign",
+                "role": "user",
+                "status": "pending",
+                "read": false,
+                "timestamp": "2026-12-14T00:00:02Z",
+            }),
+            false,
+        )
+        .expect("seed foreign primary");
+
+        let mut foreign_attempts = 0usize;
+        let updated_foreign = roost_test_update_entry_with_after_read_hook(
+            &hub,
+            &ws,
+            sid_foreign,
+            "u-foreign",
+            |entry| {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("read".to_string(), json!(true));
+                }
+                true
+            },
+            &mut |attempt| {
+                foreign_attempts += 1;
+                if attempt == 0 {
+                    let _state_tid = roost_test_append_cancel_state_with_seed(
+                        &hub,
+                        &ws,
+                        sid_foreign,
+                        &foreign_seed_b64,
+                        "u-foreign",
+                        &json!({
+                            "id": "u-foreign",
+                            "role": "user",
+                            "status": "canceled",
+                            "read": false,
+                            "timestamp": "2026-12-14T00:00:02Z",
+                        }),
+                    )?;
+                }
+                Ok(())
+            },
+        )
+        .expect("CAS retry must preserve concurrent foreign state update");
+        assert!(updated_foreign);
+        assert_eq!(foreign_attempts, 2);
+        let foreign_entries =
+            roost_read_raw_entries(&hub, &ws, sid_foreign).expect("read foreign after retry");
+        assert_eq!(foreign_entries[0]["status"], "canceled");
+        assert_eq!(foreign_entries[0]["read"], true);
+    }
+
+    #[test]
+    fn roost_concurrent_session_writes_preserve_all_increments_without_lock_deadlock() {
+        let hub = LoroEngineHub::in_memory(MachineId("m_roost_conc".to_string()));
+        let ws = WorkspaceId("ws-roost-conc".to_string());
+        let sid = "sess-roost-conc";
+        write_session_meta_entry(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &BTreeMap::from([
+                ("id".to_string(), json!(sid)),
+                ("machineId".to_string(), json!("m_roost_conc")),
+                ("historyBackend".to_string(), json!("roost")),
+            ]),
+        )
+        .expect("init meta");
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "u-base".to_string(),
+                user_id: "user-1".to_string(),
+                author: None,
+                status: "processing".to_string(),
+                text: "start".to_string(),
+                items: None,
+                input_config: json!({ "prompt": "start" }),
+                timestamp: "2026-12-14T00:00:00Z".to_string(),
+            },
+            None,
+        )
+        .expect("seed user turn");
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid,
+            true,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "a-base".to_string(),
+                user_turn_id: "u-base".to_string(),
+                timestamp: "2026-12-14T00:00:01Z".to_string(),
+                started_at: 1_000,
+                model_info: None,
+            },
+            None,
+        )
+        .expect("seed assistant turn");
+
+        let text_writers = 4usize;
+        let chunks_per_writer = 8usize;
+        let tool_writers = 2usize;
+        let tools_per_writer = 4usize;
+        let total_threads = text_writers + tool_writers + 2;
+        let barrier = std::sync::Barrier::new(total_threads);
+
+        std::thread::scope(|s| {
+            for writer_idx in 0..text_writers {
+                let hub_ref = &hub;
+                let ws_ref = &ws;
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    for chunk_idx in 0..chunks_per_writer {
+                        mutate_loro_session_doc(
+                            hub_ref,
+                            ws_ref,
+                            sid,
+                            true,
+                            &LoroSessionDocMutation::AppendAssistantText {
+                                assistant_id: "a-base".to_string(),
+                                text: format!("|w{writer_idx}-c{chunk_idx}|"),
+                            },
+                            None,
+                        )
+                        .expect("concurrent append text must succeed");
+                    }
+                });
+            }
+
+            for writer_idx in 0..tool_writers {
+                let hub_ref = &hub;
+                let ws_ref = &ws;
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    for tool_idx in 0..tools_per_writer {
+                        mutate_loro_session_doc(
+                            hub_ref,
+                            ws_ref,
+                            sid,
+                            true,
+                            &LoroSessionDocMutation::UpsertAssistantToolCall {
+                                assistant_id: "a-base".to_string(),
+                                tool_call_id: format!("tc-{writer_idx}-{tool_idx}"),
+                                title: Some(format!("Tool {writer_idx}-{tool_idx}")),
+                                status: "completed".to_string(),
+                                kind: Some("read".to_string()),
+                                raw_input: None,
+                                raw_output: Some(json!({ "ok": true })),
+                                content: None,
+                                meta: None,
+                                locations: Vec::new(),
+                                tool_name: Some("Read".to_string()),
+                                permission_request: None,
+                                now_ms: 2_000 + tool_idx as u64,
+                            },
+                            None,
+                        )
+                        .expect("concurrent tool upsert must succeed");
+                    }
+                });
+            }
+
+            // Thread exercising queue.rs + write.rs lock boundaries (EnqueueMqMessage + PromoteFirstQueuedMessage).
+            {
+                let hub_ref = &hub;
+                let ws_ref = &ws;
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    mutate_loro_session_doc(
+                        hub_ref,
+                        ws_ref,
+                        sid,
+                        true,
+                        &LoroSessionDocMutation::EnqueueMqMessage {
+                            item: json!({
+                                "userTurnId": "u-queued-conc",
+                                "operationId": "queue:u-queued-conc",
+                                "task": "queued under contention",
+                                "userId": "user-1",
+                            }),
+                        },
+                        None,
+                    )
+                    .expect("enqueue mq under contention");
+                    let promoted = mutate_loro_session_doc(
+                        hub_ref,
+                        ws_ref,
+                        sid,
+                        true,
+                        &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                            new_turn_id: "fallback-conc".to_string(),
+                            timestamp: "2026-12-14T00:00:05Z".to_string(),
+                            now_ms: Some(5_000),
+                        },
+                        None,
+                    )
+                    .expect("promote queued message must not deadlock on session_doc_lock");
+                    assert_eq!(promoted.as_deref(), Some("u-queued-conc"));
+                });
+            }
+
+            // Thread exercising AppendUserTurn + direct roost_upsert_raw_entry concurrently.
+            {
+                let hub_ref = &hub;
+                let ws_ref = &ws;
+                let barrier_ref = &barrier;
+                s.spawn(move || {
+                    barrier_ref.wait();
+                    let status = mutate_loro_session_doc(
+                        hub_ref,
+                        ws_ref,
+                        sid,
+                        true,
+                        &LoroSessionDocMutation::AppendUserTurn {
+                            turn_id: "u-direct-conc".to_string(),
+                            user_id: "user-1".to_string(),
+                            author: None,
+                            status: "pending".to_string(),
+                            text: "direct user turn".to_string(),
+                            items: None,
+                            input_config: json!({ "prompt": "direct user turn" }),
+                            timestamp: "2026-12-14T00:00:06Z".to_string(),
+                        },
+                        None,
+                    )
+                    .expect("append user turn under contention");
+                    assert_eq!(status.as_deref(), Some("pending"));
+                    roost_upsert_raw_entry(
+                        hub_ref,
+                        ws_ref,
+                        sid,
+                        &json!({
+                            "id": "notice-conc-1",
+                            "role": "system",
+                            "timestamp": "2026-12-14T00:00:07Z",
+                            "items": [{ "type": "system_notice", "name": "info" }],
+                        }),
+                    )
+                    .expect("direct roost_upsert_raw_entry under contention");
+                });
+            }
+        });
+
+        let entries = roost_read_raw_entries(&hub, &ws, sid).expect("read final roost entries");
+        let assistant = entries
+            .iter()
+            .find(|e| e["id"] == "a-base")
+            .expect("assistant entry present");
+        let items = assistant["items"]
+            .as_array()
+            .expect("assistant items array");
+        let combined_text: String = items
+            .iter()
+            .filter(|it| it["type"] == "text")
+            .filter_map(|it| it["text"].as_str())
+            .collect();
+        for writer_idx in 0..text_writers {
+            for chunk_idx in 0..chunks_per_writer {
+                let marker = format!("|w{writer_idx}-c{chunk_idx}|");
+                assert!(
+                    combined_text.contains(&marker),
+                    "missing concurrent text increment {marker} in {combined_text:?}"
+                );
+            }
+        }
+        for writer_idx in 0..tool_writers {
+            for tool_idx in 0..tools_per_writer {
+                let tcid = format!("tc-{writer_idx}-{tool_idx}");
+                assert!(
+                    items
+                        .iter()
+                        .any(|it| it["type"] == "tool_call" && it["toolCallId"] == tcid),
+                    "missing concurrent tool call {tcid}"
+                );
+            }
+        }
+        assert!(
+            entries.iter().any(|e| e["id"] == "u-queued-conc"),
+            "promoted queued turn must be present in Roost history"
+        );
+        assert!(
+            entries.iter().any(|e| e["id"] == "u-direct-conc"),
+            "concurrently appended user turn must be present in Roost history"
+        );
+        assert!(
+            entries.iter().any(|e| e["id"] == "notice-conc-1"),
+            "direct roost_upsert_raw_entry notice must be present"
+        );
     }
 }

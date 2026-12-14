@@ -889,10 +889,12 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       return { status: res.status, json: res.json };
     };
 
-    const terminalSocketPath = path.join(
-      path.dirname(runInfo.controlSocketPath),
-      platform === 'cloud' ? 'lody-terminal.sock' : 'lody-oss-terminal.sock'
-    );
+    const terminalSocketPath =
+      runInfo.terminalSocketPath ??
+      path.join(
+        path.dirname(runInfo.controlSocketPath),
+        platform === 'cloud' ? 'lody-terminal.sock' : 'lody-oss-terminal.sock'
+      );
 
     const connectDataPlane = async () => {
       const dp = new DataPlaneTestClient(runInfo.dataPlaneSocketPath, runInfo.token);

@@ -243,6 +243,12 @@ impl HistoryPort for RoostHistoryStore {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Vec<HistoryTurnRecord>> {
+        if !workspace_id.0.trim().is_empty()
+            && workspace_id.0 != "*"
+            && !self.hub.has_namespace_loaded_or_on_disk(workspace_id)
+        {
+            return Ok(Vec::new());
+        }
         self.read_and_hydrate(workspace_id, session_id)
     }
 
@@ -253,19 +259,17 @@ impl HistoryPort for RoostHistoryStore {
         if let Some(ws) = self.session_workspaces.read().get(session_id).cloned() {
             return self.read_and_hydrate(&ws, session_id);
         }
-        let local_ws = WorkspaceId("local".to_string());
-        let local_turns = self.read_and_hydrate(&local_ws, session_id)?;
-        if !local_turns.is_empty() {
-            return Ok(local_turns);
-        }
-        for ns in self.hub.engine().loaded_namespaces() {
-            let ws = WorkspaceId(ns);
-            if ws == local_ws {
-                continue;
-            }
-            let turns = self.read_and_hydrate(&ws, session_id)?;
-            if !turns.is_empty() {
-                return Ok(turns);
+        for ws in self.hub.candidate_workspace_ids() {
+            match self.read_and_hydrate(&ws, session_id) {
+                Ok(turns) if !turns.is_empty() => {
+                    self.session_workspaces
+                        .write()
+                        .insert(session_id.clone(), ws);
+                    return Ok(turns);
+                }
+                Ok(_) => {}
+                Err(err) if err.kind == PortErrorKind::Forbidden => {}
+                Err(err) => return Err(err),
             }
         }
         Ok(Vec::new())
@@ -430,6 +434,99 @@ mod tests {
             vec![HistoryBlock::Text {
                 text: "retried ok".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn cold_reopen_read_turns_by_session_id_discovers_non_local_workspace_without_creating_local_db()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = MachineId("m_cold_hist".to_string());
+        let ws_active = WorkspaceId("ws_cold_active".to_string());
+        let ws_other = WorkspaceId("ws_cold_other".to_string());
+        let sid_active = SessionId("sess_cold_active".to_string());
+        let sid_other = SessionId("sess_cold_other".to_string());
+
+        {
+            let hub = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("open hub");
+            let store = RoostHistoryStore::new(Arc::clone(&hub));
+            store
+                .upsert_turn_record(
+                    &ws_active,
+                    &sid_active,
+                    &HistoryTurnRecord {
+                        turn_id: TurnId("t_active_1".to_string()),
+                        author_user_id: Some(UserId("u_1".to_string())),
+                        user_prompt: "hello active non-local".to_string(),
+                        assistant_blocks: vec![HistoryBlock::Text {
+                            text: "reply active".to_string(),
+                        }],
+                        outcome: Some(TurnTerminalOutcome::Finished),
+                    },
+                )
+                .expect("write active turn");
+            store
+                .upsert_turn_record(
+                    &ws_other,
+                    &sid_other,
+                    &HistoryTurnRecord {
+                        turn_id: TurnId("t_other_1".to_string()),
+                        author_user_id: Some(UserId("u_1".to_string())),
+                        user_prompt: "hello other non-local".to_string(),
+                        assistant_blocks: vec![HistoryBlock::Text {
+                            text: "reply other".to_string(),
+                        }],
+                        outcome: Some(TurnTerminalOutcome::Finished),
+                    },
+                )
+                .expect("write other turn");
+        }
+
+        std::fs::write(
+            dir.path().join("workspace-catalog.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "activeWorkspaceId": ws_active.0,
+                "workspaces": [
+                    { "workspaceId": ws_active.0, "state": "active" },
+                    { "workspaceId": ws_other.0, "state": "active" }
+                ]
+            }))
+            .expect("serialize catalog"),
+        )
+        .expect("write catalog");
+
+        let hub2 = LoroEngineHub::open_dir(dir.path(), mid.clone()).expect("reopen hub");
+        let store2 = RoostHistoryStore::new(Arc::clone(&hub2));
+        assert!(hub2.engine().loaded_namespaces().is_empty());
+
+        let active_turns = store2
+            .read_turns_by_session_id(&sid_active)
+            .expect("read active session turns on cold start");
+        assert_eq!(active_turns.len(), 1);
+        assert_eq!(active_turns[0].user_prompt, "hello active non-local");
+        assert!(
+            !hub2.engine().loaded_namespaces().contains(&ws_other.0),
+            "catalog activeWorkspaceId hit should not open unrelated workspace DB"
+        );
+
+        std::fs::remove_file(dir.path().join("workspace-catalog.json")).expect("remove catalog");
+        let hub3 = LoroEngineHub::open_dir(dir.path(), mid).expect("reopen without catalog");
+        let store3 = RoostHistoryStore::new(Arc::clone(&hub3));
+        let other_turns = store3
+            .read_turns_by_session_id(&sid_other)
+            .expect("read other session turns from disk namespaces");
+        assert_eq!(other_turns.len(), 1);
+        assert_eq!(other_turns[0].user_prompt, "hello other non-local");
+
+        let ns_dir = dir.path().join("loro").join("namespaces");
+        assert!(
+            !ns_dir.join("ns_6c6f63616c.sqlite3").exists(),
+            "read_turns_by_session_id must not create local namespace DB when absent"
+        );
+        assert!(
+            !ns_dir.join("ns_2a.sqlite3").exists(),
+            "read_turns_by_session_id must not create wildcard namespace DB"
         );
     }
 }

@@ -800,6 +800,43 @@ async fn advance_virtual(dur: Duration) {
     tokio::time::resume();
 }
 
+async fn wait_watch_advancing_virtual(
+    rx: &mut tokio::sync::watch::Receiver<u32>,
+    min: u32,
+    step: Duration,
+    max_secs: u64,
+) {
+    if *rx.borrow() >= min {
+        return;
+    }
+    let mut guard = WallGuard::new(max_secs);
+    while *rx.borrow() < min && !guard.is_timed_out() {
+        if *rx.borrow_and_update() >= min {
+            break;
+        }
+        advance_virtual(step).await;
+        tokio::select! {
+            biased;
+            res = rx.changed() => {
+                if res.is_err() || *rx.borrow_and_update() >= min {
+                    break;
+                }
+            }
+            res = guard.timeout_rx.changed() => {
+                if res.is_err() || guard.is_timed_out() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+        }
+    }
+    assert!(
+        *rx.borrow() >= min,
+        "timed out waiting for watch >= {min} while advancing virtual time, current={}",
+        *rx.borrow()
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_on_second_401() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1816,18 +1853,19 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
     sync_port.fail_doc_imports_left.store(1, Ordering::SeqCst);
     state.meta_sse_send_data_once.store(true, Ordering::SeqCst);
     wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
-    advance_virtual(Duration::from_millis(2_050)).await;
-    wait_watch_at_least(&mut meta_import_failed_rx, 1, 30).await;
+    wait_watch_advancing_virtual(
+        &mut meta_import_failed_rx,
+        1,
+        Duration::from_millis(2_050),
+        30,
+    )
+    .await;
 
     wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
-    tokio::task::yield_now().await;
-    advance_virtual(Duration::from_millis(4_050)).await;
-    wait_watch_at_least(&mut meta_import_ok_rx, 1, 30).await;
+    wait_watch_advancing_virtual(&mut meta_import_ok_rx, 1, Duration::from_millis(4_050), 30).await;
 
     wait_http_idle(&state.in_flight_http, &mut http_idle_rx, 30).await;
-    tokio::task::yield_now().await;
-    advance_virtual(Duration::from_millis(4_050)).await;
-    wait_watch_at_least(&mut sse_offset_10_rx, 1, 30).await;
+    wait_watch_advancing_virtual(&mut sse_offset_10_rx, 1, Duration::from_millis(4_050), 30).await;
     let offsets = state.meta_sse_offsets.lock().clone();
     let offset_1_count = offsets
         .iter()
@@ -4068,6 +4106,12 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
         fn exit(&self, _span: &lody_telemetry::tracing::span::Id) {}
     }
 
+    // Keep >= 2 live dispatchers registered while this thread-local subscriber is
+    // active so `tracing-core`'s `has_just_one` fast path cannot let a concurrent
+    // test thread (with `NoSubscriber`) register a callsite as `Interest::never()`.
+    let _keep_multi_dispatch = lody_telemetry::tracing::Dispatch::new(
+        lody_telemetry::tracing::subscriber::NoSubscriber::new(),
+    );
     let (ws_a_stopped_tx, mut ws_a_stopped_rx) = tokio::sync::watch::channel(0u32);
     let (bootstrapped_tx, mut bootstrapped_rx) = tokio::sync::watch::channel(0u32);
     let (catalog_refused_tx, mut catalog_refused_rx) = tokio::sync::watch::channel(0u32);
