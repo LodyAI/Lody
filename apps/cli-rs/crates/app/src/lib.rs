@@ -94,7 +94,7 @@ pub use mcp_session_read::{
     McpSessionReadOutcome, McpSessionStatusItem, McpSessionStatusesPayload, McpStructuredError,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1179,6 +1179,23 @@ pub struct RemoteE2eeRpcEnvelope {
     pub e2ee_intent: Option<String>,
 }
 
+/// Host-local E2EE control-plane port injected into [`DaemonRuntime`].
+pub trait LocalE2eeControlPort: Send + Sync {
+    /// Prepare or activate a machine identity through the authenticated local control socket.
+    fn handle_local_e2ee_pairing(&self, payload: Value) -> PortResult<Value>;
+
+    /// Archive the explicitly selected machine identity after checking account and workspace binding.
+    fn handle_local_e2ee_reset_identity(&self, payload: Value) -> PortResult<Value>;
+
+    /// Claim a signed desktop offer and install the workspace key.
+    fn pair_remote_machine_offer(&self, offer_token: &str, json_output: bool) -> PortResult<Value>;
+
+    /// Summarizes local E2EE custody and workspace state for diagnostics.
+    fn e2ee_doctor_summary(&self) -> Value {
+        json!({ "enabled": false, "workspaces": [] })
+    }
+}
+
 pub trait ApplicationService: Send + Sync {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse>;
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse>;
@@ -1375,6 +1392,11 @@ pub trait ApplicationService: Send + Sync {
             ErrorCode::CapabilityUnavailable,
             "e2ee_pairing_unavailable",
         ))
+    }
+
+    /// Summarizes local E2EE custody and workspace state for `lody doctor`.
+    fn e2ee_doctor_summary(&self) -> Value {
+        json!({ "enabled": false, "workspaces": [] })
     }
 
     fn execute_remote_e2ee_rpc(&self, _request: RemoteE2eeRpcEnvelope) -> PortResult<Value> {

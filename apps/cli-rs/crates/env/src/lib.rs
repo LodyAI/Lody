@@ -55,6 +55,8 @@ pub mod keys {
     pub const LODY_APP_SERVER_RUNNER_TOKEN: &str = "LODY_APP_SERVER_RUNNER_TOKEN";
     pub const LODY_APP_SERVER_SOCKET: &str = "LODY_APP_SERVER_SOCKET";
     pub const LODY_TEST_PERMISSION_TIMEOUT_MS: &str = "LODY_TEST_PERMISSION_TIMEOUT_MS";
+    pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
+    pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
 }
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
@@ -77,6 +79,20 @@ pub const CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST: [&str; 14] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
 ];
+
+pub const CHILD_E2EE_ENV_PREFIX: &str = "LODY_E2EE_";
+pub const CHILD_E2EE_ENV_BLOCKLIST: [&str; 2] =
+    [keys::LODY_E2EE_DEV_CUSTODY, keys::LODY_E2EE_OFFER];
+
+pub fn is_blocked_child_env_key(key: &str) -> bool {
+    CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST.contains(&key)
+        || CHILD_E2EE_ENV_BLOCKLIST.contains(&key)
+        || key.to_ascii_uppercase().starts_with(CHILD_E2EE_ENV_PREFIX)
+}
+
+pub fn strip_blocked_child_env(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| !is_blocked_child_env_key(key));
+}
 
 pub fn merge_loopback_no_proxy(upper: Option<&str>, lower: Option<&str>) -> String {
     let mut entries: Vec<String> = Vec::new();
@@ -185,7 +201,7 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HostEnv {
     pub platform: InstallationPlatform,
     pub home_dir: Option<PathBuf>,
@@ -207,13 +223,61 @@ pub struct HostEnv {
     pub loro_streams_ws_enabled: bool,
     pub https_proxy: Option<String>,
     pub no_proxy: Vec<String>,
+    pub e2ee_dev_custody: bool,
+    pub e2ee_offer_env: Option<String>,
     inherited_env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for HostEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_inherited: BTreeMap<&str, &str> = self
+            .inherited_env
+            .iter()
+            .map(|(k, v)| {
+                let display = if is_blocked_child_env_key(k) {
+                    "[REDACTED]"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), display)
+            })
+            .collect();
+        f.debug_struct("HostEnv")
+            .field("platform", &self.platform)
+            .field("home_dir", &self.home_dir)
+            .field("data_dir", &self.data_dir)
+            .field("is_default_data_dir", &self.is_default_data_dir)
+            .field("state_anchor_dir", &self.state_anchor_dir)
+            .field("user_identity", &self.user_identity)
+            .field("locks_dir_override", &self.locks_dir_override)
+            .field("runtime_base_url_override", &self.runtime_base_url_override)
+            .field("log_level", &self.log_level)
+            .field("log_trace", &self.log_trace)
+            .field("trace_events_path", &self.trace_events_path)
+            .field("mcp_http_disabled", &self.mcp_http_disabled)
+            .field("max_concurrent_acp_starts", &self.max_concurrent_acp_starts)
+            .field("electron_run_as_node", &self.electron_run_as_node)
+            .field("auth_url", &self.auth_url)
+            .field("auth_site_url", &self.auth_site_url)
+            .field("server_url", &self.server_url)
+            .field("loro_streams_ws_enabled", &self.loro_streams_ws_enabled)
+            .field("https_proxy", &self.https_proxy)
+            .field("no_proxy", &self.no_proxy)
+            .field("e2ee_dev_custody", &self.e2ee_dev_custody)
+            .field(
+                "e2ee_offer_env",
+                &self.e2ee_offer_env.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("inherited_env", &redacted_inherited)
+            .finish()
+    }
 }
 
 impl HostEnv {
     pub fn from_process() -> Result<Self, String> {
-        let inherited: BTreeMap<String, String> = std::env::vars().collect();
+        let mut inherited: BTreeMap<String, String> = std::env::vars().collect();
         let mut env = Self::from_lookup(|key| inherited.get(key).cloned())?;
+        inherited.retain(|key, _| !key.to_ascii_uppercase().starts_with(CHILD_E2EE_ENV_PREFIX));
         env.inherited_env = inherited;
         Ok(env)
     }
@@ -286,6 +350,9 @@ impl HostEnv {
         let loro_streams_ws_enabled = trimmed(keys::LODY_LORO_STREAMS_WS_ENABLED)
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
+        let e2ee_dev_custody = trimmed(keys::LODY_E2EE_DEV_CUSTODY)
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true"));
+        let e2ee_offer_env = trimmed(keys::LODY_E2EE_OFFER);
 
         let https_proxy = trimmed(keys::HTTPS_PROXY)
             .or_else(|| trimmed(keys::HTTPS_PROXY_LOWER))
@@ -350,6 +417,8 @@ impl HostEnv {
             loro_streams_ws_enabled,
             https_proxy,
             no_proxy,
+            e2ee_dev_custody,
+            e2ee_offer_env,
             inherited_env,
         })
     }
@@ -400,9 +469,7 @@ impl HostEnv {
         current_exe: Option<&Path>,
     ) -> BTreeMap<String, String> {
         let mut env = self.inherited_env.clone();
-        for blocked in CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST {
-            env.remove(blocked);
-        }
+        strip_blocked_child_env(&mut env);
         if let (Some(exe), Some(flag)) = (current_exe, &self.electron_run_as_node)
             && paths_match_executable(command, exe)
         {
@@ -414,18 +481,14 @@ impl HostEnv {
 
     pub fn automation_command_env(&self) -> BTreeMap<String, String> {
         let mut env = self.inherited_env.clone();
-        for blocked in CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST {
-            env.remove(blocked);
-        }
+        strip_blocked_child_env(&mut env);
         apply_loopback_no_proxy(&mut env);
         env
     }
 
     pub fn sanitized_terminal_env(&self, session_id: &str) -> BTreeMap<String, String> {
         let mut env = self.inherited_env.clone();
-        for blocked in CHILD_CREDENTIAL_AND_BOOTSTRAP_BLOCKLIST {
-            env.remove(blocked);
-        }
+        strip_blocked_child_env(&mut env);
         apply_loopback_no_proxy(&mut env);
         env.insert(keys::TERM.to_string(), "xterm-256color".to_string());
         let colorterm = env
@@ -695,5 +758,82 @@ mod tests {
             parsed.socket_path_override,
             Some(PathBuf::from("/tmp/custom-control.sock"))
         );
+    }
+
+    #[test]
+    fn e2ee_env_parsing_redacts_debug_and_strips_child_process_environments() {
+        let raw_offer = "offer-secret-token-xyz-123";
+        let mut raw = BTreeMap::new();
+        raw.insert(keys::HOME.to_string(), "/Users/alice".to_string());
+        raw.insert(keys::LODY_E2EE_DEV_CUSTODY.to_string(), "1".to_string());
+        raw.insert(
+            keys::LODY_E2EE_OFFER.to_string(),
+            format!("  {raw_offer}  "),
+        );
+
+        let mut host_env = HostEnv::from_lookup(|k| raw.get(k).cloned()).unwrap();
+        assert!(host_env.e2ee_dev_custody);
+        assert_eq!(host_env.e2ee_offer_env.as_deref(), Some(raw_offer));
+
+        // Seed inherited_env as HostEnv::from_process() would when LODY_E2EE_* is present.
+        host_env
+            .inherited_env
+            .insert(keys::LODY_E2EE_DEV_CUSTODY.to_string(), "1".to_string());
+        host_env
+            .inherited_env
+            .insert(keys::LODY_E2EE_OFFER.to_string(), raw_offer.to_string());
+        host_env.inherited_env.insert(
+            "LODY_E2EE_CUSTOM_CREDENTIAL".to_string(),
+            "custom-secret".to_string(),
+        );
+        host_env.inherited_env.insert(
+            "lody_e2ee_lowercase_token".to_string(),
+            "lower-secret".to_string(),
+        );
+
+        let debug_output = format!("{host_env:?}");
+        assert!(!debug_output.contains(raw_offer));
+        assert!(!debug_output.contains("custom-secret"));
+        assert!(!debug_output.contains("lower-secret"));
+        assert!(debug_output.contains("[REDACTED]"));
+
+        for child_env in [
+            host_env.agent_spawn_env(Path::new("/usr/local/bin/claude"), None),
+            host_env.automation_command_env(),
+            host_env.sanitized_terminal_env("sess-e2ee"),
+            host_env.mcp_stdio_spawn_env(
+                Path::new("/Users/alice/.lody-oss"),
+                "sess-e2ee",
+                "ws-1",
+                "m-1",
+                Path::new("/Users/alice/repo"),
+                None,
+            ),
+        ] {
+            assert!(!child_env.contains_key(keys::LODY_E2EE_DEV_CUSTODY));
+            assert!(!child_env.contains_key(keys::LODY_E2EE_OFFER));
+            assert!(!child_env.contains_key("LODY_E2EE_CUSTOM_CREDENTIAL"));
+            assert!(!child_env.contains_key("lody_e2ee_lowercase_token"));
+        }
+
+        // Only exact "1" or "true" (after trimming) enables e2ee_dev_custody.
+        for (raw_val, expected) in [
+            ("1", true),
+            ("true", true),
+            (" true ", true),
+            ("TRUE", false),
+            ("yes", false),
+            ("0", false),
+            ("false", false),
+            ("", false),
+        ] {
+            let vars = BTreeMap::from([(keys::LODY_E2EE_DEV_CUSTODY.to_string(), raw_val.into())]);
+            let parsed = HostEnv::from_lookup(|k| vars.get(k).cloned()).unwrap();
+            assert_eq!(parsed.e2ee_dev_custody, expected, "raw_val={raw_val:?}");
+        }
+
+        let unset = HostEnv::from_lookup(|_| None).unwrap();
+        assert!(!unset.e2ee_dev_custody);
+        assert_eq!(unset.e2ee_offer_env, None);
     }
 }
