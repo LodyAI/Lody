@@ -5,6 +5,7 @@ mod acp_ipc;
 mod attachments_ipc;
 mod code_collab_ipc;
 mod controls_ipc;
+mod daemon_lifecycle;
 pub mod data_plane;
 pub mod error_map;
 mod history_ipc;
@@ -24,6 +25,7 @@ mod preview_ipc;
 mod project_ipc;
 pub mod runner;
 mod session_call_tool;
+mod socket_paths;
 mod startup_workspaces;
 pub mod terminal;
 
@@ -40,9 +42,10 @@ pub use host::{
     dispatch_machine_rpc_value, prepare_daemon_host_context,
 };
 pub use ipc::{
-    DaemonRunMetadata, format_history_json, probe_live_daemon, query_live_daemon_machine_id,
-    send_unix_http, send_unix_http_with_headers, serve_local_daemon,
-    serve_local_daemon_with_data_plane, serve_local_daemon_with_remote_sync,
+    DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, LocalDaemonOptions, format_history_json,
+    probe_live_daemon, query_live_daemon_machine_id, send_unix_http, send_unix_http_with_headers,
+    serve_local_daemon, serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
+    serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
@@ -69,7 +72,10 @@ pub use session_call_tool::{
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-pub use terminal::{resolve_terminal_socket_path, start_local_terminal_server};
+pub use terminal::{
+    resolve_terminal_socket_path, resolve_terminal_socket_path_with_roots,
+    start_local_terminal_server,
+};
 
 #[derive(Debug, Parser)]
 #[command(name = "lody", disable_version_flag = true)]
@@ -87,6 +93,9 @@ enum CliCommand {
     Start {
         #[arg(long)]
         debug: bool,
+        /// Trigger graceful daemon shutdown when stdin reaches EOF (managed supervisor mode only).
+        #[arg(long = "exit-on-stdin-eof")]
+        exit_on_stdin_eof: bool,
     },
     McpStdio,
     Login {
@@ -123,9 +132,15 @@ enum DaemonSubcommand {
         #[arg(long = "skip-auth-check")]
         skip_auth_check: bool,
     },
-    Run,
+    Run {
+        #[arg(long = "exit-on-stdin-eof")]
+        exit_on_stdin_eof: bool,
+    },
     #[command(name = "start-foreground")]
-    StartForeground,
+    StartForeground {
+        #[arg(long = "exit-on-stdin-eof")]
+        exit_on_stdin_eof: bool,
+    },
     Runner,
     Stop,
     Status,
@@ -189,7 +204,7 @@ enum SessionSubcommand {
 pub enum DispatchPlan {
     PrintVersion,
     StartDaemonBackground,
-    RunDaemonForeground,
+    RunDaemonForeground { exit_on_stdin_eof: bool },
     RunDaemonRunner,
     StopDaemon,
     Login { server: String, json: bool },
@@ -247,16 +262,19 @@ pub fn parse_cli_args(args: &[String]) -> PortResult<DispatchPlan> {
 
     match parsed.command {
         None | Some(CliCommand::Status) => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
-        Some(CliCommand::Start { .. }) => Ok(DispatchPlan::RunDaemonForeground),
+        Some(CliCommand::Start {
+            exit_on_stdin_eof, ..
+        }) => Ok(DispatchPlan::RunDaemonForeground { exit_on_stdin_eof }),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
         Some(CliCommand::McpStdio) => Ok(DispatchPlan::OneShot(OneShotAction::McpStdio)),
         Some(CliCommand::Login { server, json }) => Ok(DispatchPlan::Login { server, json }),
         Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
         Some(CliCommand::Daemon { action }) => match action {
             Some(DaemonSubcommand::Start { .. }) => Ok(DispatchPlan::StartDaemonBackground),
-            Some(DaemonSubcommand::Run | DaemonSubcommand::StartForeground) => {
-                Ok(DispatchPlan::RunDaemonForeground)
-            }
+            Some(
+                DaemonSubcommand::Run { exit_on_stdin_eof }
+                | DaemonSubcommand::StartForeground { exit_on_stdin_eof },
+            ) => Ok(DispatchPlan::RunDaemonForeground { exit_on_stdin_eof }),
             Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),
             Some(DaemonSubcommand::Status) | None => {
