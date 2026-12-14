@@ -91,6 +91,49 @@ pub trait WorkspaceTokenRefresher: Send + Sync {
     async fn fetch_workspace_token(&self, workspace_id: &str) -> PortResult<LoroStreamsAuthToken>;
 }
 
+/// Explicitly separates plaintext (`lody` bucket) and E2EE (`lody-ec` bucket) workspace streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceStreamMode {
+    Plaintext,
+    Encrypted,
+}
+
+impl WorkspaceStreamMode {
+    #[must_use]
+    pub const fn bucket_id(self) -> &'static str {
+        match self {
+            Self::Plaintext => crate::loro_streams::LORO_STREAMS_BUCKET_ID,
+            Self::Encrypted => crate::loro_streams::LORO_STREAMS_E2EE_BUCKET_ID,
+        }
+    }
+}
+
+/// Coordinates E2EE bucket routing, `e2eeContent:contentStreamsToken` minting, and mount-state pull/write gating
+/// for [`crate::cloud_bridge::CloudSyncBridge`] and [`crate::roost_transport::RoostTransportCoordinator`].
+#[async_trait::async_trait]
+pub trait E2eeWorkspaceAccessProvider: Send + Sync {
+    fn workspace_stream_mode(&self, workspace_id: &str) -> WorkspaceStreamMode;
+
+    /// Returns `Ok(true)` only when remote stream pulls are allowed under the current mount state.
+    /// Returns `Ok(false)` (or a fail-closed error) for `receiving_held`, `upgrade_required`,
+    /// `downgrade_blocked`, `revoked_wiping`, `Removed`, or `LocalDataIncompatible`.
+    fn allows_remote_pulls(&self, workspace_id: &str) -> PortResult<bool>;
+
+    /// Returns `Ok(true)` only when outbound sealed writes are allowed (`Unlocked` with `!sealing_held`).
+    fn allows_remote_writes(&self, workspace_id: &str) -> PortResult<bool>;
+
+    /// Mints an E2EE `lody-ec` streams token via `e2eeContent:contentStreamsToken`.
+    async fn fetch_e2ee_content_streams_token(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<LoroStreamsAuthToken>;
+
+    /// Optional reactive watch notified whenever any workspace's mount state or pull gate changes.
+    fn subscribe_state_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+}
+
 /// Single-flight authentication cell shared across all streams for one workspace.
 pub struct AuthCell {
     workspace_id: String,

@@ -1,18 +1,18 @@
 mod agent_rpc;
 mod auth_reload;
+mod e2ee_routing;
 mod provider;
 mod remote_dispatch;
 mod schedule_sync;
 mod sync_bridge;
 use crate::cloud_link::{
-    SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink, WorkspaceTokenRefresher,
+    E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink,
+    WorkspaceStreamMode, WorkspaceTokenRefresher,
 };
 use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::LoroStreamsAuthToken;
 use crate::loro_streams::{
-    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, machine_flock_stream_url,
-    meta_stream_url, presence_stream_url, schedule_doc_stream_url, schedule_registry_stream_url,
-    session_doc_stream_url,
+    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, presence_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::{CatalogRefreshStep, CloudSessionRuntime};
@@ -24,7 +24,7 @@ use lody_ports::{
     RemoteCatalogBootstrap, RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -144,6 +144,7 @@ struct CloudCoordinator {
     presence_instance_id: String,
     root_cancel: CancellationToken,
     auth_revoked: Arc<AtomicBool>,
+    e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
     cloud_user_id: Mutex<String>,
     workspace_links: Mutex<BTreeMap<String, Arc<WorkspaceCloudLink>>>,
     sync_machines: Mutex<BTreeMap<String, CloudSyncMachine>>,
@@ -934,18 +935,28 @@ impl CloudCoordinator {
                 match room {
                     DataPlaneRoom::Doc { doc_id } => {
                         let url = if let Some(sid) = doc_id.strip_prefix("session-") {
-                            session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid)
+                            self.session_doc_url_for_workspace(
+                                &snap.gateway_base_url,
+                                workspace_id,
+                                sid,
+                            )
                         } else {
                             let sched_id = doc_id.strip_prefix("schedule-")?;
-                            schedule_doc_stream_url(&snap.gateway_base_url, workspace_id, sched_id)
+                            self.schedule_doc_url_for_workspace(
+                                &snap.gateway_base_url,
+                                workspace_id,
+                                sched_id,
+                            )
                         };
                         self.register_room_entry(workspace_id, room.clone(), url, false, false)
                     }
                     DataPlaneRoom::FlockDoc { flock_doc_id }
                         if flock_doc_id == &format!("{workspace_id}:sr") =>
                     {
-                        let url =
-                            schedule_registry_stream_url(&snap.gateway_base_url, workspace_id);
+                        let url = self.schedule_registry_url_for_workspace(
+                            &snap.gateway_base_url,
+                            workspace_id,
+                        );
                         self.register_room_entry(workspace_id, room.clone(), url, true, false)
                     }
                     _ => return None,
@@ -1027,6 +1038,7 @@ impl CloudCoordinator {
         entry: &RoomSyncEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<String> {
+        self.check_remote_pulls_allowed(workspace_id)?;
         let _guard = entry.lock.lock().await;
         let mut snap = link.auth.current_or_proactive_refresh(self).await?;
         let mut boot_opt = None;
@@ -1189,6 +1201,14 @@ impl CloudCoordinator {
                 {
                     return;
                 }
+                if let Err(err) = coord.check_remote_pulls_allowed(&ws) {
+                    lody_telemetry::tracing::info!(
+                        workspace_id = %ws,
+                        error = %err,
+                        "stopping remote crdt sse pulls due to e2ee mount safety state"
+                    );
+                    return;
+                }
                 let snap = match link.auth.current_or_proactive_refresh(coord.as_ref()).await {
                     Ok(s) => s,
                     Err(err) if err.disposition.is_auth_revoked() => {
@@ -1237,12 +1257,17 @@ impl CloudCoordinator {
                 let import_failed_cb = Arc::clone(&import_failed);
                 let caught_up_cb = Arc::clone(&caught_up);
 
-                let res = coord
-                    .streams
-                    .open_crdt_sse_once(
+                let sse_cancel = stream_cancel.child_token();
+                let mut state_watch = coord
+                    .e2ee_provider
+                    .read()
+                    .as_ref()
+                    .and_then(|provider| provider.subscribe_state_changes());
+                let res = {
+                    let sse_fut = coord.streams.open_crdt_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
-                        &stream_cancel,
+                        &sse_cancel,
                         move || {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
@@ -1308,8 +1333,32 @@ impl CloudCoordinator {
                                 Ok(())
                             }
                         },
-                    )
-                    .await;
+                    );
+                    tokio::pin!(sse_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut sse_fut => break res,
+                            _ = link.cancel.cancelled() => {
+                                sse_cancel.cancel();
+                            }
+                            changed = async {
+                                match state_watch.as_mut() {
+                                    Some(rx) => rx.changed().await.is_ok(),
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                if !changed {
+                                    state_watch = None;
+                                } else if coord.check_remote_pulls_allowed(&ws).is_err() {
+                                    sse_cancel.cancel();
+                                }
+                            }
+                        }
+                    }
+                };
+                if coord.check_remote_pulls_allowed(&ws).is_err() {
+                    return;
+                }
                 offset = next_offset_holder.lock().clone();
                 if stream_cancel.is_cancelled()
                     || link.cancel.is_cancelled()
@@ -1747,7 +1796,7 @@ impl CloudCoordinator {
         let room = DataPlaneRoom::Doc {
             doc_id: format!("session-{session_id}"),
         };
-        let url = session_doc_stream_url(gateway_base_url, &ws_owned, &session_id);
+        let url = self.session_doc_url_for_workspace(gateway_base_url, &ws_owned, &session_id);
         let entry = self.register_room_entry(&ws_owned, room.clone(), url, false, false);
 
         // Spawn bounded transient lease reaper so temporary observers clean up deterministically.
@@ -2238,6 +2287,7 @@ impl CloudCoordinator {
         self: &Arc<Self>,
         workspace_id: &str,
     ) -> PortResult<bool> {
+        self.check_remote_pulls_allowed(workspace_id)?;
         let (link, gateway_base_url) = match self.workspace_link_for(workspace_id) {
             Some(existing) => {
                 let snap = existing
@@ -2315,7 +2365,7 @@ impl CloudCoordinator {
             return Ok(false);
         }
 
-        let meta_url = meta_stream_url(&gateway_base_url, workspace_id);
+        let meta_url = self.meta_url_for_workspace(&gateway_base_url, workspace_id);
         let meta_entry =
             self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true, false);
         let meta_offset = match self
@@ -2377,8 +2427,11 @@ impl CloudCoordinator {
         let mf_room = DataPlaneRoom::FlockDoc {
             flock_doc_id: format!("{workspace_id}:mf:{}", self.ctx.machine_id),
         };
-        let mf_url =
-            machine_flock_stream_url(&gateway_base_url, workspace_id, &self.ctx.machine_id);
+        let mf_url = self.machine_flock_url_for_workspace(
+            &gateway_base_url,
+            workspace_id,
+            &self.ctx.machine_id,
+        );
         let mf_entry = self.register_room_entry(workspace_id, mf_room.clone(), mf_url, true, false);
         let mf_offset = match self
             .bootstrap_room_from_remote(workspace_id, &mf_room, &mf_entry, &link)
@@ -2459,9 +2512,11 @@ impl CloudCoordinator {
             Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
         self.monitor
             .spawn_workspace_sse(Arc::clone(&link), refresher);
-        self.post_machine_presence(&link).await;
-        self.spawn_presence_tasks(Arc::clone(&link));
-        self.spawn_agent_rpc(Arc::clone(&link));
+        if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
+            self.post_machine_presence(&link).await;
+            self.spawn_presence_tasks(Arc::clone(&link));
+            self.spawn_agent_rpc(Arc::clone(&link));
+        }
         self.ensure_machine_sessions_synced(workspace_id).await;
         self.roost.flush_offline_workspace(Arc::clone(&link));
         let queued_offline = self.take_offline_rooms(workspace_id);
@@ -2646,6 +2701,9 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
+        if self.coordinator.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted {
+            return;
+        }
         {
             let mut active = self.coordinator.active_session_presence.lock();
             let key = (workspace_id.to_string(), session_id.to_string());
@@ -2850,7 +2908,11 @@ impl DataPlanePushSink for CloudSyncHandle {
             let coord = Arc::clone(&self.coordinator);
             let ws_owned = workspace_id.to_string();
             let room_owned = room.clone();
-            let url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, sid);
+            let url = self.coordinator.session_doc_url_for_workspace(
+                &snap.gateway_base_url,
+                workspace_id,
+                sid,
+            );
             let entry =
                 self.coordinator
                     .register_room_entry(workspace_id, room.clone(), url, false, false);

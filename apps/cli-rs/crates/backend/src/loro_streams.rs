@@ -26,7 +26,7 @@ pub const MIN_SSE_IDLE_TIMEOUT_MS: u64 = 45_000;
 /// Default deadline for receiving initial SSE HTTP response headers (`20s`).
 pub const DEFAULT_SSE_HEADER_TIMEOUT_MS: u64 = 20_000;
 
-fn is_valid_loro_streams_resource_id(id: &str) -> bool {
+pub(crate) fn is_valid_loro_streams_resource_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_LORO_STREAMS_RESOURCE_ID_BYTES
         && !id.contains('/')
@@ -34,7 +34,7 @@ fn is_valid_loro_streams_resource_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
-fn is_valid_loro_streams_space_id(id: &str) -> bool {
+pub(crate) fn is_valid_loro_streams_space_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
         return false;
@@ -143,6 +143,14 @@ pub fn session_history_stream_url(
     durable_stream_url_in_bucket(gateway_base_url, bucket_id, &stream_id)
 }
 
+pub fn meta_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+) -> PortResult<String> {
+    durable_stream_url_in_bucket(gateway_base_url, bucket_id, &format!("{workspace_id}:meta"))
+}
+
 pub fn meta_stream_url(gateway_base_url: &str, workspace_id: &str) -> String {
     durable_stream_url(gateway_base_url, &format!("{workspace_id}:meta"))
 }
@@ -161,12 +169,38 @@ pub fn machine_monitor_stream_url(gateway_base_url: &str, workspace_id: &str) ->
     )
 }
 
+pub fn machine_flock_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+    machine_id: &str,
+) -> PortResult<String> {
+    durable_stream_url_in_bucket(
+        gateway_base_url,
+        bucket_id,
+        &format!("{workspace_id}:mf:{machine_id}"),
+    )
+}
+
 pub fn machine_flock_stream_url(
     gateway_base_url: &str,
     workspace_id: &str,
     machine_id: &str,
 ) -> String {
     durable_stream_url(gateway_base_url, &format!("{workspace_id}:mf:{machine_id}"))
+}
+
+pub fn session_doc_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+) -> PortResult<String> {
+    durable_stream_url_in_bucket(
+        gateway_base_url,
+        bucket_id,
+        &format!("{workspace_id}:s:{session_id}"),
+    )
 }
 
 pub fn session_doc_stream_url(
@@ -177,8 +211,29 @@ pub fn session_doc_stream_url(
     durable_stream_url(gateway_base_url, &format!("{workspace_id}:s:{session_id}"))
 }
 
+pub fn schedule_registry_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+) -> PortResult<String> {
+    durable_stream_url_in_bucket(gateway_base_url, bucket_id, &format!("{workspace_id}:sr"))
+}
+
 pub fn schedule_registry_stream_url(gateway_base_url: &str, workspace_id: &str) -> String {
     durable_stream_url(gateway_base_url, &format!("{workspace_id}:sr"))
+}
+
+pub fn schedule_doc_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+    schedule_id: &str,
+) -> PortResult<String> {
+    durable_stream_url_in_bucket(
+        gateway_base_url,
+        bucket_id,
+        &format!("{workspace_id}:schedule:{schedule_id}"),
+    )
 }
 
 pub fn schedule_doc_stream_url(
@@ -339,6 +394,81 @@ fn decompress_snapshot_if_zstd(bytes: &[u8]) -> PortResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Extracts an authenticated gateway server timestamp (epoch milliseconds) from HTTP response headers
+/// (`Stream-Server-Time-Ms`, `X-Lody-Server-Time-Ms`, or RFC 7231 IMF-fixdate `Date`).
+pub fn parse_http_server_time_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    for name in ["Stream-Server-Time-Ms", "X-Lody-Server-Time-Ms"] {
+        if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok())
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms > 0
+        {
+            return Some(ms);
+        }
+    }
+    let date_raw = headers
+        .get(reqwest::header::DATE)
+        .and_then(|v| v.to_str().ok())?;
+    parse_imf_fixdate_epoch_ms(date_raw)
+}
+
+fn parse_imf_fixdate_epoch_ms(raw: &str) -> Option<u64> {
+    // Expected format: "Wed, 21 Oct 2015 07:28:00 GMT"
+    let trimmed = raw.trim();
+    let (_, rest) = trimmed.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time_str = parts.next()?;
+    let tz = parts.next()?;
+    if !matches!(tz, "GMT" | "UTC") || parts.next().is_some() {
+        return None;
+    }
+    let mut t = time_str.split(':');
+    let hour: u64 = t.next()?.parse().ok()?;
+    let min: u64 = t.next()?.parse().ok()?;
+    let sec: u64 = t.next()?.parse().ok()?;
+    if t.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(1970..=9999).contains(&year)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
+        return None;
+    }
+    // Howard Hinnant's civil-from-days inverse (epoch = 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let total_secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + min * 60 + sec)?;
+    total_secs.checked_mul(1_000)
+}
+
 #[derive(Debug, Clone)]
 pub struct BootstrapResult {
     pub snapshot: Option<Vec<u8>>,
@@ -409,6 +539,11 @@ impl StreamsHttpClient {
     pub fn with_sse_header_timeout(mut self, timeout: Duration) -> Self {
         self.sse_header_timeout = timeout.max(Duration::from_millis(1));
         self
+    }
+
+    /// Returns the short-request HTTP client for stream metadata / JSON appends / long-polls.
+    pub(crate) fn short_http_client(&self) -> &reqwest::Client {
+        &self.short_http
     }
 
     pub async fn ensure_stream(&self, stream_url: &str, token: &str) -> PortResult<()> {
@@ -631,10 +766,33 @@ impl StreamsHttpClient {
         token: &str,
         cancel: &CancellationToken,
         on_open: O,
-        mut on_event: F,
+        on_event: F,
     ) -> PortResult<SseOutcome>
     where
         O: FnOnce(),
+        F: FnMut(SseEvent) -> Fut,
+        Fut: std::future::Future<Output = PortResult<()>>,
+    {
+        self.open_crdt_sse_once_with_server_time(
+            sse_url,
+            token,
+            cancel,
+            move |_server_time_ms| on_open(),
+            on_event,
+        )
+        .await
+    }
+
+    pub async fn open_crdt_sse_once_with_server_time<O, F, Fut>(
+        &self,
+        sse_url: &str,
+        token: &str,
+        cancel: &CancellationToken,
+        on_open: O,
+        mut on_event: F,
+    ) -> PortResult<SseOutcome>
+    where
+        O: FnOnce(Option<u64>),
         F: FnMut(SseEvent) -> Fut,
         Fut: std::future::Future<Output = PortResult<()>>,
     {
@@ -678,7 +836,8 @@ impl StreamsHttpClient {
                 retry_after,
             ));
         }
-        on_open();
+        let authenticated_server_time_ms = parse_http_server_time_ms(resp.headers());
+        on_open(authenticated_server_time_ms);
 
         let mut buf: Vec<u8> = Vec::new();
         let mut current_event: Option<String> = None;
@@ -760,6 +919,60 @@ impl StreamsHttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn e2ee_bucket_room_urls_target_lody_ec_exclusively() {
+        let base = "https://streams.invalid/";
+        assert_eq!(
+            meta_stream_url_in_bucket(base, LORO_STREAMS_E2EE_BUCKET_ID, "ws-alpha").unwrap(),
+            "https://streams.invalid/ds/lody-ec/ws-alpha%3Ameta"
+        );
+        assert_eq!(
+            machine_flock_stream_url_in_bucket(
+                base,
+                LORO_STREAMS_E2EE_BUCKET_ID,
+                "ws-alpha",
+                "m-1"
+            )
+            .unwrap(),
+            "https://streams.invalid/ds/lody-ec/ws-alpha%3Amf%3Am-1"
+        );
+        assert_eq!(
+            session_doc_stream_url_in_bucket(base, LORO_STREAMS_E2EE_BUCKET_ID, "ws-alpha", "s-1")
+                .unwrap(),
+            "https://streams.invalid/ds/lody-ec/ws-alpha%3As%3As-1"
+        );
+        assert_eq!(
+            schedule_registry_stream_url_in_bucket(base, LORO_STREAMS_E2EE_BUCKET_ID, "ws-alpha")
+                .unwrap(),
+            "https://streams.invalid/ds/lody-ec/ws-alpha%3Asr"
+        );
+        assert_eq!(
+            schedule_doc_stream_url_in_bucket(
+                base,
+                LORO_STREAMS_E2EE_BUCKET_ID,
+                "ws-alpha",
+                "sched-1"
+            )
+            .unwrap(),
+            "https://streams.invalid/ds/lody-ec/ws-alpha%3Aschedule%3Asched-1"
+        );
+    }
+
+    #[test]
+    fn parses_imf_fixdate_and_millis_server_time_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::DATE,
+            reqwest::header::HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(parse_http_server_time_ms(&headers), Some(1_445_412_480_000));
+        headers.insert(
+            "Stream-Server-Time-Ms",
+            reqwest::header::HeaderValue::from_static("1700000000123"),
+        );
+        assert_eq!(parse_http_server_time_ms(&headers), Some(1_700_000_000_123));
+    }
 
     #[test]
     fn roost_session_history_stream_routing_is_distinct_from_s_doc_streams() {

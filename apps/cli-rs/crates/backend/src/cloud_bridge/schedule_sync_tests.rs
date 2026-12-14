@@ -220,6 +220,7 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
         presence_instance_id: "inst_synth".to_string(),
         root_cancel: root_cancel.clone(),
         auth_revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
         cloud_user_id: Mutex::new("u_synth".to_string()),
         workspace_links: Mutex::new(BTreeMap::new()),
         sync_machines: Mutex::new(BTreeMap::new()),
@@ -458,7 +459,7 @@ async fn stale_sse_exit_never_clobbers_rebuilt_sync_generation_and_preserves_410
     let sr_entry_2 = h.coord.register_room_entry(
         "ws_s",
         sr_room.clone(),
-        schedule_registry_stream_url(&format!("{gw_origin}/gw"), "ws_s"),
+        crate::loro_streams::schedule_registry_stream_url(&format!("{gw_origin}/gw"), "ws_s"),
         true,
         false,
     );

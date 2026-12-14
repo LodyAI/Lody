@@ -188,6 +188,7 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
         presence_instance_id: "inst_synth".to_string(),
         root_cancel: root_cancel.clone(),
         auth_revoked: Arc::new(AtomicBool::new(false)),
+        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
         cloud_user_id: Mutex::new("u_synth".to_string()),
         workspace_links: Mutex::new(BTreeMap::new()),
         sync_machines: Mutex::new(BTreeMap::new()),

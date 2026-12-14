@@ -1,9 +1,7 @@
 //! Remote machine presence, flock synchronization, and session dispatch helpers
 //! for [`super::CloudCoordinator`] and [`super::CloudSyncHandle`].
 use super::{CloudCoordinator, DataPlaneRoom, RoomSyncEntry, WorkspaceCloudLink};
-use crate::loro_streams::{
-    SseEvent, machine_flock_stream_url, meta_stream_url, session_doc_stream_url,
-};
+use crate::loro_streams::SseEvent;
 use lody_ports::{PortError, PortErrorKind, PortResult, RemoteMachinePresence, RemoteSyncHandle};
 use loro::LoroValue;
 use loro::awareness::EphemeralStore;
@@ -191,7 +189,7 @@ impl CloudCoordinator {
         let meta_entry = match self.get_room_entry(workspace_id, &DataPlaneRoom::Meta) {
             Some(entry) => entry,
             None => {
-                let url = meta_stream_url(&snap.gateway_base_url, workspace_id);
+                let url = self.meta_url_for_workspace(&snap.gateway_base_url, workspace_id);
                 self.register_room_entry(workspace_id, DataPlaneRoom::Meta, url, true, false)
             }
         };
@@ -221,7 +219,8 @@ impl CloudCoordinator {
         let room = DataPlaneRoom::FlockDoc {
             flock_doc_id: format!("{workspace_id}:mf:{machine_id}"),
         };
-        let url = machine_flock_stream_url(&snap.gateway_base_url, workspace_id, machine_id);
+        let url =
+            self.machine_flock_url_for_workspace(&snap.gateway_base_url, workspace_id, machine_id);
         let entry = self.register_room_entry(workspace_id, room.clone(), url, true, true);
         let key = (workspace_id.to_string(), machine_id.to_string());
         let first_subscribe = self.synced_remote_flocks.lock().insert(key.clone());
@@ -292,7 +291,8 @@ impl CloudCoordinator {
         let doc_room = DataPlaneRoom::Doc {
             doc_id: format!("session-{session_id}"),
         };
-        let doc_url = session_doc_stream_url(&snap.gateway_base_url, workspace_id, session_id);
+        let doc_url =
+            self.session_doc_url_for_workspace(&snap.gateway_base_url, workspace_id, session_id);
         let doc_entry =
             self.register_room_entry(workspace_id, doc_room.clone(), doc_url, false, false);
 

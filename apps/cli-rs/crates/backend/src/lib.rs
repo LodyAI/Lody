@@ -8,7 +8,9 @@ pub mod control_backend;
 pub mod convex_client;
 pub mod e2ee_backend;
 pub mod e2ee_machine_backend;
+pub mod e2ee_machine_controller;
 pub mod e2ee_mount_fsm;
+pub mod e2ee_streams_rpc;
 pub mod loro_streams;
 pub mod roost_transport;
 pub mod sync_fsm;
@@ -16,7 +18,8 @@ pub mod sync_fsm;
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;
 pub use cloud_link::{
-    AuthCell, AuthState, SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink,
+    AuthCell, AuthState, E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot,
+    WorkspaceCloudLink, WorkspaceStreamMode,
 };
 pub use control_backend::{
     ControlBackendPortAdapter, ConvexControlBackend, discover_server_profile,
@@ -32,8 +35,19 @@ pub use e2ee_machine_backend::{
     E2eeWorkspaceEntitlementReply, EncryptedAttachmentUploadReceipt, MachineSharingCommitReply,
     MachineSharingCommitRequest, MachineSharingReadResult, MachineSharingVersionHint,
 };
+pub use e2ee_machine_controller::{
+    ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort,
+    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, VerifiedWorkspaceLedgerSnapshot,
+};
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,
+};
+pub use e2ee_streams_rpc::{
+    E2eeInboundRpcFrame, E2eeOutboundRpcResponse, E2eeRpcEnvelope, E2eeRpcLiveMode,
+    E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport, MonotonicStreamCursor,
+    WorkspaceAccessRpcTokenSource, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url,
+    e2ee_rpc_res_stream_id, e2ee_rpc_res_stream_url, validate_e2ee_rpc_stream_url,
 };
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{

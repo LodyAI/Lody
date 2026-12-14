@@ -1,7 +1,11 @@
-use crate::cloud_link::{StreamBackoff, WorkspaceCloudLink, WorkspaceTokenRefresher};
+use crate::cloud_link::{
+    E2eeWorkspaceAccessProvider, StreamBackoff, WorkspaceCloudLink, WorkspaceStreamMode,
+    WorkspaceTokenRefresher,
+};
 use crate::convex_client::{ConvexAsyncClient, LoroStreamsAuthToken, build_async_http_client};
 use crate::loro_streams::{
-    SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, parse_multipart_parts,
+    LORO_STREAMS_BUCKET_ID, LORO_STREAMS_E2EE_BUCKET_ID, SseOutcome, StreamsHttpClient,
+    decode_items, durable_stream_url_in_bucket, parse_multipart_parts,
 };
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use lody_ports::{
@@ -26,7 +30,7 @@ pub const ROOST_IDLE_UNSUBSCRIBE_MS: u64 = 5 * 60_000;
 pub const ROOST_MAX_RESIDENT_ROOMS: usize = 64;
 pub const ROOST_MAX_CONCURRENT_JOINS: usize = 4;
 pub const ROOST_MAX_HOLE_REPAIRS: u32 = 2;
-const ROOST_HISTORY_BUCKET_ID: &str = "lody";
+const ROOST_HISTORY_BUCKET_ID: &str = LORO_STREAMS_BUCKET_ID;
 const MAX_ROOST_STREAM_ID_BYTES: usize = 512;
 const MAX_ROOST_SPACE_ID_BYTES: usize = 128;
 const MAX_CAS_RETRIES: usize = 4;
@@ -80,12 +84,28 @@ pub fn roost_history_stream_url(
     workspace_id: &str,
     session_id: &str,
 ) -> PortResult<String> {
-    let stream_id = roost_history_stream_id(workspace_id, session_id)?;
-    Ok(durable_stream_url(gateway_base_url, &stream_id))
+    roost_history_stream_url_in_bucket(
+        gateway_base_url,
+        ROOST_HISTORY_BUCKET_ID,
+        workspace_id,
+        session_id,
+    )
 }
 
-fn cursor_digest_key(domain: &str, stream_id: &str) -> [u8; 16] {
-    let input = format!("{domain}\0{ROOST_HISTORY_BUCKET_ID}\0{stream_id}");
+/// Builds a validated Roost `:sh:` Durable Streams URL inside an explicit `bucket_id`
+/// (`"lody"` for plaintext or `"lody-ec"` for E2EE).
+pub fn roost_history_stream_url_in_bucket(
+    gateway_base_url: &str,
+    bucket_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+) -> PortResult<String> {
+    let stream_id = roost_history_stream_id(workspace_id, session_id)?;
+    durable_stream_url_in_bucket(gateway_base_url, bucket_id, &stream_id)
+}
+
+fn cursor_digest_key_in_bucket(domain: &str, bucket_id: &str, stream_id: &str) -> [u8; 16] {
+    let input = format!("{domain}\0{bucket_id}\0{stream_id}");
     let digest = Sha256::digest(input.as_bytes());
     let mut key = [0u8; 16];
     key.copy_from_slice(&digest[..16]);
@@ -98,12 +118,22 @@ fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option
 
 /// Index key matching upstream `lody_streams_explicit_cursor_v1` in `loro-repo-engine`.
 pub fn roost_inbound_offset_key(stream_id: &str) -> [u8; 16] {
-    cursor_digest_key("lody-streams-explicit-v1", stream_id)
+    roost_inbound_offset_key_in_bucket(ROOST_HISTORY_BUCKET_ID, stream_id)
+}
+
+/// Bucket-scoped inbound offset index key (`"lody"` vs `"lody-ec"`).
+pub fn roost_inbound_offset_key_in_bucket(bucket_id: &str, stream_id: &str) -> [u8; 16] {
+    cursor_digest_key_in_bucket("lody-streams-explicit-v1", bucket_id, stream_id)
 }
 
 /// Index key storing the latest acknowledged local Roost event cursor pushed to cloud.
 pub fn roost_outbound_cursor_key(stream_id: &str) -> [u8; 16] {
-    cursor_digest_key("lody-roost-outbound-v1", stream_id)
+    roost_outbound_cursor_key_in_bucket(ROOST_HISTORY_BUCKET_ID, stream_id)
+}
+
+/// Bucket-scoped outbound cursor index key (`"lody"` vs `"lody-ec"`).
+pub fn roost_outbound_cursor_key_in_bucket(bucket_id: &str, stream_id: &str) -> [u8; 16] {
+    cursor_digest_key_in_bucket("lody-roost-outbound-v1", bucket_id, stream_id)
 }
 
 struct ConvexTokenRefresher {
@@ -293,6 +323,7 @@ struct PromotedRoostWatcher {
 
 struct RoostSessionEntry {
     stream_id: String,
+    bucket_id: RwLock<&'static str>,
     stream_url: Mutex<String>,
     dirty: AtomicBool,
     push_queued: AtomicBool,
@@ -300,6 +331,16 @@ struct RoostSessionEntry {
     hole_repair_attempts: AtomicU32,
     resume_after_hole_offset: Mutex<Option<String>>,
     lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl RoostSessionEntry {
+    fn inbound_offset_key(&self) -> [u8; 16] {
+        roost_inbound_offset_key_in_bucket(*self.bucket_id.read(), &self.stream_id)
+    }
+
+    fn outbound_cursor_key(&self) -> [u8; 16] {
+        roost_outbound_cursor_key_in_bucket(*self.bucket_id.read(), &self.stream_id)
+    }
 }
 
 struct RoostPushRetryGuard {
@@ -327,8 +368,8 @@ enum CatchupHttpPage {
     Gone,
 }
 
-/// Coordinates plaintext `{workspace_id}:sh:{session_id}` Loro Streams transport independently
-/// from control-doc (`:s:`) synchronization.
+/// Coordinates `{workspace_id}:sh:{session_id}` Loro Streams transport across plaintext (`lody`)
+/// and E2EE (`lody-ec`) buckets independently from control-doc (`:s:`) synchronization.
 pub struct RoostTransportCoordinator {
     sync_port: Arc<dyn DataPlaneSyncPort>,
     clock: Arc<dyn ClockPort>,
@@ -337,6 +378,7 @@ pub struct RoostTransportCoordinator {
     streams: StreamsHttpClient,
     catchup_http: reqwest::Client,
     refresher: RwLock<Arc<dyn WorkspaceTokenRefresher>>,
+    e2ee_provider: RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>,
     machine_id: String,
     sessions: Mutex<BTreeMap<(String, String), Arc<RoostSessionEntry>>>,
     sse_watchers: Mutex<RoostWatcherPool>,
@@ -402,6 +444,7 @@ impl RoostTransportCoordinator {
             streams,
             catchup_http,
             refresher: RwLock::new(refresher),
+            e2ee_provider: RwLock::new(None),
             machine_id,
             sessions: Mutex::new(BTreeMap::new()),
             sse_watchers: Mutex::new(RoostWatcherPool::default()),
@@ -421,6 +464,10 @@ impl RoostTransportCoordinator {
 
     pub fn set_token_refresher(&self, refresher: Arc<dyn WorkspaceTokenRefresher>) {
         *self.refresher.write() = refresher;
+    }
+
+    pub fn set_e2ee_provider(&self, provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>) {
+        *self.e2ee_provider.write() = provider;
     }
 
     pub(crate) fn current_token_refresher(&self) -> Arc<dyn WorkspaceTokenRefresher> {
@@ -512,22 +559,95 @@ impl RoostTransportCoordinator {
             .unwrap_or_default()
     }
 
+    fn resolve_workspace_mode(&self, workspace_id: &str) -> WorkspaceStreamMode {
+        self.e2ee_provider
+            .read()
+            .as_ref()
+            .map_or(WorkspaceStreamMode::Plaintext, |provider| {
+                provider.workspace_stream_mode(workspace_id)
+            })
+    }
+
+    async fn resolve_roost_pull_bucket(&self, workspace_id: &str) -> PortResult<&'static str> {
+        let provider = self.e2ee_provider.read().clone();
+        if let Some(provider) = provider
+            && provider.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted
+        {
+            if !provider.allows_remote_pulls(workspace_id)? {
+                return Err(PortError::capability_unavailable(
+                    "e2ee roost remote pulls held due to workspace mount state",
+                ));
+            }
+            return Ok(LORO_STREAMS_E2EE_BUCKET_ID);
+        }
+        if !self.is_plaintext_allowed(workspace_id).await? {
+            return Err(PortError::capability_unavailable(
+                "plaintext roost stream sync is disabled for encrypted workspaces",
+            ));
+        }
+        Ok(ROOST_HISTORY_BUCKET_ID)
+    }
+
+    async fn resolve_roost_push_bucket(&self, workspace_id: &str) -> PortResult<&'static str> {
+        let provider = self.e2ee_provider.read().clone();
+        if let Some(provider) = provider
+            && provider.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted
+        {
+            if !provider.allows_remote_writes(workspace_id)? {
+                return Err(PortError::capability_unavailable(
+                    "e2ee roost writes held due to workspace mount state",
+                ));
+            }
+            return Ok(LORO_STREAMS_E2EE_BUCKET_ID);
+        }
+        if !self.is_plaintext_allowed(workspace_id).await? {
+            return Err(PortError::capability_unavailable(
+                "plaintext roost stream sync is disabled for encrypted workspaces",
+            ));
+        }
+        Ok(ROOST_HISTORY_BUCKET_ID)
+    }
+
+    fn resolve_blocking_pull_bucket(&self, workspace_id: &str) -> PortResult<&'static str> {
+        let provider = self.e2ee_provider.read().clone();
+        if let Some(provider) = provider
+            && provider.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted
+        {
+            if !provider.allows_remote_pulls(workspace_id)? {
+                return Err(PortError::capability_unavailable(
+                    "e2ee roost remote pulls held due to workspace mount state",
+                ));
+            }
+            return Ok(LORO_STREAMS_E2EE_BUCKET_ID);
+        }
+        let ws = WorkspaceId(workspace_id.to_string());
+        if !self.sync_port.roost_is_plaintext_sync_allowed(&ws)? {
+            return Err(PortError::capability_unavailable(
+                "plaintext roost stream sync is disabled for encrypted workspaces",
+            ));
+        }
+        Ok(ROOST_HISTORY_BUCKET_ID)
+    }
+
     fn get_or_register_entry(
         &self,
         workspace_id: &str,
         session_id: &str,
         gateway_base_url: &str,
     ) -> PortResult<Arc<RoostSessionEntry>> {
+        let bucket_id = self.resolve_workspace_mode(workspace_id).bucket_id();
         let stream_id = roost_history_stream_id(workspace_id, session_id)?;
-        let url = durable_stream_url(gateway_base_url, &stream_id);
+        let url = durable_stream_url_in_bucket(gateway_base_url, bucket_id, &stream_id)?;
         let key = (workspace_id.to_string(), session_id.to_string());
         let mut guard = self.sessions.lock();
         if let Some(existing) = guard.get(&key) {
+            *existing.bucket_id.write() = bucket_id;
             *existing.stream_url.lock() = url;
             return Ok(Arc::clone(existing));
         }
         let entry = Arc::new(RoostSessionEntry {
             stream_id,
+            bucket_id: RwLock::new(bucket_id),
             stream_url: Mutex::new(url),
             dirty: AtomicBool::new(false),
             push_queued: AtomicBool::new(false),
@@ -554,12 +674,13 @@ impl RoostTransportCoordinator {
         &self,
         workspace_id: &str,
         session_id: &str,
+        bucket_id: &str,
         stream_id: &str,
     ) -> PortResult<String> {
         let sync_port = Arc::clone(&self.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let sid = session_id.to_string();
-        let key = roost_inbound_offset_key(stream_id);
+        let key = roost_inbound_offset_key_in_bucket(bucket_id, stream_id);
         let bytes = tokio::task::spawn_blocking(move || {
             sync_port.roost_read_sync_index(&ws, &sid, ROOST_INBOUND_OFFSET_INDEX_TABLE, &key)
         })
@@ -625,12 +746,13 @@ impl RoostTransportCoordinator {
         &self,
         workspace_id: &str,
         session_id: &str,
+        bucket_id: &str,
         stream_id: &str,
     ) -> PortResult<u64> {
         let sync_port = Arc::clone(&self.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let sid = session_id.to_string();
-        let key = roost_outbound_cursor_key(stream_id);
+        let key = roost_outbound_cursor_key_in_bucket(bucket_id, stream_id);
         let bytes = tokio::task::spawn_blocking(move || {
             sync_port.roost_read_sync_index(&ws, &sid, ROOST_OUTBOUND_CURSOR_INDEX_TABLE, &key)
         })
@@ -862,14 +984,19 @@ impl RoostTransportCoordinator {
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<CatchupOutcome> {
-        if !self.is_plaintext_allowed(workspace_id).await? {
-            return Err(PortError::capability_unavailable(
-                "plaintext roost stream sync is disabled for encrypted workspaces",
-            ));
+        let bucket_id = self.resolve_roost_pull_bucket(workspace_id).await?;
+        if *entry.bucket_id.read() != bucket_id {
+            let mut url_guard = entry.stream_url.lock();
+            if let Some(base) = url_guard.split("/ds/").next()
+                && let Ok(updated) = durable_stream_url_in_bucket(base, bucket_id, &entry.stream_id)
+            {
+                *entry.bucket_id.write() = bucket_id;
+                *url_guard = updated;
+            }
         }
         let stream_url = entry.stream_url.lock().clone();
         let mut durable_offset = self
-            .read_inbound_offset(workspace_id, session_id, &entry.stream_id)
+            .read_inbound_offset(workspace_id, session_id, bucket_id, &entry.stream_id)
             .await?;
         let mut offset = entry
             .resume_after_hole_offset
@@ -901,7 +1028,7 @@ impl RoostTransportCoordinator {
                             workspace_id,
                             session_id,
                             ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                            roost_inbound_offset_key(&entry.stream_id),
+                            entry.inbound_offset_key(),
                             offset.as_bytes().to_vec(),
                         )
                         .await?;
@@ -929,7 +1056,7 @@ impl RoostTransportCoordinator {
                         workspace_id,
                         session_id,
                         ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                        roost_inbound_offset_key(&entry.stream_id),
+                        entry.inbound_offset_key(),
                         offset.as_bytes().to_vec(),
                     )
                     .await?;
@@ -958,7 +1085,7 @@ impl RoostTransportCoordinator {
                                 workspace_id,
                                 session_id,
                                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                roost_inbound_offset_key(&entry.stream_id),
+                                entry.inbound_offset_key(),
                                 offset.as_bytes().to_vec(),
                             )
                             .await?;
@@ -980,7 +1107,7 @@ impl RoostTransportCoordinator {
                                     workspace_id,
                                     session_id,
                                     ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                    roost_inbound_offset_key(&entry.stream_id),
+                                    entry.inbound_offset_key(),
                                     offset.as_bytes().to_vec(),
                                 )
                                 .await?;
@@ -1040,14 +1167,20 @@ impl RoostTransportCoordinator {
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<()> {
-        if !self.is_plaintext_allowed(workspace_id).await? {
-            entry.dirty.store(false, Ordering::SeqCst);
-            return Ok(());
-        }
+        let bucket_id = match self.resolve_roost_push_bucket(workspace_id).await {
+            Ok(bucket) => bucket,
+            Err(err) => {
+                if self.resolve_workspace_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
+                    entry.dirty.store(false, Ordering::SeqCst);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        };
         entry.dirty.store(false, Ordering::SeqCst);
         let stream_url = entry.stream_url.lock().clone();
         let mut cursor = self
-            .read_outbound_cursor(workspace_id, session_id, &entry.stream_id)
+            .read_outbound_cursor(workspace_id, session_id, bucket_id, &entry.stream_id)
             .await?;
 
         loop {
@@ -1091,7 +1224,7 @@ impl RoostTransportCoordinator {
                         workspace_id,
                         session_id,
                         ROOST_OUTBOUND_CURSOR_INDEX_TABLE,
-                        roost_outbound_cursor_key(&entry.stream_id),
+                        entry.outbound_cursor_key(),
                         batch.next_cursor.to_string().into_bytes(),
                     )
                     .await
@@ -1340,12 +1473,7 @@ impl RoostTransportCoordinator {
             link,
             gateway_base_url,
         } = target;
-        let ws = WorkspaceId(workspace_id.to_string());
-        if !self.sync_port.roost_is_plaintext_sync_allowed(&ws)? {
-            return Err(PortError::capability_unavailable(
-                "plaintext roost stream sync is disabled for encrypted workspaces",
-            ));
-        }
+        let _bucket_id = self.resolve_blocking_pull_bucket(workspace_id)?;
         let entry = self.get_or_register_entry(workspace_id, session_id, gateway_base_url)?;
         let key = (workspace_id.to_string(), session_id.to_string());
         let already_booted = self
@@ -1934,28 +2062,14 @@ impl RoostTransportCoordinator {
                 {
                     return;
                 }
-                match coord.is_plaintext_allowed(&ws).await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                match coord.resolve_roost_pull_bucket(&ws).await {
+                    Ok(_) => {}
+                    Err(err) => {
                         lody_telemetry::tracing::info!(
                             workspace_id = %ws,
                             session_id = %session_id,
-                            "plaintext roost stream sync disabled for encrypted workspace"
-                        );
-                        Self::signal_boot(
-                            &state,
-                            Err(PortError::capability_unavailable(
-                                "plaintext roost stream sync is disabled for encrypted workspaces",
-                            )),
-                        );
-                        return;
-                    }
-                    Err(err) => {
-                        lody_telemetry::tracing::debug!(
-                            workspace_id = %ws,
-                            session_id = %session_id,
                             error = %err,
-                            "roost plaintext policy check failed"
+                            "roost stream catchup disabled for workspace"
                         );
                         Self::signal_boot(&state, Err(err));
                         return;
@@ -2040,9 +2154,8 @@ impl RoostTransportCoordinator {
                 {
                     return;
                 }
-                match coord.is_plaintext_allowed(&ws).await {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => return,
+                if coord.resolve_roost_pull_bucket(&ws).await.is_err() {
+                    return;
                 }
                 let refresher = coord.current_token_refresher();
                 let snap = match link
@@ -2095,12 +2208,17 @@ impl RoostTransportCoordinator {
                 let hole_repair_cb = Arc::clone(&hole_repair_needed);
                 let room_has_pending_deps_cb = Arc::clone(&room_has_pending_deps);
 
-                let res = coord
-                    .streams
-                    .open_crdt_sse_once(
+                let sse_cancel = state.cancel.child_token();
+                let mut state_watch = coord
+                    .e2ee_provider
+                    .read()
+                    .as_ref()
+                    .and_then(|provider| provider.subscribe_state_changes());
+                let res = {
+                    let sse_fut = coord.streams.open_crdt_sse_once(
                         &sse_url,
                         snap.token.expose_secret(),
-                        &state.cancel,
+                        &sse_cancel,
                         move || {
                             auth_open.mark_auth_healthy(used_gen);
                             *est_ref.lock() = Some(clock_open.now_monotonic_ms().as_u64());
@@ -2135,9 +2253,7 @@ impl RoostTransportCoordinator {
                                                             &ws_cb,
                                                             &sid_cb,
                                                             ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                                            roost_inbound_offset_key(
-                                                                &entry_cb.stream_id,
-                                                            ),
+                                                            entry_cb.inbound_offset_key(),
                                                             next.as_bytes().to_vec(),
                                                         )
                                                         .await
@@ -2201,9 +2317,7 @@ impl RoostTransportCoordinator {
                                                                     &ws_cb,
                                                                     &sid_cb,
                                                                     ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                                                    roost_inbound_offset_key(
-                                                                        &entry_cb.stream_id,
-                                                                    ),
+                                                                    entry_cb.inbound_offset_key(),
                                                                     latest.as_bytes().to_vec(),
                                                                 )
                                                                 .await
@@ -2233,8 +2347,33 @@ impl RoostTransportCoordinator {
                                 Ok(())
                             }
                         },
-                    )
-                    .await;
+                    );
+                    tokio::pin!(sse_fut);
+                    loop {
+                        tokio::select! {
+                            res = &mut sse_fut => break res,
+                            _ = link.cancel.cancelled() => {
+                                sse_cancel.cancel();
+                            }
+                            changed = async {
+                                match state_watch.as_mut() {
+                                    Some(rx) => rx.changed().await.is_ok(),
+                                    None => std::future::pending().await,
+                                }
+                            } => {
+                                if !changed {
+                                    state_watch = None;
+                                } else if coord.resolve_roost_pull_bucket(&ws).await.is_err() {
+                                    sse_cancel.cancel();
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if coord.resolve_roost_pull_bucket(&ws).await.is_err() {
+                    return;
+                }
 
                 offset = next_offset_holder.lock().clone();
                 if state.cancel.is_cancelled() || link.cancel.is_cancelled() {
@@ -2255,7 +2394,7 @@ impl RoostTransportCoordinator {
                                     &ws,
                                     &session_id,
                                     ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                                    roost_inbound_offset_key(&entry.stream_id),
+                                    entry.inbound_offset_key(),
                                     b"-1".to_vec(),
                                 )
                                 .await
