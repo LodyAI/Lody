@@ -469,7 +469,6 @@ fn ts_schedule_create_edit_pause_resume_delete_persist_and_enforce_guards() {
         assert_eq!(created.title, "Nightly Build");
         assert_eq!(created.prompt_text, "Run nightly checks");
         assert_eq!(created.activation_id, "req_create_1");
-        assert!(repo.get_managed_schedule(&ws, "sched_1").unwrap().is_none());
         // Already-enabled TS schedule resume returns Ok(false) idempotently.
         assert!(
             !repo
@@ -586,8 +585,7 @@ fn ts_schedule_create_edit_pause_resume_delete_persist_and_enforce_guards() {
         );
     }
 
-    // Reopen from disk to verify persistence of pause -> edit and preserved state after Unavailable resume,
-    // plus working Rust-native ScheduleRecord resume.
+    // Reopen from disk to verify persistence of pause -> edit and preserved state after Unavailable resume.
     {
         let reopened = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
         let clock = Arc::new(VirtualClock::new(1_700_000_050_000));
@@ -629,52 +627,6 @@ fn ts_schedule_create_edit_pause_resume_delete_persist_and_enforce_guards() {
                 .kind,
             PortErrorKind::Unavailable
         );
-
-        // Rust-native executable ScheduleRecord still supports pause -> resume -> persist -> get_managed_schedule.
-        let rust_native = ScheduleRecord {
-            schedule_id: "sched_rust_native".to_string(),
-            workspace_id: ws.clone(),
-            session_id: None,
-            author_user_id: owner.clone(),
-            machine_id: mid.clone(),
-            title: "Rust Native Job".to_string(),
-            rule: json!({ "kind": "cron", "expression": "0 5 * * *", "timeZone": "UTC" }),
-            prompt_text: "Native run".to_string(),
-            enabled: true,
-            activation_id: "rust_act_1".to_string(),
-            active_from: 1_700_000_000_000,
-            misfire_policy: ScheduleMisfirePolicy::Skip,
-            overlap_policy: ScheduleOverlapPolicy::Skip,
-            destination: ScheduleDestination::NewSession,
-            retry_policy: ScheduleRetryPolicy {
-                max_attempts: 2,
-                dispatch_max_age_ms: 120_000,
-            },
-            adapter_id: "agent_codex".to_string(),
-            definition_fingerprint: "fp-native-1".to_string(),
-            content_revision: 1,
-        };
-        repo.upsert_schedule(&rust_native).unwrap();
-        assert!(
-            repo.pause_schedule(&ws, None, &owner, "sched_rust_native", "rust_p1")
-                .unwrap()
-        );
-        assert!(
-            repo.resume_schedule(&ws, &owner, "sched_rust_native", "rust_res1")
-                .unwrap()
-        );
-        assert!(
-            !repo
-                .resume_schedule(&ws, &owner, "sched_rust_native", "rust_res1")
-                .unwrap()
-        );
-        let native_after = repo
-            .get_managed_schedule(&ws, "sched_rust_native")
-            .unwrap()
-            .unwrap();
-        assert!(native_after.enabled);
-        repo.delete_schedule(&ws, &owner, "sched_rust_native")
-            .unwrap();
 
         // 5) Delete writes tombstone, hides schedule, is idempotent for owner, and prevents resurrection!
         assert_eq!(

@@ -524,8 +524,6 @@ pub struct ScheduleRunExpectation<'a> {
 /// revocation or deletion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleRunAuthority {
-    /// Local store holds a matching active native `Managed` definition.
-    ManagedActive(Box<ScheduleRecord>),
     /// Local store holds a matching active read-only/catalog or partial match
     /// (for example a TS schedule outside Rust execution), so keep intact.
     Preserved,
@@ -574,26 +572,6 @@ pub trait ScheduleRepoPort: Send + Sync {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>>;
-    /// Only schedules whose complete execution contract the host understands.
-    /// Legacy projections may be visible to list/show without being runnable.
-    fn list_managed_schedules(
-        &self,
-        workspace_id: &WorkspaceId,
-        limit: usize,
-        offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
-        self.list_schedules(workspace_id, None, limit, offset)
-    }
-
-    /// Returns a definition suitable for execution, editing and run recovery.
-    fn get_managed_schedule(
-        &self,
-        workspace_id: &WorkspaceId,
-        schedule_id: &str,
-    ) -> PortResult<Option<ScheduleRecord>> {
-        self.get_schedule(workspace_id, schedule_id)
-    }
-
     /// Returns TS-authored schedules that satisfy the safe local execution subset.
     fn list_ts_executable_schedules(
         &self,
@@ -622,17 +600,6 @@ pub trait ScheduleRepoPort: Send + Sync {
         schedule_id: &str,
         expected: &ScheduleRunExpectation<'_>,
     ) -> PortResult<ScheduleRunAuthority> {
-        if let Some(rec) = self.get_managed_schedule(workspace_id, schedule_id)? {
-            let active_match = (rec.enabled || expected.is_manual)
-                && &rec.machine_id == expected.local_machine_id
-                && rec.activation_id == expected.activation_id
-                && rec.definition_fingerprint == expected.definition_fingerprint;
-            return Ok(if active_match {
-                ScheduleRunAuthority::ManagedActive(Box::new(rec))
-            } else {
-                ScheduleRunAuthority::Invalidated
-            });
-        }
         if let Some(rec) = self.get_schedule(workspace_id, schedule_id)? {
             let active_match = (rec.enabled || expected.is_manual)
                 && &rec.machine_id == expected.local_machine_id

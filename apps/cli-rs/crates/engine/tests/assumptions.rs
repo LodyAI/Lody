@@ -5,10 +5,10 @@ use lody_engine::{
 use lody_ports::{
     EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord, MachineId,
     MachineSignTurnRequest, MachineSignedTurnIntent, PortErrorKind, PortResult, ProjectStorePort,
-    QueuedDraftItem, ScheduleDestination, ScheduleEditPatch, ScheduleMisfirePolicy,
-    ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleRecord, ScheduleRepoPort,
-    ScheduleRetryPolicy, SessionId, SessionMetaSnapshot, SessionPullRequestLink, SessionRunStatus,
-    TurnId, TurnTerminalOutcome, UserId, WorkspaceId, WorkspaceSecurityMode,
+    QueuedDraftItem, ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
+    ScheduleProposalInput, ScheduleRepoPort, SessionId, SessionMetaSnapshot,
+    SessionPullRequestLink, SessionRunStatus, TurnId, TurnTerminalOutcome, UserId, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -154,29 +154,6 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
             .unwrap();
         assert_eq!(prop1.proposal_id, prop2.proposal_id);
         proposal_id = prop1.proposal_id;
-
-        schedules
-            .upsert_schedule(&ScheduleRecord {
-                schedule_id: "sched_daily_1".to_string(),
-                workspace_id: ws.clone(),
-                session_id: Some(sid.clone()),
-                author_user_id: uid.clone(),
-                machine_id: mid.clone(),
-                title: "Daily Audit".to_string(),
-                rule: json!({ "kind": "daily", "hour": 9, "minute": 0 }),
-                prompt_text: "run audit".to_string(),
-                enabled: true,
-                activation_id: "act_1".to_string(),
-                active_from: 1_000,
-                misfire_policy: ScheduleMisfirePolicy::Skip,
-                overlap_policy: ScheduleOverlapPolicy::Skip,
-                destination: ScheduleDestination::OwnSession { epoch: 0 },
-                retry_policy: ScheduleRetryPolicy::default(),
-                adapter_id: "codex".to_string(),
-                definition_fingerprint: "fp_daily_1".to_string(),
-                content_revision: 1,
-            })
-            .unwrap();
     }
 
     let hub2 = LoroEngineHub::open_dir(&data_dir, mid).unwrap();
@@ -229,61 +206,18 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
     assert_eq!(turns[0].outcome, Some(TurnTerminalOutcome::Finished));
     assert_eq!(turns[0].assistant_blocks.len(), 1);
 
-    let listed_scheds = schedules2
-        .list_schedules(&ws, Some("audit"), 10, 0)
+    let replayed = schedules2
+        .propose_schedule(&ScheduleProposalInput {
+            workspace_id: ws.clone(),
+            invoking_session_id: sid.clone(),
+            author: uid.clone(),
+            request_id: "req_sched_1".to_string(),
+            title: "Daily Audit".to_string(),
+            prompt_text: "run audit".to_string(),
+            rule: json!({ "kind": "daily", "hour": 9, "minute": 0 }),
+        })
         .unwrap();
-    assert_eq!(listed_scheds.len(), 1);
-    assert_eq!(listed_scheds[0].schedule_id, "sched_daily_1");
-
-    let non_owner_err = schedules2
-        .propose_schedule_edit(
-            &ws,
-            &sid,
-            &UserId("u_bob".to_string()),
-            "sched_daily_1",
-            "req_edit_bad",
-            &ScheduleEditPatch {
-                title: Some("Hijack".to_string()),
-                prompt_text: None,
-                rule: None,
-            },
-        )
-        .unwrap_err();
-    assert_eq!(non_owner_err.kind, PortErrorKind::Forbidden);
-
-    let edit_prop = schedules2
-        .propose_schedule_edit(
-            &ws,
-            &sid,
-            &uid,
-            "sched_daily_1",
-            "req_edit_1",
-            &ScheduleEditPatch {
-                title: Some("Daily Audit v2".to_string()),
-                prompt_text: None,
-                rule: None,
-            },
-        )
-        .unwrap();
-    assert_ne!(edit_prop.proposal_id, proposal_id);
-    assert_eq!(edit_prop.base_revision, Some(1));
-
-    assert!(
-        schedules2
-            .pause_schedule(&ws, Some(&sid), &uid, "sched_daily_1", "req_pause_1")
-            .unwrap()
-    );
-    assert!(
-        !schedules2
-            .pause_schedule(&ws, Some(&sid), &uid, "sched_daily_1", "req_pause_2")
-            .unwrap()
-    );
-    let paused = schedules2
-        .get_schedule(&ws, "sched_daily_1")
-        .unwrap()
-        .unwrap();
-    assert!(!paused.enabled);
-    assert_eq!(paused.content_revision, 2);
+    assert_eq!(replayed.proposal_id, proposal_id);
 }
 
 struct TestV2IntentAuthority {

@@ -73,37 +73,6 @@ impl EngineScheduleRepo {
         self
     }
 
-    pub fn upsert_schedule(&self, record: &ScheduleRecord) -> PortResult<()> {
-        let registry = schedule_registry_room(&record.workspace_id);
-        let val = serde_json::to_value(record)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        self.hub.flock_put(
-            &record.workspace_id,
-            &registry,
-            &["schedule", &record.schedule_id],
-            &val,
-        )?;
-        let doc_room = schedule_doc_room(&record.schedule_id);
-        let roots = BTreeMap::from([("definition".to_string(), DocRootContainerKind::Map)]);
-        self.hub
-            .ensure_room(&record.workspace_id, &doc_room, roots.clone())?;
-        let wire = value_to_wire(&val)?;
-        let patch = JsonPatch::from(vec![JsonOp::Set {
-            path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
-            value: wire.0,
-        }]);
-        drop(self.hub.execute(ClientRequest::DocApplyPatch {
-            namespace: record.workspace_id.0.clone(),
-            room: doc_room,
-            patch: WirePatch(patch),
-            writer: None,
-            precondition: None,
-            root_containers: roots,
-            doc_schema: None,
-        })?);
-        Ok(())
-    }
-
     pub fn is_tombstoned(&self, workspace_id: &WorkspaceId, schedule_id: &str) -> PortResult<bool> {
         let registry = schedule_registry_room(workspace_id);
         Ok(self
@@ -189,30 +158,7 @@ impl EngineScheduleRepo {
         workspace_id: &WorkspaceId,
         key_id: &str,
         flock_val: &Value,
-        scope: ScheduleScope,
     ) -> PortResult<Option<ScheduleRecord>> {
-        // Existing Rust-written records serialize the full `ScheduleRecord` directly in Flock.
-        if let Ok(mut rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone()) {
-            if rec.schedule_id != key_id || &rec.workspace_id != workspace_id {
-                return Ok(None);
-            }
-            if !self.rust_doc_matches_record(workspace_id, key_id, &rec)? {
-                return Ok(None);
-            }
-            if matches!(scope, ScheduleScope::Managed)
-                && self.is_activation_import_fenced(workspace_id, key_id, &rec.activation_id)?
-            {
-                rec.enabled = false;
-            }
-            return Ok(Some(rec));
-        }
-
-        // Keep TS-published definitions out of `Managed` execution until host
-        // ownership, workspace/E2EE authorization, cloud sync gating, and full
-        // execution fields (project, agent options, MCP, scheduledMessage) are wired.
-        if matches!(scope, ScheduleScope::Managed) {
-            return Ok(None);
-        }
         let Some(row) = parse_ts_registry_row(key_id, flock_val) else {
             return Ok(None);
         };
@@ -227,30 +173,6 @@ impl EngineScheduleRepo {
             return Ok(None);
         }
         Ok(Some(doc.into_schedule_record(workspace_id, &row)))
-    }
-
-    pub(super) fn rust_doc_matches_record(
-        &self,
-        workspace_id: &WorkspaceId,
-        schedule_id: &str,
-        rec: &ScheduleRecord,
-    ) -> PortResult<bool> {
-        let Some((_, doc_val)) =
-            self.doc_read_with_tx(workspace_id, &schedule_doc_room(schedule_id))?
-        else {
-            return Ok(true);
-        };
-        let Some(def_val) = doc_val.get("definition") else {
-            return Ok(true);
-        };
-        let Ok(doc_rec) = serde_json::from_value::<ScheduleRecord>(def_val.clone()) else {
-            return Ok(true);
-        };
-        Ok(doc_rec.schedule_id == rec.schedule_id
-            && doc_rec.workspace_id == rec.workspace_id
-            && doc_rec.enabled == rec.enabled
-            && doc_rec.activation_id == rec.activation_id
-            && doc_rec.definition_fingerprint == rec.definition_fingerprint)
     }
 
     pub(super) fn put_schedule_row_cas(
@@ -354,28 +276,6 @@ impl TsScheduleRegistryRow {
             project_kind: self.project_kind,
             project_key: self.project_key,
         }
-    }
-}
-
-fn rust_record_to_summary(rec: ScheduleRecord) -> ScheduleSummary {
-    ScheduleSummary {
-        schedule_id: rec.schedule_id,
-        title: rec.title,
-        owner_id: rec.author_user_id,
-        machine_id: rec.machine_id,
-        enabled: rec.enabled,
-        activation_id: rec.activation_id,
-        active_from: rec.active_from,
-        trigger: rec.rule,
-        destination: rec.destination,
-        agent_config_id: rec.adapter_id,
-        definition_fingerprint: rec.definition_fingerprint,
-        elevated_permissions: false,
-        created_at: None,
-        updated_at: None,
-        scheduled_message: None,
-        project_kind: None,
-        project_key: None,
     }
 }
 
@@ -897,14 +797,6 @@ pub(super) fn ts_doc_matches_registry_row(
         && row.definition_fingerprint == doc.computed_fingerprint
 }
 
-// The TS document is the source of truth for the full message, import
-// fence and activation. A display projection cannot be written back or run.
-#[derive(Clone, Copy)]
-enum ScheduleScope {
-    Catalog,
-    Managed,
-}
-
 impl EngineScheduleRepo {
     pub(super) fn now_pause_timestamp_ms(&self, min_floor_ms: i64) -> i64 {
         let clock_ms = self
@@ -915,70 +807,6 @@ impl EngineScheduleRepo {
         clock_ms
             .max(min_floor_ms.saturating_add(1))
             .min(MAX_SCHEDULE_DATE_MS)
-    }
-
-    fn pause_rust_record(
-        &self,
-        workspace_id: &WorkspaceId,
-        schedule_id: &str,
-        author: &UserId,
-        flock_tx_id: TxId,
-        flock_val: &Value,
-        mut rec: ScheduleRecord,
-    ) -> PortResult<bool> {
-        if rec.schedule_id != schedule_id || &rec.workspace_id != workspace_id {
-            return Err(PortError::new(
-                PortErrorKind::NotFound,
-                format!("schedule '{schedule_id}' not found"),
-            ));
-        }
-        if &rec.author_user_id != author {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "only the Schedule owner can pause it",
-            ));
-        }
-        if !self.rust_doc_matches_record(workspace_id, schedule_id, &rec)? {
-            return Err(PortError::new(
-                PortErrorKind::Conflict,
-                "schedule summary and definition are out of sync; wait for sync and retry",
-            ));
-        }
-        if !rec.enabled {
-            return Ok(false);
-        }
-        rec.enabled = false;
-        rec.content_revision = rec.content_revision.saturating_add(1);
-        let next_val = serde_json::to_value(&rec)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        let doc_room = schedule_doc_room(schedule_id);
-        let roots = BTreeMap::from([("definition".to_string(), DocRootContainerKind::Map)]);
-        let doc_precondition = match self.doc_read_with_tx(workspace_id, &doc_room)? {
-            Some((doc_tx_id, _)) => Some(WritePrecondition::Cas {
-                expected_room_tx_id: doc_tx_id,
-            }),
-            None => {
-                self.hub
-                    .ensure_room(workspace_id, &doc_room, roots.clone())?;
-                None
-            }
-        };
-        let wire = value_to_wire(&next_val)?;
-        let patch = JsonPatch::from(vec![JsonOp::Set {
-            path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
-            value: wire.0,
-        }]);
-        drop(self.hub.execute(ClientRequest::DocApplyPatch {
-            namespace: workspace_id.0.clone(),
-            room: doc_room,
-            patch: WirePatch(patch),
-            writer: None,
-            precondition: doc_precondition,
-            root_containers: roots,
-            doc_schema: None,
-        })?);
-        self.put_schedule_row_cas(workspace_id, schedule_id, flock_val, &next_val, flock_tx_id)?;
-        Ok(true)
     }
 
     fn pause_ts_schedule(
@@ -1166,7 +994,6 @@ impl EngineScheduleRepo {
 
     fn scan_records<T>(
         &self,
-        scope: ScheduleScope,
         workspace_id: &WorkspaceId,
         mut project: impl FnMut(ScheduleRecord, &Value) -> Option<T>,
     ) -> PortResult<BTreeMap<String, T>> {
@@ -1189,7 +1016,7 @@ impl EngineScheduleRepo {
             if tombstoned.contains(key_id) || records.contains_key(key_id) {
                 continue;
             }
-            if let Some(rec) = self.resolve_schedule_record(workspace_id, key_id, &val, scope)?
+            if let Some(rec) = self.resolve_schedule_record(workspace_id, key_id, &val)?
                 && let Some(row) = project(rec, &val)
             {
                 records.insert(key_id.clone(), row);
@@ -1200,7 +1027,6 @@ impl EngineScheduleRepo {
 
     fn list_records(
         &self,
-        scope: ScheduleScope,
         workspace_id: &WorkspaceId,
         query: Option<&str>,
         limit: usize,
@@ -1210,7 +1036,7 @@ impl EngineScheduleRepo {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_ascii_lowercase);
-        let records = self.scan_records(scope, workspace_id, |rec, _| {
+        let records = self.scan_records(workspace_id, |rec, _| {
             if let Some(ref q) = needle {
                 let matched = rec.schedule_id.to_ascii_lowercase().contains(q)
                     || rec.title.to_ascii_lowercase().contains(q)
@@ -1231,7 +1057,6 @@ impl EngineScheduleRepo {
 
     fn get_record(
         &self,
-        scope: ScheduleScope,
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>> {
@@ -1245,7 +1070,7 @@ impl EngineScheduleRepo {
         else {
             return Ok(None);
         };
-        self.resolve_schedule_record(workspace_id, schedule_id, &val, scope)
+        self.resolve_schedule_record(workspace_id, schedule_id, &val)
     }
 }
 
@@ -1277,16 +1102,10 @@ impl ScheduleRepoPort for EngineScheduleRepo {
             if tombstoned.contains(key_id) || rows.contains_key(key_id) {
                 continue;
             }
-            let summary = if let Ok(rec) = serde_json::from_value::<ScheduleRecord>(val.clone()) {
-                if rec.schedule_id != *key_id || &rec.workspace_id != workspace_id {
-                    continue;
-                }
-                rust_record_to_summary(rec)
-            } else if let Some(row) = parse_ts_registry_row(key_id, &val) {
-                row.into_schedule_summary()
-            } else {
+            let Some(row) = parse_ts_registry_row(key_id, &val) else {
                 continue;
             };
+            let summary = row.into_schedule_summary();
             if needle
                 .as_ref()
                 .is_some_and(|q| !summary.title.to_lowercase().contains(q))
@@ -1312,7 +1131,7 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         limit: usize,
         offset: usize,
     ) -> PortResult<Vec<ScheduleRecord>> {
-        self.list_records(ScheduleScope::Catalog, workspace_id, query, limit, offset)
+        self.list_records(workspace_id, query, limit, offset)
     }
 
     fn get_schedule(
@@ -1320,24 +1139,7 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<ScheduleRecord>> {
-        self.get_record(ScheduleScope::Catalog, workspace_id, schedule_id)
-    }
-
-    fn list_managed_schedules(
-        &self,
-        workspace_id: &WorkspaceId,
-        limit: usize,
-        offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
-        self.list_records(ScheduleScope::Managed, workspace_id, None, limit, offset)
-    }
-
-    fn get_managed_schedule(
-        &self,
-        workspace_id: &WorkspaceId,
-        schedule_id: &str,
-    ) -> PortResult<Option<ScheduleRecord>> {
-        self.get_record(ScheduleScope::Managed, workspace_id, schedule_id)
+        self.get_record(workspace_id, schedule_id)
     }
 
     fn list_ts_executable_schedules(
@@ -1395,37 +1197,6 @@ impl ScheduleRepoPort for EngineScheduleRepo {
                 }
                 Err(err) => return Err(err),
             };
-
-        if let Ok(mut rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone()) {
-            if rec.schedule_id != schedule_id || &rec.workspace_id != workspace_id {
-                return Ok(ScheduleRunAuthority::Indeterminate);
-            }
-            match self.rust_doc_matches_record(workspace_id, schedule_id, &rec) {
-                Ok(true) => {}
-                Ok(false) => return Ok(ScheduleRunAuthority::Indeterminate),
-                Err(err) if is_non_authoritative_err(&err) => {
-                    return Ok(ScheduleRunAuthority::Indeterminate);
-                }
-                Err(err) => return Err(err),
-            }
-            match self.is_activation_import_fenced(workspace_id, schedule_id, &rec.activation_id) {
-                Ok(true) => rec.enabled = false,
-                Ok(false) => {}
-                Err(err) if is_non_authoritative_err(&err) => {
-                    return Ok(ScheduleRunAuthority::Indeterminate);
-                }
-                Err(err) => return Err(err),
-            }
-            let active_match = rec.enabled
-                && &rec.machine_id == expected.local_machine_id
-                && rec.activation_id == expected.activation_id
-                && rec.definition_fingerprint == expected.definition_fingerprint;
-            return Ok(if active_match {
-                ScheduleRunAuthority::ManagedActive(Box::new(rec))
-            } else {
-                ScheduleRunAuthority::Invalidated
-            });
-        }
 
         let Some(row) = parse_ts_registry_row(schedule_id, &flock_val) else {
             return Ok(ScheduleRunAuthority::Indeterminate);
@@ -1558,7 +1329,7 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         if let Some(ref rule) = patch.rule {
             validate_schedule_rule(rule)?;
         }
-        let Some(existing) = self.get_managed_schedule(workspace_id, &schedule_id)? else {
+        let Some(existing) = self.get_schedule(workspace_id, &schedule_id)? else {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("schedule '{schedule_id}' not found"),
@@ -1647,16 +1418,6 @@ impl ScheduleRepoPort for EngineScheduleRepo {
                 format!("schedule '{schedule_id}' not found"),
             ));
         };
-        if let Ok(rec) = serde_json::from_value::<ScheduleRecord>(flock_val.clone()) {
-            return self.pause_rust_record(
-                workspace_id,
-                &schedule_id,
-                author,
-                flock_tx_id,
-                &flock_val,
-                rec,
-            );
-        }
         self.pause_ts_schedule(
             workspace_id,
             invoking_session_id,

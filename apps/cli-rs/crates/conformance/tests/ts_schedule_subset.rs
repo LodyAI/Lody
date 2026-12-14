@@ -1753,11 +1753,6 @@ async fn ts_subset_negative_gates_never_dispatch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_across_restarts_until_imported_or_revoked()
  {
-    use lody_ports::{
-        ScheduleDestination, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRecord,
-        ScheduleRetryPolicy,
-    };
-
     let env = FixtureEnv::new("lw_local_shared_handoff", "local:owner-1");
     let slot_ms: i64 = 1_776_000_060_000;
     let max_age_ms: i64 = 3_600_000;
@@ -2090,52 +2085,6 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
                 );
             }
         }
-        runtime.shutdown().await;
-    }
-
-    // Also add a normal native Rust Managed schedule in the same workspace:
-    // unseen TS runs must NOT block normal workspace tasks.
-    {
-        let hub = env.open_hub();
-        let clock = Arc::new(VirtualClock::new(now_past_max_age as u64));
-        let (runtime, ledger, repo, _acp) = env.open_runtime(&hub, clock, None);
-        repo.upsert_schedule(&ScheduleRecord {
-            schedule_id: "sched-rust-normal".to_string(),
-            workspace_id: env.ws.clone(),
-            session_id: None,
-            author_user_id: UserId(env.owner.clone()),
-            machine_id: env.mid.clone(),
-            title: "Rust Sibling".to_string(),
-            rule: json!({ "kind": "once", "at": "2099-02-01T00:00:00.000Z" }),
-            prompt_text: "Sibling future run".to_string(),
-            enabled: true,
-            activation_id: "act-rust-sib".to_string(),
-            active_from: now_past_max_age - 1_000,
-            misfire_policy: ScheduleMisfirePolicy::RunOnce,
-            overlap_policy: ScheduleOverlapPolicy::Skip,
-            destination: ScheduleDestination::NewSession,
-            retry_policy: ScheduleRetryPolicy::default(),
-            adapter_id: "codex".to_string(),
-            definition_fingerprint: "fp-rust-sib".to_string(),
-            content_revision: 1,
-        })
-        .unwrap();
-
-        let next_wake = tick_schedules(&runtime, &env.ws, &env.owner, now_past_max_age).await;
-        let expected_future =
-            lody_kernel::parse_rfc3339_millis("2099-02-01T00:00:00.000Z").unwrap();
-        assert_eq!(next_wake, Some(expected_future));
-        assert!(
-            ledger
-                .read_planning_cursor(&env.ws, "sched-rust-normal", "act-rust-sib")
-                .unwrap()
-                .is_some()
-        );
-        // Native sibling tick still leaves all unseen TS runs intact.
-        assert_eq!(
-            ledger.get_run(&rk_prep_only).unwrap().unwrap().state,
-            ScheduleRunState::SessionPrepared
-        );
         runtime.shutdown().await;
     }
 

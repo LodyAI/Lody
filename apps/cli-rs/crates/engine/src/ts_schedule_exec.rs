@@ -7,8 +7,8 @@ use crate::hub::LoroEngineHub;
 use chrono::DateTime;
 use lody_ports::{
     PURE_LOCAL_FORBIDDEN_FILES, PortError, PortErrorKind, PortResult, ScheduleDestination,
-    ScheduleRecord, TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode,
-    pure_local_catalog_owner, validate_schedule_identifier, validate_schedule_prompt,
+    TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode, pure_local_catalog_owner,
+    validate_schedule_identifier, validate_schedule_prompt,
 };
 use loro_repo_engine::RoomKey;
 use serde_json::{Map, Value};
@@ -288,9 +288,6 @@ impl EngineScheduleRepo {
         key_id: &str,
         flock_val: &Value,
     ) -> PortResult<Option<TsExecutableSchedule>> {
-        if serde_json::from_value::<ScheduleRecord>(flock_val.clone()).is_ok() {
-            return Ok(None);
-        }
         let Some(row) = parse_ts_registry_row(key_id, flock_val) else {
             return Ok(None);
         };
