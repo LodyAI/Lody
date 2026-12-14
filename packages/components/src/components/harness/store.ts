@@ -308,10 +308,27 @@ export function availableModels(s: HarnessState) {
 }
 
 /**
+ * Whether a stored model selector names this Provider: the bare id, or the
+ * canonical `providerId/modelId` selector. The slash keeps a Provider from
+ * matching a longer id that merely starts with it.
+ */
+export function modelSelectorUsesProvider(
+  selector: unknown,
+  providerId: string
+): selector is string {
+  return (
+    typeof selector === 'string' &&
+    (selector === providerId || selector.startsWith(`${providerId}/`))
+  );
+}
+
+/**
  * A model pick stays valid while its provider is still in the machine's last
  * read — the Models page's real pool comes from the capability probe, which
  * only exists because a provider signed in. Unknown ids clear; the page shows
- * the list with nothing selected rather than a pick it cannot name.
+ * the list with nothing selected rather than a pick it cannot name. Explicit
+ * profile picks survive that read because another device may still serve the
+ * model; deleting the Provider drops them through `forgetProviderModels`.
  */
 function reconcileModels(s: HarnessState): HarnessState {
   if (s.status !== 'ready' && s.status !== 'mirrored') return s;
@@ -411,6 +428,27 @@ export const harness = {
       ...(nextDeviceSetup ? { deviceSetup: nextDeviceSetup } : {}),
       activeDevice: state.activeDevice === device ? null : state.activeDevice,
     });
+  },
+
+  /**
+   * A deleted Provider cannot serve its model selectors again. Unlike a
+   * machine read that may be partial, this is final, so an explicit profile
+   * pick must not survive it and shadow every device's own selection.
+   */
+  forgetProviderModels(providerId: string) {
+    const profile = { ...state.profile };
+    const cleared: ConfigKey[] = [];
+    if (modelSelectorUsesProvider(profile.mainModel, providerId)) {
+      profile.mainModel = '';
+      cleared.push('mainModel');
+    }
+    if (modelSelectorUsesProvider(profile.subModel, providerId)) {
+      profile.subModel = '';
+      cleared.push('subModel');
+    }
+    if (!cleared.length) return;
+    const profileKeys = state.profileKeys?.filter((key) => !cleared.includes(key));
+    commit({ ...state, profile, ...(profileKeys ? { profileKeys } : {}) });
   },
 
   set<K extends ConfigKey>(scope: Scope, key: K, value: HarnessConfig[K]) {

@@ -34,6 +34,7 @@ import { Settings } from '../src/components/harness/settings';
 import { ModelsPanel, PermissionsPanel, ProvidersPanel } from '../src/components/harness/panels';
 import {
   SorbetBridge,
+  sorbet,
   sorbetStoreAccess,
   supportsSorbetEndpointEdit,
   supportsSorbetHostSettings,
@@ -343,6 +344,32 @@ describe('an unreadable machine store', () => {
     }
   };
 
+  /** Mount one button that runs a bridge action and wait until that action settles. */
+  const renderAction = async (label: string, run: () => Promise<void>) => {
+    const finished = { current: false };
+    await render(
+      <SorbetBridge>
+        <button
+          type="button"
+          onClick={() => {
+            void run().finally(() => {
+              finished.current = true;
+            });
+          }}
+        >
+          {label}
+        </button>
+      </SorbetBridge>
+    );
+    await act(async () => {
+      container.querySelector('button')?.click();
+      for (let turn = 0; turn < 20 && !finished.current; turn += 1) {
+        await Promise.resolve();
+      }
+    });
+    expect(finished.current).toBe(true);
+  };
+
   it('reports the workspace before reaching for RPC the machine does not answer', async () => {
     await render(
       <SorbetBridge>
@@ -394,6 +421,56 @@ describe('an unreadable machine store', () => {
       (button) => button.textContent?.trim() === 'Add endpoint'
     );
     expect(add?.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('drops an explicit profile model pick when the endpoint that served it is removed', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    harness.setProfileDefault('mainModel', 'gateway/meridian');
+    const deleted: string[] = [];
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetProviders: async (
+        id: string,
+        request: { method: string; params?: { providerId?: string } }
+      ) => {
+        if (request.method === 'sorbet/providers-delete') {
+          deleted.push(request.params?.providerId ?? '');
+          return { type: 'sorbet/providers-delete' };
+        }
+        return runtime.requestLocalSorbetProviders(id, request);
+      },
+    } as never);
+
+    await renderAction('delete', () => sorbet.deleteEndpoint('gateway'));
+
+    expect(deleted).toEqual(['gateway']);
+    expect(getHarness().profile.mainModel).toBe('');
+    expect(getHarness().profileKeys ?? []).not.toContain('mainModel');
+  });
+
+  it('keeps an explicit profile model pick when the Provider is only disconnected', async () => {
+    getDefaultStore().set(localMachineIdAtom, machineId);
+    harness.setProfileDefault('mainModel', 'anthropic/claude-sonnet');
+    const loggedOut: string[] = [];
+    getDefaultStore().set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      requestLocalSorbetCredentials: async (
+        id: string,
+        request: { method: string; params?: { providerId?: string } }
+      ) => {
+        if (request.method === 'sorbet/credentials-logout') {
+          loggedOut.push(request.params?.providerId ?? '');
+          return { type: 'sorbet/credentials-logout' };
+        }
+        return runtime.requestLocalSorbetCredentials(id, request);
+      },
+    } as never);
+
+    await renderAction('disconnect', () => sorbet.disconnect('anthropic'));
+
+    expect(loggedOut).toEqual(['anthropic']);
+    expect(getHarness().profile.mainModel).toBe('anthropic/claude-sonnet');
+    expect(getHarness().profileKeys).toContain('mainModel');
   });
 
   it('does not ask for a provider before a model list it could not read', async () => {
