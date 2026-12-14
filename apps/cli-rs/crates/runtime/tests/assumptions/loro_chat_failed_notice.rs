@@ -839,8 +839,10 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
     );
 
     // Close and reopen hub + runtime: chat_failed notices survive restart in session/history-read.
+    runtime.shutdown().await;
     drop(rpc);
     drop(runtime);
+    hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
     let reopened_hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("reopen");
@@ -1568,6 +1570,8 @@ async fn loro_handover_replays_ts_visible_user_and_delivered_history_across_rest
     // Restart #1, then switch to cfg-b: preserves delivered Turn 1 & Turn 3 dialogue plus
     // visible user turn from Turn 2 without leaking notices, config ids, or secrets.
     rt1.shutdown().await;
+    drop(rt1);
+    hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
     let hub2 = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("reopen 1");
@@ -1669,6 +1673,8 @@ async fn loro_handover_replays_ts_visible_user_and_delivered_history_across_rest
 
     // Restart #2, then continue on cfg-b: resumes ACP cleanly without duplicating handover replay.
     rt2.shutdown().await;
+    drop(rt2);
+    hub2.suspend_storage().await.expect("suspend hub2");
     drop(hub2);
 
     let hub3 = LoroEngineHub::open_dir(&data_dir, mid).expect("reopen 2");

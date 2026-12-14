@@ -324,8 +324,23 @@ fn build_delete_runtime(
     Arc<lody_engine::LoroEngineHub>,
     Arc<RoomPushSink>,
 ) {
-    let hub =
-        lody_engine::LoroEngineHub::open_dir(data_dir, mid.clone()).expect("open LoroEngineHub");
+    build_delete_runtime_with_hub(data_dir, mid, None, dp_override, acp_controls)
+}
+
+fn build_delete_runtime_with_hub(
+    data_dir: &Path,
+    mid: &MachineId,
+    existing_hub: Option<Arc<lody_engine::LoroEngineHub>>,
+    dp_override: Option<Arc<dyn DataPlaneSyncPort>>,
+    acp_controls: Option<(Arc<AtomicUsize>, Arc<WatchSignal>)>,
+) -> (
+    DaemonRuntime,
+    Arc<lody_engine::LoroEngineHub>,
+    Arc<RoomPushSink>,
+) {
+    let hub = existing_hub.unwrap_or_else(|| {
+        lody_engine::LoroEngineHub::open_dir(data_dir, mid.clone()).expect("open LoroEngineHub")
+    });
     let repo = Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub)));
     let push_sink = Arc::new(RoomPushSink::default());
     let acp: Arc<dyn AcpLauncherPort> = match acp_controls {
@@ -853,8 +868,13 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
             inner: Arc::clone(&hub),
             fail_archive_meta: AtomicBool::new(true),
         });
-        let (runtime, _, push_sink) =
-            build_delete_runtime(&data_dir, &mid, Some(Arc::clone(&dp) as _), None);
+        let (runtime, _, push_sink) = build_delete_runtime_with_hub(
+            &data_dir,
+            &mid,
+            Some(Arc::clone(&hub)),
+            Some(Arc::clone(&dp) as _),
+            None,
+        );
         register_machine_in_meta(&hub, &ws, &mid.0, owner_uid);
         seed_local_project(&hub, &ws, &mid.0, "lp-retry", &repo_dir, 100, json!({}));
         seed_local_project_session(&hub, &ws, &mid.0, "s-retry", "lp-retry", None, false);
@@ -881,6 +901,8 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
                     .is_none()
         })
         .await;
+        runtime.shutdown().await;
+        hub.suspend_storage().await.expect("suspend hub");
     }
 
     // Part 2: Seed a pending command while offline, restart DaemonRuntime, and verify Meta startup recovers it.
@@ -924,6 +946,7 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
             "lp-restart",
             json!({ "v": 1, "requestedAt": 300, "requestedBy": owner_uid }),
         );
+        hub.suspend_storage().await.expect("suspend seeded hub");
         drop(hub);
 
         // Fresh process startup: Meta notification triggers restart recovery.
@@ -940,6 +963,8 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
             .expect("read proj")
             .expect("proj retained");
         assert_eq!(hidden["standaloneVisible"], json!(false));
+        runtime2.shutdown().await;
+        hub2.suspend_storage().await.expect("suspend hub2");
     }
 
     // Part 3: After restart, re-add lp-retry with a newer createdAtMs=350. A stale command
@@ -1771,9 +1796,10 @@ async fn delete_local_project_distinguishes_read_failure_unconfirmed_catalog_cle
         error_ws: ws_err.0.clone(),
         error_signal: WatchSignal::default(),
     });
-    let (runtime, _, push_sink) = build_delete_runtime(
+    let (runtime, _, push_sink) = build_delete_runtime_with_hub(
         &data_dir,
         &mid,
+        Some(Arc::clone(&hub)),
         Some(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>),
         None,
     );

@@ -2489,6 +2489,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
         ],
     )
     .expect("seed session meta");
+    hub.suspend_storage().await.expect("suspend hub");
     drop(hub);
 
     let reopened = lody_engine::LoroEngineHub::open_dir(temp.path(), mid).expect("reopen hub");
@@ -2789,12 +2790,16 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         stop_reason: "end_turn".to_string(),
     });
     runtime.shutdown().await;
+    drop(runtime);
 
     assert_eq!(
         hub.control_machine_agents(&ws_priv, json!({ "action": "list" }))
             .unwrap()["ok"],
         true
     );
+    hub.suspend_storage()
+        .await
+        .expect("suspend hub before reopen");
     drop(hub);
 
     let reopened =

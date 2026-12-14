@@ -35,17 +35,234 @@ pub fn run_differential_suite(
     Ok(())
 }
 
+/// Expected `(user prompt marker, assistant reply substring)` pair for content-level handoff checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedHandoffTurn<'a> {
+    pub user_marker: &'a str,
+    pub assistant_reply: &'a str,
+}
+
+/// Validates that a normalized session history contains the exact expected user/assistant turn
+/// pairs in chronological order without lost turns, duplicates, or misordered replies.
+pub fn verify_handoff_turns_content(
+    stage: &str,
+    summary: &SessionBusinessSummary,
+    expected_turns: &[ExpectedHandoffTurn<'_>],
+) -> Result<(), String> {
+    if summary.archived {
+        return Err(format!(
+            "{stage}: expected active (non-archived) session after handoff, got archived=true"
+        ));
+    }
+    let expected_entries = expected_turns.len() * 2;
+    if summary.turns.len() != expected_entries {
+        return Err(format!(
+            "{stage}: expected exactly {expected_entries} entries ({} user + {} assistant) in chronological order, got {} entries: {:?}",
+            expected_turns.len(),
+            expected_turns.len(),
+            summary.turns.len(),
+            summary.turns
+        ));
+    }
+    for (idx, expected) in expected_turns.iter().enumerate() {
+        let user = &summary.turns[idx * 2];
+        let assistant = &summary.turns[idx * 2 + 1];
+        if user.role != "user" {
+            return Err(format!(
+                "{stage}: turn {} entry {} expected role='user', got '{}': {:?}",
+                idx + 1,
+                idx * 2,
+                user.role,
+                summary.turns
+            ));
+        }
+        if user.status.as_deref() != Some("handled") {
+            return Err(format!(
+                "{stage}: turn {} user entry expected status='handled', got {:?}: {:?}",
+                idx + 1,
+                user.status,
+                user
+            ));
+        }
+        if !user.visible_text.contains(expected.user_marker) {
+            return Err(format!(
+                "{stage}: turn {} user entry missing expected marker '{}'; actual visible_text='{}'",
+                idx + 1,
+                expected.user_marker,
+                user.visible_text
+            ));
+        }
+        if assistant.role != "assistant" {
+            return Err(format!(
+                "{stage}: turn {} entry {} expected role='assistant', got '{}': {:?}",
+                idx + 1,
+                idx * 2 + 1,
+                assistant.role,
+                summary.turns
+            ));
+        }
+        if assistant.finished != Some(true) {
+            return Err(format!(
+                "{stage}: turn {} assistant entry expected finished=true, got {:?}: {:?}",
+                idx + 1,
+                assistant.finished,
+                assistant
+            ));
+        }
+        if !assistant.visible_text.contains(expected.assistant_reply) {
+            return Err(format!(
+                "{stage}: turn {} assistant entry missing expected reply '{}'; actual visible_text='{}'",
+                idx + 1,
+                expected.assistant_reply,
+                assistant.visible_text
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates session-level metadata fields returned in a session history JSON payload.
+pub fn verify_handoff_session_metadata(
+    stage: &str,
+    history_payload: &Value,
+    expected_session_id: &str,
+) -> Result<(), String> {
+    if let Some(actual_sid) = history_payload.get("sessionId").and_then(Value::as_str)
+        && actual_sid != expected_session_id
+    {
+        return Err(format!(
+            "{stage}: history payload sessionId mismatch: expected '{expected_session_id}', got '{actual_sid}'"
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_path_lossy(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .trim_end_matches(['/', '\\'])
+        .to_string()
+}
+
+/// Validates that `local-project/list` preserves the registered project id, name, and root path
+/// under `workspace_id` across a daemon handoff.
+pub fn verify_handoff_project_visible(
+    stage: &str,
+    list_response: &Value,
+    workspace_id: &str,
+    expected_project_id: &str,
+    expected_name: &str,
+    expected_root: &Path,
+) -> Result<(), String> {
+    if list_response.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!(
+            "{stage}: local-project/list returned non-ok response: {list_response}"
+        ));
+    }
+    let workspaces = list_response
+        .get("result")
+        .and_then(|r| r.get("workspaces"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!("{stage}: local-project/list missing result.workspaces array: {list_response}")
+        })?;
+    let ws = workspaces
+        .iter()
+        .find(|w| {
+            w.get("workspaceId")
+                .or_else(|| w.get("id"))
+                .and_then(Value::as_str)
+                == Some(workspace_id)
+        })
+        .ok_or_else(|| {
+            format!(
+                "{stage}: workspace '{workspace_id}' missing from local-project/list: {list_response}"
+            )
+        })?;
+    let projects = ws
+        .get("projects")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!("{stage}: workspace '{workspace_id}' missing projects array: {ws}")
+        })?;
+    let project = projects
+        .iter()
+        .find(|p| {
+            p.get("localProjectId")
+                .or_else(|| p.get("id"))
+                .and_then(Value::as_str)
+                == Some(expected_project_id)
+        })
+        .ok_or_else(|| {
+            format!(
+                "{stage}: project '{expected_project_id}' missing in workspace '{workspace_id}' after handoff: {ws}"
+            )
+        })?;
+    let actual_name = project.get("name").and_then(Value::as_str).unwrap_or("");
+    if actual_name != expected_name {
+        return Err(format!(
+            "{stage}: project '{expected_project_id}' name mismatch: expected '{expected_name}', got '{actual_name}'"
+        ));
+    }
+    let actual_root = project
+        .get("rootPath")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            format!("{stage}: project '{expected_project_id}' missing rootPath: {project}")
+        })?;
+    let expected_canon = canonical_path_lossy(expected_root);
+    let actual_canon = canonical_path_lossy(Path::new(actual_root));
+    if actual_canon != expected_canon {
+        return Err(format!(
+            "{stage}: project '{expected_project_id}' rootPath mismatch: expected '{expected_canon}', got '{actual_canon}'"
+        ));
+    }
+    Ok(())
+}
+
 pub fn run_shared_data_dir_handoff(
     node_target: &TargetBinary,
     rust_target: &TargetBinary,
     scripted_acp_bin: &Path,
 ) -> Result<SessionBusinessSummary, String> {
+    const TURN_1_MARKER: &str = "[MARK:handoff-1]";
+    const TURN_1_REPLY: &str = "Reply from Node turn 1";
+    const TURN_2_MARKER: &str = "[MARK:handoff-2]";
+    const TURN_2_REPLY: &str = "Reply from Rust turn 2";
+    const PROJECT_NAME: &str = "synthetic-repo";
+
+    let turn_1_expected = [ExpectedHandoffTurn {
+        user_marker: TURN_1_MARKER,
+        assistant_reply: TURN_1_REPLY,
+    }];
+    let both_turns_expected = [
+        ExpectedHandoffTurn {
+            user_marker: TURN_1_MARKER,
+            assistant_reply: TURN_1_REPLY,
+        },
+        ExpectedHandoffTurn {
+            user_marker: TURN_2_MARKER,
+            assistant_reply: TURN_2_REPLY,
+        },
+    ];
+
     let mut sandbox = ConformanceSandbox::new(scripted_acp_bin.to_path_buf())
         .map_err(|e| format!("sandbox init: {e}"))?;
 
+    // Stage 1: Baseline (Node) creates project + session turn 1.
     let ipc_a = sandbox.start_daemon(node_target)?;
     let (workspace_id, machine_id) = discover_local_identity(&sandbox, &ipc_a)?;
     let project_id = register_project(&sandbox, &ipc_a, &workspace_id, &machine_id)?;
+    let projects_a = list_projects(&ipc_a, &workspace_id, &machine_id)?;
+    verify_handoff_project_visible(
+        "stage1-node-project",
+        &projects_a,
+        &workspace_id,
+        &project_id,
+        PROJECT_NAME,
+        &sandbox.project_dir,
+    )?;
 
     let session_id = "00000000-0000-4000-8000-000000000101";
     create_custom_acp_session(
@@ -59,10 +276,49 @@ pub fn run_shared_data_dir_handoff(
         "turn-handoff-1",
         "[SCRIPTED:REPLY:Reply from Node turn 1] [MARK:handoff-1]",
     )?;
-    let _ = wait_for_settled_turn(&sandbox, node_target, session_id, 1)?;
+    let history_a = wait_for_settled_turn(&sandbox, node_target, session_id, 1)?;
+    verify_handoff_session_metadata("stage1-node-session", &history_a, session_id)?;
+    let summary_a =
+        normalize_history_payload(&history_a, Some("idle".to_string()), false, Vec::new());
+    verify_handoff_turns_content("stage1-node-turn1", &summary_a, &turn_1_expected)?;
     sandbox.stop_daemon()?;
 
+    // Stage 2: Candidate (Rust) inherits the same LODY_DATA_DIR, must see project + Node turn 1,
+    // and then appends Rust turn 2.
     let ipc_b = sandbox.start_daemon(rust_target)?;
+    let (ws_b, mid_b) = discover_local_identity(&sandbox, &ipc_b)?;
+    if ws_b != workspace_id || mid_b != machine_id {
+        return Err(format!(
+            "stage2-node-to-rust-identity: expected (workspace={workspace_id}, machine={machine_id}), got (workspace={ws_b}, machine={mid_b})"
+        ));
+    }
+    let projects_b = list_projects(&ipc_b, &workspace_id, &machine_id)?;
+    verify_handoff_project_visible(
+        "stage2-node-to-rust-project",
+        &projects_b,
+        &workspace_id,
+        &project_id,
+        PROJECT_NAME,
+        &sandbox.project_dir,
+    )?;
+    let pre_chat_history_b = read_session_history_cli(&sandbox, rust_target, session_id)?;
+    verify_handoff_session_metadata(
+        "stage2-node-to-rust-pre-chat-session",
+        &pre_chat_history_b,
+        session_id,
+    )?;
+    let pre_chat_summary_b = normalize_history_payload(
+        &pre_chat_history_b,
+        Some("idle".to_string()),
+        false,
+        Vec::new(),
+    );
+    verify_handoff_turns_content(
+        "stage2-node-to-rust-pre-chat-history",
+        &pre_chat_summary_b,
+        &turn_1_expected,
+    )?;
+
     send_custom_acp_chat(
         &ipc_b,
         &sandbox,
@@ -72,19 +328,41 @@ pub fn run_shared_data_dir_handoff(
         "turn-handoff-2",
         "[SCRIPTED:REPLY:Reply from Rust turn 2] [MARK:handoff-2]",
     )?;
-    let _ = wait_for_settled_turn(&sandbox, rust_target, session_id, 2)?;
+    let history_b = wait_for_settled_turn(&sandbox, rust_target, session_id, 2)?;
+    verify_handoff_session_metadata("stage2-rust-after-turn2-session", &history_b, session_id)?;
+    let summary_b =
+        normalize_history_payload(&history_b, Some("idle".to_string()), false, Vec::new());
+    verify_handoff_turns_content("stage2-rust-after-turn2", &summary_b, &both_turns_expected)?;
     sandbox.stop_daemon()?;
 
-    let _ipc_c = sandbox.start_daemon(node_target)?;
-    let history = read_session_history_cli(&sandbox, node_target, session_id)?;
-    let summary = normalize_history_payload(&history, Some("idle".to_string()), false, Vec::new());
-    if summary.turns.len() < 4 {
+    // Stage 3: Baseline (Node) restarts on the same LODY_DATA_DIR and must preserve project +
+    // both turns in exact chronological order without loss or misordering.
+    let ipc_c = sandbox.start_daemon(node_target)?;
+    let (ws_c, mid_c) = discover_local_identity(&sandbox, &ipc_c)?;
+    if ws_c != workspace_id || mid_c != machine_id {
         return Err(format!(
-            "expected 4 entries (2 user + 2 assistant) after Node->Rust->Node handoff, got: {:?}",
-            summary
+            "stage3-rust-to-node-identity: expected (workspace={workspace_id}, machine={machine_id}), got (workspace={ws_c}, machine={mid_c})"
         ));
     }
-    Ok(summary)
+    let projects_c = list_projects(&ipc_c, &workspace_id, &machine_id)?;
+    verify_handoff_project_visible(
+        "stage3-rust-to-node-project",
+        &projects_c,
+        &workspace_id,
+        &project_id,
+        PROJECT_NAME,
+        &sandbox.project_dir,
+    )?;
+    let history_c = read_session_history_cli(&sandbox, node_target, session_id)?;
+    verify_handoff_session_metadata("stage3-rust-to-node-session", &history_c, session_id)?;
+    let summary_c =
+        normalize_history_payload(&history_c, Some("idle".to_string()), false, Vec::new());
+    verify_handoff_turns_content(
+        "stage3-rust-to-node-history",
+        &summary_c,
+        &both_turns_expected,
+    )?;
+    Ok(summary_c)
 }
 
 pub fn scenario_project_and_multi_turn_conversation(
@@ -413,6 +691,19 @@ fn register_project(
         .ok_or_else(|| format!("missing localProjectId in project add output: {parsed}"))
 }
 
+fn list_projects(
+    ipc: &LocalIpcClient,
+    workspace_id: &str,
+    machine_id: &str,
+) -> Result<Value, String> {
+    ipc.project_control(&json!({
+        "type": "local-project/list",
+        "machineId": machine_id,
+        "workspaceId": workspace_id,
+    }))
+    .map_err(|e| format!("project list IPC failed: {e}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_custom_acp_session(
     ipc: &LocalIpcClient,
@@ -604,4 +895,165 @@ fn wait_for_pending_permission_request(
     Err(format!(
         "timed out waiting for pending permission request in {session_id}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::summary::TurnBusinessSummary;
+
+    fn make_turn(
+        role: &str,
+        status: Option<&str>,
+        finished: Option<bool>,
+        text: &str,
+    ) -> TurnBusinessSummary {
+        TurnBusinessSummary {
+            role: role.to_string(),
+            status: status.map(ToOwned::to_owned),
+            finished,
+            visible_text: text.to_string(),
+            tool_statuses: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn handoff_content_verifier_catches_duplicates_misordering_and_missing_turns() {
+        let expected = [
+            ExpectedHandoffTurn {
+                user_marker: "[MARK:handoff-1]",
+                assistant_reply: "Reply from Node turn 1",
+            },
+            ExpectedHandoffTurn {
+                user_marker: "[MARK:handoff-2]",
+                assistant_reply: "Reply from Rust turn 2",
+            },
+        ];
+
+        let valid = SessionBusinessSummary {
+            session_status: Some("idle".to_string()),
+            archived: false,
+            turns: vec![
+                make_turn(
+                    "user",
+                    Some("handled"),
+                    None,
+                    "[SCRIPTED:REPLY:Reply from Node turn 1] [MARK:handoff-1]",
+                ),
+                make_turn("assistant", None, Some(true), "Reply from Node turn 1"),
+                make_turn(
+                    "user",
+                    Some("handled"),
+                    None,
+                    "[SCRIPTED:REPLY:Reply from Rust turn 2] [MARK:handoff-2]",
+                ),
+                make_turn("assistant", None, Some(true), "Reply from Rust turn 2"),
+            ],
+            changed_files: Vec::new(),
+        };
+        verify_handoff_turns_content("valid", &valid, &expected).expect("valid round-trip passes");
+
+        // 4 entries with duplicated turn 1 (would falsely pass a naive `turns.len() >= 4` check).
+        let duplicated_turn1 = SessionBusinessSummary {
+            turns: vec![
+                valid.turns[0].clone(),
+                valid.turns[1].clone(),
+                valid.turns[0].clone(),
+                valid.turns[1].clone(),
+            ],
+            ..valid.clone()
+        };
+        let dup_err = verify_handoff_turns_content("dup", &duplicated_turn1, &expected)
+            .expect_err("duplicated turn 1 must fail content check");
+        assert!(dup_err.contains("[MARK:handoff-2]"), "err={dup_err}");
+
+        // Swapped chronological order (turn 2 before turn 1).
+        let swapped = SessionBusinessSummary {
+            turns: vec![
+                valid.turns[2].clone(),
+                valid.turns[3].clone(),
+                valid.turns[0].clone(),
+                valid.turns[1].clone(),
+            ],
+            ..valid.clone()
+        };
+        let swap_err = verify_handoff_turns_content("swap", &swapped, &expected)
+            .expect_err("swapped turn order must fail");
+        assert!(swap_err.contains("[MARK:handoff-1]"), "err={swap_err}");
+
+        // Unfinished assistant reply.
+        let unfinished = SessionBusinessSummary {
+            turns: vec![
+                valid.turns[0].clone(),
+                valid.turns[1].clone(),
+                valid.turns[2].clone(),
+                make_turn("assistant", None, Some(false), "Reply from Rust turn 2"),
+            ],
+            ..valid
+        };
+        let unf_err = verify_handoff_turns_content("unfinished", &unfinished, &expected)
+            .expect_err("unfinished assistant turn must fail");
+        assert!(unf_err.contains("finished=true"), "err={unf_err}");
+    }
+
+    #[test]
+    fn handoff_project_and_session_metadata_verifiers_catch_loss_and_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("synthetic-repo");
+        std::fs::create_dir_all(&root).expect("mkdir root");
+
+        let ok_list = json!({
+            "ok": true,
+            "type": "local-project/list",
+            "result": {
+                "workspaces": [{
+                    "workspaceId": "lw_local",
+                    "projects": [{
+                        "localProjectId": "local-project-abc",
+                        "name": "synthetic-repo",
+                        "rootPath": root.to_string_lossy(),
+                    }]
+                }]
+            }
+        });
+        verify_handoff_project_visible(
+            "ok",
+            &ok_list,
+            "lw_local",
+            "local-project-abc",
+            "synthetic-repo",
+            &root,
+        )
+        .expect("matching project passes");
+
+        let empty_list = json!({
+            "ok": true,
+            "type": "local-project/list",
+            "result": { "workspaces": [{ "workspaceId": "lw_local", "projects": [] }] }
+        });
+        let missing_err = verify_handoff_project_visible(
+            "missing",
+            &empty_list,
+            "lw_local",
+            "local-project-abc",
+            "synthetic-repo",
+            &root,
+        )
+        .expect_err("missing project must fail");
+        assert!(
+            missing_err.contains("local-project-abc"),
+            "err={missing_err}"
+        );
+
+        let sid_mismatch = verify_handoff_session_metadata(
+            "sid",
+            &json!({ "sessionId": "other-session" }),
+            "expected-session",
+        )
+        .expect_err("sessionId mismatch must fail");
+        assert!(
+            sid_mismatch.contains("sessionId mismatch"),
+            "err={sid_mismatch}"
+        );
+    }
 }

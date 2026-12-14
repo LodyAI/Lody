@@ -1327,6 +1327,7 @@ fn ts_partial_sync_separates_summary_list_show_and_definition() {
         DataPlaneDelta::DocUpdate { data_base64: doc_c },
     )
     .unwrap();
+    drop(repo);
     drop(hub);
 
     let reopened = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
