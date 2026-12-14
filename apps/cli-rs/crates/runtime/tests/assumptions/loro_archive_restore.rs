@@ -429,8 +429,13 @@ async fn wait_until_loro_handled(
                 Ok(None) => last_observed = "none".to_string(),
                 Err(err) => last_observed = format!("err={err}"),
             }
-            if rx.changed().await.is_err() {
-                panic!("meta notify closed");
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        panic!("meta notify closed");
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(15)) => {}
             }
         }
     })
@@ -460,8 +465,13 @@ async fn wait_until_live_state(
             if live.state == expected_state {
                 return;
             }
-            if rx.changed().await.is_err() {
-                break;
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(15)) => {}
             }
         }
     })

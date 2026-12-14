@@ -1494,14 +1494,18 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
     });
 
     // Wait until phase becomes Running with waiting permission.
-    for _ in 0..200 {
-        if let SessionPhase::Running(r) = handle.inspect_phase().await.expect("phase")
-            && r.pending_permissions.contains_key("perm_1")
-        {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let SessionPhase::Running(r) = handle.inspect_phase().await.expect("phase")
+                && r.pending_permissions.contains_key("perm_1")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("phase did not enter Running with waiting permission");
 
     runtime
         .execute_async(
@@ -1831,22 +1835,26 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
     tokio::time::timeout(Duration::from_secs(2), plain_idle_wait)
         .await
         .expect("plaintext crash recovery settled");
-    for _ in 0..200 {
-        let entries = dp
-            .roost_entries
-            .lock()
-            .expect("roost")
-            .get(&(ws_plain.0.clone(), "s_crash_plain".to_string()))
-            .cloned()
-            .unwrap_or_default();
-        if entries
-            .iter()
-            .any(|e| e.get("id").and_then(Value::as_str) == Some("lody-continue-u_crash_1"))
-        {
-            break;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let entries = dp
+                .roost_entries
+                .lock()
+                .expect("roost")
+                .get(&(ws_plain.0.clone(), "s_crash_plain".to_string()))
+                .cloned()
+                .unwrap_or_default();
+            if entries
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some("lody-continue-u_crash_1"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("plaintext continuation entry did not appear");
     let plain_entries = dp
         .roost_entries
         .lock()
