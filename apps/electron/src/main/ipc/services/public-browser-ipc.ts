@@ -2,15 +2,24 @@ import type { BrowserWindow } from 'electron'
 import { IpcMethod } from 'electron-ipc-decorator'
 import {
   ElectronPublicBrowserBoundsInputSchema,
+  ElectronPublicBrowserClearSiteDataInputSchema,
   ElectronPublicBrowserCreateInputSchema,
   ElectronPublicBrowserIdInputSchema,
+  ElectronPublicBrowserImportCookiesInputSchema,
   ElectronPublicBrowserNavigateInputSchema,
+  ElectronPublicBrowserUrlInputSchema,
   ElectronPublicBrowserVisibilityInputSchema,
+  type ElectronPublicBrowserActionResult,
   type ElectronPublicBrowserBoundsInput,
+  type ElectronPublicBrowserClearSiteDataInput,
   type ElectronPublicBrowserCreateInput,
   type ElectronPublicBrowserIdInput,
+  type ElectronPublicBrowserImportCookiesInput,
+  type ElectronPublicBrowserImportCookiesResult,
+  type ElectronPublicBrowserListProfilesResult,
   type ElectronPublicBrowserNavigateInput,
   type ElectronPublicBrowserResult,
+  type ElectronPublicBrowserUrlInput,
   type ElectronPublicBrowserVisibilityInput
 } from '@lody/shared/electron-ipc'
 import { getDetachedPanelWindow } from '../../detached-panel-windows'
@@ -110,5 +119,54 @@ export class PublicBrowserIpc extends ProductWindowIpcService {
   async destroy(raw: ElectronPublicBrowserIdInput) {
     const input = ElectronPublicBrowserIdInputSchema.parse(raw)
     return getIpcServiceDeps().publicBrowserService.destroy(this.getSenderWindow(), input.browserId)
+  }
+
+  @IpcMethod()
+  async openExternal(
+    raw: ElectronPublicBrowserUrlInput
+  ): Promise<ElectronPublicBrowserActionResult> {
+    const input = ElectronPublicBrowserUrlInputSchema.parse(raw)
+    return await getIpcServiceDeps().publicBrowserService.openExternal(input.url)
+  }
+
+  @IpcMethod()
+  async clearSiteData(
+    raw: ElectronPublicBrowserClearSiteDataInput
+  ): Promise<ElectronPublicBrowserActionResult> {
+    const input = ElectronPublicBrowserClearSiteDataInputSchema.parse(raw)
+    return await getIpcServiceDeps().publicBrowserService.clearSiteData(
+      this.getSenderWindow(),
+      input.browserId,
+      input.url
+    )
+  }
+
+  @IpcMethod()
+  async clearAllData(): Promise<ElectronPublicBrowserActionResult> {
+    return await getIpcServiceDeps().publicBrowserService.clearAllBrowserData()
+  }
+
+  @IpcMethod()
+  async listExternalProfiles(): Promise<ElectronPublicBrowserListProfilesResult> {
+    return await getIpcServiceDeps().browserCookieImportService.listProfiles()
+  }
+
+  @IpcMethod()
+  async importCookies(
+    raw: ElectronPublicBrowserImportCookiesInput
+  ): Promise<ElectronPublicBrowserImportCookiesResult> {
+    const input = ElectronPublicBrowserImportCookiesInputSchema.parse(raw)
+    const deps = getIpcServiceDeps()
+    return await deps.browserCookieImportService.importIntoPublicBrowser({
+      ownerWindow: this.getSenderWindow(),
+      browserId: input.browserId,
+      source: input.source,
+      profileId: input.profileId,
+      url: input.url,
+      getTargetSession: () => deps.publicBrowserService.getSharedSession(),
+      reloadBrowser: (ownerWindow, browserId) => {
+        deps.publicBrowserService.reload(ownerWindow, browserId)
+      }
+    })
   }
 }

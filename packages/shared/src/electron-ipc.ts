@@ -118,6 +118,39 @@ export const ElectronPublicBrowserVisibilityInputSchema = ElectronPublicBrowserI
   { visible: z.boolean(), trackInteraction: z.boolean().optional() }
 ).strict();
 
+export const ElectronPublicBrowserUrlInputSchema = z
+  .object({
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
+export const ElectronPublicBrowserExternalSourceKindSchema = z.enum([
+  'chrome',
+  'chrome-canary',
+  'chrome-beta',
+  'arc',
+  'edge',
+  'brave',
+  'vivaldi',
+  'firefox',
+]);
+
+export const ElectronPublicBrowserImportCookiesInputSchema = z
+  .object({
+    browserId: z.string().trim().min(1).max(200),
+    source: ElectronPublicBrowserExternalSourceKindSchema,
+    profileId: z.string().trim().min(1).max(240),
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
+export const ElectronPublicBrowserClearSiteDataInputSchema = z
+  .object({
+    browserId: z.string().trim().min(1).max(200),
+    url: z.string().trim().min(1).max(16_384),
+  })
+  .strict();
+
 export type ElectronPublicBrowserCreateInput = z.infer<
   typeof ElectronPublicBrowserCreateInputSchema
 >;
@@ -131,6 +164,57 @@ export type ElectronPublicBrowserBoundsInput = z.infer<
 export type ElectronPublicBrowserVisibilityInput = z.infer<
   typeof ElectronPublicBrowserVisibilityInputSchema
 >;
+export type ElectronPublicBrowserUrlInput = z.infer<typeof ElectronPublicBrowserUrlInputSchema>;
+export type ElectronPublicBrowserExternalSourceKind = z.infer<
+  typeof ElectronPublicBrowserExternalSourceKindSchema
+>;
+export type ElectronPublicBrowserImportCookiesInput = z.infer<
+  typeof ElectronPublicBrowserImportCookiesInputSchema
+>;
+export type ElectronPublicBrowserClearSiteDataInput = z.infer<
+  typeof ElectronPublicBrowserClearSiteDataInputSchema
+>;
+
+export type ElectronPublicBrowserExternalProfile = {
+  source: ElectronPublicBrowserExternalSourceKind;
+  browserName: string;
+  profileId: string;
+  profileName: string;
+};
+
+export type ElectronPublicBrowserListProfilesResult =
+  | {
+      ok: true;
+      profiles: ElectronPublicBrowserExternalProfile[];
+      unsupportedNote?: string;
+    }
+  | { ok: false; error: string };
+
+export type ElectronPublicBrowserImportCookiesErrorCode =
+  | 'unsupported_platform'
+  | 'profile_not_found'
+  | 'keychain_denied'
+  | 'invalid_url'
+  | 'read_failed';
+
+export type ElectronPublicBrowserImportCookiesResult =
+  | {
+      ok: true;
+      domain: string;
+      importedCount: number;
+      skippedCount: number;
+      browserName: string;
+      profileName: string;
+    }
+  | {
+      ok: false;
+      code: ElectronPublicBrowserImportCookiesErrorCode;
+      error: string;
+    };
+
+export type ElectronPublicBrowserActionResult =
+  | { ok: true; domain?: string; clearedCount?: number }
+  | { ok: false; error: string };
 
 export type ElectronPublicBrowserPhase = 'idle' | 'loading' | 'ready' | 'error' | 'crashed';
 

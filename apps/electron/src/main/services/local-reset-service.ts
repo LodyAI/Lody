@@ -9,6 +9,7 @@ import {
   type DesktopLocalResetMode
 } from '@lody/shared/node/desktop-local-reset'
 import { mainPlatformKind } from '../platform'
+import { PUBLIC_BROWSER_PARTITION } from './public-browser-session'
 
 /**
  * Set when a `cache` reset was armed, read exactly once by the renderer through
@@ -56,6 +57,13 @@ export async function applyPendingDesktopLocalReset(): Promise<void> {
       await session.defaultSession.clearCache()
     } catch (error) {
       console.error('[Electron] Hard desktop reset did not complete', error)
+    }
+    try {
+      const publicBrowserSession = session.fromPartition(PUBLIC_BROWSER_PARTITION)
+      await publicBrowserSession.clearStorageData()
+      await publicBrowserSession.clearCache()
+    } catch (error) {
+      console.error('[Electron] Hard desktop reset did not clear public browser session', error)
     }
     return
   }

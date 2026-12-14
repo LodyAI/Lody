@@ -1,5 +1,13 @@
 import { useEffect, useRef, type ComponentProps, type FormEvent, type ReactNode } from 'react';
-import { ArrowLeft, ArrowRight, MessageCircle, RefreshCw, Share2, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  ExternalLink,
+  MessageCircle,
+  RefreshCw,
+  Share2,
+  X,
+} from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { Spinner } from '@lody/ui/spinner';
@@ -14,6 +22,7 @@ import {
   type PreviewConnectionStatusProps,
 } from './preview-connection-status';
 import { PreviewDisconnectButton } from './preview-disconnect-button';
+import { PublicBrowserSessionMenu } from './public-browser-session-menu';
 
 const styles = stylex.create({
   toolbarButton: { flexShrink: 0 },
@@ -105,6 +114,8 @@ type SessionBrowserToolbarProps = {
   shareAvailable: boolean;
   hasShareUrl: boolean;
   hasLocalPreview?: boolean;
+  publicBrowserSession?: { browserId: string; url: string };
+  onOpenExternal?: () => void;
   busy: boolean;
   previewFocused?: boolean;
   onExitPreviewFocus?: () => void;
@@ -164,6 +175,8 @@ export function SessionBrowserToolbar({
   shareAvailable,
   hasShareUrl,
   hasLocalPreview = false,
+  publicBrowserSession,
+  onOpenExternal,
   busy,
   previewFocused = false,
   onExitPreviewFocus,
@@ -295,6 +308,22 @@ export function SessionBrowserToolbar({
           </Tooltip.Root>
         ) : null}
 
+        {publicBrowserSession ? (
+          <PublicBrowserSessionMenu
+            browserId={publicBrowserSession.browserId}
+            url={publicBrowserSession.url}
+            disabled={busy}
+          />
+        ) : null}
+        {onOpenExternal ? (
+          <ToolbarButton
+            label={t('sessions.browser.openExternal', 'Open in default browser')}
+            disabled={!shareAvailable || busy}
+            onClick={onOpenExternal}
+          >
+            <ExternalLink {...stylex.props(styles.icon)} />
+          </ToolbarButton>
+        ) : null}
         <Tooltip.Root>
           <Tooltip.Trigger
             render={
