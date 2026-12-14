@@ -31,7 +31,7 @@ import { localMachineIdAtom } from '../src/atoms/local-probe';
 import { activeWorkspaceRuntimeAtom } from '../src/atoms/runtime';
 import { Setup } from '../src/components/harness/setup';
 import { Settings } from '../src/components/harness/settings';
-import { ModelsPanel, ProvidersPanel } from '../src/components/harness/panels';
+import { ModelsPanel, PermissionsPanel, ProvidersPanel } from '../src/components/harness/panels';
 import {
   SorbetBridge,
   sorbetStoreAccess,
@@ -1595,6 +1595,65 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     ).toBe('true');
   });
 
+  it('draws the settings a host-settings write answered with, not the re-read after it', async () => {
+    const requests: Array<{ method: string; params?: unknown }> = [];
+    let reads = 0;
+    store.set(activeWorkspaceRuntimeAtom, {
+      ...runtime,
+      workspaceId: 'remote-ws-host-write',
+      requestLocalSorbetHostSettings: (
+        _id: string,
+        request: { method: string; params?: unknown }
+      ) => {
+        requests.push(request);
+        if (request.method === 'sorbet/host-settings-update') {
+          return Promise.resolve({
+            type: 'sorbet/host-settings-update',
+            settings: { sandboxMode: 'disabled' },
+          });
+        }
+        reads += 1;
+        // The read that follows a write is the recovery path. Leaving it
+        // unanswered proves the control moved on the write's own answer.
+        if (reads > 1) return new Promise(() => {});
+        return Promise.resolve({
+          type: 'sorbet/host-settings-get',
+          settings: { sandboxMode: 'workspace-write' },
+        });
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <Provider store={store}>
+          <SorbetBridge>
+            <PermissionsPanel scope="profile" />
+          </SorbetBridge>
+        </Provider>
+      );
+    });
+    for (let turn = 0; turn < 10 && getHarness().hostSettingsStatus !== 'ready'; turn += 1) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+    expect(getHarness().hostSettings?.sandboxMode).toBe('workspace-write');
+
+    const fileAccess = container.querySelector('[role="radiogroup"][aria-label="File access"]');
+    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Read & write');
+
+    const off = Array.from(fileAccess?.querySelectorAll('[role="radio"]') ?? []).find(
+      (button) => button.textContent?.trim() === 'Off'
+    );
+    await act(async () => off?.click());
+
+    const writes = requests.filter((request) => request.method === 'sorbet/host-settings-update');
+    expect(writes).toEqual([
+      { method: 'sorbet/host-settings-update', params: { patch: { sandboxMode: 'disabled' } } },
+    ]);
+    expect(getHarness().hostSettings?.sandboxMode).toBe('disabled');
+    expect(fileAccess?.querySelector('[aria-checked="true"]')?.textContent).toBe('Off');
+  });
   it('keeps painted providers visible across SorbetBridge remounts while revalidating', async () => {
     let blockRevalidation = false;
     let releaseCatalog!: () => void;

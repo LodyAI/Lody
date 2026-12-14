@@ -2158,10 +2158,16 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
   const [hostError, setHostError] = useState<string | null>(null);
   const [addingDomain, setAddingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
+  const hostWriteInFlight = useRef(false);
 
   const runHostUpdate = (
     patch: Parameters<typeof host.update>[0]
   ) => {
+    // One patch at a time: a second click before the machine answers would race
+    // the first. Dropping it is what the disabled controls used to do, without
+    // flashing the whole panel disabled for the length of the write.
+    if (hostWriteInFlight.current) return;
+    hostWriteInFlight.current = true;
     setHostSaving(true);
     setHostError(null);
     void host
@@ -2170,6 +2176,7 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
         setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
       })
       .finally(() => {
+        hostWriteInFlight.current = false;
         setHostSaving(false);
       });
   };
@@ -2325,7 +2332,7 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
             <Segmented
               label={fileAccessLabel}
               value={host.settings?.sandboxMode ?? 'workspace-write'}
-              disabled={!host.supported || !host.settings || hostSaving}
+              disabled={!host.supported || !host.settings}
               onChange={(value) =>
                 runHostUpdate({
                   sandboxMode: value as 'workspace-read' | 'workspace-write' | 'disabled',
@@ -2361,7 +2368,7 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
             <Segmented
               label={networkLabel}
               value={networkMode}
-              disabled={!host.supported || !host.settings || hostSaving}
+              disabled={!host.supported || !host.settings}
               onChange={(value) =>
                 runHostUpdate({
                   network: {
