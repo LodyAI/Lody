@@ -354,7 +354,8 @@ export type SqliteRepoMaintenanceStore = {
     minUpdateCount: number,
     minUpdateBytes: number,
     staleCutoffMs: number,
-    limit: number
+    limit: number,
+    maxStoredBytes?: number
   ): string[];
   purgeStoredDoc(docId: string): Promise<void>;
   compactStoredDoc(docId: string): Promise<void>;
@@ -410,19 +411,43 @@ export const createSqliteRepoMaintenanceStore = (
         .all() as Array<{ flock_doc_id: string }>;
       return rows.map((row) => row.flock_doc_id);
     },
-    listCompactionCandidates: (minUpdateCount, minUpdateBytes, staleCutoffMs, limit) => {
+    listCompactionCandidates: (
+      minUpdateCount,
+      minUpdateBytes,
+      staleCutoffMs,
+      limit,
+      maxStoredBytes
+    ) => {
       const db = openDb();
       if (!db) return [];
+      const maxBytesParam =
+        maxStoredBytes !== undefined && maxStoredBytes > 0 ? maxStoredBytes : null;
       const rows = db
         .prepare(
-          `SELECT doc_id, COUNT(*) AS update_count, COALESCE(SUM(LENGTH(update_data)), 0) AS total_bytes
-           FROM doc_updates
-           GROUP BY doc_id
-           HAVING update_count >= ? OR total_bytes >= ? OR MAX(created_at) <= ?
-           ORDER BY total_bytes DESC
+          `SELECT c.doc_id
+           FROM (
+             SELECT
+               doc_id,
+               COUNT(*) AS update_count,
+               COALESCE(SUM(LENGTH(update_data)), 0) AS update_bytes,
+               MAX(created_at) AS newest_created_at
+             FROM doc_updates
+             GROUP BY doc_id
+             HAVING update_count >= ? OR update_bytes >= ? OR newest_created_at <= ?
+           ) c
+           LEFT JOIN docs d ON d.doc_id = c.doc_id
+           WHERE ? IS NULL OR COALESCE(LENGTH(d.snapshot), 0) + c.update_bytes <= ?
+           ORDER BY c.update_bytes DESC
            LIMIT ?`
         )
-        .all(minUpdateCount, minUpdateBytes, staleCutoffMs, limit) as Array<{ doc_id: string }>;
+        .all(
+          minUpdateCount,
+          minUpdateBytes,
+          staleCutoffMs,
+          maxBytesParam,
+          maxBytesParam,
+          limit
+        ) as Array<{ doc_id: string }>;
       return rows.map((row) => row.doc_id);
     },
     purgeStoredDoc: async (docId) => {
