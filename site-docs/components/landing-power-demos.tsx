@@ -19,7 +19,7 @@ import {
   LANDING_USAGE_MEMBERS,
 } from './landing-power-demo-data';
 import { POWER_DEMO_COPY, type PowerDemoCopy, type PowerDemoLocale } from './landing-power-i18n';
-import { AnthropicIcon, OpenAIIcon } from './landing-replica/icons';
+import { AnthropicIcon, OpenAIIcon } from '@lody/views/icons';
 import { PowerPrView } from './landing-replica/power-pr';
 import {
   PowerUsageView,

@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUpRight, MessageSquareReply } from 'lucide-react';

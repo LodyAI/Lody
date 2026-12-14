@@ -2,7 +2,7 @@ import { control, focus } from '@lody/ui/tokens/scales.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import * as React from 'react';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
 import { themeRadius, themeShadow, themeSpace } from '../style/theme-scale.stylex';

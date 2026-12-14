@@ -3,7 +3,7 @@ import { useEffect, useState, type ComponentType, type SVGProps } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Cloud, Info, Moon, Trash2, WifiOff } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { toast } from '@/lib/toast';
 import { mapCloudMachineOperationError } from '@/lib/cloud-machines';
 import { themeColors } from '../../style/theme-colors.stylex';
@@ -156,8 +156,7 @@ export function useSessionStatusPresentation(
   const { t } = useTranslation();
   const { openSettings } = useOpenSettings();
   const [pendingTarget, setPendingTarget] = useState<MachineId | null>(null);
-  const sleepTarget =
-    state?.kind === 'cloud-machine-sleeping' ? (state.machineId ?? null) : null;
+  const sleepTarget = state?.kind === 'cloud-machine-sleeping' ? (state.machineId ?? null) : null;
   useEffect(() => {
     if (!sleepTarget && pendingTarget !== null) {
       setPendingTarget(null);

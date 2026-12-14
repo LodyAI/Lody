@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 
 import { SidebarRowEndSlot } from '@/components/sidebar-row-shared';
 
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { WorkingGrid, type WorkingGridProps } from '@/ui/working-grid';
 import { WorkingStatusMark } from '@/ui/working-status-mark';
 
