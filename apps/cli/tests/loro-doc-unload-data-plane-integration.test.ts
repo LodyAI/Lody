@@ -796,7 +796,10 @@ describe('session GC unloads the repo doc and invalidates its local data-plane r
       await hungPeer.joinAndSync();
       await hungJoinEntered.promise;
       const rendererDoc = (await manager.repo.openPersistedDoc(hungDocId)).doc;
-      for (const options of [{ localOnly: true }, { remoteSyncTimeoutMs: 8_000 }] as const) {
+      for (const options of [
+        { mode: 'local' },
+        { mode: 'remote', syncTimeoutMs: 8_000 },
+      ] as const) {
         const queue = await manager.readSessionDocTransiently(
           hungSessionId,
           (doc) => doc.getMessageQueue(),

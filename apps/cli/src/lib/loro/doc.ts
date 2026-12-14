@@ -554,6 +554,8 @@ export type LoroRepoPersistReason =
   | 'session-edit-and-resend-rollback'
   | 'agent-switch-handover';
 
+type TransientSessionReadOptions = { mode: 'local' } | { mode: 'remote'; syncTimeoutMs: number };
+
 /**
  * Upper bound for keeping a transient read's room joined while its first sync
  * runs. It exceeds the Streams initial-sync deadline (120 s), so one complete
@@ -3938,7 +3940,7 @@ export class LoroDocumentManager {
    * Local status scans stay on the replica without joining a cloud room or
    * refreshing an existing wrapper's idle clock. For remote observations the
    * cloud room is joined outside that wrapper and waited on for at most
-   * `remoteSyncTimeoutMs` (0 reads the replica as it is). It is then retained
+   * `syncTimeoutMs` (0 allows background sync without waiting). It is then retained
    * until its first sync completes or {@link TRANSIENT_DOC_ROOM_RETAIN_MS}
    * elapses, so a slow first sync still reaches the replica for the next read
    * while no one-off read keeps the room joined for the life of the process
@@ -3947,13 +3949,13 @@ export class LoroDocumentManager {
   async readSessionDocTransiently<T>(
     sessionId: SessionId,
     read: (sessionDoc: SessionDocument) => Promise<T>,
-    options: { localOnly: true } | { remoteSyncTimeoutMs: number }
+    options: TransientSessionReadOptions
   ): Promise<T> {
     if (this.cleaningUp) {
       throw new Error('Workspace document manager is closing');
     }
-    const localOnly = 'localOnly' in options;
-    const remoteSyncTimeoutMs = localOnly ? 0 : options.remoteSyncTimeoutMs;
+    const localOnly = options.mode === 'local';
+    const syncTimeoutMs = localOnly ? 0 : options.syncTimeoutMs;
     // Joining cleanup via getOrCreateSessionDoc would immediately adopt a new
     // execution wrapper. Wait for the same bounded interval, then recheck ownership.
     const cleanup = localOnly && this.sessionDocCleanup.get(sessionId);
@@ -3999,7 +4001,7 @@ export class LoroDocumentManager {
           undefined,
           undefined,
           undefined,
-          remoteSyncTimeoutMs,
+          syncTimeoutMs,
           this.workspaceId,
           this.encryptedWorkspace?.verifyEncryptedUserPrimary
         );
@@ -4014,12 +4016,12 @@ export class LoroDocumentManager {
           this.nativeRoost &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
-          remoteSyncTimeoutMs > 0 &&
+          syncTimeoutMs > 0 &&
           !this.cleaningUp &&
           nativeNamespaceRemote(this.nativeRoost.client, this.workspaceId)
         ) {
           await this.pullNativeRoostHistory(sessionId, {
-            timeoutMs: remoteSyncTimeoutMs,
+            timeoutMs: syncTimeoutMs,
             signal: this.cleanupAbortController.signal,
           }).catch((error: unknown) => {
             this.logger.debug(
@@ -4048,7 +4050,7 @@ export class LoroDocumentManager {
             : await this.joinTransientDocRoom(sessionId, docId);
         let outcome: { ok: true; value: T } | { ok: false; error: unknown };
         try {
-          if (room && remoteSyncTimeoutMs > 0 && !this.cleaningUp) {
+          if (room && syncTimeoutMs > 0 && !this.cleaningUp) {
             const abortSignal = this.cleanupAbortController.signal;
             let onAbort: (() => void) | undefined;
             const cleanupAbortPromise = new Promise<void>((_, reject) => {
@@ -4059,7 +4061,7 @@ export class LoroDocumentManager {
             try {
               await withTimeout(
                 Promise.race([streamsRoomBinding(room).firstSyncedWithRemote, cleanupAbortPromise]),
-                remoteSyncTimeoutMs,
+                syncTimeoutMs,
                 `Timeout waiting for transient session doc sync (room=${docId})`
               ).catch((error: unknown) => {
                 this.logger.debug(

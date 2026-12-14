@@ -2443,8 +2443,11 @@ const readSessionDocForMcp = async <T>(
     session.id,
     async (sessionDoc) => await read(await createSessionBackend(sessionDoc, session)),
     local
-      ? { localOnly: true }
-      : { remoteSyncTimeoutMs: purpose === 'history' ? REMOTE_SESSION_HISTORY_SYNC_WAIT_MS : 0 }
+      ? { mode: 'local' }
+      : {
+          mode: 'remote',
+          syncTimeoutMs: purpose === 'history' ? REMOTE_SESSION_HISTORY_SYNC_WAIT_MS : 0,
+        }
   );
 };
 

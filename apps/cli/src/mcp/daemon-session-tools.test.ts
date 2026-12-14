@@ -1224,7 +1224,7 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
     await manager.getOrCreateSessionDoc(sessionId);
     const cleanup = manager.cleanSessionDoc(sessionId, { preserveStatus: true });
     const observation = manager.readSessionDocTransiently(sessionId, (doc) => doc.getMetaState(), {
-      localOnly: true,
+      mode: 'local',
     });
     await cleanup;
     expect(await observation).toMatchObject({ id: sessionId });
