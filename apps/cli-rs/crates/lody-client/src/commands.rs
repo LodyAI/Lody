@@ -21,11 +21,11 @@ use lody_ports::{
 };
 use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
-    FlockScanQuery, RepoError, RoostBatchWrite, RoostQuery, TextIndexDefinition, TxId,
-    WritePrecondition,
+    ClientRequest, FlockReadBudget, FlockReadSelector, FlockScanQuery, RepoError, RoomKey,
+    RoostBatchWrite, RoostQuery, RpcResult, TextIndexDefinition, TxId, WritePrecondition,
 };
 use loro_repo_client::{
-    ClientError, EphemeralSetOpts, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts,
+    ClientError, EphemeralSetOpts, Namespace, ReadMode, RoostWriteBatchOpts, TextIndexQueryOpts,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -78,6 +78,240 @@ async fn promote_session_mq_head(
     Err(PortError::new(
         PortErrorKind::Conflict,
         "session promote conflicted after bounded CAS retries",
+    ))
+}
+
+async fn append_steer_history_row_cas(
+    doc: &loro_repo_client::DocHandle,
+    steer_turn_id: &str,
+    user_row: Value,
+) -> PortResult<TxId> {
+    let history_path = wire_path_from_segments(&[json!("history")])?.0;
+    let root_path = wire_path_from_segments(&[])?.0;
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let (expected_room_tx_id, doc_tx_id, history_opt) =
+            match doc.read(history_path.clone(), ReadMode::PullOnce).await {
+                Ok(snap) => {
+                    let entries = json_from_wire_value(
+                        loro_repo_client::loro_repo_types::WireValue(snap.value),
+                    )?
+                    .as_array()
+                    .cloned();
+                    (snap.room_tx_id, snap.tx_id, entries)
+                }
+                Err(err) if is_path_not_found_client_error(&err) => {
+                    let root_snap = doc
+                        .read(root_path.clone(), ReadMode::PullOnce)
+                        .await
+                        .map_err(crate::error::map_client_err)?;
+                    let root_val = json_from_wire_value(
+                        loro_repo_client::loro_repo_types::WireValue(root_snap.value),
+                    )?;
+                    let entries = root_val.get("history").and_then(Value::as_array).cloned();
+                    (root_snap.room_tx_id, root_snap.tx_id, entries)
+                }
+                Err(err) => return Err(crate::error::map_client_err(err)),
+            };
+        if let Some(ref entries) = history_opt
+            && entries
+                .iter()
+                .any(|e| e.get("id").and_then(Value::as_str) == Some(steer_turn_id))
+        {
+            return Ok(doc_tx_id);
+        }
+        let patch = match history_opt {
+            Some(entries) => wire_patch_from_ops(json!([
+                {
+                    "op": "arr_splice",
+                    "path": ["history"],
+                    "at": entries.len(),
+                    "del": 0,
+                    "items": [user_row.clone()]
+                }
+            ]))?,
+            None => wire_patch_from_ops(json!([
+                {
+                    "op": "set",
+                    "path": ["history"],
+                    "value": [user_row.clone()]
+                }
+            ]))?,
+        };
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id,
+        };
+        match doc.apply_patch(patch.0, Some(pre)).await {
+            Ok(ack) => return Ok(ack.tx_id),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session steer history append conflicted after bounded CAS retries",
+    ))
+}
+
+async fn upsert_steer_turn_status_meta_cas(
+    runtime: &LodyClientRuntime,
+    ns: &Namespace,
+    doc_id: &str,
+    steer_turn_id: &str,
+) -> PortResult<()> {
+    let selectors = vec![FlockReadSelector::Key {
+        key: vec![
+            wire_value_from_json(&json!("m"))?,
+            wire_value_from_json(&json!(doc_id))?,
+            wire_value_from_json(&json!("steerTurnStatuses"))?,
+        ],
+    }];
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let res = runtime
+            .repo_client()
+            .raw_call(ClientRequest::FlockReadMany {
+                namespace: ns.id().to_owned(),
+                room: RoomKey::meta(),
+                selectors: selectors.clone(),
+                budget: FlockReadBudget {
+                    max_rows: 16,
+                    max_bytes: 65_536,
+                },
+            })
+            .await
+            .map_err(crate::error::map_client_err)?;
+        let RpcResult::FlockReadMany {
+            room_tx_id,
+            results,
+            ..
+        } = res
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "expected flock_read_many for steerTurnStatuses",
+            ));
+        };
+        let mut statuses = results
+            .into_iter()
+            .flatten()
+            .find(|entry| !entry.deleted)
+            .and_then(|entry| json_from_wire_value(entry.value).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if statuses.get(steer_turn_id).and_then(Value::as_str) == Some("pending") {
+            return Ok(());
+        }
+        statuses.insert(steer_turn_id.to_string(), Value::String("pending".into()));
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: room_tx_id,
+        };
+        match ns
+            .meta()
+            .batch(
+                vec![set_doc_meta_field(
+                    doc_id,
+                    "steerTurnStatuses",
+                    wire_value_from_json(&Value::Object(statuses))?,
+                )],
+                Some(pre),
+            )
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "session steerTurnStatuses meta update conflicted after bounded CAS retries",
+    ))
+}
+
+async fn resolve_permission_in_session_doc_cas(
+    doc: &loro_repo_client::DocHandle,
+    sid: &SessionId,
+    request_id: &str,
+    target_assistant_id: Option<&str>,
+    outcome_val: &Value,
+) -> PortResult<TxId> {
+    let history_path = wire_path_from_segments(&[json!("history")])?.0;
+    for attempt in 0..SESSION_DOC_CAS_RETRIES {
+        let snap = match doc.read(history_path.clone(), ReadMode::PullOnce).await {
+            Ok(snap) => snap,
+            Err(err) if is_path_not_found_client_error(&err) => {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!(
+                        "permissionRequest '{request_id}' not found in session '{}'",
+                        sid.0
+                    ),
+                ));
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        };
+        let entries =
+            json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(snap.value))?
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        let found = entries
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(hist_idx, entry)| {
+                if entry.get("role").and_then(Value::as_str) != Some("assistant") {
+                    return None;
+                }
+                if let Some(asst_id) = target_assistant_id
+                    && entry.get("id").and_then(Value::as_str) != Some(asst_id)
+                {
+                    return None;
+                }
+                let items = entry.get("items").and_then(Value::as_array)?;
+                let item_idx = items.iter().rposition(|item| {
+                    item.get("type").and_then(Value::as_str) == Some("tool_call")
+                        && item
+                            .get("permissionRequest")
+                            .and_then(|pr| pr.get("requestId"))
+                            .and_then(Value::as_str)
+                            == Some(request_id)
+                })?;
+                Some((hist_idx, item_idx))
+            });
+        let Some((hist_idx, item_idx)) = found else {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!(
+                    "permissionRequest '{request_id}' not found in session '{}'",
+                    sid.0
+                ),
+            ));
+        };
+        let patch = wire_patch_from_ops(json!([
+            {
+                "op": "set",
+                "path": ["history", hist_idx, "items", item_idx, "permissionRequest", "outcome"],
+                "value": outcome_val.clone(),
+            }
+        ]))?;
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: snap.room_tx_id,
+        };
+        match doc.apply_patch(patch.0, Some(pre)).await {
+            Ok(ack) => return Ok(ack.tx_id),
+            Err(err) if is_precondition_failed(&err) && attempt + 1 < SESSION_DOC_CAS_RETRIES => {
+                continue;
+            }
+            Err(err) => return Err(crate::error::map_client_err(err)),
+        }
+    }
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "resolve_permission conflicted after bounded CAS retries",
     ))
 }
 
@@ -655,24 +889,33 @@ async fn execute_session(
             let sid = require_session_id(session_id, &payload)?;
             let text =
                 require_str(&payload, "prompt").or_else(|_| require_str(&payload, "text"))?;
-            let request_id = optional_str(&payload, "requestId").unwrap_or("steer-req");
-            let steer_val = json!({
-                "requestId": request_id,
-                "turnId": turn_id.as_ref().map(|t| t.0.as_str()),
-                "text": text,
-                "sentAtMs": runtime.clock().now_epoch_ms().as_u64(),
+            let steer_turn_id = optional_str(&payload, "userTurnId")
+                .map(str::to_owned)
+                .or_else(|| turn_id.as_ref().map(|t| t.0.clone()))
+                .unwrap_or_else(|| {
+                    optional_str(&payload, "requestId")
+                        .unwrap_or("steer-req")
+                        .to_string()
+                });
+            let now_ms = runtime.clock().now_epoch_ms().as_u64();
+            let iso_ts = lody_ports::format_iso_millis(i64::try_from(now_ms).unwrap_or(i64::MAX));
+            let mut user_row = json!({
+                "id": steer_turn_id,
+                "role": "user",
+                "status": "pending_apply",
+                "timestamp": iso_ts,
+                "content": [{ "type": "text", "text": text }],
+                "inputConfig": { "prompt": text },
             });
-            let patch = wire_patch_from_ops(json!([
-                {
-                    "op": "set",
-                    "path": ["control", "steer"],
-                    "value": steer_val
-                }
-            ]))?;
-            let ack = session_doc(&ns, &sid)
-                .apply_patch(patch.0, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
+            if let Some(uid) =
+                optional_str(&payload, "userId").or_else(|| optional_str(&payload, "authorUserId"))
+            {
+                user_row["userId"] = json!(uid);
+            }
+            let doc = session_doc(&ns, &sid);
+            let doc_tx_id = append_steer_history_row_cas(&doc, &steer_turn_id, user_row).await?;
+            let doc_id = session_doc_id(&sid);
+            upsert_steer_turn_status_meta_cas(runtime, &ns, &doc_id, &steer_turn_id).await?;
             drop(runtime.event_bus().emit(ClientEventKind::Session(
                 SessionEvent::ActivityChanged {
                     workspace_id: workspace_id.clone(),
@@ -683,7 +926,8 @@ async fn execute_session(
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
-                "txId": ack.tx_id.0,
+                "turnId": steer_turn_id,
+                "txId": doc_tx_id.0,
             }))
         }
         "cancel" | "stop" => {
@@ -693,20 +937,55 @@ async fn execute_session(
                 .get("pauseInbox")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let mut ops = vec![
-                json!({ "op": "set", "path": ["control", "cancelRequestId"], "value": request_id }),
-                json!({ "op": "set", "path": ["control", "cancelPauseInbox"], "value": pause_inbox }),
-            ];
-            if let Some(tid) = turn_id
+            let doc_id = session_doc_id(&sid);
+            let mut resolved_turn_id = turn_id
                 .as_ref()
-                .map(|t| t.0.as_str())
-                .or_else(|| optional_str(&payload, "turnId"))
+                .map(|t| t.0.clone())
+                .or_else(|| optional_str(&payload, "turnId").map(str::to_owned));
+            if resolved_turn_id.is_none()
+                && let Ok(meta_snap) = ns.meta().read(ReadMode::PullOnce).await
+                && let Some(rec) = meta_snap.docs.get(&doc_id)
+                && !rec.deleted
             {
-                ops.push(json!({ "op": "set", "path": ["control", "cancelTurnId"], "value": tid }));
+                resolved_turn_id = rec
+                    .meta
+                    .get("processingUserMsgId")
+                    .or_else(|| rec.meta.get("latestUserMsgId"))
+                    .and_then(|v| {
+                        serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(
+                            v.clone(),
+                        ))
+                        .ok()
+                    })
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+            }
+            let mut ops = vec![
+                json!({ "op": "set", "path": ["cancelRequest", "id"], "value": request_id }),
+                json!({ "op": "set", "path": ["cancelRequest", "pauseInbox"], "value": pause_inbox }),
+            ];
+            if let Some(ref tid) = resolved_turn_id {
+                ops.push(json!({ "op": "set", "path": ["cancelRequest", "turnId"], "value": tid }));
             }
             let patch = wire_patch_from_ops(Value::Array(ops))?;
             let ack = session_doc(&ns, &sid)
                 .apply_patch(patch.0, None)
+                .await
+                .map_err(crate::error::map_client_err)?;
+            let cancel_marker = format!("cancel-request:{request_id}");
+            ns.meta()
+                .batch(
+                    vec![set_doc_meta_field(
+                        doc_id,
+                        "lastCanceledTurn",
+                        wire_value_from_json(&Value::String(cancel_marker))?,
+                    )],
+                    None,
+                )
                 .await
                 .map_err(crate::error::map_client_err)?;
             drop(runtime.event_bus().emit(ClientEventKind::Session(
@@ -720,33 +999,108 @@ async fn execute_session(
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
                 "requestId": request_id,
+                "turnId": resolved_turn_id,
                 "txId": ack.tx_id.0,
             }))
         }
         "resolve_permission" => {
             let sid = require_session_id(session_id, &payload)?;
             let request_id = require_str(&payload, "requestId")?;
-            let option_id = require_str(&payload, "optionId")?;
-            let patch = wire_patch_from_ops(json!([
+            let cancelled = payload
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let option_id = if cancelled {
+                optional_str(&payload, "optionId")
+            } else {
+                Some(require_str(&payload, "optionId")?)
+            };
+            let outcome_val = if let Some(obj) = payload.get("outcome").filter(|v| v.is_object()) {
+                obj.clone()
+            } else if cancelled {
+                json!({ "outcome": "cancelled" })
+            } else {
+                json!({
+                    "outcome": "selected",
+                    "optionId": option_id.unwrap_or_default(),
+                })
+            };
+            let target_assistant_id = optional_str(&payload, "assistantId")
+                .or_else(|| turn_id.as_ref().map(|t| t.0.as_str()));
+            let doc = session_doc(&ns, &sid);
+            let tx_id = match resolve_permission_in_session_doc_cas(
+                &doc,
+                &sid,
+                request_id,
+                target_assistant_id,
+                &outcome_val,
+            )
+            .await
+            {
+                Ok(tx) => tx,
+                Err(err)
+                    if err.kind == PortErrorKind::NotFound
+                        && optional_str(&payload, "writerSeedB64").is_some()
+                        && optional_str(&payload, "ownerHex").is_some()
+                        && target_assistant_id.is_some() =>
                 {
-                    "op": "set",
-                    "path": ["control", "resolvedPermissions", request_id],
-                    "value": {
-                        "optionId": option_id,
-                        "resolvedAtMs": runtime.clock().now_epoch_ms().as_u64(),
+                    let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
+                    let owner_hex = require_str(&payload, "ownerHex")?;
+                    let assistant_id = target_assistant_id.unwrap_or_default();
+                    let envelope = json!({
+                        "lodyHistory": {
+                            "version": "1",
+                            "kind": "permission_response",
+                            "businessId": request_id,
+                            "segmentId": format!("response:{owner_hex}"),
+                        },
+                        "content": {
+                            "assistantBusinessId": assistant_id,
+                            "outcome": outcome_val,
+                        },
+                    });
+                    let roost = ns.roost(session_roost_id(&workspace_id, &sid));
+                    let create_res = roost
+                        .write_batch(
+                            vec![RoostBatchWrite::Create {
+                                parents: Vec::new(),
+                                content_json: serde_json::to_string(&envelope).map_err(|e| {
+                                    PortError::new(PortErrorKind::InvalidInput, e.to_string())
+                                })?,
+                            }],
+                            RoostWriteBatchOpts {
+                                writer_seed_b64: writer_seed_b64.clone(),
+                                ..RoostWriteBatchOpts::default()
+                            },
+                        )
+                        .await
+                        .map_err(crate::error::map_client_err)?;
+                    if let Some(created) = create_res.updates.first() {
+                        let _seal = roost
+                            .write_batch(
+                                vec![RoostBatchWrite::Seal {
+                                    turn_id_hex: created.turn_id_hex.clone(),
+                                    expected_next_seq: created.seq,
+                                }],
+                                RoostWriteBatchOpts {
+                                    writer_seed_b64,
+                                    ..RoostWriteBatchOpts::default()
+                                },
+                            )
+                            .await
+                            .map_err(crate::error::map_client_err)?;
                     }
+                    create_res.tx_id
                 }
-            ]))?;
-            let ack = session_doc(&ns, &sid)
-                .apply_patch(patch.0, None)
-                .await
-                .map_err(crate::error::map_client_err)?;
+                Err(err) => return Err(err),
+            };
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
                 "requestId": request_id,
                 "optionId": option_id,
-                "txId": ack.tx_id.0,
+                "outcome": outcome_val,
+                "txId": tx_id.0,
             }))
         }
         "rename" => {
@@ -939,7 +1293,7 @@ async fn execute_history(
     payload: Value,
 ) -> PortResult<ClientReply> {
     let ns = runtime.open_namespace(&workspace_id).await?;
-    let roost = ns.roost(session_roost_id(&session_id));
+    let roost = ns.roost(session_roost_id(&workspace_id, &session_id));
     match action {
         "read" | "read_turns" | "list" => {
             let limit = payload
@@ -1083,7 +1437,7 @@ async fn execute_history(
                 .query(
                     query,
                     TextIndexQueryOpts {
-                        rooms: Some(vec![session_roost_id(&session_id)]),
+                        rooms: Some(vec![session_roost_id(&workspace_id, &session_id)]),
                         limit,
                         ..TextIndexQueryOpts::default()
                     },

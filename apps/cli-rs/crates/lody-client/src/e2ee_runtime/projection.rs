@@ -98,7 +98,7 @@ async fn load_device_notes(
         .control_backend
         .profile()
         .streams_sync_url()
-        .map(|_| "origin".to_string());
+        .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string());
     let ns = engine.repo_client.namespace(
         &workspace_id.0,
         NamespaceConfig {
@@ -823,7 +823,7 @@ impl LoroE2eeRuntimeEngine {
             .control_backend
             .profile()
             .streams_sync_url()
-            .map(|_| "origin".to_string());
+            .map(|_| crate::rooms::DEFAULT_REMOTE_ID.to_string());
         let ns = self.repo_client.namespace(
             &workspace_id.0,
             NamespaceConfig {

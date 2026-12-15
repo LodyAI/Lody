@@ -82,6 +82,8 @@ cmd_ios() {
   local out_dir="$CLI_RS_DIR/dist/mobile-uniffi"
   local deployment_target="${IPHONEOS_DEPLOYMENT_TARGET:-16.4}"
   local skip_build=0
+  local sim_only=0
+  local profile="release"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -97,13 +99,21 @@ cmd_ios() {
         deployment_target="$2"
         shift 2
         ;;
+      --sim-only)
+        sim_only=1
+        shift
+        ;;
+      --profile)
+        profile="$2"
+        shift 2
+        ;;
       --skip-build)
         skip_build=1
         shift
         ;;
       -h|--help)
         cat <<'EOF'
-Usage: package-mobile-uniffi.sh ios [--tag <tag>] [--out-dir <dir>] [--deployment-target <ver>] [--skip-build]
+Usage: package-mobile-uniffi.sh ios [--tag <tag>] [--out-dir <dir>] [--deployment-target <ver>] [--sim-only] [--profile <release|dev-sim|dev>] [--skip-build]
 EOF
         return 0
         ;;
@@ -114,10 +124,35 @@ EOF
     esac
   done
 
+  local cargo_profile_args=()
+  local profile_subdir=""
+  case "$profile" in
+    release)
+      cargo_profile_args=(--release)
+      profile_subdir="release"
+      ;;
+    dev)
+      profile_subdir="debug"
+      ;;
+    dev-sim)
+      cargo_profile_args=(--profile dev-sim)
+      profile_subdir="dev-sim"
+      ;;
+    *)
+      echo "ERROR: Unsupported --profile '$profile' (expected release, dev-sim, or dev)." >&2
+      exit 2
+      ;;
+  esac
+
   if [[ -z "$tag" ]]; then
     tag="$(resolve_default_tag)"
   fi
   validate_tag "$tag"
+
+  if [[ -z "${RUSTC_WRAPPER:-}" ]] && command -v sccache >/dev/null 2>&1; then
+    export RUSTC_WRAPPER="sccache"
+    echo "==> Using RUSTC_WRAPPER=$RUSTC_WRAPPER"
+  fi
 
   for cmd in cargo rustup lipo xcodebuild dsymutil strip tar plutil; do
     require_cmd "$cmd"
@@ -125,11 +160,16 @@ EOF
 
   local installed_targets
   installed_targets="$(rustup target list --installed)"
-  local ios_targets=(
-    "aarch64-apple-ios"
-    "aarch64-apple-ios-sim"
-    "x86_64-apple-ios"
-  )
+  local ios_targets=()
+  if [[ "$sim_only" -eq 1 ]]; then
+    ios_targets=("aarch64-apple-ios-sim")
+  else
+    ios_targets=(
+      "aarch64-apple-ios"
+      "aarch64-apple-ios-sim"
+      "x86_64-apple-ios"
+    )
+  fi
   for target in "${ios_targets[@]}"; do
     if ! grep -qx "$target" <<<"$installed_targets"; then
       echo "ERROR: Rust target '$target' is not installed. Run: rustup target add $target" >&2
@@ -142,22 +182,28 @@ EOF
 
   if [[ "$skip_build" -eq 0 ]]; then
     for target in "${ios_targets[@]}"; do
-      echo "==> Building lody-mobile-uniffi (--release, $target, iOS $deployment_target)..."
-      cargo build --locked --release -p lody-mobile-uniffi --target "$target"
+      echo "==> Building lody-mobile-uniffi (--profile $profile, $target, iOS $deployment_target)..."
+      cargo build --locked ${cargo_profile_args[@]+"${cargo_profile_args[@]}"} -p lody-mobile-uniffi --target "$target"
     done
   fi
 
   local target_dir="${CARGO_TARGET_DIR:-$CLI_RS_DIR/target}"
-  local dev_a="$target_dir/aarch64-apple-ios/release/liblody_mobile_uniffi.a"
-  local sim_arm_a="$target_dir/aarch64-apple-ios-sim/release/liblody_mobile_uniffi.a"
-  local sim_x64_a="$target_dir/x86_64-apple-ios/release/liblody_mobile_uniffi.a"
-  local dev_dylib="$target_dir/aarch64-apple-ios/release/liblody_mobile_uniffi.dylib"
-  local sim_arm_dylib="$target_dir/aarch64-apple-ios-sim/release/liblody_mobile_uniffi.dylib"
-  local sim_x64_dylib="$target_dir/x86_64-apple-ios/release/liblody_mobile_uniffi.dylib"
+  local dev_a="$target_dir/aarch64-apple-ios/$profile_subdir/liblody_mobile_uniffi.a"
+  local sim_arm_a="$target_dir/aarch64-apple-ios-sim/$profile_subdir/liblody_mobile_uniffi.a"
+  local sim_x64_a="$target_dir/x86_64-apple-ios/$profile_subdir/liblody_mobile_uniffi.a"
+  local dev_dylib="$target_dir/aarch64-apple-ios/$profile_subdir/liblody_mobile_uniffi.dylib"
+  local sim_arm_dylib="$target_dir/aarch64-apple-ios-sim/$profile_subdir/liblody_mobile_uniffi.dylib"
+  local sim_x64_dylib="$target_dir/x86_64-apple-ios/$profile_subdir/liblody_mobile_uniffi.dylib"
 
-  for artifact in "$dev_a" "$sim_arm_a" "$sim_x64_a" "$dev_dylib" "$sim_arm_dylib" "$sim_x64_dylib"; do
+  local required_artifacts=()
+  if [[ "$sim_only" -eq 1 ]]; then
+    required_artifacts=("$sim_arm_a" "$sim_arm_dylib")
+  else
+    required_artifacts=("$dev_a" "$sim_arm_a" "$sim_x64_a" "$dev_dylib" "$sim_arm_dylib" "$sim_x64_dylib")
+  fi
+  for artifact in "${required_artifacts[@]}"; do
     if [[ ! -s "$artifact" ]]; then
-      echo "ERROR: Expected iOS release build output missing: $artifact" >&2
+      echo "ERROR: Expected iOS $profile build output missing: $artifact" >&2
       exit 1
     fi
   done
@@ -166,9 +212,13 @@ EOF
   work_dir="$(mktemp -d "${TMPDIR:-/tmp}/lody-mobile-uniffi-ios.XXXXXX")"
   trap "rm -rf '$work_dir'" RETURN
 
+  local bindgen_lib="$dev_a"
+  if [[ "$sim_only" -eq 1 ]]; then
+    bindgen_lib="$sim_arm_dylib"
+  fi
   local bindings_dir="$work_dir/bindings"
   "$SCRIPT_DIR/generate-bindings.sh" \
-    --library "$dev_a" \
+    --library "$bindgen_lib" \
     --language swift \
     --locked \
     --skip-smoke \
@@ -179,43 +229,65 @@ EOF
   local modulemap_file="$bindings_dir/swift/lody_mobile_uniffiFFI.modulemap"
 
   mkdir -p \
-    "$work_dir/dsym/ios-arm64" \
-    "$work_dir/dsym/ios-arm64_x86_64-simulator" \
-    "$work_dir/device" \
     "$work_dir/sim" \
     "$work_dir/headers" \
     "$work_dir/ios-pkg"
 
-  echo "==> Generating standalone iOS dSYM bundles..."
-  mkdir -p "$work_dir/sim_dylib"
-  dsymutil "$dev_dylib" -o "$work_dir/dsym/ios-arm64/liblody_mobile_uniffi.dylib.dSYM"
-  lipo -create "$sim_arm_dylib" "$sim_x64_dylib" -output "$work_dir/sim_dylib/liblody_mobile_uniffi.dylib"
-  dsymutil "$work_dir/sim_dylib/liblody_mobile_uniffi.dylib" \
-    -o "$work_dir/dsym/ios-arm64_x86_64-simulator/liblody_mobile_uniffi.dylib.dSYM"
-  rm -rf "$work_dir/sim_dylib"
-
-  echo "==> Stripping debug symbols and creating universal simulator staticlib..."
-  strip -S -o "$work_dir/device/liblody_mobile_uniffi.a" "$dev_a"
-  strip -S -o "$work_dir/sim_arm64.a" "$sim_arm_a"
-  strip -S -o "$work_dir/sim_x86_64.a" "$sim_x64_a"
-  lipo -create "$work_dir/sim_arm64.a" "$work_dir/sim_x86_64.a" \
-    -output "$work_dir/sim/liblody_mobile_uniffi.a"
-  rm -f "$work_dir/sim_arm64.a" "$work_dir/sim_x86_64.a"
-
-  lipo "$work_dir/device/liblody_mobile_uniffi.a" -verify_arch arm64
-  lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch arm64
-  lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch x86_64
-
   cp "$header_file" "$work_dir/headers/lody_mobile_uniffiFFI.h"
   cp "$modulemap_file" "$work_dir/headers/module.modulemap"
 
-  echo "==> Creating staticlib-only lody_mobile_uniffiFFI.xcframework..."
-  xcodebuild -create-xcframework \
-    -library "$work_dir/device/liblody_mobile_uniffi.a" \
-    -headers "$work_dir/headers" \
-    -library "$work_dir/sim/liblody_mobile_uniffi.a" \
-    -headers "$work_dir/headers" \
-    -output "$work_dir/ios-pkg/lody_mobile_uniffiFFI.xcframework" >/dev/null
+  local dsym_slices=()
+  if [[ "$sim_only" -eq 1 ]]; then
+    echo "==> Generating simulator-only iOS dSYM bundle (--sim-only)..."
+    mkdir -p "$work_dir/dsym/ios-arm64-simulator"
+    dsymutil "$sim_arm_dylib" \
+      -o "$work_dir/dsym/ios-arm64-simulator/liblody_mobile_uniffi.dylib.dSYM"
+    dsym_slices=("ios-arm64-simulator")
+
+    echo "==> Stripping debug symbols for simulator staticlib (--sim-only)..."
+    strip -S -o "$work_dir/sim/liblody_mobile_uniffi.a" "$sim_arm_a"
+    lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch arm64
+
+    echo "==> Creating simulator-only staticlib lody_mobile_uniffiFFI.xcframework..."
+    xcodebuild -create-xcframework \
+      -library "$work_dir/sim/liblody_mobile_uniffi.a" \
+      -headers "$work_dir/headers" \
+      -output "$work_dir/ios-pkg/lody_mobile_uniffiFFI.xcframework" >/dev/null
+  else
+    mkdir -p \
+      "$work_dir/dsym/ios-arm64" \
+      "$work_dir/dsym/ios-arm64_x86_64-simulator" \
+      "$work_dir/device"
+
+    echo "==> Generating standalone iOS dSYM bundles..."
+    mkdir -p "$work_dir/sim_dylib"
+    dsymutil "$dev_dylib" -o "$work_dir/dsym/ios-arm64/liblody_mobile_uniffi.dylib.dSYM"
+    lipo -create "$sim_arm_dylib" "$sim_x64_dylib" -output "$work_dir/sim_dylib/liblody_mobile_uniffi.dylib"
+    dsymutil "$work_dir/sim_dylib/liblody_mobile_uniffi.dylib" \
+      -o "$work_dir/dsym/ios-arm64_x86_64-simulator/liblody_mobile_uniffi.dylib.dSYM"
+    rm -rf "$work_dir/sim_dylib"
+    dsym_slices=("ios-arm64" "ios-arm64_x86_64-simulator")
+
+    echo "==> Stripping debug symbols and creating universal simulator staticlib..."
+    strip -S -o "$work_dir/device/liblody_mobile_uniffi.a" "$dev_a"
+    strip -S -o "$work_dir/sim_arm64.a" "$sim_arm_a"
+    strip -S -o "$work_dir/sim_x86_64.a" "$sim_x64_a"
+    lipo -create "$work_dir/sim_arm64.a" "$work_dir/sim_x86_64.a" \
+      -output "$work_dir/sim/liblody_mobile_uniffi.a"
+    rm -f "$work_dir/sim_arm64.a" "$work_dir/sim_x86_64.a"
+
+    lipo "$work_dir/device/liblody_mobile_uniffi.a" -verify_arch arm64
+    lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch arm64
+    lipo "$work_dir/sim/liblody_mobile_uniffi.a" -verify_arch x86_64
+
+    echo "==> Creating staticlib-only lody_mobile_uniffiFFI.xcframework..."
+    xcodebuild -create-xcframework \
+      -library "$work_dir/device/liblody_mobile_uniffi.a" \
+      -headers "$work_dir/headers" \
+      -library "$work_dir/sim/liblody_mobile_uniffi.a" \
+      -headers "$work_dir/headers" \
+      -output "$work_dir/ios-pkg/lody_mobile_uniffiFFI.xcframework" >/dev/null
+  fi
 
   local xcframework_plist="$work_dir/ios-pkg/lody_mobile_uniffiFFI.xcframework/Info.plist"
   if ! grep -q "liblody_mobile_uniffi.a" "$xcframework_plist"; then
@@ -237,8 +309,7 @@ EOF
     lody_mobile_uniffiFFI.xcframework \
     lody_mobile_uniffi.swift
   COPYFILE_DISABLE=1 tar -C "$work_dir/dsym" -czf "$dsym_archive" \
-    ios-arm64 \
-    ios-arm64_x86_64-simulator
+    "${dsym_slices[@]}"
 
   echo "==> Packaged $ios_archive"
   echo "==> Packaged $dsym_archive"

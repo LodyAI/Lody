@@ -14,8 +14,9 @@ use lody_core::{
 };
 use lody_ports::{
     AuthMethodDescriptor, ClockPort, IceServerConfig, MachineAccessCheck, MachineAccessDecision,
-    MachineId, PortError, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
-    SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
+    ScmRepoCredential, SessionId, StreamsSyncToken, TurnId, UserId, VirtualClock, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
@@ -1180,6 +1181,14 @@ fn set_json_path(root: &mut Value, path: &[Value], value: Value) {
         *root = value;
         return;
     };
+    if let Some(idx) = head.as_u64() {
+        if let Some(arr) = root.as_array_mut()
+            && let Some(child) = arr.get_mut(idx as usize)
+        {
+            set_json_path(child, tail, value);
+        }
+        return;
+    }
     let Some(key) = head.as_str() else {
         return;
     };
@@ -2534,6 +2543,353 @@ async fn deleted_session_rejects_send_and_interrupted_meta_retry_publishes_recei
     assert!(
         saw_queued_on_retry,
         "retry after interrupted meta publish must emit queued event"
+    );
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn attach_workspace_configures_default_remote_and_lody_routes() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, clock);
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-remote-wiring"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws = WorkspaceId("ws-remote-check".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("attach workspace");
+
+    let configured = server
+        .state
+        .lock()
+        .requests
+        .iter()
+        .rev()
+        .find_map(|env| match &env.request {
+            ClientRequest::ConfigureRemote { namespace, remote } if namespace == &ws.0 => {
+                Some(remote.clone())
+            }
+            _ => None,
+        })
+        .expect("attach_workspace must send ConfigureRemote");
+    assert_eq!(
+        configured.remote_id,
+        lody_client::runtime::DEFAULT_REMOTE_ID
+    );
+    assert_eq!(configured.remote_id, "default");
+    assert!(!configured.encrypted);
+    assert_eq!(configured.bucket.as_deref(), Some("lody"));
+    assert_eq!(configured.aad_domain, None);
+    assert_eq!(configured.base_url, "https://streams.invalid");
+    assert_eq!(configured.auth_token.as_deref(), Some("streams-tok-123"));
+    assert!(configured.routes.len() >= 10);
+    assert!(
+        configured.routes.iter().any(|r| {
+            r.strip_prefix.as_deref() == Some("ws-remote-check:sh:")
+                && r.stream_id == "ws-remote-check:sh:{rest}"
+        }),
+        "workspace routes must include session history roost prefix ws:sh:"
+    );
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn attach_workspace_routes_e2ee_bucket_and_rejects_unknown_mode() {
+    struct ConfigurableModeE2eeEngine {
+        modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    }
+
+    #[async_trait]
+    impl ClientE2eeEngine for ConfigurableModeE2eeEngine {
+        fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            self.modes.lock().get(workspace_id).cloned()
+        }
+
+        fn verify_and_pin_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+            next_mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            self.modes
+                .lock()
+                .insert(workspace_id.clone(), next_mode.clone());
+            Ok(())
+        }
+
+        async fn seal_outbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            plaintext: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+
+        async fn open_inbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            payload: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(payload.to_vec())
+        }
+    }
+
+    let e2ee = Arc::new(ConfigurableModeE2eeEngine {
+        modes: Mutex::new(BTreeMap::new()),
+    });
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, clock);
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-bucket-modes"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws_plain = WorkspaceId("ws-bucket-plain".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_plain.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws_plain.clone()))
+        .await
+        .expect("attach plaintext workspace");
+
+    let ws_enc = WorkspaceId("ws-bucket-e2ee".to_string());
+    let genesis_hash = "ab".repeat(32);
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_enc.clone()),
+            payload: json!({
+                "mode": "encrypted",
+                "genesis_hash": genesis_hash,
+            }),
+        })
+        .await
+        .expect("pin encrypted");
+    runtime
+        .set_active(Some(ws_enc.clone()))
+        .await
+        .expect("attach encrypted workspace");
+
+    let ws_unknown = WorkspaceId("ws-bucket-unknown".to_string());
+    let unknown_err = runtime
+        .set_active(Some(ws_unknown.clone()))
+        .await
+        .expect_err("unknown workspace security mode must be rejected");
+    assert_eq!(unknown_err.kind, PortErrorKind::Forbidden);
+    assert!(!server.has_configure_remote_for(&ws_unknown.0));
+
+    let find_remote = |ws: &WorkspaceId| {
+        server
+            .state
+            .lock()
+            .requests
+            .iter()
+            .rev()
+            .find_map(|env| match &env.request {
+                ClientRequest::ConfigureRemote { namespace, remote } if namespace == &ws.0 => {
+                    Some(remote.clone())
+                }
+                _ => None,
+            })
+    };
+
+    let plain_remote = find_remote(&ws_plain).expect("plaintext remote configured");
+    assert!(!plain_remote.encrypted);
+    assert_eq!(plain_remote.bucket.as_deref(), Some("lody"));
+    assert_eq!(plain_remote.aad_domain, None);
+
+    let enc_remote = find_remote(&ws_enc).expect("encrypted remote configured");
+    assert!(enc_remote.encrypted);
+    assert_eq!(enc_remote.bucket.as_deref(), Some("lody-ec"));
+    assert_eq!(
+        enc_remote.aad_domain.as_deref(),
+        Some(format!("lody-e2ee:{genesis_hash}").as_str())
+    );
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn session_steer_cancel_and_resolve_permission_write_daemon_aligned_paths() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, clock);
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-cmd-paths"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws = WorkspaceId("ws-cmd-paths".to_string());
+    let sid = SessionId("sess-cmd-1".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws.clone()))
+        .await
+        .expect("attach workspace");
+    runtime
+        .execute(ClientCommand::Session {
+            action: "create".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({ "title": "Command Paths" }),
+        })
+        .await
+        .expect("create session");
+
+    // Seed an assistant row with a pending permissionRequest in session doc history.
+    let session_room_id = format!("session-{}", sid.0);
+    {
+        let mut guard = server.state.lock();
+        let doc = guard
+            .docs_json
+            .entry((ws.0.clone(), session_room_id.clone()))
+            .or_insert_with(|| json!({}));
+        *doc = json!({
+            "history": [
+                {
+                    "id": "asst-turn-1",
+                    "role": "assistant",
+                    "items": [
+                        {
+                            "type": "tool_call",
+                            "permissionRequest": {
+                                "requestId": "perm-req-1",
+                                "title": "Run command?"
+                            }
+                        }
+                    ]
+                }
+            ]
+        });
+    }
+
+    // 1. steer -> writes pending_apply user row to session doc `history` + `meta.steerTurnStatuses[id] = "pending"`.
+    runtime
+        .execute(ClientCommand::Session {
+            action: "steer".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: Some(TurnId("steer-turn-1".to_string())),
+            payload: json!({ "prompt": "focus on tests" }),
+        })
+        .await
+        .expect("steer session");
+
+    // 2. resolve_permission -> writes `permissionRequest.outcome` on matched history item.
+    runtime
+        .execute(ClientCommand::Session {
+            action: "resolve_permission".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({
+                "requestId": "perm-req-1",
+                "assistantId": "asst-turn-1",
+                "optionId": "allow_once",
+            }),
+        })
+        .await
+        .expect("resolve permission");
+
+    // 3. cancel/stop -> writes `cancelRequest.{id, pauseInbox, turnId}` on session doc + `meta.lastCanceledTurn`.
+    runtime
+        .execute(ClientCommand::Session {
+            action: "cancel".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: Some(TurnId("turn-active-1".to_string())),
+            payload: json!({
+                "requestId": "cancel-42",
+                "pauseInbox": true,
+            }),
+        })
+        .await
+        .expect("cancel session");
+
+    let get_reply = runtime
+        .execute(ClientCommand::Session {
+            action: "get".to_string(),
+            workspace_id: ws.clone(),
+            session_id: Some(sid.clone()),
+            turn_id: None,
+            payload: json!({}),
+        })
+        .await
+        .expect("get session");
+    let ClientReply::Json { data, .. } = get_reply else {
+        panic!("expected json reply");
+    };
+
+    let history = data["doc"]["history"].as_array().expect("history array");
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history[0]["items"][0]["permissionRequest"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "allow_once" })
+    );
+    assert_eq!(history[1]["id"], json!("steer-turn-1"));
+    assert_eq!(history[1]["role"], json!("user"));
+    assert_eq!(history[1]["status"], json!("pending_apply"));
+    assert_eq!(history[1]["inputConfig"]["prompt"], json!("focus on tests"));
+    assert_eq!(
+        data["meta"]["steerTurnStatuses"]["steer-turn-1"],
+        json!("pending")
+    );
+    assert_eq!(
+        data["doc"]["cancelRequest"],
+        json!({
+            "id": "cancel-42",
+            "pauseInbox": true,
+            "turnId": "turn-active-1",
+        })
+    );
+    assert_eq!(
+        data["meta"]["lastCanceledTurn"],
+        json!("cancel-request:cancel-42")
     );
 
     runtime.stop().await.expect("stop");

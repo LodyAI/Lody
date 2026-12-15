@@ -14,18 +14,23 @@ use crate::projection::{
     WorkspaceObserverHandles, WorkspaceProjection, spawn_session_observers,
     spawn_workspace_observers,
 };
-use crate::rooms::workspace_flock_id;
+use crate::rooms::{
+    LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID, lody_workspace_routes, workspace_flock_id,
+};
 use async_trait::async_trait;
-use lody_core::LodyControlBackend;
+use lody_core::{LodyControlBackend, ServerProfile};
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockScanQuery};
+use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockScanQuery, RemoteConfig};
 use loro_repo_client::{Namespace, NamespaceConfig, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
+
+/// Canonical remote ID used by `loro-repo-engine` and `lody-client`.
+pub const DEFAULT_REMOTE_ID: &str = crate::rooms::DEFAULT_REMOTE_ID;
 
 const CLIENT_EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -296,7 +301,7 @@ impl LodyClientRuntime {
                 .start_config
                 .as_ref()
                 .and_then(|c| c.server_profile.streams_sync_url())
-                .map(|_| "origin".to_string());
+                .map(|_| DEFAULT_REMOTE_ID.to_string());
             (ro, rid)
         };
         NamespaceConfig {
@@ -342,6 +347,105 @@ impl LodyClientRuntime {
         Ok(ns)
     }
 
+    fn remote_security_config(
+        workspace_id: &WorkspaceId,
+        security_mode: &WorkspaceSecurityMode,
+    ) -> PortResult<(bool, String, Option<String>)> {
+        match security_mode {
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => Ok((
+                true,
+                LODY_E2EE_STREAMS_BUCKET_ID.to_string(),
+                Some(format!("lody-e2ee:{genesis_hash}")),
+            )),
+            WorkspaceSecurityMode::Plaintext => {
+                Ok((false, LODY_STREAMS_BUCKET_ID.to_string(), None))
+            }
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; refusing remote sync configuration",
+                    workspace_id.0
+                ),
+            )),
+        }
+    }
+
+    async fn configure_workspace_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        ns: &Namespace,
+        security_mode: &WorkspaceSecurityMode,
+        profile: &ServerProfile,
+        configured_sync_url: &str,
+    ) -> PortResult<()> {
+        let (encrypted, bucket, aad_domain) =
+            Self::remote_security_config(workspace_id, security_mode)?;
+        let host_token = match self
+            .host_bridge
+            .current_auth_token(&profile.server_id)
+            .await
+        {
+            Ok(tok) => tok.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "failed to read host auth token during attach_workspace"
+                );
+                None
+            }
+        };
+        let minted = match host_token {
+            Some(ref host_tok) => self
+                .control_backend
+                .streams_tokens()
+                .mint_streams_sync_token_with_host_auth(workspace_id, host_tok)
+                .await
+                .map(|tok| (tok, Some(host_tok.as_str()))),
+            None => self
+                .control_backend
+                .streams_tokens()
+                .mint_streams_sync_token(workspace_id)
+                .await
+                .map(|tok| (tok, None)),
+        };
+        let (sync_url, auth_token) = match minted {
+            Ok((tok, host_tok_opt)) => {
+                let url = if tok.sync_url.trim().is_empty() {
+                    configured_sync_url.to_string()
+                } else {
+                    tok.sync_url
+                };
+                let token = tok.token.trim().to_string();
+                let valid = !token.is_empty() && host_tok_opt.is_none_or(|ht| ht != token);
+                (url, valid.then_some(token))
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %workspace_id.0,
+                    error = %err,
+                    "failed to mint streams sync token during attach_workspace; deferring to AuthTokenProvider"
+                );
+                (configured_sync_url.to_string(), None)
+            }
+        };
+        ns.configure_remote(RemoteConfig {
+            remote_id: DEFAULT_REMOTE_ID.to_string(),
+            base_url: sync_url,
+            encrypted,
+            bucket: Some(bucket),
+            space: None,
+            snapshot_zstd: true,
+            paused: false,
+            auth_token,
+            routes: lody_workspace_routes(&workspace_id.0),
+            shard_urls: None,
+            aad_domain,
+        })
+        .await
+        .map_err(map_client_err)
+    }
+
     pub(crate) async fn attach_workspace(
         &self,
         workspace_id: &WorkspaceId,
@@ -352,6 +456,19 @@ impl LodyClientRuntime {
         }
         let security_mode = self.enforce_workspace_gate(workspace_id).await?;
         let ns = self.open_namespace(workspace_id).await?;
+        let remote_profile = {
+            let guard = self.state.lock();
+            guard.start_config.as_ref().and_then(|cfg| {
+                (!cfg.read_only_offline && cfg.server_profile.streams_sync_url().is_some())
+                    .then(|| cfg.server_profile.clone())
+            })
+        };
+        if let Some(ref profile) = remote_profile
+            && let Some(sync_url) = profile.streams_sync_url()
+        {
+            self.configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
+                .await?;
+        }
 
         let should_spawn = !self.state.lock().observers.contains_key(workspace_id);
         if should_spawn {
@@ -496,7 +613,7 @@ impl LodyClientPort for LodyClientRuntime {
             config
                 .server_profile
                 .streams_sync_url()
-                .map(|_| "origin".to_string())
+                .map(|_| DEFAULT_REMOTE_ID.to_string())
         };
         self.doc_bridge.set_remote_id(remote_id);
         self.doc_bridge
@@ -585,5 +702,37 @@ impl LodyClientPort for LodyClientRuntime {
 
     fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
         Some(self.e2ee_engine.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_security_config_selects_e2ee_bucket_and_fails_closed_on_unknown() {
+        let ws = WorkspaceId("ws-bucket-check".to_string());
+
+        let (plain_enc, plain_bucket, plain_aad) =
+            LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Plaintext)
+                .expect("plaintext config");
+        assert!(!plain_enc);
+        assert_eq!(plain_bucket, "lody");
+        assert_eq!(plain_aad, None);
+
+        let (e2ee_enc, e2ee_bucket, e2ee_aad) = LodyClientRuntime::remote_security_config(
+            &ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "deadbeef".to_string(),
+            },
+        )
+        .expect("encrypted config");
+        assert!(e2ee_enc);
+        assert_eq!(e2ee_bucket, "lody-ec");
+        assert_eq!(e2ee_aad.as_deref(), Some("lody-e2ee:deadbeef"));
+
+        let err = LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Unknown)
+            .expect_err("unknown security mode must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
     }
 }

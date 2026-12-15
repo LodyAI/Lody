@@ -1,11 +1,18 @@
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
     DocNodeKind, DocRootContainerKind, DocSchema, FlockEntry, FlockKey, FlockOp, RepoError,
-    RoomKey, WirePatch, WirePath, WirePatternSeg, WireValue,
+    RoomKey, RoomKind, RouteTail, StreamRouteRule, WirePatch, WirePath, WirePatternSeg, WireValue,
 };
 use loro_repo_client::{ClientError, DocHandle, Namespace};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+pub(crate) const DEFAULT_REMOTE_ID: &str = "default";
+pub(crate) const LODY_STREAMS_BUCKET_ID: &str = "lody";
+pub(crate) const LODY_E2EE_STREAMS_BUCKET_ID: &str = "lody-ec";
+const DEFAULT_FILE_INDEX_TTL_SECONDS: u64 = 180 * 86_400;
+const EXCLUDE_DOC_PREFIXES: [&str; 2] = ["session-comment-", "shortcut-working:"];
+const EXCLUDE_FLOCK_PREFIXES: [&str; 2] = ["lody-migrations", "shortcut-local:"];
 
 pub(crate) const SESSION_DOC_PREFIX: &str = "session-";
 pub(crate) const LEGACY_SESSION_COMMENT_DOC_PREFIX: &str = "session-comment-";
@@ -101,9 +108,179 @@ pub(crate) fn preview_comment_doc_id(target_id: &str) -> String {
     format!("{PREVIEW_COMMENT_DOC_PREFIX}{target_id}")
 }
 
-/// Canonical session Roost room id (`session-{sessionId}`).
-pub(crate) fn session_roost_id(session_id: &SessionId) -> String {
-    format!("{SESSION_DOC_PREFIX}{}", session_id.0)
+/// Canonical session Roost room id (`{workspaceId}:sh:{sessionId}`).
+pub(crate) fn session_roost_id(workspace_id: &WorkspaceId, session_id: &SessionId) -> String {
+    format!("{}:sh:{}", workspace_id.0, session_id.0)
+}
+
+fn route_exact(kind: RoomKind, match_exact: &str, stream_id: String) -> StreamRouteRule {
+    StreamRouteRule {
+        kind,
+        match_exact: Some(match_exact.to_string()),
+        strip_prefix: None,
+        stream_id,
+        ttl_seconds: None,
+        bucket: None,
+        skip: false,
+        tail: None,
+        reject_rest_contains: None,
+    }
+}
+
+fn route_prefix(
+    kind: RoomKind,
+    strip_prefix: &str,
+    stream_id: String,
+    ttl_seconds: Option<u64>,
+) -> StreamRouteRule {
+    StreamRouteRule {
+        kind,
+        match_exact: None,
+        strip_prefix: Some(strip_prefix.to_string()),
+        stream_id,
+        ttl_seconds,
+        bucket: None,
+        skip: false,
+        tail: None,
+        reject_rest_contains: None,
+    }
+}
+
+fn route_skip(kind: RoomKind, prefix: &str) -> StreamRouteRule {
+    StreamRouteRule {
+        kind,
+        match_exact: None,
+        strip_prefix: Some(prefix.to_string()),
+        stream_id: String::new(),
+        ttl_seconds: None,
+        bucket: None,
+        skip: true,
+        tail: None,
+        reject_rest_contains: None,
+    }
+}
+
+fn route_catch_all(kind: RoomKind) -> StreamRouteRule {
+    StreamRouteRule {
+        kind,
+        match_exact: None,
+        strip_prefix: None,
+        stream_id: "{id}".to_string(),
+        ttl_seconds: None,
+        bucket: None,
+        skip: false,
+        tail: None,
+        reject_rest_contains: None,
+    }
+}
+
+/// Canonical Durable Streams route table for a Lody workspace remote (including `{ws}:sh:{sid}` RoostStream).
+pub(crate) fn lody_workspace_routes(workspace_id: &str) -> Vec<StreamRouteRule> {
+    let mut rules = Vec::with_capacity(21);
+    rules.push(StreamRouteRule {
+        kind: RoomKind::Meta,
+        match_exact: None,
+        strip_prefix: None,
+        stream_id: format!("{workspace_id}:meta"),
+        ttl_seconds: None,
+        bucket: None,
+        skip: false,
+        tail: None,
+        reject_rest_contains: None,
+    });
+    for prefix in EXCLUDE_DOC_PREFIXES {
+        rules.push(route_skip(RoomKind::LoroDoc, prefix));
+    }
+    rules.push(route_prefix(
+        RoomKind::LoroDoc,
+        "session-",
+        format!("{workspace_id}:s:{{rest}}"),
+        None,
+    ));
+    rules.push(route_prefix(
+        RoomKind::LoroDoc,
+        "schedule-",
+        format!("{workspace_id}:schedule:{{rest}}"),
+        None,
+    ));
+    rules.push(route_prefix(
+        RoomKind::LoroDoc,
+        "preview-comment-",
+        format!("{workspace_id}:pc:{{rest}}"),
+        None,
+    ));
+    rules.push(StreamRouteRule {
+        kind: RoomKind::LoroDoc,
+        match_exact: None,
+        strip_prefix: Some("today-".to_string()),
+        stream_id: format!("{workspace_id}:td:{{head}}:{{tail}}"),
+        ttl_seconds: None,
+        bucket: None,
+        skip: false,
+        tail: Some(RouteTail {
+            len: 10,
+            sep: "-".to_string(),
+        }),
+        reject_rest_contains: None,
+    });
+    rules.push(route_catch_all(RoomKind::LoroDoc));
+
+    for prefix in EXCLUDE_FLOCK_PREFIXES {
+        rules.push(route_skip(RoomKind::Flock, prefix));
+    }
+    rules.push(route_prefix(
+        RoomKind::Flock,
+        &format!("{workspace_id}:fi:"),
+        format!("{workspace_id}:fi:{{rest}}"),
+        Some(DEFAULT_FILE_INDEX_TTL_SECONDS),
+    ));
+    rules.push(route_prefix(
+        RoomKind::Flock,
+        &format!("{workspace_id}:fis:"),
+        format!("{workspace_id}:fis:{{rest}}"),
+        Some(DEFAULT_FILE_INDEX_TTL_SECONDS),
+    ));
+    rules.push(route_exact(
+        RoomKind::Flock,
+        "scheduleRegistry",
+        format!("{workspace_id}:sr"),
+    ));
+    rules.push(route_exact(
+        RoomKind::Flock,
+        "workspace",
+        format!("{workspace_id}:wf:workspace"),
+    ));
+    rules.push(route_prefix(
+        RoomKind::Flock,
+        "mf:",
+        format!("{workspace_id}:mf:{{rest}}"),
+        None,
+    ));
+    rules.push(route_prefix(
+        RoomKind::Flock,
+        "fi:",
+        format!("{workspace_id}:fi:{{rest}}"),
+        Some(DEFAULT_FILE_INDEX_TTL_SECONDS),
+    ));
+    rules.push(route_prefix(
+        RoomKind::Flock,
+        "fis:",
+        format!("{workspace_id}:fis:{{rest}}"),
+        Some(DEFAULT_FILE_INDEX_TTL_SECONDS),
+    ));
+    rules.push(route_catch_all(RoomKind::Flock));
+    rules.push(StreamRouteRule {
+        kind: RoomKind::RoostStream,
+        match_exact: None,
+        strip_prefix: Some(format!("{workspace_id}:sh:")),
+        stream_id: format!("{workspace_id}:sh:{{rest}}"),
+        ttl_seconds: None,
+        bucket: None,
+        skip: false,
+        tail: None,
+        reject_rest_contains: Some(":".to_string()),
+    });
+    rules
 }
 
 /// Canonical session ephemeral presence room key.
@@ -181,4 +358,24 @@ pub(crate) fn flock_entry_key_strings(entry: &FlockEntry) -> Vec<String> {
         .filter_map(|k| serde_json::to_value(k).ok())
         .filter_map(|v| v.as_str().map(ToOwned::to_owned))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_roost_id_and_routes_match_daemon_contract() {
+        let ws = WorkspaceId("ws-42".to_string());
+        let sid = SessionId("sess-abc".to_string());
+        let roost_id = session_roost_id(&ws, &sid);
+        assert_eq!(roost_id, "ws-42:sh:sess-abc");
+
+        let routes = lody_workspace_routes(&ws.0);
+        assert!(routes.iter().any(|r| {
+            r.kind == RoomKind::RoostStream
+                && r.strip_prefix.as_deref() == Some("ws-42:sh:")
+                && r.stream_id == "ws-42:sh:{rest}"
+        }));
+    }
 }

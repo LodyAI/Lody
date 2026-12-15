@@ -493,7 +493,7 @@ pub(crate) fn spawn_session_observers(
     });
 
     let mut roost_obs = ns
-        .roost(session_roost_id(&session_id))
+        .roost(session_roost_id(&workspace_id, &session_id))
         .observe(RoostQuery::Changes, true);
     let roost_ws = workspace_id;
     let roost_sid = session_id;
