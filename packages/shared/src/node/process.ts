@@ -1433,6 +1433,8 @@ export interface CommandSpec {
   readonly timeout?: Duration.Input;
   /** Combined ceiling per stream; exceeding it fails with `CommandOutputTooLarge`. */
   readonly maxOutputBytes?: number;
+  /** Completes early with exit 0 when stdout matches; Scope still terminates the tree under `abandonPolicy`. */
+  readonly completeWhenStdout?: (stdout: Buffer) => boolean;
   /** Runs right after the OS call, for a caller that must record the pid. */
   readonly onSpawned?: (child: ChildProcess) => void;
   /**
@@ -1514,7 +1516,7 @@ export const runCommand = (
           onSpawned: spec.onSpawned,
         },
         spec.abandonPolicy ?? ABANDONED_COMMAND_POLICY,
-        true
+        spec.completeWhenStdout === undefined
       );
       const handle = yield* spawner.spawn(command).pipe(
         Effect.catchCause((cause) =>
@@ -1531,8 +1533,10 @@ export const runCommand = (
           )
         )
       );
+      const early = spec.completeWhenStdout ? yield* Deferred.make<CommandOutput>() : undefined;
       const collect = Effect.fnUntraced(function* (
-        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>
+        stream: Stream.Stream<Uint8Array, PlatformError.PlatformError>,
+        onSnapshot?: (stdout: Buffer) => boolean
       ) {
         let bytes = 0;
         const chunks: Buffer[] = [];
@@ -1547,6 +1551,20 @@ export const runCommand = (
                 })
               );
             chunks.push(Buffer.from(chunk));
+            if (onSnapshot && early) {
+              const snapshot = Buffer.concat(chunks);
+              if (onSnapshot(snapshot)) {
+                Deferred.doneUnsafe(
+                  early,
+                  Effect.succeed({
+                    code: 0,
+                    signal: null,
+                    stdout: snapshot,
+                    stderr: Buffer.alloc(0),
+                  })
+                );
+              }
+            }
             return Effect.void;
           })
         ).pipe(
@@ -1573,7 +1591,7 @@ export const runCommand = (
       }
       const wait = Effect.gen(function* () {
         const [stdout, stderr] = yield* Effect.all(
-          [collect(handle.stdout), collect(handle.stderr)],
+          [collect(handle.stdout, spec.completeWhenStdout), collect(handle.stderr)],
           { concurrency: 'unbounded' }
         );
         const exit = yield* processDetails in handle
@@ -1591,8 +1609,9 @@ export const runCommand = (
             );
         return { ...exit, stdout, stderr };
       });
+      const outcome = early ? Effect.raceFirst(wait, Deferred.await(early)) : wait;
       return yield* spec.timeout
-        ? wait.pipe(
+        ? outcome.pipe(
             Effect.timeoutOrElse({
               duration: spec.timeout,
               orElse: () =>
@@ -1604,7 +1623,7 @@ export const runCommand = (
                 ),
             })
           )
-        : wait;
+        : outcome;
     })
   );
 
