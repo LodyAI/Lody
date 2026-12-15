@@ -2980,6 +2980,8 @@
   "sessions.messageQueue.editMessage": "Modifier le message en file d'attente",
   "sessions.messageQueue.guide": "Orienter la réponse en cours avec ce message",
   "sessions.messageQueue.guideAction": "Orienter",
+  "sessions.messageQueue.interruptAndSend": "Interrompre la réponse en cours et envoyer ce message",
+  "sessions.messageQueue.interruptAndSendAction": "Interrompre et envoyer",
   "sessions.messageQueue.sendAction": "Envoyer",
   "sessions.messageQueue.attachmentOnly": "[Pièce jointe]",
   "sessions.messageQueue.imageOnly": "[Message avec image]",

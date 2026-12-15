@@ -3212,6 +3212,8 @@
   "sessions.messageQueue.editMessage": "編輯佇列訊息",
   "sessions.messageQueue.guide": "使用此訊息引導目前的回覆",
   "sessions.messageQueue.guideAction": "引導",
+  "sessions.messageQueue.interruptAndSend": "中斷目前的回覆並傳送此訊息",
+  "sessions.messageQueue.interruptAndSendAction": "中斷並傳送",
   "sessions.messageQueue.sendAction": "傳送",
   "sessions.messageQueue.attachmentOnly": "[附件]",
   "sessions.messageQueue.imageOnly": "[圖片訊息]",

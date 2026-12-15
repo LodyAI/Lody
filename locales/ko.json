@@ -2980,6 +2980,8 @@
   "sessions.messageQueue.editMessage": "대기 중인 메시지 편집",
   "sessions.messageQueue.guide": "이 메시지로 현재 응답 방향 조정",
   "sessions.messageQueue.guideAction": "방향 조정",
+  "sessions.messageQueue.interruptAndSend": "현재 응답을 중단하고 이 메시지 보내기",
+  "sessions.messageQueue.interruptAndSendAction": "중단 후 전송",
   "sessions.messageQueue.sendAction": "보내기",
   "sessions.messageQueue.attachmentOnly": "[첨부 파일]",
   "sessions.messageQueue.imageOnly": "[이미지 메시지]",

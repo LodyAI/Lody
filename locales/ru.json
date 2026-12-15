@@ -2980,6 +2980,8 @@
   "sessions.messageQueue.editMessage": "Редактировать сообщение в очереди",
   "sessions.messageQueue.guide": "Направить текущий ответ этим сообщением",
   "sessions.messageQueue.guideAction": "Направить",
+  "sessions.messageQueue.interruptAndSend": "Прервать текущий ответ и отправить это сообщение",
+  "sessions.messageQueue.interruptAndSendAction": "Прервать и отправить",
   "sessions.messageQueue.sendAction": "Отправить",
   "sessions.messageQueue.attachmentOnly": "[Вложение]",
   "sessions.messageQueue.imageOnly": "[Сообщение с изображением]",
