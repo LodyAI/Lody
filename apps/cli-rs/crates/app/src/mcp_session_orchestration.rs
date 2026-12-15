@@ -24,7 +24,7 @@ pub struct McpCreateRequest {
     pub delivery_mode: Option<String>,
     pub mode_id: Option<String>,
     pub model_id: Option<String>,
-    pub config_option_values: Option<BTreeMap<String, String>>,
+    pub config_option_values: Option<BTreeMap<String, Value>>,
     pub mcp_server_ids: Option<Vec<String>>,
     pub deadline_seconds: Option<Value>,
     pub attachments: Option<Value>,
@@ -50,7 +50,7 @@ pub struct McpChatRequest {
     pub quotes: Option<Value>,
     pub mode_id: Option<String>,
     pub model_id: Option<String>,
-    pub config_option_values: Option<BTreeMap<String, String>>,
+    pub config_option_values: Option<BTreeMap<String, Value>>,
     pub mcp_server_ids: Option<Vec<String>>,
     pub deadline_seconds: Option<Value>,
     pub attachments: Option<Value>,
@@ -77,6 +77,8 @@ pub struct McpOperationListRequest {
     pub state: Option<String>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
