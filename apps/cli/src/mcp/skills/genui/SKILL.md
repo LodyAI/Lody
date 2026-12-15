@@ -27,12 +27,30 @@ A ```` ```genui ```` surface has two parts: top-level `{@state}` declarations fo
 - **State bindings**: `{@state const [x, setX] = useState(init)}` appears at the top of the fence before markup, never inside tags or callbacks. Initializers run once per surface slot; `setX(next)` and `setX((prev) => next)` re-evaluate the view.
 - **Standard JSX expressions**: `{expr}` holes follow React JSX rules — inline spaces around `{expr}` are preserved (`<Text>Budget: {ms} ms</Text>`), booleans/`null`/`undefined` render nothing (`{warn && <Badge tone="warning">High</Badge>}`), and ternaries or `list.map((item) => <Badge key={item}>{item}</Badge>)` compose elements directly.
 - **Confined JavaScript**: `{expr}` evaluates pure expressions (`Math`, `JSON`, `Number`, `String`, `Boolean`, `Array`, `Object`, array methods, arrow callbacks, state setters, `lody.*`). Ambient globals (`window`, `fetch`, `document`), `import`, and `async` do not exist.
+- **The catalog is the whole vocabulary**: only the tags listed in §5 render. Raw HTML (`<div>`, `<span>`, `<strong>`) and invented names are not in the catalog, and an unknown tag renders as an inline `<Tag>` placeholder instead of raising a visible error — a typo degrades the surface quietly. Props outside a tag's catalog entry are ignored (SVG attributes outside the reference whitelist are dropped), and callback props have exact names — `onClick` on `Button`, `onChange` on `Slider`, `onValueChange` on `Input` / `Select`, `onCheckedChange` on `Checkbox` / `Switch` — so a mismatched name leaves the control inert.
+- **Ordered declarations**: state initializers evaluate top to bottom, so a state may read only names declared above it; a duplicate name is rejected. A state that no markup or callback reads only adds re-render cost.
+- **Bounded surfaces**: every committed state write re-evaluates every expression in the surface (there is no dependency tracking), so keep one surface to the handful of controls its decision actually needs and keep mapped lists short. Split an oversized configurator into prose plus a smaller surface rather than shipping a wall of controls.
+- **Failures are quiet**: an unparseable view (unclosed tag, stray `{`) degrades the whole fence back to its raw code block, an expression naming an unknown variable renders nothing where its value belonged, and malformed state declarations drop the state. None of these surface a repair message, so the rules above are the only guard.
 
 Every tag belongs to one of **three lexical namespaces**:
 
 1. **UI & Layout Components (`PascalCase`)**: `Card`, `Row`, `Column`, `Divider`, `Spacer`, `Text`, `Heading`, `Badge`, `Icon`, `Button`, `Input`, `Checkbox`, `Switch`, `Select`, `Slider`. Raw HTML tags (`<div>`, `<span>`, `<strong>`, `<em>`) are outside the catalog.
 2. **Spatial Wireframe DSL (`Mock` + `Mock:*`)**: `Mock`, `Mock:Col`, `Mock:Row`, `Mock:Box`, `Mock:Cell`, `Mock:Lines`.
-3. **Confined Vector Primitives (lowercase SVG + `svg:text`)**: `svg`, `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, plus namespaced `svg:text` and `svg:tspan` (distinct from prose `<Text>`).
+3. **Confined Vector Primitives (lowercase SVG + `svg:text`)**: `svg`, `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, plus namespaced `svg:text` and `svg:tspan` (distinct from prose `<Text>`: `<Text>` inside `<svg>` renders an HTML paragraph and draws nothing).
+
+Smallest working surface — state on top, one derived readout, one bound control:
+
+```genui
+{@state const [seats, setSeats] = useState(3)}
+<Card>
+  <Row>
+    <Text>{seats} seats · ${seats * 24}/month</Text>
+    <Slider value={seats} min={1} max={10} onChange={(n) => setSeats(n)} />
+  </Row>
+</Card>
+```
+
+A full configurable surface composes the same pieces:
 
 ```genui
 {@state const [shards, setShards] = useState(4)}
