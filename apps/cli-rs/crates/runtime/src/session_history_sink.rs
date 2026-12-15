@@ -2116,6 +2116,42 @@ pub(crate) async fn publish_running_presence_sink(
     .await;
 }
 
+pub(crate) fn session_startup_config_from_turn(
+    turn: &LoroPendingUserTurn,
+) -> Option<lody_ports::AcpSessionStartupConfig> {
+    let model_id = turn
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mode_id = turn
+        .mode_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut config_option_values = std::collections::BTreeMap::new();
+    for (k, v) in &turn.config_option_values {
+        let valid = match v {
+            Value::Bool(_) => true,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => false,
+        };
+        if valid {
+            config_option_values.insert(k.clone(), v.clone());
+        }
+    }
+    if model_id.is_none() && mode_id.is_none() && config_option_values.is_empty() {
+        return None;
+    }
+    Some(lody_ports::AcpSessionStartupConfig {
+        model_id,
+        mode_id,
+        config_option_values,
+    })
+}
+
 pub(crate) async fn apply_turn_config_options(
     port: &Arc<dyn AcpSessionPort>,
     turn: &LoroPendingUserTurn,
@@ -2125,6 +2161,16 @@ pub(crate) async fn apply_turn_config_options(
     let mode_opt = turn.mode_id.clone();
     let extra_opts = turn.config_option_values.clone();
     tokio::task::spawn_blocking(move || {
+        let mut applied_preset = false;
+        if let Some(preset) = extra_opts.get("agent_preset")
+            && preset.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            applied_preset = true;
+            port_for_cfg
+                .set_config_option("agent_preset", preset)
+                .log_debug_if_err("loro_runner.set_agent_preset_option");
+        }
+
         let mut applied_model = false;
         if let Some(model_id) = model_opt
             && !model_id.trim().is_empty()
@@ -2133,18 +2179,65 @@ pub(crate) async fn apply_turn_config_options(
             port_for_cfg
                 .set_config_option("model", &json!(model_id))
                 .log_debug_if_err("loro_runner.set_model_option");
+        } else if let Some(model_val) = extra_opts.get("model")
+            && model_val.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            applied_model = true;
+            port_for_cfg
+                .set_config_option("model", model_val)
+                .log_debug_if_err("loro_runner.set_model_option");
         }
+
         let mut applied_mode = false;
+        let mut applied_perm_mode = false;
         if let Some(mode_id) = mode_opt
             && !mode_id.trim().is_empty()
         {
             applied_mode = true;
+            applied_perm_mode = true;
             port_for_cfg
                 .set_config_option("mode", &json!(mode_id))
                 .log_debug_if_err("loro_runner.set_mode_option");
+        } else if let Some(mode_val) = extra_opts.get("mode")
+            && mode_val.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            applied_mode = true;
+            applied_perm_mode = true;
+            port_for_cfg
+                .set_config_option("mode", mode_val)
+                .log_debug_if_err("loro_runner.set_mode_option");
+        } else if let Some(perm_val) = extra_opts.get("permission_mode")
+            && perm_val.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            applied_perm_mode = true;
+            port_for_cfg
+                .set_config_option("permission_mode", perm_val)
+                .log_debug_if_err("loro_runner.set_permission_mode_option");
         }
+
+        for priority_key in ["ultracode", "fast_mode"] {
+            if let Some(val) = extra_opts.get(priority_key) {
+                let valid = val.is_boolean() || val.as_str().is_some_and(|s| !s.trim().is_empty());
+                if valid {
+                    port_for_cfg
+                        .set_config_option(priority_key, val)
+                        .log_debug_if_err("loro_runner.set_config_option");
+                }
+            }
+        }
+
         for (k, v) in extra_opts {
-            if (k == "model" && applied_model) || (k == "mode" && applied_mode) {
+            if (k == "agent_preset" && applied_preset)
+                || (k == "model" && applied_model)
+                || (k == "mode" && applied_mode)
+                || (k == "permission_mode" && applied_perm_mode)
+                || k == "ultracode"
+                || k == "fast_mode"
+            {
+                continue;
+            }
+            let valid = v.is_boolean() || v.as_str().is_some_and(|s| !s.trim().is_empty());
+            if !valid {
                 continue;
             }
             port_for_cfg
@@ -2507,6 +2600,7 @@ rl.on("line", (line) => {
                     env: BTreeMap::new(),
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
+                    session_config: None,
                 },
                 Arc::new(ChanSink(tx)),
             )

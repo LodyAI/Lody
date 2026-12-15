@@ -1035,6 +1035,7 @@ mod tests {
                 cwd: cwd.to_path_buf(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             })
         }
         fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {

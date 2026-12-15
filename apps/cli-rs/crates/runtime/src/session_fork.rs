@@ -236,16 +236,17 @@ pub(crate) async fn launch_pending_fork_port(
     cwd: std::path::PathBuf,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     fork: AcpForkRequest,
+    session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink: Arc<dyn lody_ports::AcpEventSink>,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
         let mut spec = deps
             .artifacts
             .resolve_acp_launch_spec(&cfg, &cwd, mcp_mounts)?;
-        let mut merged_env = (deps.agent_env_builder)(&spec.command);
-        merged_env.append(&mut spec.env);
-        spec.env = merged_env;
+        let host_env = (deps.agent_env_builder)(&spec.command);
+        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, host_env, spec.env);
         spec.resume_session_id = None;
+        spec.session_config = session_config;
         deps.acp.launch_session_fork(&spec, &fork, sink)
     })
     .await
