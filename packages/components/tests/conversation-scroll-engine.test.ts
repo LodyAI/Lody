@@ -1734,6 +1734,56 @@ describe('unread entry anchor', () => {
     expect(sim.controller.isSticky).toBe(true);
     expectHealthy(sim);
   });
+
+  it('mode=follow supersedes stale scrolled-up savedState on mount and reshow without breaking later upward scroll', () => {
+    const rows = turnRows(
+      30,
+      () => 120,
+      () => 100
+    );
+    const first = new ScrollSim(rows, V);
+    first.render();
+    first.settle();
+    first.task(() => first.controller.jumpToIndex(3, false));
+    first.settle();
+    expect(first.controller.mode).toBe('read');
+    const saved = first.controller.savedState();
+
+    // Fresh mount with mode='follow' supersedes stale read savedState and opens at the bottom.
+    const reopened = new ScrollSim(rows, V, {
+      savedState: saved,
+      entryAnchor: { token: 1, rowKey: null, synced: false, mode: 'follow' },
+    });
+    reopened.render();
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('follow');
+    expect(reopened.controller.isSticky).toBe(true);
+    expect(reopened.readScrollTop()).toBe(reopened.maxTop());
+    expectHealthy(reopened);
+
+    // Once settled, manual upward scroll stays in read mode even after synced flips true.
+    reopened.task(() => reopened.controller.jumpToIndex(4, false));
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('read');
+    reopened.entryAnchor = { token: 1, rowKey: null, synced: true, mode: 'follow' };
+    reopened.render();
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('read');
+
+    // Hiding and reshowing with a newer unread token jumps straight back to bottom follow.
+    reopened.setHidden(true);
+    reopened.rows = [
+      ...rows,
+      { key: 't30', turnId: 't30', turnIndex: 30, height: 140, estimate: 100 },
+    ];
+    reopened.entryAnchor = { token: 2, rowKey: null, synced: true, mode: 'follow' };
+    reopened.setHidden(false);
+    reopened.settle();
+    expect(reopened.controller.mode).toBe('follow');
+    expect(reopened.controller.isSticky).toBe(true);
+    expect(reopened.readScrollTop()).toBe(reopened.maxTop());
+    expectHealthy(reopened);
+  });
 });
 
 describe('mobile upward-scroll stall prevention & formal state-machine verification', () => {

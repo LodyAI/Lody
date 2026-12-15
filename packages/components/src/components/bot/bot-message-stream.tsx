@@ -2351,17 +2351,18 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
       [agentActivityLabel, agentActivityTone, defaultWorkingLabel, items, localUserMessages?.length]
     );
 
+    // Returning to an unread Bot IM conversation (e.g. from a notification or Needs-You toast)
+    // lands directly at the latest messages at the bottom in `follow` mode, superseding any
+    // stale scrolled-up position without jumping back to earlier bubbles at the top.
     const entryAnchor = useMemo<EntryAnchorRequest | null>(() => {
-      if (!unreadEntry?.active) return null;
-      const firstUnreadRow = virtualRows.find(
-        (row) => row.type === 'assistant' && row.content.kind === 'bot_bubble'
-      );
+      if (!unreadEntry?.active || unreadEntry.token <= 0) return null;
       return {
         token: unreadEntry.token,
-        rowKey: firstUnreadRow?.key ?? null,
+        rowKey: null,
         synced: unreadEntry.synced,
+        mode: 'follow',
       };
-    }, [unreadEntry, virtualRows]);
+    }, [unreadEntry]);
 
     const galleryEntries = useMemo(
       () =>
