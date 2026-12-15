@@ -23,6 +23,7 @@ use std::time::Duration;
 
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        self.close_session_preview(workspace_id, session_id);
         self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
         self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
         let slot_opt = self

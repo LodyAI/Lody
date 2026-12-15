@@ -402,7 +402,9 @@ impl ApplicationService for DaemonRuntime {
         method: &str,
         params: serde_json::Value,
     ) -> PortResult<serde_json::Value> {
-        let _hold = self.tonbo_hold.enter_work(format!("preview:{method}"));
+        let _hold = self
+            .tonbo_hold
+            .enter_work(format!("preview:{method}:{}", self.deps.ids.next_uuid()));
         self.tonbo_hold.mark_activity("web-preview");
         self.request_preview(caller, ws, method, params)
     }

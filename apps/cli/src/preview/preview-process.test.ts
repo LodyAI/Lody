@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
   parseLsofListeningPids,
+  parseProcNetTcpInodes,
   parseSsListeningPids,
   parseWindowsListeningPids,
   stopPreviewTargetProcess,
@@ -10,7 +11,7 @@ import {
 } from './preview-process';
 
 describe('preview-process', () => {
-  it('parses lsof, ss, and Windows listening PIDs strictly for loopback/wildcard matching port & uid', () => {
+  it('parses lsof, ss, Linux /proc/net/tcp, and Windows listening PIDs strictly for loopback/wildcard matching port & uid', () => {
     const lsof =
       'p1234\nu501\nn127.0.0.1:3000\np1235\nu501\nn[::1]:3000\np1236\nu501\nn*:3000\n' +
       'p1237\nu501\nn192.168.1.50:3000\np1238\nu501\nn127.0.0.1:3000->127.0.0.1:51234\n' +
@@ -23,6 +24,31 @@ describe('preview-process', () => {
       'LISTEN 0 511 127.0.0.1:8080 0.0.0.0:* users:(("node",pid=8888,fd=10))',
     ].join('\n');
     expect(parseSsListeningPids(ss, 5173)).toEqual([4242, 4243]);
+    const procTcp4 = [
+      '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+      '   0: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 11111',
+      '   1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 22222',
+      '   2: 0500A8C0:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 33333',
+      '   3: 0100007F:0BB8 00000000:0000 01 00000000:00000000 00:00000000 00000000  1001        0 44444',
+      '   4: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 55555',
+    ].join('\n');
+    expect([
+      ...parseProcNetTcpInodes(procTcp4, {
+        port: 3000,
+        uid: 1001,
+        ipv6: false,
+        littleEndian: true,
+      }),
+    ]).toEqual(['11111', '22222']);
+    const procTcp6 = [
+      '  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode',
+      '   0: 00000000000000000000000001000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 66666',
+      '   1: 0000000000000000FFFF00000100007F:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 77777',
+      '   2: 0000000000000000FFFF00000500A8C0:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 88888',
+    ].join('\n');
+    expect([
+      ...parseProcNetTcpInodes(procTcp6, { port: 3000, uid: 1001, ipv6: true, littleEndian: true }),
+    ]).toEqual(['66666', '77777']);
     expect(parseWindowsListeningPids('0\n4\n1234\n1234\n5678\nnot-a-pid\n')).toEqual([1234, 5678]);
   });
 
