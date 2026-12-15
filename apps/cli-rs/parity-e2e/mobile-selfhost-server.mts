@@ -26,6 +26,11 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import {
+  MACHINE_PAIRING_TOKEN_PREFIX,
+  MACHINE_PAIRING_TTL_MS,
+  type MachinePairingView,
+} from '../../../packages/shared/src/machine-pairing.ts';
 import type {
   E2eeAccountPairingReplies,
   E2eeAccountPairingRequests,
@@ -54,7 +59,6 @@ import {
   repoRoot,
   resolveRustDevBinary,
   seedCliAccount,
-  waitFor,
 } from './e2ee-e2e-lib.mts';
 import { startFakeE2eeCloud } from './fake-e2ee-cloud.mts';
 import {
@@ -437,6 +441,7 @@ type StoredVault = {
 
 export interface MobileSelfhostServerOptions {
   port?: number;
+  publicUrl?: string;
   host?: string;
   httpOnly?: boolean;
   certDir?: string;
@@ -488,18 +493,17 @@ export interface MobileSelfhostServer {
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
+function isAllowedOrigin(origin: string): boolean {
+  return /^(?:capacitor:\/\/localhost|lody:\/\/\S*|https?:\/\/(?:127\.0\.0\.1|(?:[a-z0-9-]+\.)*localhost)(?::\d+)?)$/i.test(
+    origin
+  );
+}
+
 function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-  const allowOrigin =
-    origin &&
-    (/^(?:capacitor:\/\/localhost|lody:\/\/[^\s]*|https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?)$/i.test(
-      origin
-    ) ||
-      origin.startsWith('http://') ||
-      origin.startsWith('https://'))
-      ? origin
-      : '*';
-  res.setHeader('Access-Control-Allow-Origin', allowOrigin);
+  const origin = req.headers.origin?.trim();
+  res.setHeader('Vary', 'Origin');
+  if (!origin || !isAllowedOrigin(origin)) return;
+  res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Access-Control-Allow-Credentials', 'true');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
   res.setHeader(
@@ -546,7 +550,6 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): void {
       'Content-Length',
     ].join(', ')
   );
-  res.setHeader('Vary', 'Origin');
 }
 
 async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
@@ -600,8 +603,28 @@ export async function startMobileSelfhostServer(
   options: MobileSelfhostServerOptions = {}
 ): Promise<MobileSelfhostServer> {
   const host = options.host ?? DEFAULT_HOST;
-  const requestedPort = options.port ?? DEFAULT_PORT;
+  const envPort = process.env.PORT?.trim() ?? '';
+  const requestedPort =
+    options.port ??
+    (/^\d+$/.test(envPort) && Number(envPort) <= 65535 ? Number(envPort) : DEFAULT_PORT);
+  const publicUrl = options.publicUrl ?? process.env.PORTLESS_URL?.trim();
+  const advertised = publicUrl ? new URL(publicUrl) : null;
+  if (
+    advertised &&
+    (!/^https?:$/.test(advertised.protocol) ||
+      advertised.username ||
+      advertised.password ||
+      !/^\/+$/u.test(advertised.pathname) ||
+      advertised.search ||
+      advertised.hash)
+  ) {
+    throw new Error('Expected an HTTP(S) origin for --public-url or PORTLESS_URL');
+  }
   const httpOnly = options.httpOnly ?? false;
+  const portlessCa =
+    httpOnly && advertised
+      ? resolve(process.env.PORTLESS_CA_CERT || join(homedir(), '.portless', 'ca.pem'))
+      : null;
   const certDir = options.certDir ?? join(homedir(), '.lody-dev-certs');
   const shouldStartDaemon = options.startDaemon ?? true;
   const buildIfMissing = options.buildIfMissing ?? false;
@@ -699,6 +722,15 @@ export async function startMobileSelfhostServer(
     const files = new Map<string, StoredFile>();
     const multipartUploads = new Map<string, StoredMultipartUpload>();
     const accountPairings = new Map<string, StoredPairing>();
+    const machinePairings = new Map<
+      string,
+      {
+        userId: string;
+        workspaceId: string;
+        tokenHash: string;
+        request: MachinePairingView;
+      }
+    >();
     const vaultsByAccount = new Map<
       string,
       {
@@ -948,6 +980,22 @@ export async function startMobileSelfhostServer(
       resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
       extraConvex: async (path, wire, req) => {
         const input = (wire && typeof wire === 'object' ? wire : {}) as Record<string, unknown>;
+
+        if (path === 'machinePairing:getRequest' || path === 'machinePairing:cancelRequest') {
+          const bearer = req?.headers.authorization?.match(/^Bearer\s+(\S+)$/i);
+          const caller = bearer && verifyJwt(bearer[1]!);
+          const entry = machinePairings.get(String(input.requestId));
+          if (!caller || !entry || entry.userId !== caller.id) {
+            if (path === 'machinePairing:getRequest') return null;
+            throw new Error('Not found');
+          }
+          const { request } = entry;
+          if (request.status === 'pending' && Date.now() >= request.expiresAt)
+            request.status = 'expired';
+          if (path === 'machinePairing:getRequest') return request;
+          if (request.status === 'pending') request.status = 'cancelled';
+          return { success: true };
+        }
 
         if (path === 'deviceAuth:listMyWorkspacesForCliToken') {
           if (input.token !== cliToken) return { valid: false, userId: null, workspaces: [] };
@@ -1744,6 +1792,7 @@ export async function startMobileSelfhostServer(
       files.clear();
       multipartUploads.clear();
       accountPairings.clear();
+      machinePairings.clear();
       vaultsByAccount.clear();
       recentErrors.length = 0;
       fakeE2eeCloud.clearViolations();
@@ -2102,7 +2151,59 @@ export async function startMobileSelfhostServer(
           return;
         }
 
-        if (pathname === '/api/auth/organization/get-full-organization' && method === 'GET') {
+        if (pathname === '/api/cli/machine-pairing/create' && method === 'POST') {
+          const raw = await readRequestBody(req);
+          const resolved = resolveSessionFromRequest(req);
+          if (!resolved) {
+            sendJson(res, 401, { error: 'Unauthenticated' });
+            return;
+          }
+          let ws: unknown;
+          try {
+            ws = JSON.parse(raw.toString('utf8'))?.workspaceId;
+          } catch {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          if (typeof ws !== 'string' || !ws) {
+            sendJson(res, 400, { error: 'Invalid JSON body' });
+            return;
+          }
+          const org = getUserOrganizations(resolved.user.id).find((o) => o.id === ws);
+          if (org?.contentMode !== 'plaintext') {
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
+          const now = Date.now();
+          const active = [...machinePairings.values()].filter(
+            ({ userId, request }) =>
+              userId === resolved.user.id && request.status === 'pending' && request.expiresAt > now
+          );
+          if (active.length >= 5) {
+            sendJson(res, 429, { error: 'Too many active pairing requests' });
+            return;
+          }
+          const token = MACHINE_PAIRING_TOKEN_PREFIX + randomBytes(32).toString('base64url');
+          const request: MachinePairingView = {
+            id: randomUUID(),
+            status: 'pending',
+            expiresAt: now + MACHINE_PAIRING_TTL_MS,
+          };
+          machinePairings.set(request.id, {
+            userId: resolved.user.id,
+            workspaceId: ws,
+            tokenHash: sha256Hex(token),
+            request,
+          });
+          sendJson(res, 200, { request, token });
+          return;
+        }
+
+        const listMembers = pathname === '/api/auth/organization/list-members';
+        if (
+          (listMembers || pathname === '/api/auth/organization/get-full-organization') &&
+          method === 'GET'
+        ) {
           const resolved = resolveSessionFromRequest(req);
           if (!resolved) {
             sendJson(res, 401, { code: 'UNAUTHORIZED', message: 'No active session' });
@@ -2121,6 +2222,25 @@ export async function startMobileSelfhostServer(
             sendJson(res, 404, {
               code: 'ORGANIZATION_NOT_FOUND',
               message: 'Organization not found',
+            });
+            return;
+          }
+          if (listMembers) {
+            const offset = Number(url.searchParams.get('offset') ?? 0);
+            const limit = Number(url.searchParams.get('limit') ?? 100);
+            if (
+              !Number.isSafeInteger(offset) ||
+              offset < 0 ||
+              !Number.isSafeInteger(limit) ||
+              limit < 1
+            ) {
+              sendJson(res, 400, { code: 'INVALID_PAGINATION' });
+              return;
+            }
+            const { members } = targetOrg;
+            sendJson(res, 200, {
+              members: members.slice(offset, offset + limit),
+              total: members.length,
             });
             return;
           }
@@ -2598,7 +2718,8 @@ export async function startMobileSelfhostServer(
       });
     });
     const publicAddr = publicServer.address() as net.AddressInfo;
-    publicOrigin = `${tlsBundle ? 'https' : 'http'}://${host}:${publicAddr.port}`;
+    publicOrigin =
+      advertised?.origin ?? `${tlsBundle ? 'https' : 'http'}://${host}:${publicAddr.port}`;
     registerCleanup(async () => {
       publicServer.closeAllConnections?.();
       await new Promise<void>((done) => publicServer.close(() => done()));
@@ -2739,7 +2860,8 @@ export async function startMobileSelfhostServer(
       ready: true,
       httpsOrigin: publicOrigin,
       wsOrigin: publicOrigin.replace(/^http/i, 'ws'),
-      caCertPath: tlsBundle?.caCertPath ?? null,
+      caCertPath:
+        tlsBundle?.caCertPath ?? (portlessCa && existsSync(portlessCa) ? portlessCa : null),
       testAccount: { email, password, userId },
       workspaceId,
       workspaceSlug,
@@ -2806,7 +2928,8 @@ async function runCli() {
   const { values } = parseArgs({
     args: cliArgs,
     options: {
-      port: { type: 'string', default: String(DEFAULT_PORT) },
+      port: { type: 'string' },
+      'public-url': { type: 'string' },
       host: { type: 'string', default: DEFAULT_HOST },
       'http-only': { type: 'boolean', default: false },
       'cert-dir': { type: 'string' },
@@ -2820,12 +2943,18 @@ async function runCli() {
     },
   });
 
-  const port = Number(values.port);
-  assert.ok(Number.isInteger(port) && port >= 0 && port <= 65535, `Invalid --port: ${values.port}`);
+  const port = values.port === undefined ? undefined : Number(values.port);
+  if (port !== undefined) {
+    assert.ok(
+      Number.isInteger(port) && port >= 0 && port <= 65535,
+      `Invalid --port: ${values.port}`
+    );
+  }
 
   const shutdown = new AbortController();
   const handle = await startMobileSelfhostServer({
     port,
+    publicUrl: values['public-url'],
     host: values.host,
     httpOnly: values['http-only'],
     certDir: values['cert-dir'],

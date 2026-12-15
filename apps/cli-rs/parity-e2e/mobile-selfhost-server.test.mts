@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Agent, fetch as undiciFetch } from 'undici';
 import type Ws from '../../cli/node_modules/@types/ws/index.d.ts';
+import type { MachinePairingCreateResponse } from '../../../packages/shared/src/machine-pairing.ts';
 import {
   DS_WS_SUBPROTOCOL_V1_1,
   decodeServerFrame,
@@ -21,6 +22,7 @@ import {
   REPO_ROOT,
   appendSessionUserTurn,
   createTinyPngBuffer,
+  getFreePort,
   waitUntil,
 } from './harness.mts';
 import { ensureDevTlsCerts, startMobileSelfhostServer } from './mobile-selfhost-server.mts';
@@ -36,6 +38,7 @@ for (const key of [
   'NO_PROXY',
   'node_use_env_proxy',
   'NODE_USE_ENV_PROXY',
+  'PORTLESS_URL',
 ]) {
   delete process.env[key];
 }
@@ -114,7 +117,12 @@ test(
         'Expected HTTPS connection without CA cert to fail TLS verification'
       );
 
-      for (const origin of ['capacitor://localhost', 'lody://app', server.httpsOrigin]) {
+      for (const origin of [
+        'capacitor://localhost',
+        'lody://app',
+        server.httpsOrigin,
+        'https://test.localhost',
+      ]) {
         const preflight = await httpsFetch('/api/auth/sign-in/email', {
           method: 'OPTIONS',
           headers: {
@@ -126,6 +134,20 @@ test(
         assert.equal(preflight.status, 204);
         assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
         assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+      }
+
+      for (const origin of [
+        'https://outside.example',
+        'http://test.localhost.example',
+        'https://notlocalhost',
+        'https://outside.example/path.localhost',
+      ]) {
+        const denied = await httpsFetch('/api/auth/sign-in/email', {
+          method: 'OPTIONS',
+          headers: { origin, 'access-control-request-method': 'POST' },
+        });
+        assert.equal(denied.headers.get('access-control-allow-origin'), null);
+        assert.equal(denied.headers.get('access-control-allow-credentials'), null);
       }
 
       const wellKnownRes = await httpsFetch('/.well-known/lody-configuration');
@@ -165,6 +187,48 @@ test(
       assert.ok(signInBody.token);
       assert.equal(signInBody.user.id, server.readyInfo.testAccount.userId);
       const bearerHeaders = { authorization: `Bearer ${signInBody.token}` };
+
+      const workspaceId = server.readyInfo.workspaceId;
+      const memberPage = `/api/auth/organization/list-members?organizationId=${workspaceId}&limit=100&offset=`;
+      assert.equal((await httpsFetch(memberPage + '0')).status, 401);
+      const page = await httpsFetch(memberPage + '0', { headers: bearerHeaders });
+      assert.equal(page.status, 200);
+      const { members, total } = (await page.json()) as { members: unknown[]; total: number };
+      assert.equal(total, 1);
+      assert.equal(members.length, total);
+      assert.partialDeepStrictEqual(members[0], {
+        organizationId: workspaceId,
+        userId: signInBody.user.id,
+        role: 'owner',
+        user: { id: signInBody.user.id, email: signInBody.user.email },
+      });
+      const nextPage = await httpsFetch(memberPage + '1', { headers: bearerHeaders });
+      assert.deepEqual(await nextPage.json(), { members: [], total: 1 });
+
+      const createPairing = (token?: string, target = workspaceId) =>
+        httpsFetch('/api/cli/machine-pairing/create', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(token ? { authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ workspaceId: target }),
+        });
+      assert.equal((await createPairing()).status, 401);
+      assert.equal((await createPairing(signInBody.token, '')).status, 400);
+      assert.equal(
+        (await createPairing(signInBody.token, server.readyInfo.e2eeWorkspaceId)).status,
+        403
+      );
+      const beforeCreate = Date.now();
+      const created = await createPairing(signInBody.token);
+      assert.equal(created.status, 200);
+      const pairing = (await created.json()) as MachinePairingCreateResponse;
+      assert.match(pairing.token, /^lody_pair_[A-Za-z0-9_-]{43}$/);
+      assert.ok(pairing.request.id);
+      assert.equal(pairing.request.status, 'pending');
+      const createdAt = pairing.request.expiresAt - 30 * 60 * 1000;
+      assert.ok(createdAt >= beforeCreate && createdAt <= Date.now());
 
       const sessBearer = await httpsFetch('/api/auth/get-session', { headers: bearerHeaders });
       assert.equal(sessBearer.status, 200);
@@ -245,6 +309,23 @@ test(
         assert.equal(payload.status, 'success', JSON.stringify(payload));
         return payload.value;
       };
+
+      const pairingArgs = { requestId: pairing.request.id };
+      const readPairing = () => convex('query', 'machinePairing:getRequest', pairingArgs);
+      assert.deepEqual(await readPairing(), pairing.request);
+      assert.deepEqual(await convex('mutation', 'machinePairing:cancelRequest', pairingArgs), {
+        success: true,
+      });
+      assert.deepEqual(await readPairing(), { ...pairing.request, status: 'cancelled' });
+      const second = await createPairing(signInBody.token);
+      assert.equal(second.status, 200);
+      const pending = (await second.json()) as MachinePairingCreateResponse;
+      assert.notEqual(pending.token, pairing.token);
+      const pendingArgs = { requestId: pending.request.id };
+      assert.deepEqual(
+        await convex('query', 'machinePairing:getRequest', pendingArgs),
+        pending.request
+      );
 
       const visibleMachines = await convex<Array<{ machineId: string }>>(
         'query',
@@ -623,6 +704,10 @@ test(
       assert.equal(mpDownRes.status, 200);
       assert.deepEqual(Buffer.from(await mpDownRes.arrayBuffer()), mpBytes);
 
+      for (let i = 1; i < 5; i++) {
+        assert.equal((await createPairing(signInBody.token)).status, 200);
+      }
+      assert.equal((await createPairing(signInBody.token)).status, 429);
       const resetStart = performance.now();
       const resetRes = await httpsFetch('/__reset', {
         method: 'POST',
@@ -631,6 +716,9 @@ test(
       });
       const resetElapsedMs = performance.now() - resetStart;
       assert.equal(resetRes.status, 200);
+      assert.equal(await readPairing(), null);
+      assert.equal(await convex('query', 'machinePairing:getRequest', pendingArgs), null);
+      assert.equal((await createPairing(signInBody.token)).status, 200);
       assert.ok(resetElapsedMs < 500, `Expected POST /__reset <500ms, took ${resetElapsedMs}ms`);
 
       const stateAfterReset = (await (await httpsFetch('/__state')).json()) as {
@@ -673,6 +761,11 @@ test(
       assert.equal(signUpRes.status, 200);
       const signUpJson = (await signUpRes.json()) as { token: string; user: { email: string } };
       assert.equal(signUpJson.user.email, 'fresh@lody.local');
+      assert.equal((await createPairing(signUpJson.token)).status, 403);
+      const foreignPage = await httpsFetch(memberPage + '0', {
+        headers: { authorization: `Bearer ${signUpJson.token}` },
+      });
+      assert.equal(foreignPage.status, 404);
       const signOutRes = await httpsFetch('/api/auth/sign-out', {
         method: 'POST',
         headers: { authorization: `Bearer ${signUpJson.token}` },
@@ -690,88 +783,136 @@ test(
   }
 );
 
-test(
-  'mobile-selfhost-server CLI emits ready JSON, supports --http-only, and cleans up on SIGTERM',
-  { timeout: 60_000 },
-  async (t) => {
-    const readyDir = mkdtempSync(join(tmpdir(), 'lody-mobile-cli-ready-'));
-    const readyFile = join(readyDir, 'ready.json');
-    t.after(() => rmSync(readyDir, { recursive: true, force: true }));
+for (const mode of ['direct', 'portless', 'flags'] as const) {
+  test(
+    `mobile-selfhost-server CLI --http-only (${mode}) publishes ready JSON and cleans up on SIGTERM`,
+    { timeout: 60_000 },
+    async (t) => {
+      const readyDir = mkdtempSync(join(tmpdir(), 'lody-mobile-cli-ready-'));
+      const readyFile = join(readyDir, 'ready.json');
+      t.after(() => rmSync(readyDir, { recursive: true, force: true }));
 
-    const child = spawn(
-      process.execPath,
-      [
-        '--no-use-env-proxy',
-        '--import',
-        './apps/electron/scripts/node-test-ts-resolve.mjs',
-        './apps/cli-rs/parity-e2e/mobile-selfhost-server.mts',
-        '--port',
-        '0',
-        '--http-only',
-        '--ready-file',
-        readyFile,
-      ],
-      {
-        cwd: REPO_ROOT,
-        stdio: ['ignore', 'pipe', 'pipe'],
+      const port = await getFreePort();
+      const origin =
+        mode === 'direct'
+          ? `http://127.0.0.1:${port}`
+          : mode === 'portless'
+            ? 'https://feat-s1.lody-selfhost.localhost:1355'
+            : 'http://override.localhost:1355';
+      const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port), HOME: readyDir };
+      delete env.PORTLESS_CA_CERT;
+      const args: string[] = [];
+      let caPath: string | null = null;
+      if (mode !== 'direct') {
+        env.PORTLESS_URL = 'https://feat-s1.lody-selfhost.localhost:1355/';
+        mkdirSync(join(readyDir, '.portless'));
+        if (mode === 'flags') {
+          env.PORT = '0';
+          env.PORTLESS_CA_CERT = join(readyDir, 'custom.pem');
+          args.push('--port', String(port), '--public-url', origin + '/');
+        }
+        caPath = env.PORTLESS_CA_CERT ?? join(readyDir, '.portless', 'ca.pem');
+        writeFileSync(caPath, 'fixture');
       }
-    );
-
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.setEncoding('utf8').on('data', (chunk) => {
-      stdout += chunk;
-    });
-    child.stderr?.setEncoding('utf8').on('data', (chunk) => {
-      stderr += chunk;
-    });
-
-    let daemonPid: number | null = null;
-    try {
-      const readyLine = await waitUntil(
-        () => {
-          const line = stdout
-            .split(/\r?\n/)
-            .map((l) => l.trim())
-            .find((l) => l.startsWith('{"ready":true'));
-          return line ? JSON.parse(line) : null;
-        },
-        'CLI ready JSON on stdout',
-        30_000
+      const child = spawn(
+        process.execPath,
+        [
+          '--no-use-env-proxy',
+          '--import',
+          './apps/electron/scripts/node-test-ts-resolve.mjs',
+          './apps/cli-rs/parity-e2e/mobile-selfhost-server.mts',
+          ...args,
+          '--http-only',
+          '--ready-file',
+          readyFile,
+        ],
+        {
+          cwd: REPO_ROOT,
+          env,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }
       );
 
-      assert.equal(readyLine.ready, true);
-      assert.ok(readyLine.httpsOrigin.startsWith('http://127.0.0.1:'));
-      assert.ok(readyLine.wsOrigin.startsWith('ws://127.0.0.1:'));
-      assert.equal(readyLine.caCertPath, null);
-      daemonPid = readyLine.daemonPid;
-      assert.ok(daemonPid);
-      assert.deepEqual(JSON.parse(readFileSync(readyFile, 'utf8')), readyLine);
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.setEncoding('utf8').on('data', (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr?.setEncoding('utf8').on('data', (chunk) => {
+        stderr += chunk;
+      });
 
-      const stateResp = await fetch(`${readyLine.httpsOrigin}/__state`);
-      assert.equal(stateResp.status, 200);
-      const stateJson = (await stateResp.json()) as { daemon: { online: boolean } };
-      assert.equal(stateJson.daemon.online, true);
+      let daemonPid: number | null = null;
+      try {
+        const readyLine = await waitUntil(
+          () => {
+            const line = stdout
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .find((l) => l.startsWith('{"ready":true'));
+            return line ? JSON.parse(line) : null;
+          },
+          'CLI ready JSON on stdout',
+          30_000
+        );
 
-      child.kill('SIGTERM');
-      const exitCode = await waitUntil(
-        () => (child.exitCode !== null ? String(child.exitCode) : null),
-        'CLI exit after SIGTERM',
-        15_000
-      );
-      assert.equal(Number(exitCode), 0, `Expected clean exit code 0, got ${exitCode}\n${stderr}`);
-      assertProcessGone(daemonPid);
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-      if (daemonPid) {
-        try {
-          process.kill(daemonPid, 'SIGKILL');
-        } catch {
-          /* empty */
+        assert.equal(readyLine.ready, true);
+        assert.equal(readyLine.httpsOrigin, origin);
+        assert.equal(readyLine.wsOrigin, origin.replace(/^http/, 'ws'));
+        assert.equal(readyLine.caCertPath, caPath);
+        daemonPid = readyLine.daemonPid;
+        assert.ok(daemonPid);
+        assert.deepEqual(JSON.parse(readFileSync(readyFile, 'utf8')), readyLine);
+
+        const local = `http://127.0.0.1:${port}`;
+        const config = await fetch(`${local}/.well-known/lody-configuration`);
+        assert.equal(config.status, 200);
+        const discovery = (await config.json()) as Record<string, string>;
+        assert.equal(discovery.controlApiUrl, origin);
+        assert.equal(discovery.authIssuerUrl, origin);
+        assert.equal(discovery.streamsSyncUrl, origin);
+        const token = await fetch(`${local}/api/loro-streams/token`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-lody-public-origin': 'https://outside.example',
+          },
+          body: JSON.stringify({ workspaceId: readyLine.workspaceId }),
+        });
+        assert.equal(token.status, 200);
+        assert.equal(((await token.json()) as { gatewayBaseUrl: string }).gatewayBaseUrl, origin);
+        const preflight = await fetch(`${local}/api/auth/sign-in/email`, {
+          method: 'OPTIONS',
+          headers: { origin, 'access-control-request-method': 'POST' },
+        });
+        assert.equal(preflight.status, 204);
+        assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+        assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+        const stateResp = await fetch(`${local}/__state`);
+        assert.equal(stateResp.status, 200);
+        const stateJson = (await stateResp.json()) as { daemon: { online: boolean } };
+        assert.equal(stateJson.daemon.online, true);
+
+        child.kill('SIGTERM');
+        const exitCode = await waitUntil(
+          () => (child.exitCode !== null ? String(child.exitCode) : null),
+          'CLI exit after SIGTERM',
+          15_000
+        );
+        assert.equal(Number(exitCode), 0, `Expected clean exit code 0, got ${exitCode}\n${stderr}`);
+        assertProcessGone(daemonPid);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+        }
+        if (daemonPid) {
+          try {
+            process.kill(daemonPid, 'SIGKILL');
+          } catch {
+            /* empty */
+          }
         }
       }
     }
-  }
-);
+  );
+}
