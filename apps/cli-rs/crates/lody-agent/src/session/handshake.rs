@@ -435,7 +435,8 @@ fn build_mcp_servers_and_bridges(
             } => {
                 if m.name != "lody" && !negotiated.mcp_http {
                     lody_telemetry::tracing::warn!(
-                        "skipping external HTTP MCP server: ACP agent does not advertise HTTP"
+                        server_name = ?m.name,
+                        "could not mount external MCP server: ACP agent does not advertise HTTP"
                     );
                     continue;
                 }
@@ -481,7 +482,8 @@ fn build_mcp_servers_and_bridges(
             McpServerTransport::Sse { url, headers } => {
                 if !negotiated.mcp_sse {
                     lody_telemetry::tracing::warn!(
-                        "skipping external SSE MCP server: ACP agent does not advertise SSE"
+                        server_name = ?m.name,
+                        "could not mount external MCP server: ACP agent does not advertise SSE"
                     );
                     continue;
                 }
@@ -497,7 +499,8 @@ fn build_mcp_servers_and_bridges(
                     && (!negotiated.mcp_stdio || (m.name != "lody" && !command.is_absolute()))
                 {
                     lody_telemetry::tracing::warn!(
-                        "skipping stdio MCP server: ACP v2 requires stdio support and an absolute command path"
+                        server_name = ?m.name,
+                        "could not mount stdio MCP server: ACP v2 requires stdio support and an absolute command path"
                     );
                     continue;
                 }
@@ -540,6 +543,9 @@ pub(crate) fn open_session_with_policy(
             detail: e.to_string(),
         })?;
 
+    if spec.mcp_mounts.iter().any(|mount| mount.name != "lody") {
+        rpc.supervisor.protect_external_mcp_credentials();
+    }
     let (mcp_servers, bridges) = build_mcp_servers_and_bridges(spec, negotiated);
     let provider_prefers_resume = {
         let mut st = rpc.state.lock();
@@ -660,7 +666,7 @@ pub(crate) fn open_session_with_policy(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| AcpFailure::ProtocolNegotiation {
-                    detail: format!("missing sessionId in session/new response: {new_res}"),
+                    detail: "missing sessionId in session/new response".to_owned(),
                 })?
                 .to_string();
             (sid, new_res)
@@ -752,6 +758,9 @@ pub(crate) fn fork_session_over_channel(
         .map_err(|e| AcpFailure::ProtocolNegotiation {
             detail: e.to_string(),
         })?;
+    if spec.mcp_mounts.iter().any(|mount| mount.name != "lody") {
+        rpc.supervisor.protect_external_mcp_credentials();
+    }
     let (mcp_servers, bridges) = build_mcp_servers_and_bridges(spec, negotiated);
     let client_meta = {
         let mut st = rpc.state.lock();
@@ -773,7 +782,7 @@ pub(crate) fn fork_session_over_channel(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AcpFailure::ProtocolNegotiation {
-            detail: format!("missing sessionId in session/fork response: {res}"),
+            detail: "missing sessionId in session/fork response".to_owned(),
         })?
         .to_string();
     if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {

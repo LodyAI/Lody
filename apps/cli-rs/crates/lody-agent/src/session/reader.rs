@@ -417,7 +417,24 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 .unwrap_or("ACP request error")
                 .to_string();
             let data = err.get("data").cloned();
-            let failure = AcpFailure::from_rpc_error(waiter.method, code, message, data);
+            let mut failure = AcpFailure::from_rpc_error(waiter.method, code, message, data);
+            if rpc.supervisor.has_external_mcp_credentials() {
+                // An agent may echo connection parameters in its error message or data.
+                match &mut failure {
+                    AcpFailure::AgentRpc { message, data, .. } => {
+                        "[REDACTED]".clone_into(message);
+                        *data = None;
+                    }
+                    AcpFailure::AuthRequired {
+                        method_hint,
+                        detail,
+                    } => {
+                        "[REDACTED]".clone_into(detail);
+                        *method_hint = None;
+                    }
+                    _ => {}
+                }
+            }
             waiter
                 .tx
                 .send(Err(failure))

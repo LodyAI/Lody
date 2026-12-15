@@ -697,6 +697,98 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_open_transmits_external_mcp_config_and_redacts_echoed_credentials() {
+        use lody_ports::{McpEnvVar, McpHttpHeader, McpServerTransport};
+
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mcp-auth.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const send = (id, contents) => process.stdout.write(JSON.stringify({jsonrpc: "2.0", id, ...contents}) + "\n");
+const rl = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+rl.on("line", line => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") {
+    send(request.id, {result: {
+      protocolVersion: 1,
+      agentCapabilities: {mcpCapabilities: {http: true, sse: true}},
+    }});
+  } else if (request.method === "session/new") {
+    const [stdio, http, sse] = request.params.mcpServers;
+    const valid = stdio?.command === "mcp-tool" && stdio?.args[0] === "--docs" &&
+      stdio?.env[0]?.value === "env-fixture" &&
+      http?.type === "http" && http?.headers[0]?.value === "Bearer auth-fixture" &&
+      sse?.type === "sse" && sse?.headers[0]?.value === "key-fixture";
+    send(request.id, {error: {
+      code: valid ? -32009 : -32602, message: JSON.stringify(request.params),
+      data: {connection: request.params.mcpServers},
+    }});
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let result = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "external-mcp-auth".into(),
+                command: "node".into(),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_owned(),
+                env: BTreeMap::new(),
+                mcp_mounts: vec![
+                    McpServerMount {
+                        name: "files".into(),
+                        transport: McpServerTransport::Stdio {
+                            command: "mcp-tool".into(),
+                            args: vec!["--docs".into()],
+                            env: vec![McpEnvVar {
+                                name: "SECRET".into(),
+                                value: "env-fixture".into(),
+                            }],
+                        },
+                    },
+                    McpServerMount {
+                        name: "search".into(),
+                        transport: McpServerTransport::Http {
+                            url: "https://search.example.test/mcp".into(),
+                            bearer_token: Some("auth-fixture".into()),
+                            headers: vec![],
+                        },
+                    },
+                    McpServerMount {
+                        name: "stream".into(),
+                        transport: McpServerTransport::Sse {
+                            url: "https://stream.example.test/sse".into(),
+                            headers: vec![McpHttpHeader {
+                                name: "X-API-Key".into(),
+                                value: "key-fixture".into(),
+                            }],
+                        },
+                    },
+                ],
+                resume_session_id: None,
+            },
+            Arc::new(NoopAcpEventSink),
+            Duration::from_secs(5),
+        );
+        let Err(failure) = result else {
+            panic!("test agent must report a session/new error");
+        };
+        assert_eq!(
+            failure,
+            AcpFailure::AgentRpc {
+                method: "session/new".into(),
+                code: -32009,
+                message: "[REDACTED]".into(),
+                data: None,
+            },
+        );
+    }
+
     #[allow(clippy::disallowed_methods)]
     #[test]
     fn bug_d_and_e_process_crash_fails_pending_rpc_and_steer_immediately_and_routes_string_ids() {
