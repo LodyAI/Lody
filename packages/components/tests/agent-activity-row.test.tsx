@@ -5,7 +5,7 @@ import type { SessionId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { SessionChatStreamView } from '../src/components/ai-gui/view';
+import { SessionChatStreamView, truncateMiddleToChars } from '../src/components/ai-gui/view';
 import {
   clearRetainedHistoryLiveWindows,
   useHistoryLiveWindow,
@@ -51,6 +51,32 @@ const liveTurn = (items: unknown[], assistant: Record<string, unknown> = {}) => 
     ...assistant,
   },
 ];
+
+describe('truncateMiddleToChars', () => {
+  it('keeps a value that already fits untouched', () => {
+    expect(truncateMiddleToChars('gpt-5.6-sol', 20)).toBe('gpt-5.6-sol');
+    expect(truncateMiddleToChars('gpt-5.6-sol', 11)).toBe('gpt-5.6-sol');
+  });
+
+  it('prefers separator boundaries so the provider and variant survive', () => {
+    expect(truncateMiddleToChars('magpie/deepseek/deepseek-flash', 24)).toBe(
+      'magpie/…deepseek-flash'
+    );
+  });
+
+  it('cuts the middle when there is no separator to prefer', () => {
+    expect(truncateMiddleToChars('abcdefghijklmnopqrst', 10)).toBe('abcde…qrst');
+  });
+
+  it('never exceeds the character budget', () => {
+    const text = 'magpie/deepseek/deepseek-flash';
+    for (let keep = 2; keep < text.length; keep += 1) {
+      const result = truncateMiddleToChars(text, keep);
+      expect(result.length).toBeLessThanOrEqual(keep);
+      expect(result).toContain('…');
+    }
+  });
+});
 
 describe('live agent status', () => {
   let root: Root;
