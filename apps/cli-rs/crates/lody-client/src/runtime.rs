@@ -18,6 +18,7 @@ use crate::projection::{
 use crate::rooms::{
     LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID, lody_workspace_routes, workspace_flock_id,
 };
+use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile};
 use lody_mobile_projection::{
@@ -66,6 +67,7 @@ pub struct LodyClientRuntime {
     doc_bridge: LodyExternalDocBridge,
     projections: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceProjection>>>,
     catalog_sync: Arc<CatalogSyncHub>,
+    session_sync: Arc<SessionSyncHub>,
     state: Mutex<RuntimeState>,
 }
 
@@ -101,6 +103,10 @@ impl LodyClientRuntime {
             Arc::clone(&clock),
             Arc::clone(&event_bus),
         ));
+        let session_sync = Arc::new(SessionSyncHub::new(
+            Arc::clone(&clock),
+            Arc::clone(&event_bus),
+        ));
         Self {
             repo_client,
             control_backend,
@@ -112,6 +118,7 @@ impl LodyClientRuntime {
             doc_bridge,
             projections: Arc::new(RwLock::new(BTreeMap::new())),
             catalog_sync,
+            session_sync,
             state: Mutex::new(RuntimeState::default()),
         }
     }
@@ -250,6 +257,21 @@ impl LodyClientRuntime {
                 }
                 if let Some(generation) = hello_params.generation {
                     self.catalog_sync.set_generation(generation);
+                    self.session_sync.set_generation(generation);
+                }
+                if let Some(ref ws) = hello_params
+                    .workspace_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| WorkspaceId(s.to_string()))
+                {
+                    let mut guard = self.state.lock();
+                    if guard.active_workspace.is_none() {
+                        guard.active_workspace = Some(ws.clone());
+                        drop(guard);
+                        self.doc_bridge.set_active_workspace(Some(ws.clone()));
+                    }
                 }
                 let methods = supported_methods();
                 let result = RuntimeHelloResult {
@@ -410,6 +432,30 @@ impl LodyClientRuntime {
             .catalog_sync
             .attach_workspace(workspace_id, ns.clone(), remote_configured);
         Ok((workspace_id.clone(), ns, coord))
+    }
+
+    pub(crate) async fn ensure_s2_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceSessionCoordinator>)> {
+        let (ws, ns, cat_coord) = self.ensure_s1_workspace(workspace_id).await?;
+        let remote_configured = {
+            let guard = self.state.lock();
+            guard.start_config.as_ref().is_some_and(|cfg| {
+                !cfg.read_only_offline && cfg.server_profile.streams_sync_url().is_some()
+            })
+        };
+        let sess_coord =
+            self.session_sync
+                .ensure_workspace(&ws, ns.clone(), Some(cat_coord), remote_configured);
+        Ok((ws, ns, sess_coord))
+    }
+
+    pub(crate) fn get_s2_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<Arc<WorkspaceSessionCoordinator>> {
+        self.session_sync.get_workspace(workspace_id)
     }
 
     pub(crate) fn ensure_started(&self) -> PortResult<()> {
@@ -664,10 +710,15 @@ impl LodyClientRuntime {
         }
 
         let remote_configured = remote_profile.is_some();
-        drop(
+        let cat_coord =
             self.catalog_sync
-                .attach_workspace(workspace_id, ns.clone(), remote_configured),
-        );
+                .attach_workspace(workspace_id, ns.clone(), remote_configured);
+        drop(self.session_sync.ensure_workspace(
+            workspace_id,
+            ns.clone(),
+            Some(cat_coord),
+            remote_configured,
+        ));
 
         let should_spawn = !self.state.lock().observers.contains_key(workspace_id);
         if should_spawn {
@@ -703,6 +754,7 @@ impl LodyClientRuntime {
             self.doc_bridge.set_active_workspace(None);
         }
         drop(state);
+        self.session_sync.detach_workspace(workspace_id);
         self.catalog_sync.detach_workspace(workspace_id);
         drop(self.projections.write().remove(workspace_id));
         drop(
@@ -804,6 +856,7 @@ impl LodyClientPort for LodyClientRuntime {
             state.active_workspace = config.initial_workspace_id.clone();
             state.start_config = Some(config.clone());
         }
+        self.session_sync.stop_all();
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();
         self.projections.write().clear();
@@ -877,6 +930,7 @@ impl LodyClientPort for LodyClientRuntime {
             }
             prev
         };
+        self.session_sync.stop_all();
         self.catalog_sync.stop_all();
         self.doc_bridge.close_all();
         self.doc_bridge.set_active_workspace(None);

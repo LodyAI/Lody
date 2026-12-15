@@ -1,0 +1,1392 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use lody_mobile_projection::roost_history::{
+    RawRoostTurn, merge_loro_and_roost_entries, reconstruct_roost_entries,
+};
+use lody_mobile_projection::{
+    DEFAULT_ROOST_WINDOW, ItemDetailParams, ItemDetailResult, LoadOlderSessionParams,
+    MachinePresence, OpenSessionParams, RestoreSessionSubscriptionsParams, RoostHistorySyncState,
+    SessionCacheEventPayload, SessionEventPayload, SessionLiveStatusBanner,
+    SessionLiveStatusParams, SessionLiveStatusResult, SessionProjectionInput,
+    SessionProjectionOutput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
+    build_item_detail, inspect_session_live_status, next_older_window_start,
+    project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
+    session_event_envelope, session_subscriptions_envelope,
+};
+use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use loro_repo_client::loro_repo_types::{
+    EphemeralEntryWire, RoomKey, RoomKind, RoostQuery, TxId, WireValue,
+};
+use loro_repo_client::{Namespace, Observed, ReadMode};
+use parking_lot::Mutex;
+use serde_json::{Map, Value};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::task::JoinHandle;
+
+use crate::catalog_sync::WorkspaceCatalogCoordinator;
+use crate::error::map_client_err;
+use crate::event_bus::ClientEventBus;
+use crate::port::ClientEventKind;
+use crate::rooms::{
+    DEFAULT_REMOTE_ID, json_from_wire_value, session_doc, session_doc_id, session_presence_room,
+    session_roost_id, wire_path_from_segments,
+};
+
+pub(crate) const MAX_BACKGROUND_SESSION_SYNCS: usize = 3;
+pub(crate) const STREAM_COALESCE_MS: u64 = 120;
+const BACKGROUND_COALESCE_MS: u64 = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EmissionEdgeSignature {
+    status: String,
+    send_ready: Option<bool>,
+    control_ready: Option<bool>,
+    awaiting_user_since: Option<i64>,
+    live_status: Option<SessionLiveStatusBanner>,
+    is_working: bool,
+}
+
+struct TrackedSession {
+    tracker: SessionProjectionTracker,
+    doc_value: Option<Value>,
+    roost_turns: Vec<RawRoostTurn>,
+    roost_has_more: Option<bool>,
+    roost_oldest_cursor: Option<String>,
+    roost_loading: bool,
+    history_start: Option<u64>,
+    history_anchor_id: Option<String>,
+    synced: bool,
+    status: String,
+    reason: Option<String>,
+    presence_entries: Vec<(String, Value)>,
+    last_edge_sig: Option<EmissionEdgeSignature>,
+    has_published: bool,
+    dirty: bool,
+    pending_since_ms: Option<u64>,
+    last_publish_ms: Option<u64>,
+    is_working: bool,
+    order_seq: u64,
+    tasks: Vec<JoinHandle<()>>,
+    flush_task: Option<JoinHandle<()>>,
+}
+
+impl TrackedSession {
+    fn new(order_seq: u64, history_start: Option<u64>, history_anchor_id: Option<String>) -> Self {
+        Self {
+            tracker: SessionProjectionTracker::new(),
+            doc_value: None,
+            roost_turns: Vec::new(),
+            roost_has_more: None,
+            roost_oldest_cursor: None,
+            roost_loading: false,
+            history_start,
+            history_anchor_id,
+            synced: false,
+            status: "syncing".to_string(),
+            reason: None,
+            presence_entries: Vec::new(),
+            last_edge_sig: None,
+            has_published: false,
+            dirty: false,
+            pending_since_ms: None,
+            last_publish_ms: None,
+            is_working: false,
+            order_seq,
+            tasks: Vec::new(),
+            flush_task: None,
+        }
+    }
+
+    fn abort_tasks(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(flush) = self.flush_task.take() {
+            flush.abort();
+        }
+    }
+}
+
+#[derive(Default)]
+struct WorkspaceSessionStore {
+    current: Option<SessionId>,
+    reserved: BTreeSet<SessionId>,
+    sessions: BTreeMap<SessionId, TrackedSession>,
+    next_order_seq: u64,
+    last_subscriptions_sig: Option<(Vec<String>, Vec<String>)>,
+}
+
+impl WorkspaceSessionStore {
+    fn bump_order(&mut self) -> u64 {
+        self.next_order_seq = self.next_order_seq.saturating_add(1);
+        self.next_order_seq
+    }
+
+    fn subscription_lists(&self) -> (Vec<String>, Vec<String>) {
+        let mut ordered_retained: Vec<(&SessionId, &TrackedSession)> =
+            self.sessions.iter().collect();
+        ordered_retained.sort_by_key(|(_, s)| s.order_seq);
+
+        let mut ids: Vec<String> = Vec::with_capacity(ordered_retained.len());
+        if let Some(ref cur) = self.current
+            && self.sessions.contains_key(cur)
+        {
+            ids.push(cur.0.clone());
+        }
+        for (sid, _) in ordered_retained {
+            if self.current.as_ref() != Some(sid) {
+                ids.push(sid.0.clone());
+            }
+        }
+        let reserved: Vec<String> = self.reserved.iter().map(|s| s.0.clone()).collect();
+        (ids, reserved)
+    }
+
+    fn trim_background_retained(&mut self) -> Vec<SessionId> {
+        let mut evicted = Vec::new();
+
+        // First evict idle, already-synced, non-current, non-reserved sessions (matches `session.ts:trimSessions`).
+        let idle_candidates: Vec<SessionId> = self
+            .sessions
+            .iter()
+            .filter(|(sid, st)| {
+                self.current.as_ref() != Some(*sid)
+                    && !self.reserved.contains(*sid)
+                    && st.synced
+                    && !st.is_working
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        for sid in idle_candidates {
+            if let Some(mut removed) = self.sessions.remove(&sid) {
+                removed.abort_tasks();
+                evicted.push(sid);
+            }
+        }
+
+        // Enforce bounded capacity (`MAX_BACKGROUND_SESSION_SYNCS`) over remaining non-current, non-reserved sessions.
+        let mut background: Vec<(SessionId, u64)> = self
+            .sessions
+            .iter()
+            .filter(|(sid, _)| self.current.as_ref() != Some(*sid) && !self.reserved.contains(*sid))
+            .map(|(sid, st)| (sid.clone(), st.order_seq))
+            .collect();
+        if background.len() > MAX_BACKGROUND_SESSION_SYNCS {
+            background.sort_by_key(|(_, order)| *order);
+            let drop_count = background.len() - MAX_BACKGROUND_SESSION_SYNCS;
+            for (sid, _) in background.into_iter().take(drop_count) {
+                if let Some(mut removed) = self.sessions.remove(&sid) {
+                    removed.abort_tasks();
+                    evicted.push(sid);
+                }
+            }
+        }
+
+        evicted
+    }
+}
+
+pub(crate) struct WorkspaceSessionCoordinator {
+    workspace_id: WorkspaceId,
+    ns: Namespace,
+    clock: Arc<dyn ClockPort>,
+    event_bus: Arc<ClientEventBus>,
+    runtime_gen: Arc<Mutex<u64>>,
+    catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
+    remote_configured: AtomicBool,
+    store: Mutex<WorkspaceSessionStore>,
+    refresh_gate: AsyncMutex<()>,
+}
+
+impl WorkspaceSessionCoordinator {
+    fn new(
+        workspace_id: WorkspaceId,
+        ns: Namespace,
+        clock: Arc<dyn ClockPort>,
+        event_bus: Arc<ClientEventBus>,
+        runtime_gen: Arc<Mutex<u64>>,
+        catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
+        remote_configured: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            workspace_id,
+            ns,
+            clock,
+            event_bus,
+            runtime_gen,
+            catalog_coord,
+            remote_configured: AtomicBool::new(remote_configured),
+            store: Mutex::new(WorkspaceSessionStore::default()),
+            refresh_gate: AsyncMutex::new(()),
+        })
+    }
+
+    fn current_gen(&self) -> u64 {
+        *self.runtime_gen.lock()
+    }
+
+    fn emit_envelope(&self, envelope: &lody_mobile_projection::RuntimeEventEnvelope) {
+        if let Ok(event_json) = envelope.to_json_string() {
+            drop(self.event_bus.emit(ClientEventKind::Runtime { event_json }));
+        }
+    }
+
+    fn emit_subscriptions_if_changed(&self, force: bool) {
+        let generation = self.current_gen();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let ws_name = self.workspace_id.0.clone();
+
+        let payload_opt = {
+            let mut store = self.store.lock();
+            let lists = store.subscription_lists();
+            if !force && store.last_subscriptions_sig.as_ref() == Some(&lists) {
+                None
+            } else {
+                store.last_subscriptions_sig = Some(lists.clone());
+                Some(SessionSubscriptionsEventPayload {
+                    ids: lists.0,
+                    reserved: lists.1,
+                })
+            }
+        };
+
+        if let Some(payload) = payload_opt
+            && let Ok(env) =
+                session_subscriptions_envelope(generation, Some(ws_name), Some(now_ms), &payload)
+        {
+            self.emit_envelope(&env);
+        }
+    }
+
+    fn project_and_build_event(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(
+        lody_mobile_projection::RuntimeEventEnvelope,
+        bool,
+        Option<EmissionEdgeSignature>,
+    )> {
+        let generation = self.current_gen();
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let ws_name = self.workspace_id.0.clone();
+
+        let session_meta = self
+            .catalog_coord
+            .as_ref()
+            .and_then(|c| c.session_meta_fields(&session_id.0));
+        let catalog_presence = self
+            .catalog_coord
+            .as_ref()
+            .map(|c| c.presence_snapshot())
+            .unwrap_or_default();
+
+        let steer_receipts = HashMap::new();
+        let rpc_delivered = HashSet::new();
+
+        let mut store = self.store.lock();
+        let is_current = store.current.as_ref() == Some(session_id);
+        let st = store.sessions.get_mut(session_id)?;
+
+        // Combine session room presence + workspace meta presence to derive liveStatus banner.
+        let combined_presence: Vec<(&str, Option<&Value>)> = st
+            .presence_entries
+            .iter()
+            .chain(catalog_presence.iter())
+            .map(|(k, v)| (k.as_str(), Some(v)))
+            .collect();
+        let presence_detail =
+            resolve_session_presence_detail(combined_presence, &session_id.0, now_ms);
+        let presence_live_json = presence_detail.map(|d| {
+            let status_type = match d {
+                lody_mobile_projection::SessionLiveDetail::Running => "running",
+                lody_mobile_projection::SessionLiveDetail::Initializing => "initializing",
+                lody_mobile_projection::SessionLiveDetail::Waiting => "waiting",
+            };
+            serde_json::json!({ "type": status_type })
+        });
+
+        let history_sync = Some(RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: if st.synced {
+                "live".to_string()
+            } else {
+                "syncing".to_string()
+            },
+            http_status: None,
+            write_blocked: None,
+        });
+
+        let model_id = session_meta
+            .as_ref()
+            .and_then(|m| m.get("lastModel"))
+            .and_then(|lm| lm.get("modelId").or_else(|| lm.get("id")))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let model_label = session_meta
+            .as_ref()
+            .and_then(|m| m.get("lastModel"))
+            .and_then(|lm| lm.get("modelLabel").or_else(|| lm.get("name")))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let output: SessionProjectionOutput = project_session_snapshot(
+            &mut st.tracker,
+            SessionProjectionInput {
+                doc: st.doc_value.as_ref(),
+                roost_turns: &st.roost_turns,
+                session_meta: session_meta.as_ref(),
+                presence_live_status: presence_live_json.as_ref(),
+                status: &st.status,
+                reason: st.reason.as_deref(),
+                synced: st.synced,
+                history_loading: st.roost_loading,
+                roost_has_more: st.roost_has_more,
+                history_sync,
+                history_start: st.history_start,
+                history_anchor_id: st.history_anchor_id.as_deref(),
+                steer_receipts: &steer_receipts,
+                rpc_delivered_turns: &rpc_delivered,
+                context_window: None,
+                model_id,
+                model_label,
+            },
+        );
+
+        st.is_working = output.is_working;
+        if st.history_anchor_id.is_none() {
+            st.history_anchor_id = output.history_anchor_id.clone();
+        }
+        if st.roost_has_more.is_none() && st.history_start.is_none() {
+            st.history_start = output.history_start;
+        }
+
+        let new_edge = EmissionEdgeSignature {
+            status: output.envelope.status.clone(),
+            send_ready: output.envelope.send_ready,
+            control_ready: output.envelope.control_ready,
+            awaiting_user_since: output.envelope.awaiting_user_since,
+            live_status: output.envelope.live_status.clone(),
+            is_working: output.is_working,
+        };
+        let edge_changed = st.last_edge_sig.as_ref() != Some(&new_edge);
+        st.last_edge_sig = Some(new_edge.clone());
+        st.dirty = false;
+        st.pending_since_ms = None;
+        st.last_publish_ms = Some(now_ms);
+        st.has_published = true;
+
+        let serialized = serde_json::to_string(&output.envelope).ok()?;
+        let envelope = if is_current {
+            session_event_envelope(
+                generation,
+                Some(ws_name),
+                Some(now_ms),
+                &SessionEventPayload {
+                    session_id: session_id.0.clone(),
+                    session: serialized,
+                    synced: output.synced,
+                    history_start: output.history_start,
+                    history_anchor_id: output.history_anchor_id,
+                    background_work: output.background_work,
+                },
+            )
+            .ok()?
+        } else {
+            session_cache_event_envelope(
+                generation,
+                Some(ws_name),
+                Some(now_ms),
+                &SessionCacheEventPayload {
+                    session_id: session_id.0.clone(),
+                    session: Some(serialized),
+                    synced: Some(output.synced),
+                    background_work: output.background_work,
+                },
+            )
+            .ok()?
+        };
+
+        Some((envelope, edge_changed, Some(new_edge)))
+    }
+
+    pub(crate) fn flush_session_now(self: &Arc<Self>, session_id: &SessionId) {
+        {
+            let mut store = self.store.lock();
+            if let Some(st) = store.sessions.get_mut(session_id)
+                && let Some(task) = st.flush_task.take()
+            {
+                task.abort();
+            }
+        }
+        if let Some((envelope, _, _)) = self.project_and_build_event(session_id) {
+            self.emit_envelope(&envelope);
+        }
+    }
+
+    fn compute_edge_changed_hint(&self, session_id: &SessionId) -> bool {
+        let store = self.store.lock();
+        let Some(st) = store.sessions.get(session_id) else {
+            return false;
+        };
+        if !st.has_published {
+            return true;
+        }
+        let Some(prev) = &st.last_edge_sig else {
+            return true;
+        };
+        prev.status != st.status
+    }
+
+    pub(crate) fn schedule_session_emit(self: &Arc<Self>, session_id: &SessionId, immediate: bool) {
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let edge_hint = self.compute_edge_changed_hint(session_id);
+
+        enum Decision {
+            Skip,
+            FlushNow,
+            DeferMs(u64),
+        }
+
+        let decision = {
+            let mut store = self.store.lock();
+            let is_current = store.current.as_ref() == Some(session_id);
+            let Some(st) = store.sessions.get_mut(session_id) else {
+                return;
+            };
+            st.dirty = true;
+            if st.pending_since_ms.is_none() {
+                st.pending_since_ms = Some(now_ms);
+            }
+
+            let window_ms = if is_current {
+                STREAM_COALESCE_MS
+            } else {
+                BACKGROUND_COALESCE_MS
+            };
+            let since_publish = st
+                .last_publish_ms
+                .map(|last| now_ms.saturating_sub(last))
+                .unwrap_or(window_ms);
+
+            if immediate || !st.has_published || edge_hint || since_publish >= window_ms {
+                if let Some(task) = st.flush_task.take() {
+                    task.abort();
+                }
+                Decision::FlushNow
+            } else if st.flush_task.is_some() {
+                Decision::Skip
+            } else {
+                Decision::DeferMs(window_ms.saturating_sub(since_publish).max(1))
+            }
+        };
+
+        match decision {
+            Decision::Skip => {}
+            Decision::FlushNow => {
+                // Project first so we detect turning working -> idle or liveStatus transitions immediately.
+                self.flush_session_now(session_id);
+            }
+            Decision::DeferMs(wait_ms) => {
+                let coord = Arc::clone(self);
+                let sid = session_id.clone();
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                    let still_dirty = {
+                        let mut store = coord.store.lock();
+                        if let Some(st) = store.sessions.get_mut(&sid) {
+                            st.flush_task = None;
+                            st.dirty
+                        } else {
+                            false
+                        }
+                    };
+                    if still_dirty {
+                        coord.flush_session_now(&sid);
+                    }
+                });
+                let mut store = self.store.lock();
+                if let Some(st) = store.sessions.get_mut(session_id) {
+                    st.flush_task = Some(handle);
+                } else {
+                    handle.abort();
+                }
+            }
+        }
+    }
+
+    async fn read_doc_snapshot(
+        &self,
+        session_id: &SessionId,
+        read_mode: ReadMode,
+    ) -> Option<Value> {
+        let Ok(root_path) = wire_path_from_segments(&[]) else {
+            return None;
+        };
+        let handle = session_doc(&self.ns, session_id);
+        match handle.read(root_path.0, read_mode).await {
+            Ok(snap) => json_from_wire_value(WireValue(snap.value)).ok(),
+            Err(_) => None,
+        }
+    }
+
+    async fn read_roost_page(
+        &self,
+        session_id: &SessionId,
+        before: Option<String>,
+        limit: usize,
+        read_mode: ReadMode,
+    ) -> PortResult<(Vec<RawRoostTurn>, bool, Option<String>, bool)> {
+        let roost = self
+            .ns
+            .roost(session_roost_id(&self.workspace_id, session_id));
+        let headers_wire = match roost
+            .read(
+                RoostQuery::Headers {
+                    before,
+                    after: None,
+                    limit,
+                },
+                read_mode,
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(_) => return Ok((Vec::new(), false, None, false)),
+        };
+        let headers_json = json_from_wire_value(WireValue(headers_wire))?;
+        let root = headers_json.get("data").unwrap_or(&headers_json);
+        let headers = root
+            .get("headers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if headers.is_empty() {
+            return Ok((Vec::new(), false, None, false));
+        }
+
+        let mut turn_ids = Vec::with_capacity(headers.len());
+        let mut oldest_id: Option<String> = None;
+        for h in &headers {
+            if let Some(tid) = h
+                .pointer("/header/turn_id")
+                .or_else(|| h.get("turn_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                let owned = tid.to_string();
+                oldest_id = Some(owned.clone());
+                turn_ids.push(owned);
+            }
+        }
+
+        let has_more = root
+            .get("has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(headers.len() >= limit);
+
+        if turn_ids.is_empty() {
+            return Ok((Vec::new(), has_more, oldest_id, true));
+        }
+
+        let turns_wire = roost
+            .read(RoostQuery::Turns { turn_ids }, read_mode)
+            .await
+            .map_err(map_client_err)?;
+        let turns_json = json_from_wire_value(WireValue(turns_wire))?;
+        let turns_root = turns_json.get("data").unwrap_or(&turns_json);
+        let raw_items = turns_root
+            .get("turns")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut page_turns: Vec<RawRoostTurn> = raw_items
+            .iter()
+            .filter_map(RawRoostTurn::from_roost_turns_item)
+            .collect();
+        // `Headers` yields newest-first; `reconstruct_roost_entries` requires oldest-to-newest.
+        page_turns.reverse();
+        Ok((page_turns, has_more, oldest_id, true))
+    }
+
+    pub(crate) async fn refresh_session(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        pull_once: bool,
+        immediate: bool,
+    ) -> PortResult<()> {
+        let _gate = self.refresh_gate.lock().await;
+        let remote = self.remote_configured.load(Ordering::Acquire);
+        if pull_once && remote {
+            drop(
+                self.ns
+                    .sync_rooms(
+                        vec![
+                            RoomKey::doc(session_doc_id(session_id)),
+                            RoomKey::new(
+                                RoomKind::RoostStream,
+                                session_roost_id(&self.workspace_id, session_id),
+                            ),
+                        ],
+                        Some(DEFAULT_REMOTE_ID),
+                        true,
+                    )
+                    .await,
+            );
+        }
+
+        let read_mode = if pull_once && remote {
+            ReadMode::PullOnce
+        } else {
+            ReadMode::LocalOnly
+        };
+
+        let doc_opt = self.read_doc_snapshot(session_id, read_mode).await;
+        let (latest_roost, latest_has_more, oldest_in_head, roost_non_empty) = self
+            .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, read_mode)
+            .await?;
+        let ephem = self
+            .ns
+            .ephemeral(session_presence_room(session_id), "presence")
+            .read()
+            .await
+            .map(|e| wire_entries_to_ephemeral(&e))
+            .unwrap_or_default();
+
+        {
+            let mut store = self.store.lock();
+            let Some(st) = store.sessions.get_mut(session_id) else {
+                return Ok(());
+            };
+            if let Some(doc_val) = doc_opt {
+                st.doc_value = Some(doc_val);
+            } else if st.doc_value.is_none() {
+                st.doc_value = Some(Value::Object(Map::new()));
+            }
+            if roost_non_empty {
+                merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost);
+                if st.roost_oldest_cursor.is_none() {
+                    st.roost_has_more = Some(latest_has_more);
+                    st.roost_oldest_cursor = oldest_in_head;
+                }
+            }
+            st.presence_entries = ephem;
+            st.synced = true;
+            st.status = "live".to_string();
+            st.reason = None;
+        }
+
+        self.schedule_session_emit(session_id, immediate);
+        Ok(())
+    }
+
+    fn spawn_session_observers(self: &Arc<Self>, session_id: &SessionId) {
+        let mut store = self.store.lock();
+        let Some(st) = store.sessions.get_mut(session_id) else {
+            return;
+        };
+        if !st.tasks.is_empty() {
+            return;
+        }
+        let mut spawned = Vec::new();
+
+        // 1. Session Doc observer (`session-{sid}`)
+        let doc_coord = Arc::clone(self);
+        let doc_sid = session_id.clone();
+        let mut doc_obs = session_doc(&self.ns, session_id).observe_paths();
+        spawned.push(tokio::spawn(async move {
+            let mut last_tx = TxId::ZERO;
+            while let Some(ev) = doc_obs.next().await {
+                let mut should_refresh = false;
+                match ev {
+                    Observed::Snapshot(tx_id) => {
+                        if tx_id > last_tx {
+                            last_tx = tx_id;
+                            should_refresh = true;
+                        }
+                    }
+                    Observed::Delta(delta) => {
+                        if delta.tx_id > last_tx {
+                            last_tx = delta.tx_id;
+                            should_refresh = true;
+                        }
+                    }
+                    Observed::Invalidated => {
+                        should_refresh = true;
+                    }
+                }
+                if should_refresh
+                    && let Some(doc_val) = doc_coord
+                        .read_doc_snapshot(&doc_sid, ReadMode::LocalOnly)
+                        .await
+                {
+                    let edge_flip = {
+                        let mut s = doc_coord.store.lock();
+                        if let Some(st) = s.sessions.get_mut(&doc_sid) {
+                            let prev_working = st.is_working;
+                            st.doc_value = Some(doc_val);
+                            let next_working = doc_is_working_quick(st);
+                            prev_working && !next_working
+                        } else {
+                            false
+                        }
+                    };
+                    doc_coord.schedule_session_emit(&doc_sid, edge_flip);
+                }
+            }
+        }));
+
+        // 2. Roost History observer (`{ws}:sh:{sid}`)
+        let roost_coord = Arc::clone(self);
+        let roost_sid = session_id.clone();
+        let mut roost_obs = self
+            .ns
+            .roost(session_roost_id(&self.workspace_id, session_id))
+            .observe(RoostQuery::Changes, true);
+        spawned.push(tokio::spawn(async move {
+            let mut saw_initial = false;
+            while let Some(ev) = roost_obs.next().await {
+                match ev {
+                    Observed::Snapshot(_) => {
+                        if !saw_initial {
+                            saw_initial = true;
+                            continue;
+                        }
+                    }
+                    Observed::Delta(_) | Observed::Invalidated => {}
+                }
+                if let Ok((page, has_more, oldest, non_empty)) = roost_coord
+                    .read_roost_page(&roost_sid, None, DEFAULT_ROOST_WINDOW, ReadMode::LocalOnly)
+                    .await
+                    && non_empty
+                {
+                    let edge_flip = {
+                        let mut s = roost_coord.store.lock();
+                        if let Some(st) = s.sessions.get_mut(&roost_sid) {
+                            let prev_working = st.is_working;
+                            merge_latest_roost_turns_into(&mut st.roost_turns, page);
+                            if st.roost_oldest_cursor.is_none() {
+                                st.roost_has_more = Some(has_more);
+                                st.roost_oldest_cursor = oldest;
+                            }
+                            let next_working = doc_or_roost_is_working_quick(st);
+                            prev_working && !next_working
+                        } else {
+                            false
+                        }
+                    };
+                    roost_coord.schedule_session_emit(&roost_sid, edge_flip);
+                }
+            }
+        }));
+
+        // 3. Session ephemeral presence observer (`session-{sid}` "presence")
+        let ephem_coord = Arc::clone(self);
+        let ephem_sid = session_id.clone();
+        let mut ephem_obs = self
+            .ns
+            .ephemeral(session_presence_room(session_id), "presence")
+            .observe();
+        spawned.push(tokio::spawn(async move {
+            while let Some(ev) = ephem_obs.next().await {
+                if let Observed::Snapshot(entries) | Observed::Delta(entries) = ev {
+                    let converted = wire_entries_to_ephemeral(&entries);
+                    {
+                        let mut s = ephem_coord.store.lock();
+                        if let Some(st) = s.sessions.get_mut(&ephem_sid) {
+                            st.presence_entries = converted;
+                        }
+                    }
+                    ephem_coord.schedule_session_emit(&ephem_sid, true);
+                }
+            }
+        }));
+
+        // 4. Meta & workspace presence watch from WorkspaceCatalogCoordinator
+        if let Some(cat) = &self.catalog_coord {
+            let mut rx = cat.subscribe_changes();
+            let cat_coord = Arc::clone(self);
+            let cat_sid = session_id.clone();
+            spawned.push(tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let tracked = cat_coord.store.lock().sessions.contains_key(&cat_sid);
+                    if !tracked {
+                        break;
+                    }
+                    cat_coord.schedule_session_emit(&cat_sid, false);
+                }
+            }));
+        }
+
+        st.tasks = spawned;
+    }
+
+    pub(crate) async fn open_session(
+        self: &Arc<Self>,
+        params: OpenSessionParams,
+        make_current: bool,
+    ) -> PortResult<()> {
+        let sid = SessionId(params.session_id.clone());
+        {
+            let mut store = self.store.lock();
+            let order_seq = store.bump_order();
+            if make_current {
+                store.current = Some(sid.clone());
+            }
+            if let Some(existing) = store.sessions.get_mut(&sid) {
+                existing.order_seq = order_seq;
+                if params.history_start.is_some() {
+                    existing.history_start = params.history_start;
+                }
+                if params.history_anchor_id.is_some() {
+                    existing.history_anchor_id = params.history_anchor_id.clone();
+                }
+            } else {
+                store.sessions.insert(
+                    sid.clone(),
+                    TrackedSession::new(order_seq, params.history_start, params.history_anchor_id),
+                );
+            }
+            store.trim_background_retained();
+        }
+
+        self.spawn_session_observers(&sid);
+        self.emit_subscriptions_if_changed(false);
+        self.refresh_session(&sid, true, true).await?;
+        self.emit_subscriptions_if_changed(false);
+        Ok(())
+    }
+
+    pub(crate) fn close_session(self: &Arc<Self>, session_id: Option<&str>) {
+        let mut changed = false;
+        {
+            let mut store = self.store.lock();
+            if let Some(cur) = store.current.clone()
+                && session_id.is_none_or(|s| s == cur.0)
+            {
+                let should_evict = store.sessions.get(&cur).is_some_and(|st| {
+                    st.synced && !st.is_working && !store.reserved.contains(&cur)
+                });
+                store.current = None;
+                if should_evict && let Some(mut removed) = store.sessions.remove(&cur) {
+                    removed.abort_tasks();
+                }
+                changed = true;
+            }
+            if !store.trim_background_retained().is_empty() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.emit_subscriptions_if_changed(false);
+        }
+    }
+
+    pub(crate) async fn ensure_session(self: &Arc<Self>, session_id: String) -> PortResult<()> {
+        let sid = SessionId(session_id.clone());
+        let already_synced = {
+            let mut store = self.store.lock();
+            store.reserved.insert(sid.clone());
+            let order_seq = store.bump_order();
+            let entry = store
+                .sessions
+                .entry(sid.clone())
+                .or_insert_with(|| TrackedSession::new(order_seq, None, None));
+            entry.order_seq = order_seq;
+            entry.synced
+        };
+        self.spawn_session_observers(&sid);
+        self.emit_subscriptions_if_changed(false);
+        if !already_synced {
+            self.refresh_session(&sid, true, true).await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_reserve(self: &Arc<Self>, session_id: &str) {
+        let sid = SessionId(session_id.to_string());
+        let removed_reserve = {
+            let mut store = self.store.lock();
+            let was_reserved = store.reserved.remove(&sid);
+            if was_reserved {
+                let is_current = store.current.as_ref() == Some(&sid);
+                let should_evict = !is_current
+                    && store
+                        .sessions
+                        .get(&sid)
+                        .is_some_and(|st| st.synced && !st.is_working);
+                if should_evict && let Some(mut removed) = store.sessions.remove(&sid) {
+                    removed.abort_tasks();
+                }
+                store.trim_background_retained();
+            }
+            was_reserved
+        };
+        if removed_reserve {
+            self.emit_subscriptions_if_changed(false);
+        }
+    }
+
+    pub(crate) async fn load_older_session(
+        self: &Arc<Self>,
+        params: LoadOlderSessionParams,
+    ) -> PortResult<()> {
+        let sid = SessionId(params.session_id.clone());
+        enum Mode {
+            NotReady,
+            ExplicitPosition {
+                start: Option<u64>,
+                anchor: Option<String>,
+            },
+            RoostCursor(Option<String>),
+            LoroStep {
+                merged: Vec<Value>,
+                current_start: Option<u64>,
+                current_anchor: Option<String>,
+            },
+        }
+
+        let mode = {
+            let mut store = self.store.lock();
+            let Some(st) = store.sessions.get_mut(&sid) else {
+                return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
+            };
+            if !st.synced {
+                Mode::NotReady
+            } else if params.history_start.is_some() || params.history_anchor_id.is_some() {
+                Mode::ExplicitPosition {
+                    start: params.history_start,
+                    anchor: params.history_anchor_id.clone(),
+                }
+            } else if st.roost_has_more.is_some() {
+                if st.roost_has_more == Some(false) {
+                    return Ok(());
+                }
+                if st.roost_loading {
+                    return Ok(());
+                }
+                st.roost_loading = true;
+                Mode::RoostCursor(st.roost_oldest_cursor.clone())
+            } else {
+                let empty_doc = Value::Object(Map::new());
+                let doc = st.doc_value.as_ref().unwrap_or(&empty_doc);
+                let loro_history = doc
+                    .get("history")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let roost_entries = reconstruct_roost_entries(&st.roost_turns);
+                let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
+                Mode::LoroStep {
+                    merged,
+                    current_start: st.history_start,
+                    current_anchor: st.history_anchor_id.clone(),
+                }
+            }
+        };
+
+        match mode {
+            Mode::NotReady => Err(PortError::new(PortErrorKind::Conflict, "session_not_ready")),
+            Mode::ExplicitPosition { start, anchor } => {
+                {
+                    let mut store = self.store.lock();
+                    if let Some(st) = store.sessions.get_mut(&sid) {
+                        st.history_start = start;
+                        st.history_anchor_id = anchor;
+                    }
+                }
+                self.flush_session_now(&sid);
+                Ok(())
+            }
+            Mode::LoroStep {
+                merged,
+                current_start,
+                current_anchor,
+            } => {
+                let effective_start = current_anchor
+                    .as_deref()
+                    .and_then(|aid| {
+                        merged
+                            .iter()
+                            .rposition(|e| e.get("id").and_then(Value::as_str) == Some(aid))
+                    })
+                    .or_else(|| current_start.map(|s| (s as usize).min(merged.len())))
+                    .unwrap_or(0);
+                if effective_start == 0 {
+                    return Ok(());
+                }
+                let next = next_older_window_start(&merged, effective_start);
+                let next_anchor = merged
+                    .get(next)
+                    .and_then(|e| e.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                {
+                    let mut store = self.store.lock();
+                    if let Some(st) = store.sessions.get_mut(&sid) {
+                        st.history_start = Some(next as u64);
+                        st.history_anchor_id = next_anchor;
+                    }
+                }
+                self.flush_session_now(&sid);
+                Ok(())
+            }
+            Mode::RoostCursor(cursor) => {
+                let read_mode = if self.remote_configured.load(Ordering::Acquire) {
+                    ReadMode::PullOnce
+                } else {
+                    ReadMode::LocalOnly
+                };
+                let res = self
+                    .read_roost_page(&sid, cursor, DEFAULT_ROOST_WINDOW, read_mode)
+                    .await;
+                let out = {
+                    let mut store = self.store.lock();
+                    match res {
+                        Ok((older_turns, has_more, next_cursor, non_empty)) => {
+                            if let Some(st) = store.sessions.get_mut(&sid) {
+                                st.roost_loading = false;
+                                if non_empty && !older_turns.is_empty() {
+                                    prepend_older_roost_turns_into(
+                                        &mut st.roost_turns,
+                                        older_turns,
+                                    );
+                                    st.roost_oldest_cursor = next_cursor;
+                                    st.roost_has_more = Some(has_more);
+                                    st.history_anchor_id = None;
+                                } else {
+                                    st.roost_has_more = Some(false);
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(err) => {
+                            if let Some(st) = store.sessions.get_mut(&sid) {
+                                st.roost_loading = false;
+                            }
+                            Err(err)
+                        }
+                    }
+                };
+                self.flush_session_now(&sid);
+                out
+            }
+        }
+    }
+
+    pub(crate) async fn restore_sessions(
+        self: &Arc<Self>,
+        params: RestoreSessionSubscriptionsParams,
+    ) -> PortResult<()> {
+        let reserved_set: HashSet<&str> = params.reserved.iter().map(String::as_str).collect();
+        let current_ref = params.current.as_deref();
+
+        // First align reserved set & close current if cleared
+        {
+            let mut store = self.store.lock();
+            store.reserved = params
+                .reserved
+                .iter()
+                .map(|s| SessionId(s.clone()))
+                .collect();
+            if current_ref.is_none() {
+                store.current = None;
+            }
+        }
+
+        for id in &params.ids {
+            if Some(id.as_str()) == current_ref || reserved_set.contains(id.as_str()) {
+                continue;
+            }
+            self.open_session(
+                OpenSessionParams {
+                    session_id: id.clone(),
+                    history_start: None,
+                    history_anchor_id: None,
+                },
+                false,
+            )
+            .await?;
+        }
+
+        for id in &params.reserved {
+            if Some(id.as_str()) == current_ref {
+                continue;
+            }
+            self.ensure_session(id.clone()).await?;
+        }
+
+        if let Some(cur) = params.current {
+            self.open_session(
+                OpenSessionParams {
+                    session_id: cur,
+                    history_start: params.history_start,
+                    history_anchor_id: params.history_anchor_id,
+                },
+                true,
+            )
+            .await?;
+        } else {
+            self.close_session(None);
+        }
+
+        self.emit_subscriptions_if_changed(true);
+        Ok(())
+    }
+
+    pub(crate) fn item_detail(&self, params: &ItemDetailParams) -> PortResult<ItemDetailResult> {
+        let sid = SessionId(params.session_id.clone());
+        let store = self.store.lock();
+        let Some(st) = store.sessions.get(&sid) else {
+            return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
+        };
+        if !st.synced {
+            return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
+        }
+        build_item_detail(st.doc_value.as_ref(), &st.roost_turns, &st.tracker, params)
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "item_not_found"))
+    }
+
+    pub(crate) fn inspect_live_status(
+        &self,
+        params: &SessionLiveStatusParams,
+    ) -> SessionLiveStatusResult {
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let sid = SessionId(params.session_id.clone());
+
+        let session_meta = self
+            .catalog_coord
+            .as_ref()
+            .and_then(|c| c.session_meta_fields(&params.session_id));
+        let catalog_presence = self
+            .catalog_coord
+            .as_ref()
+            .map(|c| c.presence_snapshot())
+            .unwrap_or_default();
+        let machine_presence: Option<MachinePresence> =
+            self.catalog_coord.as_ref().map(|c| c.machine_presence());
+
+        let tracked_presence: Vec<(String, Value)> = self
+            .store
+            .lock()
+            .sessions
+            .get(&sid)
+            .map(|st| st.presence_entries.clone())
+            .unwrap_or_default();
+
+        let combined_presence: Vec<(&str, Option<&Value>)> = tracked_presence
+            .iter()
+            .chain(catalog_presence.iter())
+            .map(|(k, v)| (k.as_str(), Some(v)))
+            .collect();
+        let presence_detail =
+            resolve_session_presence_detail(combined_presence, &params.session_id, now_ms);
+
+        let machine_id_owned = params.machine_id.clone().or_else(|| {
+            session_meta
+                .as_ref()
+                .and_then(|m| m.get("machineId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
+
+        inspect_session_live_status(
+            &params.session_id,
+            machine_id_owned.as_deref(),
+            machine_presence.as_ref(),
+            presence_detail,
+            session_meta.as_ref(),
+            now_ms as i64,
+        )
+    }
+
+    pub(crate) fn abort_all(&self) {
+        let mut store = self.store.lock();
+        store.current = None;
+        store.reserved.clear();
+        for (_sid, mut st) in std::mem::take(&mut store.sessions) {
+            st.abort_tasks();
+        }
+    }
+}
+
+/// Shared coordinator registry for S2 session sync, projection, and live streaming.
+pub(crate) struct SessionSyncHub {
+    clock: Arc<dyn ClockPort>,
+    event_bus: Arc<ClientEventBus>,
+    runtime_gen: Arc<Mutex<u64>>,
+    workspaces: Mutex<BTreeMap<WorkspaceId, Arc<WorkspaceSessionCoordinator>>>,
+}
+
+impl SessionSyncHub {
+    pub(crate) fn new(clock: Arc<dyn ClockPort>, event_bus: Arc<ClientEventBus>) -> Self {
+        Self {
+            clock,
+            event_bus,
+            runtime_gen: Arc::new(Mutex::new(1)),
+            workspaces: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn set_generation(&self, generation: u64) {
+        *self.runtime_gen.lock() = generation.max(1);
+    }
+
+    pub(crate) fn ensure_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+        ns: Namespace,
+        catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
+        remote_configured: bool,
+    ) -> Arc<WorkspaceSessionCoordinator> {
+        let mut guard = self.workspaces.lock();
+        let coord = guard
+            .entry(workspace_id.clone())
+            .or_insert_with(|| {
+                WorkspaceSessionCoordinator::new(
+                    workspace_id.clone(),
+                    ns,
+                    Arc::clone(&self.clock),
+                    Arc::clone(&self.event_bus),
+                    Arc::clone(&self.runtime_gen),
+                    catalog_coord.clone(),
+                    remote_configured,
+                )
+            })
+            .clone();
+        coord
+            .remote_configured
+            .store(remote_configured, Ordering::Release);
+        coord
+    }
+
+    pub(crate) fn get_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Option<Arc<WorkspaceSessionCoordinator>> {
+        self.workspaces.lock().get(workspace_id).cloned()
+    }
+
+    pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) {
+        if let Some(coord) = self.workspaces.lock().remove(workspace_id) {
+            coord.abort_all();
+        }
+    }
+
+    pub(crate) fn stop_all(&self) {
+        let removed = std::mem::take(&mut *self.workspaces.lock());
+        for (_ws, coord) in removed {
+            coord.abort_all();
+        }
+    }
+}
+
+fn wire_entries_to_ephemeral(entries: &[EphemeralEntryWire]) -> Vec<(String, Value)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .value
+                .clone()
+                .and_then(|wire| json_from_wire_value(wire).ok())
+                .map(|val| (entry.key.clone(), val))
+        })
+        .collect()
+}
+
+fn doc_is_working_quick(st: &TrackedSession) -> bool {
+    doc_or_roost_is_working_quick(st)
+}
+
+fn doc_or_roost_is_working_quick(st: &TrackedSession) -> bool {
+    let empty_doc = Value::Object(Map::new());
+    let doc = st.doc_value.as_ref().unwrap_or(&empty_doc);
+    let mq = doc
+        .get("mq")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let loro_history = doc
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if st.roost_turns.is_empty() {
+        return lody_mobile_projection::session_is_working(&loro_history, mq);
+    }
+    let roost_entries = reconstruct_roost_entries(&st.roost_turns);
+    let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
+    lody_mobile_projection::session_is_working(&merged, mq)
+}
+
+fn merge_latest_roost_turns_into(existing: &mut Vec<RawRoostTurn>, latest_page: Vec<RawRoostTurn>) {
+    if existing.is_empty() {
+        *existing = latest_page;
+        return;
+    }
+    let latest_ids: HashSet<String> = latest_page.iter().map(|t| t.turn_id.clone()).collect();
+    existing.retain(|t| !latest_ids.contains(&t.turn_id));
+    existing.extend(latest_page);
+}
+
+fn prepend_older_roost_turns_into(existing: &mut Vec<RawRoostTurn>, older_page: Vec<RawRoostTurn>) {
+    if older_page.is_empty() {
+        return;
+    }
+    let existing_ids: HashSet<String> = existing.iter().map(|t| t.turn_id.clone()).collect();
+    let mut combined = Vec::with_capacity(older_page.len() + existing.len());
+    for turn in older_page {
+        if !existing_ids.contains(&turn.turn_id) {
+            combined.push(turn);
+        }
+    }
+    combined.append(existing);
+    *existing = combined;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_bounds_retained_working_sessions_and_respects_reserved_set() {
+        let mut store = WorkspaceSessionStore {
+            current: Some(SessionId("cur".to_string())),
+            reserved: BTreeSet::from([SessionId("res".to_string())]),
+            ..Default::default()
+        };
+
+        for (idx, name, working) in [
+            (1, "w1", true),
+            (2, "w2", true),
+            (3, "idle-old", false),
+            (4, "w3", true),
+            (5, "w4", true),
+            (6, "res", false),
+            (7, "cur", false),
+        ] {
+            let sid = SessionId(name.to_string());
+            let mut st = TrackedSession::new(idx, None, None);
+            st.synced = true;
+            st.is_working = working;
+            store.sessions.insert(sid, st);
+        }
+
+        let evicted = store.trim_background_retained();
+        // `idle-old` (synced + idle, not reserved, not current) AND oldest working `w1` evicted
+        assert!(evicted.contains(&SessionId("idle-old".to_string())));
+        assert!(evicted.contains(&SessionId("w1".to_string())));
+        assert!(!store.sessions.contains_key(&SessionId("w1".to_string())));
+        assert!(store.sessions.contains_key(&SessionId("w2".to_string())));
+        assert!(store.sessions.contains_key(&SessionId("w3".to_string())));
+        assert!(store.sessions.contains_key(&SessionId("w4".to_string())));
+        assert!(store.sessions.contains_key(&SessionId("res".to_string())));
+        assert!(store.sessions.contains_key(&SessionId("cur".to_string())));
+
+        let (ids, reserved) = store.subscription_lists();
+        assert_eq!(ids.first().map(String::as_str), Some("cur"));
+        assert_eq!(reserved, vec!["res".to_string()]);
+    }
+}

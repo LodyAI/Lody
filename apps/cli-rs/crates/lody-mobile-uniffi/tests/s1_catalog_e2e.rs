@@ -842,8 +842,13 @@ fn real_repo_engine_s1_catalog_projection_mutations_and_fail_closed_contract() {
     assert_eq!(mcp["synced"], json!(true));
     assert_eq!(mcp["servers"][0]["id"], json!("mcp-gh"));
 
-    // 11. S2-S5 remain fail-closed with unsupported_method
-    for unsupported in ["openSession", "sendTurn", "controlTurn", "createSession"] {
+    // 11. S3-S5 remain fail-closed with unsupported_method
+    for unsupported in [
+        "sendTurn",
+        "controlTurn",
+        "respondPermission",
+        "createSession",
+    ] {
         let err = client
             .runtime_call(unsupported.to_string(), "{}".to_string())
             .expect_err("S2-S5 must fail closed");
