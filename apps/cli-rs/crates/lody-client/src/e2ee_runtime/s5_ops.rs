@@ -13,7 +13,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use hmac::{KeyInit as HmacKeyInit, Mac};
 use lody_core::e2ee::machine_pairing::{
     LocalE2eePrepareResponseV2, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
-    RemoteMachineOfferV2, UnsignedRemoteMachineOfferV2, verify_remote_machine_claim_mac_v1,
+    RemoteMachineOfferV2, UnsignedRemoteMachineOfferV2, remote_machine_summary_v2,
+    verify_remote_machine_claim_mac_v1,
 };
 use lody_mobile_projection::{
     E2eeAccountPairingPendingStatus, E2eeAccountPairingPendingSummary, E2eeAutoPairOperation,
@@ -40,6 +41,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub(super) const DEFAULT_MACHINE_OFFER_TTL_MS: u64 = 10 * 60 * 1_000;
 pub(super) const MACHINE_OFFER_TTL_MS: u64 = 30 * 60 * 1_000;
 const AUTO_PAIR_TTL_MS: u64 = 5 * 60 * 1_000;
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
@@ -47,9 +49,30 @@ const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
 #[derive(Clone)]
 pub(crate) struct PendingMachineOfferState {
     pub(crate) workspace_id: String,
+    pub(crate) offer: RemoteMachineOfferV2,
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
     pub(crate) displayed_mac: Option<String>,
+    pub(crate) displayed_summary: Option<String>,
     pub(crate) expires_at: u64,
+}
+
+fn normalize_summary(summary: &str) -> String {
+    summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn extract_machine_location(reply: &Value) -> Option<String> {
+    reply
+        .get("approximateLocation")
+        .or_else(|| reply.get("machineLocation"))
+        .or_else(|| reply.get("location"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn extract_claimed_machine_id(reply: &Value) -> Option<String> {
@@ -473,6 +496,18 @@ impl LoroE2eeRuntimeEngine {
     async fn s5_e2ee_refresh(&self, params: Value) -> PortResult<Value> {
         let p: E2eeStatusParams = decode_s5("e2eeRefresh", params)?;
         let ws = WorkspaceId(p.workspace_id);
+        if !self.unlocked_workspaces.read().contains(&ws)
+            && matches!(
+                self.workspace_security_mode(&ws),
+                WorkspaceSecurityMode::Encrypted { .. }
+            )
+            && s5_members_and_recovery::try_claim_and_unlock_pending_join(self, &ws)
+                .await?
+                .is_some()
+        {
+            let ev = sample_state_event(self, &ws).await?;
+            return encode_s5("e2eeRefresh", ev);
+        }
         if matches!(
             self.workspace_security_mode(&ws),
             WorkspaceSecurityMode::Encrypted { .. }
@@ -955,35 +990,38 @@ impl LoroE2eeRuntimeEngine {
         let p: E2eePairStartParams = decode_s5("e2eePairStart", params)?;
         match p.mode {
             E2eePairStartMode::Requester => {
-                let ws_id = p.workspace_id.ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "invalid_params: e2eePairStart requester requires workspaceId",
-                    )
-                })?;
-                let ws = WorkspaceId(ws_id.clone());
+                let (ws, gid, member_id_opt) =
+                    resolve_requester_pairing_context(self, p.workspace_id.as_deref()).await?;
                 let account = self
                     .current_account_id()
                     .await
                     .unwrap_or_else(|_| "account@lody".to_string());
-                let res = self
-                    .handle_pair_initiate(
-                        &ws,
-                        &json!({
-                            "account": account,
-                            "deviceName": p.device_label.unwrap_or_else(|| "lody-mobile".to_string()),
-                        }),
-                    )
-                    .await?;
+                let mut init_payload = json!({
+                    "account": account,
+                    "deviceName": p.device_label.unwrap_or_else(|| "lody-mobile".to_string()),
+                    "genesisHash": hex::encode(gid),
+                });
+                if let Some(member_id) = member_id_opt {
+                    init_payload["memberId"] = json!(hex::encode(member_id));
+                }
+                let res = self.handle_pair_initiate(&ws, &init_payload).await?;
                 let pairing_session_id = res["channelId"].as_str().unwrap_or("").to_string();
                 let pairing_code = res["pairingCode"].as_str().map(ToOwned::to_owned);
-                let device_id = res["deviceId"].as_str().unwrap_or("");
-                let safety_number = hex::decode(device_id)
-                    .ok()
-                    .map(|b| format_safety_number_from_bytes(&b));
-                let qr_payload = pairing_code
-                    .as_deref()
-                    .map(|code| format!("lody://e2ee/pair?code={code}&id={pairing_session_id}"));
+                let safety_number = if pairing_session_id.is_empty() {
+                    None
+                } else {
+                    Some(pairing_safety_number(&pairing_session_id))
+                };
+                if !pairing_session_id.is_empty() {
+                    self.pending_pairing_workspaces
+                        .lock()
+                        .await
+                        .insert(pairing_session_id.clone(), ws);
+                }
+                let qr_payload = pairing_code.as_deref().map(|code| {
+                    let compact = code.replace(['-', ' '], "");
+                    format!("lody://pair/{compact}")
+                });
                 encode_s5(
                     "e2eePairStart",
                     E2eePairStartResult {
@@ -997,37 +1035,69 @@ impl LoroE2eeRuntimeEngine {
                 )
             }
             E2eePairStartMode::Approver => {
-                let code = p.pairing_code.or(p.attempt_id).ok_or_else(|| {
+                let raw_code = p.pairing_code.or(p.attempt_id).ok_or_else(|| {
                     PortError::new(
                         PortErrorKind::InvalidInput,
                         "invalid_params: e2eePairStart approver requires pairingCode or attemptId",
                     )
                 })?;
-                let ws_id = p.workspace_id.ok_or_else(|| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        "invalid_params: workspaceId is required for approver",
-                    )
-                })?;
-                let rt = self
-                    .resolve_runtime_for_command(&WorkspaceId(ws_id), None)
+                let normalized_code = normalize_pairing_code(&raw_code);
+                let ws = resolve_approver_pairing_workspace(self, p.workspace_id.as_deref(), None)
                     .await?;
+                let rt = self.resolve_runtime_for_command(&ws, None).await?;
                 let summary = rt
-                    .read_pairing_request(&code)
+                    .read_pairing_request(&normalized_code)
                     .await
                     .map_err(|e| map_runtime_err(&e))?
                     .ok_or_else(|| {
                         PortError::new(PortErrorKind::NotFound, "pairing request not found")
                     })?;
-                let lookup_digest: [u8; 32] = Sha256::digest(summary.lookup_id.as_bytes()).into();
+                let secret = loro_e2ee::loro_e2ee_core::protocol::pairing::parse_pairing_string(
+                    &normalized_code,
+                )
+                .map_err(|_| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid pairingCode format or checksum",
+                    )
+                })?;
+                let keys = loro_e2ee::loro_e2ee_core::protocol::pairing::derive_pairing_keys(
+                    secret.as_bytes(),
+                );
+                let req_bytes = hex::decode(&summary.request_hex).map_err(|_| {
+                    PortError::new(PortErrorKind::Forbidden, "invalid pairing requestHex")
+                })?;
+                let req_tag = hex::decode(&summary.request_tag_hex).map_err(|_| {
+                    PortError::new(PortErrorKind::Forbidden, "invalid pairing requestTagHex")
+                })?;
+                drop(
+                    loro_e2ee::loro_e2ee_core::protocol::pairing::verify_pairing_request_bytes_and_tag(
+                        &keys, &req_bytes, &req_tag,
+                    )
+                    .map_err(|_| {
+                        PortError::new(
+                            PortErrorKind::Forbidden,
+                            "pairing request authentication tag mismatch",
+                        )
+                    })?,
+                );
+                self.pending_pairing_codes.lock().await.insert(
+                    summary.lookup_id.clone(),
+                    Zeroizing::new(normalized_code.clone()),
+                );
+                self.pending_pairing_workspaces
+                    .lock()
+                    .await
+                    .insert(summary.lookup_id.clone(), ws);
+                let safety = pairing_safety_number(&summary.lookup_id);
                 encode_s5(
                     "e2eePairStart",
                     E2eePairStartResult {
                         pairing_session_id: summary.lookup_id,
                         status: "pending".to_string(),
-                        pairing_code: Some(code),
+                        pairing_code: Some(normalized_code),
                         qr_payload: None,
-                        safety_number: Some(format_safety_number_from_bytes(&lookup_digest)),
+                        safety_number: Some(safety),
                         device_label: Some(summary.summary.device_name),
                     },
                 )
@@ -1037,19 +1107,33 @@ impl LoroE2eeRuntimeEngine {
 
     async fn s5_e2ee_pair_poll(&self, params: Value) -> PortResult<Value> {
         let p: E2eePairPollParams = decode_s5("e2eePairPoll", params)?;
-        let ws_id = p.workspace_id.ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                "invalid_params: workspaceId is required for e2eePairPoll",
-            )
-        })?;
-        let ws = WorkspaceId(ws_id.clone());
+        let ws = match p.workspace_id.as_deref() {
+            Some(ws_id) => WorkspaceId(ws_id.to_string()),
+            None => self
+                .pending_pairing_workspaces
+                .lock()
+                .await
+                .get(&p.pairing_session_id)
+                .cloned()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: workspaceId is required for e2eePairPoll",
+                    )
+                })?,
+        };
+        let ws_id = ws.0.clone();
         match self.handle_pair_complete(&ws, &json!({})).await {
-            Ok(done) => {
-                let device_id = done["deviceId"].as_str().unwrap_or("");
-                let safety = hex::decode(device_id)
-                    .ok()
-                    .map(|b| format_safety_number_from_bytes(&b));
+            Ok(_done) => {
+                self.pending_pairing_workspaces
+                    .lock()
+                    .await
+                    .remove(&p.pairing_session_id);
+                let safety = if p.pairing_session_id.is_empty() {
+                    None
+                } else {
+                    Some(pairing_safety_number(&p.pairing_session_id))
+                };
                 encode_s5(
                     "e2eePairPoll",
                     E2eePairPollResult {
@@ -1170,28 +1254,48 @@ impl LoroE2eeRuntimeEngine {
             );
         }
 
-        let ws_id = p.workspace_id.ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                "invalid_params: workspaceId is required for e2eePairApprove",
-            )
-        })?;
-        let ws = WorkspaceId(ws_id);
-        let code_or_id = p
-            .pairing_code
-            .or(p.pairing_session_id)
-            .or(p.attempt_id)
-            .ok_or_else(|| {
-                PortError::new(
+        let session_ref = p.pairing_session_id.as_deref().or(p.attempt_id.as_deref());
+        let ws = resolve_approver_pairing_workspace(self, p.workspace_id.as_deref(), session_ref)
+            .await?;
+        if p.approve {
+            let normalized_input = p.pairing_code.as_deref().map(normalize_pairing_code);
+            let stored_code = if normalized_input.is_none()
+                && let Some(sid) = session_ref
+            {
+                self.pending_pairing_codes.lock().await.get(sid).cloned()
+            } else {
+                None
+            };
+            let pairing_code = if let Some(code) = normalized_input {
+                code
+            } else if let Some(stored) = stored_code {
+                stored.to_string()
+            } else if let Some(sid) = session_ref {
+                let candidate = normalize_pairing_code(sid);
+                if loro_e2ee::loro_e2ee_core::protocol::pairing::parse_pairing_string(&candidate)
+                    .is_ok()
+                {
+                    candidate
+                } else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: pairingCode is required to approve account pairing (lookupId alone cannot authenticate approval)",
+                    ));
+                }
+            } else {
+                return Err(PortError::new(
                     PortErrorKind::InvalidInput,
                     "invalid_params: pairingCode or pairingSessionId is required",
-                )
-            })?;
-        if p.approve {
+                ));
+            };
             drop(
-                self.handle_pair_approve(&ws, &json!({ "pairingCode": code_or_id }))
+                self.handle_pair_approve(&ws, &json!({ "pairingCode": pairing_code }))
                     .await?,
             );
+            if let Some(sid) = session_ref {
+                self.pending_pairing_codes.lock().await.remove(sid);
+                self.pending_pairing_workspaces.lock().await.remove(sid);
+            }
             encode_s5(
                 "e2eePairApprove",
                 E2eePairApproveResult {
@@ -1200,10 +1304,37 @@ impl LoroE2eeRuntimeEngine {
                 },
             )
         } else {
+            let request_id = if let Some(sid) = session_ref {
+                sid.to_string()
+            } else if let Some(ref raw_code) = p.pairing_code {
+                let normalized = normalize_pairing_code(raw_code);
+                let secret =
+                    loro_e2ee::loro_e2ee_core::protocol::pairing::parse_pairing_string(&normalized)
+                        .map_err(|_| {
+                            PortError::new(
+                                PortErrorKind::InvalidInput,
+                                "invalid pairingCode for decline",
+                            )
+                        })?;
+                let keys = loro_e2ee::loro_e2ee_core::protocol::pairing::derive_pairing_keys(
+                    secret.as_bytes(),
+                );
+                hex::encode(keys.lookup_id)
+            } else {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: pairingCode or pairingSessionId is required",
+                ));
+            };
             drop(
-                self.handle_pair_decline(&ws, &json!({ "requestId": code_or_id }))
+                self.handle_pair_decline(&ws, &json!({ "requestId": request_id }))
                     .await?,
             );
+            self.pending_pairing_codes.lock().await.remove(&request_id);
+            self.pending_pairing_workspaces
+                .lock()
+                .await
+                .remove(&request_id);
             encode_s5(
                 "e2eePairApprove",
                 E2eePairApproveResult {
@@ -1247,7 +1378,7 @@ impl LoroE2eeRuntimeEngine {
                         ));
                     }
                     Some(v) => v.min(MACHINE_OFFER_TTL_MS),
-                    None => MACHINE_OFFER_TTL_MS,
+                    None => DEFAULT_MACHINE_OFFER_TTL_MS,
                 };
                 let expires_at_ms = now_ms.saturating_add(ttl_ms);
                 let default_origin = self.control_backend.profile().server_origin.clone();
@@ -1326,7 +1457,7 @@ impl LoroE2eeRuntimeEngine {
                 let claim_secret_bytes = Zeroizing::new(random_bytes::<32>()?);
                 let claim_secret_hex = Zeroizing::new(hex::encode(*claim_secret_bytes));
                 let encoded = RemoteMachineCommandV2 {
-                    offer: signed_offer,
+                    offer: signed_offer.clone(),
                     claim_secret: Some(*claim_secret_bytes),
                 }
                 .encode_payload()?;
@@ -1336,8 +1467,10 @@ impl LoroE2eeRuntimeEngine {
                     pairing_session_id.clone(),
                     PendingMachineOfferState {
                         workspace_id: p.workspace_id.clone(),
+                        offer: signed_offer,
                         claim_secret: claim_secret_bytes,
                         displayed_mac: None,
+                        displayed_summary: None,
                         expires_at: expires_at_ms,
                     },
                 );
@@ -1353,6 +1486,8 @@ impl LoroE2eeRuntimeEngine {
                         status: "pending".to_string(),
                         machine_id: None,
                         machine_name: p.label,
+                        confirmation_summary: None,
+                        machine_location: None,
                         auto_approved: Some(false),
                     },
                 )
@@ -1379,6 +1514,8 @@ impl LoroE2eeRuntimeEngine {
                             status: "claim_secret_lost".to_string(),
                             machine_id: None,
                             machine_name: None,
+                            confirmation_summary: None,
+                            machine_location: None,
                             auto_approved: Some(false),
                         },
                     );
@@ -1405,6 +1542,7 @@ impl LoroE2eeRuntimeEngine {
                 let status_str = reply["status"].as_str().unwrap_or("pending").to_string();
                 let machine_id = extract_claimed_machine_id(&reply);
                 let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let machine_location = extract_machine_location(&reply);
                 let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
 
                 // Strictly read-only: NEVER call `authorizeExisting` or set `autoApproved: true` during poll.
@@ -1426,10 +1564,17 @@ impl LoroE2eeRuntimeEngine {
                                 status: "mac_mismatch".to_string(),
                                 machine_id,
                                 machine_name,
+                                confirmation_summary: None,
+                                machine_location,
                                 auto_approved: Some(false),
                             },
                         );
                     }
+                    let target: LocalE2eePrepareResponseV2 =
+                        serde_json::from_value(reply["material"].clone()).map_err(|_| {
+                            PortError::new(PortErrorKind::Forbidden, "invalid machine claim")
+                        })?;
+                    let summary = remote_machine_summary_v2(&pending.offer, &target)?;
                     let mac = reply["claimMac"].as_str().ok_or_else(|| {
                         PortError::new(PortErrorKind::Forbidden, "missing claim MAC")
                     })?;
@@ -1438,6 +1583,10 @@ impl LoroE2eeRuntimeEngine {
                         .get_mut(&offer_id)
                         .ok_or_else(|| PortError::new(PortErrorKind::Conflict, "offer closed"))?;
                     if current.displayed_mac.get_or_insert_with(|| mac.to_owned()) != mac
+                        || current
+                            .displayed_summary
+                            .get_or_insert_with(|| summary.clone())
+                            != &summary
                         || self.clock.now_epoch_ms().as_u64() >= current.expires_at
                     {
                         return Err(PortError::new(
@@ -1456,6 +1605,8 @@ impl LoroE2eeRuntimeEngine {
                             status: "claimed".to_string(),
                             machine_id,
                             machine_name,
+                            confirmation_summary: Some(summary),
+                            machine_location,
                             auto_approved: Some(false),
                         },
                     );
@@ -1489,6 +1640,8 @@ impl LoroE2eeRuntimeEngine {
                         status: final_status,
                         machine_id,
                         machine_name,
+                        confirmation_summary: None,
+                        machine_location,
                         auto_approved: Some(false),
                     },
                 )
@@ -1537,6 +1690,7 @@ impl LoroE2eeRuntimeEngine {
                 }
                 let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
                 let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let machine_location = extract_machine_location(&reply);
                 let inspected_machine_id = extract_claimed_machine_id(&reply);
                 let requested_machine_id = p
                     .machine_id
@@ -1579,6 +1733,8 @@ impl LoroE2eeRuntimeEngine {
                             status: "mac_mismatch".to_string(),
                             machine_id: Some(resolved_machine_id),
                             machine_name,
+                            confirmation_summary: None,
+                            machine_location,
                             auto_approved: Some(false),
                         },
                     );
@@ -1587,10 +1743,23 @@ impl LoroE2eeRuntimeEngine {
                     serde_json::from_value(reply["material"].clone()).map_err(|_| {
                         PortError::new(PortErrorKind::Forbidden, "invalid machine claim")
                     })?;
+                let summary = remote_machine_summary_v2(&pending.offer, &target)?;
+                if let Some(ref expected_summary) = p.confirmation_summary
+                    && normalize_summary(expected_summary) != normalize_summary(&summary)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "confirmation_summary_mismatch: machine confirmation summary does not match",
+                    ));
+                }
                 let now = self.clock.now_epoch_ms().as_u64();
                 if now >= pending.expires_at
                     || expires_at.is_some_and(|t| now >= t)
                     || pending.displayed_mac.as_deref() != reply["claimMac"].as_str()
+                    || pending
+                        .displayed_summary
+                        .as_deref()
+                        .is_some_and(|s| s != summary)
                     || target.machine_id != resolved_machine_id
                     || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
                 {
@@ -1612,6 +1781,8 @@ impl LoroE2eeRuntimeEngine {
                         status: "approved".to_string(),
                         machine_id: Some(resolved_machine_id),
                         machine_name,
+                        confirmation_summary: Some(summary),
+                        machine_location,
                         auto_approved: Some(false),
                     },
                 )
@@ -1647,12 +1818,140 @@ impl LoroE2eeRuntimeEngine {
                         status: "cancelled".to_string(),
                         machine_id: None,
                         machine_name: None,
+                        confirmation_summary: None,
+                        machine_location: None,
                         auto_approved: Some(false),
                     },
                 )
             }
         }
     }
+}
+
+fn pairing_safety_number(lookup_id: &str) -> String {
+    let digest: [u8; 32] = Sha256::digest(lookup_id.as_bytes()).into();
+    format_safety_number_from_bytes(&digest)
+}
+
+fn normalize_pairing_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for prefix in ["lody://pair/", "LODY://PAIR/", "lody://e2ee/pair?"] {
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            if prefix.ends_with('?') {
+                for part in trimmed[prefix.len()..].split('&') {
+                    if let Some(code) = part.strip_prefix("code=") {
+                        return code.trim().to_string();
+                    }
+                }
+            } else {
+                return trimmed[prefix.len()..].trim().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+async fn resolve_requester_pairing_context(
+    engine: &LoroE2eeRuntimeEngine,
+    requested_ws: Option<&str>,
+) -> PortResult<(WorkspaceId, [u8; 32], Option<[u8; 16]>)> {
+    if let Some(ws_id) = requested_ws {
+        let ws = WorkspaceId(ws_id.to_string());
+        if let Some(gid) = engine.group_id_from_pin_or_payload(&ws, &json!({}))?
+            && let Ok(rt) = engine.resolve_runtime_for_command(&ws, Some(gid)).await
+            && let Some(member_id) = rt.member_id().await
+        {
+            return Ok((ws, gid, Some(member_id)));
+        }
+    }
+
+    let cloud = engine.require_cloud_rpc()?;
+    if let Ok(list_val) = cloud
+        .call_convex("query", "e2eeMembers:workspaces", None, json!({}))
+        .await
+    {
+        let items = list_val
+            .as_array()
+            .or_else(|| list_val.get("workspaces").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        for item in &items {
+            let Some(ws_id) = item["id"].as_str().or_else(|| item["workspaceId"].as_str()) else {
+                continue;
+            };
+            if requested_ws.is_some_and(|wanted| wanted != ws_id) {
+                continue;
+            }
+            if let Some(mode) = item["contentMode"].as_str()
+                && mode != "e2ee"
+            {
+                continue;
+            }
+            let Some(genesis_hex) = item["genesisHash"].as_str() else {
+                continue;
+            };
+            if let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash") {
+                let member_id = item["membershipId"]
+                    .as_str()
+                    .and_then(|raw| hex::decode(raw).ok())
+                    .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok());
+                return Ok((WorkspaceId(ws_id.to_string()), gid, member_id));
+            }
+        }
+    }
+
+    if let Some(ws_id) = requested_ws {
+        let ws = WorkspaceId(ws_id.to_string());
+        if let Ok(desc) = cloud
+            .call_convex(
+                "query",
+                "e2eeWorkspaces:describe",
+                Some(ws_id),
+                json!({ "workspaceId": ws_id }),
+            )
+            .await
+            && let Some(genesis_hex) = desc["genesisHash"].as_str()
+            && let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash")
+        {
+            let member_id = desc["membershipId"]
+                .as_str()
+                .and_then(|raw| hex::decode(raw).ok())
+                .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok());
+            return Ok((ws, gid, member_id));
+        }
+    }
+
+    Err(PortError::new(
+        PortErrorKind::NotFound,
+        "no eligible E2EE workspace found on account for requester pairing",
+    ))
+}
+
+async fn resolve_approver_pairing_workspace(
+    engine: &LoroE2eeRuntimeEngine,
+    requested_ws: Option<&str>,
+    session_ref: Option<&str>,
+) -> PortResult<WorkspaceId> {
+    if let Some(ws_id) = requested_ws {
+        return Ok(WorkspaceId(ws_id.to_string()));
+    }
+    if let Some(sid) = session_ref
+        && let Some(ws) = engine
+            .pending_pairing_workspaces
+            .lock()
+            .await
+            .get(sid)
+            .cloned()
+    {
+        return Ok(ws);
+    }
+    if let Some(ws) = engine.unlocked_workspaces.read().iter().next().cloned() {
+        return Ok(ws);
+    }
+    Err(PortError::new(
+        PortErrorKind::InvalidInput,
+        "invalid_params: workspaceId is required for approver",
+    ))
 }
 
 pub(super) fn decode_s5<T: serde::de::DeserializeOwned>(

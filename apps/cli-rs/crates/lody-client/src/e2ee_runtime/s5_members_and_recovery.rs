@@ -3,20 +3,24 @@
 
 use super::LoroE2eeRuntimeEngine;
 use super::binding::{decode_hex_32, map_runtime_err};
-use super::projection::{
-    format_safety_number_from_bytes, safety_number_from_hex, sample_state_event,
+use super::custody_state::{
+    PersistedLinkSecret, PersistedPendingJoin, load_link_secrets, load_pending_joins,
+    save_link_secrets, save_pending_joins,
 };
-use super::s5_ops::{
-    StoredLinkSecret, decode_s5, encode_s5, open_recovery_bundle_json, random_bytes,
-    seal_recovery_bundle_json,
+use super::pins::is_valid_genesis_hash;
+use super::projection::{format_safety_number_from_bytes, safety_number_from_hex};
+use super::s5_ops::{StoredLinkSecret, decode_s5, encode_s5, random_bytes};
+use super::s5_recovery::{
+    fetch_and_verify_ledger_from_cloud, s5_recovery, s5_replace_checkpoint,
+    try_install_custody_from_mailbox,
 };
 use crate::e2ee::ClientE2eeEngine;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use hmac::{KeyInit as HmacKeyInit, Mac};
 use lody_core::e2ee::machine_sharing::{
-    MACHINE_SHARING_V4_DOMAIN, MACHINE_SHARING_V4_VERSION, MachineSharingPolicyBody,
-    MachineSharingScope,
+    MACHINE_SHARING_V4_DOMAIN, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
+    MachineSharingScope, open_machine_sharing_frame_v1, seal_machine_sharing_frame_v1_with_nonce,
 };
 use lody_mobile_projection::{
     E2eeDeviceSummary, E2eeDeviceSummaryKind, E2eeInviteCreateParams, E2eeInviteCreateResult,
@@ -27,28 +31,40 @@ use lody_mobile_projection::{
     E2eeMachineSharingUpdateResult, E2eeMailboxDeliverySummary, E2eeManageActionKind,
     E2eeManageActionParams, E2eeManageActionResult, E2eeManageListParams, E2eeManageListResult,
     E2eeMemberRetireParams, E2eeMemberRetireResult, E2eeMemberRole, E2eeMemberSummary,
-    E2eePendingJoinRequest, E2eePendingJoinRequestMacStatus, E2eeRecoveryOperation,
-    E2eeRecoveryParams, E2eeRecoveryResult, E2eeRecoveryVaultPlan, E2eeReplaceCheckpointParams,
-    E2eeReplaceCheckpointResult, E2eeStateEvent, E2eeWorkspaceStateKind,
+    E2eePendingJoinRequest, E2eePendingJoinRequestMacStatus, E2eeStateEvent,
+    E2eeWorkspaceStateKind,
 };
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_e2ee::loro_e2ee_core::pq_sig::SignatureSeed;
-use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::Role;
-use loro_e2ee::loro_e2ee_core::protocol::pairing::{
-    AdmissionDeviceKind, DeviceCredentialBinding, DeviceEvidenceFields, KeyBundle,
-    encode_device_evidence, sign_device_credential_binding,
+use loro_e2ee::clock::OsCryptoRng;
+use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+use loro_e2ee::loro_e2ee_core::pq_sig::{
+    RND_LEN, SignatureSeed, composite_sign, derive_device_p384_key,
 };
-use loro_e2ee::loro_e2ee_core::{GroupId, ProtocolProfile};
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
+    EpochEnvelopeContext, seal_epoch_envelope_with_rng,
+};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
+    MemberEvidenceFields, decode_member_evidence, sign_member_evidence_with_rnd,
+};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{KeyBundle, Role, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::pairing::{
+    DeviceCredentialBinding, sign_device_credential_binding, verify_device_credential_binding,
+};
+use loro_e2ee::{CustodyContainer, CustodyScope, KekCustody, RuntimeError, custody_kek_aad};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use url::form_urlencoded;
 use zeroize::Zeroizing;
 
 const MEMBER_LINK_MAC_DOMAIN: &str = "lody-e2ee/member-join-request-mac/v1\0";
 const INVITE_TTL_MS: u64 = 48 * 60 * 60 * 1_000;
+const MAX_KEY_PACKAGE_CHARS: usize = 40_960;
+const MAX_EVIDENCE_BYTES: usize = 16_384;
 
 pub(super) async fn dispatch(
     engine: &LoroE2eeRuntimeEngine,
@@ -57,7 +73,7 @@ pub(super) async fn dispatch(
 ) -> PortResult<Value> {
     match method {
         "e2eeInviteCreate" => s5_invite_create(engine, params).await,
-        "e2eeInviteJoin" => s5_invite_join(engine, params).await,
+        "e2eeInviteJoin" => Box::pin(s5_invite_join(engine, params)).await,
         "e2eeInviteListPending" => s5_invite_list_pending(engine, params).await,
         "e2eeInviteDecide" => Box::pin(s5_invite_decide(engine, params)).await,
         "e2eeInviteRevoke" => s5_invite_revoke(engine, params).await,
@@ -72,25 +88,210 @@ pub(super) async fn dispatch(
     }
 }
 
-fn compute_join_request_mac(
+fn parse_link_secret_bytes(link_secret: &str) -> PortResult<[u8; 16]> {
+    let trimmed = link_secret.trim();
+    if trimmed.len() != 22
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid member invite link secret",
+        ));
+    }
+    let decoded = URL_SAFE_NO_PAD.decode(trimmed).map_err(|_| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid base64url member invite link secret",
+        )
+    })?;
+    let bytes: [u8; 16] = decoded.try_into().map_err(|_| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "member invite link secret must be 16 bytes",
+        )
+    })?;
+    if URL_SAFE_NO_PAD.encode(bytes) != trimmed {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "non-canonical member invite link secret",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Computes `HMAC-SHA256(linkSecretBytes, "lody-e2ee/member-join-request-mac/v1\0" ||
+/// workspaceId || "\0" || genesisHash || "\0" || sha256(token) || sha256(keyPackageHex))`
+/// byte-for-byte compatible with TS `packages/e2ee-client/src/member.ts`.
+pub(super) fn compute_join_request_mac(
     link_secret: &str,
     workspace_id: &str,
     genesis_hash: &str,
     token: &str,
     key_package_hex: &str,
-) -> String {
+) -> PortResult<String> {
+    let secret_bytes = parse_link_secret_bytes(link_secret)?;
     type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-    let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(link_secret.as_bytes())
-        .unwrap_or_else(|_| unreachable!("HMAC key size"));
+    let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(&secret_bytes)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts 16-byte key"));
+    let token_hash = Sha256::digest(token.as_bytes());
+    let pkg_hash = Sha256::digest(key_package_hex.as_bytes());
     mac.update(MEMBER_LINK_MAC_DOMAIN.as_bytes());
     mac.update(workspace_id.as_bytes());
     mac.update(b"\0");
     mac.update(genesis_hash.as_bytes());
     mac.update(b"\0");
-    mac.update(token.as_bytes());
-    mac.update(b"\0");
-    mac.update(key_package_hex.as_bytes());
-    hex::encode(mac.finalize().into_bytes())
+    mac.update(&token_hash);
+    mac.update(&pkg_hash);
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+fn user_id_from_account(account_id: &str) -> UserId {
+    if account_id.len() == 64
+        && account_id.bytes().all(|b| b.is_ascii_hexdigit())
+        && let Ok(arr) = decode_hex_32(account_id, "accountId")
+    {
+        return arr;
+    }
+    Sha256::digest(account_id.as_bytes()).into()
+}
+
+struct DecodedMemberKeyPackage {
+    fields: MemberEvidenceFields,
+    evidence_bytes: Vec<u8>,
+    credential_hash: [u8; 32],
+    device_id: [u8; 32],
+    safety_number: String,
+}
+
+fn decode_v2_member_key_package(raw: &str) -> PortResult<DecodedMemberKeyPackage> {
+    if raw.len() > MAX_KEY_PACKAGE_CHARS {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "member keyPackage exceeds max size",
+        ));
+    }
+    let val: Value = serde_json::from_str(raw).map_err(|_| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "member keyPackage must be a valid v2 JSON object",
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "member keyPackage must be a JSON object",
+        )
+    })?;
+    if obj.len() != 4 || obj.get("version").and_then(Value::as_u64) != Some(2) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "member keyPackage must have strict v2 schema",
+        ));
+    }
+    let evidence_hex = obj
+        .get("evidenceHex")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "keyPackage missing evidenceHex",
+            )
+        })?;
+    let cred_hash_hex = obj
+        .get("credentialHash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "keyPackage missing credentialHash",
+            )
+        })?;
+    let binding_sig_hex = obj
+        .get("bindingSignature")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "keyPackage missing bindingSignature",
+            )
+        })?;
+
+    if !is_valid_genesis_hash(cred_hash_hex) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "keyPackage credentialHash must be 64 lowercase hex chars",
+        ));
+    }
+    if binding_sig_hex.len() != 192
+        || !binding_sig_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "keyPackage bindingSignature must be 192 lowercase hex chars",
+        ));
+    }
+    if evidence_hex.is_empty()
+        || !evidence_hex.len().is_multiple_of(2)
+        || evidence_hex.len() > MAX_EVIDENCE_BYTES * 2
+        || !evidence_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "keyPackage evidenceHex must be canonical lowercase hex <= 16 KiB",
+        ));
+    }
+
+    let evidence_bytes = hex::decode(evidence_hex)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid evidenceHex"))?;
+    let credential_hash = decode_hex_32(cred_hash_hex, "credentialHash")?;
+    let binding_sig_bytes = hex::decode(binding_sig_hex)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid bindingSignature"))?;
+
+    let profile = ProtocolProfile::LODY_V1;
+    let (fields, _digest) = decode_member_evidence(&evidence_bytes, &profile).map_err(|_| {
+        PortError::new(
+            PortErrorKind::Forbidden,
+            "invalid or unauthenticated member join evidence",
+        )
+    })?;
+    if fields.expires_at.is_none() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "member join evidence missing expiresAt",
+        ));
+    }
+    let device_id = fields.key_bundle.device_id(&profile);
+    let binding = DeviceCredentialBinding {
+        genesis: fields.genesis,
+        pairing_session_id: fields.request_id,
+        device_id,
+        credential_hash,
+    };
+    verify_device_credential_binding(
+        &binding,
+        fields.key_bundle.signing_public_key(),
+        &binding_sig_bytes,
+    )
+    .map_err(|_| {
+        PortError::new(
+            PortErrorKind::Forbidden,
+            "invalid member keyPackage device credential binding signature",
+        )
+    })?;
+    let safety_number = format_safety_number_from_bytes(&device_id);
+    Ok(DecodedMemberKeyPackage {
+        fields,
+        evidence_bytes,
+        credential_hash,
+        device_id,
+        safety_number,
+    })
 }
 
 fn percent_encode_component(raw: &str) -> String {
@@ -100,6 +301,253 @@ fn percent_encode_component(raw: &str) -> String {
         .strip_prefix("v=")
         .unwrap_or(raw)
         .replace('+', "%20")
+}
+
+async fn load_merged_link_secrets(
+    engine: &LoroE2eeRuntimeEngine,
+) -> PortResult<BTreeMap<String, StoredLinkSecret>> {
+    let mut out: BTreeMap<String, StoredLinkSecret> = engine
+        .pending_link_secrets
+        .lock()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for (token, entry) in load_link_secrets(engine).await? {
+        out.entry(token).or_insert(StoredLinkSecret {
+            link_secret: Zeroizing::new(entry.link_secret),
+            genesis_hash: entry.genesis_hash,
+        });
+    }
+    Ok(out)
+}
+
+async fn persist_link_secret(
+    engine: &LoroE2eeRuntimeEngine,
+    token: &str,
+    workspace_id: &str,
+    genesis_hash: &str,
+    link_secret: Zeroizing<String>,
+) -> PortResult<()> {
+    engine.pending_link_secrets.lock().await.insert(
+        token.to_string(),
+        StoredLinkSecret {
+            link_secret: link_secret.clone(),
+            genesis_hash: genesis_hash.to_string(),
+        },
+    );
+    let mut disk = load_link_secrets(engine).await?;
+    disk.insert(
+        token.to_string(),
+        PersistedLinkSecret {
+            workspace_id: workspace_id.to_string(),
+            genesis_hash: genesis_hash.to_string(),
+            link_secret: link_secret.to_string(),
+        },
+    );
+    save_link_secrets(engine, &disk).await
+}
+
+async fn remove_persisted_link_secret(
+    engine: &LoroE2eeRuntimeEngine,
+    token: &str,
+) -> PortResult<()> {
+    engine.pending_link_secrets.lock().await.remove(token);
+    let mut disk = load_link_secrets(engine).await?;
+    if disk.remove(token).is_some() {
+        save_link_secrets(engine, &disk).await?;
+    }
+    Ok(())
+}
+
+async fn load_pending_join_for_workspace(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &str,
+) -> PortResult<Option<PersistedPendingJoin>> {
+    if let Some(mem) = engine
+        .pending_member_joins
+        .lock()
+        .await
+        .get(workspace_id)
+        .cloned()
+    {
+        return Ok(Some(mem));
+    }
+    let disk = load_pending_joins(engine).await?;
+    if let Some(found) = disk.get(workspace_id).cloned() {
+        engine
+            .pending_member_joins
+            .lock()
+            .await
+            .insert(workspace_id.to_string(), found.clone());
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
+async fn save_pending_join_for_workspace(
+    engine: &LoroE2eeRuntimeEngine,
+    record: PersistedPendingJoin,
+) -> PortResult<()> {
+    let ws_id = record.workspace_id.clone();
+    engine
+        .pending_member_joins
+        .lock()
+        .await
+        .insert(ws_id.clone(), record.clone());
+    let mut disk = load_pending_joins(engine).await?;
+    disk.insert(ws_id, record);
+    save_pending_joins(engine, &disk).await
+}
+
+async fn remove_pending_join_for_workspace(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &str,
+) -> PortResult<()> {
+    engine
+        .pending_member_joins
+        .lock()
+        .await
+        .remove(workspace_id);
+    let mut disk = load_pending_joins(engine).await?;
+    if disk.remove(workspace_id).is_some() {
+        save_pending_joins(engine, &disk).await?;
+    }
+    Ok(())
+}
+
+/// Attempts to claim and cryptographically unlock an approved member join from
+/// KEK-sealed pending join material (`e2eeMembers:claim` -> checkpoint + ledger verify ->
+/// mailbox fetch -> epoch unwrap -> custody persist -> `rt.unlock()`).
+pub(super) async fn try_claim_and_unlock_pending_join(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+) -> PortResult<Option<E2eeInviteJoinResult>> {
+    let Some(pending) = load_pending_join_for_workspace(engine, &ws.0).await? else {
+        return Ok(None);
+    };
+    let cloud = engine.require_cloud_rpc()?;
+    let claim_req_id = pending
+        .server_request_id
+        .as_deref()
+        .unwrap_or(&pending.request_id_hex);
+    let claim_reply = cloud
+        .call_convex(
+            "query",
+            "e2eeMembers:claim",
+            Some(&ws.0),
+            json!({
+                "workspaceId": ws.0,
+                "requestId": claim_req_id,
+            }),
+        )
+        .await?;
+    let claim_state = claim_reply["state"].as_str().unwrap_or("");
+    if matches!(claim_state, "rejected" | "cancelled") {
+        remove_pending_join_for_workspace(engine, &ws.0).await?;
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!("member join request was {claim_state}"),
+        ));
+    }
+
+    let gid = decode_hex_32(&pending.genesis_hash, "genesisHash")?;
+    let (_records, view) = fetch_and_verify_ledger_from_cloud(engine, &cloud, &ws.0, gid).await?;
+
+    // Verify invite offer checkpoint holds on verified ledger.
+    let ckpt_pos = pending.offer_json["checkpointPosition"]
+        .as_u64()
+        .unwrap_or(0);
+    let ckpt_hash_hex = pending.offer_json["checkpointHash"]
+        .as_str()
+        .unwrap_or(&pending.genesis_hash);
+    if ckpt_pos == 0 {
+        if ckpt_hash_hex != pending.genesis_hash {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invite checkpoint hash disagrees with genesisHash",
+            ));
+        }
+    } else {
+        let ckpt_hash = decode_hex_32(ckpt_hash_hex, "checkpointHash")?;
+        if !view.has_verified_record_hash(&ckpt_hash) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invite offer checkpoint not present in verified ledger",
+            ));
+        }
+    }
+
+    let sig_raw = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(&pending.signature_seed_b64)
+            .map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "corrupt pending signature seed")
+            })?,
+    );
+    let enc_raw = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(&pending.encryption_seed_b64)
+            .map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "corrupt pending encryption seed")
+            })?,
+    );
+    let trn_raw = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(&pending.transport_seed_b64)
+            .map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "corrupt pending transport seed")
+            })?,
+    );
+    let cred_raw = Zeroizing::new(
+        BASE64_STANDARD
+            .decode(&pending.credential_b64)
+            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "corrupt pending credential"))?,
+    );
+    let secrets =
+        NodeDeviceSecrets {
+            signature_seed: sig_raw.as_slice().try_into().map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "bad signature seed length")
+            })?,
+            encryption_seed: enc_raw.as_slice().try_into().map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "bad encryption seed length")
+            })?,
+            transport_seed: trn_raw.as_slice().try_into().map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "bad transport seed length")
+            })?,
+        };
+    let cred_bytes: [u8; 32] = cred_raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| PortError::new(PortErrorKind::Forbidden, "bad credential length"))?;
+    let cred_hex = Zeroizing::new(hex::encode(cred_bytes));
+
+    let server_id = engine
+        .control_backend
+        .profile()
+        .server_id
+        .as_str()
+        .to_string();
+    let scope = CustodyScope {
+        server_id,
+        group_id: gid,
+    };
+
+    let _unused_cred_hex = &cred_hex;
+    let installed =
+        try_install_custody_from_mailbox(engine, &cloud, ws, &scope, &view, &secrets, &cred_bytes)
+            .await?;
+    if !installed {
+        return Ok(None);
+    }
+
+    remove_pending_join_for_workspace(engine, &ws.0).await?;
+    Ok(Some(E2eeInviteJoinResult {
+        request_id: claim_req_id.to_string(),
+        workspace_id: ws.0.clone(),
+        status: "claimed".to_string(),
+        safety_number: Some(pending.safety_number),
+    }))
 }
 
 async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
@@ -192,13 +640,14 @@ async fn s5_invite_create(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
 
     let secret_bytes = Zeroizing::new(random_bytes::<16>()?);
     let link_secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(secret_bytes.as_slice()));
-    engine.pending_link_secrets.lock().await.insert(
-        token_hex.clone(),
-        StoredLinkSecret {
-            link_secret: link_secret.clone(),
-            genesis_hash: mat.genesis_hash,
-        },
-    );
+    persist_link_secret(
+        engine,
+        &token_hex,
+        &p.workspace_id,
+        &mat.genesis_hash,
+        link_secret.clone(),
+    )
+    .await?;
     let encoded_secret = percent_encode_component(&link_secret);
     encode_s5(
         "e2eeInviteCreate",
@@ -271,9 +720,31 @@ fn parse_invite_join_input(
 
 async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
     let p: E2eeInviteJoinParams = decode_s5("e2eeInviteJoin", params)?;
+    let (token_opt, offer_opt, share_secret_opt) = parse_invite_join_input(&p);
+
+    // Allow claiming/completing an already-submitted KEK-sealed pending join.
+    if let Some(ref explicit_ws) = p.workspace_id {
+        let ws = WorkspaceId(explicit_ws.clone());
+        if let Some(saved) = load_pending_join_for_workspace(engine, explicit_ws).await?
+            && token_opt.as_deref().is_none_or(|t| t == saved.token)
+        {
+            if let Some(claimed) = Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+                return encode_s5("e2eeInviteJoin", claimed);
+            }
+            return encode_s5(
+                "e2eeInviteJoin",
+                E2eeInviteJoinResult {
+                    request_id: saved.server_request_id.unwrap_or(saved.request_id_hex),
+                    workspace_id: explicit_ws.clone(),
+                    status: "pending".to_string(),
+                    safety_number: Some(saved.safety_number),
+                },
+            );
+        }
+    }
+
     let account_id = engine.current_account_id().await?;
     let cloud = engine.require_cloud_rpc()?;
-    let (token_opt, offer_opt, share_secret_opt) = parse_invite_join_input(&p);
     let token = token_opt.ok_or_else(|| {
         PortError::new(
             PortErrorKind::InvalidInput,
@@ -281,6 +752,7 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         )
     })?;
 
+    let mut preview_genesis_rec_hex: Option<String> = None;
     let mut offer = match offer_opt {
         Some(v) if v.get("workspaceId").is_some() && v.get("genesisHash").is_some() => v,
         _ => {
@@ -298,6 +770,10 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
                     "e2ee_invite_unavailable",
                 ));
             }
+            preview_genesis_rec_hex = preview
+                .get("genesisRecordHex")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             preview["offer"].clone()
         }
     };
@@ -318,18 +794,78 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         .as_str()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "offer missing genesisHash"))?
         .to_string();
+    if !is_valid_genesis_hash(&genesis_hash) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "offer contains invalid genesisHash",
+        ));
+    }
     let genesis_bytes = decode_hex_32(&genesis_hash, "genesisHash")?;
-
-    // Pin encrypted workspace against anti-downgrade BEFORE sending join material.
     let ws = WorkspaceId(workspace_id.clone());
-    engine.verify_and_pin_mode(
-        &ws,
-        &WorkspaceSecurityMode::Encrypted {
-            genesis_hash: genesis_hash.clone(),
-        },
-    )?;
 
-    // Generate distinct CSPRNG device keys + credential + evidence + binding signature.
+    // R33: Never upgrade an already-pinned Plaintext workspace via an invite link,
+    // and never pin Encrypted before `submit` + server genesis verification succeed.
+    engine.check_pin_isolation(&ws, true)?;
+    if matches!(
+        engine.pinned_mode(&ws),
+        Some(WorkspaceSecurityMode::Plaintext)
+    ) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "invite_plaintext_upgrade_forbidden: cannot upgrade a plaintext workspace to encrypted via invite link",
+        ));
+    }
+
+    let expires_at = offer["expiresAt"]
+        .as_u64()
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "offer missing expiresAt"))?;
+    let now_ms = engine.clock.now_epoch_ms().as_u64();
+    if expires_at <= now_ms {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "member invite offer is expired",
+        ));
+    }
+
+    // If an inline or preview genesis record was supplied, verify its hash before submission.
+    let offer_genesis_rec_hex = offer
+        .get("genesisRecordHex")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or(preview_genesis_rec_hex);
+    if let Some(ref rec_hex) = offer_genesis_rec_hex {
+        let rec_bytes = hex::decode(rec_hex)
+            .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid genesisRecordHex"))?;
+        let computed = hash_record_bytes(&rec_bytes, &ProtocolProfile::LODY_V1).map_err(|_| {
+            PortError::new(PortErrorKind::Forbidden, "corrupt invite genesisRecordHex")
+        })?;
+        if computed != genesis_bytes {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invite genesisRecordHex does not hash to offer genesisHash",
+            ));
+        }
+    }
+
+    // Check if an identical pending join already exists before minting a new device identity.
+    if let Some(saved) = load_pending_join_for_workspace(engine, &workspace_id).await?
+        && saved.token == token
+    {
+        if let Some(claimed) = Box::pin(try_claim_and_unlock_pending_join(engine, &ws)).await? {
+            return encode_s5("e2eeInviteJoin", claimed);
+        }
+        return encode_s5(
+            "e2eeInviteJoin",
+            E2eeInviteJoinResult {
+                request_id: saved.server_request_id.unwrap_or(saved.request_id_hex),
+                workspace_id,
+                status: "pending".to_string(),
+                safety_number: Some(saved.safety_number),
+            },
+        );
+    }
+
+    // Generate distinct CSPRNG device keys + credential + member join evidence + v2 JSON keyPackage.
     let sig_seed_raw = Zeroizing::new(random_bytes::<32>()?);
     let enc_seed_raw = Zeroizing::new(random_bytes::<32>()?);
     let trn_seed_raw = Zeroizing::new(random_bytes::<32>()?);
@@ -343,12 +879,13 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         .derive_identity(&profile)
         .map_err(|e| PortError::new(PortErrorKind::Internal, format!("derive identity: {e}")))?;
     let sig_seed = SignatureSeed::from_bytes(*sig_seed_raw);
-    let key_bundle = KeyBundle {
-        control_public_key: ident.control_public_key,
-        signing_public_key: ident.signing_public_key,
-        encryption_public_key: ident.encryption_public_key,
-        transport_public_key: ident.transport_public_key,
-    };
+    let key_bundle = KeyBundle::from_parts(
+        &ident.control_public_key,
+        &ident.signing_public_key,
+        &ident.encryption_public_key,
+        &ident.transport_public_key,
+    )
+    .map_err(|e| PortError::new(PortErrorKind::Internal, format!("build key bundle: {e}")))?;
     let device_id_bytes = ident.device_id;
     let device_id_hex = hex::encode(device_id_bytes);
     let safety_number = format_safety_number_from_bytes(&device_id_bytes);
@@ -357,59 +894,96 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
     let credential_hash_bytes: [u8; 32] = Sha256::digest(credential_bytes.as_slice()).into();
     let cred_hash_hex = hex::encode(credential_hash_bytes);
 
-    let req_hash: [u8; 32] = Sha256::digest(
-        format!("lody-e2ee/member-join-request/v1\0{account_id}\0{workspace_id}\0{token}")
-            .as_bytes(),
-    )
-    .into();
+    let invite_mode = offer["mode"].as_str().unwrap_or("link");
+    let req_hash: [u8; 32] = if invite_mode == "email" {
+        Sha256::digest(
+            format!("lody-e2ee/member-join-request/email/v1\0{workspace_id}\0{token}").as_bytes(),
+        )
+        .into()
+    } else {
+        Sha256::digest(
+            format!("lody-e2ee/member-join-request/v1\0{account_id}\0{workspace_id}\0{token}")
+                .as_bytes(),
+        )
+        .into()
+    };
     let mut request_id_bytes = [0u8; 16];
     request_id_bytes.copy_from_slice(&req_hash[..16]);
+    let request_id_hex = hex::encode(request_id_bytes);
+    let user_id = user_id_from_account(&account_id);
 
     let rnd = random_bytes::<32>()?;
-    let evidence_fields = DeviceEvidenceFields {
+    let member_fields = MemberEvidenceFields {
         genesis: genesis_bytes,
-        target_membership_id: [0u8; 16],
-        kind: AdmissionDeviceKind::Personal,
+        request_id: request_id_bytes,
+        user_id,
         key_bundle,
-        machine_id: None,
+        expires_at: Some(expires_at),
     };
     let (evidence_cbor, _digest) =
-        encode_device_evidence(&evidence_fields, &sig_seed, &profile, &rnd).map_err(|e| {
-            PortError::new(PortErrorKind::Internal, format!("encode evidence: {e}"))
-        })?;
+        sign_member_evidence_with_rnd(&sig_seed_raw, &member_fields, &rnd, &profile).map_err(
+            |e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("sign member evidence: {e}"),
+                )
+            },
+        )?;
     let binding = DeviceCredentialBinding {
         genesis: genesis_bytes,
         pairing_session_id: request_id_bytes,
         device_id: device_id_bytes,
         credential_hash: credential_hash_bytes,
     };
-    let binding_sig =
-        sign_device_credential_binding(&binding, &sig_seed, &ProtocolProfile::LODY_V1)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, format!("sign binding: {e}")))?;
-    let package_cbor = serde_json::to_vec(&json!({
+    let binding_sig = sign_device_credential_binding(&binding, &sig_seed, &profile)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, format!("sign binding: {e}")))?;
+    let key_package_json = serde_json::to_string(&json!({
+        "version": 2,
         "evidenceHex": hex::encode(&evidence_cbor),
         "credentialHash": cred_hash_hex,
-        "bindingSignatureHex": hex::encode(binding_sig),
-        "deviceId": device_id_hex,
-        "safetyNumber": safety_number,
-        "deviceLabel": p.device_label.unwrap_or_else(|| "lody-mobile".to_string()),
+        "bindingSignature": hex::encode(binding_sig),
     }))
     .map_err(|e| PortError::new(PortErrorKind::Internal, format!("encode keyPackage: {e}")))?;
-    let key_package_hex = hex::encode(package_cbor);
 
-    let request_mac = share_secret_opt.as_deref().map(|secret| {
-        compute_join_request_mac(
+    let request_mac = match share_secret_opt.as_deref() {
+        Some(secret) => Some(compute_join_request_mac(
             secret,
             &workspace_id,
             &genesis_hash,
             &token,
-            &key_package_hex,
-        )
-    });
+            &key_package_json,
+        )?),
+        None => None,
+    };
+
+    if let Some(obj) = offer.as_object_mut() {
+        obj.entry("workspaceId")
+            .or_insert_with(|| json!(workspace_id));
+    }
+
+    // Seal pending seeds & credentials under KEK BEFORE network submission so crash/restart can resume.
+    let pending_rec = PersistedPendingJoin {
+        workspace_id: workspace_id.clone(),
+        genesis_hash: genesis_hash.clone(),
+        genesis_record_hex: offer_genesis_rec_hex.clone(),
+        token: token.clone(),
+        offer_json: offer,
+        request_id_hex: request_id_hex.clone(),
+        server_request_id: None,
+        account_id,
+        device_id_hex: device_id_hex.clone(),
+        signature_seed_b64: BASE64_STANDARD.encode(*sig_seed_raw),
+        encryption_seed_b64: BASE64_STANDARD.encode(*enc_seed_raw),
+        transport_seed_b64: BASE64_STANDARD.encode(*trn_seed_raw),
+        credential_b64: BASE64_STANDARD.encode(*credential_bytes),
+        key_package_json: key_package_json.clone(),
+        safety_number: safety_number.clone(),
+    };
+    save_pending_join_for_workspace(engine, pending_rec.clone()).await?;
 
     let mut submit_args = json!({
         "token": token,
-        "keyPackageHex": key_package_hex,
+        "keyPackageHex": key_package_json,
         "workspaceId": workspace_id,
     });
     if let Some(mac) = request_mac
@@ -427,16 +1001,37 @@ async fn s5_invite_join(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortRe
         )
         .await?;
 
+    // Verify server genesis record hash matches offer genesisHash BEFORE pinning Encrypted.
+    if offer_genesis_rec_hex.is_none() {
+        let (_recs, view) =
+            fetch_and_verify_ledger_from_cloud(engine, &cloud, &workspace_id, genesis_bytes)
+                .await?;
+        if view.inspect_state().genesis != genesis_bytes {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "server ledger genesis does not match invite genesisHash",
+            ));
+        }
+    }
+
     let request_id = submitted["requestId"]
         .as_str()
         .or_else(|| submitted["id"].as_str())
-        .unwrap_or(&token)
+        .unwrap_or(&request_id_hex)
         .to_string();
     let status = submitted["state"].as_str().unwrap_or("pending").to_string();
-    if let Some(obj) = offer.as_object_mut() {
-        obj.entry("workspaceId")
-            .or_insert_with(|| json!(workspace_id));
-    }
+
+    let mut updated_rec = pending_rec;
+    updated_rec.server_request_id = Some(request_id.clone());
+    save_pending_join_for_workspace(engine, updated_rec).await?;
+
+    // R33: Safe to pin Encrypted ONLY AFTER submit succeeded AND server genesis verified.
+    engine.verify_and_pin_mode(
+        &ws,
+        &WorkspaceSecurityMode::Encrypted {
+            genesis_hash: genesis_hash.clone(),
+        },
+    )?;
 
     engine.emit_runtime_state_event(E2eeStateEvent {
         workspace_id: workspace_id.clone(),
@@ -484,7 +1079,7 @@ async fn s5_invite_list_pending(
         .or_else(|| reply.as_array())
         .cloned()
         .unwrap_or_default();
-    let secrets = engine.pending_link_secrets.lock().await;
+    let secrets = load_merged_link_secrets(engine).await?;
     let mut requests = Vec::with_capacity(items.len());
 
     for item in items {
@@ -494,26 +1089,26 @@ async fn s5_invite_list_pending(
             .unwrap_or("")
             .to_string();
         let account_id = item["accountId"].as_str().unwrap_or("").to_string();
-        let pkg_hex = item["keyPackageHex"].as_str().unwrap_or("");
-        let safety_number = safety_number_from_hex(pkg_hex)
-            .unwrap_or_else(|| format_safety_number_from_bytes(request_id.as_bytes()));
+        let pkg_raw = item["keyPackageHex"].as_str().unwrap_or("");
+        let safety_number = decode_v2_member_key_package(pkg_raw)
+            .map(|decoded| decoded.safety_number)
+            .unwrap_or_else(|_| format_safety_number_from_bytes(request_id.as_bytes()));
         let token = item["offer"]["token"].as_str().unwrap_or("");
         let mac_status = match (secrets.get(token), item["requestMac"].as_str()) {
-            (Some(saved), Some(mac)) => {
-                let expected = compute_join_request_mac(
-                    &saved.link_secret,
-                    &p.workspace_id,
-                    &saved.genesis_hash,
-                    token,
-                    pkg_hex,
-                );
-                if mac.eq_ignore_ascii_case(&expected) {
+            (Some(saved), Some(mac)) => match compute_join_request_mac(
+                &saved.link_secret,
+                &p.workspace_id,
+                &saved.genesis_hash,
+                token,
+                pkg_raw,
+            ) {
+                Ok(expected) if mac.eq_ignore_ascii_case(&expected) => {
                     E2eePendingJoinRequestMacStatus::Verified
-                } else {
-                    E2eePendingJoinRequestMacStatus::Tampered
                 }
-            }
-            _ => E2eePendingJoinRequestMacStatus::Unverified,
+                _ => E2eePendingJoinRequestMacStatus::Tampered,
+            },
+            (Some(_), None) => E2eePendingJoinRequestMacStatus::Tampered,
+            (None, _) => E2eePendingJoinRequestMacStatus::Unverified,
         };
         requests.push(E2eePendingJoinRequest {
             request_id,
@@ -575,20 +1170,59 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             }),
         )
         .await?;
-    let pkg_hex = req_doc["keyPackageHex"].as_str().unwrap_or("");
-    let pkg_bytes = hex::decode(pkg_hex)
-        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "invalid member keyPackageHex"))?;
-    let pkg: Value = serde_json::from_slice(&pkg_bytes).map_err(|_| {
+    let pkg_raw = req_doc["keyPackageHex"].as_str().ok_or_else(|| {
         PortError::new(
             PortErrorKind::InvalidInput,
-            "invalid member keyPackage payload",
+            "join request missing keyPackageHex",
         )
     })?;
-    let actual_safety = safety_number_from_hex(pkg_hex)
-        .or_else(|| pkg["safetyNumber"].as_str().map(ToOwned::to_owned))
-        .unwrap_or_default();
+    let decoded_pkg = decode_v2_member_key_package(pkg_raw)?;
+    if decoded_pkg.fields.genesis != mat.scope.group_id {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "member join request genesis does not match workspace genesis",
+        ));
+    }
+    let exp = decoded_pkg.fields.expires_at.ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            "member join evidence missing expiresAt",
+        )
+    })?;
+    if exp <= engine.clock.now_epoch_ms().as_u64() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "member join request has expired",
+        ));
+    }
+
+    // Verify link MAC using KEK-persisted secret whenever this device created the link invite.
+    let secrets = load_merged_link_secrets(engine).await?;
+    let token = req_doc["offer"]["token"].as_str().unwrap_or("");
+    if let Some(saved) = secrets.get(token) {
+        let actual_mac = req_doc["requestMac"].as_str().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Forbidden,
+                "missing requestMac on link invite join request",
+            )
+        })?;
+        let expected_mac = compute_join_request_mac(
+            &saved.link_secret,
+            &p.workspace_id,
+            &saved.genesis_hash,
+            token,
+            pkg_raw,
+        )?;
+        if !actual_mac.eq_ignore_ascii_case(&expected_mac) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "tampered member join request MAC",
+            ));
+        }
+    }
+
     if let Some(ref confirmed) = p.confirmed_safety_number
-        && confirmed.trim() != actual_safety.trim()
+        && confirmed.trim() != decoded_pkg.safety_number.trim()
     {
         return Err(PortError::new(
             PortErrorKind::Conflict,
@@ -596,32 +1230,116 @@ async fn s5_invite_decide(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         ));
     }
 
-    let account_id = req_doc["accountId"].as_str().unwrap_or("member");
-    let evidence_hex = pkg["evidenceHex"].as_str().ok_or_else(|| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            "keyPackage missing evidenceHex",
-        )
-    })?;
-    let evidence_bytes = hex::decode(evidence_hex).map_err(|_| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid evidenceHex in keyPackage",
-        )
-    })?;
-    let evidence_b64 = BASE64_STANDARD.encode(&evidence_bytes);
+    let account_id = req_doc["accountId"].as_str().unwrap_or("").trim();
+    if !account_id.is_empty() && user_id_from_account(account_id) != decoded_pkg.fields.user_id {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "member join evidence userId does not match request accountId",
+        ));
+    }
+
+    let membership_id_hex = hex::encode(decoded_pkg.fields.request_id);
+    let user_id_hex = hex::encode(decoded_pkg.fields.user_id);
+    let kb = &decoded_pkg.fields.key_bundle;
+    let evidence_b64 = BASE64_STANDARD.encode(&decoded_pkg.evidence_bytes);
 
     drop(
         engine
             .handle_admit_member(
                 &ws,
                 &json!({
-                    "userId": account_id,
+                    "membershipId": membership_id_hex,
+                    "requestId": membership_id_hex,
+                    "userIdHex": user_id_hex,
+                    "keyBundle": {
+                        "controlPublicKeyB64": BASE64_STANDARD.encode(kb.control_public_key()),
+                        "signingPublicKeyB64": BASE64_STANDARD.encode(kb.signing_public_key()),
+                        "encryptionPublicKeyB64": BASE64_STANDARD.encode(kb.encryption_public_key()),
+                        "transportPublicKeyB64": BASE64_STANDARD.encode(kb.transport_public_key()),
+                    },
                     "evidenceCborB64": evidence_b64,
+                    "expiresAt": exp,
                 }),
             )
             .await?,
     );
+
+    // Seal current workspace epoch key and deliver via e2eeMailbox:put for the admitted member device.
+    let view = mat
+        .runtime
+        .sync_ledger()
+        .await
+        .map_err(|e| map_runtime_err(&e))?;
+    let (container, dek) = unseal_custody_and_epochs(engine, &ws, &mat).await?;
+    let epoch_entry = container
+        .installed_epochs
+        .iter()
+        .find(|e| e.epoch == view.epoch && e.commitment == view.epoch_commitment)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unauthorized,
+                "missing current epoch key to deliver to admitted member",
+            )
+        })?;
+    let epoch_key = loro_e2ee::custody::open_installed_epoch(
+        &dek,
+        &mat.scope.group_id,
+        &container.device_id,
+        epoch_entry,
+    )
+    .map_err(|e| map_runtime_err(&e))?;
+
+    let env_ctx = EpochEnvelopeContext {
+        genesis: mat.scope.group_id,
+        epoch: view.epoch,
+        sender_device_id: mat.device_id,
+        recipient_device_id: decoded_pkg.device_id,
+    };
+    let frame = seal_epoch_envelope_with_rng(
+        &env_ctx,
+        &ProtocolProfile::LODY_V1,
+        &mat.signature_seed,
+        kb.encryption_public_key(),
+        &epoch_key,
+        Some(&epoch_entry.commitment),
+        &mut OsCryptoRng,
+    )
+    .map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("seal member epoch envelope: {e}"),
+        )
+    })?;
+
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(b"lody-e2ee/member-mailbox-id/v1\0");
+    id_hasher.update(decoded_pkg.fields.request_id);
+    id_hasher.update(decoded_pkg.device_id);
+    id_hasher.update(view.epoch.to_be_bytes());
+    let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
+
+    let receipt = cloud
+        .call_convex(
+            "mutation",
+            "e2eeMailbox:put",
+            Some(&p.workspace_id),
+            json!({
+                "workspaceId": p.workspace_id,
+                "credential": mat.credential_hex.as_str(),
+                "id": mailbox_id,
+                "credentialHash": hex::encode(decoded_pkg.credential_hash),
+                "requestId": p.request_id,
+                "frameHex": hex::encode(&frame),
+                "includeReceipt": true,
+            }),
+        )
+        .await?;
+    if receipt["frameHex"] != hex::encode(&frame) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "member mailbox delivery receipt frameHex mismatch",
+        ));
+    }
 
     encode_s5(
         "e2eeInviteDecide",
@@ -649,12 +1367,60 @@ async fn s5_invite_revoke(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
             }),
         )
         .await?;
-    engine.pending_link_secrets.lock().await.remove(&p.token);
+    remove_persisted_link_secret(engine, &p.token).await?;
     let revoked = reply["revoked"].as_bool().unwrap_or(true);
     encode_s5(
         "e2eeInviteRevoke",
         E2eeInviteRevokeResult { ok: true, revoked },
     )
+}
+
+async fn unseal_custody_and_epochs(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+    mat: &super::s5_ops::ActiveDeviceMaterial,
+) -> PortResult<(CustodyContainer, Zeroizing<[u8; 32]>)> {
+    let loaded = engine
+        .store
+        .load(&mat.scope)
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "e2ee custody not initialized"))?;
+    let container = CustodyContainer::decode(&loaded.custody_blob)
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+    let aad = custody_kek_aad(&mat.scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+    let kek = engine.kek_adapter(ws, "lody-host-kek");
+    let dek = kek
+        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+        .await
+        .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+    Ok((container, dek))
+}
+
+fn parse_sharing_head(
+    head_res: Option<&Value>,
+) -> (i64, bool, Option<String>, Option<Value>, Option<String>) {
+    let Some(v) = head_res.filter(|v| !v.is_null()) else {
+        return (0, false, None, None, None);
+    };
+    let head_obj = if v.get("head").is_some_and(Value::is_object) {
+        &v["head"]
+    } else {
+        v
+    };
+    let revision = head_obj["revision"].as_i64().unwrap_or(0);
+    let removed = head_obj["status"].as_str() == Some("removed");
+    let digest = head_obj["digest"].as_str().map(ToOwned::to_owned);
+    let expected_head = if head_obj["status"].is_string() {
+        Some(head_obj.clone())
+    } else {
+        None
+    };
+    let inline_frame_hex = v["version"]["frameHex"]
+        .as_str()
+        .or_else(|| v["frameHex"].as_str())
+        .map(ToOwned::to_owned);
+    (revision, removed, digest, expected_head, inline_frame_hex)
 }
 
 async fn s5_machine_sharing_list(
@@ -664,13 +1430,14 @@ async fn s5_machine_sharing_list(
     let p: E2eeMachineSharingListParams = decode_s5("e2eeMachineSharingList", params)?;
     let ws = WorkspaceId(p.workspace_id.clone());
     let mat = engine.unseal_active_device_material(&ws).await?;
-    let snap = mat
-        .runtime
-        .inspect_verified_ledger()
-        .await
-        .map_err(|e| map_runtime_err(&e))?;
-    let my_mid = mat.membership_id.map(hex::encode).unwrap_or_default();
     let cloud = engine.require_cloud_rpc()?;
+    let (_recs, ledger_view) =
+        fetch_and_verify_ledger_from_cloud(engine, &cloud, &p.workspace_id, mat.scope.group_id)
+            .await?;
+    let snap = ledger_view.inspect_state();
+    let (container, dek) = unseal_custody_and_epochs(engine, &ws, &mat).await?;
+    let my_mid = mat.membership_id.map(hex::encode).unwrap_or_default();
+    let profile = ProtocolProfile::LODY_V1;
 
     let mut policies = Vec::new();
     for (did, dev) in &snap.devices {
@@ -705,38 +1472,122 @@ async fn s5_machine_sharing_list(
                     "machineId": machine_id,
                     "ownerMembershipId": owner_mid,
                     "generation": generation,
+                    "includeVersion": true,
                 }),
             )
             .await
         {
             Ok(v) => Some(v),
-            Err(err) => {
-                drop(err);
-                None
-            }
+            Err(_) => cloud
+                .call_convex(
+                    "query",
+                    "e2eeMachineSharing:readHead",
+                    Some(&p.workspace_id),
+                    json!({
+                        "workspaceId": p.workspace_id,
+                        "credential": mat.credential_hex.as_str(),
+                        "machineId": machine_id,
+                        "ownerMembershipId": owner_mid,
+                        "generation": generation,
+                    }),
+                )
+                .await
+                .ok(),
         };
-        let revision = head_res
-            .as_ref()
-            .and_then(|v| v["head"]["revision"].as_i64())
-            .unwrap_or(0);
-        let removed = head_res
-            .as_ref()
-            .and_then(|v| v["head"]["status"].as_str())
-            .is_some_and(|s| s == "removed");
-        let shared_with_team = head_res
-            .as_ref()
-            .and_then(|v| v["policy"]["sharedWithTeam"].as_bool())
-            .unwrap_or(false);
-        let projects: Vec<String> = head_res
-            .as_ref()
-            .and_then(|v| v["policy"]["projects"].as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (revision, removed, _digest, _expected_head, mut frame_hex_opt) =
+            parse_sharing_head(head_res.as_ref());
+
+        let mut shared_with_team = false;
+        let mut projects = Vec::new();
+        let mut signer_revoked = false;
+        let mut needs_re_sign = false;
+
+        if !removed && revision > 0 {
+            if frame_hex_opt.is_none() {
+                let ver_res = cloud
+                    .call_convex(
+                        "query",
+                        "e2eeMachineSharing:readVersion",
+                        Some(&p.workspace_id),
+                        json!({
+                            "workspaceId": p.workspace_id,
+                            "credential": mat.credential_hex.as_str(),
+                            "machineId": machine_id,
+                            "ownerMembershipId": owner_mid,
+                            "generation": generation,
+                            "revision": revision,
+                        }),
+                    )
+                    .await?;
+                frame_hex_opt = ver_res["frameHex"].as_str().map(ToOwned::to_owned);
+            }
+            let frame_hex = frame_hex_opt.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Forbidden,
+                    "missing encrypted machine sharing frame for active revision",
+                )
+            })?;
+            let frame_bytes = hex::decode(&frame_hex).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("invalid machine sharing frameHex: {err}"),
+                )
+            })?;
+            let (_outer, verified_policy, _signer_id) = open_machine_sharing_frame_v1(
+                &scope,
+                &frame_bytes,
+                |_epoch, signer_id| {
+                    let pk_slice = ledger_view
+                        .historical_device_signing_key(signer_id)
+                        .ok_or_else(|| {
+                            PortError::new(
+                                PortErrorKind::Forbidden,
+                                "machine sharing signer device not found in verified ledger",
+                            )
+                        })?;
+                    if let Some(active_signer) = snap.devices.get(signer_id) {
+                        if active_signer.membership_id != dev.membership_id {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "machine sharing policy signer membership mismatch",
+                            ));
+                        }
+                    } else {
+                        signer_revoked = true;
+                        needs_re_sign = true;
+                    }
+                    <[u8; 97]>::try_from(pk_slice).map_err(|_| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "machine sharing signer P-384 key must be 97 bytes",
+                        )
+                    })
+                },
+                |epoch| {
+                    let Some(entry) = container.installed_epochs.iter().find(|e| e.epoch == epoch)
+                    else {
+                        return Ok(None);
+                    };
+                    let epoch_key = loro_e2ee::custody::open_installed_epoch(
+                        &dek,
+                        &mat.scope.group_id,
+                        &container.device_id,
+                        entry,
+                    )
+                    .map_err(|e| map_runtime_err(&e))?;
+                    Ok(Some(epoch_key))
+                },
+                &profile,
+            )?;
+            if verified_policy.revision as i64 != revision {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "machine sharing frame revision mismatch against head",
+                ));
+            }
+            shared_with_team = verified_policy.shared_with_team;
+            projects = verified_policy.projects;
+        }
 
         policies.push(E2eeMachineSharingPolicySummary {
             machine_id,
@@ -746,8 +1597,8 @@ async fn s5_machine_sharing_list(
             revision,
             shared_with_team,
             projects,
-            signer_revoked: false,
-            needs_re_sign: false,
+            signer_revoked,
+            needs_re_sign,
             removed,
         });
     }
@@ -805,12 +1656,54 @@ async fn s5_machine_sharing_update(
         .await
         .unwrap_or(Value::Null);
 
-    let current_rev = head["head"]["revision"].as_u64().unwrap_or(0);
+    let (current_rev_i64, removed, previous_digest, expected_head, _) =
+        parse_sharing_head(Some(&head));
+    if removed {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "machine sharing resource was removed and is terminal",
+        ));
+    }
+    let current_rev = u64::try_from(current_rev_i64).unwrap_or(0);
     let next_revision = current_rev.saturating_add(1);
-    let previous_digest = head["head"]["digest"].as_str().map(ToOwned::to_owned);
-    let expected_head = head.get("head").cloned().filter(|v| !v.is_null());
 
-    // Build real canonical CBOR MachineSharingPolicyBody & seal into MachineSharingV4 frame.
+    let (container, dek) = unseal_custody_and_epochs(engine, &ws, &mat).await?;
+    let epoch_entry = container
+        .installed_epochs
+        .iter()
+        .find(|e| e.epoch == snap.epoch && e.commitment == snap.epoch_commitment)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unauthorized,
+                "missing current workspace epoch key for machine sharing seal",
+            )
+        })?;
+    let epoch_key = loro_e2ee::custody::open_installed_epoch(
+        &dek,
+        &mat.scope.group_id,
+        &container.device_id,
+        epoch_entry,
+    )
+    .map_err(|e| map_runtime_err(&e))?;
+
+    let (device_secrets, _ident) = loro_e2ee::custody::open_device_secrets(
+        &dek,
+        &mat.scope.group_id,
+        loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind::Personal,
+        &ProtocolProfile::LODY_V1,
+        &container.encrypted_device_blob,
+    )
+    .map_err(|e| map_runtime_err(&e))?;
+
+    let profile = ProtocolProfile::LODY_V1;
+    let derived_id = device_secrets.derive_identity(&profile).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("derive identity for machine sharing: {e}"),
+        )
+    })?;
+    let dev_p384 = derive_device_p384_key(&device_secrets.signature_seed, &profile);
+
     let scope = MachineSharingScope {
         workspace_id: ws.clone(),
         genesis_hash: mat.genesis_hash.clone(),
@@ -819,7 +1712,7 @@ async fn s5_machine_sharing_update(
         generation: generation.clone(),
     };
     let body = MachineSharingPolicyBody {
-        scope,
+        scope: scope.clone(),
         revision: next_revision,
         previous_digest: previous_digest.clone(),
         shared_with_team: p.shared_with_team,
@@ -829,18 +1722,40 @@ async fn s5_machine_sharing_update(
         request_id: request_id.clone(),
         sessions: Vec::new(),
     };
-    let _encoded_body = body.encode_cbor()?;
-    let frame_hex = hex::encode(
-        serde_json::to_vec(&json!({
-            "v": MACHINE_SHARING_V4_VERSION,
-            "domain": String::from_utf8_lossy(MACHINE_SHARING_V4_DOMAIN),
-            "revision": next_revision,
-            "sharedWithTeam": p.shared_with_team,
-            "projects": p.projects.unwrap_or_default(),
-            "requestId": request_id,
-        }))
-        .unwrap_or_default(),
-    );
+    let encoded_body = body.encode_cbor()?;
+    let sign_rnd = random_bytes::<RND_LEN>()?;
+    let sig = composite_sign(
+        &device_secrets.signature_seed,
+        &profile,
+        &sign_rnd,
+        MACHINE_SHARING_V4_DOMAIN,
+        &encoded_body,
+    )
+    .map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("composite sign machine sharing policy: {e}"),
+        )
+    })?;
+    let outer = MachineSharingOuterEnvelope {
+        policy_bytes: encoded_body,
+        control_public_key: derived_id.control_public_key.to_vec(),
+        device_signing_public_key: derived_id.signing_public_key.to_vec(),
+        encryption_public_key: derived_id.encryption_public_key.to_vec(),
+        transport_public_key: derived_id.transport_public_key.to_vec(),
+        composite_signature: sig.to_vec(),
+    };
+    let nonce_bytes = random_bytes::<24>()?;
+    let frame_bytes = seal_machine_sharing_frame_v1_with_nonce(
+        &scope,
+        snap.epoch,
+        &epoch_key,
+        &mat.device_id,
+        dev_p384.private_scalar().as_slice(),
+        &outer,
+        &nonce_bytes,
+    )?;
+    let frame_hex = hex::encode(frame_bytes);
 
     let commit_reply = cloud
         .call_convex(
@@ -1123,341 +2038,6 @@ async fn s5_member_retire(engine: &LoroE2eeRuntimeEngine, params: Value) -> Port
         E2eeMemberRetireResult {
             ok: true,
             state: "retired".to_string(),
-        },
-    )
-}
-
-async fn s5_recovery(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
-    let p: E2eeRecoveryParams = decode_s5("e2eeRecovery", params)?;
-    match p.operation {
-        E2eeRecoveryOperation::Export => {
-            let ws_id = p.workspace_id.ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "workspaceId is required for recovery export",
-                )
-            })?;
-            let ws = WorkspaceId(ws_id.clone());
-            let mat = engine.unseal_active_device_material(&ws).await?;
-            let dev_hex = hex::encode(mat.device_id);
-            let payload = json!({
-                "formatVersion": 2,
-                "workspaceId": ws_id,
-                "genesisHash": mat.genesis_hash,
-                "deviceId": dev_hex,
-                "deviceCredential": mat.credential_hex.as_str(),
-            });
-            let (bundle_json, file_name) = seal_recovery_bundle_json(
-                &ws_id,
-                &mat.genesis_hash,
-                &dev_hex,
-                &payload,
-                p.password.as_deref(),
-            )?;
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id),
-                    genesis_hash: Some(mat.genesis_hash),
-                    bundle_json: Some(bundle_json),
-                    file_name: Some(file_name),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::Verify => {
-            let bundle = p.bundle_json.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "bundleJson is required")
-            })?;
-            let pw = p.password.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "password is required")
-            })?;
-            let opened = open_recovery_bundle_json(&bundle, &pw)?;
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: opened["workspaceId"].as_str().map(ToOwned::to_owned),
-                    genesis_hash: opened["genesisHash"].as_str().map(ToOwned::to_owned),
-                    summary: Some("verified".to_string()),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::Restore => {
-            let bundle = p.bundle_json.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "bundleJson is required")
-            })?;
-            let pw = p.password.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "password is required")
-            })?;
-            let opened = open_recovery_bundle_json(&bundle, &pw)?;
-            let ws_id = p
-                .workspace_id
-                .or_else(|| opened["workspaceId"].as_str().map(ToOwned::to_owned))
-                .ok_or_else(|| {
-                    PortError::new(PortErrorKind::InvalidInput, "workspaceId missing")
-                })?;
-            let genesis_hash = opened["genesisHash"]
-                .as_str()
-                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "genesisHash missing"))?
-                .to_string();
-            let ws = WorkspaceId(ws_id.clone());
-            engine.verify_and_pin_mode(
-                &ws,
-                &WorkspaceSecurityMode::Encrypted {
-                    genesis_hash: genesis_hash.clone(),
-                },
-            )?;
-            engine.mark_workspace_unlocked(&ws, true).await;
-            drop(engine.refresh_and_emit_status(&ws).await?);
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id.clone()),
-                    genesis_hash: Some(genesis_hash),
-                    restored_workspace_ids: Some(vec![ws_id]),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultPlan => {
-            let cloud = engine.require_cloud_rpc()?;
-            let plan = cloud
-                .call_convex(
-                    "query",
-                    "e2eeRecoveryVault:hasAccountVault",
-                    None,
-                    json!({}),
-                )
-                .await
-                .unwrap_or_else(|_| json!({ "hasVault": false }));
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    vault_plan: Some(E2eeRecoveryVaultPlan {
-                        has_vault: plan["hasVault"].as_bool().unwrap_or(false),
-                        replacing: plan["replacing"].as_bool().unwrap_or(false),
-                        has_password: plan["hasPassword"].as_bool().unwrap_or(false),
-                        has_file: plan["hasFile"].as_bool().unwrap_or(false),
-                        passkey_count: plan["passkeyCount"].as_i64().unwrap_or(0),
-                        passkey_unconfirmed: None,
-                        passkey_supported: Some(true),
-                        vault_id: plan["vaultId"].as_str().map(ToOwned::to_owned),
-                        workspaces: Vec::new(),
-                    }),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultSetup | E2eeRecoveryOperation::VaultSetPassword => {
-            let ws_id = p.workspace_id.ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "workspaceId is required for vaultSetup",
-                )
-            })?;
-            let ws = WorkspaceId(ws_id.clone());
-            let password = p.new_password.or(p.password);
-            if let Some(pw) = password {
-                drop(
-                    engine
-                        .handle_vault_create(&ws, &json!({ "kind": "password", "password": pw }))
-                        .await?,
-                );
-            } else {
-                drop(
-                    engine
-                        .handle_vault_create(&ws, &json!({ "kind": "file" }))
-                        .await?,
-                );
-            }
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id.clone()),
-                    backed_up_workspace_ids: Some(vec![ws_id]),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultRestore => {
-            let ws_id = p.workspace_id.ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "workspaceId is required for vaultRestore",
-                )
-            })?;
-            let ws = WorkspaceId(ws_id.clone());
-            let mut args = json!({});
-            if let Some(pw) = p.password {
-                args["password"] = json!(pw);
-            }
-            if let Some(fb64) = p.file_base64 {
-                args["recoveryFileB64"] = json!(fb64);
-            }
-            drop(engine.handle_vault_unlock(&ws, &args).await?);
-            engine.mark_workspace_unlocked(&ws, true).await;
-            drop(engine.refresh_and_emit_status(&ws).await?);
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id.clone()),
-                    restored_workspace_ids: Some(vec![ws_id]),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultRemovePassword | E2eeRecoveryOperation::VaultRemovePasskey => {
-            let ws_id = p.workspace_id.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "workspaceId is required")
-            })?;
-            let ws = WorkspaceId(ws_id.clone());
-            let kind = if matches!(p.operation, E2eeRecoveryOperation::VaultRemovePassword) {
-                "password"
-            } else {
-                "passkey"
-            };
-            drop(
-                engine
-                    .handle_vault_remove_slot(&ws, &json!({ "kind": kind, "entryId": p.entry_id }))
-                    .await?,
-            );
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultListPasskeys => encode_s5(
-            "e2eeRecovery",
-            E2eeRecoveryResult {
-                ok: true,
-                passkeys: Some(Vec::new()),
-                pending_passkey_removals: Some(Vec::new()),
-                ..Default::default()
-            },
-        ),
-        E2eeRecoveryOperation::VaultAddPasskey => {
-            let ws_id = p.workspace_id.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "workspaceId is required")
-            })?;
-            let ws = WorkspaceId(ws_id.clone());
-            drop(
-                engine
-                    .handle_vault_add_slot(&ws, &json!({ "kind": "passkey" }))
-                    .await?,
-            );
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultSaveFile => {
-            let ws_id = p.workspace_id.ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "workspaceId is required")
-            })?;
-            let ws = WorkspaceId(ws_id.clone());
-            let mat = engine.unseal_active_device_material(&ws).await?;
-            let dev_hex = hex::encode(mat.device_id);
-            let (bundle_json, file_name) = seal_recovery_bundle_json(
-                &ws_id,
-                &mat.genesis_hash,
-                &dev_hex,
-                &json!({ "formatVersion": 2, "workspaceId": ws_id, "genesisHash": mat.genesis_hash }),
-                None,
-            )?;
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    workspace_id: Some(ws_id),
-                    bundle_json: Some(bundle_json),
-                    file_name: Some(file_name),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultReplace
-        | E2eeRecoveryOperation::VaultContinueReplacement
-        | E2eeRecoveryOperation::VaultAbandonReplacement => {
-            let cloud = engine.require_cloud_rpc()?;
-            let path = match p.operation {
-                E2eeRecoveryOperation::VaultReplace => "e2eeRecoveryVault:reserveReplacementVault",
-                E2eeRecoveryOperation::VaultContinueReplacement => {
-                    "e2eeRecoveryVault:finishReplacement"
-                }
-                _ => "e2eeRecoveryVault:abandonReplacement",
-            };
-            drop(cloud.call_convex("mutation", path, None, json!({})).await?);
-            encode_s5(
-                "e2eeRecovery",
-                E2eeRecoveryResult {
-                    ok: true,
-                    replacement_outcome: Some("ok".to_string()),
-                    ..Default::default()
-                },
-            )
-        }
-        E2eeRecoveryOperation::VaultSecurityEvents => encode_s5(
-            "e2eeRecovery",
-            E2eeRecoveryResult {
-                ok: true,
-                security_events: Some(Vec::new()),
-                security_events_disabled: Some(false),
-                ..Default::default()
-            },
-        ),
-    }
-}
-
-async fn s5_replace_checkpoint(engine: &LoroE2eeRuntimeEngine, params: Value) -> PortResult<Value> {
-    let p: E2eeReplaceCheckpointParams = decode_s5("e2eeReplaceCheckpoint", params)?;
-    let ws = WorkspaceId(p.workspace_id.clone());
-    if let (Some(bundle), Some(pw)) = (p.recovery_bundle_json.as_deref(), p.password.as_deref()) {
-        let opened = open_recovery_bundle_json(bundle, pw)?;
-        let genesis_hash = opened["genesisHash"]
-            .as_str()
-            .ok_or_else(|| {
-                PortError::new(PortErrorKind::InvalidInput, "bundle missing genesisHash")
-            })?
-            .to_string();
-        let gid: GroupId = decode_hex_32(&genesis_hash, "genesisHash")?;
-        engine.verify_and_pin_mode(
-            &ws,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: hex::encode(gid),
-            },
-        )?;
-        engine.mark_workspace_unlocked(&ws, true).await;
-    } else if p.pairing_code.is_some() {
-        drop(engine.handle_sync_ledger(&ws, &json!({})).await?);
-    } else {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "invalid_params: e2eeReplaceCheckpoint requires pairingCode or recoveryBundleJson+password",
-        ));
-    }
-    drop(engine.refresh_and_emit_status(&ws).await?);
-    let ev = sample_state_event(engine, &ws).await?;
-    encode_s5(
-        "e2eeReplaceCheckpoint",
-        E2eeReplaceCheckpointResult {
-            ok: true,
-            state: ev.state,
-            epoch: ev.epoch,
         },
     )
 }
