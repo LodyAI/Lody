@@ -162,6 +162,7 @@ export async function startFakeE2eeCloud(options: {
   userId: string;
   cliToken: string;
   durableStreamsUpstreamUrl?: string;
+  proxyPresenceToRiverrun?: boolean;
   enableStreamsWebSocket?: boolean;
   now?: () => number;
   resolveGatewayBaseUrl?: (req: IncomingMessage) => string | undefined;
@@ -1207,6 +1208,14 @@ async function startStreamsGateway(
       socket.destroy();
       return;
     }
+    const authorizeAny = (tok: string) =>
+      options.authorizeE2ee(tok) || options.authorizePlaintext(tok);
+    const header = req.headers.authorization;
+    const bearer = header?.match(/^Bearer ([^\s]+)$/i)?.[1];
+    if (header !== undefined && (!bearer || !authorizeAny(bearer))) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return;
+    }
     wss.handleUpgrade(req, socket, head, (client) => {
       const v11 = client.protocol === DS_WS_SUBPROTOCOL_V1_1;
       if (!client.protocol) {
@@ -1217,10 +1226,8 @@ async function startStreamsGateway(
       const remote = new WebSocket(websocketUpstream, client.protocol);
       let pending: Buffer[] = [];
       let pendingBytes = 0;
-      let token = '';
+      let token = bearer ?? '';
       const aliasBuckets = new Map<number, 'lody' | 'lody-ec'>();
-      const authorizeAny = (tok: string) =>
-        options.authorizeE2ee(tok) || options.authorizePlaintext(tok);
       const close = () => {
         client.terminate();
         remote.terminate();

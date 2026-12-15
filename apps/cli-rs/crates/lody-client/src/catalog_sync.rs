@@ -175,6 +175,9 @@ pub(crate) struct CatalogSyncSnapshot {
 
 #[derive(Default)]
 struct WorkspaceCatalogData {
+    // Local observers can deliver an empty snapshot while the first remote pull is in
+    // flight. Only a completed scan can establish the baseline advertised by synced.
+    baseline_ready: bool,
     meta_rows: FlockRowMap,
     meta_room_tx_id: TxId,
     workspace_rows: FlockRowMap,
@@ -431,7 +434,7 @@ impl WorkspaceCatalogCoordinator {
     fn compute_debounce_delay_ms(&self) -> Option<u64> {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let data = self.data.lock();
-        if !data.dirty {
+        if !data.dirty || !data.baseline_ready {
             return None;
         }
         if !data.has_published {
@@ -543,6 +546,7 @@ impl WorkspaceCatalogCoordinator {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         {
             let mut data = self.data.lock();
+            data.baseline_ready = true;
             data.meta_rows = meta_scan.rows;
             data.meta_room_tx_id = meta_scan.room_tx_id;
             data.workspace_rows = ws_scan.rows;
@@ -585,11 +589,8 @@ impl WorkspaceCatalogCoordinator {
     }
 
     pub(crate) async fn ensure_snapshot(&self, pull_once: bool) -> PortResult<CatalogSyncSnapshot> {
-        let already_synced = {
-            let data = self.data.lock();
-            data.has_published || data.workspace_synced
-        };
-        if !already_synced {
+        let _gate = self.publish_gate.lock().await;
+        if !self.data.lock().baseline_ready {
             self.refresh_from_repo(pull_once).await?;
         }
         Ok(self.snapshot())
@@ -608,10 +609,7 @@ impl WorkspaceCatalogCoordinator {
         spawned.push(tokio::spawn(async move {
             loop {
                 pub_coord.dirty_notify.notified().await;
-                loop {
-                    let Some(wait_ms) = pub_coord.compute_debounce_delay_ms() else {
-                        break;
-                    };
+                while let Some(wait_ms) = pub_coord.compute_debounce_delay_ms() {
                     if wait_ms > 0 {
                         tokio::select! {
                             () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
@@ -752,6 +750,10 @@ impl WorkspaceCatalogCoordinator {
         // 6. Initial background bootstrap scan when attached so catalog observers emit first baseline quickly.
         let init_coord = Arc::clone(self);
         spawned.push(tokio::spawn(async move {
+            let _gate = init_coord.publish_gate.lock().await;
+            if init_coord.data.lock().has_published {
+                return;
+            }
             if init_coord
                 .refresh_from_repo(remote_configured)
                 .await
