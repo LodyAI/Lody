@@ -228,6 +228,17 @@ const VisibleMachineSchema = z
   })
   .passthrough();
 
+const CloudMachineGitLabProjectSchema = z
+  .object({
+    machineId: z.string().min(1),
+    instanceId: z.string().min(1),
+    baseUrl: z.string().min(1),
+    repoPath: z.string().min(1),
+    defaultBranch: z.string().nullable(),
+    updatedAt: z.number(),
+  })
+  .passthrough();
+
 const CloudMachineShapeSchema = z.enum(['m-4', 'm-8', 'b-16']);
 
 const CloudMachineProvisionStageSchema = z.enum([
@@ -787,6 +798,19 @@ export const cloudOperations = {
     ),
     setMachineSharedWithTeam: mutation<ConvexApi['machines']['setMachineSharedWithTeam']>(
       'machines:setMachineSharedWithTeam'
+    ),
+    listCloudMachineGitLabProjects: query<ConvexApi['machines']['listCloudMachineGitLabProjects']>(
+      'machines:listCloudMachineGitLabProjects',
+      listDecoder('convex.machines.listCloudMachineGitLabProjects', CloudMachineGitLabProjectSchema)
+    ),
+    setCloudMachineGitLabProjectEnabled: mutation<
+      ConvexApi['machines']['setCloudMachineGitLabProjectEnabled']
+    >('machines:setCloudMachineGitLabProjectEnabled'),
+    removeCloudMachineGitLabInstanceProjects: mutation<
+      ConvexApi['machines']['removeCloudMachineGitLabInstanceProjects']
+    >('machines:removeCloudMachineGitLabInstanceProjects'),
+    mintGitHostControlToken: action<ConvexApi['machines']['mintGitHostControlToken']>(
+      'machines:mintGitHostControlToken'
     ),
   },
   cloudMachines: {

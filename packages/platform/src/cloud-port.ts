@@ -177,6 +177,7 @@ export interface MachineAccessRequest {
   requesterUserId: string;
   machineId?: MachineId;
   localProjectId?: string;
+  gitlabRepoKey?: string;
 }
 
 export interface MachineAccessRegistration {
@@ -236,6 +237,13 @@ export interface CloudAccessPort {
     localProjectId?: string;
     requestToken: string;
   }) => Promise<{ expiresAt: number } | null>;
+  verifyGitHostControl?: (request: {
+    workspaceId: string;
+    machineId: string;
+    scope: 'manage' | 'repo';
+    repoKey?: string;
+    requestToken: string;
+  }) => Promise<boolean>;
   /**
    * Emits the current workspace set immediately and on every change.
    */

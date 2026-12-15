@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
 import { atomWithStorage } from 'jotai/utils';
+import { PlatformContext } from '@lody/platform/react';
 import {
   machineSupportsGitHostControl,
   GitLabRepoRefSchema,
@@ -12,7 +13,11 @@ import {
   type MachineViewMeta,
 } from '@lody/shared';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import { cloudOperations } from '@/lib/cloud-api-operations';
+import { toast } from '@/lib/toast';
 
 const REPOS_CACHE_TTL_MS = 60_000;
 const BRANCHES_CACHE_TTL_MS = 30_000;
@@ -212,14 +217,68 @@ const projectsAtom = atomWithStorage<Record<string, Project[]>>(
 export function useGitLabProjects() {
   const workspace = useAtomValue(currentWorkspaceIdAtom);
   const user = useAtomValue(userAtom);
+  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const rawMachines = useAtomValue(getMachineMetaMapAtom);
+  const platform = useContext(PlatformContext);
+  const cloudApi = platform?.capabilities.has('remoteMachines') ? platform.cloudApi : null;
+  const queryCloudProjects = Boolean(cloudApi && workspace && runtime?.contentMode !== 'e2ee');
+  const cloudRows = cloudApi?.useQuery(
+    cloudOperations.machines.listCloudMachineGitLabProjects,
+    queryCloudProjects && workspace ? { workspaceId: workspace } : 'skip'
+  );
+  const setCloudProjectEnabled = cloudApi?.useMutation(
+    cloudOperations.machines.setCloudMachineGitLabProjectEnabled
+  );
+  const removeCloudInstanceProjects = cloudApi?.useMutation(
+    cloudOperations.machines.removeCloudMachineGitLabInstanceProjects
+  );
   const [stored, setStored] = useAtom(projectsAtom);
   const scope = useCallback(
     (machineId: MachineId) => JSON.stringify([user?.id, workspace, machineId]),
     [user?.id, workspace]
   );
+  const isCloudMachine = useCallback(
+    (machineId: MachineId): boolean => {
+      if (cloudMachinesById.has(machineId)) return true;
+      const meta = rawMachines.get(machineId);
+      if (meta?.hostType === 'cloud') return true;
+      return Boolean(workspace && meta?.ownerUserId === `svc_ws_${workspace}`);
+    },
+    [cloudMachinesById, rawMachines, workspace]
+  );
+  const isTeammatePersonalMachine = useCallback(
+    (machineId: MachineId): boolean => {
+      if (isCloudMachine(machineId)) return false;
+      const ownerUserId = rawMachines.get(machineId)?.ownerUserId;
+      return Boolean(ownerUserId && user?.id && ownerUserId !== user.id);
+    },
+    [isCloudMachine, rawMachines, user?.id]
+  );
   const forMachine = useCallback(
     (machineId: MachineId | null | undefined): GitHostRepositorySummary[] => {
       if (!machineId) return [];
+      if (isCloudMachine(machineId)) {
+        return (cloudRows ?? [])
+          .filter((row) => row.machineId === machineId)
+          .flatMap((row) => {
+            const parsed = GitLabRepoRefSchema.safeParse({
+              provider: 'gitlab',
+              baseUrl: row.baseUrl,
+              repoPath: row.repoPath,
+            });
+            if (!parsed.success) return [];
+            return [
+              {
+                instanceId: row.instanceId,
+                remoteRepo: parsed.data,
+                name: parsed.data.repoPath,
+                defaultBranch: row.defaultBranch ?? null,
+              },
+            ];
+          });
+      }
+      if (isTeammatePersonalMachine(machineId)) return [];
       const projects = stored?.[scope(machineId)];
       if (!Array.isArray(projects)) return [];
       return projects.flatMap((project) => {
@@ -235,13 +294,36 @@ export function useGitLabProjects() {
         ];
       });
     },
-    [scope, stored]
+    [cloudRows, isCloudMachine, isTeammatePersonalMachine, scope, stored]
   );
   const update = useCallback(
     (
       machineId: MachineId,
       change: { project: Project; enabled: boolean } | { removeInstance: string }
     ) => {
+      if (isCloudMachine(machineId)) {
+        if (!workspace) return;
+        const run =
+          'removeInstance' in change
+            ? removeCloudInstanceProjects?.({
+                workspaceId: workspace,
+                machineId,
+                instanceId: change.removeInstance,
+              })
+            : setCloudProjectEnabled?.({
+                workspaceId: workspace,
+                machineId,
+                instanceId: change.project.instanceId,
+                baseUrl: change.project.remoteRepo.baseUrl,
+                repoPath: change.project.remoteRepo.repoPath,
+                defaultBranch: change.project.defaultBranch,
+                enabled: change.enabled,
+              });
+        void run?.catch((err: unknown) => {
+          toast.error(err instanceof Error ? err.message : 'Failed to update GitLab project.');
+        });
+        return;
+      }
       const key = scope(machineId);
       setStored((previous) => {
         const items = previous?.[key];
@@ -259,7 +341,14 @@ export function useGitLabProjects() {
         return { ...previous, [key]: next };
       });
     },
-    [scope, setStored]
+    [
+      isCloudMachine,
+      removeCloudInstanceProjects,
+      scope,
+      setCloudProjectEnabled,
+      setStored,
+      workspace,
+    ]
   );
   return { forMachine, update };
 }

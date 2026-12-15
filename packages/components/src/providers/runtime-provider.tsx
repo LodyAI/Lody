@@ -103,7 +103,8 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { isWebAssemblyCryptoAvailable } from '@lody/e2ee-core/protocol';
 import { personalHostFailureCode } from '@/lib/e2ee-control-failure';
 import { E2eeWebAssemblyUnavailableError } from './cloud-e2ee-workspaces';
-import { usePlatform } from '@lody/platform/react';
+import { useCloudAction, usePlatform } from '@lody/platform/react';
+import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { subscribeLocalAuthStateCleared } from '@/lib/auth';
 import { workspaceContentModeAtom } from '@/atoms/workspace-content-mode';
@@ -241,6 +242,11 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
   const router = useRouter({ warn: false });
   const startup = router?.options?.context?.startupAssets;
   const platform = usePlatform();
+  const mintGitHostControlTokenAction = useCloudAction(
+    cloudOperations.machines.mintGitHostControlToken
+  );
+  const mintGitHostControlTokenRef = useRef(mintGitHostControlTokenAction);
+  mintGitHostControlTokenRef.current = mintGitHostControlTokenAction;
   const [keyUpdateWorkspace, setKeyUpdateWorkspace] = useState<string | null>(null);
   const [keyReceptionWait, setKeyReceptionWait] = useState<RuntimeKeyReceptionWait | null>(null);
   // Non-terminal: the workspace stays open and unclassified while the host is re-asked.
@@ -1554,6 +1560,16 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
         markTodayWindowBoot('runtime-module');
         workspaceRuntime = await createWorkspaceRuntime({
           content: encryptedAccess?.content ?? { mode: 'plaintext' },
+          ...(!isLocalPlatform && !encryptedAccess
+            ? {
+                mintGitHostControlToken: (args: {
+                  workspaceId: string;
+                  machineId: string;
+                  scope: 'manage' | 'repo';
+                  repoKey?: string;
+                }) => mintGitHostControlTokenRef.current(args),
+              }
+            : {}),
           ...(!isLocalPlatform && !encryptedAccess && !storedDescriptor
             ? { waitForContentAdmission }
             : {}),

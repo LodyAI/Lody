@@ -4284,9 +4284,16 @@ function WorkspaceChatLanding({
   );
   const gitlabMachineMeta = scopedMachineId ? (machines.get(scopedMachineId) ?? null) : null;
   const scopedMachineOnlineStatus = useMachineOnlineStatus(scopedMachineId);
-  const gitlabSupported =
-    machineSupportsGitHostControl(gitlabMachineMeta, 2) && scopedMachineOnlineStatus !== 'offline';
   const gitlabProjects = useSelectedGitLabProjects(scopedMachineId);
+  const isCloudGitLabMachine = Boolean(
+    scopedMachineId &&
+    (gitlabMachineMeta?.hostType === 'cloud' ||
+      (workspaceId && gitlabMachineMeta?.ownerUserId === `svc_ws_${workspaceId}`))
+  );
+  const gitlabSupported =
+    (machineSupportsGitHostControl(gitlabMachineMeta, 2) &&
+      scopedMachineOnlineStatus !== 'offline') ||
+    (isCloudGitLabMachine && gitlabProjects.length > 0);
   const addGitLabProject = () =>
     openSettings('github', { machineId: scopedMachineId ?? undefined, projectKey: 'gitlab:' });
   useEffect(() => {
@@ -4313,7 +4320,7 @@ function WorkspaceChatLanding({
     machineId: activeGitLabRepo?.machineId ?? null,
     remoteRepo: activeGitLabRepo?.remoteRepo ?? null,
     query: gitlabBranchQuery,
-    enabled: Boolean(activeGitLabRepo),
+    enabled: Boolean(activeGitLabRepo && scopedMachineOnlineStatus !== 'offline'),
   });
   const desktopGitLabRestoredWorkspaceRef = useRef<string | null>(null);
   useEffect(() => {
@@ -4462,7 +4469,6 @@ function WorkspaceChatLanding({
         disableClientFilter={contextType === 'local' && Boolean(activeBranchQuery)}
         onReachEnd={onBranchListEnd}
         footer={branchListFooter}
-
         disabled={isBranchDisabled}
       />
     </span>

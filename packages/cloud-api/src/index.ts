@@ -1214,6 +1214,7 @@ export type CloudApi = {
     canUseMachineFromCliToken: Query<
       {
         localProjectId?: string;
+        gitlabRepoKey?: string;
         workspaceId: string;
         machineId: string;
         cliToken: string;
@@ -1228,6 +1229,53 @@ export type CloudApi = {
             | 'not_visible'
             | 'project_not_shared';
         }
+    >;
+    listCloudMachineGitLabProjects: Query<
+      { workspaceId: string },
+      Array<{
+        machineId: string;
+        instanceId: string;
+        baseUrl: string;
+        repoPath: string;
+        defaultBranch: string | null;
+        updatedAt: number;
+      }>
+    >;
+    setCloudMachineGitLabProjectEnabled: Mutation<
+      {
+        workspaceId: string;
+        machineId: string;
+        instanceId: string;
+        baseUrl: string;
+        repoPath: string;
+        defaultBranch?: string | null;
+        enabled: boolean;
+      },
+      { success: true; enabled: boolean }
+    >;
+    removeCloudMachineGitLabInstanceProjects: Mutation<
+      { workspaceId: string; machineId: string; instanceId: string },
+      { success: true; removedCount: number }
+    >;
+    mintGitHostControlToken: Action<
+      {
+        workspaceId: string;
+        machineId: string;
+        scope: 'manage' | 'repo';
+        repoKey?: string;
+      },
+      { ok: true; requestToken: string; expiresAt: number } | { ok: false; error: string }
+    >;
+    verifyGitHostControlToken: Action<
+      {
+        cliToken: string;
+        workspaceId: string;
+        machineId: string;
+        scope: 'manage' | 'repo';
+        repoKey?: string;
+        requestToken: string;
+      },
+      { allowed: boolean; reason?: string }
     >;
     /** Both the token user and `requesterUserId` must be able to use the target. */
     canDelegateMachineUseFromCliToken: Query<

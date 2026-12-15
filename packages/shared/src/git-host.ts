@@ -636,42 +636,52 @@ const GitHostMrActionResultSchema = z
   .strict();
 export type GitHostMrActionResult = z.infer<typeof GitHostMrActionResultSchema>;
 
+const authTokenField = {
+  authToken: z.string().min(1).max(4096).optional(),
+};
+
 export const MachineGitHostControlOperationSchema = z.union([
   z
     .object({
       action: z.literal('list'),
       probe: z.boolean().optional(),
       forceRefresh: z.boolean().optional(),
+      ...authTokenField,
     })
     .strict(),
   z
     .object({
       action: z.literal('discover'),
       probe: z.boolean().optional(),
+      ...authTokenField,
     })
     .strict(),
   z
     .object({
       action: z.literal('upsert'),
       input: GitHostUpsertInputSchema,
+      ...authTokenField,
     })
     .strict(),
   z
     .object({
       action: z.literal('remove'),
       instanceId: z.string().trim().min(1).max(256),
+      ...authTokenField,
     })
     .strict(),
   z
     .object({
       action: z.literal('test'),
       instanceId: z.string().trim().min(1).max(256),
+      ...authTokenField,
     })
     .strict(),
   z
     .object({
       action: z.literal('test'),
       input: GitHostUpsertInputSchema,
+      ...authTokenField,
     })
     .strict(),
   z
@@ -681,6 +691,7 @@ export const MachineGitHostControlOperationSchema = z.union([
       query: z.string().trim().max(256).optional(),
       page: z.number().int().positive().max(100).optional(),
       perPage: z.number().int().positive().max(100).optional(),
+      ...authTokenField,
     })
     .strict(),
   z
@@ -690,6 +701,7 @@ export const MachineGitHostControlOperationSchema = z.union([
       query: z.string().trim().max(256).optional(),
       page: z.number().int().positive().max(100).optional(),
       perPage: z.number().int().positive().max(100).optional(),
+      ...authTokenField,
     })
     .strict(),
   z
@@ -697,6 +709,7 @@ export const MachineGitHostControlOperationSchema = z.union([
       action: z.literal('mr-get-details'),
       remoteRepo: GitLabRepoRefSchema,
       mrNumber: z.number().int().positive(),
+      ...authTokenField,
     })
     .strict(),
   z
@@ -705,6 +718,7 @@ export const MachineGitHostControlOperationSchema = z.union([
       remoteRepo: GitLabRepoRefSchema,
       mrNumber: z.number().int().positive(),
       selection: GitHostMrCommitSelectionSchema.optional(),
+      ...authTokenField,
     })
     .strict(),
   z
@@ -716,6 +730,7 @@ export const MachineGitHostControlOperationSchema = z.union([
       baseSha: z.string().trim().min(1).max(128),
       headSha: z.string().trim().min(1).max(128),
       status: z.enum(['added', 'modified', 'removed', 'renamed', 'copied', 'changed']),
+      ...authTokenField,
     })
     .strict(),
   z
@@ -724,10 +739,20 @@ export const MachineGitHostControlOperationSchema = z.union([
       remoteRepo: GitLabRepoRefSchema,
       mrNumber: z.number().int().positive(),
       mrAction: GitHostMrActionInputSchema,
+      ...authTokenField,
     })
     .strict(),
 ]);
 export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostControlOperationSchema>;
+
+export function classifyGitHostControlScope(
+  operation: MachineGitHostControlOperation
+): { scope: 'manage' } | { scope: 'repo'; repoKey: string } {
+  if ('remoteRepo' in operation) {
+    return { scope: 'repo', repoKey: remoteRepoKey(operation.remoteRepo) };
+  }
+  return { scope: 'manage' };
+}
 
 export function requiredGitHostControlVersion(
   action: MachineGitHostControlOperation['action']

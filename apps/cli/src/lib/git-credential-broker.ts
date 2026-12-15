@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, writeFileSync, unlinkSync } from 'fs';
 import path from 'path';
 import { Logger, getLogger } from '@/utils/logger';
 import { GitHubTokenFetchError } from '@/lib/github-token-manager';
+import type { GitLabRepoRef } from '@lody/shared';
 import type { CloudGithubTokenManager } from '@lody/platform';
 import { ensureLodyDataDir, getLodyDataDir } from '@lody/shared/node/installation-profile';
 
@@ -38,6 +39,7 @@ export const LODY_GIT_CRED_CONTEXT_FILE_ENV = 'LODY_GIT_CRED_CONTEXT_FILE';
 
 export type GitCredentialBrokerSessionContext = {
   nativeRepositories?: readonly string[];
+  gitlabRepo?: GitLabRepoRef;
   sessionId: string;
   requesterUserId: string;
   machineId: string;
@@ -70,9 +72,29 @@ export type GitCredentialBrokerEnv = {
 
 const SLOW_TOKEN_LOG_THRESHOLD_MS = 2_000;
 
+const matchesGitLabCredentialRequest = (
+  expected: GitLabRepoRef,
+  request: { protocol: string; host: string; path: string }
+): boolean => {
+  try {
+    const target = new URL(`${expected.baseUrl.replace(/\/+$/g, '')}/${expected.repoPath}`);
+    const cleanPath = request.path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    const actual = new URL(`${request.protocol}://${request.host}/${cleanPath}`);
+    return (
+      actual.protocol === target.protocol &&
+      actual.host.toLowerCase() === target.host.toLowerCase() &&
+      actual.pathname.replace(/\/+$/g, '').toLowerCase() ===
+        target.pathname.replace(/\/+$/g, '').toLowerCase()
+    );
+  } catch {
+    return false;
+  }
+};
+
 export const createGitCredentialBrokerHandler = (options: {
   authToken: string;
-  tokenManager: CloudGithubTokenManager;
+  tokenManager?: CloudGithubTokenManager;
+  resolveGitLabCredential?: (repo: GitLabRepoRef) => Promise<{ token: string } | null>;
   logger: Logger;
   resolveContext?: (contextToken: string) => GitCredentialBrokerSessionContext | null;
   ownerUserId?: string;
@@ -92,6 +114,7 @@ export const createGitCredentialBrokerHandler = (options: {
         (req.method !== 'POST' ||
           ![
             '/git-credential',
+            '/gitlab-credential',
             '/github-token',
             '/git-credential/reject',
             '/github-token/reject',
@@ -144,6 +167,61 @@ export const createGitCredentialBrokerHandler = (options: {
               ? { linked: true, sessionId: result.sessionId, url: result.url }
               : { linked: false, reason: result.reason }
           )
+        );
+        return;
+      }
+      if (req.url === '/gitlab-credential') {
+        const contextToken = obj && typeof obj.contextToken === 'string' ? obj.contextToken : null;
+        const context = contextToken ? (options.resolveContext?.(contextToken) ?? null) : null;
+        if (!context?.gitlabRepo) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'invalid_context',
+              message: 'Invalid or expired GitLab credential context.',
+            })
+          );
+          return;
+        }
+        const protocol = obj && typeof obj.protocol === 'string' ? obj.protocol : '';
+        const host = obj && typeof obj.host === 'string' ? obj.host : '';
+        const repoPath = obj && typeof obj.path === 'string' ? obj.path : '';
+        if (
+          !protocol ||
+          !host ||
+          !matchesGitLabCredentialRequest(context.gitlabRepo, { protocol, host, path: repoPath })
+        ) {
+          res.writeHead(403, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'repo_not_allowed',
+              message: 'Requested repository does not match this session.',
+            })
+          );
+          return;
+        }
+        const resolved = await options.resolveGitLabCredential?.(context.gitlabRepo);
+        if (!resolved?.token) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: 'no_token',
+              message: 'No GitLab credential available for this repository.',
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ username: 'oauth2', password: resolved.token }));
+        return;
+      }
+      if (!options.tokenManager) {
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'github_unavailable',
+            message: 'GitHub token manager is not configured.',
+          })
         );
         return;
       }
@@ -362,7 +440,10 @@ const removeBrokerStateFile = (workspaceId?: string): void => {
 
 export class GitCredentialBroker {
   private readonly logger: Logger;
-  private readonly tokenManager: CloudGithubTokenManager;
+  private readonly tokenManager: CloudGithubTokenManager | undefined;
+  private readonly resolveGitLabCredential:
+    | ((repo: GitLabRepoRef) => Promise<{ token: string } | null>)
+    | undefined;
   private readonly workspaceId: string | undefined;
   private readonly ownerUserId: string | undefined;
   private readonly contexts = new Map<string, GitCredentialBrokerSessionContext>();
@@ -373,7 +454,8 @@ export class GitCredentialBroker {
   private env: GitCredentialBrokerEnv | null = null;
 
   constructor(options: {
-    tokenManager: CloudGithubTokenManager;
+    tokenManager?: CloudGithubTokenManager;
+    resolveGitLabCredential?: (repo: GitLabRepoRef) => Promise<{ token: string } | null>;
     workspaceId?: string;
     ownerUserId?: string;
     logger?: Logger;
@@ -382,6 +464,7 @@ export class GitCredentialBroker {
     this.reportPullRequest = options.reportPullRequest;
     this.logger = options.logger ?? getLogger('git-cred-broker');
     this.tokenManager = options.tokenManager;
+    this.resolveGitLabCredential = options.resolveGitLabCredential;
     this.workspaceId = options.workspaceId;
     this.ownerUserId = options.ownerUserId;
   }
@@ -404,6 +487,7 @@ export class GitCredentialBroker {
     return createGitCredentialBrokerHandler({
       authToken,
       tokenManager: this.tokenManager,
+      resolveGitLabCredential: this.resolveGitLabCredential,
       logger: this.logger,
       resolveContext: this.resolveContext,
       ownerUserId: this.ownerUserId,

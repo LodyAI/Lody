@@ -1570,16 +1570,68 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
           effectiveGitLabProject.remoteRepo
         );
         config.gitlabTransport = transport;
-        const overlay = appendGitConfigEnvOverlay(
-          { ...process.env, ...config.env },
-          transport.configEntries
+        if (!config.sessionId) {
+          throw new Error('SessionId is required for GitLab credentials');
+        }
+        const credentialOwner = await this.resolveGitHubOwner(
+          config.sessionId,
+          config.resume ? undefined : config.requesterUserId
         );
-        config.env = {
-          ...config.env,
-          ...overlay,
-          GIT_TERMINAL_PROMPT: '0',
-        };
-        return nativeSessionCredentials;
+        const brokerEnv = await this.ensureGitCredentialBrokerEnv(true);
+        const broker = this.gitCredentialBroker;
+        if (!brokerEnv || !broker) {
+          throw new Error('Git credential broker is required for GitLab sessions');
+        }
+        const credentials = acquireSessionCredentialsLegacy(broker, {
+          sessionId: config.sessionId,
+          requesterUserId: credentialOwner,
+          machineId: this.machineId,
+          gitlabRepo: effectiveGitLabProject.remoteRepo,
+        });
+        if (credentials.mode !== 'managed') throw new Error('Managed credentials are required');
+        try {
+          const brokerStateFilePath = credentials.lease.stateFilePath;
+          if (!brokerStateFilePath)
+            throw new Error('Workspace-scoped credential broker is required');
+          const sessionEnv: Record<string, string> = { ...config.env };
+          sessionEnv[LODY_GIT_CRED_CONTEXT_TOKEN_ENV] = credentials.lease.contextToken;
+          if (credentials.lease.contextFilePath) {
+            sessionEnv[LODY_GIT_CRED_CONTEXT_FILE_ENV] = credentials.lease.contextFilePath;
+          }
+          if (!credentials.lease.allowLocalAuth) {
+            applyNonOwnerShellEnv(sessionEnv, brokerStateFilePath, this.logger);
+          }
+          const helperPath = path.join(
+            getGhShimHostBinDir(brokerStateFilePath),
+            'git-credential-lody.cjs'
+          );
+          ensureCredentialHelperAtPath(helperPath);
+          const helperValue = buildCredentialHelperValueForPath(helperPath);
+          const overlay = appendGitConfigEnvOverlay({ ...process.env, ...sessionEnv }, [
+            ...transport.tlsConfigEntries,
+            [`credential.${transport.baseUrl}.helper`, ''],
+            [`credential.${transport.baseUrl}.helper`, helperValue],
+            [`credential.${transport.baseUrl}.useHttpPath`, 'true'],
+          ]);
+          config.env = {
+            ...sessionEnv,
+            ...overlay,
+            LODY_GIT_CRED_BROKER_URL: brokerEnv.url,
+            LODY_GIT_CRED_BROKER_TOKEN: brokerEnv.token,
+            [LODY_GIT_CRED_BROKER_STATE_FILE_ENV]: brokerStateFilePath,
+            LODY_GITLAB_CRED_BASE_URL: transport.baseUrl,
+            GIT_TERMINAL_PROMPT: '0',
+          };
+          return credentials;
+        } catch (error) {
+          await credentials.release().catch((releaseError: unknown) => {
+            recordIncompleteStartCleanup(error);
+            this.logger.error(
+              `[${config.sessionId}] Failed to release GitLab credentials after preparation failure: ${formatErrorWithCauses(releaseError)}`
+            );
+          });
+          throw error;
+        }
       }
     }
 
@@ -1793,13 +1845,13 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
     return this.githubTokenManager;
   }
 
-  private async ensureGitCredentialBrokerEnv(): Promise<{
+  private async ensureGitCredentialBrokerEnv(allowWithoutGitHubTokenManager = false): Promise<{
     url: string;
     port: number;
     token: string;
   } | null> {
     const tokenManager = this.getGitHubTokenManager();
-    if (!tokenManager) {
+    if (!tokenManager && !allowWithoutGitHubTokenManager) {
       return null;
     }
     if (!this.gitCredentialBroker) {
@@ -1808,7 +1860,8 @@ export class SessionManager extends EventEmitter<SessionManagerEvents> {
         machineId: this.machineId,
       });
       this.gitCredentialBroker = new GitCredentialBroker({
-        tokenManager,
+        ...(tokenManager ? { tokenManager } : {}),
+        resolveGitLabCredential: (repo) => getDefaultGitHostService().resolveGitLabRawToken(repo),
         workspaceId: this.workspaceId,
         logger: this.logger,
         ownerUserId: this.cloudPort.identity.userId ?? undefined,

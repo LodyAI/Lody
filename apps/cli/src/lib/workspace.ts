@@ -229,11 +229,8 @@ export async function canUseMachineForCliToken(input: {
   workspaceId: string;
   machineId: string;
   requesterUserId: string;
-  // Optional: when set, the backend additionally verifies that this local
-  // project is shared with the team (only relevant for non-owner requesters
-  // on shared machines). Older Convex deploys reject the field — we retry
-  // without it so CLI and backend can roll out in either order.
   localProjectId?: string;
+  gitlabRepoKey?: string;
 }): Promise<MachineAccessCheckResult> {
   const client = createAuthConvexClient();
   const baseArgs = {
@@ -246,11 +243,13 @@ export async function canUseMachineForCliToken(input: {
     const raw = await client.query(api.machines.canUseMachineFromCliToken, {
       ...baseArgs,
       ...(input.localProjectId !== undefined ? { localProjectId: input.localProjectId } : {}),
+      ...(input.gitlabRepoKey !== undefined ? { gitlabRepoKey: input.gitlabRepoKey } : {}),
     });
     return MachineAccessCheckResultSchema.parse(raw);
   } catch (error) {
     if (
       input.localProjectId !== undefined &&
+      input.gitlabRepoKey === undefined &&
       error instanceof Error &&
       LEGACY_LOCAL_PROJECT_ID_VALIDATOR_ERROR.test(error.message)
     ) {
@@ -259,6 +258,26 @@ export async function canUseMachineForCliToken(input: {
     }
     throw error;
   }
+}
+
+export async function verifyGitHostControlTokenForCli(input: {
+  token: string;
+  workspaceId: string;
+  machineId: string;
+  scope: 'manage' | 'repo';
+  repoKey?: string;
+  requestToken: string;
+}): Promise<boolean> {
+  const client = createAuthConvexClient();
+  const result = await client.action(api.machines.verifyGitHostControlToken, {
+    cliToken: input.token,
+    workspaceId: input.workspaceId,
+    machineId: input.machineId,
+    scope: input.scope,
+    ...(input.repoKey ? { repoKey: input.repoKey } : {}),
+    requestToken: input.requestToken,
+  });
+  return result?.allowed === true;
 }
 
 // Convex's reply when a deploy predates a public function, so a newer CLI can

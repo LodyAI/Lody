@@ -373,6 +373,14 @@ type RuntimeDeps = {
   e2eeLocalIdentity?: E2eeLocalDataIdentity;
   /** Cancels an initialization retired by the provider before publication. */
   signal?: AbortSignal;
+  mintGitHostControlToken?: (args: {
+    workspaceId: string;
+    machineId: string;
+    scope: 'manage' | 'repo';
+    repoKey?: string;
+  }) => Promise<
+    { ok: true; requestToken: string; expiresAt: number } | { ok: false; error: string }
+  >;
   accountId?: string | null;
   /**
    * Used for caching the (slug, id) mapping in localStorage.
@@ -2701,6 +2709,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   } = createWorkspaceMachineRpcFacade({
     waitForContentAdmission,
     getSessionToken: () => authToken,
+    ...(deps.mintGitHostControlToken
+      ? { mintGitHostControlToken: deps.mintGitHostControlToken }
+      : {}),
     ...(protectedContent
       ? { isLocalControlMachine: (machineId: MachineId) => machineId === sendLocalMachineId }
       : {}),

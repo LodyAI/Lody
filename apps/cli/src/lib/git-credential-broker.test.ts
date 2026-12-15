@@ -436,3 +436,75 @@ describe('pull request report endpoint', () => {
     });
   });
 });
+
+describe('GitLab broker credential endpoint', () => {
+  it('issues the GitLab PAT only for the session-bound repository and rejects other repos or revoked contexts', async () => {
+    const activeContexts: Record<string, GitCredentialBrokerSessionContext> = {
+      ctx1: {
+        sessionId: 's-1',
+        requesterUserId: 'member-1',
+        machineId: 'cloud-1',
+        gitlabRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'team/sub/app',
+        },
+      },
+    };
+    const h = createGitCredentialBrokerHandler({
+      authToken: 'bearer',
+      logger: { debug: vi.fn() } as unknown as Logger,
+      resolveContext: (token) => activeContexts[token] ?? null,
+      resolveGitLabCredential: async () => ({ token: 'glpat-secret-123' }),
+    });
+
+    const post = async (body: Record<string, unknown>) => {
+      const res = makeRes();
+      h(makeReq({ url: '/gitlab-credential', auth: 'Bearer bearer', body }), res);
+      await res.finished;
+      return {
+        status: res.statusCode as number,
+        body: JSON.parse(res.body) as Record<string, unknown>,
+      };
+    };
+
+    expect(
+      await post({
+        contextToken: 'ctx1',
+        protocol: 'https',
+        host: 'git.corp.internal',
+        path: 'gitlab/team/sub/app.git',
+      })
+    ).toEqual({
+      status: 200,
+      body: { username: 'oauth2', password: 'glpat-secret-123' },
+    });
+
+    // Different repository on the same GitLab instance is denied.
+    expect(
+      await post({
+        contextToken: 'ctx1',
+        protocol: 'https',
+        host: 'git.corp.internal',
+        path: 'gitlab/team/other-private-repo.git',
+      })
+    ).toMatchObject({
+      status: 403,
+      body: { error: 'repo_not_allowed' },
+    });
+
+    // Revoked session context cannot mint credentials.
+    delete activeContexts.ctx1;
+    expect(
+      await post({
+        contextToken: 'ctx1',
+        protocol: 'https',
+        host: 'git.corp.internal',
+        path: 'gitlab/team/sub/app.git',
+      })
+    ).toMatchObject({
+      status: 403,
+      body: { error: 'invalid_context' },
+    });
+  });
+});

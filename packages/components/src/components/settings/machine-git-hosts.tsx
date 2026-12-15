@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { useAtomValue } from 'jotai';
+import { PlatformContext } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import {
@@ -28,7 +37,14 @@ import { Button } from '@lody/ui/button';
 import { Checkbox } from '@lody/ui/checkbox';
 import { Popover } from '@lody/ui/popover';
 import { Switch } from '@lody/ui/switch';
-import { settingsSelectedMachineIdAtom, settingsSelectedProjectKeyAtom } from '@/atoms';
+import {
+  currentWorkspaceIdAtom,
+  settingsSelectedMachineIdAtom,
+  settingsSelectedProjectKeyAtom,
+  userAtom,
+} from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { cloudOperations } from '@/lib/cloud-api-operations';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
 import { Spinner } from '@lody/ui/spinner';
@@ -1057,9 +1073,11 @@ function GitHostEditorDialog({
 function GitLabProjects({
   machine,
   host,
+  isCloudMachine,
 }: {
   machine: MachineViewMeta;
   host: MachineGitHostSummary;
+  isCloudMachine?: boolean;
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
@@ -1115,10 +1133,15 @@ function GitLabProjects({
       ) : (
         <>
           <p {...stylex.props(styles.bandNote)}>
-            {t(
-              'settings.gitHosts.projectHint',
-              'Turn on projects to select them in new chats on this device.'
-            )}
+            {isCloudMachine
+              ? t(
+                  'settings.gitHosts.cloudProjectHint',
+                  'Turn on projects to make them available to workspace members on this cloud machine.'
+                )
+              : t(
+                  'settings.gitHosts.projectHint',
+                  'Turn on projects to select them in new chats on this device.'
+                )}
           </p>
           <div {...stylex.props(styles.bandNote)}>
             <Input
@@ -1405,11 +1428,59 @@ function GitLabInstancePill({
   );
 }
 
-function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
+function CloudMachineGitLabReadOnlySection({ machine }: { machine: MachineViewMeta }) {
+  const { t } = useTranslation();
+  const selected = useSelectedGitLabProjects(machine.id);
+  return (
+    <section {...stylex.props(settingsRecordsCard)}>
+      <div {...stylex.props(styles.band)}>
+        <GitLabIcon aria-hidden {...stylex.props(styles.bandIcon)} />
+        <h3 {...stylex.props(styles.bandTitle)}>
+          {t('settings.gitHosts.projects', 'GitLab projects')}
+        </h3>
+      </div>
+      <p {...stylex.props(styles.bandNote)}>
+        {t(
+          'settings.gitHosts.cloudAdminOnlyHint',
+          'Only workspace owners and admins can configure GitLab instances and repositories on cloud machines.'
+        )}
+      </p>
+      {selected.length === 0 ? (
+        <p {...stylex.props(styles.bandNote)}>
+          {t('settings.gitHosts.noProjects', 'No projects found.')}
+        </p>
+      ) : (
+        selected.map((repo) => (
+          <div key={remoteRepoKey(repo.remoteRepo)} {...stylex.props(styles.row, styles.line)}>
+            <span {...stylex.props(styles.rowMain)}>{repo.remoteRepo.repoPath}</span>
+            <span {...stylex.props(styles.rowMeta)}>
+              {repo.remoteRepo.baseUrl.replace(/^https?:\/\//, '')}
+            </span>
+          </div>
+        ))
+      )}
+    </section>
+  );
+}
+
+function MachineGitHostsSection({
+  machine,
+  isCloudMachine,
+}: {
+  machine: MachineViewMeta;
+  isCloudMachine: boolean;
+}) {
   const { t } = useTranslation();
   const online = useMachineOnlineStatus(machine.id) === 'online';
   const supported = machineSupportsGitHostControl(machine);
   const [editorInitial, setEditorInitial] = useState<EditorDraft | null>(null);
+  const [waking, setWaking] = useState(false);
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const platform = useContext(PlatformContext);
+  const ensureAwakeAction =
+    platform?.capabilities.has('cloudAccount') && platform.cloudApi
+      ? platform.cloudApi.useAction(cloudOperations.cloudMachines.ensureAwake)
+      : null;
 
   const target = useAtomValue(settingsSelectedProjectKeyAtom);
   const [projectInstance, setProjectInstance] = useState<string | null>(() =>
@@ -1419,6 +1490,18 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
   const connected = state.instances.filter((row) => instanceStatus(row) === 'connected');
   const activeHost = (connected.find((row) => row.id === projectInstance) ?? connected[0])?.host;
   const refreshing = state.loading || state.discovering;
+
+  const wakeCloudMachine = async () => {
+    if (!workspaceId || !ensureAwakeAction) return;
+    setWaking(true);
+    try {
+      await ensureAwakeAction({ workspaceId, lodyMachineId: machine.id });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Failed to wake cloud machine.');
+    } finally {
+      setWaking(false);
+    }
+  };
 
   return (
     <div {...stylex.props(styles.stack)}>
@@ -1475,12 +1558,26 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
             )}
           </p>
         ) : !online ? (
-          <p {...stylex.props(styles.bandNote)}>
-            {t(
-              'settings.gitHosts.offlineHint',
-              'Bring this machine online to inspect or configure its Git host instances.'
-            )}
-          </p>
+          <div {...stylex.props(styles.bandNote, styles.line)}>
+            <span>
+              {t(
+                'settings.gitHosts.offlineHint',
+                'Bring this machine online to inspect or configure its Git host instances.'
+              )}
+            </span>
+            {isCloudMachine && ensureAwakeAction ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="mini"
+                disabled={waking}
+                onClick={() => void wakeCloudMachine()}
+              >
+                {waking ? <Spinner size="small" /> : null}
+                {t('cloudMachines.wake', 'Wake machine')}
+              </Button>
+            ) : null}
+          </div>
         ) : state.loadError ? (
           <p {...stylex.props(styles.bandNote, styles.rowError)}>{state.loadError}</p>
         ) : refreshing && state.instances.length === 0 ? (
@@ -1509,7 +1606,12 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
       </section>
 
       {online && supported && activeHost && !state.loadError ? (
-        <GitLabProjects key={activeHost.id} machine={machine} host={activeHost} />
+        <GitLabProjects
+          key={activeHost.id}
+          machine={machine}
+          host={activeHost}
+          isCloudMachine={isCloudMachine}
+        />
       ) : null}
       {editorInitial ? (
         <GitHostEditorDialog
@@ -1526,23 +1628,58 @@ function MachineGitHostsSection({ machine }: { machine: MachineViewMeta }) {
 export function GitLabIntegrationPanel() {
   const { t } = useTranslation();
   const localMachineId = useAtomValue(localMachineIdAtom);
+  const currentUserId = useAtomValue(userAtom)?.id ?? null;
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const platform = useContext(PlatformContext);
   const visibleMachineIndex = useVisibleMachineMetas();
   const onlineMachineIds = useOnlineMachineIds();
+
+  const workspacesState = useSyncExternalStore(
+    useCallback(
+      (onStoreChange) => (platform ? platform.workspaces.state.subscribe(onStoreChange) : () => {}),
+      [platform]
+    ),
+    () => platform?.workspaces.state.get() ?? null,
+    () => platform?.workspaces.state.get() ?? null
+  );
+  const isWorkspaceAdmin = useMemo(() => {
+    if (workspacesState?.status !== 'ready' || !workspaceId) return false;
+    const role = workspacesState.workspaces
+      .find((ws) => ws.id === workspaceId)
+      ?.role?.trim()
+      .toLowerCase();
+    return role === 'owner' || role === 'admin';
+  }, [workspaceId, workspacesState]);
+
+  const isCloudMachine = useCallback(
+    (machine: MachineViewMeta): boolean =>
+      cloudMachinesById.has(machine.id) ||
+      machine.hostType === 'cloud' ||
+      Boolean(workspaceId && machine.ownerUserId === `svc_ws_${workspaceId}`),
+    [cloudMachinesById, workspaceId]
+  );
 
   const ownMachines = useMemo(() => {
     const visible = withoutEncryptedSharedMachines(
       visibleMachineIndex.machines,
       visibleMachineIndex
     );
-    return Array.from(visible.values()).sort((a, b) => {
-      if (a.id === localMachineId && b.id !== localMachineId) return -1;
-      if (b.id === localMachineId && a.id !== localMachineId) return 1;
-      const aOnline = onlineMachineIds.has(a.id);
-      const bOnline = onlineMachineIds.has(b.id);
-      if (aOnline !== bOnline) return aOnline ? -1 : 1;
-      return (a.name || a.id).localeCompare(b.name || b.id);
-    });
-  }, [localMachineId, onlineMachineIds, visibleMachineIndex]);
+    return Array.from(visible.values())
+      .filter((machine) => {
+        if (isCloudMachine(machine)) return true;
+        // Personal machines are strictly owner-only for GitLab config/tokens.
+        return !machine.ownerUserId || !currentUserId || machine.ownerUserId === currentUserId;
+      })
+      .sort((a, b) => {
+        if (a.id === localMachineId && b.id !== localMachineId) return -1;
+        if (b.id === localMachineId && a.id !== localMachineId) return 1;
+        const aOnline = onlineMachineIds.has(a.id);
+        const bOnline = onlineMachineIds.has(b.id);
+        if (aOnline !== bOnline) return aOnline ? -1 : 1;
+        return (a.name || a.id).localeCompare(b.name || b.id);
+      });
+  }, [currentUserId, isCloudMachine, localMachineId, onlineMachineIds, visibleMachineIndex]);
 
   const targetMachine = useAtomValue(settingsSelectedMachineIdAtom);
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(targetMachine);
@@ -1577,6 +1714,8 @@ export function GitLabIntegrationPanel() {
     );
   }
 
+  const resolvedIsCloud = isCloudMachine(resolvedMachine);
+
   return (
     <div {...stylex.props(styles.panel)}>
       {pills.length > 1 ? (
@@ -1586,7 +1725,15 @@ export function GitLabIntegrationPanel() {
           onSelect={(id) => setSelectedMachineId(id as MachineId)}
         />
       ) : null}
-      <MachineGitHostsSection key={resolvedMachine.id} machine={resolvedMachine} />
+      {resolvedIsCloud && !isWorkspaceAdmin ? (
+        <CloudMachineGitLabReadOnlySection key={resolvedMachine.id} machine={resolvedMachine} />
+      ) : (
+        <MachineGitHostsSection
+          key={resolvedMachine.id}
+          machine={resolvedMachine}
+          isCloudMachine={resolvedIsCloud}
+        />
+      )}
     </div>
   );
 }

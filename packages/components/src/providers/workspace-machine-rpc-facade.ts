@@ -11,7 +11,11 @@ import {
   type AndroidEmulatorCommand,
   type AndroidEmulatorResponse,
 } from '@lody/shared';
-import { type FileDownloadRequest, type FileDownloadResponse } from '@lody/shared';
+import {
+  classifyGitHostControlScope,
+  type FileDownloadRequest,
+  type FileDownloadResponse,
+} from '@lody/shared';
 import {
   FilePreviewV3ResponseSchema,
   MAIN_SESSION_FILE_ROOT_ID,
@@ -209,6 +213,14 @@ export type WorkspaceMachineRpcFacadeDeps = {
     options?: EncryptedFeatureRequestOptions
   ) => Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse>;
   getSessionToken?: () => string | null;
+  mintGitHostControlToken?: (args: {
+    workspaceId: string;
+    machineId: string;
+    scope: 'manage' | 'repo';
+    repoKey?: string;
+  }) => Promise<
+    { ok: true; requestToken: string; expiresAt: number } | { ok: false; error: string }
+  >;
   /** Encrypted content: remote file work uses only `requestEncryptedFeature`, when the host has it. */
   protectedContent?: boolean;
   /** Verified ledger role for display gates; the receiving machine still authorizes every request. */
@@ -247,6 +259,7 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
     };
   };
   const codeCollabDiffRpcGate = createAsyncConcurrencyGate(CODE_COLLAB_DIFF_RPC_CONCURRENCY_LIMIT);
+  const gitHostControlTokenCache = new Map<string, { token: string; expiresAt: number }>();
 
   const waitForMachineRoute = async (machineId: MachineId): Promise<void> => {
     await deps.waitForContentAdmission?.();
@@ -2808,10 +2821,34 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
           ? MachineGitHostControlResultSchema.parse(response.result)
           : fail(response.error);
       }
+      let operationToSend = parsedOperation;
+      if (deps.mintGitHostControlToken && !parsedOperation.authToken) {
+        const scopeInfo = classifyGitHostControlScope(parsedOperation);
+        const cacheKey = `${machineId}::${scopeInfo.scope}::${scopeInfo.scope === 'repo' ? scopeInfo.repoKey : ''}`;
+        const cached = gitHostControlTokenCache.get(cacheKey);
+        let authToken = cached && cached.expiresAt - 15_000 > Date.now() ? cached.token : undefined;
+        if (!authToken) {
+          const minted = await deps.mintGitHostControlToken({
+            workspaceId,
+            machineId,
+            scope: scopeInfo.scope,
+            ...(scopeInfo.scope === 'repo' ? { repoKey: scopeInfo.repoKey } : {}),
+          });
+          if (!minted.ok) {
+            return fail('Not authorized to access GitLab on this machine.');
+          }
+          authToken = minted.requestToken;
+          gitHostControlTokenCache.set(cacheKey, {
+            token: minted.requestToken,
+            expiresAt: minted.expiresAt,
+          });
+        }
+        operationToSend = { ...parsedOperation, authToken };
+      }
       return await executeSealedMachineRpc({
         machineId,
         method: 'machine/git-host-control',
-        operation: parsedOperation,
+        operation: operationToSend,
         send: (client, params) => client.requestMachineGitHostControl(params),
         parseResult: (raw) => MachineGitHostControlResultSchema.parse(raw),
         label: 'Git host',

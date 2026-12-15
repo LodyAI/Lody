@@ -318,8 +318,17 @@ export class GitHostService {
    * GitLab bare repo / worktree. Keeps `origin` URL secret-free and scopes
    * auth + TLS overrides strictly to `instance.baseUrl`.
    */
+  async resolveGitLabRawToken(remoteRepo: GitLabRepoRef): Promise<{ token: string } | null> {
+    const instance = this.resolveGitLabInstance(remoteRepo.baseUrl);
+    if (!instance) return null;
+    const credential = await this.store.resolveRawToken(instance).catch(() => null);
+    return credential?.token ? { token: credential.token } : null;
+  }
+
   async resolveGitLabGitTransport(remoteRepo: GitLabRepoRef): Promise<{
+    baseUrl: string;
     cloneUrl: string;
+    tlsConfigEntries: ReadonlyArray<readonly [string, string]>;
     configEntries: ReadonlyArray<readonly [string, string]>;
   }> {
     const instance = this.resolveGitLabInstance(remoteRepo.baseUrl);
@@ -333,19 +342,22 @@ export class GitHostService {
     const cloneUrl = `${instance.baseUrl}/${segments.join('/')}.git`;
     const credential = await this.store.resolveRawToken(instance).catch(() => null);
 
+    const tlsConfigEntries: Array<readonly [string, string]> = [];
+    if (instance.tls?.caFile) {
+      tlsConfigEntries.push([`http.${instance.baseUrl}.sslCAInfo`, instance.tls.caFile]);
+    }
+    if (instance.tls?.insecureSkipVerify === true) {
+      tlsConfigEntries.push([`http.${instance.baseUrl}.sslVerify`, 'false']);
+    }
+
     const configEntries: Array<readonly [string, string]> = [];
     if (credential?.token) {
       const basic = Buffer.from(`oauth2:${credential.token}`, 'utf8').toString('base64');
       configEntries.push([`http.${instance.baseUrl}.extraHeader`, `Authorization: Basic ${basic}`]);
       configEntries.push([`credential.${instance.baseUrl}.helper`, '']);
     }
-    if (instance.tls?.caFile) {
-      configEntries.push([`http.${instance.baseUrl}.sslCAInfo`, instance.tls.caFile]);
-    }
-    if (instance.tls?.insecureSkipVerify === true) {
-      configEntries.push([`http.${instance.baseUrl}.sslVerify`, 'false']);
-    }
-    return { cloneUrl, configEntries };
+    configEntries.push(...tlsConfigEntries);
+    return { baseUrl: instance.baseUrl, cloneUrl, tlsConfigEntries, configEntries };
   }
 
   async listRepos(options?: {
