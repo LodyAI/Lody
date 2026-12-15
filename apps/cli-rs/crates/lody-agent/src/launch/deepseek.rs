@@ -88,17 +88,22 @@ pub fn create_deepseek_harness_npx_specifiers() -> Vec<String> {
     specs
 }
 
-pub fn deepseek_capability_source_version(base_url: Option<&str>) -> String {
-    let base = format!(
+pub fn deepseek_capability_source_version(
+    base_url: Option<&str>,
+    models_override: Option<&str>,
+) -> String {
+    let mut ver = format!(
         "acp-extension-dsh@{ACP_EXTENSION_DSH_VERSION}:dsh@{DEEPSEEK_HARNESS_VERSION}:profile-{ACP_EXTENSION_DSH_PROFILE_REVISION}:provider-home-v1:system-node-v1"
     );
-    match base_url.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => {
-            let digest = &hex::encode(Sha256::digest(url.as_bytes()))[..12];
-            format!("{base}+endpoint:{digest}")
-        }
-        None => base,
+    if let Some(url) = base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let digest = &hex::encode(Sha256::digest(url.as_bytes()))[..12];
+        ver.push_str(&format!("+endpoint:{digest}"));
     }
+    if let Some(models) = models_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let digest = &hex::encode(Sha256::digest(models.as_bytes()))[..12];
+        ver.push_str(&format!("+models:{digest}"));
+    }
+    ver
 }
 
 pub fn get_deepseek_harness_provider_home(
@@ -563,8 +568,10 @@ pub fn resolve_deepseek_harness_launch(
     );
     env.insert(DSH_NODE_ARGS_ENV.to_string(), encoded_node_args);
 
-    let source_version =
-        deepseek_capability_source_version(base_env.get("DEEPSEEK_BASE_URL").map(String::as_str));
+    let source_version = deepseek_capability_source_version(
+        base_env.get("DEEPSEEK_BASE_URL").map(String::as_str),
+        base_env.get("ACP_EXTENSION_DSH_MODELS").map(String::as_str),
+    );
 
     Ok(DeepSeekLaunchSpec {
         command: PathBuf::from("npx"),

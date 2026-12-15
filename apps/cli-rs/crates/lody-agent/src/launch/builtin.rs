@@ -655,7 +655,19 @@ pub(crate) fn resolve_builtin_auth_launch(
 
     let (command, args, managed_node_bin) = if spec.kind == "managed-node-script" {
         match override_path {
-            Some(p) => (PathBuf::from(p), login_args.clone(), None),
+            Some(p) => {
+                let managed_node_bin = if crate::node_runtime::EMBEDDED {
+                    let exe = crate::node_runtime::ensure(install_root, source, proxy_url)
+                        .map_err(|e| AcpFailure::LaunchConfig {
+                            agent_type: config.agent_type.clone(),
+                            detail: e.message,
+                        })?;
+                    exe.parent().map(Path::to_path_buf)
+                } else {
+                    None
+                };
+                (PathBuf::from(p), login_args.clone(), managed_node_bin)
+            }
             None => {
                 let (script_cmd, _) = ensure_managed_binary_for_launch(
                     registry,

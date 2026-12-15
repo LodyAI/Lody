@@ -3,7 +3,8 @@
 use super::ConnEvent;
 use super::rpc::{HttpMcpBridgeTarget, RpcChannel};
 use crate::extensions::{
-    AcknowledgedSteerCapability, has_acknowledged_steer_flag, lody_extension_methods,
+    AcknowledgedSteerCapability, encode_session_setup_config_meta,
+    encode_v2_initial_config_options, has_acknowledged_steer_flag, lody_extension_methods,
     lody_meta_keys, parse_goal_actions, parse_lody_extension_capabilities,
     read_lody_extension_meta,
 };
@@ -573,10 +574,21 @@ pub(crate) fn open_session_with_policy(
     }
 
     let setup_meta = |sid_hint: Option<&str>| {
-        rpc.state
+        let base = rpc
+            .state
             .lock()
             .quirks
-            .session_setup_meta(negotiated.protocol_version, sid_hint)
+            .session_setup_meta(negotiated.protocol_version, sid_hint);
+        match spec.session_config.as_ref() {
+            Some(sc) => encode_session_setup_config_meta(negotiated.protocol_version, sc, base),
+            None => base,
+        }
+    };
+    let setup_v2_config_options = || {
+        (negotiated.protocol_version == AcpProtocolVersion::V2 && negotiated.options_probe)
+            .then_some(spec.session_config.as_ref())
+            .flatten()
+            .and_then(encode_v2_initial_config_options)
     };
 
     let try_existing = |method: &str,
@@ -589,6 +601,9 @@ pub(crate) fn open_session_with_policy(
         params.insert("mcpServers".to_string(), json!(mcp_servers));
         if is_v2_resume {
             params.insert("replayFrom".to_string(), json!({ "type": "start" }));
+            if let Some(cfg_opts) = setup_v2_config_options() {
+                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
+            }
         }
         if let Some(meta) = setup_meta(Some(existing_sid)) {
             params.insert("_meta".to_string(), meta);
@@ -656,6 +671,9 @@ pub(crate) fn open_session_with_policy(
             let mut params = serde_json::Map::new();
             params.insert("cwd".to_string(), json!(spec.cwd));
             params.insert("mcpServers".to_string(), json!(mcp_servers));
+            if let Some(cfg_opts) = setup_v2_config_options() {
+                params.insert("configOptions".to_string(), Value::Array(cfg_opts));
+            }
             if let Some(meta) = setup_meta(Some(&rpc.supervisor.pid().to_string())) {
                 params.insert("_meta".to_string(), meta);
             }
@@ -675,6 +693,12 @@ pub(crate) fn open_session_with_policy(
 
     if let Some(opts) = session_resp.get("configOptions").and_then(Value::as_array) {
         rpc.state.lock().quirks.update_config_options(opts);
+        if !opts.is_empty() {
+            rpc.sink
+                .on_acp_event(lody_ports::AcpInboundEvent::ConfigOptionsUpdated {
+                    config_options: opts.clone(),
+                });
+        }
     }
 
     rpc.apply_and_run(ConnEvent::SessionOpened {
@@ -765,16 +789,29 @@ pub(crate) fn fork_session_over_channel(
     let client_meta = {
         let mut st = rpc.state.lock();
         st.mcp_http_bridges = bridges;
-        st.quirks
-            .session_setup_meta(negotiated.protocol_version, Some(&fork.source_session_id))
+        let base = st
+            .quirks
+            .session_setup_meta(negotiated.protocol_version, Some(&fork.source_session_id));
+        match spec.session_config.as_ref() {
+            Some(sc) => encode_session_setup_config_meta(negotiated.protocol_version, sc, base),
+            None => base,
+        }
     };
-    let params = build_session_fork_params(
+    let mut params = build_session_fork_params(
         negotiated.protocol_version,
         &spec.cwd,
         &mcp_servers,
         fork,
         client_meta,
     );
+    if negotiated.protocol_version == AcpProtocolVersion::V2
+        && negotiated.options_probe
+        && let Some(sc) = spec.session_config.as_ref()
+        && let Some(cfg_opts) = encode_v2_initial_config_options(sc)
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("configOptions".to_string(), Value::Array(cfg_opts));
+    }
     let res = rpc.call_blocking("session/fork", params, timeout)?;
     let sid = res
         .get("sessionId")
@@ -787,6 +824,12 @@ pub(crate) fn fork_session_over_channel(
         .to_string();
     if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
         rpc.state.lock().quirks.update_config_options(opts);
+        if !opts.is_empty() {
+            rpc.sink
+                .on_acp_event(lody_ports::AcpInboundEvent::ConfigOptionsUpdated {
+                    config_options: opts.clone(),
+                });
+        }
     }
     rpc.apply_and_run(ConnEvent::SessionOpened {
         session_id: sid.clone(),

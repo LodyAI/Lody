@@ -8,7 +8,9 @@ pub mod router;
 pub mod rpc;
 pub mod terminal;
 
-use crate::extensions::{AcknowledgedSteerCapability, SteerTransport};
+use crate::extensions::{
+    AcknowledgedSteerCapability, SteerTransport, parse_legacy_codex_bracketed_model_id,
+};
 use crate::protocol::ProtocolVersionCache;
 use crate::quirks::ProviderQuirks;
 use handshake::{
@@ -1308,6 +1310,119 @@ impl StdioAcpSession {
             }
         }
     }
+
+    fn set_single_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+        if self.protocol_version == AcpProtocolVersion::V2 {
+            let params = if let Some(b) = value.as_bool() {
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "configId": config_id,
+                    "type": "boolean",
+                    "value": b,
+                })
+            } else {
+                json!({
+                    "sessionId": self.acp_session_id,
+                    "configId": config_id,
+                    "type": "id",
+                    "value": value,
+                })
+            };
+            let res = self
+                .rpc
+                .call_blocking("session/set_config_option", params, Duration::from_secs(10))
+                .map_err(PortError::from)?;
+            if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
+                self.rpc.state.lock().quirks.update_config_options(opts);
+                self.rpc
+                    .sink
+                    .on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
+                        config_options: opts.clone(),
+                    });
+            }
+            return Ok(());
+        }
+
+        let codex_set_mode_only = self
+            .rpc
+            .state
+            .lock()
+            .quirks
+            .uses_legacy_set_mode_only(config_id);
+        if codex_set_mode_only && let Some(mode_id) = value.as_str() {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modeId": mode_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            self.rpc.state.lock().quirks.update_current_mode(mode_id);
+            return Ok(());
+        }
+
+        let res = self.rpc.call_blocking(
+            "session/set_config_option",
+            json!({
+                "sessionId": self.acp_session_id,
+                "configId": config_id,
+                "value": value,
+            }),
+            Duration::from_secs(10),
+        );
+        if let Ok(ref ok_val) = res {
+            if let Some(opts) = ok_val.get("configOptions").and_then(Value::as_array) {
+                self.rpc.state.lock().quirks.update_config_options(opts);
+                self.rpc
+                    .sink
+                    .on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
+                        config_options: opts.clone(),
+                    });
+            }
+            return Ok(());
+        }
+        if (config_id == "mode" || config_id == "permission_mode")
+            && let Some(mode_id) = value.as_str()
+        {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        "session/set_mode",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modeId": mode_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            self.rpc.state.lock().quirks.update_current_mode(mode_id);
+            return Ok(());
+        }
+        if config_id == "model"
+            && let Some(model_id) = value.as_str()
+        {
+            drop(
+                self.rpc
+                    .call_blocking(
+                        "session/set_model",
+                        json!({
+                            "sessionId": self.acp_session_id,
+                            "modelId": model_id,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .map_err(PortError::from)?,
+            );
+            return Ok(());
+        }
+        res.map(|_| ()).map_err(PortError::from)
+    }
 }
 
 impl Drop for StdioAcpSession {
@@ -1361,106 +1476,118 @@ impl AcpSessionPort for StdioAcpSession {
     }
 
     fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
-        if self.protocol_version == AcpProtocolVersion::V2 {
-            let params = if let Some(b) = value.as_bool() {
-                json!({
-                    "sessionId": self.acp_session_id,
-                    "configId": config_id,
-                    "type": "boolean",
-                    "value": b,
-                })
-            } else {
-                json!({
-                    "sessionId": self.acp_session_id,
-                    "configId": config_id,
-                    "type": "id",
-                    "value": value,
-                })
-            };
-            let res = self
-                .rpc
-                .call_blocking("session/set_config_option", params, Duration::from_secs(10))
-                .map_err(PortError::from)?;
-            if let Some(opts) = res.get("configOptions").and_then(Value::as_array) {
-                self.rpc.state.lock().quirks.update_config_options(opts);
-            }
-            return Ok(());
-        }
-
-        let codex_set_mode_only = self
-            .rpc
-            .state
-            .lock()
-            .quirks
-            .uses_legacy_set_mode_only(config_id);
-        if codex_set_mode_only && let Some(mode_id) = value.as_str() {
-            drop(
-                self.rpc
-                    .call_blocking(
-                        "session/set_mode",
-                        json!({
-                            "sessionId": self.acp_session_id,
-                            "modeId": mode_id,
-                        }),
-                        Duration::from_secs(10),
-                    )
-                    .map_err(PortError::from)?,
-            );
-            self.rpc.state.lock().quirks.update_current_mode(mode_id);
-            return Ok(());
-        }
-
-        let res = self.rpc.call_blocking(
-            "session/set_config_option",
-            json!({
-                "sessionId": self.acp_session_id,
-                "configId": config_id,
-                "value": value,
-            }),
-            Duration::from_secs(10),
-        );
-        if let Ok(ref ok_val) = res {
-            if let Some(opts) = ok_val.get("configOptions").and_then(Value::as_array) {
-                self.rpc.state.lock().quirks.update_config_options(opts);
-            }
-            return Ok(());
-        }
-        if config_id == "mode"
-            && let Some(mode_id) = value.as_str()
-        {
-            drop(
-                self.rpc
-                    .call_blocking(
-                        "session/set_mode",
-                        json!({
-                            "sessionId": self.acp_session_id,
-                            "modeId": mode_id,
-                        }),
-                        Duration::from_secs(10),
-                    )
-                    .map_err(PortError::from)?,
-            );
-            self.rpc.state.lock().quirks.update_current_mode(mode_id);
-            return Ok(());
-        }
         if config_id == "model"
-            && let Some(model_id) = value.as_str()
+            && let Some(raw_model) = value.as_str()
         {
-            drop(
-                self.rpc
+            let split_plan = {
+                let st = self.rpc.state.lock();
+                let model_opt = st.quirks.find_config_option_by_category("model");
+                let model_opt_id = model_opt
+                    .and_then(ProviderQuirks::config_option_id)
+                    .unwrap_or("model")
+                    .to_string();
+                let direct_hit = model_opt.is_some_and(|opt| {
+                    ProviderQuirks::config_option_has_select_choice(opt, raw_model)
+                });
+                if !direct_hit
+                    && let Some((base_model, effort)) =
+                        parse_legacy_codex_bracketed_model_id(raw_model)
+                    && model_opt.is_some_and(|opt| {
+                        ProviderQuirks::config_option_has_select_choice(opt, base_model)
+                    })
+                {
+                    Some((model_opt_id, base_model.to_owned(), effort.to_owned()))
+                } else {
+                    None
+                }
+            };
+            if let Some((model_opt_id, base_model, effort)) = split_plan {
+                self.set_single_config_option(&model_opt_id, &json!(base_model))?;
+                // Re-read configOptions after switching models: providers such as Codex
+                // dynamically reveal or change `reasoning_effort` based on the active model.
+                let thought_lookup = {
+                    let st = self.rpc.state.lock();
+                    st.quirks
+                        .find_config_option_by_category("thought_level")
+                        .map(|opt| {
+                            let id = ProviderQuirks::config_option_id(opt)
+                                .unwrap_or("reasoning_effort")
+                                .to_string();
+                            let choices = ProviderQuirks::config_option_select_values(opt);
+                            (id, choices)
+                        })
+                };
+                let Some((effort_opt_id, choices)) = thought_lookup else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!(
+                            "Model '{base_model}' does not offer a reasoning effort option to apply '{effort}' from '{raw_model}'"
+                        ),
+                    ));
+                };
+                if !choices.is_empty() && !choices.iter().any(|c| c == &effort) {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!(
+                            "Model '{base_model}' does not support reasoning effort '{effort}' (allowed: {})",
+                            choices.join(", ")
+                        ),
+                    ));
+                }
+                return self.set_single_config_option(&effort_opt_id, &json!(effort));
+            }
+            let effective_model_id = self
+                .rpc
+                .state
+                .lock()
+                .quirks
+                .find_config_option_by_category("model")
+                .and_then(ProviderQuirks::config_option_id)
+                .unwrap_or(config_id)
+                .to_string();
+            return self.set_single_config_option(&effective_model_id, value);
+        }
+
+        if config_id == "mode"
+            && let Some(mode_val) = value.as_str()
+        {
+            let target = {
+                let st = self.rpc.state.lock();
+                let mode_opt = st.quirks.find_config_option_by_category("mode");
+                let mode_opt_id = mode_opt
+                    .and_then(ProviderQuirks::config_option_id)
+                    .map(str::to_owned);
+                let plan_choice_missing = mode_val == "plan"
+                    && mode_opt_id.as_deref() == Some("permission_mode")
+                    && mode_opt.is_some_and(|opt| {
+                        !ProviderQuirks::config_option_has_select_choice(opt, "plan")
+                    });
+                let has_plan_bool = st.quirks.has_config_option("plan_mode");
+                (mode_opt_id, plan_choice_missing, has_plan_bool)
+            };
+            if target.1 && target.2 {
+                return self.set_single_config_option("plan_mode", &json!(true));
+            }
+            if target.1 {
+                return self
+                    .rpc
                     .call_blocking(
-                        "session/set_model",
+                        "session/set_mode",
                         json!({
                             "sessionId": self.acp_session_id,
-                            "modelId": model_id,
+                            "modeId": mode_val,
                         }),
                         Duration::from_secs(10),
                     )
-                    .map_err(PortError::from)?,
-            );
-            return Ok(());
+                    .map(|_| ())
+                    .map_err(PortError::from);
+            }
+            if let Some(opt_id) = target.0 {
+                return self.set_single_config_option(&opt_id, value);
+            }
         }
-        res.map(|_| ()).map_err(PortError::from)
+
+        self.set_single_config_option(config_id, value)
     }
 
     fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
@@ -2124,6 +2251,7 @@ rl.on("line", (line) => {
                     },
                 }],
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChanSink(tx)),
             Duration::from_secs(10),
@@ -2146,5 +2274,267 @@ rl.on("line", (line) => {
         // must neither block indefinitely nor panic on nested Runtime drop.
         drop(session);
         drop(server.join());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_startup_meta_and_set_config_option_emits_updated_options_and_resolves_kimi_permission_mode()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-config-acp.mjs");
+        let log_path = temp.path().join("rpc-log.jsonl");
+        std::fs::write(
+            &script,
+            format!(
+                r#"
+import readline from "node:readline";
+import {{ appendFileSync }} from "node:fs";
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let currentModel = "kimi-a";
+let currentPerm = "default";
+let currentEffort = "low";
+const snapshotOpts = () => [
+  {{ id: "model", category: "model", name: "Model", type: "select", currentValue: currentModel, options: [{{ value: "kimi-a", name: "Kimi A" }}, {{ value: "gpt-5.4", name: "GPT 5.4" }}] }},
+  {{ id: "permission_mode", category: "_permission", name: "Permission", type: "select", currentValue: currentPerm, options: [{{ value: "default", name: "Default" }}, {{ value: "auto", name: "Auto" }}] }},
+  {{ id: "reasoning_effort", category: "thought_level", name: "Effort", type: "select", currentValue: currentEffort, options: [{{ value: "low", name: "Low" }}, {{ value: "medium", name: "Medium" }}] }}
+];
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  appendFileSync({:?}, line + "\n");
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }});
+  }} else if (msg.method === "session/new") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ sessionId: "sess-cfg-1", configOptions: snapshotOpts() }} }});
+  }} else if (msg.method === "session/set_config_option") {{
+    if (msg.params?.configId === "model") currentModel = msg.params.value;
+    if (msg.params?.configId === "permission_mode") currentPerm = msg.params.value;
+    if (msg.params?.configId === "reasoning_effort") currentEffort = msg.params.value;
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ configOptions: snapshotOpts() }} }});
+  }} else if (msg.method === "session/close") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{}} }});
+  }}
+}});
+"#,
+                log_path.to_string_lossy().into_owned()
+            ),
+        )
+        .unwrap();
+
+        struct ChanSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+        impl AcpEventSink for ChanSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                drop(self.0.send(event));
+            }
+        }
+
+        let mut startup_extra = std::collections::BTreeMap::new();
+        startup_extra.insert("agent_preset".to_string(), json!("minimal"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "builtin:kimi".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![],
+                resume_session_id: None,
+                session_config: Some(lody_ports::AcpSessionStartupConfig {
+                    model_id: Some("kimi-a".to_string()),
+                    mode_id: Some("auto".to_string()),
+                    config_option_values: startup_extra,
+                }),
+            },
+            Arc::new(ChanSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn session");
+
+        // Resolve Kimi `_permission` category (`permission_mode`) via `"mode"`,
+        // and split legacy bracketed model `gpt-5.4[medium]`.
+        session
+            .set_config_option("mode", &json!("auto"))
+            .expect("mode maps to permission_mode");
+        session
+            .set_config_option("model", &json!("gpt-5.4[medium]"))
+            .expect("legacy bracketed model splits into model + reasoning_effort");
+
+        let mut latest_model = None;
+        let mut latest_perm = None;
+        let mut latest_effort = None;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let AcpInboundEvent::ConfigOptionsUpdated { config_options } = ev {
+                for opt in config_options {
+                    let id = opt.get("id").and_then(Value::as_str);
+                    let cur = opt.get("currentValue").cloned();
+                    match id {
+                        Some("model") => latest_model = cur,
+                        Some("permission_mode") => latest_perm = cur,
+                        Some("reasoning_effort") => latest_effort = cur,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(latest_perm, Some(json!("auto")));
+        assert_eq!(latest_model, Some(json!("gpt-5.4")));
+        assert_eq!(latest_effort, Some(json!("medium")));
+
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let rpc_lines: Vec<Value> = logged
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        let new_req = rpc_lines
+            .iter()
+            .find(|v| v["method"] == "session/new")
+            .expect("session/new");
+        assert_eq!(
+            new_req["params"]["_meta"]["lody"]["sessionConfig"]["modelId"],
+            json!("kimi-a")
+        );
+        let set_calls: Vec<(&str, &str)> = rpc_lines
+            .iter()
+            .filter(|v| v["method"] == "session/set_config_option")
+            .map(|v| {
+                (
+                    v["params"]["configId"].as_str().unwrap(),
+                    v["params"]["value"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            set_calls,
+            vec![
+                ("permission_mode", "auto"),
+                ("model", "gpt-5.4"),
+                ("reasoning_effort", "medium")
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_split_model_unlocks_reasoning_effort_after_switch_and_rejects_unsupported_effort() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-codex-effort-acp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let currentModel = "gpt-5.3-codex";
+let currentEffort = "medium";
+const optsForModel = () => {
+  const opts = [
+    {
+      id: "model",
+      category: "model",
+      name: "Model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "gpt-6.2-sol", name: "6.2 Sol" },
+        { value: "no-effort-model", name: "No Effort Model" }
+      ]
+    }
+  ];
+  if (currentModel === "gpt-6.2-sol") {
+    opts.push({
+      id: "reasoning_effort",
+      category: "thought_level",
+      name: "Reasoning effort",
+      type: "select",
+      currentValue: currentEffort,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" }
+      ]
+    });
+  }
+  return opts;
+};
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-cdx-effort", configOptions: optsForModel() } });
+  } else if (msg.method === "session/set_config_option") {
+    if (msg.params?.configId === "model") currentModel = msg.params.value;
+    if (msg.params?.configId === "reasoning_effort") currentEffort = msg.params.value;
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: optsForModel() } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        struct ChanSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+        impl AcpEventSink for ChanSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                drop(self.0.send(event));
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "builtin:codex".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![],
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(ChanSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn codex effort session");
+
+        // Initial session (`gpt-5.3-codex`) omits `reasoning_effort`; switching to
+        // `gpt-6.2-sol[low]` switches `model` first, discovers `reasoning_effort`, then sets `low`.
+        session
+            .set_config_option("model", &json!("gpt-6.2-sol[low]"))
+            .expect("gpt-6.2-sol[low] switches model and unlocks reasoning_effort=low");
+
+        let mut observed_effort = None;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let AcpInboundEvent::ConfigOptionsUpdated { config_options } = ev {
+                for opt in config_options {
+                    if opt.get("id").and_then(Value::as_str) == Some("reasoning_effort") {
+                        observed_effort = opt.get("currentValue").cloned();
+                    }
+                }
+            }
+        }
+        assert_eq!(observed_effort, Some(json!("low")));
+
+        // Unsupported effort value on `gpt-6.2-sol` must fail explicitly with allowed choices.
+        let bad_choice = session
+            .set_config_option("model", &json!("gpt-6.2-sol[minimal]"))
+            .expect_err("unsupported effort choice must return explicit error");
+        assert!(bad_choice.message().contains("minimal"));
+        assert!(bad_choice.message().contains("low, medium, high"));
+
+        // Model with no `thought_level` option at all must return explicit diagnostic error.
+        let no_effort = session
+            .set_config_option("model", &json!("no-effort-model[low]"))
+            .expect_err("model without thought_level option must fail explicitly");
+        assert!(no_effort.message().contains("no-effort-model"));
+        assert!(
+            no_effort
+                .message()
+                .contains("does not offer a reasoning effort option")
+        );
     }
 }

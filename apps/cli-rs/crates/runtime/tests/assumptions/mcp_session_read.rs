@@ -41,6 +41,7 @@ impl ArtifactRegistryPort for LocalTestArtifacts {
             cwd: cwd.to_path_buf(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         })
     }
     fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
@@ -1686,6 +1687,109 @@ async fn mcp_read_tracks_roost_upsert_permission_wait_options_and_crash_recovery
     assert_eq!(recovered_hist["items"].as_array().unwrap().len(), 2);
     assert_eq!(recovered_hist["items"][0]["text"], "interrupted task");
     assert_eq!(recovered_hist["items"][1]["text"], "partial before crash");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_session_status_many_preserves_settled_config_options_across_turn_completion() {
+    let mid = "m_mcp_status_cfg_opts";
+    let uid = "u_status_cfg";
+    let acp_state = Arc::new(LiveAcpState::default());
+    let (runtime, hub, _clock) = build_hub_runtime(mid, 1_760_000_400_000, Arc::clone(&acp_state));
+    let ws = WorkspaceId("ws_mcp_status_cfg_opts".to_string());
+    seed_machine_agent_config(&hub, &ws, mid, "cfg-builtin");
+
+    let sid_parent = "sess-status-cfg-parent";
+    let sid_child = "sess-status-cfg-child";
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_parent,
+        vec![("machineId", json!(mid)), ("userId", json!(uid))],
+    );
+    seed_loro_user_turn(
+        &hub,
+        &ws,
+        sid_child,
+        "turn-cfg-1",
+        uid,
+        "switch config",
+        "2026-12-15T12:00:00.000Z",
+        false,
+    );
+    seed_meta_map(
+        &hub,
+        &ws,
+        sid_child,
+        vec![
+            ("machineId", json!(mid)),
+            ("userId", json!(uid)),
+            ("agentConfigId", json!("cfg-builtin")),
+            ("cliType", json!("builtin")),
+            ("agentType", json!("ok")),
+            ("createdAt", json!("2026-12-15T11:59:00.000Z")),
+            ("lastMessageAt", json!("2026-12-15T12:00:00.000Z")),
+            ("latestUserMsgId", json!("turn-cfg-1")),
+        ],
+    );
+
+    let prompt_wait = acp_state.prompt_notify.subscribe_next();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(3), prompt_wait)
+        .await
+        .expect("prompt dispatched");
+
+    let expected_opts = vec![
+        json!({
+            "id": "model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "gpt-6.2-sol"
+        }),
+        json!({
+            "id": "reasoning_effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "low"
+        }),
+    ];
+    let sink = acp_state
+        .sinks
+        .lock()
+        .expect("sinks lock")
+        .last()
+        .cloned()
+        .expect("live acp sink");
+    sink.on_acp_event(AcpInboundEvent::ConfigOptionsUpdated {
+        config_options: expected_opts.clone(),
+    });
+    sink.on_acp_event(AcpInboundEvent::MessageChunk {
+        text: "done".to_string(),
+    });
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+
+    let caller = agent_caller(&ws, sid_parent, mid, uid);
+    wait_until_mcp_execution_state(&runtime, &caller, &ws, sid_child, "idle").await;
+
+    let settled_st = unwrap_mcp_json(
+        runtime
+            .query_async(
+                &caller,
+                AppQuery::McpGetSessionStatuses {
+                    workspace_id: ws.clone(),
+                    session_ids: vec![sid_child.to_string()],
+                },
+            )
+            .await
+            .expect("settled status many"),
+    );
+    let item = &settled_st["items"][0];
+    assert_eq!(item["ok"], true, "{settled_st}");
+    assert_eq!(item["value"]["execution"]["executionState"], "idle");
+    assert_eq!(item["value"]["configOptions"], json!(expected_opts));
+
+    runtime.shutdown().await;
 }
 
 fn unwrap_mcp_cancel_json(resp: AppResponse) -> Value {

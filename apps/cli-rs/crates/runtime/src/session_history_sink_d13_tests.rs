@@ -1262,4 +1262,106 @@ mod cases {
         assert!(!notice_ok);
         assert_eq!(roost_cb_count.load(Ordering::SeqCst), cb_before);
     }
+
+    #[tokio::test]
+    async fn apply_turn_config_options_and_startup_config_preserve_dependency_order() {
+        use lody_ports::{PermissionDecision, PortResult, SteerVerdict};
+        use std::collections::BTreeMap;
+
+        struct RecordingPort {
+            calls: Mutex<Vec<(String, Value)>>,
+            reject_effort: bool,
+        }
+        impl AcpSessionPort for RecordingPort {
+            fn acp_session_id(&self) -> &str {
+                "acp-order"
+            }
+            fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+                if self.reject_effort && config_id == "reasoning_effort" {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "unsupported effort",
+                    ));
+                }
+                self.calls
+                    .lock()
+                    .push((config_id.to_string(), value.clone()));
+                Ok(())
+            }
+            fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+                Ok(())
+            }
+            fn steer(&self, _prompt_text: &str) -> PortResult<SteerVerdict> {
+                Ok(SteerVerdict::NotApplied)
+            }
+            fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+                Ok(())
+            }
+            fn cancel_turn(&self) -> PortResult<()> {
+                Ok(())
+            }
+            fn terminate(&self) -> PortResult<()> {
+                Ok(())
+            }
+        }
+
+        let mut opts = BTreeMap::new();
+        opts.insert("reasoning_effort".to_string(), json!("high"));
+        opts.insert("fast_mode".to_string(), json!(true));
+        opts.insert("ultracode".to_string(), json!("enabled"));
+        opts.insert("agent_preset".to_string(), json!("minimal"));
+        let turn = LoroPendingUserTurn {
+            turn_id: "t1".to_string(),
+            user_id: None,
+            prompt: "hi".to_string(),
+            input_blocks: vec![],
+            mcp_server_ids: vec![],
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: Some("workspace-write".to_string()),
+            model_id: Some("deepseek-reasoner".to_string()),
+            config_option_values: opts,
+            status: "pending".to_string(),
+        };
+
+        let startup = session_startup_config_from_turn(&turn).expect("startup config");
+        assert_eq!(startup.model_id.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(startup.mode_id.as_deref(), Some("workspace-write"));
+        assert_eq!(
+            startup.config_option_values.get("agent_preset"),
+            Some(&json!("minimal"))
+        );
+
+        let rec = Arc::new(RecordingPort {
+            calls: Mutex::new(Vec::new()),
+            reject_effort: false,
+        });
+        let port: Arc<dyn AcpSessionPort> = Arc::clone(&rec) as Arc<dyn AcpSessionPort>;
+        apply_turn_config_options(&port, &turn)
+            .await
+            .expect("apply_turn_config_options succeeds");
+
+        let calls = rec.calls.lock().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("agent_preset".to_string(), json!("minimal")),
+                ("model".to_string(), json!("deepseek-reasoner")),
+                ("mode".to_string(), json!("workspace-write")),
+                ("ultracode".to_string(), json!("enabled")),
+                ("fast_mode".to_string(), json!(true)),
+                ("reasoning_effort".to_string(), json!("high")),
+            ]
+        );
+
+        let failing_port: Arc<dyn AcpSessionPort> = Arc::new(RecordingPort {
+            calls: Mutex::new(Vec::new()),
+            reject_effort: true,
+        });
+        let err = apply_turn_config_options(&failing_port, &turn)
+            .await
+            .expect_err("failed set_config_option must propagate instead of silently succeeding");
+        assert!(err.message().contains("unsupported effort"));
+    }
 }
