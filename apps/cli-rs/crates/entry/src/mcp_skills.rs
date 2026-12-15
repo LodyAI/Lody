@@ -32,13 +32,13 @@ fn capabilities() -> Value {
     ])
 }
 
-fn complete(mut result: Value) -> Value {
+pub(crate) fn complete(mut result: Value) -> Value {
     result["resultType"] = "complete".into();
-    result["_meta"] = object([("io.modelcontextprotocol/serverInfo", server_info())]);
+    result["_meta"]["io.modelcontextprotocol/serverInfo"] = server_info();
     result
 }
 
-fn cached(result: Value, public: bool) -> Value {
+pub(crate) fn cached(result: Value, public: bool) -> Value {
     let mut result = complete(result);
     result["ttlMs"] = if public { 300_000 } else { 0 }.into();
     result["cacheScope"] = if public { "public" } else { "private" }.into();

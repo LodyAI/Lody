@@ -1935,8 +1935,45 @@ async fn handle_mcp_endpoint(
         .dispatch_jsonrpc_with_principal(&ctx, &principal, parsed)
         .await
     {
-        Some(reply) => (StatusCode::OK, Json(reply)).into_response(),
+        Some(mut reply) => {
+            let modern = single_header(&headers, "mcp-protocol-version") == Some("2026-07-28");
+            match &mut reply {
+                Value::Array(items) => {
+                    for item in items {
+                        apply_http_revision(item, modern);
+                    }
+                }
+                item => apply_http_revision(item, modern),
+            }
+            (StatusCode::OK, Json(reply)).into_response()
+        }
         None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+fn apply_http_revision(reply: &mut Value, modern: bool) {
+    let Some(result) = reply.get_mut("result").filter(|r| r.is_object()) else {
+        return;
+    };
+    if modern {
+        if result.get("resultType").is_none() {
+            *result = if result.get("tools").is_some() {
+                crate::mcp_skills::cached(result.take(), false)
+            } else {
+                crate::mcp_skills::complete(result.take())
+            };
+        }
+    } else if let Some(fields) = result.as_object_mut()
+        && fields.remove("resultType").is_some()
+    {
+        fields.remove("ttlMs");
+        fields.remove("cacheScope");
+        if let Some(meta) = fields.get_mut("_meta").and_then(Value::as_object_mut) {
+            meta.remove("io.modelcontextprotocol/serverInfo");
+            if meta.is_empty() {
+                fields.remove("_meta");
+            }
+        }
     }
 }
 
@@ -2113,6 +2150,77 @@ mod tests {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         (status, body_part.to_string())
+    }
+
+    #[tokio::test]
+    async fn mcp_http_tool_results_follow_the_requested_revision() {
+        let shutdown = CancellationToken::new();
+        let (endpoint, task) = start_mcp_http_server(
+            Arc::new(RecordingMcpAppService::new()),
+            "m-local",
+            "0.1.0",
+            shutdown.clone(),
+        )
+        .await
+        .unwrap();
+        let context = encode_mcp_context_headers(&McpRequestContext {
+            workspace_id: WorkspaceId("ws-a".into()),
+            session_id: SessionId("sess-a".into()),
+            machine_id: "m-local".into(),
+            workdir: "/tmp".into(),
+            source_turn_id: None,
+        });
+        for version in ["2026-07-28", "2025-11-25", "2025-06-18"] {
+            let mut headers: Vec<_> = context
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            headers.push(("mcp-protocol-version", version));
+            let body = json!([
+                {"jsonrpc":"2.0","id":1,"method":"tools/list"},
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lody_help","arguments":{}}},
+                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lody_feedback","arguments":{}}},
+                {"jsonrpc":"2.0","id":4,"method":"not/a/method"},
+                {"jsonrpc":"2.0","method":"notifications/initialized"}
+            ]);
+            let (status, raw) =
+                post_mcp_http(&endpoint.url, &endpoint.token, &headers, &body.to_string()).await;
+            assert_eq!(status, 200);
+            let response: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(response.as_array().unwrap().len(), 4);
+            assert!(
+                response[0]["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["name"] == "lody_feedback")
+            );
+            assert!(response[1]["result"]["content"].is_array());
+            assert_eq!(response[2]["result"]["isError"], true);
+            assert!(response[3].get("result").is_none());
+            let list = &response[0]["result"];
+            if version == "2026-07-28" {
+                assert_eq!(list["ttlMs"], 0);
+                assert_eq!(list["cacheScope"], "private");
+            } else {
+                assert!(list.get("ttlMs").is_none());
+                assert!(list.get("cacheScope").is_none());
+            }
+            for index in 0..3 {
+                let result = &response[index]["result"];
+                if version == "2026-07-28" {
+                    assert_eq!(result["resultType"], "complete");
+                    assert_eq!(
+                        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                        "lody"
+                    );
+                } else {
+                    assert!(result.get("resultType").is_none());
+                }
+            }
+        }
+        shutdown.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]
