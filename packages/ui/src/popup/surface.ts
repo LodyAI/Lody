@@ -37,6 +37,7 @@ export const surface = stylex.create({
     maxWidth: 'var(--available-width)',
     padding: popup.inset,
     backgroundColor: popup.background,
+    backgroundImage: popup.fillImage,
     boxShadow: popup.shadow,
     borderRadius: popup.radius,
     cornerShape: corner.shape,
@@ -192,7 +193,10 @@ export const surface = stylex.create({
   /** The row that holds the value. */
   itemSelected: { backgroundColor: popup.selected },
   /** Where the keyboard or the pointer is; it wins over the selected fill. */
-  itemHighlighted: { backgroundColor: popup.highlight },
+  itemHighlighted: {
+    backgroundColor: popup.highlight,
+    backgroundImage: popup.highlightImage,
+  },
   /** The same 45% the whole library uses, and no pointer. */
   itemDisabled: { opacity: control.disabledOpacity, pointerEvents: 'none' },
   /**
@@ -201,14 +205,20 @@ export const surface = stylex.create({
    * the row the submenu belongs to does not go dark the moment the pointer
    * crosses into the submenu it opened.
    */
-  itemOpen: { backgroundColor: popup.highlight },
+  itemOpen: {
+    backgroundColor: popup.highlight,
+    backgroundImage: popup.highlightImage,
+  },
   /**
    * A command that destroys something. It is the only row whose label is not
    * `popup.label`, and its highlight is mixed toward `destructive` so what the
    * keyboard is on stays the thing the row is about.
    */
   itemDestructive: { color: popup.destructive },
-  itemDestructiveHighlighted: { backgroundColor: popup.destructiveHighlight },
+  itemDestructiveHighlighted: {
+    backgroundColor: popup.destructiveHighlight,
+    backgroundImage: popup.destructiveHighlightImage,
+  },
   /**
    * The label of a row. It takes the remaining width so a long one truncates
    * instead of pushing the tick out of the popup.

@@ -57,6 +57,7 @@ const styles = stylex.create({
     gap: card.gap,
     padding: card.padding,
     backgroundColor: card.background,
+    backgroundImage: card.backgroundImage,
     boxShadow: card.shadow,
     borderRadius: card.radius,
     cornerShape: corner.shape,

@@ -8,21 +8,21 @@ The workspace host combines two sources: compiled client definitions (Worktrees,
 
 A declared `config` renders as settings rows: `settings-fields.tsx` draws every field with `@lody/ui` controls inside the settings `CompactSection`/`CompactRow` grammar, and a custom page draws itself the same way. An extension's page is therefore never a second design language of bare labels and browser controls.
 
-With Developer mode and **Beta → Internal extensions** enabled, open **Settings → Plugins → Aqua** and toggle **Aqua Classic**. This light theme is a window-local preview: toggling it off, choosing a built-in appearance, or closing the workspace restores the host appearance. `themes[].styles` points to compiled CSS assets mounted only for the selected theme; top-level `styles` instead lasts for the registration. The [Aqua materials](builtins/aqua/aqua.css) adapt [Igor Duca’s Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df) under its [MIT license](builtins/aqua/LICENSE); the [theme-style decision](../../../../.agents/notes/implemented/feature/2026-12-25-extension-theme-styles.md) records why a selection stays window-local.
+With Developer mode and **Beta → Internal extensions** enabled, open **Settings → Plugins → Aqua** and toggle **Aqua Classic**. This light theme is a window-local preview: toggling it off, choosing a built-in appearance, or closing the workspace restores the host appearance. A theme declares its material paints as `tokens.paint` values that the host writes to documented `--lody-paint-*` root variables; component token groups read them, so themes never select host DOM and new components inherit the finish. Top-level `styles` remains for extension-owned markup, not themes. The [Aqua paints](builtins/aqua/index.ts) adapt [Igor Duca’s Aqua registry](https://github.com/igorfelipeduca/aqua/tree/d72926188b9b7259bd513f1502ba8c75e60a09df) under its [MIT license](builtins/aqua/LICENSE); the [theme-paint decision](../../../../.agents/notes/implemented/feature/2026-12-15-theme-paint-tokens.md) records the material contract and why selection stays window-local.
 
 ## Module map
 
-| Module | Responsibility |
-| --- | --- |
-| `builtins/` | Compiled product client definitions |
-| `catalog-subscriber.tsx` | Workspace reads, machine catalog polling and workflow catalog publication |
-| `workspace-catalog.ts` | Authenticated machine metadata and control/query ports; no executable bytes |
-| `client-host-provider.tsx` | Workspace admission, catalog reconciliation and independent teardown |
-| `client-host.ts` | Static registration, query invalidation, abort and retryable cleanup |
-| `workspace-plugin-registry.ts` / `surface-factory.tsx` | Query, command, configuration and UI extension bindings |
-| `workspace-client.ts` / `workspace-resources.ts` | Visible workspace projections and authorized resource reads |
-| `shell-surfaces.tsx` / `plugin-route.tsx` | Sidebar, screen, project-page, settings and Session-panel surfaces |
-| `../components/settings/plugin-inspector.tsx` | Internal extension controls, lifecycle/fence diagnostics and portable workflow sharing entry |
+| Module                                                 | Responsibility                                                                               |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `builtins/`                                            | Compiled product client definitions                                                          |
+| `catalog-subscriber.tsx`                               | Workspace reads, machine catalog polling and workflow catalog publication                    |
+| `workspace-catalog.ts`                                 | Authenticated machine metadata and control/query ports; no executable bytes                  |
+| `client-host-provider.tsx`                             | Workspace admission, catalog reconciliation and independent teardown                         |
+| `client-host.ts`                                       | Static registration, query invalidation, abort and retryable cleanup                         |
+| `workspace-plugin-registry.ts` / `surface-factory.tsx` | Query, command, configuration and UI extension bindings                                      |
+| `workspace-client.ts` / `workspace-resources.ts`       | Visible workspace projections and authorized resource reads                                  |
+| `shell-surfaces.tsx` / `plugin-route.tsx`              | Sidebar, screen, project-page, settings and Session-panel surfaces                           |
+| `../components/settings/plugin-inspector.tsx`          | Internal extension controls, lifecycle/fence diagnostics and portable workflow sharing entry |
 
 ## Lifetime and calls
 

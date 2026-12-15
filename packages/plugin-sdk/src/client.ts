@@ -532,7 +532,6 @@ export interface ClientPluginRegistry {
       readonly label: string;
       readonly appearance: 'dark' | 'light';
       readonly seed: PluginThemeSeedColors;
-      readonly styles?: readonly string[];
       readonly tokens?: PluginThemeTokens;
     }): void;
   };
