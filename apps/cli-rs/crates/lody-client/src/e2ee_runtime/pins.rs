@@ -48,7 +48,7 @@ pub(super) fn validate_security_mode(mode: &WorkspaceSecurityMode) -> PortResult
 pub(super) fn check_pin_isolation_for_workspace(
     isolation: &RwLock<PinIsolationState>,
     workspace_id: &WorkspaceId,
-    require_encrypted_store: bool,
+    _require_encrypted_store: bool,
 ) -> PortResult<()> {
     let iso = isolation.read();
     if let Some((_, reason)) = iso.corrupt_entries.get(workspace_id) {
@@ -60,7 +60,9 @@ pub(super) fn check_pin_isolation_for_workspace(
             ),
         ));
     }
-    if require_encrypted_store && let Some(ref reason) = iso.whole_file_error {
+    // Whole-file corruption makes it impossible to distinguish encrypted vs plaintext pins,
+    // so never silently fail open to Plaintext.
+    if let Some(ref reason) = iso.whole_file_error {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             format!("pin_store_isolated: {reason}"),
@@ -227,8 +229,7 @@ pub(super) fn verify_and_pin_mode_persisted(
     next_mode: &WorkspaceSecurityMode,
 ) -> PortResult<()> {
     validate_security_mode(next_mode)?;
-    let require_encrypted_store = !matches!(next_mode, WorkspaceSecurityMode::Plaintext);
-    check_pin_isolation_for_workspace(pin_isolation, workspace_id, require_encrypted_store)?;
+    check_pin_isolation_for_workspace(pin_isolation, workspace_id, true)?;
 
     let mut guard = pins.write();
     let mut changed = false;

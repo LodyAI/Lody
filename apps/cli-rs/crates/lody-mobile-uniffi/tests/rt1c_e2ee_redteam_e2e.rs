@@ -129,12 +129,141 @@ struct MockConvexState {
     vault_current: Option<String>,
     fail_has_account_vault: bool,
     fail_member_submit: bool,
+    fail_history: bool,
+    tamper_submit_workspace_id: Option<String>,
+    omit_members_in_workspaces: bool,
+    omit_inline_sharing_version: bool,
     called_paths: Vec<String>,
+    called_with_kind: Vec<(String, String)>,
 }
 
 #[derive(Clone, Default)]
 struct MockConvexServer {
     state: Arc<Mutex<MockConvexState>>,
+}
+
+fn bad_request(code: &str, msg: impl Into<String>) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "status": "error",
+            "errorData": { "code": code, "message": msg.into() },
+        })),
+    )
+}
+
+fn check_exact_keys(
+    obj: &serde_json::Map<String, Value>,
+    required: &[&str],
+    optional: &[&str],
+    context: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    for req in required {
+        if !obj.contains_key(*req) {
+            return Err(bad_request(
+                "CONTRACT_MISSING_FIELD",
+                format!("{context}: missing required field '{req}'"),
+            ));
+        }
+    }
+    for key in obj.keys() {
+        if !required.contains(&key.as_str()) && !optional.contains(&key.as_str()) {
+            return Err(bad_request(
+                "CONTRACT_EXTRA_FIELD",
+                format!("{context}: unexpected extra field '{key}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn decode_crockford_ledger_user_id(user_id: &[u8; 32]) -> Option<String> {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let char_len = usize::from(user_id[0]);
+    if char_len == 0 || char_len > 49 {
+        return None;
+    }
+    let payload = &user_id[1..];
+    let mut out = String::with_capacity(char_len);
+    for index in 0..char_len {
+        let mut digit = 0usize;
+        for offset in 0..5 {
+            let bit_idx = index * 5 + offset;
+            let byte_idx = bit_idx / 8;
+            let bit_in_byte = 7 - bit_idx % 8;
+            digit = (digit << 1) | usize::from((payload[byte_idx] >> bit_in_byte) & 1);
+        }
+        out.push(char::from(ALPHABET[digit]));
+    }
+    Some(out)
+}
+
+fn expected_convex_method_kind(path: &str) -> Option<&'static str> {
+    Some(match path {
+        "e2eeWorkspaces:create"
+        | "e2eeWorkspaces:history"
+        | "e2eeWorkspaces:historyBatch"
+        | "e2eeWorkspaces:appendRecord"
+        | "e2eeWorkspaces:appendRecordsBatch"
+        | "e2eeWorkspaces:deleteWorkspace"
+        | "e2eeMachineSharing:readHead"
+        | "e2eeMachineSharing:readVersion"
+        | "e2eeMachineSharing:readRequest"
+        | "e2eeMachineSharing:commit"
+        | "e2eeContent:contentStreamsToken" => "action",
+        "e2eeWorkspaces:describe"
+        | "e2eeWorkspaces:ledgerHead"
+        | "e2eeWorkspaces:memberProfiles"
+        | "e2eeMembers:workspaces"
+        | "e2eeMembers:preview"
+        | "e2eeMembers:pending"
+        | "e2eeMembers:read"
+        | "e2eeMembers:claim"
+        | "e2eeAccountPairing:pending"
+        | "e2eeAccountPairing:read"
+        | "e2eeAccountPairing:claim"
+        | "e2eeAutomaticPairing:pending"
+        | "e2eeAutomaticPairing:read"
+        | "e2eeMachinePairing:inspect"
+        | "e2eeMachinePairing:bootstrap"
+        | "e2eeMachinePairing:workspaceEntitlement"
+        | "e2eeMachineSharing:listVersions"
+        | "e2eeEpochStaging:readGroup"
+        | "e2eeMailbox:read"
+        | "e2eeMailbox:fetch"
+        | "e2eeMailbox:status"
+        | "e2eeMailbox:batchStatus"
+        | "e2eeRecoveryVault:hasAccountVault"
+        | "e2eeRecoveryVault:replacementState"
+        | "e2eeRecoveryVault:readEntry"
+        | "e2eeRecoveryVault:readEntries"
+        | "e2eeRecoveryVault:readIndex" => "query",
+        "e2eeWorkspaces:reportDeviceProfile"
+        | "e2eeMembers:createInvitation"
+        | "e2eeMembers:submit"
+        | "e2eeMembers:retire"
+        | "e2eeMembers:reject"
+        | "e2eeMembers:revoke"
+        | "e2eeAccountPairing:submit"
+        | "e2eeAccountPairing:decline"
+        | "e2eeAccountPairing:publish"
+        | "e2eeAutomaticPairing:exchange"
+        | "e2eeMachinePairing:begin"
+        | "e2eeMachinePairing:cancel"
+        | "e2eeMachinePairing:authorizeExisting"
+        | "e2eeMachinePairing:complete"
+        | "e2eeEpochStaging:stageGroup"
+        | "e2eeMailbox:put"
+        | "e2eeMailbox:report"
+        | "e2eeMailbox:repair"
+        | "e2eeRecoveryVault:putImmutable"
+        | "e2eeRecoveryVault:compareAndSwapIndex"
+        | "e2eeRecoveryVault:reserveReplacementVault"
+        | "e2eeRecoveryVault:finishReplacement"
+        | "e2eeRecoveryVault:abandonReplacement"
+        | "e2eeRecoveryVault:deleteUnreferenced" => "mutation",
+        _ => return None,
+    })
 }
 
 async fn handle_convex_token() -> (StatusCode, Json<Value>) {
@@ -144,9 +273,31 @@ async fn handle_convex_token() -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn handle_convex_rpc(
+async fn handle_convex_query(
     State(srv): State<MockConvexServer>,
     Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    handle_convex_rpc(srv, "query", body).await
+}
+
+async fn handle_convex_mutation(
+    State(srv): State<MockConvexServer>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    handle_convex_rpc(srv, "mutation", body).await
+}
+
+async fn handle_convex_action(
+    State(srv): State<MockConvexServer>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    handle_convex_rpc(srv, "action", body).await
+}
+
+async fn handle_convex_rpc(
+    srv: MockConvexServer,
+    method_kind: &str,
+    body: Value,
 ) -> (StatusCode, Json<Value>) {
     let path = body
         .get("path")
@@ -154,8 +305,18 @@ async fn handle_convex_rpc(
         .unwrap_or("")
         .to_string();
     let args = body.get("args").cloned().unwrap_or(Value::Null);
+    if let Some(expected_kind) = expected_convex_method_kind(&path)
+        && expected_kind != method_kind
+    {
+        return bad_request(
+            "WRONG_CONVEX_METHOD_KIND",
+            format!("{path} must be invoked as '{expected_kind}', got '{method_kind}'"),
+        );
+    }
     let mut st = srv.state.lock().expect("mock convex state");
     st.called_paths.push(path.clone());
+    st.called_with_kind
+        .push((method_kind.to_string(), path.clone()));
 
     let value: Value = match path.as_str() {
         "e2eeWorkspaces:create" => {
@@ -178,6 +339,14 @@ async fn handle_convex_rpc(
             json!({ "workspaceId": ws_id })
         }
         "e2eeWorkspaces:history" => {
+            if st.fail_history {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(
+                        json!({ "status": "error", "errorData": { "code": "INJECTED_HISTORY_FAIL" } }),
+                    ),
+                );
+            }
             let ws_id = args["workspaceId"].as_str().unwrap_or("").to_string();
             let Some(ws) = st.workspaces.get(&ws_id) else {
                 return (
@@ -256,19 +425,21 @@ async fn handle_convex_rpc(
         "e2eeMembers:workspaces" => {
             let mut items = Vec::new();
             for (ws_id, ws) in &st.workspaces {
-                let mut membership_id: Option<String> = None;
+                let mut members = Vec::new();
                 let rec_vecs: Vec<Vec<u8>> = ws
                     .records_hex
                     .iter()
                     .filter_map(|h| loro_e2ee::from_hex(h).ok())
                     .collect();
                 let slices: Vec<&[u8]> = rec_vecs.iter().map(Vec::as_slice).collect();
-                if let (Some(gid), Some(last_bytes)) = (
-                    loro_e2ee::from_hex(&ws.genesis_hash)
-                        .ok()
-                        .and_then(|v| <[u8; 32]>::try_from(v).ok()),
-                    rec_vecs.last(),
-                ) && let Ok(last_hash) = hash_record_bytes(last_bytes, &ProtocolProfile::LODY_V1)
+                if !st.omit_members_in_workspaces
+                    && let (Some(gid), Some(last_bytes)) = (
+                        loro_e2ee::from_hex(&ws.genesis_hash)
+                            .ok()
+                            .and_then(|v| <[u8; 32]>::try_from(v).ok()),
+                        rec_vecs.last(),
+                    )
+                    && let Ok(last_hash) = hash_record_bytes(last_bytes, &ProtocolProfile::LODY_V1)
                     && let Ok(view) = CoreLedgerVerifier::default().verify_ledger(
                         gid,
                         &slices,
@@ -278,26 +449,71 @@ async fn handle_convex_rpc(
                         },
                         &ProtocolProfile::LODY_V1,
                     )
-                    && let Some((mid, _)) = view.inspect_state().members.iter().next()
                 {
-                    membership_id = Some(loro_e2ee::to_lower_hex(mid));
+                    for (idx, (mid, member)) in view.inspect_state().members.iter().enumerate() {
+                        let acct = decode_crockford_ledger_user_id(&member.user_id)
+                            .unwrap_or_else(|| loro_e2ee::to_lower_hex(&member.user_id));
+                        members.push(json!({
+                            "id": format!("convex-member-doc-{idx}"),
+                            "membershipId": loro_e2ee::to_lower_hex(mid),
+                            "userId": acct,
+                            "role": "owner",
+                            "user": {
+                                "id": acct,
+                                "name": "Owner",
+                                "email": "owner@lody.test",
+                            },
+                        }));
+                    }
                 }
+                // Production `e2eeMembers:workspaces` omits top-level `membershipId`.
                 items.push(json!({
                     "id": ws_id,
-                    "workspaceId": ws_id,
                     "name": ws_id,
                     "slug": ws_id,
                     "contentMode": "e2ee",
                     "contentModeVersion": 2,
+                    "cryptoOrgId": format!("org-{ws_id}"),
                     "genesisHash": ws.genesis_hash,
-                    "membershipId": membership_id,
                     "role": "owner",
-                    "members": [],
+                    "members": members,
                 }));
             }
             Value::Array(items)
         }
         "e2eeMembers:createInvitation" => {
+            let Some(args_obj) = args.as_object() else {
+                return bad_request("BAD_ARGS", "createInvitation args must be an object");
+            };
+            if let Err(resp) = check_exact_keys(
+                args_obj,
+                &["workspaceId", "credential", "offer"],
+                &["cliToken", "email"],
+                "e2eeMembers:createInvitation",
+            ) {
+                return resp;
+            }
+            let Some(offer_obj) = args["offer"].as_object() else {
+                return bad_request("BAD_ARGS", "createInvitation offer must be an object");
+            };
+            if let Err(resp) = check_exact_keys(
+                offer_obj,
+                &[
+                    "version",
+                    "workspaceId",
+                    "genesisHash",
+                    "endorser",
+                    "token",
+                    "mode",
+                    "expiresAt",
+                    "checkpointPosition",
+                    "checkpointHash",
+                ],
+                &["genesisRecordHex", "signature"],
+                "e2eeMembers:createInvitation.offer",
+            ) {
+                return resp;
+            }
             let tok = args["offer"]["token"].as_str().unwrap_or("tok").to_string();
             st.invites.insert(
                 tok.clone(),
@@ -335,6 +551,17 @@ async fn handle_convex_rpc(
             }
         }
         "e2eeMembers:submit" => {
+            let Some(args_obj) = args.as_object() else {
+                return bad_request("BAD_ARGS", "submit args must be an object");
+            };
+            if let Err(resp) = check_exact_keys(
+                args_obj,
+                &["token", "keyPackageHex"],
+                &["requestMac"],
+                "e2eeMembers:submit",
+            ) {
+                return resp;
+            }
             if st.fail_member_submit {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -343,18 +570,35 @@ async fn handle_convex_rpc(
                     ),
                 );
             }
+            let tok = args["token"].as_str().unwrap_or("");
+            let Some(inv) = st.invites.get(tok).cloned() else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "status": "error", "errorData": { "code": "INVITE_NOT_FOUND" } })),
+                );
+            };
+            let offer_ws_id = inv["offer"]["workspaceId"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let reply_ws_id = st
+                .tamper_submit_workspace_id
+                .clone()
+                .unwrap_or_else(|| offer_ws_id.clone());
             st.next_req_seq += 1;
             let rid = format!("join-req-{}", st.next_req_seq);
-            let tok = args["token"].as_str().unwrap_or("");
             let pkg_raw = args["keyPackageHex"].as_str().unwrap_or("");
             let decoded_account = serde_json::from_str::<Value>(pkg_raw)
                 .ok()
-                .map(|_| "member-account-2".to_string())
-                .unwrap_or_else(|| "member-account-2".to_string());
+                .and_then(|v| v["evidenceHex"].as_str().map(ToOwned::to_owned))
+                .and_then(|eh| loro_e2ee::from_hex(&eh).ok())
+                .and_then(|eb| decode_member_evidence(&eb, &ProtocolProfile::LODY_V1).ok())
+                .and_then(|(fields, _)| decode_crockford_ledger_user_id(&fields.user_id))
+                .unwrap_or_else(|| "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj".to_string());
             let mut rec = json!({
                 "id": rid,
                 "requestId": rid,
-                "workspaceId": args["workspaceId"],
+                "workspaceId": reply_ws_id,
                 "accountId": decoded_account,
                 "offer": { "token": tok },
                 "keyPackageHex": pkg_raw,
@@ -363,8 +607,10 @@ async fn handle_convex_rpc(
             if let Some(mac) = args.get("requestMac") {
                 rec["requestMac"] = mac.clone();
             }
-            st.join_requests.insert(rid.clone(), rec);
-            json!({ "requestId": rid, "state": "pending" })
+            if st.tamper_submit_workspace_id.is_none() {
+                st.join_requests.insert(rid.clone(), rec.clone());
+            }
+            rec
         }
         "e2eeMembers:pending" => {
             let ws_id = args["workspaceId"].as_str().unwrap_or("");
@@ -540,7 +786,8 @@ async fn handle_convex_rpc(
                 args["generation"].as_str().unwrap_or(""),
             );
             let mut head = st.sharing_heads.get(&key).cloned().unwrap_or(Value::Null);
-            if args["includeVersion"].as_bool() == Some(true)
+            if !st.omit_inline_sharing_version
+                && args["includeVersion"].as_bool() == Some(true)
                 && !head.is_null()
                 && let Some(versions) = st.sharing_versions.get(&key)
                 && let Some(latest) = versions.last()
@@ -628,6 +875,17 @@ async fn handle_convex_rpc(
             st.staged_groups.get(&key).cloned().unwrap_or(Value::Null)
         }
         "e2eeMailbox:put" => {
+            let Some(args_obj) = args.as_object() else {
+                return bad_request("BAD_ARGS", "e2eeMailbox:put args must be an object");
+            };
+            if let Err(resp) = check_exact_keys(
+                args_obj,
+                &["workspaceId", "credential", "id", "frameHex"],
+                &["cliToken", "includeReceipt"],
+                "e2eeMailbox:put",
+            ) {
+                return resp;
+            }
             let frame_hex = args["frameHex"].as_str().unwrap_or("").to_string();
             let frame_bytes = loro_e2ee::from_hex(&frame_hex).unwrap_or_default();
             let (genesis_hex, epoch, recipient_hex) =
@@ -651,11 +909,6 @@ async fn handle_convex_rpc(
                 "frameHex": frame_hex,
             });
             st.mailbox_puts.push(item);
-            if let Some(req_id) = args["requestId"].as_str()
-                && let Some(req) = st.join_requests.get_mut(req_id)
-            {
-                req["state"] = json!("committed");
-            }
             json!({
                 "frameHex": frame_hex,
                 "slot": {
@@ -668,14 +921,41 @@ async fn handle_convex_rpc(
             })
         }
         "e2eeMailbox:fetch" => {
+            let Some(args_obj) = args.as_object() else {
+                return bad_request("BAD_ARGS", "e2eeMailbox:fetch args must be an object");
+            };
+            if let Err(resp) = check_exact_keys(
+                args_obj,
+                &["workspaceId", "credential", "epoch", "cursor", "limit"],
+                &["cliToken", "includeSlot"],
+                "e2eeMailbox:fetch",
+            ) {
+                return resp;
+            }
             let ws_id = args["workspaceId"].as_str().unwrap_or("");
+            let Some(req_epoch) = args["epoch"].as_u64() else {
+                return bad_request("BAD_ARGS", "e2eeMailbox:fetch requires numeric epoch");
+            };
+            let Some(req_limit) = args["limit"].as_u64().filter(|n| *n > 0) else {
+                return bad_request("BAD_ARGS", "e2eeMailbox:fetch requires positive limit");
+            };
+            if !(args["cursor"].is_null() || args["cursor"].is_string()) {
+                return bad_request(
+                    "BAD_ARGS",
+                    "e2eeMailbox:fetch cursor must be string or null",
+                );
+            }
             let items: Vec<Value> = st
                 .mailbox_puts
                 .iter()
-                .filter(|m| m["workspaceId"].as_str() == Some(ws_id))
+                .filter(|m| {
+                    m["workspaceId"].as_str() == Some(ws_id)
+                        && m["epoch"].as_u64() == Some(req_epoch)
+                })
+                .take(req_limit as usize)
                 .cloned()
                 .collect();
-            json!({ "items": items })
+            json!({ "items": items, "next": Value::Null })
         }
         "e2eeMailbox:batchStatus" => json!({ "installed": 1, "pending": 0, "needsRepair": 0 }),
         "e2eeRecoveryVault:hasAccountVault" => {
@@ -757,9 +1037,9 @@ async fn spawn_mock_convex() -> (SocketAddr, MockConvexServer, tokio::task::Join
     let srv = MockConvexServer::default();
     let app = Router::new()
         .route("/api/auth/convex/token", get(handle_convex_token))
-        .route("/api/query", post(handle_convex_rpc))
-        .route("/api/mutation", post(handle_convex_rpc))
-        .route("/api/action", post(handle_convex_rpc))
+        .route("/api/query", post(handle_convex_query))
+        .route("/api/mutation", post(handle_convex_mutation))
+        .route("/api/action", post(handle_convex_action))
         .with_state(srv.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -837,7 +1117,12 @@ fn p0_4_invite_vectors_tamper_cold_restart_claim_and_r33_plaintext_guard() {
     let admin_dir = admin_tmp.path().to_path_buf();
     let joiner_dir = joiner_tmp.path().to_path_buf();
 
-    let admin = open_and_start_client(&admin_dir, &origin, "inst-admin", "admin-account-1");
+    let admin = open_and_start_client(
+        &admin_dir,
+        &origin,
+        "inst-admin",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
+    );
     let created: Value = serde_json::from_str(
         &admin
             .runtime_call(
@@ -880,7 +1165,7 @@ fn p0_4_invite_vectors_tamper_cold_restart_claim_and_r33_plaintext_guard() {
             &joiner_dir,
             &origin,
             "inst-joiner-guard",
-            "member-account-2",
+            "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj",
         );
         let plain_ws = "ws-existing-plaintext";
         joiner_guard
@@ -935,25 +1220,56 @@ fn p0_4_invite_vectors_tamper_cold_restart_claim_and_r33_plaintext_guard() {
             !pins_text.contains(&ws_id),
             "R33: failed submit MUST NOT persist Encrypted pin for {ws_id}: {pins_text}"
         );
+
+        // R33: Server-returned `submitted.workspaceId != offer.workspaceId` MUST fail closed before pin!
+        srv.state.lock().unwrap().tamper_submit_workspace_id = Some(plain_ws.to_string());
+        let mismatch_err = joiner_guard
+            .runtime_call(
+                "e2eeInviteJoin".to_string(),
+                json!({ "memberOffer": invite_url }).to_string(),
+            )
+            .expect_err("R33: mismatched submitted.workspaceId MUST fail closed");
+        srv.state.lock().unwrap().tamper_submit_workspace_id = None;
+        assert!(matches!(
+            mismatch_err,
+            MobileClientError::Failed { ref code, .. } if code == "forbidden"
+        ));
+        joiner_guard
+            .verify_plaintext_workspace(plain_ws.to_string())
+            .expect("R33: mismatched submit must not alter plaintext pin");
+        let pins_after_mismatch = std::fs::read_to_string(&pin_path).unwrap_or_default();
+        assert!(!pins_after_mismatch.contains(&ws_id));
+        srv.state.lock().unwrap().join_requests.clear();
         joiner_guard.stop().expect("stop joiner_guard");
     }
 
-    // 3. Real joiner submits join -> verify v2 JSON keyPackage + byte-exact member.ts MAC!
+    // 3. Real joiner submits join (including idempotent retry after failed submit) ->
+    //    verify v2 JSON keyPackage + byte-exact member.ts MAC!
     let joiner_clean_tmp = TempDir::new().expect("joiner clean");
     let joiner_clean_dir = joiner_clean_tmp.path().to_path_buf();
     let joiner = open_and_start_client(
         &joiner_clean_dir,
         &origin,
         "inst-joiner",
-        "member-account-2",
+        "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj",
     );
+    srv.state.lock().unwrap().fail_member_submit = true;
+    drop(
+        joiner
+            .runtime_call(
+                "e2eeInviteJoin".to_string(),
+                json!({ "memberOffer": invite_url }).to_string(),
+            )
+            .expect_err("first transient submit failure"),
+    );
+    srv.state.lock().unwrap().fail_member_submit = false;
     let join_res: Value = serde_json::from_str(
         &joiner
             .runtime_call(
                 "e2eeInviteJoin".to_string(),
                 json!({ "memberOffer": invite_url }).to_string(),
             )
-            .expect("e2eeInviteJoin"),
+            .expect("idempotent retry of e2eeInviteJoin"),
     )
     .expect("parse joinRes");
     assert_eq!(join_res["status"], "pending");
@@ -1027,7 +1343,12 @@ fn p0_4_invite_vectors_tamper_cold_restart_claim_and_r33_plaintext_guard() {
     joiner.stop().expect("stop joiner before approval");
 
     // 4. Cold-restarted Admin unlocks existing KEK custody, loads link secret from KEK (R39), verifies MAC & safety number!
-    let admin = open_and_start_client(&admin_dir, &origin, "inst-admin-2", "admin-account-1");
+    let admin = open_and_start_client(
+        &admin_dir,
+        &origin,
+        "inst-admin-2",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
+    );
     admin
         .execute_json(
             json!({
@@ -1147,7 +1468,7 @@ fn p0_4_invite_vectors_tamper_cold_restart_claim_and_r33_plaintext_guard() {
         &joiner_clean_dir,
         &origin,
         "inst-joiner-2",
-        "member-account-2",
+        "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj",
     );
     let claimed_refresh: Value = serde_json::from_str(
         &joiner_restarted
@@ -1208,7 +1529,7 @@ fn p0_5_recovery_vault_zero_fake_success_and_real_seal_restore() {
         admin_tmp.path(),
         &origin,
         "inst-vault-admin",
-        "admin-vault-1",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
     );
     let created: Value = serde_json::from_str(
         &admin
@@ -1305,6 +1626,44 @@ fn p0_5_recovery_vault_zero_fake_success_and_real_seal_restore() {
     assert_eq!(plan1["vaultPlan"]["hasFile"], true);
     assert_eq!(plan1["vaultPlan"]["workspaces"][0]["backedUp"], true);
 
+    // 4b. Calling `vaultSetup` again when an account vault already exists MUST fail cleanly
+    // without creating an orphan vault!
+    let puts_before_dup = srv
+        .state
+        .lock()
+        .unwrap()
+        .called_paths
+        .iter()
+        .filter(|p| p.as_str() == "e2eeRecoveryVault:putImmutable")
+        .count();
+    let dup_setup_err = admin
+        .runtime_call(
+            "e2eeRecovery".to_string(),
+            json!({ "operation": "vaultSetup" }).to_string(),
+        )
+        .expect_err("vaultSetup MUST NOT create orphan vault when vault already exists");
+    assert!(matches!(
+        dup_setup_err,
+        MobileClientError::Failed { ref code, .. } if code == "conflict"
+    ));
+    let puts_after_dup = srv
+        .state
+        .lock()
+        .unwrap()
+        .called_paths
+        .iter()
+        .filter(|p| p.as_str() == "e2eeRecoveryVault:putImmutable")
+        .count();
+    assert_eq!(puts_after_dup, puts_before_dup);
+    assert!(
+        srv.state
+            .lock()
+            .unwrap()
+            .called_with_kind
+            .contains(&("action".to_string(), "e2eeWorkspaces:history".to_string())),
+        "P0-1: e2eeWorkspaces:history MUST be invoked as Convex action"
+    );
+
     // 5. `VaultSetPassword` on existing vault adds password slot on the SAME `vaultId`!
     let set_pw: Value = serde_json::from_str(
         &admin
@@ -1373,7 +1732,45 @@ fn p0_5_recovery_vault_zero_fake_success_and_real_seal_restore() {
     }
 
     let cold_tmp = TempDir::new().expect("cold tmp");
-    let cold = open_and_start_client(cold_tmp.path(), &origin, "inst-cold-vault", "admin-vault-1");
+    let cold = open_and_start_client(
+        cold_tmp.path(),
+        &origin,
+        "inst-cold-vault",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
+    );
+    let puts_before_fail_hist = srv
+        .state
+        .lock()
+        .unwrap()
+        .called_paths
+        .iter()
+        .filter(|p| p.as_str() == "e2eeRecoveryVault:putImmutable")
+        .count();
+    srv.state.lock().unwrap().fail_history = true;
+    // Also remove existing vault temporarily so vaultSetup reaches history prefetch rather than early-conflict.
+    let saved_vault_current = srv.state.lock().unwrap().vault_current.take();
+    drop(
+        admin
+            .runtime_call(
+                "e2eeRecovery".to_string(),
+                json!({ "operation": "vaultSetup" }).to_string(),
+            )
+            .expect_err("vaultSetup MUST fail if e2eeWorkspaces:history fails"),
+    );
+    let puts_after_fail_hist = srv
+        .state
+        .lock()
+        .unwrap()
+        .called_paths
+        .iter()
+        .filter(|p| p.as_str() == "e2eeRecoveryVault:putImmutable")
+        .count();
+    assert_eq!(
+        puts_after_fail_hist, puts_before_fail_hist,
+        "P0-1: vaultSetup MUST NOT write putImmutable if history prefetch failed"
+    );
+    srv.state.lock().unwrap().fail_history = false;
+    srv.state.lock().unwrap().vault_current = saved_vault_current;
     let cold_err = cold
         .runtime_call(
             "e2eeRecovery".to_string(),
@@ -1473,7 +1870,7 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
         control_api_url: origin.clone(),
         auth_issuer_url: origin,
         streams_sync_url: None,
-        user_id: Some("admin-mach-1".to_string()),
+        user_id: Some("2w8hg7s65mt3pgj9a1bnwsbcedx48wr".to_string()),
     })
     .expect("open admin");
     admin
@@ -1506,7 +1903,28 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
         .unwrap()
         .first()
         .and_then(|v| v["timestampMs"].as_u64())
-        .unwrap_or(0);
+        .unwrap_or_else(|| {
+            let probe_offer: Value = serde_json::from_str(
+                &admin
+                    .runtime_call(
+                        "e2eeMachineOffer".to_string(),
+                        json!({
+                            "operation": "create",
+                            "workspaceId": ws_id,
+                            "deploymentUrl": "https://api.lody.test",
+                            "ingressUrl": "https://streams.lody.test",
+                            "ttlMs": 1_000,
+                        })
+                        .to_string(),
+                    )
+                    .expect("probe offer create"),
+            )
+            .expect("parse probe offer");
+            probe_offer["expiresAt"]
+                .as_u64()
+                .expect("probe expiresAt")
+                .saturating_sub(1_000)
+        });
 
     // 1. R41: Default machine offer TTL MUST be 10 minutes (600_000 ms), NOT 30 min.
     let default_offer: Value = serde_json::from_str(
@@ -1683,15 +2101,17 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
     assert_eq!(pol["sharedWithTeam"], true);
     assert_eq!(pol["projects"], json!(["proj-alpha", "proj-beta"]));
 
-    // Tampered machine sharing frameHex MUST fail closed!
-    {
+    // Tampered machine sharing frameHex MUST fail closed! (Save/restore so subsequent R14 tests keep working.)
+    let saved_sharing_frame = {
         let mut st = srv.state.lock().unwrap();
         let ver_list = st.sharing_versions.values_mut().next().unwrap();
-        let mut corrupted = loro_e2ee::from_hex(ver_list[0]["frameHex"].as_str().unwrap()).unwrap();
+        let orig = ver_list[0]["frameHex"].clone();
+        let mut corrupted = loro_e2ee::from_hex(orig.as_str().unwrap()).unwrap();
         let last_idx = corrupted.len() - 1;
         corrupted[last_idx] ^= 0x5A;
         ver_list[0]["frameHex"] = json!(loro_e2ee::to_lower_hex(&corrupted));
-    }
+        orig
+    };
     drop(
         admin
             .runtime_call(
@@ -1700,6 +2120,11 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
             )
             .expect_err("R34: tampered machine sharing frameHex MUST fail verification"),
     );
+    {
+        let mut st = srv.state.lock().unwrap();
+        let ver_list = st.sharing_versions.values_mut().next().unwrap();
+        ver_list[0]["frameHex"] = saved_sharing_frame;
+    }
 
     // 5. R14: Re-admit SAME `mach-rt1c-1` with new keys -> `replaces: Some(prev_device_id)` & epoch rotates!
     let offer_2: Value = serde_json::from_str(
@@ -1803,13 +2228,72 @@ fn p1_machine_sharing_r34_and_re_admission_r14_r43_r12_r41() {
     let expected_mbox_id_2 = loro_e2ee::to_lower_hex(&sha256_bytes(&id_in_2)[..16]);
     assert_eq!(put_2["id"], expected_mbox_id_2);
 
+    // R14: After re-admitting `mach-rt1c-1` (`replaces: Some(prev_device_id)`),
+    // e2eeMachineSharingList & e2eeMachineSharingUpdate MUST still resolve historical generation!
+    let listed_after_replace: Value = serde_json::from_str(
+        &admin
+            .runtime_call(
+                "e2eeMachineSharingList".to_string(),
+                json!({ "workspaceId": ws_id }).to_string(),
+            )
+            .expect("R14: e2eeMachineSharingList after machine replacement"),
+    )
+    .expect("parse listed_after_replace");
+    assert_eq!(
+        listed_after_replace["policies"][0]["machineId"],
+        "mach-rt1c-1"
+    );
+    assert_eq!(listed_after_replace["policies"][0]["sharedWithTeam"], true);
+    assert_eq!(
+        listed_after_replace["policies"][0]["projects"],
+        json!(["proj-alpha", "proj-beta"])
+    );
+    let updated_after_replace: Value = serde_json::from_str(
+        &admin
+            .runtime_call(
+                "e2eeMachineSharingUpdate".to_string(),
+                json!({
+                    "workspaceId": ws_id,
+                    "machineId": "mach-rt1c-1",
+                    "sharedWithTeam": true,
+                    "projects": ["proj-gamma"],
+                })
+                .to_string(),
+            )
+            .expect("R14: e2eeMachineSharingUpdate after machine replacement"),
+    )
+    .expect("parse updated_after_replace");
+    assert_eq!(updated_after_replace["ok"], true);
+    srv.state.lock().unwrap().omit_inline_sharing_version = true;
+    let listed_v2: Value = serde_json::from_str(
+        &admin
+            .runtime_call(
+                "e2eeMachineSharingList".to_string(),
+                json!({ "workspaceId": ws_id }).to_string(),
+            )
+            .expect("R14: list updated policy after replacement"),
+    )
+    .expect("parse listed_v2");
+    assert_eq!(listed_v2["policies"][0]["projects"], json!(["proj-gamma"]));
+    {
+        let st = srv.state.lock().unwrap();
+        assert!(st.called_with_kind.contains(&(
+            "action".to_string(),
+            "e2eeMachineSharing:readHead".to_string()
+        )));
+        assert!(st.called_with_kind.contains(&(
+            "action".to_string(),
+            "e2eeMachineSharing:readVersion".to_string()
+        )));
+    }
+
     admin.stop().expect("stop admin");
 }
 
 #[test]
 fn p1_account_pairing_r09_dual_device_roundtrip() {
     let rt = tokio::runtime::Runtime::new().expect("tokio rt");
-    let (addr, _srv, handle) = rt.block_on(spawn_mock_convex());
+    let (addr, srv, handle) = rt.block_on(spawn_mock_convex());
     let origin = format!("http://{addr}");
     let _guard = handle;
 
@@ -1819,7 +2303,7 @@ fn p1_account_pairing_r09_dual_device_roundtrip() {
         admin_tmp.path(),
         &origin,
         "inst-pair-admin",
-        "shared-account-1",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
     );
     let created: Value = serde_json::from_str(
         &admin
@@ -1837,7 +2321,7 @@ fn p1_account_pairing_r09_dual_device_roundtrip() {
         peer_tmp.path(),
         &origin,
         "inst-pair-peer",
-        "shared-account-1",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
     );
     let req_start: Value = serde_json::from_str(
         &peer
@@ -1956,6 +2440,30 @@ fn p1_account_pairing_r09_dual_device_roundtrip() {
 
     admin.stop().expect("stop admin");
     peer.stop().expect("stop peer");
+
+    // R09 ledger fallback: when `e2eeMembers:workspaces` omits BOTH top-level `membershipId`
+    // AND `members[]`, requester resolves `memberId` from verified `e2eeWorkspaces:history`!
+    srv.state.lock().unwrap().omit_members_in_workspaces = true;
+    let peer_fb_tmp = TempDir::new().expect("peer fallback tmpdir");
+    let peer_fb = open_and_start_client(
+        peer_fb_tmp.path(),
+        &origin,
+        "inst-pair-peer-fb",
+        "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
+    );
+    let fb_start: Value = serde_json::from_str(
+        &peer_fb
+            .runtime_call(
+                "e2eePairStart".to_string(),
+                json!({ "mode": "requester", "deviceLabel": "iPad-Fallback" }).to_string(),
+            )
+            .expect(
+                "R09: requester MUST resolve memberId via ledger history when members[] is absent",
+            ),
+    )
+    .expect("parse fb_start");
+    assert!(fb_start["pairingSessionId"].as_str().is_some());
+    peer_fb.stop().expect("stop peer_fb");
 }
 
 #[test]
@@ -2054,17 +2562,16 @@ fn p2_pins_r46_r47_genesis_validation_and_corrupt_pin_isolation() {
         assert!(persisted_after["pins"]["ws-enc-ok"].is_object());
     }
 
-    // 3. R46 Scenario B: Corrupt entire workspace_mode_pins.json ->
-    //    plaintext workspaces still work AND bad file is NOT silently wiped!
+    // 3. P2: Corrupt entire workspace_mode_pins.json MUST fail closed (NOT silently fail open
+    //    to Plaintext!) AND bad file MUST NOT be silently wiped!
     let raw_corrupt_bytes = b"{not valid json!!!";
     std::fs::write(&pin_file, raw_corrupt_bytes).unwrap();
     {
         let client = open_and_start_client(&data_dir, "https://control.invalid", "inst-r46b", "u1");
-        client
+        let plain_err = client
             .verify_plaintext_workspace("ws-plain-ok".to_string())
-            .expect(
-                "R46: plaintext workspace must NOT be locked out when whole pin file is corrupt",
-            );
+            .expect_err("P2: corrupt whole pin file MUST NOT silently fail open to Plaintext");
+        assert!(plain_err.to_string().contains("pin_store_isolated"));
         let enc_err = client
             .execute_json(
                 json!({
@@ -2087,6 +2594,117 @@ fn p2_pins_r46_r47_genesis_validation_and_corrupt_pin_isolation() {
             raw_corrupt_bytes,
             "R46: corrupt pin file MUST NOT be silently wiped on disk"
         );
+    }
+}
+
+#[test]
+fn p0_static_scan_convex_action_kinds_and_crockford_vectors() {
+    // 1. Static drift guard: scan `apps/cli-rs/crates/lody-client/src/e2ee_runtime/**`
+    //    to confirm Convex `action` endpoints are NEVER invoked with `"query"` or `"mutation"`.
+    let runtime_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../lody-client/src/e2ee_runtime");
+    let required_actions = [
+        "e2eeWorkspaces:history",
+        "e2eeWorkspaces:create",
+        "e2eeWorkspaces:appendRecord",
+        "e2eeWorkspaces:deleteWorkspace",
+        "e2eeMachineSharing:readHead",
+        "e2eeMachineSharing:readVersion",
+        "e2eeMachineSharing:readRequest",
+        "e2eeMachineSharing:commit",
+    ];
+    let mut found_counts = std::collections::BTreeMap::<&str, usize>::new();
+    for entry in std::fs::read_dir(&runtime_dir).expect("read e2ee_runtime dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|s| s.to_str()) != Some("rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read rs file");
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = src[search_from..].find("call_convex(") {
+            let abs_idx = search_from + rel_idx;
+            let call_window_end = (abs_idx + 220).min(src.len());
+            let call_snippet = &src[abs_idx..call_window_end];
+            for &action_path in &required_actions {
+                let quoted = format!("\"{action_path}\"");
+                if call_snippet.contains(&quoted) {
+                    assert!(
+                        call_snippet.contains("\"action\""),
+                        "Convex endpoint {action_path} in {} must be called as \"action\", got snippet: {call_snippet:?}",
+                        path.display()
+                    );
+                    assert!(
+                        !call_snippet.contains("\"query\"")
+                            && !call_snippet.contains("\"mutation\""),
+                        "Convex endpoint {action_path} in {} drifted to non-action in snippet: {call_snippet:?}",
+                        path.display()
+                    );
+                    *found_counts.entry(action_path).or_insert(0) += 1;
+                }
+            }
+            search_from = abs_idx + "call_convex(".len();
+        }
+    }
+    for action_path in [
+        "e2eeWorkspaces:history",
+        "e2eeWorkspaces:deleteWorkspace",
+        "e2eeMachineSharing:readHead",
+        "e2eeMachineSharing:readVersion",
+    ] {
+        assert!(
+            found_counts.get(action_path).copied().unwrap_or(0) > 0,
+            "expected at least one call site for {action_path} in e2ee_runtime"
+        );
+    }
+
+    // 2. Cross-language Crockford vector guard (`packages/e2ee-core/test/foundation.test.ts`):
+    //    Verify real ledger records created for the two frozen TS Crockford test vectors
+    //    encode the exact 32-byte userId bytes in genesis & membership records!
+    let rt = tokio::runtime::Runtime::new().expect("tokio rt");
+    let (addr, srv, handle) = rt.block_on(spawn_mock_convex());
+    let origin = format!("http://{addr}");
+    let _guard = handle;
+
+    let vectors = [
+        (
+            "2w8hg7s65mt3pgj9a1bnwsbcedx48wr",
+            "1f1711181f262d343b424950575e656c737a4473000000000000000000000000",
+        ),
+        (
+            "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj",
+            "25ffffffff07a5acb3bac1c8cfd6dde4ebf2f900070e1ca90000000000000000",
+        ),
+    ];
+    for (idx, (account_id, expected_uid_hex)) in vectors.into_iter().enumerate() {
+        let tmp = TempDir::new().expect("vec tmp");
+        let client =
+            open_and_start_client(tmp.path(), &origin, &format!("inst-vec-{idx}"), account_id);
+        let created: Value = serde_json::from_str(
+            &client
+                .runtime_call(
+                    "e2eeCreateWorkspace".to_string(),
+                    json!({ "name": format!("Vec WS {idx}") }).to_string(),
+                )
+                .expect("create vec ws"),
+        )
+        .expect("parse create");
+        let ws_id = created["workspaceId"].as_str().unwrap().to_string();
+        let creator_uid_hex = {
+            let st = srv.state.lock().unwrap();
+            let rec0_hex = &st.workspaces[&ws_id].records_hex[0];
+            let rec_bytes = loro_e2ee::from_hex(rec0_hex).unwrap();
+            let decoded =
+                decode_record(&rec_bytes, &ProtocolProfile::LODY_V1).expect("decode genesis");
+            let RecordBody::Genesis { user_id, .. } = decoded.body else {
+                panic!("expected genesis record");
+            };
+            loro_e2ee::to_lower_hex(&user_id)
+        };
+        assert_eq!(
+            creator_uid_hex, expected_uid_hex,
+            "P0-2: ledger userId for Crockford account {account_id} MUST match TS e2ee-core byte-for-byte"
+        );
+        client.stop().expect("stop vec client");
     }
 }
 

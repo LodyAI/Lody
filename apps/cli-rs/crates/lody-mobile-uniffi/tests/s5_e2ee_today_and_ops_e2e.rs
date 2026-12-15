@@ -370,19 +370,26 @@ async fn handle_convex_rpc(
             st.next_req_seq += 1;
             let rid = format!("join-req-{}", st.next_req_seq);
             let tok = args["token"].as_str().unwrap_or("");
-            st.join_requests.insert(
-                rid.clone(),
-                json!({
-                    "requestId": rid,
-                    "workspaceId": args["workspaceId"],
-                    "accountId": "member-account-2",
-                    "offer": { "token": tok },
-                    "keyPackageHex": args["keyPackageHex"],
-                    "requestMac": args["requestMac"],
-                    "state": "pending",
-                }),
-            );
-            json!({ "requestId": rid, "state": "pending" })
+            let ws_id = st
+                .invites
+                .get(tok)
+                .and_then(|inv| inv["offer"]["workspaceId"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut rec = json!({
+                "id": rid,
+                "requestId": rid,
+                "workspaceId": ws_id,
+                "accountId": "zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj",
+                "offer": { "token": tok },
+                "keyPackageHex": args["keyPackageHex"],
+                "state": "pending",
+            });
+            if let Some(mac) = args.get("requestMac") {
+                rec["requestMac"] = mac.clone();
+            }
+            st.join_requests.insert(rid.clone(), rec.clone());
+            rec
         }
         "e2eeMembers:pending" => {
             let ws_id = args["workspaceId"].as_str().unwrap_or("");
@@ -948,7 +955,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         control_api_url: origin.clone(),
         auth_issuer_url: origin.clone(),
         streams_sync_url: None,
-        user_id: Some("owner-account-1".to_string()),
+        user_id: Some("2w8hg7s65mt3pgj9a1bnwsbcedx48wr".to_string()),
     })
     .expect("open admin prod");
     admin
@@ -1133,7 +1140,7 @@ fn e2ee_all_21_rpcs_events_and_4mib_attachment_roundtrip() {
         control_api_url: origin.clone(),
         auth_issuer_url: origin.clone(),
         streams_sync_url: None,
-        user_id: Some("member-account-2".to_string()),
+        user_id: Some("zzzzzzr7mppb7ep1s37xdqf4xfsfj0071reaj".to_string()),
     })
     .expect("open joiner");
     joiner
@@ -2038,13 +2045,26 @@ async fn s5_collab_discovery_settings_schedules_and_code_collab_rpcs() {
         .await
         .expect("seed meta");
 
-    // Seed localProject rootPath in machine flock + online presence for m-ops-1
+    // Seed localProject rootPath + acpCapability availableCommands in machine flock + online presence for m-ops-1
     ns.flock("ws-ops-1:mf:m-ops-1")
         .batch(
-            vec![flock_put_val(
-                &["localProject", "proj-1"],
-                &json!({ "rootPath": "/Users/dev/project" }),
-            )],
+            vec![
+                flock_put_val(
+                    &["localProject", "proj-1"],
+                    &json!({ "rootPath": "/Users/dev/project" }),
+                ),
+                flock_put_val(
+                    &["acpCapability", "cfg-1"],
+                    &json!({
+                        "cliType": "builtin",
+                        "agentType": "claude",
+                        "fetchedAt": 1000.0,
+                        "availableCommands": [
+                            { "name": "plan", "description": "Create plan" }
+                        ]
+                    }),
+                ),
+            ],
             None,
         )
         .await
@@ -2142,6 +2162,78 @@ async fn s5_collab_discovery_settings_schedules_and_code_collab_rpcs() {
         .expect("promptShortcuts list");
     assert_eq!(sc_list["action"], "list");
     assert!(!sc_list["entries"].as_array().expect("entries").is_empty());
+
+    // mentionCatalog(cmd): shortcut uses `/shortcut:{slug}` prefix and merges machine `availableCommands`.
+    let cmd_mentions_machine = runtime
+        .runtime_call(
+            Some(&ws),
+            "mentionCatalog",
+            json!({
+                "workspaceId": "ws-ops-1",
+                "category": "cmd",
+                "userId": "user-1",
+                "machineId": "m-ops-1",
+                "agentConfigId": "cfg-1",
+            }),
+        )
+        .await
+        .expect("mentionCatalog cmd with machine commands");
+    let machine_cmds = cmd_mentions_machine["items"]
+        .as_array()
+        .expect("cmd items array");
+    assert!(
+        machine_cmds
+            .iter()
+            .any(|it| it["insertText"] == "/shortcut:review-diff"),
+        "prompt shortcut must use /shortcut:{{slug}} insertText: {machine_cmds:?}"
+    );
+    assert!(
+        machine_cmds.iter().any(|it| it["insertText"] == "/plan"),
+        "machine acpCapability availableCommands must be merged: {machine_cmds:?}"
+    );
+
+    // When session doc reports `acpRuntimeConfig.availableCommands`, session commands override machine preview.
+    let cmd_patch: WirePatch = serde_json::from_value(json!([
+        {
+            "op": "set",
+            "path": ["acpRuntimeConfig"],
+            "value": {
+                "availableCommands": [
+                    { "name": "/review", "description": "Review code" }
+                ]
+            }
+        }
+    ]))
+    .expect("acpRuntimeConfig patch");
+    sdoc.apply_patch(cmd_patch.0, None)
+        .await
+        .expect("apply acpRuntimeConfig patch");
+    let cmd_mentions_session = runtime
+        .runtime_call(
+            Some(&ws),
+            "mentionCatalog",
+            json!({
+                "workspaceId": "ws-ops-1",
+                "category": "cmd",
+                "userId": "user-1",
+                "sessionId": "s1",
+                "machineId": "m-ops-1",
+                "agentConfigId": "cfg-1",
+            }),
+        )
+        .await
+        .expect("mentionCatalog cmd with session commands");
+    let session_cmds = cmd_mentions_session["items"]
+        .as_array()
+        .expect("session cmd items array");
+    assert!(
+        session_cmds
+            .iter()
+            .any(|it| it["insertText"] == "/shortcut:review-diff")
+            && session_cmds.iter().any(|it| it["insertText"] == "/review")
+            && !session_cmds.iter().any(|it| it["insertText"] == "/plan"),
+        "session acpRuntimeConfig.availableCommands must merge with /shortcut: and override machine preview: {session_cmds:?}"
+    );
 
     let md = runtime
         .runtime_call(

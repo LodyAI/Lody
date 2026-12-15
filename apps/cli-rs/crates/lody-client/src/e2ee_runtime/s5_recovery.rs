@@ -700,7 +700,7 @@ async fn resolve_genesis_record_bytes(
     let gid = decode_hex_32(genesis_hash, "genesisHash")?;
     let page = cloud
         .call_convex(
-            "query",
+            "action",
             "e2eeWorkspaces:history",
             Some(&ws.0),
             json!({ "workspaceId": ws.0, "fromIndex": 0, "limit": 1 }),
@@ -767,12 +767,51 @@ async fn handle_vault_setup(
         .verify_recovery_vault_locator(&locator)?;
 
     let password_opt = p.new_password.or(p.password);
+    if matches!(method, E2eeRecoveryMethod::Passkey) {
+        return Err(PortError::capability_unavailable(
+            "passkey_vault_setup_unavailable: creating a new passkey-only vault is not supported on mobile",
+        ));
+    }
+    if matches!(method, E2eeRecoveryMethod::Password) {
+        let pw = password_opt.as_deref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "password is required for Password recovery vault setup",
+            )
+        })?;
+        drop(normalize_recovery_password(pw).map_err(|_| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "recovery password must be at least 12 characters",
+            )
+        })?);
+    }
+
+    // Never create an orphan recovery vault or overwrite local vault_id when an account vault
+    // already exists, and complete all fallible `history` reads before any `putImmutable`.
+    if cloud_has_account_vault(&cloud).await? {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "recovery vault already exists for account",
+        ));
+    }
+    let (current_cloud_vault, replacing_vault) = cloud_replacement_state(&cloud).await?;
+    if current_cloud_vault.is_some() || replacing_vault.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "recovery vault already exists for account",
+        ));
+    }
+
+    let mut prefetched = Vec::with_capacity(target_workspaces.len());
+    for u_ws in &target_workspaces {
+        let mat = engine.unseal_active_device_material(u_ws).await?;
+        let genesis_rec = resolve_genesis_record_bytes(&cloud, u_ws, &mat.genesis_hash).await?;
+        prefetched.push((u_ws.clone(), mat.genesis_hash, genesis_rec));
+    }
+
     let (vault_id, recovery_file_b64, has_password, has_file) = match method {
-        E2eeRecoveryMethod::Passkey => {
-            return Err(PortError::capability_unavailable(
-                "passkey_vault_setup_unavailable: creating a new passkey-only vault is not supported on mobile",
-            ));
-        }
+        E2eeRecoveryMethod::Passkey => unreachable!("checked above"),
         E2eeRecoveryMethod::Password => {
             let pw = password_opt.as_deref().ok_or_else(|| {
                 PortError::new(
@@ -780,12 +819,6 @@ async fn handle_vault_setup(
                     "password is required for Password recovery vault setup",
                 )
             })?;
-            drop(normalize_recovery_password(pw).map_err(|_| {
-                PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "recovery password must be at least 12 characters",
-                )
-            })?);
             let created = engine
                 .handle_vault_create(
                     &primary_ws,
@@ -824,10 +857,8 @@ async fn handle_vault_setup(
     };
 
     let mut entries = BTreeMap::new();
-    let mut backed_up_workspace_ids = Vec::with_capacity(target_workspaces.len());
-    for (idx, u_ws) in target_workspaces.iter().enumerate() {
-        let mat = engine.unseal_active_device_material(u_ws).await?;
-        let genesis_rec = resolve_genesis_record_bytes(&cloud, u_ws, &mat.genesis_hash).await?;
+    let mut backed_up_workspace_ids = Vec::with_capacity(prefetched.len());
+    for (idx, (u_ws, genesis_hash, genesis_rec)) in prefetched.into_iter().enumerate() {
         if idx > 0 {
             let unlock_args = match (&password_opt, &recovery_file_b64) {
                 (Some(pw), _) => {
@@ -842,11 +873,11 @@ async fn handle_vault_setup(
                     ));
                 }
             };
-            drop(engine.handle_vault_unlock(u_ws, &unlock_args).await?);
+            drop(engine.handle_vault_unlock(&u_ws, &unlock_args).await?);
         }
         let slot_res = engine
             .handle_vault_add_slot(
-                u_ws,
+                &u_ws,
                 &json!({
                     "kind": "workspace_entry",
                     "genesisRecordB64": BASE64_STANDARD.encode(&genesis_rec),
@@ -866,10 +897,10 @@ async fn handle_vault_setup(
             u_ws.0.clone(),
             PersistedVaultEntry {
                 entry_id,
-                genesis_hash: mat.genesis_hash,
+                genesis_hash,
             },
         );
-        backed_up_workspace_ids.push(u_ws.0.clone());
+        backed_up_workspace_ids.push(u_ws.0);
     }
 
     persist_vault_state(
@@ -1485,7 +1516,7 @@ pub(super) async fn fetch_and_verify_ledger_from_cloud(
     for _page in 0..64 {
         let reply = cloud
             .call_convex(
-                "query",
+                "action",
                 "e2eeWorkspaces:history",
                 Some(workspace_id),
                 json!({ "workspaceId": workspace_id, "fromIndex": from_index }),
@@ -1555,53 +1586,73 @@ pub(super) async fn try_install_custody_from_mailbox(
     let Some(active_dev) = snap.devices.get(&identity.device_id) else {
         return Ok(false);
     };
-    let mailbox_reply = cloud
-        .call_convex(
-            "query",
-            "e2eeMailbox:fetch",
-            Some(&ws.0),
-            json!({
-                "workspaceId": ws.0,
-                "credential": credential_hex,
-            }),
-        )
-        .await?;
-    let items = mailbox_reply
-        .as_array()
-        .or_else(|| mailbox_reply.get("items").and_then(Value::as_array))
-        .cloned()
-        .unwrap_or_default();
-
     let mut opened_epoch: Option<(u32, Zeroizing<[u8; 32]>)> = None;
-    for item in items {
-        let Some(frame_hex) = item["frameHex"].as_str() else {
-            continue;
-        };
-        let Ok(frame_bytes) = hex::decode(frame_hex) else {
-            continue;
-        };
-        let Ok(routing) = envelope_routing(&frame_bytes) else {
-            continue;
-        };
-        if routing.genesis != scope.group_id || routing.recipient_device_id != identity.device_id {
-            continue;
-        }
-        let Some(sender_pk) = view.historical_device_signing_key(&routing.sender_device_id) else {
-            continue;
-        };
-        let Some(pkt) = view.epoch_history_packet(routing.epoch) else {
-            continue;
-        };
-        if let Ok(key) = open_epoch_envelope(
-            &routing,
-            &profile,
-            sender_pk,
-            &secrets.encryption_seed,
-            &pkt.commitment,
-            &frame_bytes,
-        ) {
-            opened_epoch = Some((routing.epoch, key));
-            break;
+    'epochs: for ep in (0..=snap.epoch).rev() {
+        let mut cursor: Option<String> = None;
+        for _page in 0..32 {
+            let mailbox_reply = cloud
+                .call_convex(
+                    "query",
+                    "e2eeMailbox:fetch",
+                    Some(&ws.0),
+                    json!({
+                        "workspaceId": ws.0,
+                        "credential": credential_hex,
+                        "epoch": ep,
+                        "cursor": cursor,
+                        "limit": 100,
+                    }),
+                )
+                .await?;
+            let items = mailbox_reply
+                .as_array()
+                .or_else(|| mailbox_reply.get("items").and_then(Value::as_array))
+                .cloned()
+                .unwrap_or_default();
+
+            for item in items {
+                let Some(frame_hex) = item["frameHex"].as_str() else {
+                    continue;
+                };
+                let Ok(frame_bytes) = hex::decode(frame_hex) else {
+                    continue;
+                };
+                let Ok(routing) = envelope_routing(&frame_bytes) else {
+                    continue;
+                };
+                if routing.genesis != scope.group_id
+                    || routing.recipient_device_id != identity.device_id
+                {
+                    continue;
+                }
+                let Some(sender_pk) = view.historical_device_signing_key(&routing.sender_device_id)
+                else {
+                    continue;
+                };
+                let Some(pkt) = view.epoch_history_packet(routing.epoch) else {
+                    continue;
+                };
+                if let Ok(key) = open_epoch_envelope(
+                    &routing,
+                    &profile,
+                    sender_pk,
+                    &secrets.encryption_seed,
+                    &pkt.commitment,
+                    &frame_bytes,
+                ) {
+                    opened_epoch = Some((routing.epoch, key));
+                    break 'epochs;
+                }
+            }
+            match mailbox_reply
+                .get("next")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(next_cur) => cursor = Some(next_cur.to_string()),
+                None => break,
+            }
         }
     }
     let Some((delivered_epoch, epoch_key)) = opened_epoch else {
