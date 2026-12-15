@@ -81,7 +81,7 @@ export const collectBugReportLogs = async (
       try {
         raw = await readDailyLogFile(file);
       } catch {
-          continue;
+        continue;
       }
       const { text, truncated } = tailOfLog(raw, remaining);
       remaining -= Buffer.byteLength(text, 'utf8');

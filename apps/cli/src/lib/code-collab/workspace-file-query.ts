@@ -296,8 +296,7 @@ async function listPathsByWalk(
             break;
           }
           paths.push(rel);
-        } catch {
-            }
+        } catch {}
       }
     }
   }
