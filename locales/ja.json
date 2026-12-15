@@ -2980,6 +2980,8 @@
   "sessions.messageQueue.editMessage": "キュー内のメッセージを編集",
   "sessions.messageQueue.guide": "このメッセージで進行中の応答を誘導",
   "sessions.messageQueue.guideAction": "誘導",
+  "sessions.messageQueue.interruptAndSend": "進行中の応答を中断してこのメッセージを送信",
+  "sessions.messageQueue.interruptAndSendAction": "中断して送信",
   "sessions.messageQueue.sendAction": "送信",
   "sessions.messageQueue.attachmentOnly": "[添付ファイル]",
   "sessions.messageQueue.imageOnly": "[画像メッセージ]",
