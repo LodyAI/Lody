@@ -1,0 +1,997 @@
+//! Wave `S5-A` collaboration & discovery RPC handlers:
+//! `parentConversationCandidates`, `mentionCatalog`, `promptShortcuts`,
+//! `conversationMarkdown`, `conversationShareMessages`, `sessionSharing`,
+//! `sessionAutomation`, `sessionPreview`, `sessionWorkspacePath`, `unlinkPullRequest`.
+
+use std::collections::BTreeSet;
+
+use lody_core::SessionSharePublishRequest;
+use lody_mobile_projection::{
+    CatalogLabels, ConversationMarkdownParams, ConversationMarkdownResult,
+    ConversationShareMessage, ConversationShareMessageRole, ConversationShareMessagesParams,
+    ConversationShareMessagesResult, MentionCatalog, MentionCatalogCategory, MentionCatalogItem,
+    MentionCatalogItemKind, MentionCatalogParams, ParentConversationCandidatesParams,
+    ParentConversationCandidatesResult, PromptShortcut, PromptShortcutIndexEntry,
+    PromptShortcutsParams, PromptShortcutsResult, SessionAutomationCommand,
+    SessionAutomationParams, SessionPreviewAction, SessionPreviewParams, SessionSharingAction,
+    SessionSharingCandidateItem, SessionSharingParams, SessionSharingResult,
+    SessionWorkspacePathParams, SessionWorkspacePathResult, UnlinkPullRequestParams,
+    compute_parent_conversation_candidates, merge_workspace_catalog, present_message_text,
+    resolve_session_workspace_path,
+};
+use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use loro_repo_client::ReadMode;
+use serde_json::{Value, json};
+
+use super::{decode_params, encode_result};
+use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
+use crate::error::map_client_err;
+use crate::rooms::{
+    flock_entry_key_strings, flock_key, flock_put, json_from_wire_value, machine_flock_id,
+    session_doc, session_doc_id, wire_value_from_json,
+};
+use crate::runtime::LodyClientRuntime;
+use crate::runtime_s3_s4::{
+    S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, load_merged_history,
+    load_session_meta_fields_cas, read_mode, read_session_doc_root, resolve_s1_ctx, resolve_s2_ctx,
+    validate_non_empty_session_id,
+};
+
+fn shortcut_index_flock_id(ws: &WorkspaceId) -> String {
+    format!("{}:shortcut-index", ws.0)
+}
+
+fn shortcut_body_doc_id(ws: &WorkspaceId, body_doc_id: &str) -> String {
+    if body_doc_id.starts_with(&format!("{}:", ws.0)) {
+        body_doc_id.to_string()
+    } else {
+        format!("{}:shortcut:{body_doc_id}", ws.0)
+    }
+}
+
+pub(super) async fn handle_parent_conversation_candidates(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: ParentConversationCandidatesParams =
+        decode_params("parentConversationCandidates", params)?;
+    let (_ws, _ns, coord) = resolve_s1_ctx(
+        runtime,
+        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
+    )
+    .await?;
+    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+    let catalog = merge_workspace_catalog(
+        &snap.meta_rows,
+        &snap.machine_rows,
+        &snap.workspace_rows,
+        &[],
+        &CatalogLabels::default(),
+    );
+    let ids = compute_parent_conversation_candidates(&p.session_id, &catalog.sessions);
+    encode_result(
+        "parentConversationCandidates",
+        ParentConversationCandidatesResult { ids },
+    )
+}
+
+pub(super) async fn handle_mention_catalog(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: MentionCatalogParams = decode_params("mentionCatalog", params)?;
+    let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+
+    match p.category {
+        MentionCatalogCategory::Session => {
+            let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+            let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+            let catalog = merge_workspace_catalog(
+                &snap.meta_rows,
+                &snap.machine_rows,
+                &snap.workspace_rows,
+                &[],
+                &CatalogLabels::default(),
+            );
+            let mut items: Vec<MentionCatalogItem> = catalog
+                .sessions
+                .iter()
+                .filter(|s| !s.archived && s.parent_session_id.is_none())
+                .map(|s| MentionCatalogItem {
+                    path: s.id.clone(),
+                    name: if s.title.trim().is_empty() {
+                        s.id.clone()
+                    } else {
+                        s.title.clone()
+                    },
+                    kind: MentionCatalogItemKind::Session,
+                    subtitle: s.project_id.clone(),
+                    insert_text: Some(format!("@session:{}", s.id)),
+                    role_name: None,
+                    emoji: None,
+                    revision: None,
+                })
+                .collect();
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+            encode_result(
+                "mentionCatalog",
+                MentionCatalog {
+                    items,
+                    truncated: false,
+                    incomplete: false,
+                },
+            )
+        }
+        MentionCatalogCategory::Role => {
+            let proj = runtime.load_or_refresh_projection(&ws).await?;
+            let mut items: Vec<MentionCatalogItem> = proj
+                .agent_roles
+                .iter()
+                .map(|(id, role)| {
+                    let name = role
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(id)
+                        .to_string();
+                    let desc = role
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let emoji = role
+                        .get("emoji")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    MentionCatalogItem {
+                        path: id.clone(),
+                        name: name.clone(),
+                        kind: MentionCatalogItemKind::Role,
+                        subtitle: desc,
+                        insert_text: Some(format!("@{name}")),
+                        role_name: Some(name),
+                        emoji,
+                        revision: None,
+                    }
+                })
+                .collect();
+            items.sort_by(|a, b| a.name.cmp(&b.name));
+            encode_result(
+                "mentionCatalog",
+                MentionCatalog {
+                    items,
+                    truncated: false,
+                    incomplete: false,
+                },
+            )
+        }
+        MentionCatalogCategory::Pr | MentionCatalogCategory::Issue => {
+            let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+            let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+            let catalog = merge_workspace_catalog(
+                &snap.meta_rows,
+                &snap.machine_rows,
+                &snap.workspace_rows,
+                &[],
+                &CatalogLabels::default(),
+            );
+            let mut seen = BTreeSet::new();
+            let mut items = Vec::new();
+            for s in &catalog.sessions {
+                for pr in &s.pull_requests {
+                    if seen.insert(pr.url.clone()) {
+                        items.push(MentionCatalogItem {
+                            path: pr.url.clone(),
+                            name: format!("{}#{}", pr.repository, pr.number),
+                            kind: MentionCatalogItemKind::Pr,
+                            subtitle: pr.status.clone(),
+                            insert_text: Some(pr.url.clone()),
+                            role_name: None,
+                            emoji: None,
+                            revision: None,
+                        });
+                    }
+                }
+            }
+            encode_result(
+                "mentionCatalog",
+                MentionCatalog {
+                    items,
+                    truncated: false,
+                    incomplete: false,
+                },
+            )
+        }
+        MentionCatalogCategory::File
+        | MentionCatalogCategory::Skill
+        | MentionCatalogCategory::Cmd => {
+            if let Some(mid) = p.machine_id.as_deref()
+                && runtime.host_bridge_ref().remote_machine_rpc().is_some()
+            {
+                let rpc_method = match p.category {
+                    MentionCatalogCategory::File => "file/list-dir",
+                    MentionCatalogCategory::Skill => "skills/list",
+                    _ => "agent/commands",
+                };
+                if let Ok(resp) = best_effort_feature_rpc(
+                    runtime,
+                    &ws,
+                    mid,
+                    rpc_method,
+                    json!({
+                        "sessionId": p.session_id,
+                        "projectId": p.project_id,
+                        "agentConfigId": p.agent_config_id,
+                        "cliType": p.cli_type,
+                        "agentType": p.agent_type,
+                    }),
+                )
+                .await
+                {
+                    if let Ok(parsed) = serde_json::from_value::<MentionCatalog>(resp.clone()) {
+                        return encode_result("mentionCatalog", parsed);
+                    }
+                    if let Some(arr) = resp["entries"].as_array() {
+                        let items = arr
+                            .iter()
+                            .filter_map(|e| {
+                                let name = e.get("name").and_then(Value::as_str)?.to_string();
+                                Some(MentionCatalogItem {
+                                    path: name.clone(),
+                                    name,
+                                    kind: if e.get("type").and_then(Value::as_str)
+                                        == Some("directory")
+                                    {
+                                        MentionCatalogItemKind::Directory
+                                    } else {
+                                        MentionCatalogItemKind::File
+                                    },
+                                    subtitle: String::new(),
+                                    insert_text: None,
+                                    role_name: None,
+                                    emoji: None,
+                                    revision: None,
+                                })
+                            })
+                            .collect();
+                        return encode_result(
+                            "mentionCatalog",
+                            MentionCatalog {
+                                items,
+                                truncated: resp["truncated"].as_bool().unwrap_or(false),
+                                incomplete: false,
+                            },
+                        );
+                    }
+                }
+            }
+            encode_result(
+                "mentionCatalog",
+                MentionCatalog {
+                    items: Vec::new(),
+                    truncated: false,
+                    incomplete: true,
+                },
+            )
+        }
+    }
+}
+
+pub(super) async fn handle_prompt_shortcuts(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: PromptShortcutsParams = decode_params("promptShortcuts", params)?;
+    let ws = match &p {
+        PromptShortcutsParams::List { workspace_id, .. }
+        | PromptShortcutsParams::Read { workspace_id, .. }
+        | PromptShortcutsParams::Select { workspace_id, .. }
+        | PromptShortcutsParams::Save { workspace_id, .. } => {
+            effective_workspace.unwrap_or_else(|| WorkspaceId(workspace_id.clone()))
+        }
+    };
+    let ns = runtime.open_namespace(&ws).await?;
+    let idx_flock = ns.flock(shortcut_index_flock_id(&ws));
+
+    match p {
+        PromptShortcutsParams::List { workspace_id, .. } => {
+            let rows = idx_flock
+                .scan(Default::default(), read_mode(runtime))
+                .await
+                .map_err(map_client_err)?;
+            let mut tombstones = BTreeSet::new();
+            let mut entries = Vec::new();
+            for row in &rows {
+                let keys = flock_entry_key_strings(row);
+                if keys.first().map(String::as_str) == Some("deleted")
+                    && let Some(id) = keys.get(1)
+                {
+                    tombstones.insert(id.clone());
+                }
+            }
+            for row in rows {
+                let keys = flock_entry_key_strings(&row);
+                if keys.first().map(String::as_str) == Some("entry")
+                    && let Some(id) = keys.get(1)
+                    && !tombstones.contains(id)
+                    && let Ok(val) = json_from_wire_value(row.value)
+                    && let Ok(entry) = serde_json::from_value::<PromptShortcutIndexEntry>(val)
+                    && entry.workspace_id == workspace_id
+                {
+                    entries.push(entry);
+                }
+            }
+            entries.sort_by(|a, b| a.slug.cmp(&b.slug));
+            encode_result("promptShortcuts", PromptShortcutsResult::List { entries })
+        }
+        PromptShortcutsParams::Read { entry, .. } => {
+            let doc_id = shortcut_body_doc_id(&ws, &entry.body_doc_id);
+            let doc = ns.doc(doc_id, None);
+            let (_tx, val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
+            let shortcut: PromptShortcut = serde_json::from_value(val).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("shortcut_not_found: {}", entry.id),
+                )
+            })?;
+            encode_result("promptShortcuts", PromptShortcutsResult::Read { shortcut })
+        }
+        PromptShortcutsParams::Select { id, .. } => {
+            let entry_row = idx_flock
+                .get(flock_key(&["entry", &id]), read_mode(runtime))
+                .await
+                .map_err(map_client_err)?;
+            if !entry_row.found {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("shortcut_not_found: {id}"),
+                ));
+            }
+            let entry_json = json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(
+                entry_row.value,
+            ))?;
+            let entry: PromptShortcutIndexEntry =
+                serde_json::from_value(entry_json).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("decode shortcut index: {e}"),
+                    )
+                })?;
+            let doc = ns.doc(shortcut_body_doc_id(&ws, &entry.body_doc_id), None);
+            let (_tx, val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
+            let shortcut: PromptShortcut = serde_json::from_value(val).map_err(|_| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("shortcut_body_not_found: {id}"),
+                )
+            })?;
+            encode_result("promptShortcuts", PromptShortcutsResult::Read { shortcut })
+        }
+        PromptShortcutsParams::Save {
+            workspace_id,
+            entry,
+            value,
+            body_doc_id,
+            ..
+        } => {
+            let mut next_value = *value;
+            if next_value.workspace_id.is_empty() {
+                next_value.workspace_id = workspace_id.clone();
+            }
+            let resolved_body = if body_doc_id.trim().is_empty() {
+                format!("{}:shortcut:{}", ws.0, next_value.id)
+            } else {
+                shortcut_body_doc_id(&ws, &body_doc_id)
+            };
+            let doc = ns.doc(resolved_body.clone(), None);
+            let val_json = serde_json::to_value(&next_value).map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("serialize shortcut: {e}"))
+            })?;
+            let patch = wire_value_from_json(&val_json)?;
+            let mut ops = Vec::new();
+            if let Some(obj) = val_json.as_object() {
+                for (k, v) in obj {
+                    ops.push(json!({ "op": "replace", "path": [k], "value": v }));
+                }
+            }
+            drop(patch);
+            // Set doc fields cleanly via patch add/replace at root keys.
+            let add_ops: Vec<Value> = val_json
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| json!({ "op": "add", "path": [k], "value": v }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Ok(wp) = crate::rooms::wire_patch_from_ops(Value::Array(add_ops)) {
+                doc.apply_patch(wp.0, None).await.map_err(map_client_err)?;
+            }
+
+            let saved_entry = entry.unwrap_or(PromptShortcutIndexEntry {
+                v: next_value.v,
+                id: next_value.id.clone(),
+                workspace_id,
+                owner_user_id: next_value.owner_user_id.clone(),
+                name: next_value.name.clone(),
+                emoji: next_value.emoji.clone(),
+                slug: next_value.slug.clone(),
+                description: next_value.description.clone(),
+                scope: next_value.scope.clone(),
+                revision: next_value.revision.clone(),
+                created_at: next_value.created_at,
+                updated_at: next_value.updated_at,
+                body_doc_id: resolved_body,
+                dependency_summary: next_value
+                    .mentions
+                    .iter()
+                    .map(|m| m.target.clone())
+                    .collect(),
+            });
+            let entry_json = serde_json::to_value(&saved_entry).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("serialize shortcut entry: {e}"),
+                )
+            })?;
+            idx_flock
+                .batch(
+                    vec![flock_put(&["entry", &saved_entry.id], &entry_json)?],
+                    None,
+                )
+                .await
+                .map_err(map_client_err)?;
+            encode_result(
+                "promptShortcuts",
+                PromptShortcutsResult::Save { entry: saved_entry },
+            )
+        }
+    }
+}
+
+pub(super) async fn handle_conversation_markdown(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: ConversationMarkdownParams = decode_params("conversationMarkdown", params)?;
+    let (ws, ns, coord) = resolve_s2_ctx(
+        runtime,
+        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
+    )
+    .await?;
+    let sid = validate_non_empty_session_id(&p.session_id)?;
+    let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let doc = session_doc(&ns, &sid);
+    let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
+    let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
+
+    let mut sliced = Vec::new();
+    for entry in history {
+        let eid = entry.get("id").and_then(Value::as_str);
+        sliced.push(entry.clone());
+        if let Some(ref target) = p.through_message_id
+            && eid == Some(target.as_str())
+        {
+            break;
+        }
+    }
+    if sliced.is_empty() {
+        return encode_result("conversationMarkdown", ConversationMarkdownResult::Empty {});
+    }
+
+    let mut md = String::new();
+    if let Some(title) = meta_fields
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        md.push_str(&format!("# {title}\n\n"));
+    }
+    for entry in &sliced {
+        let role = entry.get("role").and_then(Value::as_str).unwrap_or("user");
+        let label = p
+            .participants
+            .get(role)
+            .map(String::as_str)
+            .unwrap_or(if role == "user" { "User" } else { "Assistant" });
+        let content_items = entry
+            .get("items")
+            .and_then(Value::as_array)
+            .or_else(|| entry.get("content").and_then(Value::as_array));
+        let text = entry
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                content_items.map(|arr| {
+                    arr.iter()
+                        .filter_map(|it| it.get("text").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
+            .unwrap_or_default();
+        let (cleaned, _refs, _err) = present_message_text(&text, None);
+        md.push_str(&format!("## {label}\n\n{cleaned}\n\n"));
+    }
+    if let Some(last) = sliced.last()
+        && last.get("role").and_then(Value::as_str) == Some("assistant")
+        && last.get("finished").and_then(Value::as_bool) != Some(true)
+        && !p.incomplete_notice.is_empty()
+    {
+        md.push_str(&format!("> {}\n", p.incomplete_notice));
+    }
+    let estimated_tokens = ((md.len() as f64) / 4.0).ceil();
+    encode_result(
+        "conversationMarkdown",
+        ConversationMarkdownResult::Ready {
+            markdown: md,
+            estimated_tokens,
+            over_budget: estimated_tokens > 100_000.0,
+            tool_calls_collapsed: false,
+            thinking_truncated: false,
+            terminal_trimmed: false,
+            tool_results_truncated: 0.0,
+        },
+    )
+}
+
+pub(super) async fn handle_conversation_share_messages(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: ConversationShareMessagesParams = decode_params("conversationShareMessages", params)?;
+    let (ws, ns, coord) = resolve_s2_ctx(
+        runtime,
+        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
+    )
+    .await?;
+    let sid = validate_non_empty_session_id(&p.session_id)?;
+    let (_tx_id, meta_fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let doc = session_doc(&ns, &sid);
+    let (_doc_tx, root_val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
+    let history = load_merged_history(&coord, &sid, &root_val).unwrap_or_default();
+
+    let mut messages = Vec::new();
+    for (idx, entry) in history.iter().enumerate() {
+        let role = match entry.get("role").and_then(Value::as_str) {
+            Some("assistant") => ConversationShareMessageRole::Assistant,
+            Some("user") => ConversationShareMessageRole::User,
+            _ => continue,
+        };
+        let text = entry
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
+        let estimated_tokens = ((text.len() as f64) / 4.0).ceil();
+        messages.push(ConversationShareMessage {
+            id: entry["id"]
+                .as_str()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("msg-{idx}")),
+            role,
+            text,
+            references: None,
+            estimated_tokens,
+            model_name: entry["modelName"].as_str().map(ToOwned::to_owned),
+            user_turn_id: entry["userTurnId"].as_str().map(ToOwned::to_owned),
+        });
+    }
+    if messages.is_empty() {
+        return encode_result(
+            "conversationShareMessages",
+            ConversationShareMessagesResult::Empty {},
+        );
+    }
+
+    encode_result(
+        "conversationShareMessages",
+        ConversationShareMessagesResult::Ready {
+            title: meta_fields
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            created_at: meta_fields
+                .get("createdAt")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            cli_type: meta_fields
+                .get("cliType")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            agent_type: meta_fields
+                .get("agentType")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            agent_name: None,
+            messages,
+        },
+    )
+}
+
+pub(super) async fn handle_session_sharing(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: SessionSharingParams = decode_params("sessionSharing", params)?;
+    let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    if runtime.is_workspace_e2ee(&ws) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_sharing_disabled",
+        ));
+    }
+    if matches!(p.action, SessionSharingAction::Close) {
+        return encode_result("sessionSharing", SessionSharingResult::Closed {});
+    }
+
+    let (_ws, _ns, coord) = resolve_s1_ctx(runtime, Some(ws.clone())).await?;
+    let snap = coord.ensure_snapshot(!runtime.read_only_offline()).await?;
+    let catalog = merge_workspace_catalog(
+        &snap.meta_rows,
+        &snap.machine_rows,
+        &snap.workspace_rows,
+        &[],
+        &CatalogLabels::default(),
+    );
+    let candidates: Vec<SessionSharingCandidateItem> = catalog
+        .sessions
+        .iter()
+        .filter(|s| {
+            !s.archived
+                && (s.id == p.session_id || s.parent_session_id.as_deref() == Some(&p.session_id))
+        })
+        .map(|s| SessionSharingCandidateItem {
+            id: s.id.clone(),
+            title: s.title.clone(),
+        })
+        .collect();
+    let target_title = catalog
+        .sessions
+        .iter()
+        .find(|s| s.id == p.session_id)
+        .map(|s| s.title.clone())
+        .filter(|t| !t.trim().is_empty());
+    let existing_share_id = snap
+        .meta_rows
+        .iter()
+        .find(|r| {
+            r.key.first().and_then(Value::as_str) == Some("m")
+                && r.key.get(1).and_then(Value::as_str)
+                    == Some(session_doc_id(&SessionId(p.session_id.clone())).as_str())
+                && r.key.get(2).and_then(Value::as_str) == Some("shareId")
+        })
+        .and_then(|r| r.value.as_ref().and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+    let existing_share_url = snap
+        .meta_rows
+        .iter()
+        .find(|r| {
+            r.key.first().and_then(Value::as_str) == Some("m")
+                && r.key.get(1).and_then(Value::as_str)
+                    == Some(session_doc_id(&SessionId(p.session_id.clone())).as_str())
+                && r.key.get(2).and_then(Value::as_str) == Some("shareUrl")
+        })
+        .and_then(|r| r.value.as_ref().and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+    let sharing_port = runtime
+        .control_backend()
+        .session_sharing()
+        .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
+
+    match p.action {
+        SessionSharingAction::Read
+        | SessionSharingAction::Reset
+        | SessionSharingAction::Discard => {
+            let entry = existing_share_id.as_ref().map(|sid| {
+                json!({
+                    "shareId": sid,
+                    "shareUrl": existing_share_url.clone().unwrap_or_else(|| format!("https://lody.ai/share/{sid}")),
+                })
+            });
+            let url = existing_share_url
+                .or_else(|| existing_share_id.map(|sid| format!("https://lody.ai/share/{sid}")));
+            encode_result(
+                "sessionSharing",
+                SessionSharingResult::State {
+                    entry,
+                    url,
+                    candidates,
+                    selected: p.selected.unwrap_or_else(|| vec![p.session_id]),
+                    pending: false,
+                },
+            )
+        }
+        SessionSharingAction::Publish => {
+            let selected = p.selected.unwrap_or_else(|| vec![p.session_id.clone()]);
+            let record = sharing_port
+                .publish_session_share(&SessionSharePublishRequest {
+                    workspace_id: ws,
+                    session_id: SessionId(p.session_id),
+                    title: target_title,
+                    expires_at_epoch_ms: None,
+                })
+                .await?;
+            let url = Some(record.share_url.clone());
+            let entry = match serde_json::to_value(&record) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    drop(err);
+                    None
+                }
+            };
+            encode_result(
+                "sessionSharing",
+                SessionSharingResult::State {
+                    entry,
+                    url,
+                    candidates,
+                    selected,
+                    pending: false,
+                },
+            )
+        }
+        SessionSharingAction::Revoke => {
+            if let Some(sid) = existing_share_id {
+                sharing_port.revoke_session_share(&ws, &sid).await?;
+            }
+            encode_result(
+                "sessionSharing",
+                SessionSharingResult::State {
+                    entry: None,
+                    url: None,
+                    candidates,
+                    selected: Vec::new(),
+                    pending: false,
+                },
+            )
+        }
+        SessionSharingAction::Close => {
+            encode_result("sessionSharing", SessionSharingResult::Closed {})
+        }
+    }
+}
+
+pub(super) async fn handle_session_automation(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: SessionAutomationParams = decode_params("sessionAutomation", params)?;
+    let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    if runtime.is_workspace_e2ee(&ws) {
+        return Ok(json!({ "ok": false, "error": "unsupported" }));
+    }
+    let sid = validate_non_empty_session_id(&p.session_id)?;
+    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let Some(machine_id) = fields.get("machineId").and_then(Value::as_str) else {
+        return Ok(json!({ "ok": false, "error": "session_not_ready" }));
+    };
+    let (rpc_method, rpc_payload) = match p.command {
+        SessionAutomationCommand::List {} => (
+            "automation/list",
+            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id }),
+        ),
+        SessionAutomationCommand::Settings {} => (
+            "automation/settings",
+            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id }),
+        ),
+        SessionAutomationCommand::Configure { settings } => (
+            "automation/configure",
+            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id, "settings": settings }),
+        ),
+        SessionAutomationCommand::Cancel { id } => (
+            "automation/cancel",
+            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id, "id": id }),
+        ),
+    };
+    best_effort_feature_rpc(runtime, &ws, machine_id, rpc_method, rpc_payload).await
+}
+
+pub(super) async fn handle_session_preview(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: SessionPreviewParams = decode_params("sessionPreview", params)?;
+    let (ws, _ns, _coord) = resolve_s1_ctx(runtime, effective_workspace).await?;
+    let sid = validate_non_empty_session_id(&p.session_id)?;
+    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+    let machine_id = fields
+        .get("machineId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "session_not_ready"))?;
+    let action = p.action.unwrap_or(SessionPreviewAction::Status);
+    let rpc_method = match action {
+        SessionPreviewAction::Create => "preview/create",
+        SessionPreviewAction::Status => "preview/status",
+        SessionPreviewAction::Revoke => "preview/revoke",
+    };
+    best_effort_feature_rpc(
+        runtime,
+        &ws,
+        machine_id,
+        rpc_method,
+        json!({
+            "sessionId": p.session_id,
+            "userId": p.user_id,
+            "restart": p.restart,
+            "stopProcess": p.stop_process,
+        }),
+    )
+    .await
+}
+
+pub(super) async fn handle_session_workspace_path(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: SessionWorkspacePathParams = decode_params("sessionWorkspacePath", params)?;
+    let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
+    let sid = validate_non_empty_session_id(&p.session_id)?;
+    let scan = scan_flock_room_all(
+        runtime.repo_client(),
+        &ws,
+        loro_repo_client::loro_repo_types::RoomKey::meta(),
+    )
+    .await?;
+    let rows = map_to_flock_rows(&scan.rows);
+    let room = session_doc_id(&sid);
+    if !lody_mobile_projection::session_present(&rows, &room) {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("session_not_found: {}", p.session_id),
+        ));
+    }
+    let meta = lody_mobile_projection::doc_fields_from_meta(&rows, &room);
+    let machine_id = meta
+        .get("machineId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project = meta.get("project");
+    let local_id = project
+        .filter(|pr| pr.get("kind").and_then(Value::as_str) == Some("local"))
+        .and_then(|pr| pr.get("localProjectId").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut dotlody_path: Option<String> = None;
+    let mut local_root: Option<String> = None;
+    let mut legacy_ws_path: Option<String> = None;
+
+    if let Some(mid) = machine_id {
+        let machine_meta =
+            lody_mobile_projection::doc_fields_from_meta(&rows, &format!("machine-{mid}"));
+        legacy_ws_path = machine_meta
+            .get("workspacePaths")
+            .and_then(|wp| wp.get(&p.session_id))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let ns = runtime.open_namespace(&ws).await?;
+        let mf = ns.flock(machine_flock_id(&ws, &MachineId(mid.to_string())));
+        if let Ok(dp) = mf
+            .get(flock_key(&["dotlodyPath"]), ReadMode::LocalOnly)
+            .await
+            && dp.found
+            && let Ok(v) =
+                json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(dp.value))
+        {
+            dotlody_path = v.as_str().map(ToOwned::to_owned);
+        }
+        if let Some(lid) = local_id
+            && let Ok(lp) = mf
+                .get(flock_key(&["localProject", lid]), ReadMode::LocalOnly)
+                .await
+            && lp.found
+            && let Ok(v) =
+                json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(lp.value))
+        {
+            local_root = v["rootPath"].as_str().map(ToOwned::to_owned);
+        }
+    }
+
+    let repo_full = project
+        .and_then(|pr| {
+            if pr.get("kind").and_then(Value::as_str) == Some("github") {
+                pr.get("repoFullName").and_then(Value::as_str)
+            } else {
+                pr.get("githubRepoFullName").and_then(Value::as_str)
+            }
+        })
+        .or_else(|| meta.get("repoFullName").and_then(Value::as_str));
+
+    let path = resolve_session_workspace_path(
+        &p.session_id,
+        meta.get("parentSessionId").and_then(Value::as_str),
+        meta.get("isWorktree").and_then(Value::as_bool) == Some(true),
+        dotlody_path.as_deref(),
+        local_root.as_deref(),
+        repo_full,
+        legacy_ws_path.as_deref(),
+    );
+    encode_result("sessionWorkspacePath", SessionWorkspacePathResult { path })
+}
+
+pub(super) async fn handle_unlink_pull_request(
+    runtime: &LodyClientRuntime,
+    effective_workspace: Option<WorkspaceId>,
+    params: Value,
+) -> PortResult<Value> {
+    let p: UnlinkPullRequestParams = decode_params("unlinkPullRequest", params)?;
+    let (ws, ns, coord) = resolve_s1_ctx(
+        runtime,
+        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
+    )
+    .await?;
+    let sid = validate_non_empty_session_id(&p.session_id)?;
+    let target_url = p.url.trim();
+    if target_url.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_params: url must not be empty",
+        ));
+    }
+    let doc_id = session_doc_id(&sid);
+
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let (room_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
+        let mut ops = Vec::new();
+        if let Some(links) = fields.get("prLinks").and_then(Value::as_array) {
+            let filtered: Vec<Value> = links
+                .iter()
+                .filter(|item| item.get("url").and_then(Value::as_str) != Some(target_url))
+                .cloned()
+                .collect();
+            if filtered.len() != links.len() {
+                ops.push(
+                    loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field(
+                        &doc_id,
+                        "prLinks",
+                        wire_value_from_json(&Value::Array(filtered))?,
+                    ),
+                );
+            }
+        }
+        if fields.get("prUrl").and_then(Value::as_str) == Some(target_url) {
+            ops.push(
+                loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field(
+                    &doc_id,
+                    "prUrl",
+                    wire_value_from_json(&Value::Null)?,
+                ),
+            );
+            ops.push(
+                loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field(
+                    &doc_id,
+                    "prNumber",
+                    wire_value_from_json(&Value::Null)?,
+                ),
+            );
+        }
+        if ops.is_empty() {
+            return Ok(json!({}));
+        }
+        match batch_session_meta_cas(&ns, room_tx_id, ops).await? {
+            Ok(_) => {
+                coord.flush_after_mutation().await?;
+                return Ok(json!({}));
+            }
+            Err(()) => continue,
+        }
+    }
+
+    Err(PortError::new(
+        PortErrorKind::Conflict,
+        "unlinkPullRequest exceeded CAS retry budget",
+    ))
+}

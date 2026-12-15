@@ -1,5 +1,6 @@
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
+use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,6 +74,18 @@ pub enum E2eeStateV2 {
     },
 }
 
+/// Cloud RPC transport port for user-authenticated E2EE Convex endpoints.
+#[async_trait]
+pub trait E2eeCloudRpcPort: Send + Sync {
+    async fn call_convex(
+        &self,
+        kind: &str,
+        path: &str,
+        workspace_id: Option<&str>,
+        args: Value,
+    ) -> PortResult<Value>;
+}
+
 /// Client-side E2EE content engine contract with workspace security-mode pinning.
 #[async_trait]
 pub trait ClientE2eeEngine: Send + Sync {
@@ -81,6 +94,11 @@ pub trait ClientE2eeEngine: Send + Sync {
 
     /// Sets the installation data directory used for read-only legacy E2EE detection.
     fn set_legacy_ts_data_dir(&self, _base_data_dir: &Path) {}
+
+    /// Binds and loads durable workspace security-mode pins inside `scoped_data_dir`.
+    fn set_pin_store_dir(&self, _scoped_data_dir: &Path) -> PortResult<()> {
+        Ok(())
+    }
 
     /// Supplies a workspace-scoped legacy TS marker observed by the host.
     fn mark_legacy_ts_e2ee_workspace(&self, _workspace_id: WorkspaceId) -> PortResult<()> {
@@ -127,6 +145,9 @@ pub trait ClientE2eeEngine: Send + Sync {
     /// (always carrying `epoch` on unlock or `active_epoch` change).
     fn attach_event_sink_v2(&self, _sink: Arc<dyn Fn(E2eeStateV2) + Send + Sync>) {}
 
+    /// Registers a callback invoked on every E2EE state transition for unified `e2eeStateChanged` events.
+    fn attach_runtime_event_sink(&self, _sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {}
+
     /// Returns the current strongly typed V2 E2EE state snapshot for `workspace_id`, if known.
     async fn state_v2(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(None)
@@ -139,6 +160,12 @@ pub trait ClientE2eeEngine: Send + Sync {
         _action: &str,
         _payload: Value,
     ) -> PortResult<ClientReply> {
+        Err(PortError::capability_unavailable("e2ee_engine"))
+    }
+
+    /// Executes any of the 21 `RuntimeContract` `e2ee*` JSON-RPC methods (`e2eeStatus`,
+    /// `e2eeInviteJoin`, `e2eeMachineOffer`, etc.) on the unified E2EE runtime.
+    async fn execute_s5_rpc(&self, _method: &str, _params: Value) -> PortResult<Value> {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
 }
@@ -264,6 +291,43 @@ impl ClientE2eeEngine for PlaintextStubE2eeEngine {
     ) -> PortResult<Vec<u8>> {
         self.require_plaintext_allowed(workspace_id)?;
         Ok(payload.to_vec())
+    }
+
+    async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
+        match method {
+            "e2eeStatus" | "e2eeRefresh" => {
+                let ws_id = params
+                    .get("workspaceId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!("invalid_params: {method}: workspaceId is required"),
+                        )
+                    })?;
+                let ws = WorkspaceId(ws_id.to_string());
+                self.require_plaintext_allowed(&ws)?;
+                let state = E2eeStateEvent {
+                    workspace_id: ws.0,
+                    state: E2eeWorkspaceStateKind::Plaintext,
+                    genesis_hash: None,
+                    epoch: None,
+                    device_id: None,
+                    safety_number: None,
+                    reason: None,
+                    requires_recovery: None,
+                };
+                serde_json::to_value(state).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("serialize e2ee state: {e}"),
+                    )
+                })
+            }
+            _ => Err(PortError::capability_unavailable("e2ee_engine")),
+        }
     }
 }
 

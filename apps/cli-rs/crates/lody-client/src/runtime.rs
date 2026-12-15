@@ -108,7 +108,7 @@ impl LodyClientRuntime {
             Arc::clone(&clock),
             Arc::clone(&event_bus),
         ));
-        Self {
+        let runtime = Self {
             repo_client,
             control_backend,
             host_bridge,
@@ -121,7 +121,22 @@ impl LodyClientRuntime {
             catalog_sync,
             session_sync,
             state: Mutex::new(RuntimeState::default()),
-        }
+        };
+        let bus_for_e2ee = Arc::clone(&runtime.event_bus);
+        let clock_for_e2ee = Arc::clone(&runtime.clock);
+        let e2ee_event_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        runtime
+            .e2ee_engine
+            .attach_runtime_event_sink(Arc::new(move |ev| {
+                let seq = e2ee_event_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let ts = Some(clock_for_e2ee.now_epoch_ms().as_u64());
+                if let Ok(env) = lody_mobile_projection::e2ee_state_changed_envelope(seq, ts, &ev)
+                    && let Ok(event_json) = env.to_json_string()
+                {
+                    drop(bus_for_e2ee.emit(ClientEventKind::Runtime { event_json }));
+                }
+            }));
+        runtime
     }
 
     /// Convenience constructor backed by [`PlaintextStubE2eeEngine`] for Phase 1
@@ -566,6 +581,27 @@ impl LodyClientRuntime {
             }
         };
         drop(self.event_bus.emit(ClientEventKind::E2ee(state)));
+        let kind = if err.kind == PortErrorKind::Forbidden {
+            lody_mobile_projection::E2eeWorkspaceStateKind::Error
+        } else {
+            lody_mobile_projection::E2eeWorkspaceStateKind::Locked
+        };
+        let ev = lody_mobile_projection::E2eeStateEvent {
+            workspace_id: workspace_id.0.clone(),
+            state: kind,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some(err.message.clone()),
+            requires_recovery: None,
+        };
+        let ts = Some(self.clock.now_epoch_ms().as_u64());
+        if let Ok(env) = lody_mobile_projection::e2ee_state_changed_envelope(1, ts, &ev)
+            && let Ok(event_json) = env.to_json_string()
+        {
+            drop(self.event_bus.emit(ClientEventKind::Runtime { event_json }));
+        }
     }
 
     fn namespace_config_for(&self, mode: &WorkspaceSecurityMode) -> NamespaceConfig {
@@ -879,8 +915,9 @@ impl LodyClientRuntime {
 impl LodyClientPort for LodyClientRuntime {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         config.server_profile.validate()?;
-        self.e2ee_engine
-            .set_legacy_ts_data_dir(&config.server_profile.scoped_data_dir(&config.base_data_dir));
+        let scoped_dir = config.server_profile.scoped_data_dir(&config.base_data_dir);
+        self.e2ee_engine.set_legacy_ts_data_dir(&scoped_dir);
+        self.e2ee_engine.set_pin_store_dir(&scoped_dir)?;
         self.auth_provider
             .set_server_id(config.server_profile.server_id.clone());
 

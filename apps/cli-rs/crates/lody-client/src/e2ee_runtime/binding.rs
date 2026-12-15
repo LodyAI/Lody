@@ -208,7 +208,13 @@ pub(super) async fn open_inbound_bytes(
                     "e2ee workspace is locked or uninitialized",
                 )),
                 Err(RuntimeError::PendingWipe { reason }) => {
-                    let post = rt.status_snapshot().await.ok();
+                    let post = match rt.status_snapshot().await {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            drop(err);
+                            None
+                        }
+                    };
                     if let Some(wiped) = post.and_then(|s| s.wiped_reason) {
                         engine.record_revoked_reason(workspace_id, wiped).await;
                         let msg = format!("{E2EE_REASON_REVOKED}{}", wiped.as_str());
@@ -266,6 +272,16 @@ async fn enforce_snapshot_read_gate(
         engine.emit_state_v2(crate::e2ee::E2eeStateV2::LocalDataIncompatible {
             workspace_id: workspace_id.clone(),
             reason: super::legacy::REASON.to_string(),
+        });
+        engine.emit_runtime_state_event(lody_mobile_projection::E2eeStateEvent {
+            workspace_id: workspace_id.0.clone(),
+            state: lody_mobile_projection::E2eeWorkspaceStateKind::Error,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some(super::legacy::REASON.to_string()),
+            requires_recovery: Some(true),
         });
         return Err(PortError::new(
             PortErrorKind::Unavailable,

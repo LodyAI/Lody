@@ -371,20 +371,32 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
     let profile = test_profile();
 
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_E2EE_DIR: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_E2EE_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir_a =
+        std::env::temp_dir().join(format!("lody-mobile-e2ee-a-{}-{seq}", std::process::id()));
+    let dir_b =
+        std::env::temp_dir().join(format!("lody-mobile-e2ee-b-{}-{seq}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
+    std::fs::create_dir_all(&dir_a).expect("create dir_a");
+    std::fs::create_dir_all(&dir_b).expect("create dir_b");
+
     // Setup Mobile Client A (Admin) and Mobile Client B (Peer) with real MobileKekCustodyBridge.
     let (repo_a, task_a) = spawn_repo_client(&rt);
     let (repo_b, task_b) = spawn_repo_client(&rt);
 
     let mobile_a = create_mobile_lody_client(MobileClientConfig {
         server_id: String::new(),
-        base_data_dir: "/tmp/lody-mobile-e2ee-a".to_string(),
+        base_data_dir: dir_a.to_string_lossy().into_owned(),
         initial_workspace_id: None,
         read_only_offline: false,
     })
     .expect("create mobile A");
     let mobile_b = create_mobile_lody_client(MobileClientConfig {
         server_id: String::new(),
-        base_data_dir: "/tmp/lody-mobile-e2ee-b".to_string(),
+        base_data_dir: dir_b.to_string_lossy().into_owned(),
         initial_workspace_id: None,
         read_only_offline: false,
     })
@@ -420,47 +432,48 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
         )
         .expect("start mobile B");
 
-    let attach_runtime = |mobile: &lody_mobile_uniffi::MobileLodyClient, repo: Arc<RepoClient>| {
-        let host_bridge = mobile
-            .host_bridge_adapter()
-            .expect("lock")
-            .expect("host bridge");
-        let backend = Arc::new(TestControlBackend {
-            profile: profile.clone(),
-            auth: BackendAuth,
-            streams: BackendStreams,
-        });
-        let engine = Arc::new(
-            LoroE2eeRuntimeEngine::new(
-                Arc::clone(&repo),
-                Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
-                Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
-                Arc::new(MemE2eeStore::new()),
+    let attach_runtime =
+        |mobile: &lody_mobile_uniffi::MobileLodyClient, repo: Arc<RepoClient>, rt_dir: PathBuf| {
+            let host_bridge = mobile
+                .host_bridge_adapter()
+                .expect("lock")
+                .expect("host bridge");
+            let backend = Arc::new(TestControlBackend {
+                profile: profile.clone(),
+                auth: BackendAuth,
+                streams: BackendStreams,
+            });
+            let engine = Arc::new(
+                LoroE2eeRuntimeEngine::new(
+                    Arc::clone(&repo),
+                    Arc::clone(&backend) as Arc<dyn LodyControlBackend>,
+                    Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>,
+                    Arc::new(MemE2eeStore::new()),
+                    Arc::clone(&clock) as Arc<dyn ClockPort>,
+                )
+                .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>),
+            );
+            let runtime = Arc::new(LodyClientRuntime::new(
+                repo,
+                backend,
+                host_bridge,
+                engine as Arc<dyn ClientE2eeEngine>,
                 Arc::clone(&clock) as Arc<dyn ClockPort>,
-            )
-            .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>),
-        );
-        let runtime = Arc::new(LodyClientRuntime::new(
-            repo,
-            backend,
-            host_bridge,
-            engine as Arc<dyn ClientE2eeEngine>,
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-        ));
-        rt.block_on(runtime.start(ClientStartConfig {
-            server_profile: profile.clone(),
-            base_data_dir: PathBuf::from("/tmp/lody-mobile-rt"),
-            initial_workspace_id: None,
-            read_only_offline: true,
-        }))
-        .expect("runtime start");
-        mobile
-            .attach_client_port(runtime as Arc<dyn LodyClientPort>)
-            .expect("attach");
-    };
+            ));
+            rt.block_on(runtime.start(ClientStartConfig {
+                server_profile: profile.clone(),
+                base_data_dir: rt_dir,
+                initial_workspace_id: None,
+                read_only_offline: true,
+            }))
+            .expect("runtime start");
+            mobile
+                .attach_client_port(runtime as Arc<dyn LodyClientPort>)
+                .expect("attach");
+        };
 
-    attach_runtime(&mobile_a, repo_a);
-    attach_runtime(&mobile_b, repo_b);
+    attach_runtime(&mobile_a, repo_a, dir_a.join("rt"));
+    attach_runtime(&mobile_b, repo_b, dir_b.join("rt"));
 
     let ws = "ws-mobile-e2ee";
     let member_id_hex = "aa".repeat(16);
@@ -629,6 +642,8 @@ fn mobile_lody_client_drives_real_e2ee_pairing_rotation_lock_unlock_and_events()
     mobile_b.stop().expect("stop B");
     task_a.abort();
     task_b.abort();
+    drop(std::fs::remove_dir_all(&dir_a));
+    drop(std::fs::remove_dir_all(&dir_b));
 }
 
 #[test]

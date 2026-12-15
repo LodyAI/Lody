@@ -639,8 +639,8 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
             >= ping["timestampMs"].as_u64().expect("ping timestampMs")
     );
 
-    // 3. Unimplemented methods fail closed with explicit `unsupported_method` code on both surfaces.
-    for method in ["listCatalog", "listDir"] {
+    // 3. Unimplemented host-only/unknown methods fail closed with explicit `unsupported_method` code on both surfaces.
+    for method in ["listCatalog", "androidEmulatorControl"] {
         let err = client
             .runtime_call(method.to_string(), "{}".to_string())
             .expect_err("unimplemented runtime_call must fail closed");

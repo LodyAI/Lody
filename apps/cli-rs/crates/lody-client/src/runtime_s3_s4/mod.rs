@@ -6,6 +6,8 @@ mod create_control;
 mod lifecycle_ops;
 mod send_queue;
 
+pub(crate) use lifecycle_ops::load_merged_history;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -92,14 +94,14 @@ pub(crate) async fn handle_runtime_call(
         "setTabClosed" => {
             lifecycle_ops::handle_set_tab_closed(runtime, effective_workspace, params).await
         }
-        other => Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            format!("unsupported_method: {other}"),
-        )),
+        other => {
+            crate::runtime_s5::handle_runtime_call(runtime, effective_workspace, other, params)
+                .await
+        }
     }
 }
 
-pub(super) fn decode_params<T: DeserializeOwned>(method: &str, params: Value) -> PortResult<T> {
+pub(crate) fn decode_params<T: DeserializeOwned>(method: &str, params: Value) -> PortResult<T> {
     serde_json::from_value(params).map_err(|err| {
         PortError::new(
             PortErrorKind::InvalidInput,
@@ -146,7 +148,7 @@ pub(super) async fn require_user_id(
     Err(PortError::new(PortErrorKind::Forbidden, "unauthenticated"))
 }
 
-pub(super) async fn resolve_s1_ctx(
+pub(crate) async fn resolve_s1_ctx(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceCatalogCoordinator>)> {
@@ -159,7 +161,7 @@ pub(super) async fn resolve_s1_ctx(
     runtime.ensure_s1_workspace(&ws).await
 }
 
-pub(super) async fn resolve_s2_ctx(
+pub(crate) async fn resolve_s2_ctx(
     runtime: &LodyClientRuntime,
     effective_workspace: Option<WorkspaceId>,
 ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceSessionCoordinator>)> {
@@ -172,7 +174,7 @@ pub(super) async fn resolve_s2_ctx(
     runtime.ensure_s2_workspace(&ws).await
 }
 
-pub(super) fn read_mode(runtime: &LodyClientRuntime) -> ReadMode {
+pub(crate) fn read_mode(runtime: &LodyClientRuntime) -> ReadMode {
     if runtime.remote_streams_configured() {
         ReadMode::PullOnce
     } else {
@@ -180,7 +182,7 @@ pub(super) fn read_mode(runtime: &LodyClientRuntime) -> ReadMode {
     }
 }
 
-pub(super) fn validate_non_empty_session_id(session_id: &str) -> PortResult<SessionId> {
+pub(crate) fn validate_non_empty_session_id(session_id: &str) -> PortResult<SessionId> {
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return Err(PortError::new(
@@ -191,15 +193,15 @@ pub(super) fn validate_non_empty_session_id(session_id: &str) -> PortResult<Sess
     Ok(SessionId(trimmed.to_string()))
 }
 
-pub(super) fn now_epoch_ms(runtime: &LodyClientRuntime) -> u64 {
+pub(crate) fn now_epoch_ms(runtime: &LodyClientRuntime) -> u64 {
     runtime.clock_ref().now_epoch_ms().as_u64()
 }
 
-pub(super) fn now_iso(now_ms: u64) -> String {
+pub(crate) fn now_iso(now_ms: u64) -> String {
     format_iso_millis(i64::try_from(now_ms).unwrap_or(i64::MAX))
 }
 
-pub(super) async fn read_session_doc_root(
+pub(crate) async fn read_session_doc_root(
     doc: &DocHandle,
     mode: ReadMode,
 ) -> PortResult<(TxId, Value)> {
@@ -225,7 +227,7 @@ pub(super) async fn apply_doc_patch_cas(
     }
 }
 
-pub(super) async fn load_session_meta_fields_cas(
+pub(crate) async fn load_session_meta_fields_cas(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     sid: &SessionId,
@@ -245,7 +247,7 @@ pub(super) async fn load_session_meta_fields_cas(
     Ok((scan.room_tx_id, fields))
 }
 
-pub(super) async fn batch_session_meta_cas(
+pub(crate) async fn batch_session_meta_cas(
     ns: &Namespace,
     room_tx_id: TxId,
     ops: Vec<FlockOp>,
@@ -311,7 +313,7 @@ pub(super) async fn read_machine_doc_fields(
     }
 }
 
-pub(super) async fn read_machine_acp_capability(
+pub(crate) async fn read_machine_acp_capability(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     machine_id: &str,
@@ -351,7 +353,7 @@ pub(super) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
     Ok(hex::encode(signing.verifying_key().to_bytes()))
 }
 
-pub(super) async fn best_effort_feature_rpc(
+pub(crate) async fn best_effort_feature_rpc(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     machine_id: &str,

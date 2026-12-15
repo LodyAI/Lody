@@ -849,7 +849,7 @@ fn collect_conversation_tree_ids(
     out
 }
 
-fn load_merged_history(
+pub(crate) fn load_merged_history(
     session_coord: &crate::session_sync::WorkspaceSessionCoordinator,
     sid: &SessionId,
     root_val: &Value,

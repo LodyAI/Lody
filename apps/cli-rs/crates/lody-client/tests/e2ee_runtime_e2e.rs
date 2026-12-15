@@ -47,6 +47,15 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn fresh_test_dir(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("lody-e2ee-{label}-{}-{n}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    dir
+}
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
 #[derive(Default)]
@@ -705,7 +714,7 @@ async fn one_line_with_e2ee_runtime_constructor_switches_mode_cleanly() {
     runtime
         .start(ClientStartConfig {
             server_profile: test_profile(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-1liner"),
+            base_data_dir: fresh_test_dir("1liner"),
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -1300,7 +1309,7 @@ async fn member_invite_admit_remove_vault_slots_and_resume_rotations() {
     admin
         .start(ClientStartConfig {
             server_profile: test_profile(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-gov"),
+            base_data_dir: fresh_test_dir("gov"),
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -1508,7 +1517,7 @@ async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_a
     initial
         .start(ClientStartConfig {
             server_profile: test_profile(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-rt8-init"),
+            base_data_dir: fresh_test_dir("rt8-init"),
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -1538,7 +1547,7 @@ async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_a
     concurrent_inst
         .start(ClientStartConfig {
             server_profile: test_profile(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-rt8-concurrent"),
+            base_data_dir: fresh_test_dir("rt8-concurrent"),
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -1593,7 +1602,7 @@ async fn unlock_with_persisted_pending_wipe_completes_wipe_transitions_revoked_a
     restarted
         .start(ClientStartConfig {
             server_profile: test_profile(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-rt8-restart"),
+            base_data_dir: fresh_test_dir("rt8-restart"),
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -1914,7 +1923,7 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
     admin
         .start(ClientStartConfig {
             server_profile: profile_v2.clone(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-cap6"),
+            base_data_dir: fresh_test_dir("cap6"),
             initial_workspace_id: None,
             read_only_offline: false,
         })
@@ -2164,10 +2173,11 @@ async fn new_e2ee_capabilities_notification_keys_rpc_secret_v2_agent_config_note
     // 5. Pairing list_pending + decline + withdraw!
     let (peer1, _, _, _) = make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
     let (peer2, _, _, _) = make_client_with_cloud(Arc::clone(&cloud), Arc::clone(&clock), false);
+    let peer_dir = fresh_test_dir("cap6-peer");
     for peer in [&peer1, &peer2] {
         peer.start(ClientStartConfig {
             server_profile: profile_v2.clone(),
-            base_data_dir: PathBuf::from("/tmp/lody-e2ee-cap6-peer"),
+            base_data_dir: peer_dir.clone(),
             initial_workspace_id: None,
             read_only_offline: false,
         })

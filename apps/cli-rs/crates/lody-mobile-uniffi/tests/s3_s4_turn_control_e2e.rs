@@ -1329,20 +1329,19 @@ async fn s3_s4_full_roundtrip_on_real_disk_repo_engine_is_daemon_compatible() {
         }
     );
 
-    // Verify S5 methods remain strictly fail-closed (`unsupported_method`)
-    for s5 in [
-        "listDir",
-        "readFile",
-        "readFileChunk",
-        "schedules",
-        "remoteSettings",
+    // Verify unsupported non-mobile host methods remain strictly fail-closed (`unsupported_method`)
+    for unsupported in [
+        "androidEmulatorControl",
+        "iosSimulatorControl",
+        "decideProposal",
+        "inspectProposal",
     ] {
         let err = runtime
-            .runtime_call(Some(&ws), s5, json!({}))
+            .runtime_call(Some(&ws), unsupported, json!({}))
             .await
-            .expect_err("S5 method must fail closed");
+            .expect_err("unsupported host method must fail closed");
         assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
-        assert_eq!(err.message, format!("unsupported_method: {s5}"));
+        assert_eq!(err.message, format!("unsupported_method: {unsupported}"));
     }
 
     assert!(
@@ -1546,10 +1545,10 @@ fn uniffi_production_client_s3_s4_runtime_calls_and_events_end_to_end() {
     assert!(envs.iter().any(|e| e.method == "session"));
     assert!(envs.iter().any(|e| e.method == "catalogDelta"));
 
-    // S5 fail-closed
+    // Unsupported host method fail-closed
     let s5_err = client
-        .runtime_call("listDir".to_string(), "{}".to_string())
-        .expect_err("S5 must fail closed");
+        .runtime_call("androidEmulatorControl".to_string(), "{}".to_string())
+        .expect_err("unsupported host method must fail closed");
     assert!(matches!(
         s5_err,
         MobileClientError::Failed { ref code, .. } if code == "unsupported_method"

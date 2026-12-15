@@ -5,7 +5,9 @@ use lody_backend::convex_client::build_async_http_client;
 use lody_backend::{
     ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver, SecretString,
 };
-use lody_client::{BlindE2eeBackendFactory, ClientHostBridge, LoroE2eeRuntimeEngine};
+use lody_client::{
+    BlindE2eeBackendFactory, ClientHostBridge, E2eeCloudRpcPort, LoroE2eeRuntimeEngine,
+};
 use lody_core::{
     AuthAndAccessPort, BlobStorePort, E2eeControlPort, EntitlementControlPort, LodyControlBackend,
     NotificationPort, PreviewTunnelPort, PushDeviceRegistration, ScmControlPort, ServerProfile,
@@ -833,6 +835,193 @@ impl EntitlementControlPort for MobileConvexControlBackend {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConvexRpcEnvelope {
+    status: String,
+    value: Option<Value>,
+    error_message: Option<String>,
+    error_code: Option<String>,
+    code: Option<String>,
+    error_data: Option<Value>,
+}
+
+fn build_convex_rpc_url(profile: &ServerProfile, kind: &str) -> PortResult<String> {
+    let origin = profile.server_origin.trim_end_matches('/');
+    let endpoint = match kind {
+        "query" => "query",
+        "mutation" => "mutation",
+        "action" => "action",
+        other => {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("unsupported convex rpc kind '{other}'"),
+            ));
+        }
+    };
+    Ok(format!("{origin}/api/{endpoint}"))
+}
+
+fn classify_convex_envelope_error(
+    path: &str,
+    status: Option<StatusCode>,
+    env: &ConvexRpcEnvelope,
+) -> PortError {
+    let code_str = env
+        .error_code
+        .as_deref()
+        .or(env.code.as_deref())
+        .or_else(|| {
+            env.error_data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+    let msg = env
+        .error_message
+        .clone()
+        .or_else(|| {
+            env.error_data
+                .as_ref()
+                .and_then(|d| d.get("message"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| format!("convex E2EE RPC {path} failed"));
+    let kind = match (status, code_str) {
+        (Some(StatusCode::UNAUTHORIZED), _) | (_, "UNAUTHORIZED") => PortErrorKind::Unauthorized,
+        (Some(StatusCode::FORBIDDEN), _) | (_, "FORBIDDEN") => PortErrorKind::Forbidden,
+        (Some(StatusCode::NOT_FOUND), _) | (_, "NOT_FOUND") => PortErrorKind::NotFound,
+        (Some(StatusCode::CONFLICT), _) | (_, "CONFLICT") => PortErrorKind::Conflict,
+        (Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY), _)
+        | (_, "INVALID_INPUT") => PortErrorKind::InvalidInput,
+        (Some(StatusCode::TOO_MANY_REQUESTS), _) => {
+            return PortError::retryable(msg, None);
+        }
+        _ if status.is_some_and(|s| s.is_server_error()) => PortErrorKind::Unavailable,
+        _ => PortErrorKind::Internal,
+    };
+    if code_str.is_empty() {
+        PortError::new(kind, msg)
+    } else {
+        PortError::new(kind, format!("{code_str}: {msg}"))
+    }
+}
+
+fn classify_non_success_convex_response(
+    path: &str,
+    status: StatusCode,
+    body: &str,
+    retry_after_ms: Option<u64>,
+) -> PortError {
+    let detail = if body.trim().is_empty() {
+        format!("HTTP {status} from {path}")
+    } else {
+        format!("HTTP {status} from {path}: {body}")
+    };
+    match status {
+        StatusCode::UNAUTHORIZED => PortError::new(PortErrorKind::Unauthorized, detail),
+        StatusCode::FORBIDDEN => PortError::new(PortErrorKind::Forbidden, detail),
+        StatusCode::NOT_FOUND => PortError::new(PortErrorKind::NotFound, detail),
+        StatusCode::CONFLICT => PortError::new(PortErrorKind::Conflict, detail),
+        StatusCode::TOO_MANY_REQUESTS => PortError::retryable(detail, retry_after_ms),
+        s if s.is_server_error() => PortError::retryable(detail, retry_after_ms),
+        _ => PortError::new(PortErrorKind::InvalidInput, detail),
+    }
+}
+
+#[async_trait]
+impl E2eeCloudRpcPort for MobileConvexControlBackend {
+    async fn call_convex(
+        &self,
+        kind: &str,
+        path: &str,
+        _workspace_id: Option<&str>,
+        args: Value,
+    ) -> PortResult<Value> {
+        if self.inner.read_only_offline {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                format!("readOnlyOffline blocks Convex E2EE RPC {path}"),
+            ));
+        }
+        let rpc_url = build_convex_rpc_url(&self.inner.profile, kind)?;
+        let mut attempt = 0u8;
+        loop {
+            let raw_token = self.inner.current_token().await?;
+            let (convex_token, invalidatable_jwt) = match raw_token {
+                Some(ref cred) => {
+                    let res = self.inner.jwt_broker.resolve_convex_token(cred).await?;
+                    let inv = res.cacheable.then(|| res.token.clone());
+                    (Some(res.token), inv)
+                }
+                None => (None, None),
+            };
+            let mut req = self
+                .inner
+                .jwt_broker
+                .http
+                .post(&rpc_url)
+                .json(&serde_json::json!({
+                    "path": path,
+                    "args": args,
+                    "format": "json",
+                }));
+            if let Some(ref bearer) = convex_token {
+                req = req.bearer_auth(bearer);
+            }
+            let resp = req.send().await.map_err(|err| {
+                PortError::retryable(format!("convex E2EE RPC {path}: {err}"), None)
+                    .with_source(err)
+            })?;
+            let status = resp.status();
+            let retry_after_ms = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|s| s.saturating_mul(1000));
+            let body = resp.text().await.unwrap_or_default();
+
+            if status == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && let Some(ref jwt) = invalidatable_jwt
+            {
+                self.inner.jwt_broker.invalidate_if_matches(jwt);
+                attempt = 1;
+                continue;
+            }
+            if !status.is_success() {
+                if let Ok(env) = serde_json::from_str::<ConvexRpcEnvelope>(&body)
+                    && (env.error_code.is_some()
+                        || env.code.is_some()
+                        || env.error_data.is_some()
+                        || env.error_message.is_some())
+                {
+                    return Err(classify_convex_envelope_error(path, Some(status), &env));
+                }
+                return Err(classify_non_success_convex_response(
+                    path,
+                    status,
+                    &body,
+                    retry_after_ms,
+                ));
+            }
+            let env: ConvexRpcEnvelope = serde_json::from_str(&body).map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("decode convex E2EE RPC {path}: {e}"),
+                )
+            })?;
+            if env.status != "success" {
+                return Err(classify_convex_envelope_error(path, None, &env));
+            }
+            return Ok(env.value.unwrap_or(Value::Null));
+        }
+    }
+}
+
 struct RuntimeDeviceCredentialResolver {
     engine: Weak<LoroE2eeRuntimeEngine>,
 }
@@ -1164,6 +1353,7 @@ pub(crate) fn build_production_e2ee_engine(
     read_only_offline: bool,
     clock: Arc<dyn ClockPort>,
     jwt_broker: Arc<ConvexJwtBroker>,
+    cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
 ) -> Arc<LoroE2eeRuntimeEngine> {
     Arc::new_cyclic(|weak_engine| {
         let resolver: Arc<dyn DeviceCredentialResolver> =
@@ -1201,14 +1391,18 @@ pub(crate) fn build_production_e2ee_engine(
                 }
             }
         });
-        LoroE2eeRuntimeEngine::new(
+        let mut engine = LoroE2eeRuntimeEngine::new(
             repo_client,
             control_backend,
             host_bridge,
             e2ee_store as Arc<dyn loro_e2ee::E2eeStore>,
             clock,
         )
-        .with_blind_backend_factory(factory)
+        .with_blind_backend_factory(factory);
+        if let Some(rpc) = cloud_rpc {
+            engine = engine.with_cloud_rpc(rpc);
+        }
+        engine
     })
 }
 
