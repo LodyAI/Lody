@@ -11,6 +11,7 @@ embedded-js = []
 
 [dependencies]
 async-trait.workspace = true
+fd-lock.workspace = true
 hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
