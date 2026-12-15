@@ -452,8 +452,10 @@ pub(crate) fn seed_cached_node(install: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Read as _;
     use std::net::TcpListener;
+    #[cfg(unix)]
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
