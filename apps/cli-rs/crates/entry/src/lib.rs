@@ -22,6 +22,7 @@ mod mcp_extra_tools;
 pub mod mcp_http;
 mod mcp_session_orchestration;
 mod mcp_session_read;
+pub mod mcp_skills;
 mod named_pipe;
 mod pair_cli;
 mod preview_ipc;
