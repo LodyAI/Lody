@@ -2,6 +2,7 @@ mod agent_rpc;
 mod auth_reload;
 mod e2ee_routing;
 mod provider;
+mod registration;
 mod remote_dispatch;
 mod schedule_sync;
 mod sync_bridge;
@@ -16,15 +17,15 @@ use crate::loro_streams::{
     SseOutcome, StreamsHttpClient, decode_items, durable_stream_url, presence_stream_url,
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
-use auth_reload::{CatalogRefreshStep, CloudSessionRuntime};
+use auth_reload::CloudSessionRuntime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
-    LocalMachineRegistration, LoroMetaSessionInfo, PortError, PortErrorKind, PortResult,
-    RemoteCatalogBootstrap, RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
+    LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
+    RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
 };
-use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, cloud_sync_span, emit_parity_event};
+use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -161,6 +162,11 @@ struct CloudCoordinator {
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
+    registration: registration::CloudRegistrationTracker,
+    registration_wakeup_tx: tokio::sync::watch::Sender<u64>,
+    _registration_wakeup_rx: tokio::sync::watch::Receiver<u64>,
+    catalog_wakeup_tx: tokio::sync::watch::Sender<u64>,
+    _catalog_wakeup_rx: tokio::sync::watch::Receiver<u64>,
     link_ready_tx: tokio::sync::watch::Sender<u64>,
     _link_ready_rx: tokio::sync::watch::Receiver<u64>,
 }
@@ -410,6 +416,7 @@ impl CloudCoordinator {
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
         self.presence_states.lock().remove(workspace_id);
+        self.registration.on_workspace_removed(workspace_id);
         self.notify_link_state_changed();
     }
 
@@ -452,6 +459,7 @@ impl CloudCoordinator {
         };
         for workspace_id in removed {
             self.remove_workspace(&workspace_id);
+            self.registration.remove_workspace(&workspace_id);
         }
         for workspace_id in desired.into_keys() {
             let existing = self.workspace_link_for(&workspace_id);
@@ -2104,25 +2112,62 @@ impl CloudCoordinator {
     }
 
     async fn post_machine_presence(&self, link: &WorkspaceCloudLink) {
-        let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
+        if !self
+            .registration
+            .is_workspace_registered(&link.workspace_id)
+        {
             return;
-        };
+        }
+        self.publish_machine_presence_once(link).await;
+    }
+
+    pub(super) async fn publish_machine_presence_once(&self, link: &WorkspaceCloudLink) {
+        match self.post_machine_presence_internal(link).await {
+            Ok(()) => {
+                if !link.cancel.is_cancelled() && !link.auth.is_revoked() {
+                    self.record_presence_publish_success(&link.workspace_id);
+                }
+            }
+            Err(err) => {
+                if !link.cancel.is_cancelled() {
+                    self.record_presence_publish_failure(&link.workspace_id, &err);
+                }
+            }
+        }
+    }
+
+    pub(super) async fn post_machine_presence_internal(
+        &self,
+        link: &WorkspaceCloudLink,
+    ) -> PortResult<()> {
+        let snap = link.auth.current_or_proactive_refresh(self).await?;
         let workspace_id = link.workspace_id.as_str();
         let presence_url = presence_stream_url(&snap.gateway_base_url, workspace_id);
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
         let resources = self.machine_resources().await;
-        if let Ok(Some(b64)) = self.ctx.sync_port.encode_cloud_machine_presence(
+        if let Some(b64) = self.ctx.sync_port.encode_cloud_machine_presence(
             &self.ctx.machine_id,
             &self.presence_instance_id,
             now_ms,
             resources.as_ref().and_then(|v| v.get("r")),
-        ) && let Ok(raw) = STANDARD.decode(&b64)
-            && self
-                .post_with_auth_retry(link, &presence_url, raw)
-                .await
-                .warn_on_err("cloud_bridge.post_machine_presence")
-                .is_some()
-        {
+        )? {
+            let raw = STANDARD.decode(&b64).map_err(|err| {
+                PortError::from_source(
+                    PortErrorKind::Internal,
+                    format!("decode cloud machine presence: {err}"),
+                    err,
+                )
+            })?;
+            if let Err(err) = self.post_with_auth_retry(link, &presence_url, raw).await {
+                lody_telemetry::tracing::warn!(
+                    op = "cloud_bridge.post_machine_presence",
+                    workspace_id = workspace_id,
+                    error_code = err.code.as_str(),
+                    error = %err,
+                    "failed to publish machine presence heartbeat"
+                );
+                return Err(err);
+            }
             emit_parity_event(&ParityTraceEvent::PresencePublished {
                 workspace_id: workspace_id.to_string(),
                 machine_id: self.ctx.machine_id.clone(),
@@ -2150,6 +2195,7 @@ impl CloudCoordinator {
                     .log_warn_if_err("cloud_bridge.post_session_presence");
             }
         }
+        Ok(())
     }
 
     fn spawn_presence_tasks(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
@@ -2290,34 +2336,93 @@ impl CloudCoordinator {
         let hb_coord = Arc::clone(self);
         let hb_link = Arc::clone(&link);
         link.spawn(async move {
-            let mut ticker = tokio::time::interval(PRESENCE_HEARTBEAT_INTERVAL);
-            ticker.tick().await;
+            let seed = StreamBackoff::seed_for(
+                0x5052_4553_4842_5431,
+                &[&hb_coord.ctx.machine_id, &hb_link.workspace_id],
+            );
+            let max_backoff_ms = u64::try_from(PRESENCE_HEARTBEAT_INTERVAL.as_millis())
+                .unwrap_or(15_000)
+                .max(300);
+            let mut backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
+            let mut reg_rx = hb_coord.registration_wakeup_tx.subscribe();
             loop {
+                let delay = if !hb_coord
+                    .registration
+                    .is_workspace_registered(&hb_link.workspace_id)
+                    || hb_coord
+                        .registration
+                        .is_workspace_online(&hb_link.workspace_id)
+                {
+                    backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
+                    PRESENCE_HEARTBEAT_INTERVAL
+                } else {
+                    let now_mono = hb_coord.ctx.clock.now_monotonic_ms().as_u64();
+                    backoff.on_connection_closed(None, now_mono, None)
+                };
                 tokio::select! {
                     _ = hb_link.cancel.cancelled() => return,
-                    _ = ticker.tick() => {
-                        if hb_link.auth.is_revoked() {
+                    _ = tokio::time::sleep(delay) => {}
+                    changed = reg_rx.changed() => {
+                        if changed.is_err() {
                             return;
                         }
-                        hb_coord.post_machine_presence(&hb_link).await;
+                        backoff = StreamBackoff::with_bounds(250, max_backoff_ms, seed);
                     }
                 }
+                if hb_link.cancel.is_cancelled() || hb_link.auth.is_revoked() {
+                    return;
+                }
+                hb_coord.post_machine_presence(&hb_link).await;
             }
         });
     }
 
+    pub(super) async fn try_bootstrap_workspace_once_detailed(
+        self: &Arc<Self>,
+        workspace_id: &str,
+    ) -> Result<bool, (PortError, bool)> {
+        let mut is_registration_step = false;
+        self.try_bootstrap_workspace_once_with_stage(workspace_id, &mut is_registration_step)
+            .await
+            .map_err(|err| (err, is_registration_step))
+    }
+
+    #[cfg(test)]
     async fn try_bootstrap_workspace_once(
         self: &Arc<Self>,
         workspace_id: &str,
     ) -> PortResult<bool> {
+        let mut is_registration_step = false;
+        self.try_bootstrap_workspace_once_with_stage(workspace_id, &mut is_registration_step)
+            .await
+            .inspect_err(|err| {
+                self.record_registration_failure(workspace_id, err, is_registration_step);
+            })
+    }
+
+    async fn try_bootstrap_workspace_once_with_stage(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        is_registration_step: &mut bool,
+    ) -> PortResult<bool> {
         self.check_remote_pulls_allowed(workspace_id)?;
-        let (link, gateway_base_url) = match self.workspace_link_for(workspace_id) {
+        let (link, gateway_base_url, reg_verdict) = match self.workspace_link_for(workspace_id) {
             Some(existing) => {
                 let snap = existing
                     .auth
                     .current_or_proactive_refresh(self.as_ref())
                     .await?;
-                (existing, snap.gateway_base_url)
+                let verdict = if self
+                    .registration
+                    .is_link_activated(workspace_id, existing.link_id)
+                {
+                    registration::InitialRegistrationVerdict::Registered
+                } else {
+                    self.attempt_initial_machine_registration(workspace_id)
+                        .await
+                        .inspect_err(|_| *is_registration_step = true)?
+                };
+                (existing, snap.gateway_base_url, verdict)
             }
             None => {
                 let convex = self.current_convex();
@@ -2352,18 +2457,16 @@ impl CloudCoordinator {
                     .now_epoch_ms()
                     .as_u64()
                     .saturating_add(expires_in_secs.saturating_mul(1_000));
-                if let Err(err) = self
-                    .upsert_machine_registration_with_reload(workspace_id)
+                let reg_verdict = match self
+                    .attempt_initial_machine_registration(workspace_id)
                     .await
                 {
-                    if err.kind == PortErrorKind::Forbidden
-                        || err.kind == PortErrorKind::Unauthorized
-                        || err.disposition.is_auth_revoked()
-                    {
+                    Ok(v) => v,
+                    Err(err) => {
+                        *is_registration_step = true;
                         return Err(err);
                     }
-                    Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
-                }
+                };
 
                 let link = self.get_or_create_workspace_link(
                     workspace_id,
@@ -2374,7 +2477,7 @@ impl CloudCoordinator {
                         exp_ms: token_expires_at_ms,
                     },
                 );
-                (link, gateway_base_url)
+                (link, gateway_base_url, reg_verdict)
             }
         };
 
@@ -2418,32 +2521,8 @@ impl CloudCoordinator {
                 preserved_remote_name,
             } = fx
             {
-                let reg = LocalMachineRegistration {
-                    machine_id: self.ctx.machine_id.clone(),
-                    machine_name: preserved_remote_name
-                        .unwrap_or_else(|| self.ctx.default_machine_name.clone()),
-                    owner_user_id: self.cloud_user_id.lock().clone(),
-                    cli_version: self.ctx.cli_version.clone(),
-                    os: self.ctx.os.clone(),
-                };
-                let reg_name = reg.machine_name.clone();
-                let sync_port = Arc::clone(&self.ctx.sync_port);
-                let ws_owned = WorkspaceId(workspace_id.to_string());
-                if let Some(res) = tokio::task::spawn_blocking(move || {
-                    sync_port.register_local_machine(&ws_owned, &reg)
-                })
-                .await
-                .warn_on_err("cloud_bridge.register_local_machine_join")
-                    && res
-                        .warn_on_err("cloud_bridge.register_local_machine")
-                        .is_some()
-                {
-                    emit_parity_event(&ParityTraceEvent::MachineRegistered {
-                        workspace_id: workspace_id.to_string(),
-                        machine_id: self.ctx.machine_id.clone(),
-                        machine_name: reg_name,
-                    });
-                }
+                self.registration
+                    .set_deferred_remote_name(workspace_id, preserved_remote_name);
             }
         }
 
@@ -2486,25 +2565,6 @@ impl CloudCoordinator {
             return Ok(false);
         };
 
-        meta_entry.dirty.store(true, Ordering::SeqCst);
-        let meta_push_res = {
-            let _guard = meta_entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &link)
-                .await
-        };
-        if let Err(err) = meta_push_res {
-            self.maybe_schedule_room_push_retry(
-                workspace_id,
-                &DataPlaneRoom::Meta,
-                &meta_entry,
-                &link,
-                &err,
-            );
-        }
-        self.ctx
-            .local_push_sink
-            .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
-
         mf_entry.dirty.store(true, Ordering::SeqCst);
         let mf_push_res = {
             let _guard = mf_entry.lock.lock().await;
@@ -2531,14 +2591,20 @@ impl CloudCoordinator {
         );
         self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url.clone());
         self.spawn_schedule_registry_sync(Arc::clone(&link), gateway_base_url.clone());
-        let refresher: Arc<dyn WorkspaceTokenRefresher> =
-            Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
-        self.monitor
-            .spawn_workspace_sse(Arc::clone(&link), refresher);
-        if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
-            self.post_machine_presence(&link).await;
-            self.spawn_presence_tasks(Arc::clone(&link));
-            self.spawn_agent_rpc(Arc::clone(&link));
+        match reg_verdict {
+            registration::InitialRegistrationVerdict::Registered => {
+                self.activate_registered_dispatch(workspace_id, &link).await;
+            }
+            registration::InitialRegistrationVerdict::AssumedRegisteredByCanUse => {
+                self.activate_registered_dispatch(workspace_id, &link).await;
+                self.spawn_machine_registration_retry(workspace_id, Arc::clone(&link), true);
+            }
+            registration::InitialRegistrationVerdict::DegradedUnregistered => {
+                // Streams link (`Meta`, `Today`, catalogs, schedules, Roost) remains live while
+                // local machine presence, Meta advertisement, and remote RPC stay disabled until
+                // background registration succeeds.
+                self.spawn_machine_registration_retry(workspace_id, Arc::clone(&link), false);
+            }
         }
         self.ensure_machine_sessions_synced(workspace_id).await;
         self.replay_retained_observers(&link, &gateway_base_url);
@@ -2557,113 +2623,7 @@ impl CloudCoordinator {
     }
 
     async fn bootstrap_workspace(self: &Arc<Self>, workspace_id: &str) {
-        let span = cloud_sync_span("bootstrap_workspace", &self.ctx.machine_id);
-        span.in_scope(|| {
-            lody_telemetry::tracing::info!(
-                workspace_id = workspace_id,
-                "bootstrapping cloud workspace"
-            );
-        });
-        let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-            0x424F_4F54_5354_5250,
-            &[&self.ctx.machine_id, workspace_id],
-        ));
-        loop {
-            if self.root_cancel.is_cancelled() {
-                return;
-            }
-            if let Some(link) = self.workspace_link_for(workspace_id)
-                && (link.cancel.is_cancelled() || link.auth.is_revoked())
-            {
-                return;
-            }
-            match self.try_bootstrap_workspace_once(workspace_id).await {
-                Ok(_) => return,
-                Err(err) => {
-                    let is_terminal = err.disposition.is_auth_revoked()
-                        || err.kind == PortErrorKind::Forbidden
-                        || self
-                            .workspace_link_for(workspace_id)
-                            .is_some_and(|l| l.auth.is_revoked());
-                    if is_terminal {
-                        if err.kind == PortErrorKind::Forbidden {
-                            // Fail closed for this forbidden workspace so no half-bootstrapped
-                            // link remains reachable, while leaving sibling workspaces intact.
-                            self.remove_workspace(workspace_id);
-                        }
-                        self.sync_machines
-                            .lock()
-                            .entry(workspace_id.to_string())
-                            .or_default()
-                            .on_bootstrap_failed(&err);
-                        lody_telemetry::tracing::warn!(
-                            workspace_id = workspace_id,
-                            error_code = err.code.as_str(),
-                            error = %err,
-                            "cloud workspace bootstrap stopped due to terminal auth/permission error"
-                        );
-                        return;
-                    }
-                    let retry_after = match err.disposition {
-                        ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                        _ => err.retry_after_ms(),
-                    };
-                    let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
-                    let delay = backoff.on_connection_closed(None, now_mono, retry_after);
-                    lody_telemetry::tracing::debug!(
-                        workspace_id = workspace_id,
-                        delay_ms = delay.as_millis() as u64,
-                        error_code = err.code.as_str(),
-                        error = %err,
-                        "cloud workspace bootstrap failed transiently; scheduling retry"
-                    );
-                    if !delay.is_zero() {
-                        tokio::select! {
-                            _ = self.root_cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    async fn refresh_catalog_loop(self: Arc<Self>) {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
-        ticker.tick().await;
-        let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
-            0x4341_5441_4C4F_4752,
-            &[&self.ctx.machine_id],
-        ));
-        let mut consecutive_unauthorized = 0u32;
-        loop {
-            tokio::select! {
-                _ = self.root_cancel.cancelled() => return,
-                _ = ticker.tick() => {}
-            }
-            match self
-                .refresh_catalog_once(&mut consecutive_unauthorized)
-                .await
-            {
-                CatalogRefreshStep::Ok => {
-                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
-                        0x4341_5441_4C4F_4752,
-                        &[&self.ctx.machine_id],
-                    ));
-                }
-                CatalogRefreshStep::StopRevoked => return,
-                CatalogRefreshStep::Retry { retry_after_ms } => {
-                    let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
-                    let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);
-                    if !delay.is_zero() {
-                        tokio::select! {
-                            _ = self.root_cancel.cancelled() => return,
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                    }
-                }
-            }
-        }
+        self.bootstrap_workspace_loop(workspace_id).await;
     }
 
     async fn bootstrap_all_workspaces(self: &Arc<Self>) {

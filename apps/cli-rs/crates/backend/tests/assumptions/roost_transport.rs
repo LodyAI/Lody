@@ -402,7 +402,10 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     }
 
     async fn h_mutation() -> Json<Value> {
-        Json(json!({ "status": "success", "value": {} }))
+        Json(json!({
+            "status": "success",
+            "value": { "success": true, "existing": true, "sharedWithTeam": false }
+        }))
     }
 
     async fn h_time() -> Json<Value> {
@@ -1854,7 +1857,10 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
     }
 
     async fn h_mutation() -> Json<Value> {
-        Json(json!({ "status": "success", "value": {} }))
+        Json(json!({
+            "status": "success",
+            "value": { "success": true, "existing": true, "sharedWithTeam": false }
+        }))
     }
 
     async fn h_time() -> Json<Value> {

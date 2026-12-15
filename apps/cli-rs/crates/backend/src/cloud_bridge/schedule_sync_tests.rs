@@ -181,6 +181,8 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
         )
         .unwrap(),
     );
+    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
     let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
     let coord = Arc::new(CloudCoordinator {
         ctx: RemoteSyncContext {
@@ -237,6 +239,11 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
         e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         active_session_presence: Mutex::new(BTreeMap::new()),
         presence_states: Mutex::new(BTreeMap::new()),
+        registration: super::super::registration::CloudRegistrationTracker::default(),
+        registration_wakeup_tx,
+        _registration_wakeup_rx,
+        catalog_wakeup_tx,
+        _catalog_wakeup_rx,
         link_ready_tx,
         _link_ready_rx,
     });

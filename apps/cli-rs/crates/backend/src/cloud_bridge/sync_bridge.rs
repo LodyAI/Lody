@@ -269,6 +269,8 @@ impl RemoteSyncBridge for CloudSyncBridge {
             self.fixed_profile.clone(),
             self.data_dir.clone(),
         );
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coordinator = Arc::new(CloudCoordinator {
             ctx,
@@ -295,6 +297,11 @@ impl RemoteSyncBridge for CloudSyncBridge {
             e2ee_workspace_roles: Arc::clone(&self.e2ee_workspace_roles),
             active_session_presence: Mutex::new(BTreeMap::new()),
             presence_states: Mutex::new(BTreeMap::new()),
+            registration: super::registration::CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
             link_ready_tx,
             _link_ready_rx,
         });

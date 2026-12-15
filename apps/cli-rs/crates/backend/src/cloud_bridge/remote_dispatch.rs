@@ -105,6 +105,17 @@ impl CloudCoordinator {
         workspace_id: &str,
         machine_id: &str,
     ) -> RemoteMachinePresence {
+        if machine_id == self.ctx.machine_id {
+            let active_link = self
+                .workspace_link_for(workspace_id)
+                .is_some_and(|link| !link.cancel.is_cancelled() && !link.auth.is_revoked());
+            let online = self.registration.is_workspace_online(workspace_id);
+            return if active_link && online {
+                RemoteMachinePresence::Online
+            } else {
+                RemoteMachinePresence::Offline
+            };
+        }
         let now_ms = i128::from(self.ctx.clock.now_epoch_ms().as_u64());
         let map = self.presence_states.lock();
         read_machine_presence_from_states(
@@ -444,6 +455,21 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
         for link in links {
             link.shutdown();
         }
+    }
+
+    fn cloud_diagnostics(&self) -> Option<lody_ports::RemoteCloudDiagnostics> {
+        Some(self.coordinator.registration.snapshot(&self.coordinator))
+    }
+
+    fn trigger_cloud_recheck(&self) -> bool {
+        if !self.coordinator.trigger_cloud_recheck_internal() {
+            return false;
+        }
+        let coord = Arc::clone(&self.coordinator);
+        self.rt.spawn(async move {
+            coord.spawn_missing_workspace_bootstraps();
+        });
+        true
     }
 
     fn machine_presence(&self, workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
