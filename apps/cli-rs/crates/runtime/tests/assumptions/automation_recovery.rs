@@ -1,17 +1,18 @@
 use super::*;
-use lody_app::ClockPort;
+use lody_app::{ApplicationService, ClockPort};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_kernel::pull_request_checkpoint_id;
 use lody_ports::{
-    AutomationActivityCursor, AutomationActivityPage, AutomationHostOps, AutomationManagedRun,
-    AutomationMatchResult, AutomationProgramContext, AutomationProgramEvaluation,
-    AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
-    AutomationRegistrationInput, AutomationRunExit, AutomationRunInput, AutomationRunOutcome,
-    AutomationSandboxPort, AutomationStorePort, AutomationWaitCompletion, AutomationWaitRecord,
-    AutomationWaitState, AutomationWorkspaceScope, DataPlaneRoom, DataPlaneSyncPort,
-    EpochKeyMaterial, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
-    GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, PrPollerRepoCooldown, PrPollerScopeBucket,
-    PrPollerStorePort, QueuedDraftItem, SessionPullRequestLink, VirtualClock,
+    AcpInboundEvent, AutomationActivityCursor, AutomationActivityPage, AutomationHostOps,
+    AutomationManagedRun, AutomationMatchResult, AutomationProgramContext,
+    AutomationProgramEvaluation, AutomationReceiptPatch, AutomationReceiptRecord,
+    AutomationReceiptState, AutomationRegistrationInput, AutomationRunExit, AutomationRunInput,
+    AutomationRunOutcome, AutomationSandboxPort, AutomationStorePort, AutomationWaitCompletion,
+    AutomationWaitRecord, AutomationWaitState, AutomationWorkspaceScope, DataPlaneRoom,
+    DataPlaneSyncPort, EpochKeyMaterial, GithubPollError, GithubPollerClientPort,
+    GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
+    PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort, QueuedDraftItem,
+    SessionPullRequestLink, VirtualClock,
 };
 use lody_runtime::{PrPollTargetSpec, poll_github_targets};
 use serde_json::{Value, json};
@@ -745,6 +746,16 @@ impl AutomationSandboxPort for ScriptSandbox {
         _: &AutomationProgramContext,
         host_ops: std::sync::Arc<dyn AutomationHostOps>,
     ) -> PortResult<AutomationProgramEvaluation> {
+        if source.contains("FAIL_TURN") {
+            return Ok(AutomationProgramEvaluation {
+                matched: Some(AutomationMatchResult {
+                    resume_text: "__FAIL_TURN__".to_string(),
+                    payload: None,
+                }),
+                reads: vec!["session".to_string()],
+                evidence: Vec::new(),
+            });
+        }
         if source.contains("UNOBSERVED") {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -898,7 +909,7 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(LoroLaunchArtifacts),
             acp: Arc::new(FakeAcpLauncher { cancel_calls }),
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
@@ -1154,7 +1165,7 @@ async fn offline_transient_retries_indefinitely_and_blocked_wakes_on_unpause() {
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(LoroLaunchArtifacts),
             acp: Arc::new(FakeAcpLauncher {
                 cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
@@ -1252,6 +1263,224 @@ async fn offline_transient_retries_indefinitely_and_blocked_wakes_on_unpause() {
     runtime.shutdown().await;
 }
 
+struct ControlledAcpState {
+    sinks: Mutex<Vec<Arc<dyn AcpEventSink>>>,
+    prompt_tx: tokio::sync::watch::Sender<usize>,
+    cancel_calls: Arc<AtomicUsize>,
+}
+
+impl ControlledAcpState {
+    fn new(cancel_calls: Arc<AtomicUsize>) -> Arc<Self> {
+        let (prompt_tx, _) = tokio::sync::watch::channel(0usize);
+        Arc::new(Self {
+            sinks: Mutex::new(Vec::new()),
+            prompt_tx,
+            cancel_calls,
+        })
+    }
+
+    async fn wait_for_prompt_count(&self, target: usize) {
+        let mut rx = self.prompt_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&c| c >= target))
+            .await
+            .expect("timed out waiting for ACP prompt entry")
+            .expect("prompt watch closed");
+    }
+
+    fn finish_turn(&self, index: usize, stop_reason: &str) {
+        let sink = {
+            let guard = self.sinks.lock().unwrap();
+            Arc::clone(&guard[index])
+        };
+        sink.on_acp_event(AcpInboundEvent::MessageChunk {
+            text: "turn output".to_string(),
+        });
+        sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: stop_reason.to_string(),
+        });
+    }
+
+    fn prompt_count(&self) -> usize {
+        *self.prompt_tx.borrow()
+    }
+}
+
+struct ControlledAcpSession {
+    sink: Arc<dyn AcpEventSink>,
+    state: Arc<ControlledAcpState>,
+    fail_on_prompt: bool,
+}
+
+impl AcpSessionPort for ControlledAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp_ctrl_1"
+    }
+    fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state.prompt_tx.send_modify(|c| *c += 1);
+        if self.fail_on_prompt || prompt.contains("__FAIL_TURN__") {
+            self.sink.on_acp_event(AcpInboundEvent::PromptFailed {
+                message: "simulated ACP prompt failure".to_string(),
+                failure: None,
+            });
+        }
+        Ok(())
+    }
+    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.state.cancel_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+struct LoroLaunchArtifacts;
+
+impl ArtifactRegistryPort for LoroLaunchArtifacts {
+    fn source(&self) -> &ManagedArtifactSource {
+        &ManagedArtifactSource::Disabled
+    }
+
+    fn ensure_installed(&self, _name: &str, _version: &str) -> PortResult<InstalledArtifact> {
+        Err(PortError::new(PortErrorKind::Unavailable, "test noop"))
+    }
+
+    fn resolve_acp_launch_spec(
+        &self,
+        cfg: &lody_ports::AgentConfigRecord,
+        cwd: &Path,
+        mcp_mounts: Vec<lody_ports::McpServerMount>,
+    ) -> PortResult<AcpSpawnSpec> {
+        Ok(AcpSpawnSpec {
+            adapter_id: cfg.agent_type.clone(),
+            command: PathBuf::from("true"),
+            args: Vec::new(),
+            env: cfg.env.clone(),
+            cwd: cwd.to_path_buf(),
+            mcp_mounts,
+            resume_session_id: None,
+        })
+    }
+}
+
+struct ControlledAcpLauncher {
+    state: Arc<ControlledAcpState>,
+}
+
+impl AcpLauncherPort for ControlledAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+    fn launch_session(
+        &self,
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state.sinks.lock().unwrap().push(Arc::clone(&sink));
+        Ok(Box::new(ControlledAcpSession {
+            sink,
+            state: Arc::clone(&self.state),
+            fail_on_prompt: spec.adapter_id == "broken",
+        }))
+    }
+}
+
+fn append_loro_pending_user_turn(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    uid: &UserId,
+    turn_id: &str,
+    prompt: &str,
+) {
+    let doc_id = format!("session-{}", sid.0);
+    let room = DataPlaneRoom::Doc { doc_id };
+    let doc = loro::LoroDoc::new();
+    if let Ok(existing) = hub.export_room_delta(ws, &room, None)
+        && let Some(lody_ports::DataPlaneDelta::DocUpdate { data_base64 }) = existing.payload
+    {
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_base64)
+            .unwrap();
+        doc.import(&bytes).unwrap();
+    }
+    doc.get_movable_list("mq");
+    let before_vv = doc.oplog_vv();
+    let history = doc.get_list("history");
+    let map = history.push_container(loro::LoroMap::new()).unwrap();
+    map.insert("id", turn_id).unwrap();
+    map.insert("role", "user").unwrap();
+    map.insert("userId", uid.0.as_str()).unwrap();
+    map.insert("status", "pending").unwrap();
+    map.insert("finished", true).unwrap();
+    map.insert("read", false).unwrap();
+    map.insert("timestamp", "2026-12-12T10:00:00.000Z").unwrap();
+    map.insert_container("fileDiff", loro::LoroList::new())
+        .unwrap();
+    let items = map
+        .insert_container("items", loro::LoroList::new())
+        .unwrap();
+    let item = items.push_container(loro::LoroMap::new()).unwrap();
+    item.insert("type", "text").unwrap();
+    item.insert("text", prompt).unwrap();
+    let cfg_map = map
+        .insert_container("inputConfig", loro::LoroMap::new())
+        .unwrap();
+    cfg_map.insert("prompt", prompt).unwrap();
+    cfg_map.insert("cliType", "custom").unwrap();
+    cfg_map.insert("agentType", "ok").unwrap();
+    cfg_map.insert("agentConfigId", "cfg-1").unwrap();
+    doc.commit();
+
+    let delta = doc.export(loro::ExportMode::updates(&before_vv)).unwrap();
+    hub.import_room_delta(
+        ws,
+        &room,
+        lody_ports::DataPlaneDelta::DocUpdate {
+            data_base64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, delta),
+        },
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        ws,
+        &sid.0,
+        &std::collections::BTreeMap::from([("latestUserMsgId".to_string(), json!(turn_id))]),
+    )
+    .unwrap();
+}
+
+async fn wait_for_loro_turn_terminal_status(
+    hub: &LoroEngineHub,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    turn_id: &str,
+) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(Some(meta)) = hub.read_session_meta_entry(ws, &sid.0)
+                && meta.last_handled_user_msg_id.as_deref() == Some(turn_id)
+                && meta.processing_user_msg_id.is_none()
+                && let Ok(entries) = hub.read_loro_session_history_entries(ws, &sid.0)
+                && let Some(entry) = entries
+                    .iter()
+                    .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))
+                && let Some(status) = entry.get("status").and_then(Value::as_str)
+                && matches!(status, "handled" | "failed" | "canceled" | "error")
+            {
+                return status.to_string();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for Loro turn '{turn_id}' terminal status"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_correctly() {
     let temp = tempfile::tempdir().unwrap();
@@ -1268,6 +1497,25 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
         temp.path().to_path_buf(),
     ));
     let cancel_calls = Arc::new(AtomicUsize::new(0));
+    let acp_state = ControlledAcpState::new(Arc::clone(&cancel_calls));
+
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+        &[(
+            &["agentConfig", "cfg-1"],
+            &json!({
+                "id": "cfg-1",
+                "machineId": mid.0,
+                "cliType": "custom",
+                "agentType": "ok",
+                "name": "Ok"
+            }),
+        )],
+    )
+    .unwrap();
 
     for sid in [&sid_loro, &sid_inbox] {
         engine
@@ -1284,7 +1532,7 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
                 status: SessionRunStatus::Idle,
                 queue_paused: false,
                 queued_count: 0,
-                agent_config_id: Some("codex".to_string()),
+                agent_config_id: Some("cfg-1".to_string()),
                 agent_config_fingerprint: None,
                 latest_user_msg_id: None,
                 last_handled_user_msg_id: None,
@@ -1293,49 +1541,29 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
             .unwrap();
     }
 
-    // Hold sid_loro processing active in both Meta and Doc so EnqueueMqMessage sits in Loro `mq` unpromoted.
+    let loro_room = format!("session-{}", sid_loro.0);
     hub.flock_put_batch(
         &ws,
         &DataPlaneRoom::Meta,
         &[
+            (&["e", &loro_room], &json!(true)),
+            (&["m", &loro_room, "cliType"], &json!("custom")),
+            (&["m", &loro_room, "agentType"], &json!("ok")),
+            (&["m", &loro_room, "agentConfigId"], &json!("cfg-1")),
+            (&["m", &loro_room, "historyBackend"], &json!("loro")),
             (
-                &["m", &format!("session-{}", sid_loro.0), "historyBackend"],
-                &json!("loro"),
-            ),
-            (
-                &[
-                    "m",
-                    &format!("session-{}", sid_loro.0),
-                    "processingUserMsgId",
-                ],
-                &json!("blocking-turn"),
+                &["m", &loro_room, "project"],
+                &json!({
+                    "kind": "local",
+                    "id": "p_loro",
+                    "path": temp.path().to_string_lossy(),
+                    "useWorktree": false
+                }),
             ),
         ],
     )
     .unwrap();
-    {
-        let doc = loro::LoroDoc::new();
-        doc.get_list("history");
-        doc.get_movable_list("mq");
-        doc.get_map("meta")
-            .insert("processingUserMsgId", "blocking-turn")
-            .unwrap();
-        doc.commit();
-        let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
-        hub.import_room_delta(
-            &ws,
-            &DataPlaneRoom::Doc {
-                doc_id: format!("session-{}", sid_loro.0),
-            },
-            lody_ports::DataPlaneDelta::DocUpdate {
-                data_base64: base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    bytes,
-                ),
-            },
-        )
-        .unwrap();
-    }
+    append_loro_pending_user_turn(&hub, &ws, &sid_loro, &uid, "blocking-turn", "hold turn");
 
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
@@ -1358,9 +1586,9 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
             pr_poller_store: Arc::new(UnavailablePrPollerStore),
             github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(FakeAcpLauncher {
-                cancel_calls: Arc::clone(&cancel_calls),
+            artifacts: Arc::new(LoroLaunchArtifacts),
+            acp: Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
             }),
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
@@ -1376,7 +1604,17 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
         workspace_id: ws.clone(),
     };
 
-    // Part A: Queue continuation in Loro `mq`, then cancel via AutomationCancel -> withdrawn & Cancelled.
+    // Start the blocking Loro turn and wait deterministically until LoroSessionRunner enters ACP.
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: loro_room.clone(),
+        },
+    );
+    acp_state.wait_for_prompt_count(1).await;
+
+    // Part A: Queue continuation in Loro `mq` while Turn 1 holds the single-slot drain loop ->
+    // `mq` cannot promote, and AutomationCancel withdraws it cleanly as Cancelled.
     let wait = auto_store
         .register_wait(
             &scope,
@@ -1407,13 +1645,13 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
     let rcpt_q = auto_store.get_receipt(&scope, &rcpt_id).unwrap().unwrap();
     assert_eq!(rcpt_q.state, AutomationReceiptState::Queued);
     let tid = rcpt_q.turn_id.clone().unwrap();
-    assert!(
-        engine
-            .probe_session_doc_automation_turn(&ws, &sid_loro, &rcpt_id, &tid)
-            .unwrap()
-            .unwrap()
-            .in_message_queue
-    );
+    let probe_queued = engine
+        .probe_session_doc_automation_turn(&ws, &sid_loro, &rcpt_id, &tid)
+        .unwrap()
+        .unwrap();
+    assert!(probe_queued.in_message_queue);
+    assert!(!probe_queued.in_doc_history);
+    assert_eq!(acp_state.prompt_count(), 1);
 
     let cancel_caller = agent_caller(&ws, &sid_loro, &mid, &uid);
     runtime
@@ -1437,13 +1675,84 @@ async fn loro_mq_cancel_withdraws_and_active_cancel_vs_slot_superseded_behaves_c
         "rcpt={rcpt_cancelled:?}, probe_after={probe_after:?}"
     );
     assert!(
-        !engine
-            .probe_session_doc_automation_turn(&ws, &sid_loro, &rcpt_id, &tid)
-            .unwrap()
-            .unwrap()
-            .in_message_queue,
+        !probe_after.as_ref().unwrap().in_message_queue,
         "AutomationCancel must withdraw unpromoted Loro mq entry"
     );
+    assert!(!probe_after.unwrap().in_doc_history);
+
+    // Finish the blocking Loro turn and confirm the withdrawn entry never executes afterwards.
+    acp_state.finish_turn(0, "end_turn");
+    assert_eq!(
+        wait_for_loro_turn_terminal_status(&hub, &ws, &sid_loro, "blocking-turn").await,
+        "handled"
+    );
+    assert_eq!(
+        acp_state.prompt_count(),
+        1,
+        "withdrawn Loro mq entry must never run after blocking turn completes"
+    );
+
+    // Part A2: If Loro drain promotes and fails a continuation before cancel arrives,
+    // AutomationCancel must preserve `Failed { reason: Some(\"agent_turn_failed\") }`.
+    let fail_wait = auto_store
+        .register_wait(
+            &scope,
+            &sid_loro,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "FAIL_TURN".to_string(),
+                key: Some("mq-exec-fail".to_string()),
+                reason: Some("mq exec fail".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            21_000,
+        )
+        .unwrap();
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(21_000),
+            },
+        )
+        .await
+        .unwrap();
+    let fail_rcpt_id = auto_store
+        .get_wait(&scope, &fail_wait.id)
+        .unwrap()
+        .unwrap()
+        .invocation_id
+        .unwrap();
+    let fail_tid = auto_store
+        .get_receipt(&scope, &fail_rcpt_id)
+        .unwrap()
+        .unwrap()
+        .turn_id
+        .unwrap();
+    acp_state.wait_for_prompt_count(2).await;
+    assert_eq!(
+        wait_for_loro_turn_terminal_status(&hub, &ws, &sid_loro, &fail_tid.0).await,
+        "failed"
+    );
+    runtime
+        .execute_async(
+            &cancel_caller,
+            AppCommand::AutomationCancel {
+                workspace_id: ws.clone(),
+                invoking_session_id: Some(sid_loro.clone()),
+                item_id: fail_rcpt_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let fail_rcpt_after = auto_store
+        .get_receipt(&scope, &fail_rcpt_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fail_rcpt_after.state, AutomationReceiptState::Failed);
+    assert_eq!(fail_rcpt_after.reason.as_deref(), Some("agent_turn_failed"));
 
     // Part B: Started turn in Inbox (`InFlight`): `slot_superseded` never cancels it, user cancel DOES.
     let turn_sup = TurnId("t_sup_inflight".to_string());
@@ -1699,7 +2008,7 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
             pr_poller_store: Arc::clone(&pr_store) as Arc<dyn PrPollerStorePort>,
             github_poller: Arc::clone(&gh) as Arc<dyn GithubPollerClientPort>,
             diff_store: Arc::new(RecordingDiff::default()),
-            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            artifacts: Arc::new(LoroLaunchArtifacts),
             acp: Arc::new(FakeAcpLauncher {
                 cancel_calls: Arc::new(AtomicUsize::new(0)),
             }),
@@ -1904,6 +2213,196 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
             .prompt_text
             .contains("AUTOMATION_RESULT_WITHOUT_OBSERVATION")
     );
+
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loro_mq_unreadable_defers_cancel_and_reconcile_without_false_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_mq_unreadable".to_string());
+    let ws = WorkspaceId("ws_mq_unreadable".to_string());
+    let sid = SessionId("00000000-0000-4000-8000-000000000920".to_string());
+    let uid = UserId("u_mq_unreadable".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(ParityAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("codex".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![],
+        })
+        .unwrap();
+    let room_id = format!("session-{}", sid.0);
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[(&["m", &room_id, "historyBackend"], &json!("loro"))],
+    )
+    .unwrap();
+    {
+        let doc = loro::LoroDoc::new();
+        doc.get_list("history");
+        // Seed a non-MovableList `mq` container so `probe_session_doc_automation_turn` flags `mq_unreadable`.
+        doc.get_text("mq").insert(0, "corrupted").unwrap();
+        doc.commit();
+        let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        hub.import_room_delta(
+            &ws,
+            &DataPlaneRoom::Doc { doc_id: room_id },
+            lody_ports::DataPlaneDelta::DocUpdate {
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes,
+                ),
+            },
+        )
+        .unwrap();
+    }
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(ScriptSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(LoroLaunchArtifacts),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(30_000)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    // 1. `Submitting` receipt under `mq_unreadable` must NOT be re-dispatched as unsubmitted.
+    let w_sub = auto_store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "OK".to_string(),
+                key: Some("unreadable-sub".to_string()),
+                reason: Some("sub".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            30_000,
+        )
+        .unwrap();
+    auto_store.claim_wait(&scope, &w_sub.id, 30_000).unwrap();
+    let r_sub = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: w_sub.id.clone(),
+                reads: vec![],
+                evidence: vec![],
+                now_ms: 30_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "resume".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let sub_tid = TurnId("t_mq_unreadable_sub".to_string());
+    auto_store
+        .update_receipt(
+            &scope,
+            &r_sub.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Submitting,
+                reason: Some("submitting".to_string()),
+                turn_id: Some(sub_tid.clone()),
+                attempts: 1,
+                retry_at: Some(30_000),
+                now_ms: 30_000,
+            },
+        )
+        .unwrap();
+    let probe = engine
+        .probe_session_doc_automation_turn(&ws, &sid, &r_sub.id, &sub_tid)
+        .unwrap()
+        .unwrap();
+    assert!(probe.mq_unreadable);
+
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(30_000),
+            },
+        )
+        .await
+        .unwrap();
+    let sub_after = auto_store.get_receipt(&scope, &r_sub.id).unwrap().unwrap();
+    assert_eq!(sub_after.state, AutomationReceiptState::Submitting);
+    assert_eq!(sub_after.attempts, 1);
+
+    // 2. `AutomationCancel` under `mq_unreadable` must remain `Cancelling` for retry, never `Cancelled`.
+    let cancel_caller = agent_caller(&ws, &sid, &mid, &uid);
+    runtime
+        .execute_async(
+            &cancel_caller,
+            AppCommand::AutomationCancel {
+                workspace_id: ws.clone(),
+                invoking_session_id: Some(sid.clone()),
+                item_id: r_sub.id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let sub_cancelling = auto_store.get_receipt(&scope, &r_sub.id).unwrap().unwrap();
+    assert_eq!(sub_cancelling.state, AutomationReceiptState::Cancelling);
+    assert!(sub_cancelling.retry_at.is_some());
 
     runtime.shutdown().await;
 }

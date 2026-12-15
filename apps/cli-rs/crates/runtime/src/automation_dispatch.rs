@@ -544,6 +544,13 @@ fn reconcile_receipt_before_dispatch(
                 retry_at,
             };
         }
+        if p.mq_unreadable && in_flight {
+            return ReconcileReceiptOutcome::Resolve {
+                state: receipt.state,
+                reason: receipt.reason.clone(),
+                retry_at,
+            };
+        }
     }
 
     if matches!(
@@ -754,15 +761,13 @@ fn evaluate_cancelling_receipt_step(
         return Ok(make_patch(fallback_terminal, receipt.reason.clone(), None));
     }
 
-    if matches!(
-        runtime.withdraw_loro_queued_continuation(
-            &scope.workspace_id,
-            target_sid,
-            &receipt.id,
-            tid,
-        ),
-        Ok(true)
-    ) {
+    let withdraw_res = runtime.withdraw_loro_queued_continuation(
+        &scope.workspace_id,
+        target_sid,
+        &receipt.id,
+        tid,
+    );
+    if matches!(withdraw_res, Ok(true)) {
         return Ok(make_patch(fallback_terminal, receipt.reason.clone(), None));
     }
 
@@ -798,15 +803,15 @@ fn evaluate_cancelling_receipt_step(
         return Ok(make_patch(patch.0, patch.1, patch.2));
     }
 
-    let doc_probe = runtime
-        .deps
-        .engine
-        .probe_session_doc_automation_turn(&scope.workspace_id, target_sid, &receipt.id, tid)
-        .ok()
-        .flatten();
-    if let Some((state, reason, next_retry)) = doc_probe
-        .as_ref()
-        .and_then(resolve_doc_probe_terminal_outcome)
+    let doc_probe_res = runtime.deps.engine.probe_session_doc_automation_turn(
+        &scope.workspace_id,
+        target_sid,
+        &receipt.id,
+        tid,
+    );
+    let doc_probe = doc_probe_res.as_ref().ok().and_then(|o| o.as_ref());
+    if let Some((state, reason, next_retry)) =
+        doc_probe.and_then(resolve_doc_probe_terminal_outcome)
     {
         let resolved_state = if slot_superseded && state == AutomationReceiptState::Cancelled {
             fallback_terminal
@@ -827,7 +832,7 @@ fn evaluate_cancelling_receipt_step(
             InboxInputPresence::Pending | InboxInputPresence::InFlight
         ))
     );
-    let doc_inflight = doc_probe.as_ref().is_some_and(|p| {
+    let doc_inflight = doc_probe.is_some_and(|p| {
         p.processing_matches
             || p.in_message_queue
             || p.pending_in_meta
@@ -906,9 +911,14 @@ fn evaluate_cancelling_receipt_step(
         Ok(None)
             if history_res.is_err()
                 || history_inflight
+                || withdraw_res.is_err()
+                || (runtime.loro_runner.is_some()
+                    && matches!(
+                        &doc_probe_res,
+                        Err(err) if err.kind() != PortErrorKind::CapabilityUnavailable
+                    ))
                 || doc_probe
-                    .as_ref()
-                    .is_some_and(|p| p.in_doc_history || p.handled_by_meta) =>
+                    .is_some_and(|p| p.in_doc_history || p.handled_by_meta || p.mq_unreadable) =>
         {
             if !slot_superseded && allow_active_cancel && history_inflight {
                 return Ok(CancelStep::CancelActiveTurn);
