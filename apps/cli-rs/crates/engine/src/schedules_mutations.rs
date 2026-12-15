@@ -1499,7 +1499,11 @@ impl EngineScheduleRepo {
 
         verify_plaintext_ts_origin(&self.hub, workspace_id, author)?;
         let now_ms = self.now_pause_timestamp_ms(0);
-        let active_from = parsed.once_at_ms.unwrap_or(now_ms);
+        let active_from = if parsed.message_payload.is_some() {
+            parsed.once_at_ms.unwrap_or(now_ms)
+        } else {
+            now_ms
+        };
         let def_map = parsed.build_definition_map(
             &schedule_id,
             author,
@@ -1690,7 +1694,11 @@ impl EngineScheduleRepo {
                 .max(doc.active_from)
                 .max(created_at),
         );
-        let active_from = parsed.once_at_ms.unwrap_or(now_ms);
+        let active_from = if parsed.message_payload.is_some() {
+            parsed.once_at_ms.unwrap_or(now_ms)
+        } else {
+            now_ms
+        };
         // Preserve enabled state: editing a paused schedule must never auto-enable it.
         let preserved_enabled = doc.enabled;
         let def_map = parsed.build_definition_map(

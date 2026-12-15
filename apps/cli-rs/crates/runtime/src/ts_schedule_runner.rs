@@ -13,7 +13,7 @@ use lody_app::{
 use lody_kernel::{
     KernelMisfirePolicy, KernelOverlapPolicy, KernelScheduleDestination, KernelScheduleTrigger,
     MisfireDisposition, PlannedSlotOutcome, SlotPlanningContext, decide_planned_slot_outcome,
-    evaluate_schedule_slot, schedule_run_ids, schedule_run_key,
+    evaluate_schedule_slot, schedule_run_ids, schedule_run_key, validate_trigger,
 };
 use lody_ports::{
     AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroSessionDocMutation,
@@ -196,9 +196,9 @@ fn plan_single_ts_schedule(
     let Ok(trigger) = serde_json::from_value::<KernelScheduleTrigger>(schedule.rule.clone()) else {
         return Ok(());
     };
-    let KernelScheduleTrigger::Interval { .. } = trigger else {
+    if matches!(trigger, KernelScheduleTrigger::Manual) || validate_trigger(&trigger).is_err() {
         return Ok(());
-    };
+    }
     let cursor = runtime.deps.schedule_ledger.read_planning_cursor(
         workspace_id,
         &schedule.schedule_id,

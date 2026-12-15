@@ -42,23 +42,74 @@ fn is_valid_ts_timestamp(val: Option<&Value>) -> bool {
         .is_some_and(|v| (0..=MAX_SCHEDULE_DATE_MS).contains(&v))
 }
 
-fn is_safe_interval_trigger(val: Option<&Value>) -> bool {
+fn is_valid_five_field_cron_expression(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return false;
+    }
+    let fields: Vec<&str> = trimmed.split_whitespace().collect();
+    if fields.len() != 5 {
+        return false;
+    }
+    if !fields.iter().all(|field| {
+        !field.is_empty()
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b',' | b'/' | b'-'))
+    }) {
+        return false;
+    }
+    let mut stripped = trimmed.to_ascii_uppercase();
+    for token in [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC", "SUN",
+        "MON", "TUE", "WED", "THU", "FRI", "SAT",
+    ] {
+        stripped = stripped.replace(token, "");
+    }
+    !stripped
+        .bytes()
+        .any(|b| matches!(b, b'L' | b'W' | b'?' | b'#' | b'@' | b'+'))
+}
+
+fn is_safe_timed_trigger(val: Option<&Value>) -> bool {
     let Some(obj) = val.and_then(Value::as_object) else {
         return false;
     };
-    obj.len() == 3
-        && obj.get("kind").and_then(Value::as_str) == Some("interval")
-        && obj
-            .get("everyMs")
-            .and_then(json_as_i64)
-            .is_some_and(|ms| ms >= 60_000)
-        && obj
-            .get("anchorAt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
+    match obj.get("kind").and_then(Value::as_str) {
+        Some("interval") => {
+            obj.len() == 3
+                && obj
+                    .get("everyMs")
+                    .and_then(json_as_i64)
+                    .is_some_and(|ms| ms >= 60_000)
+                && obj
+                    .get("anchorAt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
+        }
+        Some("once") => {
+            obj.len() == 2
+                && obj
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
+        }
+        Some("cron") => {
+            obj.len() == 3
+                && obj
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_five_field_cron_expression)
+                && trimmed_non_empty_str(obj.get("timeZone")).is_some_and(|tz| tz.len() <= 100)
+        }
+        _ => false,
+    }
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
@@ -457,7 +508,7 @@ pub(super) fn ts_execution_eligible(
     {
         return false;
     }
-    if !is_safe_interval_trigger(doc.definition_obj.get("trigger"))
+    if !is_safe_timed_trigger(doc.definition_obj.get("trigger"))
         || !is_safe_new_session_destination(&doc.definition_obj)
         || doc.destination != ScheduleDestination::NewSession
         || !is_safe_agent_only_config_id(doc.definition_obj.get("agent"))

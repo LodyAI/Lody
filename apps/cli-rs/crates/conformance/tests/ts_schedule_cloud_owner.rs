@@ -1,13 +1,14 @@
 #![forbid(unsafe_code)]
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
 use lody_app::{AppCommand, AppResponse, ApplicationService};
 use lody_engine::{EngineScheduleRepo, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AuthMethodDescriptor,
     BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort, LocalProjectId,
-    LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
+    DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, EnginePort,
+    LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
     ManagedArtifactSource, PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort,
     ScheduleLedgerPort, ScheduleRepoPort, ScheduleRunState, SequentialIdGenerator, SessionId,
     StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, TurnDiffSummary, TurnId,
@@ -17,6 +18,7 @@ use lody_ports::{
 };
 use lody_runtime::{DaemonDependencies, DaemonRuntime};
 use lody_sqlite::{SqliteDataLayout, SqliteScheduleLedgerStore, SqliteStore};
+use loro::LoroDoc;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -298,6 +300,7 @@ impl BackendPort for ToggleBackend {
 
 struct CloudScheduleEnv {
     _temp: tempfile::TempDir,
+    data_dir: PathBuf,
     acp_log: PathBuf,
     ws: WorkspaceId,
     mid: MachineId,
@@ -419,6 +422,7 @@ impl CloudScheduleEnv {
 
         Self {
             _temp: temp,
+            data_dir,
             acp_log,
             ws,
             mid,
@@ -535,6 +539,162 @@ impl CloudScheduleEnv {
             .await
             .unwrap();
         assert!(matches!(resp, AppResponse::SchedulersTicked { .. }));
+    }
+
+    async fn restart_at(self, start_ms: u64) -> Self {
+        let Self {
+            _temp,
+            data_dir,
+            acp_log,
+            ws,
+            mid,
+            owner,
+            cp,
+            hub,
+            clock: _old_clock,
+            runtime,
+            ledger: _old_ledger,
+            repo: _old_repo,
+            acp: _old_acp,
+        } = self;
+        runtime.shutdown().await;
+        drop(runtime);
+        drop(_old_repo);
+        drop(_old_ledger);
+        drop(hub);
+
+        let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+        let clock = Arc::new(VirtualClock::new(start_ms));
+        let layout = SqliteDataLayout::with_machine_id(&data_dir, &mid.0);
+        let sqlite = Arc::new(SqliteStore::open(layout.clone()).unwrap());
+        let ledger = Arc::new(SqliteScheduleLedgerStore::open(&layout.schedules_db()).unwrap());
+        let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        let history = Arc::new(RoostHistoryStore::new(Arc::clone(&hub)));
+        let repo =
+            Arc::new(EngineScheduleRepo::new(Arc::clone(&hub)).with_clock(Arc::clone(&clock) as _));
+        let acp = Arc::new(RecordingAcpLauncher::new());
+        let artifacts = Arc::new(
+            ManagedArtifactInstaller::new(ManagedArtifactSource::Disabled)
+                .with_effects(clock.clone(), Arc::new(SequentialIdGenerator::new(1))),
+        );
+        let backend: Arc<dyn BackendPort> = ToggleBackend::new(Arc::clone(&cp));
+        let deps = DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: data_dir.clone(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine,
+            history,
+            inbox: sqlite,
+            projects: Arc::new(DummyProjects),
+            schedule_repo: Arc::clone(&repo) as Arc<dyn ScheduleRepoPort>,
+            schedule_ledger: Arc::clone(&ledger) as Arc<dyn ScheduleLedgerPort>,
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(DummyDiff),
+            artifacts,
+            acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(DummyWorktree),
+            backend: Some(backend),
+            clock: Arc::clone(&clock) as _,
+            ids: Arc::new(SequentialIdGenerator::new(200)),
+        };
+        let dp: Arc<dyn DataPlaneSyncPort> = hub.clone();
+        let runtime = DaemonRuntime::with_settling_timeout(deps, Duration::from_secs(2))
+            .with_data_dir(data_dir.clone())
+            .with_data_plane(dp);
+        runtime
+            .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+            .unwrap();
+        Self {
+            _temp,
+            data_dir,
+            acp_log,
+            ws,
+            mid,
+            owner,
+            cp,
+            hub,
+            clock,
+            runtime,
+            ledger,
+            repo,
+            acp,
+        }
+    }
+
+    fn read_persisted_ts_schedule_doc(&self, schedule_id: &str) -> Value {
+        let delta = self
+            .dp()
+            .export_room_delta(&self.ws, &self.doc_room(schedule_id), None)
+            .unwrap();
+        let Some(DataPlaneDelta::DocUpdate { data_base64 }) = delta.payload else {
+            panic!("expected DocUpdate delta for schedule-{schedule_id}");
+        };
+        let bytes = STANDARD.decode(&data_base64).unwrap();
+        let doc = LoroDoc::new();
+        doc.import(&bytes).unwrap();
+        serde_json::to_value(doc.get_deep_value()).unwrap()
+    }
+
+    fn seed_invoking_session(&self, sid: &SessionId, agent_config_id: &str) {
+        let sess_room = format!("session-{}", sid.0);
+        self.dp()
+            .flock_put_batch(
+                &self.ws,
+                &DataPlaneRoom::Meta,
+                &[
+                    (&["e", &sess_room], &json!(true)),
+                    (&["m", &sess_room, "id"], &json!(sid.0)),
+                    (&["m", &sess_room, "userId"], &json!(self.owner)),
+                    (&["m", &sess_room, "machineId"], &json!(self.mid.0)),
+                    (&["m", &sess_room, "agentConfigId"], &json!(agent_config_id)),
+                    (&["m", &sess_room, "historyBackend"], &json!("loro")),
+                ],
+            )
+            .unwrap();
+    }
+
+    async fn wait_for_launch_and_finish(&self, expected_launches: usize, tick_ms: i64) {
+        for _ in 0..100 {
+            let unfinished = self.ledger.unfinished_runs(&self.ws).unwrap();
+            if unfinished.is_empty() && self.acp.launches().len() >= expected_launches {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.tick(tick_ms).await;
+        }
+        panic!(
+            "timed out waiting for {expected_launches} launch(es) to finish; launches={}, unfinished={:?}",
+            self.acp.launches().len(),
+            self.ledger.unfinished_runs(&self.ws).unwrap()
+        );
+    }
+
+    fn find_schedule_sessions(&self, schedule_id: &str) -> Vec<String> {
+        let mut sids = Vec::new();
+        for (key, val) in self
+            .dp()
+            .flock_scan_prefix(&self.ws, &DataPlaneRoom::Meta, &["m"])
+            .unwrap()
+        {
+            if key.len() == 3
+                && key[2] == "scheduleId"
+                && val.as_str() == Some(schedule_id)
+                && let Some(sid) = key[1].strip_prefix("session-")
+            {
+                sids.push(sid.to_string());
+            }
+        }
+        sids.sort();
+        sids
     }
 }
 
@@ -1196,6 +1356,359 @@ async fn default_mcp_resolution_inherits_project_machine_and_workspace_defaults(
         prepared_ids,
         Some(json!(["srv-proj"])),
         "omitted mcpServerIds must resolve projectMcpDefault and filter deleted ids"
+    );
+
+    env.runtime.shutdown().await;
+}
+
+fn default_mcp_draft_with_trigger(
+    machine_id: &str,
+    agent_config_id: &str,
+    title: &str,
+    prompt: &str,
+    trigger: Value,
+) -> Value {
+    json!({
+        "title": title,
+        "machineId": machine_id,
+        "trigger": trigger,
+        "misfirePolicy": { "kind": "skip" },
+        "overlapPolicy": "skip",
+        "agent": { "agentConfigId": agent_config_id },
+        "destination": { "kind": "new_session" },
+        "retryPolicy": { "dispatchMaxAttempts": 1, "dispatchMaxAgeMs": 60_000 },
+        "prompt": prompt,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_owner_daily_cron_with_timezone_executes_persists_ts_doc_and_restart_does_not_rerun()
+{
+    // 2026-04-12T01:00:00.000Z == 2026-04-12 09:00:00 Asia/Shanghai (UTC+8, Sunday)
+    let create_ms: i64 = lody_kernel::parse_rfc3339_millis("2026-04-12T01:00:00.000Z").unwrap();
+    let pre_due_ms: i64 = lody_kernel::parse_rfc3339_millis("2026-04-12T01:29:00.000Z").unwrap();
+    // 09:30 Asia/Shanghai == 01:30 UTC
+    let due_day1_ms: i64 = lody_kernel::parse_rfc3339_millis("2026-04-12T01:30:00.000Z").unwrap();
+    let due_day2_ms: i64 = lody_kernel::parse_rfc3339_millis("2026-04-13T01:30:00.000Z").unwrap();
+
+    let env = CloudScheduleEnv::new("ws_cloud_daily_1", "user_cloud_daily", create_ms as u64);
+    env.seed_agent_config("cfg-daily-1");
+    let invoking_sid = SessionId("sess-propose-daily".to_string());
+    env.seed_invoking_session(&invoking_sid, "cfg-daily-1");
+    env.mark_room_synced(&env.sr_room());
+
+    // 1. Agent proposes a daily schedule (09:30).
+    let prompt = "Daily standup digest [MARK:daily-sh] [SCRIPTED:REPLY:daily-sh-ok]";
+    let agent_principal = VerifiedPrincipal::AgentSession {
+        workspace_id: env.ws.clone(),
+        session_id: invoking_sid.clone(),
+        machine_id: env.mid.clone(),
+        account_id: Some(UserId(env.owner.clone())),
+    };
+    let rt_prop = env.runtime.clone();
+    let ws_prop = env.ws.clone();
+    let sid_prop = invoking_sid.clone();
+    let prompt_prop = prompt.to_string();
+    let proposal = tokio::task::spawn_blocking(move || {
+        rt_prop.propose_schedule_with_options(
+            &agent_principal,
+            &ws_prop,
+            &sid_prop,
+            "prop-daily-1".to_string(),
+            "Daily Standup".to_string(),
+            prompt_prop,
+            json!({ "kind": "daily", "hour": 9, "minute": 30 }),
+            Some(json!({ "kind": "new_session" })),
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(proposal.status, "pending_confirmation");
+
+    // 2. Human confirms proposal -> UI converts daily(9:30) to cron("30 9 * * *", "Asia/Shanghai").
+    let daily_trigger = json!({
+        "kind": "cron",
+        "expression": "30 9 * * *",
+        "timeZone": "Asia/Shanghai",
+    });
+    let draft = default_mcp_draft_with_trigger(
+        &env.mid.0,
+        "cfg-daily-1",
+        "Daily Standup",
+        prompt,
+        daily_trigger.clone(),
+    );
+    env.runtime
+        .execute_async(
+            &env.human(),
+            AppCommand::CreateSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-daily-sh".to_string(),
+                request_id: "req-daily-create".to_string(),
+                draft,
+            },
+        )
+        .await
+        .unwrap();
+    env.mark_room_synced(&env.doc_room("sched-daily-sh"));
+
+    // Verify TS schedule doc and registry row persisted on disk.
+    let persisted_doc = env.read_persisted_ts_schedule_doc("sched-daily-sh");
+    assert_eq!(persisted_doc["definition"]["trigger"], daily_trigger);
+    assert_eq!(persisted_doc["definition"]["enabled"], json!(true));
+    assert_eq!(persisted_doc["definition"]["activeFrom"], json!(create_ms));
+    assert_eq!(persisted_doc["prompt"], json!(prompt));
+    assert_eq!(persisted_doc["timeline"][0]["kind"], json!("created"));
+    let persisted_row = env
+        .dp()
+        .flock_get_value(&env.ws, &env.sr_room(), &["schedule", "sched-daily-sh"])
+        .unwrap()
+        .expect("registry row persisted");
+    assert_eq!(persisted_row["trigger"], daily_trigger);
+    assert_eq!(persisted_row["enabled"], json!(true));
+
+    // 3. Before 09:30 Asia/Shanghai -> 0 launches.
+    env.tick(pre_due_ms).await;
+    assert_eq!(env.acp.launches().len(), 0);
+
+    // 4. At 09:30 Asia/Shanghai -> launches once, finishes, persists assistant reply.
+    env.tick(due_day1_ms).await;
+    env.wait_for_launch_and_finish(1, due_day1_ms + 5_000).await;
+    assert_eq!(env.acp.launches().len(), 1);
+    let cursor = env
+        .ledger
+        .read_planning_cursor(&env.ws, "sched-daily-sh", "req-daily-create")
+        .unwrap()
+        .expect("daily cursor");
+    assert_eq!(cursor.last_slot, Some(due_day1_ms));
+    assert_eq!(cursor.next_slot, Some(due_day2_ms));
+    let sids_day1 = env.find_schedule_sessions("sched-daily-sh");
+    assert_eq!(sids_day1.len(), 1);
+    let history_day1 = env
+        .dp()
+        .read_loro_session_history_entries(&env.ws, &sids_day1[0])
+        .unwrap();
+    assert!(history_day1.iter().any(|e| {
+        e.get("role").and_then(Value::as_str) == Some("assistant")
+            && e.to_string().contains("daily-sh-ok")
+    }));
+
+    // 5. Restart daemon on same data_dir -> re-sync -> must NOT re-run day 1 slot!
+    let env = env.restart_at((due_day1_ms + 30_000) as u64).await;
+    env.mark_room_synced(&env.sr_room());
+    env.mark_room_synced(&env.doc_room("sched-daily-sh"));
+    let persisted_after_restart = env.read_persisted_ts_schedule_doc("sched-daily-sh");
+    assert_eq!(
+        persisted_after_restart["definition"]["trigger"],
+        daily_trigger
+    );
+
+    env.tick(due_day1_ms + 30_000).await;
+    env.tick(due_day1_ms + 120_000).await;
+    assert_eq!(
+        env.acp.launches().len(),
+        0,
+        "restart must not re-run already completed daily slot"
+    );
+
+    // 6. Next day at 09:30 Asia/Shanghai -> launches once for day 2 (new session).
+    env.tick(due_day2_ms).await;
+    env.wait_for_launch_and_finish(1, due_day2_ms + 5_000).await;
+    assert_eq!(env.acp.launches().len(), 1);
+    let sids_day2 = env.find_schedule_sessions("sched-daily-sh");
+    assert_eq!(sids_day2.len(), 2, "day 2 must open a new session");
+
+    // 7. Also verify weekdays cron in America/New_York (EDT UTC-4) skips Sunday and runs Monday 09:00 EDT (13:00 UTC).
+    let sunday_0900_edt_ms = lody_kernel::parse_rfc3339_millis("2026-04-12T13:00:00.000Z").unwrap();
+    let monday_0900_edt_ms = lody_kernel::parse_rfc3339_millis("2026-04-13T13:00:00.000Z").unwrap();
+    env.clock.set_epoch_ms((sunday_0900_edt_ms - 60_000) as u64);
+    let weekdays_draft = default_mcp_draft_with_trigger(
+        &env.mid.0,
+        "cfg-daily-1",
+        "Weekday NY Check",
+        "Weekday NY check [SCRIPTED:REPLY:ny-weekday-ok]",
+        json!({
+            "kind": "cron",
+            "expression": "0 9 * * 1-5",
+            "timeZone": "America/New_York",
+        }),
+    );
+    env.runtime
+        .execute_async(
+            &env.human(),
+            AppCommand::CreateSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-weekdays-ny".to_string(),
+                request_id: "req-weekdays-create".to_string(),
+                draft: weekdays_draft,
+            },
+        )
+        .await
+        .unwrap();
+    env.mark_room_synced(&env.doc_room("sched-weekdays-ny"));
+    env.tick(sunday_0900_edt_ms).await;
+    assert_eq!(
+        env.acp.launches().len(),
+        1,
+        "weekdays cron must not run on Sunday"
+    );
+    env.tick(monday_0900_edt_ms).await;
+    env.wait_for_launch_and_finish(2, monday_0900_edt_ms + 5_000)
+        .await;
+    assert_eq!(
+        env.acp.launches().len(),
+        2,
+        "weekdays cron must run on Monday 09:00 America/New_York"
+    );
+
+    env.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_owner_once_schedule_executes_at_due_time_persists_ts_doc_and_restart_does_not_rerun()
+{
+    let create_ms: i64 = lody_kernel::parse_rfc3339_millis("2026-04-12T00:00:00.000Z").unwrap();
+    let pre_due_ms: i64 = lody_kernel::parse_rfc3339_millis("2026-04-12T00:04:00.000Z").unwrap();
+    let due_at_iso = "2026-04-12T00:05:00.000Z";
+    let due_ms: i64 = lody_kernel::parse_rfc3339_millis(due_at_iso).unwrap();
+
+    let env = CloudScheduleEnv::new("ws_cloud_once_1", "user_cloud_once", create_ms as u64);
+    env.seed_agent_config("cfg-once-1");
+    let invoking_sid = SessionId("sess-propose-once".to_string());
+    env.seed_invoking_session(&invoking_sid, "cfg-once-1");
+    env.mark_room_synced(&env.sr_room());
+
+    // 1. Agent proposes a one-time schedule.
+    let prompt = "One-time release reminder [MARK:once-1] [SCRIPTED:REPLY:once-ok]";
+    let agent_principal = VerifiedPrincipal::AgentSession {
+        workspace_id: env.ws.clone(),
+        session_id: invoking_sid.clone(),
+        machine_id: env.mid.clone(),
+        account_id: Some(UserId(env.owner.clone())),
+    };
+    let rt_prop = env.runtime.clone();
+    let ws_prop = env.ws.clone();
+    let sid_prop = invoking_sid.clone();
+    let prompt_prop = prompt.to_string();
+    let proposal = tokio::task::spawn_blocking(move || {
+        rt_prop.propose_schedule_with_options(
+            &agent_principal,
+            &ws_prop,
+            &sid_prop,
+            "prop-once-1".to_string(),
+            "Release Reminder".to_string(),
+            prompt_prop,
+            json!({ "kind": "once", "at": due_at_iso }),
+            Some(json!({ "kind": "new_session" })),
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(proposal.status, "pending_confirmation");
+
+    // 2. Human confirms proposal -> CreateSchedule with once trigger and omitted mcpServerIds.
+    let once_trigger = json!({ "kind": "once", "at": due_at_iso });
+    let draft = default_mcp_draft_with_trigger(
+        &env.mid.0,
+        "cfg-once-1",
+        "Release Reminder",
+        prompt,
+        once_trigger.clone(),
+    );
+    env.runtime
+        .execute_async(
+            &env.human(),
+            AppCommand::CreateSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-once-1".to_string(),
+                request_id: "req-once-create".to_string(),
+                draft,
+            },
+        )
+        .await
+        .unwrap();
+    env.mark_room_synced(&env.doc_room("sched-once-1"));
+
+    // Verify TS schedule doc and registry row persisted on disk with activeFrom == create_ms.
+    let persisted_doc = env.read_persisted_ts_schedule_doc("sched-once-1");
+    assert_eq!(persisted_doc["definition"]["trigger"], once_trigger);
+    assert_eq!(persisted_doc["definition"]["activeFrom"], json!(create_ms));
+    assert_eq!(persisted_doc["definition"]["enabled"], json!(true));
+    assert_eq!(persisted_doc["prompt"], json!(prompt));
+    assert_eq!(persisted_doc["timeline"][0]["kind"], json!("created"));
+
+    // 3. Before due time -> 0 launches.
+    env.tick(pre_due_ms).await;
+    assert_eq!(env.acp.launches().len(), 0);
+
+    // 4. At due time -> launches once, finishes, assistant reply persisted, next_slot == None.
+    env.tick(due_ms).await;
+    env.wait_for_launch_and_finish(1, due_ms + 5_000).await;
+    assert_eq!(env.acp.launches().len(), 1);
+    let cursor = env
+        .ledger
+        .read_planning_cursor(&env.ws, "sched-once-1", "req-once-create")
+        .unwrap()
+        .expect("once cursor");
+    assert_eq!(cursor.last_slot, Some(due_ms));
+    assert_eq!(cursor.next_slot, None);
+    let sids = env.find_schedule_sessions("sched-once-1");
+    assert_eq!(sids.len(), 1);
+    let history = env
+        .dp()
+        .read_loro_session_history_entries(&env.ws, &sids[0])
+        .unwrap();
+    assert!(history.iter().any(|e| {
+        e.get("role").and_then(Value::as_str) == Some("assistant")
+            && e.to_string().contains("once-ok")
+    }));
+
+    // 5. Restart daemon on same data_dir -> re-sync -> tick repeatedly -> must NOT re-run!
+    let env = env.restart_at((due_ms + 30_000) as u64).await;
+    env.mark_room_synced(&env.sr_room());
+    env.mark_room_synced(&env.doc_room("sched-once-1"));
+    env.tick(due_ms + 30_000).await;
+    env.tick(due_ms + 300_000).await;
+    assert_eq!(
+        env.acp.launches().len(),
+        0,
+        "restart must never re-run a completed one-time schedule"
+    );
+
+    // 6. A non-message once schedule created with `at` in the past must not fire retroactively.
+    let past_draft = default_mcp_draft_with_trigger(
+        &env.mid.0,
+        "cfg-once-1",
+        "Past Once",
+        "Should not fire [SCRIPTED:REPLY:past-no]",
+        json!({ "kind": "once", "at": "2026-04-12T00:01:00.000Z" }),
+    );
+    env.runtime
+        .execute_async(
+            &env.human(),
+            AppCommand::CreateSchedule {
+                workspace_id: env.ws.clone(),
+                invoking_session_id: None,
+                schedule_id: "sched-once-past".to_string(),
+                request_id: "req-once-past".to_string(),
+                draft: past_draft,
+            },
+        )
+        .await
+        .unwrap();
+    env.mark_room_synced(&env.doc_room("sched-once-past"));
+    env.tick(due_ms + 305_000).await;
+    assert_eq!(
+        env.acp.launches().len(),
+        0,
+        "past once schedule must not fire retroactively"
     );
 
     env.runtime.shutdown().await;
