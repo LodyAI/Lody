@@ -1111,43 +1111,210 @@ pub fn build_item_detail(
 }
 
 fn locate_raw_item<'a>(merged: &'a [Value], entry_id: &str, item_id: &str) -> Option<&'a Value> {
-    let entry = merged
-        .iter()
-        .find(|e| e.get("id").and_then(Value::as_str) == Some(entry_id));
-    if let Some(entry) = entry
-        && let Some(items) = entry.get("items").and_then(Value::as_array)
-    {
+    let base_entry_id = entry_id.split('#').next().unwrap_or(entry_id);
+    let (entry_idx, entry) = merged.iter().enumerate().find(|(idx, e)| {
+        let raw_id = e.get("id").and_then(Value::as_str);
+        raw_id == Some(entry_id)
+            || raw_id == Some(base_entry_id)
+            || format!("idx:{idx}") == entry_id
+            || format!("idx:{idx}") == base_entry_id
+    })?;
+    let items = entry.get("items").and_then(Value::as_array)?;
+    locate_item(base_entry_id, entry_idx, items, item_id)
+}
+
+fn parse_composite_item_id(target_id: &str) -> Option<(String, String, Option<String>)> {
+    let trimmed = target_id.trim();
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let (json_slice, suffix) = match serde_json::from_str::<Vec<Value>>(trimmed) {
+        Ok(arr) => return extract_composite_pair(arr, None),
+        Err(_) => {
+            let split = trimmed.rfind("]#")?;
+            (&trimmed[..=split], Some(trimmed[split + 2..].to_string()))
+        }
+    };
+    let arr = serde_json::from_str::<Vec<Value>>(json_slice).ok()?;
+    extract_composite_pair(arr, suffix)
+}
+
+fn extract_composite_pair(
+    arr: Vec<Value>,
+    suffix: Option<String>,
+) -> Option<(String, String, Option<String>)> {
+    if arr.len() != 2 {
+        return None;
+    }
+    let mut iter = arr.into_iter();
+    let parent = composite_part_to_string(iter.next()?)?;
+    let child = composite_part_to_string(iter.next()?)?;
+    Some((parent, child, suffix))
+}
+
+fn composite_part_to_string(val: Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s),
+        arr @ Value::Array(_) => serde_json::to_string(&arr).ok(),
+        _ => None,
+    }
+}
+
+fn locate_item<'a>(
+    entry_id: &str,
+    entry_index: usize,
+    items: &'a [Value],
+    target_id: &str,
+) -> Option<&'a Value> {
+    if let Some((parent_id, child_id, dedup_suffix)) = parse_composite_item_id(target_id) {
+        let parent = locate_item(entry_id, entry_index, items, &parent_id)?;
+        let run_items = parent
+            .get("run")
+            .and_then(|r| r.get("items"))
+            .and_then(Value::as_array)?;
+        return locate_run_item(run_items, &child_id, dedup_suffix.as_deref());
+    }
+
+    if let Some((base_id, suffix)) = target_id.split_once('#') {
         for (idx, item) in items.iter().enumerate() {
-            if item_matches_id(item, idx, item_id) {
+            if item_matches_exact(item, entry_id, entry_index, idx, target_id) {
                 return Some(item);
             }
-            if let Some(run_items) = item
-                .get("run")
-                .and_then(|r| r.get("items"))
-                .and_then(Value::as_array)
-            {
-                for (ridx, ritem) in run_items.iter().enumerate() {
-                    if item_matches_id(ritem, ridx, item_id) {
-                        return Some(ritem);
+        }
+        if let Some(tail_idx) = suffix
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(item) = items.get(tail_idx)
+            && item_matches_exact(item, entry_id, entry_index, tail_idx, base_id)
+        {
+            return Some(item);
+        }
+        if let Ok(dup_seq) = suffix.parse::<usize>() {
+            let mut seen = 0usize;
+            for (idx, item) in items.iter().enumerate() {
+                if item_matches_exact(item, entry_id, entry_index, idx, base_id) {
+                    if seen == dup_seq {
+                        return Some(item);
                     }
+                    seen += 1;
                 }
             }
+        }
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        if item_matches_exact(item, entry_id, entry_index, idx, target_id) {
+            return Some(item);
+        }
+    }
+
+    for item in items {
+        if let Some(run_items) = item
+            .get("run")
+            .and_then(|r| r.get("items"))
+            .and_then(Value::as_array)
+            && let Some(found) = locate_run_item(run_items, target_id, None)
+        {
+            return Some(found);
         }
     }
     None
 }
 
-fn item_matches_id(item: &Value, index: usize, target_id: &str) -> bool {
-    if item.get("itemId").and_then(Value::as_str) == Some(target_id) {
+fn locate_run_item<'a>(
+    run_items: &'a [Value],
+    target_id: &str,
+    dedup_suffix: Option<&str>,
+) -> Option<&'a Value> {
+    if let Some((parent_id, child_id, inner_suffix)) = parse_composite_item_id(target_id) {
+        let parent = locate_run_item(run_items, &parent_id, None)?;
+        let nested = parent
+            .get("run")
+            .and_then(|r| r.get("items"))
+            .and_then(Value::as_array)?;
+        return locate_run_item(nested, &child_id, inner_suffix.as_deref().or(dedup_suffix));
+    }
+
+    let (base_id, effective_suffix) = match (dedup_suffix, target_id.split_once('#')) {
+        (Some(suf), _) => (target_id, Some(suf)),
+        (None, Some((base, suf))) => {
+            for (ridx, ritem) in run_items.iter().enumerate() {
+                if run_item_matches_exact(ritem, ridx, target_id) {
+                    return Some(ritem);
+                }
+            }
+            (base, Some(suf))
+        }
+        (None, None) => (target_id, None),
+    };
+
+    if let Some(suf) = effective_suffix {
+        if let Some(ridx) = suf
+            .strip_prefix("run:")
+            .and_then(|s| s.parse::<usize>().ok())
+            && let Some(ritem) = run_items.get(ridx)
+            && run_item_matches_exact(ritem, ridx, base_id)
+        {
+            return Some(ritem);
+        }
+        if let Ok(dup_seq) = suf.parse::<usize>() {
+            let mut seen = 0usize;
+            for (ridx, ritem) in run_items.iter().enumerate() {
+                if run_item_matches_exact(ritem, ridx, base_id) {
+                    if seen == dup_seq {
+                        return Some(ritem);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+    }
+
+    for (ridx, ritem) in run_items.iter().enumerate() {
+        if run_item_matches_exact(ritem, ridx, base_id) {
+            return Some(ritem);
+        }
+        if let Some(nested) = ritem
+            .get("run")
+            .and_then(|r| r.get("items"))
+            .and_then(Value::as_array)
+            && let Some(found) = locate_run_item(nested, target_id, dedup_suffix)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn item_matches_common(item: &Value, target_id: &str) -> bool {
+    item.get("itemId").and_then(Value::as_str) == Some(target_id)
+        || item.get("id").and_then(Value::as_str) == Some(target_id)
+        || item.get("toolCallId").and_then(Value::as_str) == Some(target_id)
+        || item.get("taskId").and_then(Value::as_str) == Some(target_id)
+        || item.pointer("/run/sessionId").and_then(Value::as_str) == Some(target_id)
+}
+
+fn item_matches_exact(
+    item: &Value,
+    entry_id: &str,
+    entry_index: usize,
+    item_index: usize,
+    target_id: &str,
+) -> bool {
+    if item_matches_common(item, target_id) {
         return true;
     }
-    if item.get("id").and_then(Value::as_str) == Some(target_id) {
+    format!("idx:{entry_id}:{item_index}") == target_id
+        || format!("idx:{entry_index}:{item_index}") == target_id
+        || format!("idx:{item_index}") == target_id
+}
+
+fn run_item_matches_exact(item: &Value, ridx: usize, target_id: &str) -> bool {
+    if item_matches_common(item, target_id) {
         return true;
     }
-    if item.get("toolCallId").and_then(Value::as_str) == Some(target_id) {
-        return true;
-    }
-    format!("idx:{index}") == target_id
+    format!("run:{ridx}") == target_id || format!("idx:{ridx}") == target_id
 }
 
 /// Checks whether a session Meta row marks a user turn as having missing history.
@@ -1378,4 +1545,184 @@ fn parse_iso8601_epoch_ms(s: &str) -> Option<f64> {
     let days = era * 146_097 + doe - 719_468;
     let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
     Some((secs * 1_000 + ms) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn subagent_test_doc() -> Value {
+        json!({
+            "history": [
+                {
+                    "id": "u1",
+                    "role": "user",
+                    "status": "complete",
+                    "finished": true,
+                    "items": [{ "type": "text", "text": "Run worker" }]
+                },
+                {
+                    "id": "a1",
+                    "role": "assistant",
+                    "userTurnId": "u1",
+                    "status": "complete",
+                    "finished": true,
+                    "items": [
+                        {
+                            "type": "subagent_task",
+                            "taskId": "task-sub-1",
+                            "status": "completed",
+                            "run": {
+                                "sessionId": "sub-sess-9",
+                                "state": "completed",
+                                "items": [
+                                    {
+                                        "type": "tool_call",
+                                        "toolCallId": "tc-sub-1",
+                                        "title": "read_file",
+                                        "status": "completed",
+                                        "rawInput": { "path": "src/lib.rs" },
+                                        "rawOutput": { "ok": true },
+                                        "content": [{ "type": "text", "text": "subagent tool output 1" }]
+                                    },
+                                    {
+                                        "type": "text",
+                                        "text": "subagent inner summary",
+                                        "content": [{ "type": "text", "text": "subagent inner summary detail" }]
+                                    },
+                                    {
+                                        "type": "tool_call",
+                                        "toolCallId": "tc-sub-1",
+                                        "title": "edit_file",
+                                        "status": "completed",
+                                        "rawInput": { "path": "src/main.rs" },
+                                        "rawOutput": { "edited": true },
+                                        "content": [{ "type": "text", "text": "subagent duplicate toolCallId output 2" }]
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn item_detail_locates_subagent_run_items_by_projected_and_run_ids() {
+        let doc = subagent_test_doc();
+        let mut tracker = SessionProjectionTracker::new();
+        let out = project_session_snapshot(
+            &mut tracker,
+            SessionProjectionInput {
+                doc: Some(&doc),
+                roost_turns: &[],
+                session_meta: None,
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: None,
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &HashMap::new(),
+                rpc_delivered_turns: &HashSet::new(),
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        let a1 = out
+            .envelope
+            .entries
+            .iter()
+            .find(|e| e["id"] == "a1")
+            .expect("a1 entry");
+        let sub_item = &a1["items"][0];
+        let run_items = sub_item["run"]["items"].as_array().expect("run items");
+        assert_eq!(run_items.len(), 3);
+
+        let first_id = run_items[0]["itemId"].as_str().expect("first itemId");
+        let second_id = run_items[1]["itemId"].as_str().expect("second itemId");
+        let dup_id = run_items[2]["itemId"].as_str().expect("dup itemId");
+        assert!(
+            dup_id.contains("#run:2"),
+            "expected #run:2 suffix, got {dup_id}"
+        );
+
+        let detail_1 = build_item_detail(
+            Some(&doc),
+            &[],
+            &tracker,
+            &ItemDetailParams {
+                session_id: "s1".to_string(),
+                entry_id: "a1".to_string(),
+                item_id: first_id.to_string(),
+                cursor: None,
+            },
+        )
+        .expect("detail for projected subagent tool_call itemId");
+        assert_eq!(detail_1.blocks[0]["text"], json!("subagent tool output 1"));
+        assert_eq!(
+            detail_1.raw_input.as_ref().expect("raw_input").value["path"],
+            json!("src/lib.rs")
+        );
+
+        let detail_2 = build_item_detail(
+            Some(&doc),
+            &[],
+            &tracker,
+            &ItemDetailParams {
+                session_id: "s1".to_string(),
+                entry_id: "a1".to_string(),
+                item_id: second_id.to_string(),
+                cursor: None,
+            },
+        )
+        .expect("detail for projected subagent run:1 itemId");
+        assert_eq!(
+            detail_2.blocks[0]["text"],
+            json!("subagent inner summary detail")
+        );
+
+        let detail_dup = build_item_detail(
+            Some(&doc),
+            &[],
+            &tracker,
+            &ItemDetailParams {
+                session_id: "s1".to_string(),
+                entry_id: "a1".to_string(),
+                item_id: dup_id.to_string(),
+                cursor: None,
+            },
+        )
+        .expect("detail for deduplicated subagent toolCallId");
+        assert_eq!(
+            detail_dup.blocks[0]["text"],
+            json!("subagent duplicate toolCallId output 2")
+        );
+        assert_eq!(
+            detail_dup.raw_input.as_ref().expect("raw_input").value["path"],
+            json!("src/main.rs")
+        );
+
+        let detail_by_run_sid = build_item_detail(
+            Some(&doc),
+            &[],
+            &tracker,
+            &ItemDetailParams {
+                session_id: "s1".to_string(),
+                entry_id: "a1".to_string(),
+                item_id: json!(["sub-sess-9", "run:1"]).to_string(),
+                cursor: None,
+            },
+        )
+        .expect("detail located by subagent run.sessionId");
+        assert_eq!(
+            detail_by_run_sid.blocks[0]["text"],
+            json!("subagent inner summary detail")
+        );
+    }
 }

@@ -654,7 +654,7 @@ pub fn project_rows(rows: &[FlockRow], mode: &str, labels: &CatalogLabels) -> Ca
     let mut machine_names = BTreeMap::<String, String>::new();
     let mut machine_os = BTreeMap::<String, String>::new();
     let mut machine_simulators = BTreeMap::<String, String>::new();
-    let mut machine_emulators = BTreeMap::<String, String>::new();
+    let machine_emulators = BTreeMap::<String, String>::new();
     let mut machine_capabilities = BTreeMap::<String, BTreeMap<String, i64>>::new();
     let mut machine_owners = BTreeMap::<String, String>::new();
 
@@ -699,23 +699,14 @@ pub fn project_rows(rows: &[FlockRow], mode: &str, labels: &CatalogLabels) -> Ca
             if !numeric_caps.is_empty() {
                 machine_capabilities.insert(machine_id.to_string(), numeric_caps);
             }
+            // Rust mobile runtime does not implement simulator/emulator control RPCs yet;
+            // never project `"available"` for `machine_simulators` or `machine_emulators`.
             if value.get("os").and_then(Value::as_str) == Some("darwin") {
                 let ios_cap = caps.get("iosSimulator").and_then(finite_f64).unwrap_or(0.0);
-                machine_simulators.insert(
-                    machine_id.to_string(),
-                    if ios_cap >= 1.0 {
-                        "available".to_string()
-                    } else {
-                        "upgrade-required".to_string()
-                    },
-                );
-            }
-            let android_cap = caps
-                .get("androidEmulator")
-                .and_then(finite_f64)
-                .unwrap_or(0.0);
-            if android_cap >= 1.0 {
-                machine_emulators.insert(machine_id.to_string(), "available".to_string());
+                if ios_cap < 1.0 {
+                    machine_simulators
+                        .insert(machine_id.to_string(), "upgrade-required".to_string());
+                }
             }
             for (local_id, item) in obj_field(value, "localProjects") {
                 let project = as_obj(item);
@@ -1888,5 +1879,49 @@ fn hex_digit(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn simulator_and_emulator_capabilities_never_project_available_in_rust() {
+        let meta_rows = vec![
+            FlockRow {
+                key: vec![json!("e"), json!("machine-mac")],
+                value: Some(json!(true)),
+            },
+            FlockRow {
+                key: vec![json!("m"), json!("machine-mac")],
+                value: Some(json!({
+                    "name": "Mac",
+                    "os": "darwin",
+                    "protocolCapabilities": {
+                        "iosSimulator": 1,
+                        "androidEmulator": 1,
+                    }
+                })),
+            },
+        ];
+        let cat = project_rows(&meta_rows, "meta", &CatalogLabels::default());
+        assert_ne!(
+            cat.machine_simulators
+                .as_ref()
+                .and_then(|m| m.get("machine-mac"))
+                .map(String::as_str),
+            Some("available"),
+            "machine_simulators must not project available before Rust supports iosSimulatorControl"
+        );
+        assert_ne!(
+            cat.machine_emulators
+                .as_ref()
+                .and_then(|m| m.get("machine-mac"))
+                .map(String::as_str),
+            Some("available"),
+            "machine_emulators must not project available before Rust supports androidEmulatorControl"
+        );
     }
 }

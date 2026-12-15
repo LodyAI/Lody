@@ -4,12 +4,12 @@ use crate::event_bus::ClientEventBus;
 use crate::port::{ClientEventKind, E2eeState};
 use async_trait::async_trait;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, TxId};
+use loro_repo_client::loro_repo_types::TxId;
 use loro_repo_client::{
-    DocHandle, DocRawBaseline, DocUpdatesDelta, NamespaceConfig, Observation, Observed, RepoClient,
+    DocHandle, DocRawBaseline, DocUpdatesDelta, Observation, Observed, RepoClient,
 };
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -46,6 +46,7 @@ struct OpenDocEntry {
 struct DocBridgeState {
     active_workspace: Option<WorkspaceId>,
     remote_id: Option<String>,
+    degraded_remotes: BTreeSet<WorkspaceId>,
     open_docs: BTreeMap<String, OpenDocEntry>,
     raw_pins: BTreeMap<String, WorkspaceId>,
 }
@@ -75,6 +76,7 @@ impl LodyExternalDocBridge {
             state: Mutex::new(DocBridgeState {
                 active_workspace: None,
                 remote_id: None,
+                degraded_remotes: BTreeSet::new(),
                 open_docs: BTreeMap::new(),
                 raw_pins: BTreeMap::new(),
             }),
@@ -89,10 +91,20 @@ impl LodyExternalDocBridge {
         self.state.lock().remote_id = remote_id;
     }
 
+    pub(crate) fn set_workspace_remote_degraded(&self, workspace_id: &WorkspaceId, degraded: bool) {
+        let mut state = self.state.lock();
+        if degraded {
+            state.degraded_remotes.insert(workspace_id.clone());
+        } else {
+            state.degraded_remotes.remove(workspace_id);
+        }
+    }
+
     /// Closes all active external document subscriptions (e.g. during client shutdown).
     pub(crate) fn close_all(&self) {
         let drained = {
             let mut state = self.state.lock();
+            state.degraded_remotes.clear();
             state.raw_pins.clear();
             std::mem::take(&mut state.open_docs)
         };
@@ -126,7 +138,7 @@ impl LodyExternalDocBridge {
     ) -> PortResult<TxId> {
         let (ws_id, raw_doc_id, key) = self.resolve_doc_target(doc_id)?;
         let sealed = self.seal_outbound_checked(&ws_id, &update).await?;
-        let handle = self.doc_handle(&ws_id, &raw_doc_id);
+        let handle = self.doc_handle(&ws_id, &raw_doc_id)?;
         let ack = handle.import_raw(&sealed).await.map_err(map_client_err)?;
         let mut state = self.state.lock();
         if let Some(entry) = state.open_docs.get_mut(&key) {
@@ -225,21 +237,19 @@ impl LodyExternalDocBridge {
         Ok((active, raw, key))
     }
 
-    fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> DocHandle {
-        let remote_id = self.state.lock().remote_id.clone();
-        let config = NamespaceConfig {
-            encryption: match self.e2ee_engine.workspace_security_mode(workspace_id) {
-                WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                    EncryptionPolicy::Plaintext
-                }
-            },
-            writer: None,
-            remote_id,
-            ..NamespaceConfig::default()
+    fn doc_handle(&self, workspace_id: &WorkspaceId, raw_doc_id: &str) -> PortResult<DocHandle> {
+        let remote_id = {
+            let state = self.state.lock();
+            if state.degraded_remotes.contains(workspace_id) {
+                None
+            } else {
+                state.remote_id.clone()
+            }
         };
+        let mode = self.e2ee_engine.workspace_security_mode(workspace_id);
+        let config = crate::runtime::namespace_config_for_mode(workspace_id, &mode, remote_id)?;
         let ns = self.repo_client.namespace(&workspace_id.0, config);
-        ns.doc(raw_doc_id, None)
+        Ok(ns.doc(raw_doc_id, None))
     }
 
     async fn open_inbound_checked(
@@ -323,7 +333,7 @@ impl LodyExternalDocBridge {
         pin_raw_target: bool,
     ) -> PortResult<Vec<u8>> {
         drop(self.open_inbound_checked(workspace_id, &[]).await?);
-        let handle = self.doc_handle(workspace_id, raw_doc_id);
+        let handle = self.doc_handle(workspace_id, raw_doc_id)?;
 
         // If already open & pinned under the same `(workspace_id, raw_doc_id)`, export current snapshot.
         let already_open = {
@@ -554,16 +564,16 @@ impl LodyExternalDocBridge {
         raw_doc_id: &str,
         key: &str,
         pin_raw_target: bool,
-    ) -> broadcast::Receiver<Vec<u8>> {
+    ) -> PortResult<broadcast::Receiver<Vec<u8>>> {
         {
             let state = self.state.lock();
             if let Some(entry) = state.open_docs.get(key) {
-                return entry.updates_tx.subscribe();
+                return Ok(entry.updates_tx.subscribe());
             }
         }
-        let handle = self.doc_handle(workspace_id, raw_doc_id);
+        let handle = self.doc_handle(workspace_id, raw_doc_id)?;
         let obs = handle.observe_updates(None);
-        self.install_forwarder_from_observation(
+        Ok(self.install_forwarder_from_observation(
             workspace_id,
             raw_doc_id,
             key,
@@ -571,7 +581,7 @@ impl LodyExternalDocBridge {
             obs,
             None,
             Vec::new(),
-        )
+        ))
     }
 }
 
@@ -593,7 +603,7 @@ impl ExternalDocBridgePort for LodyExternalDocBridge {
         let is_unscoped = !doc_id.trim().starts_with("ws::");
         let (ws_id, raw_doc_id, key) = self.resolve_doc_target(doc_id)?;
         drop(self.open_inbound_checked(&ws_id, &[]).await?);
-        Ok(self.ensure_forwarder(&ws_id, &raw_doc_id, &key, is_unscoped))
+        self.ensure_forwarder(&ws_id, &raw_doc_id, &key, is_unscoped)
     }
 
     async fn close_doc(&self, doc_id: &str) -> PortResult<()> {

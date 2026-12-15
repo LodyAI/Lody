@@ -460,6 +460,14 @@ pub struct MobileMemoryTrimResult {
     pub evicted_rooms: u64,
 }
 
+/// Scoped encrypted attachment token minted via `e2eeContent:contentStreamsToken`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct MobileE2eeAttachmentToken {
+    pub token: String,
+    pub expires_in_secs: Option<u64>,
+    pub bucket_id: String,
+}
+
 /// High-frequency catalog mutation event pushed to mobile shells.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileCatalogEvent {

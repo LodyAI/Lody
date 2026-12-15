@@ -529,14 +529,19 @@ impl WorkspaceSessionCoordinator {
         &self,
         session_id: &SessionId,
         read_mode: ReadMode,
-    ) -> Option<Value> {
-        let Ok(root_path) = wire_path_from_segments(&[]) else {
-            return None;
-        };
+    ) -> PortResult<Option<Value>> {
+        let root_path = wire_path_from_segments(&[])?.0;
         let handle = session_doc(&self.ns, session_id);
-        match handle.read(root_path.0, read_mode).await {
-            Ok(snap) => json_from_wire_value(WireValue(snap.value)).ok(),
-            Err(_) => None,
+        match handle.read(root_path, read_mode).await {
+            Ok(snap) => Ok(Some(json_from_wire_value(WireValue(snap.value))?)),
+            Err(err) => {
+                let mapped = map_client_err(err);
+                if mapped.kind == PortErrorKind::NotFound {
+                    Ok(None)
+                } else {
+                    Err(mapped)
+                }
+            }
         }
     }
 
@@ -562,7 +567,13 @@ impl WorkspaceSessionCoordinator {
             .await
         {
             Ok(val) => val,
-            Err(_) => return Ok((Vec::new(), false, None, false)),
+            Err(err) => {
+                let mapped = map_client_err(err);
+                if mapped.kind == PortErrorKind::NotFound {
+                    return Ok((Vec::new(), false, None, false));
+                }
+                return Err(mapped);
+            }
         };
         let headers_json = json_from_wire_value(WireValue(headers_wire))?;
         let root = headers_json.get("data").unwrap_or(&headers_json);
@@ -619,6 +630,35 @@ impl WorkspaceSessionCoordinator {
         Ok((page_turns, has_more, oldest_id, true))
     }
 
+    fn record_refresh_failure(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        err: &PortError,
+        immediate: bool,
+    ) {
+        let has_local = {
+            let mut store = self.store.lock();
+            let Some(st) = store.sessions.get_mut(session_id) else {
+                return;
+            };
+            let has_local = st.synced
+                || st
+                    .doc_value
+                    .as_ref()
+                    .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                || !st.roost_turns.is_empty();
+            st.reason = Some(err.message.clone());
+            if !has_local {
+                st.synced = false;
+                st.status = "error".to_string();
+            }
+            has_local
+        };
+        if !has_local {
+            self.schedule_session_emit(session_id, immediate);
+        }
+    }
+
     pub(crate) async fn refresh_session(
         self: &Arc<Self>,
         session_id: &SessionId,
@@ -628,21 +668,39 @@ impl WorkspaceSessionCoordinator {
         let _gate = self.refresh_gate.lock().await;
         let remote = self.remote_configured.load(Ordering::Acquire);
         if pull_once && remote {
-            drop(
-                self.ns
-                    .sync_rooms(
-                        vec![
-                            RoomKey::doc(session_doc_id(session_id)),
-                            RoomKey::new(
-                                RoomKind::RoostStream,
-                                session_roost_id(&self.workspace_id, session_id),
-                            ),
-                        ],
-                        Some(DEFAULT_REMOTE_ID),
-                        true,
-                    )
-                    .await,
-            );
+            match self
+                .ns
+                .sync_rooms(
+                    vec![
+                        RoomKey::doc(session_doc_id(session_id)),
+                        RoomKey::new(
+                            RoomKind::RoostStream,
+                            session_roost_id(&self.workspace_id, session_id),
+                        ),
+                    ],
+                    Some(DEFAULT_REMOTE_ID),
+                    true,
+                )
+                .await
+            {
+                Ok(report) if report.blocked_rooms > 0 => {
+                    let err = PortError::new(
+                        PortErrorKind::Forbidden,
+                        format!(
+                            "session room sync blocked ({} blocked rooms)",
+                            report.blocked_rooms
+                        ),
+                    );
+                    self.record_refresh_failure(session_id, &err, immediate);
+                    return Err(err);
+                }
+                Ok(_) => {}
+                Err(raw_err) => {
+                    let err = map_client_err(raw_err);
+                    self.record_refresh_failure(session_id, &err, immediate);
+                    return Err(err);
+                }
+            }
         }
 
         let read_mode = if pull_once && remote {
@@ -651,10 +709,23 @@ impl WorkspaceSessionCoordinator {
             ReadMode::LocalOnly
         };
 
-        let doc_opt = self.read_doc_snapshot(session_id, read_mode).await;
-        let (latest_roost, latest_has_more, oldest_in_head, roost_non_empty) = self
+        let doc_opt = match self.read_doc_snapshot(session_id, read_mode).await {
+            Ok(doc) => doc,
+            Err(err) => {
+                self.record_refresh_failure(session_id, &err, immediate);
+                return Err(err);
+            }
+        };
+        let (latest_roost, latest_has_more, oldest_in_head, roost_non_empty) = match self
             .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, read_mode)
-            .await?;
+            .await
+        {
+            Ok(page) => page,
+            Err(err) => {
+                self.record_refresh_failure(session_id, &err, immediate);
+                return Err(err);
+            }
+        };
         let ephem = self
             .ns
             .ephemeral(session_presence_room(session_id), "presence")
@@ -726,7 +797,7 @@ impl WorkspaceSessionCoordinator {
                     }
                 }
                 if should_refresh
-                    && let Some(doc_val) = doc_coord
+                    && let Ok(Some(doc_val)) = doc_coord
                         .read_doc_snapshot(&doc_sid, ReadMode::LocalOnly)
                         .await
                 {
@@ -1470,5 +1541,170 @@ mod tests {
         let (ids, reserved) = store.subscription_lists();
         assert_eq!(ids.first().map(String::as_str), Some("cur"));
         assert_eq!(reserved, vec!["res".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache() {
+        use lody_ports::VirtualClock;
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, decode_json_body,
+            encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let (outbound_tx, mut outbound_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let writer_task = tokio::spawn(async move {
+                while let Some(msg) = outbound_rx.recv().await {
+                    if let Ok(frame) = encode_length_prefixed(&msg)
+                        && (writer.write_all(&frame).await.is_err()
+                            || writer.flush().await.is_err())
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let mut tx_seq = 1u64;
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    continue;
+                };
+                let req_id = env.req_id;
+                let reply = match env.request {
+                    ClientRequest::SyncRooms { .. } => {
+                        tx_seq += 1;
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::SyncReport {
+                                tx_id: TxId(tx_seq),
+                                pushed_frames: 0,
+                                pulled_frames: 0,
+                                blocked_rooms: 1,
+                            },
+                        }
+                    }
+                    ClientRequest::DocRead { .. } => ServerMessage::Err {
+                        req_id,
+                        error: RepoError::RoomNotFound(RoomKey::doc("session-s-fail")),
+                    },
+                    ClientRequest::RoostRead { .. } => ServerMessage::Err {
+                        req_id,
+                        error: RepoError::RoomNotFound(RoomKey::new(
+                            RoomKind::RoostStream,
+                            "ws-r23:sh:s-fail",
+                        )),
+                    },
+                    _ => {
+                        tx_seq += 1;
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::Ack {
+                                tx_id: TxId(tx_seq),
+                                room_tx_id: TxId(tx_seq),
+                            },
+                        }
+                    }
+                };
+                if outbound_tx.send(reply).is_err() {
+                    break;
+                }
+            }
+            writer_task.abort();
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let bus = Arc::new(ClientEventBus::new(
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            32,
+        ));
+        let mut rx = bus.subscribe();
+        let ns = repo_client.namespace("ws-r23", NamespaceConfig::default());
+        let coord = WorkspaceSessionCoordinator::new(
+            WorkspaceId("ws-r23".to_string()),
+            ns,
+            clock,
+            bus,
+            Arc::new(Mutex::new(1)),
+            None,
+            true,
+        );
+
+        // 1. Local empty + blocked remote sync -> must error and never mark synced/live/sendReady=true.
+        let err = coord
+            .open_session(
+                OpenSessionParams {
+                    session_id: "s-fail".to_string(),
+                    history_start: None,
+                    history_anchor_id: None,
+                },
+                true,
+            )
+            .await
+            .expect_err("blocked sync on empty session must fail");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+        let (synced, doc_val, _) = coord
+            .session_doc_and_roost_snapshot(&SessionId("s-fail".to_string()))
+            .expect("tracked session exists");
+        assert!(!synced, "failed sync must not mark synced=true");
+        assert!(doc_val.is_none(), "failed sync must not populate empty doc");
+
+        let mut saw_error_not_send_ready = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ClientEventKind::Runtime { event_json } = ev.kind
+                && let Ok(val) = serde_json::from_str::<Value>(&event_json)
+                && val["method"] == "session"
+            {
+                let sess: Value =
+                    serde_json::from_str(val["payload"]["session"].as_str().expect("session json"))
+                        .expect("parse inner session");
+                assert_ne!(sess["status"], "live");
+                assert_ne!(sess["sendReady"], Value::Bool(true));
+                if sess["status"] == "error" && sess["sendReady"] == Value::Bool(false) {
+                    saw_error_not_send_ready = true;
+                }
+            }
+        }
+        assert!(
+            saw_error_not_send_ready,
+            "expected error session event with sendReady=false"
+        );
+
+        // 2. When local cache already exists, subsequent blocked sync must fail WITHOUT overwriting cache.
+        let cached_doc = serde_json::json!({
+            "history": [{ "id": "u-cached", "role": "user", "status": "complete", "finished": true, "items": [] }]
+        });
+        coord.set_doc_value_and_flush(&SessionId("s-fail".to_string()), cached_doc.clone());
+        let err2 = coord
+            .refresh_session(&SessionId("s-fail".to_string()), true, true)
+            .await
+            .expect_err("blocked sync with existing cache still returns error");
+        assert_eq!(err2.kind, PortErrorKind::Forbidden);
+        let (_, doc_after, _) = coord
+            .session_doc_and_roost_snapshot(&SessionId("s-fail".to_string()))
+            .expect("tracked session exists");
+        assert_eq!(
+            doc_after,
+            Some(cached_doc),
+            "cached doc must not be overwritten on sync error"
+        );
+
+        coord.abort_all();
+        srv_task.abort();
     }
 }

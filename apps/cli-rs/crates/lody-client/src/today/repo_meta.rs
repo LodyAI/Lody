@@ -8,10 +8,8 @@ use crate::today::types::{
     TodayDate, get_today_doc_id, get_today_doc_id_prefix, parse_today_doc_id,
 };
 use lody_mobile_projection::doc_fields_from_meta;
-use lody_ports::{
-    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
-};
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, RoomKey};
+use lody_ports::{PortResult, SessionId, WorkspaceId};
+use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::{NamespaceConfig, ReadMode, RepoClient};
 use parking_lot::RwLock;
 use serde_json::Value;
@@ -40,25 +38,7 @@ fn namespace_config_for(
     workspace_id: &WorkspaceId,
     remote_id: Option<String>,
 ) -> PortResult<NamespaceConfig> {
-    let encryption = match e2ee_engine.map(|e| e.workspace_security_mode(workspace_id)) {
-        Some(WorkspaceSecurityMode::Encrypted { .. }) => EncryptionPolicy::Encrypted,
-        Some(WorkspaceSecurityMode::Plaintext) | None => EncryptionPolicy::Plaintext,
-        Some(WorkspaceSecurityMode::Unknown) => {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                format!(
-                    "workspace '{}' security mode is unverified; Today meta access blocked",
-                    workspace_id.0
-                ),
-            ));
-        }
-    };
-    Ok(NamespaceConfig {
-        encryption,
-        writer: None,
-        remote_id,
-        ..NamespaceConfig::default()
-    })
+    crate::runtime::namespace_config_for_engine(e2ee_engine, workspace_id, remote_id, false)
 }
 
 /// Persistent `:meta` Flock store for registered non-empty Today dates (`["e", docId]`, `["m", docId]`).
@@ -67,6 +47,7 @@ pub struct RepoTodayMetaStore {
     runtime_handle: Handle,
     e2ee_engine: RwLock<Option<Arc<dyn ClientE2eeEngine>>>,
     remote_id: RwLock<Option<String>>,
+    runtime: RwLock<Option<Weak<LodyClientRuntime>>>,
 }
 
 impl RepoTodayMetaStore {
@@ -76,6 +57,7 @@ impl RepoTodayMetaStore {
             runtime_handle,
             e2ee_engine: RwLock::new(None),
             remote_id: RwLock::new(None),
+            runtime: RwLock::new(None),
         }
     }
 
@@ -85,6 +67,21 @@ impl RepoTodayMetaStore {
 
     pub fn attach_remote_id(&self, remote_id: Option<String>) {
         *self.remote_id.write() = remote_id;
+    }
+
+    pub fn attach_runtime(&self, runtime: &Arc<LodyClientRuntime>) {
+        *self.runtime.write() = Some(Arc::downgrade(runtime));
+    }
+
+    fn effective_remote_id(&self, ws: &WorkspaceId) -> Option<String> {
+        self.runtime
+            .read()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map_or_else(
+                || self.remote_id.read().clone(),
+                |rt| rt.effective_remote_id_for(ws),
+            )
     }
 
     async fn read_dates_async(
@@ -97,7 +94,7 @@ impl RepoTodayMetaStore {
         }
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
-        let remote_id = self.remote_id.read().clone();
+        let remote_id = self.effective_remote_id(&ws);
         let cfg = namespace_config_for(e2ee.as_ref(), &ws, remote_id)?;
         let ns = self.repo_client.namespace(&ws.0, cfg);
         drop(ns.meta().read(ReadMode::LocalOnly).await);
@@ -152,7 +149,7 @@ impl RepoTodayMetaStore {
         let doc_id = get_today_doc_id(user_id, date)?;
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
-        let remote_id = self.remote_id.read().clone();
+        let remote_id = self.effective_remote_id(&ws);
         let cfg = namespace_config_for(e2ee.as_ref(), &ws, remote_id)?;
         let ns = self.repo_client.namespace(&ws.0, cfg);
         drop(ns.meta().read(ReadMode::LocalOnly).await);
@@ -196,7 +193,7 @@ impl RepoTodayMetaStore {
         }
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
-        let remote_id = self.remote_id.read().clone();
+        let remote_id = self.effective_remote_id(&ws);
         let cfg = namespace_config_for(e2ee.as_ref(), &ws, remote_id)?;
         let ns = self.repo_client.namespace(&ws.0, cfg);
         let ops = vec![flock_put(&["e", &doc_id], &Value::Bool(true))?];
