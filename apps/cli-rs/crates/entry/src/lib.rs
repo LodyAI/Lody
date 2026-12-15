@@ -684,13 +684,19 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
-    Command::new(exe)
-        .args(["daemon", "run"])
+    let mut cmd = Command::new(exe);
+    cmd.args(["daemon", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn daemon run: {e}"))?;
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn().map_err(|e| format!("spawn daemon run: {e}"))?;
 
     let started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {

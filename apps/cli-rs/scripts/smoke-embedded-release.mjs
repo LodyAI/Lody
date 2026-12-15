@@ -326,12 +326,51 @@ function buildIsolatedEnv({ noNodePath, homeDir, dataDir, locksDir, tempDir, run
   return env;
 }
 
+function readDaemonFailureContext(dataDir) {
+  if (!dataDir) return '';
+  const parts = [];
+  const metaPath = path.join(dataDir, 'run', 'daemon.json');
+  if (existsSync(metaPath)) {
+    try {
+      parts.push(`daemon.json: ${readFileSync(metaPath, 'utf8').trim()}`);
+    } catch {}
+  }
+  const logsDir = path.join(dataDir, 'logs');
+  if (existsSync(logsDir)) {
+    try {
+      const files = readdirSync(logsDir)
+        .filter((f) => f.endsWith('.log') || f.endsWith('.jsonl'))
+        .sort();
+      const latest = files.at(-1);
+      if (latest) {
+        const lines = readFileSync(path.join(logsDir, latest), 'utf8')
+          .trim()
+          .split('\n')
+          .slice(-25);
+        parts.push(`log(${latest}):\n${lines.join('\n')}`);
+      }
+    } catch {}
+  }
+  return parts.length > 0 ? `\n${parts.join('\n')}` : '';
+}
+
 function runLody(binary, args, env) {
-  const res = spawnSync(binary, args, { env, encoding: 'utf8', timeout: 60_000 });
-  if (res.error) throw res.error;
-  if (res.status !== 0) {
+  const res = spawnSync(binary, args, {
+    env,
+    encoding: 'utf8',
+    timeout: 60_000,
+    windowsHide: true,
+  });
+  if (res.error) {
+    const diag = readDaemonFailureContext(env?.LODY_DATA_DIR);
     throw new Error(
-      `lody ${args.join(' ')} failed (${res.status}):\nstdout: ${res.stdout}\nstderr: ${res.stderr}`
+      `lody ${args.join(' ')} spawn error (${res.error.code ?? res.error.message}):\nstdout: ${res.stdout ?? ''}\nstderr: ${res.stderr ?? ''}${diag}`
+    );
+  }
+  if (res.status !== 0) {
+    const diag = readDaemonFailureContext(env?.LODY_DATA_DIR);
+    throw new Error(
+      `lody ${args.join(' ')} failed (${res.status}):\nstdout: ${res.stdout}\nstderr: ${res.stderr}${diag}`
     );
   }
   return res.stdout.trim();
