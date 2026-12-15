@@ -15,6 +15,7 @@ beforeEach(() => {
   extraDirectories = [];
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   fs.rmSync(directory, { recursive: true, force: true });
   for (const extra of extraDirectories) {
@@ -579,5 +580,104 @@ process.stdout.write(${JSON.stringify(nativeExecPath)});
     );
     expect(marker.execPath).toBe(execPath);
     expect(marker.nativeGit).toBe(nativeGit);
+  });
+
+  it('sets scoped ELECTRON_RUN_AS_NODE=1 and escapes cmd paths in Windows git.cmd only when backed by Electron', () => {
+    const seaContextKey = Symbol.for('lody.sea.context');
+    const hash = 'b'.repeat(64);
+    const execPath = createExecPath();
+    fs.writeFileSync(path.join(execPath, 'git.exe'), '');
+
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    vi.spyOn(process, 'execPath', 'get').mockReturnValue('C:\\Users\\100%dev\\Lody\\lody.exe');
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1');
+    Reflect.deleteProperty(globalThis, seaContextKey);
+
+    try {
+      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+        probeExecPathOnce: () => execPath,
+      });
+      const launcherPath = path.join(directory, 'git.cmd');
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\nsetlocal\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"C:\\Users\\100%%dev\\Lody\\lody.exe" "%~dp0git" %*\r\n'
+      );
+
+      Reflect.set(globalThis, seaContextKey, {
+        metadata: {
+          format: 1,
+          product: 'lody-oss',
+          distribution: 'lody-oss',
+          version: '0.1.0',
+          channel: 'stable',
+          platform: 'win32-x64',
+          serviceProtocol: 1,
+          payloadSha256: hash,
+          node: { sha256: hash, size: 1, version: '26.13.0' },
+        },
+        nodePath: 'C:\\Lody\\node.exe',
+        releaseDir: 'C:\\Lody\\release',
+        capsulePath: 'C:\\Lody\\lody.exe',
+      });
+      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+        probeExecPathOnce: () => {
+          throw new Error('Marker should be reused when overwriting git.cmd');
+        },
+      });
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\n"C:\\Lody\\node.exe" "%~dp0git" %*\r\n'
+      );
+
+      Reflect.deleteProperty(globalThis, seaContextKey);
+      vi.stubEnv('ELECTRON_RUN_AS_NODE', '');
+      ensureGitHubGitTransport(directory, '/workspace/broker', 'git', {
+        probeExecPathOnce: () => {
+          throw new Error('Marker should be reused for plain Node git.cmd');
+        },
+      });
+      expect(fs.readFileSync(launcherPath, 'utf8')).toBe(
+        '@echo off\r\n"C:\\Users\\100%%dev\\Lody\\lody.exe" "%~dp0git" %*\r\n'
+      );
+    } finally {
+      Reflect.deleteProperty(globalThis, seaContextKey);
+    }
+  });
+
+  it('strips ELECTRON_RUN_AS_NODE in the git wrapper before spawning native git', () => {
+    ensureGitHubGitTransport(directory, '/workspace/broker', 'git');
+    const wrapper = fs.readFileSync(path.join(directory, 'git'), 'utf8');
+    const runWrapper = (env: Record<string, string>) => {
+      let forwarded: Record<string, string> | undefined;
+      vm.runInNewContext(wrapper, {
+        __dirname: directory,
+        require: (name: string) =>
+          name === 'path'
+            ? path
+            : {
+                spawn: (_git: string, _args: string[], init: { env: Record<string, string> }) => {
+                  forwarded = init.env;
+                  return new EventEmitter();
+                },
+              },
+        process: { argv: ['node', 'git', '--version'], env },
+      });
+      return forwarded;
+    };
+
+    const managed = runWrapper({
+      PATH: '/synthetic/bin',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+    });
+    expect(managed?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(managed?.electron_run_as_node).toBeUndefined();
+
+    const native = runWrapper({
+      PATH: '/synthetic/bin',
+      LODY_GIT_NATIVE: '1',
+      ELECTRON_RUN_AS_NODE: '1',
+      electron_run_as_node: '1',
+    });
+    expect(native?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(native?.electron_run_as_node).toBeUndefined();
   });
 });
