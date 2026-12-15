@@ -272,6 +272,27 @@ pub(crate) async fn handle_schedule_control(
             )
             .await
         }
+        "run" => {
+            let schedule_id = match required_cmd_str(cmd_obj, "scheduleId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            let request_id = match required_cmd_str(cmd_obj, "requestId") {
+                Ok(v) => v,
+                Err(msg) => return control_err(StatusCode::BAD_REQUEST, msg),
+            };
+            run_schedule_mutation(
+                service,
+                caller,
+                AppCommand::RunSchedule {
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                },
+            )
+            .await
+        }
         "propose" => {
             let Some(sid) = invoking_session_id else {
                 return control_err(StatusCode::BAD_REQUEST, "requesterSessionId is required");

@@ -530,6 +530,12 @@ pub trait ScheduleLedgerPort: Send + Sync {
         cursor: &ScheduleCursorRecord,
         run: Option<&ScheduleLedgerRunRecord>,
     ) -> PortResult<()>;
+    fn commit_manual_run(&self, _run: &ScheduleLedgerRunRecord) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule ledger unavailable",
+        ))
+    }
     fn get_run(&self, run_key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>>;
     fn unfinished_runs(
         &self,
@@ -573,6 +579,13 @@ impl ScheduleLedgerPort for UnavailableScheduleLedger {
         _cursor: &ScheduleCursorRecord,
         _run: Option<&ScheduleLedgerRunRecord>,
     ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule ledger unavailable",
+        ))
+    }
+
+    fn commit_manual_run(&self, _run: &ScheduleLedgerRunRecord) -> PortResult<bool> {
         Err(PortError::new(
             PortErrorKind::Unavailable,
             "schedule ledger unavailable",

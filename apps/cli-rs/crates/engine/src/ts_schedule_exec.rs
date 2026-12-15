@@ -1,14 +1,16 @@
 use super::{
-    EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, ParsedTsScheduleDoc, TsScheduleRegistryRow,
-    json_as_i64, json_as_u64, non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc,
-    schedule_doc_room, schedule_registry_room, trimmed_non_empty_str, ts_doc_matches_registry_row,
+    EngineScheduleRepo, ParsedTsScheduleDoc, TsScheduleRegistryRow, json_as_i64, json_as_u64,
+    non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc, schedule_doc_room,
+    schedule_registry_room, trimmed_non_empty_str, ts_doc_matches_registry_row,
 };
 use crate::hub::LoroEngineHub;
-use chrono::DateTime;
+use crate::schedules::ts_schedule_messages::{
+    is_safe_destination, is_safe_message_state, is_safe_trigger_with_manual,
+};
 use lody_ports::{
     PURE_LOCAL_FORBIDDEN_FILES, PortError, PortErrorKind, PortResult, ScheduleDestination,
     TsExecutableSchedule, UserId, WorkspaceId, WorkspaceSecurityMode, has_e2ee_catalog_evidence,
-    pure_local_catalog_owner, validate_schedule_identifier, validate_schedule_prompt,
+    pure_local_catalog_owner, validate_schedule_identifier,
 };
 use loro_repo_engine::RoomKey;
 use serde_json::{Map, Value};
@@ -18,6 +20,7 @@ use std::path::Path;
 
 const ALLOWED_DEF_KEYS: &[&str] = &[
     "scheduleId",
+    "messageVersion",
     "title",
     "ownerId",
     "machineId",
@@ -39,7 +42,7 @@ const ALLOWED_DEF_KEYS: &[&str] = &[
 
 fn is_valid_ts_timestamp(val: Option<&Value>) -> bool {
     val.and_then(json_as_i64)
-        .is_some_and(|v| (0..=MAX_SCHEDULE_DATE_MS).contains(&v))
+        .is_some_and(|v| (0..=super::MAX_SCHEDULE_DATE_MS).contains(&v))
 }
 
 fn is_valid_five_field_cron_expression(raw: &str) -> bool {
@@ -71,45 +74,8 @@ fn is_valid_five_field_cron_expression(raw: &str) -> bool {
         .any(|b| matches!(b, b'L' | b'W' | b'?' | b'#' | b'@' | b'+'))
 }
 
-fn is_safe_timed_trigger(val: Option<&Value>) -> bool {
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return false;
-    };
-    match obj.get("kind").and_then(Value::as_str) {
-        Some("interval") => {
-            obj.len() == 3
-                && obj
-                    .get("everyMs")
-                    .and_then(json_as_i64)
-                    .is_some_and(|ms| ms >= 60_000)
-                && obj
-                    .get("anchorAt")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
-        }
-        Some("once") => {
-            obj.len() == 2
-                && obj
-                    .get("at")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|dt| dt.timestamp_millis().abs() <= MAX_SCHEDULE_DATE_MS)
-        }
-        Some("cron") => {
-            obj.len() == 3
-                && obj
-                    .get("expression")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_valid_five_field_cron_expression)
-                && trimmed_non_empty_str(obj.get("timeZone")).is_some_and(|tz| tz.len() <= 100)
-        }
-        _ => false,
-    }
+fn is_safe_trigger(val: Option<&Value>) -> bool {
+    is_safe_trigger_with_manual(val, is_valid_five_field_cron_expression)
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
@@ -378,16 +344,6 @@ pub(super) fn verify_plaintext_ts_origin(
     Ok(())
 }
 
-fn is_safe_new_session_destination(def_obj: &Map<String, Value>) -> bool {
-    match def_obj.get("destination") {
-        None => true,
-        Some(Value::Object(obj)) => {
-            obj.len() == 1 && obj.get("kind").and_then(Value::as_str) == Some("new_session")
-        }
-        _ => false,
-    }
-}
-
 fn is_safe_agent_only_config_id(val: Option<&Value>) -> bool {
     let Some(obj) = val.and_then(Value::as_object) else {
         return false;
@@ -462,26 +418,36 @@ fn is_safe_project_ref(row: &TsScheduleRegistryRow, val: Option<&Value>) -> bool
     row.project_kind.as_deref() == Some("local") && row.project_key.as_deref() == Some(lpid)
 }
 
-pub(super) fn ts_execution_eligible(
+pub(super) fn ts_execution_eligible_for_run(
     row: &TsScheduleRegistryRow,
     doc: &ParsedTsScheduleDoc,
     doc_val: &Value,
+    allow_disabled: bool,
 ) -> bool {
-    if !row.enabled || !doc.enabled || row.elevated_permissions {
+    if (!allow_disabled && (!row.enabled || !doc.enabled)) || row.elevated_permissions {
         return false;
     }
     if !ts_doc_matches_registry_row(row, doc) {
         return false;
     }
-    if row.scheduled_message.is_some()
-        || doc.message_payload.is_some()
-        || doc.definition_obj.contains_key("messageVersion")
-        || doc_val.get("message").is_some_and(|v| match v {
-            Value::Null => false,
-            Value::Object(map) => !map.values().all(Value::is_null),
-            _ => true,
-        })
+    if !is_safe_destination(&doc.definition_obj, &doc.destination) {
+        return false;
+    }
+    if matches!(doc.destination, ScheduleDestination::ExistingSession { .. })
+        && (doc.definition_obj.contains_key("project")
+            || row.project_kind.is_some()
+            || row.project_key.is_some())
     {
+        return false;
+    }
+    if !is_safe_message_state(
+        row.scheduled_message,
+        &doc.definition_obj,
+        doc_val,
+        &doc.prompt_text,
+        doc.message_payload.as_ref(),
+        &doc.destination,
+    ) {
         return false;
     }
     if !is_safe_project_ref(row, doc.definition_obj.get("project")) {
@@ -489,7 +455,6 @@ pub(super) fn ts_execution_eligible(
     }
     if validate_schedule_identifier("scheduleId", &doc.schedule_id).is_err()
         || validate_schedule_identifier("activationId", &doc.activation_id).is_err()
-        || validate_schedule_prompt(&doc.prompt_text).is_err()
     {
         return false;
     }
@@ -508,9 +473,7 @@ pub(super) fn ts_execution_eligible(
     {
         return false;
     }
-    if !is_safe_timed_trigger(doc.definition_obj.get("trigger"))
-        || !is_safe_new_session_destination(&doc.definition_obj)
-        || doc.destination != ScheduleDestination::NewSession
+    if !is_safe_trigger(doc.definition_obj.get("trigger"))
         || !is_safe_agent_only_config_id(doc.definition_obj.get("agent"))
         || !is_safe_misfire_policy(doc.definition_obj.get("misfirePolicy"))
         || !matches!(
@@ -532,12 +495,21 @@ pub(super) fn ts_execution_eligible(
     }
 }
 
+pub(super) fn ts_execution_eligible(
+    row: &TsScheduleRegistryRow,
+    doc: &ParsedTsScheduleDoc,
+    doc_val: &Value,
+) -> bool {
+    ts_execution_eligible_for_run(row, doc, doc_val, false)
+}
+
 impl EngineScheduleRepo {
     pub(super) fn resolve_ts_executable_schedule(
         &self,
         workspace_id: &WorkspaceId,
         key_id: &str,
         flock_val: &Value,
+        allow_disabled: bool,
     ) -> PortResult<Option<TsExecutableSchedule>> {
         let Some(row) = parse_ts_registry_row(key_id, flock_val) else {
             return Ok(None);
@@ -552,14 +524,16 @@ impl EngineScheduleRepo {
         let Some(doc) = parse_ts_schedule_doc(key_id, &doc_val) else {
             return Ok(None);
         };
-        if !ts_execution_eligible(&row, &doc, &doc_val) {
+        if !ts_execution_eligible_for_run(&row, &doc, &doc_val, allow_disabled) {
             return Ok(None);
         }
         let raw_definition = Value::Object(doc.definition_obj.clone());
+        let message_payload = doc.message_payload.clone();
         let record = doc.into_schedule_record(workspace_id, &row);
         Ok(Some(TsExecutableSchedule {
             record,
             raw_definition,
+            message_payload,
         }))
     }
 
@@ -588,7 +562,9 @@ impl EngineScheduleRepo {
             if tombstoned.contains(key_id) || out.contains_key(key_id) {
                 continue;
             }
-            if let Some(item) = self.resolve_ts_executable_schedule(workspace_id, key_id, &val)? {
+            if let Some(item) =
+                self.resolve_ts_executable_schedule(workspace_id, key_id, &val, false)?
+            {
                 out.insert(key_id.clone(), item);
             }
         }
@@ -601,6 +577,15 @@ impl EngineScheduleRepo {
         workspace_id: &WorkspaceId,
         schedule_id: &str,
     ) -> PortResult<Option<TsExecutableSchedule>> {
+        self.get_ts_executable_schedule_for_run_impl(workspace_id, schedule_id, false)
+    }
+
+    pub(super) fn get_ts_executable_schedule_for_run_impl(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        allow_disabled: bool,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
         if self.is_tombstoned(workspace_id, schedule_id)? {
             return Ok(None);
         }
@@ -611,6 +596,6 @@ impl EngineScheduleRepo {
         else {
             return Ok(None);
         };
-        self.resolve_ts_executable_schedule(workspace_id, schedule_id, &val)
+        self.resolve_ts_executable_schedule(workspace_id, schedule_id, &val, allow_disabled)
     }
 }
