@@ -398,6 +398,8 @@ pub struct E2eeMachineOfferParams {
     pub deployment_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +420,10 @@ pub struct E2eeMachineOfferResult {
     pub machine_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_approved: Option<bool>,
 }
@@ -711,7 +717,11 @@ pub struct E2eeRecoveryResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genesis_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_file_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

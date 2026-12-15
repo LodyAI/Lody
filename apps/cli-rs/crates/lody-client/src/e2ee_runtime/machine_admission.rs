@@ -1,6 +1,6 @@
 use super::LoroE2eeRuntimeEngine;
 use super::binding::map_runtime_err;
-use super::s5_ops::{ActiveDeviceMaterial, random_bytes};
+use super::s5_ops::ActiveDeviceMaterial;
 use lody_core::e2ee::machine_pairing::LocalE2eePrepareResponseV2;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId};
 use loro_e2ee::clock::OsCryptoRng;
@@ -15,9 +15,11 @@ use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     AdmissionDeviceKind, decode_and_verify_device_evidence,
 };
 use loro_e2ee::{
-    CustodyContainer, KekCustody, LedgerCheckpointPayload, RuntimeError, custody_kek_aad,
+    CustodyContainer, KekCustody, LedgerCheckpointPayload, RotationKind, RuntimeError,
+    custody_kek_aad,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 fn invalid() -> PortError {
     PortError::new(PortErrorKind::Forbidden, "unverified machine admission")
@@ -72,15 +74,18 @@ impl LoroE2eeRuntimeEngine {
             .sync_ledger()
             .await
             .map_err(|e| map_runtime_err(&e))?;
+        let device_admitted =
+            |view: &loro_e2ee::loro_e2ee_core::protocol::ledger::LedgerStateSnapshot| {
+                view.genesis == gid
+                    && view.devices.get(&target.device_id).is_some_and(|d| {
+                        d.kind == DeviceKind::Machine
+                            && d.membership_id == membership
+                            && d.machine_id.as_ref() == Some(&target.machine_id)
+                            && d.key_bundle == bundle
+                    })
+            };
         let active = |view: &loro_e2ee::loro_e2ee_core::protocol::ledger::LedgerStateSnapshot| {
-            view.genesis == gid
-                && !view.rotation_required
-                && view.devices.get(&target.device_id).is_some_and(|d| {
-                    d.kind == DeviceKind::Machine
-                        && d.membership_id == membership
-                        && d.machine_id.as_ref() == Some(&target.machine_id)
-                        && d.key_bundle == bundle
-                })
+            !view.rotation_required && device_admitted(view)
         };
         if snapshot.devices.contains_key(&target.device_id) {
             if !active(&snapshot) {
@@ -93,12 +98,23 @@ impl LoroE2eeRuntimeEngine {
                 return Err(invalid());
             }
         } else {
+            let replaces = snapshot
+                .devices
+                .iter()
+                .filter(|(did, d)| {
+                    *did != &target.device_id
+                        && d.kind == DeviceKind::Machine
+                        && d.membership_id == membership
+                        && d.machine_id.as_ref() == Some(&target.machine_id)
+                })
+                .map(|(did, _)| *did)
+                .next();
             let op = Operation::AdmitDevice {
                 kind: DeviceKind::Machine,
                 key_bundle: bundle.clone(),
                 possession_digest: digest,
                 machine_id: Some(target.machine_id.clone()),
-                replaces: None,
+                replaces,
             };
             let head = self.machine_checkpoint(owner).await?;
             let (record, hash) = sign_ordinary_record_with_rng(
@@ -126,8 +142,14 @@ impl LoroE2eeRuntimeEngine {
                 .sync_ledger()
                 .await
                 .map_err(|e| map_runtime_err(&e))?;
-            if !active(&confirmed) || self.machine_checkpoint(owner).await? != hash {
+            if !device_admitted(&confirmed) || self.machine_checkpoint(owner).await? != hash {
                 return Err(invalid());
+            }
+            if replaces.is_some() || confirmed.rotation_required {
+                let _rotated_epoch =
+                    Box::pin(owner.runtime.rotate_epoch(RotationKind::PublishEpoch))
+                        .await
+                        .map_err(|e| map_runtime_err(&e))?;
             }
         }
         let view = owner
@@ -176,10 +198,24 @@ impl LoroE2eeRuntimeEngine {
         )
         .map_err(|_| invalid())?;
         let frame_hex = hex::encode(frame);
-        let receipt = cloud.call_convex("mutation","e2eeMailbox:put",Some(&ws.0),json!({
-           "workspaceId":ws.0, "credential":owner.credential_hex.as_str(), "id":hex::encode(random_bytes::<16>()?),
-           "frameHex":frame_hex,"includeReceipt":true
-        })).await?;
+        let mut id_hasher = Sha256::new();
+        id_hasher.update(b"lody-e2ee/machine-mailbox-id/v1\0");
+        id_hasher.update(session.as_bytes());
+        id_hasher.update(b"\0");
+        id_hasher.update(target.device_id);
+        id_hasher.update(view.epoch.to_be_bytes());
+        let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
+        let receipt = cloud
+            .call_convex(
+                "mutation",
+                "e2eeMailbox:put",
+                Some(&ws.0),
+                json!({
+                   "workspaceId":ws.0, "credential":owner.credential_hex.as_str(), "id":mailbox_id,
+                   "frameHex":frame_hex,"includeReceipt":true
+                }),
+            )
+            .await?;
         if receipt["frameHex"] != frame_hex {
             return Err(invalid());
         }

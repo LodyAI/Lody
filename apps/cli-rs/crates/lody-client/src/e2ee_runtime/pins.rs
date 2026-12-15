@@ -1,6 +1,7 @@
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -11,11 +12,141 @@ pub(super) const WORKSPACE_MODE_PINS_FILE: &str = "workspace_mode_pins.json";
 const PINS_SCHEMA_VERSION: u32 = 1;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedWorkspaceModePins {
+#[derive(Debug, Clone, Default)]
+pub(super) struct PinIsolationState {
+    pub(super) whole_file_error: Option<String>,
+    pub(super) corrupt_entries: BTreeMap<WorkspaceId, (Value, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PersistedWorkspaceModePinsRaw {
     v: u32,
     server_id: String,
-    pins: BTreeMap<String, WorkspaceSecurityMode>,
+    pins: BTreeMap<String, Value>,
+}
+
+/// Returns `true` iff `genesis_hash` is strictly 64 lowercase hexadecimal characters.
+pub(super) fn is_valid_genesis_hash(genesis_hash: &str) -> bool {
+    genesis_hash.len() == 64
+        && genesis_hash
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(super) fn validate_security_mode(mode: &WorkspaceSecurityMode) -> PortResult<()> {
+    if let WorkspaceSecurityMode::Encrypted { genesis_hash } = mode
+        && !is_valid_genesis_hash(genesis_hash)
+    {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid_genesis_hash: genesis_hash must be 64 lowercase hex characters",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_pin_isolation_for_workspace(
+    isolation: &RwLock<PinIsolationState>,
+    workspace_id: &WorkspaceId,
+    require_encrypted_store: bool,
+) -> PortResult<()> {
+    let iso = isolation.read();
+    if let Some((_, reason)) = iso.corrupt_entries.get(workspace_id) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!(
+                "pin_entry_isolated: persisted mode pin for workspace '{}' is corrupt: {reason}",
+                workspace_id.0
+            ),
+        ));
+    }
+    if require_encrypted_store && let Some(ref reason) = iso.whole_file_error {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!("pin_store_isolated: {reason}"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_disk_pins(
+    bytes: &[u8],
+    target: &Path,
+    expected_server_id: &str,
+) -> (
+    BTreeMap<WorkspaceId, WorkspaceSecurityMode>,
+    PinIsolationState,
+) {
+    let mut disk_pins = BTreeMap::new();
+    let mut isolation = PinIsolationState::default();
+
+    let raw_doc: Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            isolation.whole_file_error = Some(format!(
+                "corrupt persisted workspace mode pins {}: {e}",
+                target.display()
+            ));
+            return (disk_pins, isolation);
+        }
+    };
+    let Some(obj) = raw_doc.as_object() else {
+        isolation.whole_file_error = Some(format!(
+            "corrupt persisted workspace mode pins {}: top-level JSON must be an object",
+            target.display()
+        ));
+        return (disk_pins, isolation);
+    };
+    let version = obj.get("v").and_then(Value::as_u64);
+    if version != Some(u64::from(PINS_SCHEMA_VERSION)) {
+        isolation.whole_file_error = Some(format!(
+            "unsupported persisted workspace mode pins version {:?}",
+            obj.get("v")
+        ));
+        return (disk_pins, isolation);
+    }
+    let Some(server_id) = obj.get("server_id").and_then(Value::as_str) else {
+        isolation.whole_file_error = Some(format!(
+            "corrupt persisted workspace mode pins {}: missing string server_id",
+            target.display()
+        ));
+        return (disk_pins, isolation);
+    };
+    if server_id != expected_server_id {
+        isolation.whole_file_error = Some(format!(
+            "persisted workspace mode pins server_id mismatch: expected {expected_server_id}, found {server_id}"
+        ));
+        return (disk_pins, isolation);
+    }
+    let Some(entries) = obj.get("pins").and_then(Value::as_object) else {
+        isolation.whole_file_error = Some(format!(
+            "corrupt persisted workspace mode pins {}: missing object pins",
+            target.display()
+        ));
+        return (disk_pins, isolation);
+    };
+
+    for (ws, raw_val) in entries {
+        let ws_id = WorkspaceId(ws.clone());
+        match serde_json::from_value::<WorkspaceSecurityMode>(raw_val.clone()) {
+            Ok(mode) => {
+                if let Err(err) = validate_security_mode(&mode) {
+                    isolation
+                        .corrupt_entries
+                        .insert(ws_id, (raw_val.clone(), err.message));
+                } else {
+                    disk_pins.insert(ws_id, mode);
+                }
+            }
+            Err(err) => {
+                isolation
+                    .corrupt_entries
+                    .insert(ws_id, (raw_val.clone(), err.to_string()));
+            }
+        }
+    }
+
+    (disk_pins, isolation)
 }
 
 pub(super) fn load_and_bind_pins(
@@ -23,56 +154,40 @@ pub(super) fn load_and_bind_pins(
     expected_server_id: &str,
     pin_store_path: &RwLock<Option<PathBuf>>,
     pins: &RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    pin_isolation: &RwLock<PinIsolationState>,
 ) -> PortResult<()> {
     let target = scoped_data_dir.join(WORKSPACE_MODE_PINS_FILE);
-    let mut disk_pins: BTreeMap<WorkspaceId, WorkspaceSecurityMode> = BTreeMap::new();
-    match fs::read(&target) {
-        Ok(bytes) => {
-            let parsed: PersistedWorkspaceModePins =
-                serde_json::from_slice(&bytes).map_err(|e| {
-                    PortError::new(
-                        PortErrorKind::Forbidden,
-                        format!(
-                            "corrupt persisted workspace mode pins {}: {e}",
-                            target.display()
-                        ),
-                    )
-                })?;
-            if parsed.v != PINS_SCHEMA_VERSION {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!(
-                        "unsupported persisted workspace mode pins version {}",
-                        parsed.v
-                    ),
-                ));
-            }
-            if parsed.server_id != expected_server_id {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!(
-                        "persisted workspace mode pins server_id mismatch: expected {expected_server_id}, found {}",
-                        parsed.server_id
-                    ),
-                ));
-            }
-            for (ws, mode) in parsed.pins {
-                disk_pins.insert(WorkspaceId(ws), mode);
-            }
+    let (disk_pins, isolation) = match fs::read(&target) {
+        Ok(bytes) => parse_disk_pins(&bytes, &target, expected_server_id),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (BTreeMap::new(), PinIsolationState::default())
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                format!("read workspace mode pins {}: {err}", target.display()),
-            ));
-        }
-    }
+        Err(err) => (
+            BTreeMap::new(),
+            PinIsolationState {
+                whole_file_error: Some(format!(
+                    "read workspace mode pins {}: {err}",
+                    target.display()
+                )),
+                corrupt_entries: BTreeMap::new(),
+            },
+        ),
+    };
 
     let mut pins_guard = pins.write();
     let mut merged = disk_pins;
     let mut changed_vs_disk = false;
     for (ws, mem_mode) in pins_guard.iter() {
+        validate_security_mode(mem_mode)?;
+        if let Some((_, reason)) = isolation.corrupt_entries.get(ws) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "pin_entry_isolated: persisted mode pin for workspace '{}' is corrupt: {reason}",
+                    ws.0
+                ),
+            ));
+        }
         match merged.get(ws) {
             Some(disk_mode) => {
                 disk_mode
@@ -89,10 +204,16 @@ pub(super) fn load_and_bind_pins(
             }
         }
     }
-    if changed_vs_disk {
-        persist_pins_atomically(&target, expected_server_id, &merged)?;
+    if changed_vs_disk && isolation.whole_file_error.is_none() {
+        persist_pins_atomically(
+            &target,
+            expected_server_id,
+            &merged,
+            &isolation.corrupt_entries,
+        )?;
     }
     *pins_guard = merged;
+    *pin_isolation.write() = isolation;
     *pin_store_path.write() = Some(target);
     Ok(())
 }
@@ -101,9 +222,14 @@ pub(super) fn verify_and_pin_mode_persisted(
     pin_store_path: &RwLock<Option<PathBuf>>,
     expected_server_id: &str,
     pins: &RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    pin_isolation: &RwLock<PinIsolationState>,
     workspace_id: &WorkspaceId,
     next_mode: &WorkspaceSecurityMode,
 ) -> PortResult<()> {
+    validate_security_mode(next_mode)?;
+    let require_encrypted_store = !matches!(next_mode, WorkspaceSecurityMode::Plaintext);
+    check_pin_isolation_for_workspace(pin_isolation, workspace_id, require_encrypted_store)?;
+
     let mut guard = pins.write();
     let mut changed = false;
     if let Some(current) = guard.get(workspace_id) {
@@ -123,8 +249,11 @@ pub(super) fn verify_and_pin_mode_persisted(
 
     let mut next_map = guard.clone();
     next_map.insert(workspace_id.clone(), next_mode.clone());
-    if let Some(path) = pin_store_path.read().as_ref() {
-        persist_pins_atomically(path, expected_server_id, &next_map)?;
+    let iso = pin_isolation.read();
+    if iso.whole_file_error.is_none()
+        && let Some(path) = pin_store_path.read().as_ref()
+    {
+        persist_pins_atomically(path, expected_server_id, &next_map, &iso.corrupt_entries)?;
     }
     *guard = next_map;
     Ok(())
@@ -142,6 +271,7 @@ fn persist_pins_atomically(
     target: &Path,
     server_id: &str,
     pins: &BTreeMap<WorkspaceId, WorkspaceSecurityMode>,
+    preserved_corrupt_entries: &BTreeMap<WorkspaceId, (Value, String)>,
 ) -> PortResult<()> {
     let parent = target.parent().ok_or_else(|| {
         PortError::new(
@@ -156,10 +286,23 @@ fn persist_pins_atomically(
         )
     })?;
 
-    let payload = PersistedWorkspaceModePins {
+    let mut serialized_pins: BTreeMap<String, Value> = BTreeMap::new();
+    for (ws, (raw_val, _)) in preserved_corrupt_entries {
+        serialized_pins.insert(ws.0.clone(), raw_val.clone());
+    }
+    for (ws, mode) in pins {
+        let encoded_mode = serde_json::to_value(mode).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("serialize workspace mode pin {}: {e}", ws.0),
+            )
+        })?;
+        serialized_pins.insert(ws.0.clone(), encoded_mode);
+    }
+    let payload = PersistedWorkspaceModePinsRaw {
         v: PINS_SCHEMA_VERSION,
         server_id: server_id.to_string(),
-        pins: pins.iter().map(|(k, v)| (k.0.clone(), v.clone())).collect(),
+        pins: serialized_pins,
     };
     let encoded = serde_json::to_vec_pretty(&payload).map_err(|e| {
         PortError::new(

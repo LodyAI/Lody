@@ -6,6 +6,7 @@
 //!   `machine/agent-config`, and `${workspaceId}:dn` device notes.
 
 mod binding;
+mod custody_state;
 mod legacy;
 mod machine_admission;
 mod pairing;
@@ -14,6 +15,7 @@ mod projection;
 mod recovery;
 mod s5_members_and_recovery;
 mod s5_ops;
+mod s5_recovery;
 
 pub use binding::encode_key_bundle_cbor;
 
@@ -40,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
+use zeroize::Zeroizing;
 
 pub(super) const REPLY_SCHEMA_VERSION: u32 = 1;
 pub(super) const DEFAULT_KEK_ID: &str = "e2ee-dek-v1";
@@ -81,7 +84,12 @@ pub struct LoroE2eeRuntimeEngine {
         AsyncMutex<BTreeMap<String, s5_ops::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, s5_ops::StoredLinkSecret>>,
     pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
+    pending_pairing_codes: AsyncMutex<BTreeMap<String, Zeroizing<String>>>,
+    pending_pairing_workspaces: AsyncMutex<BTreeMap<String, WorkspaceId>>,
+    pending_member_joins: AsyncMutex<BTreeMap<String, custody_state::PersistedPendingJoin>>,
+    cached_vault_state: AsyncMutex<Option<custody_state::PersistedVaultState>>,
     pin_store_path: RwLock<Option<PathBuf>>,
+    pin_isolation: RwLock<pins::PinIsolationState>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
 }
@@ -134,7 +142,12 @@ impl LoroE2eeRuntimeEngine {
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
+            pending_pairing_codes: AsyncMutex::new(BTreeMap::new()),
+            pending_pairing_workspaces: AsyncMutex::new(BTreeMap::new()),
+            pending_member_joins: AsyncMutex::new(BTreeMap::new()),
+            cached_vault_state: AsyncMutex::new(None),
             pin_store_path: RwLock::new(None),
+            pin_isolation: RwLock::new(pins::PinIsolationState::default()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
         }
@@ -223,6 +236,25 @@ impl LoroE2eeRuntimeEngine {
             backend_adapter = backend_adapter.with_blind_backend(blind);
         }
         backend_adapter
+    }
+
+    pub(super) fn scoped_dir(&self) -> Option<PathBuf> {
+        self.pin_store_path
+            .read()
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    }
+
+    pub(super) fn check_pin_isolation(
+        &self,
+        workspace_id: &WorkspaceId,
+        require_encrypted_store: bool,
+    ) -> PortResult<()> {
+        pins::check_pin_isolation_for_workspace(
+            &self.pin_isolation,
+            workspace_id,
+            require_encrypted_store,
+        )
     }
 
     pub(super) fn kek_adapter(
@@ -314,6 +346,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             self.control_backend.profile().server_id.as_str(),
             &self.pin_store_path,
             &self.pins,
+            &self.pin_isolation,
         )
     }
 
@@ -335,6 +368,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             &self.pin_store_path,
             self.control_backend.profile().server_id.as_str(),
             &self.pins,
+            &self.pin_isolation,
             workspace_id,
             next_mode,
         )
