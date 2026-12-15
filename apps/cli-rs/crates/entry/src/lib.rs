@@ -202,13 +202,7 @@ enum SessionSubcommand {
     Status(session_cli::SessionStatusArgs),
     #[command(visible_alias = "cancel")]
     Stop(session_cli::SessionStopArgs),
-    History {
-        session_id: String,
-        #[arg(long)]
-        offline: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    History(session_cli::SessionHistoryArgs),
     Diff {
         session_id: String,
         turn_id: String,
@@ -260,11 +254,7 @@ pub enum OneShotAction {
         path: PathBuf,
         json: bool,
     },
-    SessionHistory {
-        session_id: String,
-        offline: bool,
-        json: bool,
-    },
+    SessionHistory(session_cli::SessionHistoryArgs),
     SessionDiff {
         session_id: String,
         turn_id: String,
@@ -434,15 +424,12 @@ fn parse_cli_args_with_offer_env(
                 session_cli::validate_stop_args(&stop_args)?;
                 Ok(DispatchPlan::OneShot(OneShotAction::SessionStop(stop_args)))
             }
-            SessionSubcommand::History {
-                session_id,
-                offline,
-                json,
-            } => Ok(DispatchPlan::OneShot(OneShotAction::SessionHistory {
-                session_id,
-                offline,
-                json,
-            })),
+            SessionSubcommand::History(history_args) => {
+                session_cli::validate_history_args(&history_args)?;
+                Ok(DispatchPlan::OneShot(OneShotAction::SessionHistory(
+                    history_args,
+                )))
+            }
             SessionSubcommand::Diff {
                 session_id,
                 turn_id,
@@ -921,19 +908,7 @@ pub fn try_execute_via_live_daemon(
             );
             Some(unix_http_body(res))
         }
-        OneShotAction::SessionHistory { session_id, .. } => {
-            let res = send_unix_http(
-                control,
-                "POST",
-                "/session-control",
-                tok,
-                Some(&json!({
-                    "type": "session/history",
-                    "sessionId": session_id,
-                })),
-            );
-            Some(unix_http_body(res).and_then(|body| extract_first_ndjson_response(&body)))
-        }
+        OneShotAction::SessionHistory(args) => Some(session_cli::execute_live_history(&meta, args)),
         OneShotAction::SessionDiff {
             session_id,
             turn_id,
@@ -1025,9 +1000,20 @@ pub fn execute_offline_oneshot(
     service: &dyn ApplicationService,
     action: OneShotAction,
 ) -> PortResult<String> {
+    execute_offline_oneshot_with_data_dir(service, None, action)
+}
+
+pub fn execute_offline_oneshot_with_data_dir(
+    service: &dyn ApplicationService,
+    data_dir: Option<&Path>,
+    action: OneShotAction,
+) -> PortResult<String> {
+    let account_id = data_dir
+        .and_then(ipc::cached_or_credential_user_id)
+        .map(lody_app::UserId);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(std::process::id()),
-        account_id: None,
+        account_id,
     };
     match action {
         OneShotAction::Help { text } => Ok(text),
@@ -1124,24 +1110,8 @@ pub fn execute_offline_oneshot(
             serde_json::to_string(&resp)
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
         }
-        OneShotAction::SessionHistory { session_id, .. } => {
-            let resp = service.query(
-                &caller,
-                AppQuery::GetSessionHistory {
-                    workspace_id: WorkspaceId("*".to_string()),
-                    session_id: SessionId(session_id.clone()),
-                },
-            )?;
-            if let AppResponse::SessionHistory { turns } = resp {
-                let val = format_history_json(&session_id, &turns);
-                serde_json::to_string(&val)
-                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
-            } else {
-                Err(PortError::new(
-                    PortErrorKind::Internal,
-                    "unexpected history response",
-                ))
-            }
+        OneShotAction::SessionHistory(args) => {
+            session_cli::execute_offline_history(service, &caller, &args)
         }
         OneShotAction::SessionDiff {
             session_id,

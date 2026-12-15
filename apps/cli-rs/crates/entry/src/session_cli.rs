@@ -1,22 +1,22 @@
-use crate::ipc::{
-    DaemonRunMetadata, query_live_daemon_machine_id, send_unix_http, send_unix_http_with_headers,
-};
-use crate::mcp_http::{McpRequestContext, encode_mcp_context_headers};
+use crate::ipc::{DaemonRunMetadata, ServerState, session_control_ok, session_control_port_err};
 use crate::{
-    daemon_control_port_err, extract_first_ndjson_response, ipc_json_err, unix_http_body,
+    extract_first_ndjson_response, ipc_json_err, send_unix_http, unix_http_body,
     unix_http_status_checked,
 };
+use axum::http::HeaderMap;
+use axum::response::Response;
 use clap::Args;
 use lody_app::{
     AppQuery, AppResponse, ApplicationService, ErrorCode, McpSessionArchiveScope,
-    McpSessionListQuery, McpSessionReadOutcome, PortError, PortErrorKind, PortResult, SessionId,
-    VerifiedPrincipal, WorkspaceId,
+    McpSessionHistoryQuery, McpSessionListQuery, McpSessionReadOutcome, McpStructuredError,
+    PortError, PortErrorKind, PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +118,20 @@ pub struct SessionStopArgs {
     pub workspace: Option<String>,
     #[arg(long = "turn-id", value_name = "TURN_ID")]
     pub turn_id: Option<String>,
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct SessionHistoryArgs {
+    #[arg(long, value_name = "ID")]
+    pub workspace: Option<String>,
+    #[arg(long, value_name = "COUNT")]
+    pub limit: Option<usize>,
+    #[arg(long)]
+    pub offline: bool,
     #[arg(value_name = "SESSION_ID")]
     pub session_id: String,
     #[arg(long)]
@@ -272,132 +286,138 @@ pub(crate) fn validate_stop_args(args: &SessionStopArgs) -> PortResult<()> {
     Ok(())
 }
 
-fn live_mounted_workspaces(meta: &DaemonRunMetadata) -> Vec<String> {
-    let Ok(body) = unix_http_status_checked(send_unix_http(
-        Path::new(&meta.socket_path),
-        "GET",
-        "/state",
+pub(crate) fn validate_history_args(args: &SessionHistoryArgs) -> PortResult<()> {
+    if args.session_id.trim().is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "sessionId must not be empty",
+        ));
+    }
+    if args.limit == Some(0) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "--limit must be a positive integer",
+        ));
+    }
+    Ok(())
+}
+
+fn post_session_control(meta: &DaemonRunMetadata, req: &Value) -> PortResult<Value> {
+    let body = unix_http_body(send_unix_http(
+        Path::new(&meta.control_socket_path),
+        "POST",
+        "/session-control",
         meta.token.as_deref(),
-        None,
-    )) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_json::from_str::<Value>(&body) else {
-        return Vec::new();
-    };
-    parsed
-        .get("mountedWorkspaces")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
+        Some(req),
+    ))?;
+    let resp_json = extract_first_ndjson_response(&body)?;
+    serde_json::from_str(&resp_json).map_err(ipc_json_err)
+}
+
+fn resolve_live_workspace(meta: &DaemonRunMetadata, requested: Option<&str>) -> PortResult<String> {
+    let mut req = Map::new();
+    req.insert(
+        "type".to_string(),
+        Value::String("session/resolve-workspace".to_string()),
+    );
+    if let Some(ws) = non_empty_trimmed(requested) {
+        req.insert("workspaceId".to_string(), Value::String(ws));
+    }
+    let resp = post_session_control(meta, &Value::Object(req))?;
+    resp.get("workspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "missing workspaceId in session/resolve-workspace response",
+            )
         })
-        .unwrap_or_default()
 }
 
-fn resolve_live_default_workspace(meta: &DaemonRunMetadata, requested: Option<&str>) -> String {
-    if let Some(ws) = non_empty_trimmed(requested) {
-        return ws;
+fn local_host_caller(st: &ServerState) -> VerifiedPrincipal {
+    VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: (!st.local_user_id.trim().is_empty()).then(|| UserId(st.local_user_id.clone())),
     }
-    let mounted = live_mounted_workspaces(meta);
-    if mounted.iter().any(|w| w == "local") {
-        return "local".to_string();
-    }
-    mounted
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "local".to_string())
 }
 
-fn candidate_live_workspaces(meta: &DaemonRunMetadata, requested: Option<&str>) -> Vec<String> {
-    if let Some(ws) = non_empty_trimmed(requested) {
-        return vec![ws];
-    }
-    let mut out = live_mounted_workspaces(meta);
-    if !out.iter().any(|w| w == "local") {
-        out.push("local".to_string());
-    }
-    out
-}
-
-fn resolve_offline_default_workspace(
+fn resolve_cli_workspace(
     service: &dyn ApplicationService,
     caller: &VerifiedPrincipal,
     requested: Option<&str>,
+    allow_local_fallback_when_disconnected: bool,
 ) -> PortResult<WorkspaceId> {
     if let Some(ws) = non_empty_trimmed(requested) {
-        return Ok(WorkspaceId(ws));
+        let (resolved, _) =
+            crate::resolve_project_workspace(service, caller, Some(WorkspaceId(ws)))?;
+        return Ok(resolved);
     }
-    if let Ok((ws, _)) = crate::resolve_project_workspace(service, caller, None) {
-        return Ok(ws);
+    match crate::resolve_project_workspace(service, caller, None) {
+        Ok((ws, _)) => Ok(ws),
+        Err(err) if err.kind == PortErrorKind::InvalidInput => Err(err),
+        Err(err) => {
+            if allow_local_fallback_when_disconnected
+                && let Ok(AppResponse::DaemonStatus(view)) =
+                    service.query(caller, AppQuery::DaemonStatus)
+                && !view.connected
+            {
+                return Ok(WorkspaceId("local".to_string()));
+            }
+            Err(err)
+        }
     }
-    Ok(WorkspaceId("local".to_string()))
 }
 
-fn call_live_mcp_tool(
-    meta: &DaemonRunMetadata,
-    workspace_id: &str,
-    machine_id: &str,
-    tool_name: &str,
-    arguments: Value,
-) -> PortResult<Value> {
-    let ctx = McpRequestContext {
-        session_id: SessionId("cli-session".to_string()),
-        workspace_id: WorkspaceId(workspace_id.to_string()),
-        machine_id: machine_id.to_string(),
-        workdir: ".".to_string(),
-        source_turn_id: None,
-    };
-    let headers = encode_mcp_context_headers(&ctx);
-    let mut params = Map::new();
-    params.insert("name".to_string(), Value::String(tool_name.to_string()));
-    params.insert("arguments".to_string(), arguments);
-    let mut rpc = Map::new();
-    rpc.insert("jsonrpc".to_string(), Value::String("2.0".to_string()));
-    rpc.insert("id".to_string(), Value::Number(1.into()));
-    rpc.insert(
-        "method".to_string(),
-        Value::String("tools/call".to_string()),
-    );
-    rpc.insert("params".to_string(), Value::Object(params));
+fn candidate_cli_workspaces(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    requested: Option<&str>,
+) -> PortResult<Vec<WorkspaceId>> {
+    if let Some(ws) = non_empty_trimmed(requested) {
+        let resolved = resolve_cli_workspace(service, caller, Some(&ws), false)?;
+        return Ok(vec![resolved]);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(default_ws) = resolve_cli_workspace(service, caller, None, true) {
+        candidates.push(default_ws);
+    }
+    if let Ok(AppResponse::AttachedWorkspacesListed { workspaces }) =
+        service.query(caller, AppQuery::ListAttachedWorkspaces)
+    {
+        for ws in workspaces {
+            if !candidates.contains(&ws.workspace_id) {
+                candidates.push(ws.workspace_id);
+            }
+        }
+    }
+    let local_ws = WorkspaceId("local".to_string());
+    if !candidates.contains(&local_ws) {
+        candidates.push(local_ws);
+    }
+    Ok(candidates)
+}
 
-    let body = unix_http_status_checked(send_unix_http_with_headers(
-        Path::new(&meta.control_socket_path),
-        "POST",
-        "/mcp-control",
-        meta.token.as_deref(),
-        &headers,
-        Some(&Value::Object(rpc)),
-    ))?;
-    let reply: Value = serde_json::from_str(&body).map_err(ipc_json_err)?;
-    if let Some(err_obj) = reply.get("error").filter(|v| !v.is_null()) {
-        let msg = err_obj
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("MCP request failed");
-        let code = err_obj.pointer("/data/code").and_then(Value::as_str);
-        return Err(daemon_control_port_err(code, msg));
-    }
-    let result = reply
-        .get("result")
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing MCP tool result"))?;
-    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
-    let text = result
-        .get("content")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(|item| item.get("text"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing MCP text payload"))?;
-    let payload: Value = serde_json::from_str(text).map_err(ipc_json_err)?;
-    if is_error {
-        return Err(mcp_payload_error(&payload));
-    }
-    Ok(payload)
+fn mcp_structured_error_to_port_error(err: &McpStructuredError) -> PortError {
+    let kind = match err.code.as_str() {
+        "SESSION_NOT_FOUND" | "NOT_FOUND" | "TURN_NOT_FOUND" => {
+            return PortError::with_code(ErrorCode::SessionNotFound, err.message.clone());
+        }
+        "FORBIDDEN"
+        | "SESSION_PERMISSION_DENIED"
+        | "SESSION_HISTORY_DENIED"
+        | "SESSION_MANAGEMENT_DENIED" => PortErrorKind::Forbidden,
+        "CONFLICT" | "SESSION_ARCHIVED" => PortErrorKind::Conflict,
+        "INVALID_INPUT" | "CURSOR_INVALID" | "SESSION_AMBIGUOUS" | "SESSION_ID_AMBIGUOUS" => {
+            PortErrorKind::InvalidInput
+        }
+        "UNAVAILABLE" | "SYNC_UNAVAILABLE" => PortErrorKind::Unavailable,
+        "TIMEOUT" => PortErrorKind::Timeout,
+        _ => PortErrorKind::Internal,
+    };
+    PortError::new(kind, err.message.clone())
 }
 
 fn mcp_payload_error(payload: &Value) -> PortError {
@@ -408,20 +428,329 @@ fn mcp_payload_error(payload: &Value) -> PortError {
         .and_then(Value::as_str)
         .unwrap_or("session request failed");
     let kind = match code {
-        Some("SESSION_NOT_FOUND" | "NOT_FOUND") => PortErrorKind::NotFound,
-        Some("FORBIDDEN" | "SESSION_PERMISSION_DENIED") => PortErrorKind::Forbidden,
+        Some("SESSION_NOT_FOUND" | "NOT_FOUND" | "TURN_NOT_FOUND") => {
+            return PortError::with_code(ErrorCode::SessionNotFound, message);
+        }
+        Some(
+            "FORBIDDEN"
+            | "SESSION_PERMISSION_DENIED"
+            | "SESSION_HISTORY_DENIED"
+            | "SESSION_MANAGEMENT_DENIED",
+        ) => PortErrorKind::Forbidden,
         Some("CONFLICT" | "SESSION_ARCHIVED") => PortErrorKind::Conflict,
-        Some("INVALID_INPUT" | "CURSOR_INVALID" | "SESSION_AMBIGUOUS") => {
+        Some("INVALID_INPUT" | "CURSOR_INVALID" | "SESSION_AMBIGUOUS" | "SESSION_ID_AMBIGUOUS") => {
             PortErrorKind::InvalidInput
         }
-        Some("UNAVAILABLE") => PortErrorKind::Unavailable,
+        Some("UNAVAILABLE" | "SYNC_UNAVAILABLE") => PortErrorKind::Unavailable,
         Some("TIMEOUT") => PortErrorKind::Timeout,
         _ => PortErrorKind::Internal,
     };
-    if kind == PortErrorKind::NotFound {
-        return PortError::with_code(ErrorCode::SessionNotFound, message);
-    }
     PortError::new(kind, message)
+}
+
+fn query_status_across_candidates(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    candidates: Vec<WorkspaceId>,
+    session_id: &str,
+) -> PortResult<(WorkspaceId, Value)> {
+    let mut last_err: Option<PortError> = None;
+    for ws in candidates {
+        let resp = service.query(
+            caller,
+            AppQuery::McpGetSessionStatuses {
+                workspace_id: ws.clone(),
+                session_ids: vec![session_id.to_string()],
+            },
+        )?;
+        match resp {
+            AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload }) => {
+                if let Some(item) = payload
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                {
+                    if item.get("ok").and_then(Value::as_bool) == Some(true)
+                        && let Some(val) = item.get("value")
+                    {
+                        return Ok((ws, val.clone()));
+                    }
+                    last_err = Some(mcp_payload_error(item));
+                }
+            }
+            AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
+                last_err = Some(mcp_structured_error_to_port_error(&error));
+            }
+            _ => {}
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        PortError::with_code(
+            ErrorCode::SessionNotFound,
+            format!("session '{session_id}' not found"),
+        )
+    }))
+}
+
+fn query_history_across_candidates(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    requested_workspace: Option<&str>,
+    session_id: &str,
+    limit: Option<usize>,
+) -> PortResult<(WorkspaceId, Value)> {
+    let candidates = candidate_cli_workspaces(service, caller, requested_workspace)?;
+    let mut last_err: Option<PortError> = None;
+    for ws in candidates {
+        let params = McpSessionHistoryQuery {
+            session_id: Some(session_id.to_string()),
+            limit,
+            ..Default::default()
+        };
+        let resp = service.query(
+            caller,
+            AppQuery::McpGetSessionHistory {
+                workspace_id: ws.clone(),
+                params,
+            },
+        )?;
+        match resp {
+            AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload }) => {
+                return Ok((ws, payload));
+            }
+            AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
+                let err = mcp_structured_error_to_port_error(&error);
+                if err.kind != PortErrorKind::NotFound {
+                    return Err(err);
+                }
+                last_err = Some(err);
+            }
+            _ => {}
+        }
+    }
+
+    if non_empty_trimmed(requested_workspace).is_none()
+        && let Ok(AppResponse::SessionHistory { turns }) = service.query(
+            caller,
+            AppQuery::GetSessionHistory {
+                workspace_id: WorkspaceId("*".to_string()),
+                session_id: SessionId(session_id.to_string()),
+            },
+        )
+        && !turns.is_empty()
+    {
+        let payload = crate::format_history_json(session_id, &turns);
+        return Ok((WorkspaceId(String::new()), payload));
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        PortError::with_code(
+            ErrorCode::SessionNotFound,
+            format!("session '{session_id}' not found"),
+        )
+    }))
+}
+
+pub(crate) async fn try_handle_session_cli_control(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    req_type: &str,
+    payload: &Value,
+) -> Option<Response> {
+    match req_type {
+        "session/resolve-workspace" => {
+            Some(handle_resolve_workspace_control(st, headers, payload).await)
+        }
+        "session/list" => Some(handle_list_control(st, headers, payload).await),
+        "session/status" => Some(handle_status_control(st, headers, payload).await),
+        "session/cli-history" => Some(handle_cli_history_control(st, headers, payload).await),
+        _ => None,
+    }
+}
+
+pub(crate) async fn handle_resolve_workspace_control(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Response {
+    let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
+    let caller = local_host_caller(st);
+    let service = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || {
+        resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)
+    })
+    .await;
+    match res {
+        Ok(Ok(ws)) => session_control_ok(
+            headers,
+            &[json!({
+                "type": "session/resolve-workspace_response",
+                "workspaceId": ws.0,
+            })],
+        ),
+        Ok(Err(e)) => session_control_port_err(headers, &e),
+        Err(e) => session_control_port_err(
+            headers,
+            &PortError::new(PortErrorKind::Internal, e.to_string()),
+        ),
+    }
+}
+
+pub(crate) async fn handle_list_control(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Response {
+    let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
+    let params: McpSessionListQuery = match payload.get("params") {
+        None | Some(Value::Null) => McpSessionListQuery::default(),
+        Some(v) => match serde_json::from_value(v.clone()) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                return session_control_port_err(
+                    headers,
+                    &PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid session list query: {e}"),
+                    ),
+                );
+            }
+        },
+    };
+    let caller = local_host_caller(st);
+    let service = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
+        let ws = resolve_cli_workspace(service.as_ref(), &caller, requested.as_deref(), true)?;
+        let resp = service.query(
+            &caller,
+            AppQuery::McpListSessions {
+                workspace_id: ws.clone(),
+                params,
+            },
+        )?;
+        match resp {
+            AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload }) => {
+                Ok((ws, payload))
+            }
+            AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
+                Err(mcp_structured_error_to_port_error(&error))
+            }
+            _ => Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected session list response",
+            )),
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok((ws, result))) => session_control_ok(
+            headers,
+            &[json!({
+                "type": "session/list_response",
+                "workspaceId": ws.0,
+                "result": result,
+            })],
+        ),
+        Ok(Err(e)) => session_control_port_err(headers, &e),
+        Err(e) => session_control_port_err(
+            headers,
+            &PortError::new(PortErrorKind::Internal, e.to_string()),
+        ),
+    }
+}
+
+pub(crate) async fn handle_status_control(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Response {
+    let Some(session_id) = non_empty_trimmed(payload.get("sessionId").and_then(Value::as_str))
+    else {
+        return session_control_port_err(
+            headers,
+            &PortError::new(PortErrorKind::InvalidInput, "sessionId must not be empty"),
+        );
+    };
+    let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
+    let caller = local_host_caller(st);
+    let service = Arc::clone(&st.service);
+    let sid_resp = session_id.clone();
+    let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
+        let candidates = candidate_cli_workspaces(service.as_ref(), &caller, requested.as_deref())?;
+        query_status_across_candidates(service.as_ref(), &caller, candidates, &session_id)
+    })
+    .await;
+    match res {
+        Ok(Ok((ws, value))) => session_control_ok(
+            headers,
+            &[json!({
+                "type": "session/status_response",
+                "workspaceId": ws.0,
+                "sessionId": sid_resp,
+                "value": value,
+            })],
+        ),
+        Ok(Err(e)) => session_control_port_err(headers, &e),
+        Err(e) => session_control_port_err(
+            headers,
+            &PortError::new(PortErrorKind::Internal, e.to_string()),
+        ),
+    }
+}
+
+pub(crate) async fn handle_cli_history_control(
+    st: &Arc<ServerState>,
+    headers: &HeaderMap,
+    payload: &Value,
+) -> Response {
+    let Some(session_id) = non_empty_trimmed(payload.get("sessionId").and_then(Value::as_str))
+    else {
+        return session_control_port_err(
+            headers,
+            &PortError::new(PortErrorKind::InvalidInput, "sessionId must not be empty"),
+        );
+    };
+    let requested = non_empty_trimmed(payload.get("workspaceId").and_then(Value::as_str));
+    let limit = payload
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    if limit == Some(0) {
+        return session_control_port_err(
+            headers,
+            &PortError::new(
+                PortErrorKind::InvalidInput,
+                "--limit must be a positive integer",
+            ),
+        );
+    }
+    let caller = local_host_caller(st);
+    let service = Arc::clone(&st.service);
+    let res = tokio::task::spawn_blocking(move || -> PortResult<(WorkspaceId, Value)> {
+        query_history_across_candidates(
+            service.as_ref(),
+            &caller,
+            requested.as_deref(),
+            &session_id,
+            limit,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok((ws, result))) => session_control_ok(
+            headers,
+            &[json!({
+                "type": "session/cli-history_response",
+                "workspaceId": ws.0,
+                "result": result,
+            })],
+        ),
+        Ok(Err(e)) => session_control_port_err(headers, &e),
+        Err(e) => session_control_port_err(
+            headers,
+            &PortError::new(PortErrorKind::Internal, e.to_string()),
+        ),
+    }
 }
 
 fn build_list_arguments(args: &SessionListArgs) -> Value {
@@ -591,34 +920,76 @@ fn resolve_live_local_project_id(
     selector.to_string()
 }
 
-fn find_live_session_workspace(
-    meta: &DaemonRunMetadata,
-    machine_id: &str,
-    requested_workspace: Option<&str>,
+fn find_live_session_workspace(meta: &DaemonRunMetadata, session_id: &str) -> Option<String> {
+    let req = json!({
+        "type": "session/status",
+        "sessionId": session_id,
+    });
+    let resp = post_session_control(meta, &req).ok()?;
+    resp.get("workspaceId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn format_history_output(
+    workspace_id: &str,
     session_id: &str,
-) -> Option<(String, Option<Value>)> {
-    for ws in candidate_live_workspaces(meta, requested_workspace) {
-        let mut args = Map::new();
-        args.insert(
-            "sessionIds".to_string(),
-            Value::Array(vec![Value::String(session_id.to_string())]),
-        );
-        if let Ok(payload) = call_live_mcp_tool(
-            meta,
-            &ws,
-            machine_id,
-            "lody_session_status_many",
-            Value::Object(args),
-        ) && let Some(item) = payload
-            .get("items")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            && item.get("ok").and_then(Value::as_bool) == Some(true)
-        {
-            return Some((ws, item.get("value").cloned()));
+    payload: &Value,
+    json_mode: bool,
+) -> PortResult<String> {
+    let mut obj = payload.as_object().cloned().unwrap_or_default();
+    let items = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if json_mode {
+        obj.insert("ok".to_string(), Value::Bool(true));
+        if !workspace_id.trim().is_empty() && workspace_id.trim() != "*" {
+            obj.insert(
+                "workspaceId".to_string(),
+                Value::String(workspace_id.to_string()),
+            );
         }
+        if !obj.contains_key("sessionId") {
+            obj.insert(
+                "sessionId".to_string(),
+                Value::String(session_id.to_string()),
+            );
+        }
+        return serde_json::to_string_pretty(&Value::Object(obj)).map_err(ipc_json_err);
     }
-    None
+    if items.is_empty() {
+        return Ok("No history entries found.".to_string());
+    }
+    let mut lines = Vec::with_capacity(items.len());
+    for item in &items {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("-");
+        let role = item
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                item.get("items")
+                    .and_then(Value::as_array)
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default()
+            });
+        lines.push(format!("[{role}] ({id}) {text}"));
+    }
+    Ok(lines.join("\n"))
 }
 
 fn format_status_output(
@@ -711,16 +1082,27 @@ pub(crate) fn execute_live_list(
     args: &SessionListArgs,
 ) -> PortResult<String> {
     validate_list_args(args)?;
-    let workspace_id = resolve_live_default_workspace(meta, args.workspace.as_deref());
-    let machine_id = query_live_daemon_machine_id(meta).unwrap_or_else(|| "local".to_string());
-    let payload = call_live_mcp_tool(
-        meta,
-        &workspace_id,
-        &machine_id,
-        "lody_session_list",
-        build_list_arguments(args),
-    )?;
-    format_list_output(&workspace_id, &payload, args.json)
+    let mut req = Map::new();
+    req.insert(
+        "type".to_string(),
+        Value::String("session/list".to_string()),
+    );
+    if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
+        req.insert("workspaceId".to_string(), Value::String(ws));
+    }
+    req.insert("params".to_string(), build_list_arguments(args));
+    let resp = post_session_control(meta, &Value::Object(req))?;
+    let workspace_id = resp
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("local");
+    let result = resp.get("result").ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            "missing result in session/list response",
+        )
+    })?;
+    format_list_output(workspace_id, result, args.json)
 }
 
 pub(crate) fn execute_offline_list(
@@ -729,8 +1111,7 @@ pub(crate) fn execute_offline_list(
     args: &SessionListArgs,
 ) -> PortResult<String> {
     validate_list_args(args)?;
-    let workspace_id =
-        resolve_offline_default_workspace(service, caller, args.workspace.as_deref())?;
+    let workspace_id = resolve_cli_workspace(service, caller, args.workspace.as_deref(), true)?;
     let resp = service.query(
         caller,
         AppQuery::McpListSessions {
@@ -743,7 +1124,7 @@ pub(crate) fn execute_offline_list(
             format_list_output(&workspace_id.0, &payload, args.json)
         }
         AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
-            Err(PortError::new(PortErrorKind::InvalidInput, error.message))
+            Err(mcp_structured_error_to_port_error(&error))
         }
         _ => Err(PortError::new(
             PortErrorKind::Internal,
@@ -759,7 +1140,7 @@ pub(crate) fn execute_live_create(
     validate_create_args(args)?;
     let prompt = resolve_prompt(args.prompt.as_deref(), args.prompt_arg.as_deref())?;
     let mcp_server_ids = parse_mcp_server_ids(args.mcp_server_ids.as_deref())?;
-    let workspace_id = resolve_live_default_workspace(meta, args.workspace.as_deref());
+    let workspace_id = resolve_live_workspace(meta, args.workspace.as_deref())?;
     let session_id = next_generated_id("sess");
     let user_turn_id = next_generated_id("turn");
 
@@ -806,14 +1187,7 @@ pub(crate) fn execute_live_create(
         req.insert("project".to_string(), Value::Object(proj));
     }
 
-    let body = unix_http_body(send_unix_http(
-        Path::new(&meta.control_socket_path),
-        "POST",
-        "/session-control",
-        meta.token.as_deref(),
-        Some(&Value::Object(req)),
-    ))?;
-    drop(extract_first_ndjson_response(&body)?);
+    drop(post_session_control(meta, &Value::Object(req))?);
 
     if args.json {
         serde_json::to_string_pretty(&SessionCreateOutput {
@@ -835,15 +1209,12 @@ pub(crate) fn execute_live_chat(
     validate_chat_args(args)?;
     let prompt = resolve_prompt(args.prompt.as_deref(), args.prompt_arg.as_deref())?;
     let mcp_server_ids = parse_mcp_server_ids(args.mcp_server_ids.as_deref())?;
-    let machine_id = query_live_daemon_machine_id(meta).unwrap_or_else(|| "local".to_string());
     let workspace_id = if args.workspace.is_some() {
-        resolve_live_default_workspace(meta, args.workspace.as_deref())
-    } else if let Some((ws, _)) =
-        find_live_session_workspace(meta, &machine_id, None, &args.session_id)
-    {
+        resolve_live_workspace(meta, args.workspace.as_deref())?
+    } else if let Some(ws) = find_live_session_workspace(meta, &args.session_id) {
         ws
     } else {
-        resolve_live_default_workspace(meta, None)
+        resolve_live_workspace(meta, None)?
     };
     let user_turn_id = next_generated_id("turn");
 
@@ -873,14 +1244,7 @@ pub(crate) fn execute_live_chat(
     );
     req.insert("acpSessionConfig".to_string(), acp_cfg);
 
-    let body = unix_http_body(send_unix_http(
-        Path::new(&meta.control_socket_path),
-        "POST",
-        "/session-control",
-        meta.token.as_deref(),
-        Some(&Value::Object(req)),
-    ))?;
-    drop(extract_first_ndjson_response(&body)?);
+    drop(post_session_control(meta, &Value::Object(req))?);
 
     if args.json {
         serde_json::to_string_pretty(&SessionChatOutput {
@@ -903,86 +1267,30 @@ pub(crate) fn execute_live_status(
     args: &SessionStatusArgs,
 ) -> PortResult<String> {
     validate_status_args(args)?;
-    let machine_id = query_live_daemon_machine_id(meta).unwrap_or_else(|| "local".to_string());
-    if let Some((ws, Some(status_val))) = find_live_session_workspace(
-        meta,
-        &machine_id,
-        args.workspace.as_deref(),
-        &args.session_id,
-    ) {
-        return format_status_output(&ws, &args.session_id, &status_val, args.json);
-    }
-
-    let workspace_id = resolve_live_default_workspace(meta, args.workspace.as_deref());
-    let mut status_args = Map::new();
-    status_args.insert(
-        "sessionIds".to_string(),
-        Value::Array(vec![Value::String(args.session_id.clone())]),
+    let mut req = Map::new();
+    req.insert(
+        "type".to_string(),
+        Value::String("session/status".to_string()),
     );
-    match call_live_mcp_tool(
-        meta,
-        &workspace_id,
-        &machine_id,
-        "lody_session_status_many",
-        Value::Object(status_args),
-    ) {
-        Ok(payload) => {
-            if let Some(item) = payload
-                .get("items")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-            {
-                if item.get("ok").and_then(Value::as_bool) == Some(true)
-                    && let Some(val) = item.get("value")
-                {
-                    return format_status_output(&workspace_id, &args.session_id, val, args.json);
-                }
-                return Err(mcp_payload_error(item));
-            }
-            Err(PortError::with_code(
-                ErrorCode::SessionNotFound,
-                format!("session '{}' not found", args.session_id),
-            ))
-        }
-        Err(err) if err.kind == PortErrorKind::Forbidden => {
-            // Fallback for connected-mode daemons where /mcp-control rejects synthetic session scopes.
-            let mut params = Map::new();
-            params.insert(
-                "sessionId".to_string(),
-                Value::String(args.session_id.clone()),
-            );
-            params.insert("includeActivity".to_string(), Value::Bool(true));
-            let mut rpc = Map::new();
-            rpc.insert("machineId".to_string(), Value::String(machine_id));
-            rpc.insert(
-                "workspaceId".to_string(),
-                Value::String(workspace_id.clone()),
-            );
-            rpc.insert(
-                "method".to_string(),
-                Value::String("session/live-status".to_string()),
-            );
-            rpc.insert("params".to_string(), Value::Object(params));
-            let body = unix_http_status_checked(send_unix_http(
-                Path::new(&meta.control_socket_path),
-                "POST",
-                "/machine-rpc",
-                meta.token.as_deref(),
-                Some(&Value::Object(rpc)),
-            ))?;
-            let reply: Value = serde_json::from_str(&body).map_err(ipc_json_err)?;
-            let result = reply.get("result").unwrap_or(&reply);
-            if result.get("success").and_then(Value::as_bool) == Some(false) {
-                let msg = result
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("session status failed");
-                return Err(PortError::new(PortErrorKind::NotFound, msg));
-            }
-            format_status_output(&workspace_id, &args.session_id, result, args.json)
-        }
-        Err(err) => Err(err),
+    req.insert(
+        "sessionId".to_string(),
+        Value::String(args.session_id.clone()),
+    );
+    if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
+        req.insert("workspaceId".to_string(), Value::String(ws));
     }
+    let resp = post_session_control(meta, &Value::Object(req))?;
+    let ws = resp
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("local");
+    let val = resp.get("value").ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            "missing value in session/status response",
+        )
+    })?;
+    format_status_output(ws, &args.session_id, val, args.json)
 }
 
 pub(crate) fn execute_offline_status(
@@ -991,66 +1299,59 @@ pub(crate) fn execute_offline_status(
     args: &SessionStatusArgs,
 ) -> PortResult<String> {
     validate_status_args(args)?;
-    let mut candidate_workspaces = Vec::new();
-    if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
-        candidate_workspaces.push(WorkspaceId(ws));
-    } else {
-        if let Ok(AppResponse::AttachedWorkspacesListed { workspaces }) =
-            service.query(caller, AppQuery::ListAttachedWorkspaces)
-        {
-            for ws in workspaces {
-                if !candidate_workspaces.contains(&ws.workspace_id) {
-                    candidate_workspaces.push(ws.workspace_id);
-                }
-            }
-        }
-        if let Ok(default_ws) = resolve_offline_default_workspace(service, caller, None)
-            && !candidate_workspaces.contains(&default_ws)
-        {
-            candidate_workspaces.push(default_ws);
-        }
-        let local_ws = WorkspaceId("local".to_string());
-        if !candidate_workspaces.contains(&local_ws) {
-            candidate_workspaces.push(local_ws);
-        }
-    }
+    let candidates = candidate_cli_workspaces(service, caller, args.workspace.as_deref())?;
+    let (ws, val) = query_status_across_candidates(service, caller, candidates, &args.session_id)?;
+    format_status_output(&ws.0, &args.session_id, &val, args.json)
+}
 
-    let mut last_err: Option<PortError> = None;
-    for ws in candidate_workspaces {
-        let resp = service.query(
-            caller,
-            AppQuery::McpGetSessionStatuses {
-                workspace_id: ws.clone(),
-                session_ids: vec![args.session_id.clone()],
-            },
-        )?;
-        match resp {
-            AppResponse::McpSessionRead(McpSessionReadOutcome::Json { payload }) => {
-                if let Some(item) = payload
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .and_then(|arr| arr.first())
-                {
-                    if item.get("ok").and_then(Value::as_bool) == Some(true)
-                        && let Some(val) = item.get("value")
-                    {
-                        return format_status_output(&ws.0, &args.session_id, val, args.json);
-                    }
-                    last_err = Some(mcp_payload_error(item));
-                }
-            }
-            AppResponse::McpSessionRead(McpSessionReadOutcome::Error { error }) => {
-                last_err = Some(PortError::new(PortErrorKind::NotFound, error.message));
-            }
-            _ => {}
-        }
+pub(crate) fn execute_live_history(
+    meta: &DaemonRunMetadata,
+    args: &SessionHistoryArgs,
+) -> PortResult<String> {
+    validate_history_args(args)?;
+    let mut req = Map::new();
+    req.insert(
+        "type".to_string(),
+        Value::String("session/cli-history".to_string()),
+    );
+    req.insert(
+        "sessionId".to_string(),
+        Value::String(args.session_id.clone()),
+    );
+    if let Some(ws) = non_empty_trimmed(args.workspace.as_deref()) {
+        req.insert("workspaceId".to_string(), Value::String(ws));
     }
-    Err(last_err.unwrap_or_else(|| {
-        PortError::with_code(
-            ErrorCode::SessionNotFound,
-            format!("session '{}' not found", args.session_id),
+    if let Some(limit) = args.limit {
+        req.insert("limit".to_string(), Value::Number((limit as u64).into()));
+    }
+    let resp = post_session_control(meta, &Value::Object(req))?;
+    let ws = resp
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let result = resp.get("result").ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Internal,
+            "missing result in session/cli-history response",
         )
-    }))
+    })?;
+    format_history_output(ws, &args.session_id, result, args.json)
+}
+
+pub(crate) fn execute_offline_history(
+    service: &dyn ApplicationService,
+    caller: &VerifiedPrincipal,
+    args: &SessionHistoryArgs,
+) -> PortResult<String> {
+    validate_history_args(args)?;
+    let (ws, payload) = query_history_across_candidates(
+        service,
+        caller,
+        args.workspace.as_deref(),
+        &args.session_id,
+        args.limit,
+    )?;
+    format_history_output(&ws.0, &args.session_id, &payload, args.json)
 }
 
 pub(crate) fn execute_live_stop(
@@ -1058,15 +1359,12 @@ pub(crate) fn execute_live_stop(
     args: &SessionStopArgs,
 ) -> PortResult<String> {
     validate_stop_args(args)?;
-    let machine_id = query_live_daemon_machine_id(meta).unwrap_or_else(|| "local".to_string());
     let workspace_id = if args.workspace.is_some() {
-        resolve_live_default_workspace(meta, args.workspace.as_deref())
-    } else if let Some((ws, _)) =
-        find_live_session_workspace(meta, &machine_id, None, &args.session_id)
-    {
+        resolve_live_workspace(meta, args.workspace.as_deref())?
+    } else if let Some(ws) = find_live_session_workspace(meta, &args.session_id) {
         ws
     } else {
-        resolve_live_default_workspace(meta, None)
+        resolve_live_workspace(meta, None)?
     };
 
     let mut req = Map::new();
@@ -1086,15 +1384,7 @@ pub(crate) fn execute_live_stop(
         req.insert("turnId".to_string(), Value::String(turn_id));
     }
 
-    let body = unix_http_body(send_unix_http(
-        Path::new(&meta.control_socket_path),
-        "POST",
-        "/session-control",
-        meta.token.as_deref(),
-        Some(&Value::Object(req)),
-    ))?;
-    let resp_json = extract_first_ndjson_response(&body)?;
-    let resp_val: Value = serde_json::from_str(&resp_json).map_err(ipc_json_err)?;
+    let resp_val = post_session_control(meta, &Value::Object(req))?;
     if resp_val.get("success").and_then(Value::as_bool) == Some(false) {
         let msg = resp_val
             .get("error")
@@ -1124,4 +1414,78 @@ pub(crate) fn daemon_required_error(action: &str) -> PortError {
             "Lody daemon is not running; start it with `lody daemon start` before running `lody session {action}`."
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DispatchPlan, OneShotAction, parse_cli_args};
+
+    #[test]
+    fn parse_session_history_supports_workspace_limit_offline_and_json() {
+        let plan = parse_cli_args(&[
+            "session".into(),
+            "history".into(),
+            "sess-123".into(),
+            "--workspace".into(),
+            "ws-cloud-1".into(),
+            "--limit".into(),
+            "5".into(),
+            "--offline".into(),
+            "--json".into(),
+        ])
+        .expect("parse session history");
+        assert_eq!(
+            plan,
+            DispatchPlan::OneShot(OneShotAction::SessionHistory(SessionHistoryArgs {
+                workspace: Some("ws-cloud-1".into()),
+                limit: Some(5),
+                offline: true,
+                session_id: "sess-123".into(),
+                json: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn validate_history_args_rejects_empty_session_and_zero_limit() {
+        let empty = SessionHistoryArgs {
+            workspace: None,
+            limit: None,
+            offline: false,
+            session_id: "   ".into(),
+            json: false,
+        };
+        assert!(validate_history_args(&empty).is_err());
+
+        let zero_limit = SessionHistoryArgs {
+            workspace: Some("ws-1".into()),
+            limit: Some(0),
+            offline: false,
+            session_id: "sess-1".into(),
+            json: true,
+        };
+        assert!(validate_history_args(&zero_limit).is_err());
+    }
+
+    #[test]
+    fn format_history_output_preserves_workspace_session_and_text_lines() {
+        let payload = json!({
+            "items": [
+                { "id": "t1", "role": "user", "text": "hello" },
+                { "id": "t2", "role": "assistant", "items": [{ "type": "text", "text": "world" }] }
+            ],
+            "hasMore": false
+        });
+        let json_out = format_history_output("ws-cloud", "sess-1", &payload, true).expect("json");
+        let parsed: Value = serde_json::from_str(&json_out).expect("valid json");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["workspaceId"], "ws-cloud");
+        assert_eq!(parsed["sessionId"], "sess-1");
+        assert_eq!(parsed["items"].as_array().map(Vec::len), Some(2));
+
+        let text_out = format_history_output("ws-cloud", "sess-1", &payload, false).expect("text");
+        assert!(text_out.contains("[user] (t1) hello"));
+        assert!(text_out.contains("[assistant] (t2) world"));
+    }
 }
