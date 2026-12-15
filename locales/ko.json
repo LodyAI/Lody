@@ -5872,6 +5872,8 @@
   "sessions.prMergeStatus.failedNumber": "PR #{{number}} 병합에 실패했습니다",
   "sessions.retryPendingSend": "계속 전송",
   "sessions.cancelPendingSend": "전송 취소",
+  "sessions.editPendingSend": "편집으로 돌아가기",
+  "sessions.editPendingSendBlockedByQueueEdit": "현재 대기 중인 메시지 편집을 먼저 완료하거나 취소해 주세요.",
   "sessions.attachmentDraft": "업로드 대기 중",
   "sessions.attachmentPrepared": "준비됨",
   "sessions.attachmentUploading": "업로드 중 · {{progress}}%",

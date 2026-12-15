@@ -6104,6 +6104,8 @@
   "sessions.prMergeStatus.failedNumber": "合併 PR #{{number}} 失敗",
   "sessions.retryPendingSend": "繼續傳送",
   "sessions.cancelPendingSend": "取消傳送",
+  "sessions.editPendingSend": "返回編輯",
+  "sessions.editPendingSendBlockedByQueueEdit": "請先完成或取消目前排隊訊息的編輯。",
   "sessions.attachmentDraft": "等待上傳",
   "sessions.attachmentPrepared": "已就緒",
   "sessions.attachmentUploading": "正在上傳 · {{progress}}%",

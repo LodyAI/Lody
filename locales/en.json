@@ -6107,6 +6107,8 @@
   "sessions.prMergeStatus.failedNumber": "Failed to merge PR #{{number}}",
   "sessions.retryPendingSend": "Continue sending",
   "sessions.cancelPendingSend": "Cancel send",
+  "sessions.editPendingSend": "Edit",
+  "sessions.editPendingSendBlockedByQueueEdit": "Finish or cancel your current queued message edit first.",
   "sessions.attachmentDraft": "Waiting to upload",
   "sessions.attachmentPrepared": "Ready",
   "sessions.attachmentUploading": "Uploading · {{progress}}%",

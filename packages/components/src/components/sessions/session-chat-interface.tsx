@@ -142,10 +142,18 @@ import { mergeDropZoneHandlers, useDropZone } from '@/hooks/use-drop-zone';
 import { useSessionMentionDropZone } from '@/hooks/use-session-mention-drag';
 import {
   SessionChatInputArea,
+  checkPendingSendRestoreCapacity,
   finishQueuedMessageEditDraft,
+  restorePendingSendDraftToSessionCaches,
   type SessionChatInputAreaHandle,
   type SessionTurnAgentRoleSelection,
 } from './session-chat-input-area';
+import {
+  extractPendingSendComposerDraft,
+  revokeRestoredDraftPreviews,
+} from '@/lib/pending-send-draft-restore';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
+import { getComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import { queueTask } from './message-queue/queue-task';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import {
@@ -154,7 +162,7 @@ import {
   type ScheduledQueueItem,
   useHasPendingQueueRecords,
 } from './message-queue';
-import type { HistorySendDelivery } from '@/lib/session-send-delivery';
+import { prepareUserTurnWrite, type HistorySendDelivery } from '@/lib/session-send-delivery';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
@@ -207,6 +215,8 @@ import {
   formatPullRequestUrl,
   parsePullRequestUrl,
   DEFAULT_GITLAB_BASE_URL,
+  SESSION_FILE_MAX_COUNT,
+  SESSION_IMAGE_MAX_COUNT,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   resolveSessionAcpRuntimeConfig,
@@ -254,6 +264,7 @@ import {
   docMetaCacheReadyAtom,
   openedSessionsAtomFamily,
   sessionMetaAtomFamily,
+  setDocMetaByRoomIdAtom,
 } from '@/atoms/doc-meta';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useObserveWakeTurn } from '@/hooks/use-cloud-wake-milestones';
@@ -5350,6 +5361,64 @@ export const SessionChatInterface = memo(
       userId: pendingSenderUserId,
       workspaceId,
     });
+    const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
+    const handleEditPendingSend = useCallback(
+      async (send: PendingSessionSend): Promise<boolean> => {
+        if (session.isArchived || !runtime?.pendingSends) return false;
+        if (queuedMessageEdit.edit) {
+          toast.info(
+            t(
+              'sessions.editPendingSendBlockedByQueueEdit',
+              'Finish or cancel your current queued message edit first.'
+            )
+          );
+          return false;
+        }
+        const restored = extractPendingSendComposerDraft(send, {
+          restoreInlineAttachments: Boolean(getComposerInlineAttachmentsPolicy(workspaceId)),
+        });
+        const capacity = checkPendingSendRestoreCapacity(session.id, restored);
+        if (!capacity.ok) {
+          revokeRestoredDraftPreviews(restored);
+          toast.error(
+            capacity.reason === 'images'
+              ? t('sessions.imageCountLimit', 'At most {{count}} images are allowed', {
+                  count: SESSION_IMAGE_MAX_COUNT,
+                })
+              : t('sessions.fileCountLimit', 'At most {{count}} files are allowed', {
+                  count: SESSION_FILE_MAX_COUNT,
+                })
+          );
+          return false;
+        }
+        try {
+          if (send.creation) {
+            await prepareUserTurnWrite(runtime, send);
+            setDocMetaByRoomId(getSessionRoomId(send.sessionId), send.creation);
+          }
+          await runtime.pendingSends.cancel(send.id);
+        } catch (error) {
+          revokeRestoredDraftPreviews(restored);
+          throw error;
+        }
+        const applied = inputAreaRef.current
+          ? inputAreaRef.current.restorePendingSendDraft(restored)
+          : false;
+        if (!applied) {
+          restorePendingSendDraftToSessionCaches(session.id, restored);
+        }
+        return true;
+      },
+      [
+        queuedMessageEdit.edit,
+        runtime,
+        session.id,
+        session.isArchived,
+        setDocMetaByRoomId,
+        t,
+        workspaceId,
+      ]
+    );
     const pendingMessages = useSessionPendingMessages({
       sessionId: session.id,
       history: conversationView,
@@ -5357,6 +5426,7 @@ export const SessionChatInterface = memo(
       showSenderIdentity: isMultiMember,
       conversationFontSize,
       onNavigateSession,
+      onEditPendingSend: session.isArchived ? undefined : handleEditPendingSend,
     });
     // Presence owns liveness; the same pending queue as the composer supplies
     // the kind of human input. Core metadata works for every ACP provider.
@@ -9068,6 +9138,12 @@ export const SessionChatInterface = memo(
                               editingCid={queuedMessageEdit.edit?.cid ?? null}
                               onFocusEdit={focusQueuedEditComposer}
                               onPendingEditDiscarded={queuedMessageEdit.discardPendingSave}
+                              onEditPendingEdit={
+                                session.isArchived ? undefined : queuedMessageEdit.resumeFailedSave
+                              }
+                              onEditPendingSend={
+                                session.isArchived ? undefined : handleEditPendingSend
+                              }
                               renderSenderAvatar={renderQueueSenderAvatar}
                               describeRunConfig={describeQueuedRunConfig}
                               onSteer={handleSteerQueuedMessage}

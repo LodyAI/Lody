@@ -151,6 +151,7 @@ vi.mock('../src/hooks/use-code-collab-session-file-provider', () => ({
 
 import {
   SessionChatInputArea,
+  clearSessionChatInputDrafts,
   setSessionChatInputTextDraft,
   type SessionChatInputAreaHandle,
   type SessionChatInputAreaProps,
@@ -2295,5 +2296,132 @@ describe('SessionChatInputArea submission feedback', () => {
       expect(emptyComposer.value).toBe('');
       expect(probed.every((i) => i >= 8)).toBe(true);
     });
+  });
+
+  it('restores a failed pending send into the composer, allows removing the broken image, and resends without re-uploading ready images', async () => {
+    const sessionId = 'session-restore-failed' as SessionId;
+    clearSessionChatInputDrafts(sessionId);
+    const sent: Array<{
+      blocks: SessionInputBlock[];
+      attachmentsCount: number;
+    }> = [];
+    const composerRef = createRef<SessionChatInputAreaHandle>();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        createElement(SessionChatInputArea, {
+          ref: composerRef,
+          session: {
+            id: sessionId,
+            machineId: 'machine-1' as never,
+            userId: 'user-1',
+            status: { type: 'idle' },
+            isArchived: false,
+            createdAt: '2026-09-15T00:00:00.000Z',
+            cliType: 'claude',
+            agentType: 'claude-code',
+            agentConfigId: 'agent-1',
+          },
+          isDark: false,
+          isEmptyConversation: false,
+          selectedModeId: null,
+          selectedModelId: null,
+          modeOptions: [],
+          modelOptions: [],
+          configOptionSelectors: [],
+          configOptionValues: {},
+          onModeChange: () => undefined,
+          onModelChange: () => undefined,
+          onConfigOptionChange: () => undefined,
+          onSendMessage: async (blocks, _role, options) => {
+            sent.push({
+              blocks,
+              attachmentsCount: options?.attachments?.length ?? 0,
+            });
+            return true;
+          },
+          onStop: () => undefined,
+        })
+      );
+    });
+
+    const okFile = new File(['ok'], 'ok.png', { type: 'image/png' });
+    const badFile = new File(['bad'], 'broken.png', { type: 'image/png' });
+    let restored = false;
+    await act(async () => {
+      restored = composerRef.current!.restorePendingSendDraft({
+        text: 'Inspect this screenshot',
+        mentions: [],
+        images: [
+          {
+            localId: 'img-ok',
+            previewUrl: 'blob:ok',
+            ownsPreviewUrl: true,
+            file: okFile,
+            source: 'restored',
+            status: 'uploaded',
+            progress: 100,
+            uploaded: {
+              imageId: 'uploaded-img-1',
+              mimeType: 'image/png',
+              fileName: 'ok.png',
+              sizeBytes: 2,
+            },
+          },
+          {
+            localId: 'img-broken',
+            previewUrl: 'blob:broken',
+            ownsPreviewUrl: true,
+            file: badFile,
+            source: 'restored',
+            status: 'failed',
+            progress: 0,
+            error: 'Upload failed',
+          },
+        ],
+        files: [],
+        commentReferences: [],
+        visualAnnotationReferences: [],
+      });
+    });
+
+    expect(restored).toBe(true);
+    const composer = composerIn(container);
+    expect(composer.value).toBe('Inspect this screenshot');
+    expect(container.querySelectorAll('img[alt="ok.png"]')).toHaveLength(1);
+    expect(container.querySelectorAll('img[alt="broken.png"]')).toHaveLength(1);
+    expect(container.querySelectorAll('button[aria-label="Retry upload"]')).toHaveLength(1);
+
+    // Remove the failed image (second remove button) and resend.
+    const removeButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove image"]')
+    );
+    expect(removeButtons).toHaveLength(2);
+    await act(async () => {
+      removeButtons[1]!.click();
+    });
+    expect(container.querySelectorAll('img[alt="broken.png"]')).toHaveLength(0);
+    expect(container.querySelectorAll('img[alt="ok.png"]')).toHaveLength(1);
+
+    const sendButton = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
+    await act(async () => {
+      sendButton.click();
+    });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.attachmentsCount).toBe(0);
+    expect(sent[0]!.blocks).toEqual([
+      {
+        type: 'image',
+        imageId: 'uploaded-img-1',
+        mimeType: 'image/png',
+        fileName: 'ok.png',
+        sizeBytes: 2,
+      },
+      { type: 'text', text: 'Inspect this screenshot' },
+    ]);
   });
 });

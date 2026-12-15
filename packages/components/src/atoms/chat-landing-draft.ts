@@ -37,12 +37,15 @@ export type PendingAttachmentSource = 'paste' | 'drop' | 'picker' | 'restored';
 export type PendingImage = {
   localId: string;
   previewUrl: string;
+  /** False when `previewUrl` is borrowed from `session-image-cache` and must not be revoked. */
+  ownsPreviewUrl?: boolean;
   file: File;
   source?: PendingAttachmentSource;
   status: 'draft' | 'uploading' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
   uploaded?: SessionImagePayload;
+  localAttachment?: Extract<import('@lody/shared').SessionInputBlock, { type: 'local_attachment' }>;
   abort?: AbortController;
 };
 
@@ -54,6 +57,7 @@ export type PendingFile = {
   progress: number;
   error?: string;
   uploaded?: SessionFilePayload;
+  localAttachment?: Extract<import('@lody/shared').SessionInputBlock, { type: 'local_attachment' }>;
   abort?: AbortController;
 };
 
