@@ -1,3 +1,4 @@
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { control } from '@lody/ui/tokens/scales.stylex';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useAtomValue } from 'jotai';
@@ -455,6 +456,7 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
   readonly onToggleDirectory: (itemId: string) => void;
   readonly fileMenuItems?: readonly SessionFileMenuItem[];
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const item = row.item;
   const disabled = item.disabled === true;
   const isLeaf = !row.hasChildren;
@@ -556,7 +558,7 @@ const VirtualFileTreeRow = memo(function VirtualFileTreeRow({
             <ContextMenu.Item
               key={menuItem.id}
               icon={ItemIcon}
-              onClick={() => menuItem.run(item.id)}
+              onClick={() => menuItem.run(item.id, writeTextToClipboard)}
             >
               {menuItem.label}
             </ContextMenu.Item>

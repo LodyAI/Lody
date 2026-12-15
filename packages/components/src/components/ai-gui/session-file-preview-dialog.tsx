@@ -28,7 +28,7 @@ import {
   themeRadius,
   themeSpace,
 } from '../../style/theme-scale.stylex';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 
 const isMarkdownFile = (fileName: string): boolean => {
   const ext = fileName.toLowerCase().split('.').pop() ?? '';
@@ -75,6 +75,7 @@ export function SessionFilePreviewPanel({
   variant = 'dialog',
   className,
 }: SessionFilePreviewPanelProps) {
+  const { copyTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const video = isVideoSessionFile(file);
   const html = !video && isHtmlSessionFile(file);

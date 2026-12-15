@@ -4701,7 +4701,13 @@ const SessionDetail = ({
             })
           : resolveDirectMarkdownFileOpenTarget(filePath);
       if (!target) {
-        void writeTextToClipboard(filePath).then((copied) => {
+        const ownerWindow =
+          destination.kind === 'detached'
+            ? detachedPanels.detachedWindows.find(
+                (entry) => entry.tabId === destination.windowTabId
+              )?.popup
+            : undefined;
+        void writeTextToClipboard(filePath, ownerWindow).then((copied) => {
           if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
           if (copied) toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
           else toast.error(t('sessions.fileViewer.pathCopyFailed', 'Failed to copy file path'));

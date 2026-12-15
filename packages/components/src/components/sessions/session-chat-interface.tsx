@@ -1040,7 +1040,7 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
 import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 
 type ActionId = 'copy-path';
 
@@ -1634,6 +1634,7 @@ export function SessionHeaderMenu({
   pullRequest?: SessionInfoPullRequest;
   t: SessionSharingTranslator;
 }) {
+  const { copyTextToClipboard } = useWindowClipboard();
   const rpcReason = useMachineRpcFeatureReason(session.machineId);
   const onFork = rpcReason ? undefined : requestedFork;
   const exportReason = useWorkspaceFeatureReason('export');
@@ -1806,7 +1807,7 @@ export function SessionHeaderMenu({
         .then(() => toast.success(successMessage))
         .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
     },
-    [t]
+    [copyTextToClipboard, t]
   );
 
   return (
@@ -2824,6 +2825,7 @@ export const SessionChatInterface = memo(
     },
     ref
   ) {
+    const { copyTextToClipboard } = useWindowClipboard();
     /* Mount/unmount into the crash-report render trace. The 0.89.x #185 crash
        ends in this component's mount layout effects — a LAYOUT effect (passive
        ones may never flush inside the crashing cascade) is what proves whether
@@ -3418,8 +3420,7 @@ export const SessionChatInterface = memo(
     const canOpenTargetInApp = useCallback(
       (target: PrLinkTarget) =>
         Boolean(
-          onOpenPrTab &&
-            canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+          onOpenPrTab && canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
         ),
       [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
     );
@@ -5077,6 +5078,7 @@ export const SessionChatInterface = memo(
         }
       },
       [
+        copyTextToClipboard,
         captureSessionEvent,
         conversationCopyParticipants,
         conversationCopySource,
@@ -6667,12 +6669,7 @@ export const SessionChatInterface = memo(
           }
         } catch (error) {
           if (!latestPrIsGitLab && isGitHubOperationTokenConnectionLostError(error)) return;
-          notifyPrMergeError(
-            latestPrIsGitLab ? 'gitlab' : 'github',
-            targetPrNumber,
-            error,
-            t
-          );
+          notifyPrMergeError(latestPrIsGitLab ? 'gitlab' : 'github', targetPrNumber, error, t);
         }
       },
       [
@@ -8173,7 +8170,7 @@ export const SessionChatInterface = memo(
         });
         toast.error(t('sessions.pathCopyFailed', 'Failed to copy path'));
       }
-    }, [captureSessionEvent, openInIdePathSource, resolveOpenInIdePath, t]);
+    }, [copyTextToClipboard, captureSessionEvent, openInIdePathSource, resolveOpenInIdePath, t]);
 
     const handleOpenPathLauncherSettings = useCallback(() => {
       captureSessionEvent('session/open_in_ide_manage_clicked');
@@ -8196,7 +8193,7 @@ export const SessionChatInterface = memo(
           toast.error(t('sessions.shareFailed', 'Unable to share link'));
         }
       },
-      [captureSessionEvent, t, session.id, workspaceId, workspaceSlug]
+      [copyTextToClipboard, captureSessionEvent, t, session.id, workspaceId, workspaceSlug]
     );
 
     const headerGitHubActions = headerActionsSlot !== undefined ? headerActionsSlot : prBadge;
@@ -8538,10 +8535,7 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider
-        onOpenPrTab={markdownPrLinkHandler}
-        canOpenPrTab={canOpenTargetInApp}
-      >
+      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (

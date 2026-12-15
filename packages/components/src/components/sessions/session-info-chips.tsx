@@ -49,7 +49,7 @@ import {
 import { cn } from '@lody/views/lib/cn';
 import { Badge } from '@lody/ui/badge';
 import { Button } from '@lody/ui/button';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { getGoalStatusPresentation } from '@/lib/session-goal-status';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import { INFO_BAR_PROSE_CLASS, INFO_BAR_TEXT_CLASS } from './info-bar-type';
@@ -996,6 +996,7 @@ function LocationControl({
   path?: string | null;
   className?: string;
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const trimmedPath = path?.trim() || '';
   const canCopy = trimmedPath.length > 0;
@@ -1019,7 +1020,7 @@ function LocationControl({
     void writeTextToClipboard(trimmedPath).then((ok) => {
       if (ok) toast.success(copiedMessage);
     });
-  }, [trimmedPath, copiedMessage]);
+  }, [writeTextToClipboard, trimmedPath, copiedMessage]);
 
   const Icon = isGitHub ? Github : isFolder ? Folder : WorktreeIcon;
   const glyphProps = stylex.props(styles.locationGlyph);
@@ -1102,6 +1103,7 @@ export function ContextChip({
    *  runs only list the checks; they never change this summary. */
   prCiState?: SessionPullRequestCiState | null;
 } & InfoBarItemMode) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const hasDiff = hasWorkspaceChanges(diffStat);
   const hasPrLinks = Boolean(prLinks && prLinks.items.length > 0);

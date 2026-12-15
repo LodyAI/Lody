@@ -1,3 +1,4 @@
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import * as stylex from '@stylexjs/stylex';
 import { MoreHorizontal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -46,6 +47,7 @@ export function SessionFileActionsMenu({
   readonly items: readonly SessionFileMenuItem[];
   readonly className?: string;
 }) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   if (!filePath || items.length === 0) return null;
   const visibleItems = items.filter((item) => item.isAvailable?.(filePath) ?? true);
@@ -81,7 +83,11 @@ export function SessionFileActionsMenu({
         {visibleItems.map((item) => {
           const ItemIcon = item.icon;
           return (
-            <Menu.Item key={item.id} icon={ItemIcon} onClick={() => item.run(filePath)}>
+            <Menu.Item
+              key={item.id}
+              icon={ItemIcon}
+              onClick={() => item.run(filePath, writeTextToClipboard)}
+            >
               {item.label}
             </Menu.Item>
           );

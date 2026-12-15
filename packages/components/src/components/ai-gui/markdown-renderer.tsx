@@ -53,7 +53,7 @@ import {
 import { useTranslation } from 'react-i18next';
 import { DEFAULT_CONVERSATION_FONT_SIZE, inlineMathEnabledAtom } from '@/atoms/settings';
 import { MonochromeFileIcon } from '@/components/icons/file-icons';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { toast } from '@/lib/toast';
 import { AgentFileLinkIndexContext, useAgentFileLinkMatch } from './agent-file-link-context';
 import { isAbsoluteFilePath } from '@/lib/session-local-file-path';
@@ -1395,6 +1395,7 @@ const AgentFileLink = ({
     copyPath?: string
   ) => readonly MarkdownAgentFileLinkMenuItem[];
 }) => {
+  const { writeTextToClipboard } = useWindowClipboard();
   const [didCopy, setDidCopy] = useState(false);
   useEffect(() => {
     if (!didCopy) return undefined;
@@ -1417,7 +1418,7 @@ const AgentFileLink = ({
 
     setDidCopy(true);
     toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
-  }, [copyPath, href, onFilePathClick, t]);
+  }, [writeTextToClipboard, copyPath, href, onFilePathClick, t]);
 
   const link = fileCard ? (
     <SessionFileCardLayout
@@ -1979,10 +1980,7 @@ function SizedMarkdownImage(
   }, [key]);
 
   const fileName = useMemo(() => resolveImageFileNameFromSrc(key), [key]);
-  const viewerImages = useMemo(
-    () => (key ? [{ key, src: key, fileName }] : []),
-    [key, fileName]
-  );
+  const viewerImages = useMemo(() => (key ? [{ key, src: key, fileName }] : []), [key, fileName]);
   const handleCloseViewer = useCallback(() => setViewerOpen(false), []);
   const handleContextMenu = useImageExportContextMenu({
     src: key,

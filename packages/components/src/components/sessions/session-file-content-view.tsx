@@ -31,7 +31,7 @@ import {
 } from '@lody/shared';
 import { useAtomValue, useSetAtom } from 'jotai';
 import { getIpcServices } from '@/lib/electron-ipc-client';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { useActiveVSCodeTheme, useResolvedTheme } from '../../theme-provider';
 import {
   conversationFontSizeAtom,
@@ -594,6 +594,7 @@ function SessionFileContentViewImpl({
   onAddSelectionToChat,
   onToggleVisualAnnotationInChat,
 }: SessionFileContentViewProps) {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const postHog = usePostHog();
   const tRef = useLatestRef(t);
@@ -1404,7 +1405,7 @@ function SessionFileContentViewImpl({
         tRef.current('sessions.fileViewer.markdownCopyFailed', 'Failed to copy Markdown')
       );
     }
-  }, [data, normalizedPath, tRef]);
+  }, [writeTextToClipboard, data, normalizedPath, tRef]);
   const lastCopyMarkdownRequestSeqRef = useRef(copyMarkdownRequestSeq ?? 0);
   useEffect(() => {
     if (
