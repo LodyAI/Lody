@@ -5740,7 +5740,6 @@ const ChatFailedNoticeView = ({
   const rawMessage = meta?.message?.trim() ? meta.message : undefined;
   const isProviderOverloaded = meta?.reason === 'acp_provider_overloaded';
   const isQuotaExhausted = meta?.reason === 'acp_quota_exhausted';
-  const isBillingExhausted = meta?.reason === 'acp_billing_exhausted';
   const isCapacityFailure = isProviderOverloaded || isQuotaExhausted;
   // Mount the quota leaf only for a message that can carry the shortcut. The
   // leaf still proves the terminal failure and exhausted 5h reset from history
