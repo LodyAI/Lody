@@ -166,6 +166,7 @@ export async function startFakeE2eeCloud(options: {
   enableStreamsWebSocket?: boolean;
   now?: () => number;
   resolveGatewayBaseUrl?: (req: IncomingMessage) => string | undefined;
+  onWorkspaceCreated?: (workspace: { name: string; slug: string; genesisHash: string }) => void;
   extraConvex?: (path: string, args: unknown, req?: IncomingMessage) => unknown | Promise<unknown>;
   githubRepositories?: Array<{
     id: number;
@@ -629,8 +630,16 @@ export async function startFakeE2eeCloud(options: {
           if (state.status === 'cancelled')
             return json(409, { code: 'e2ee_pairing_conflict_create_new_command' });
           if (state.status === 'pending')
-            session.state = { ...state, status: 'claimed', material: input.material };
-          else if (JSON.stringify(state.material) !== JSON.stringify(input.material))
+            session.state = {
+              ...state,
+              status: 'claimed',
+              material: input.material,
+              ...(input.claimMac !== undefined ? { claimMac: input.claimMac } : {}),
+            };
+          else if (
+            JSON.stringify(state.material) !== JSON.stringify(input.material) ||
+            state.claimMac !== input.claimMac
+          )
             return json(409, { code: 'e2ee_conflict' });
           return json(200, session.state);
         }
@@ -758,6 +767,7 @@ export async function startFakeE2eeCloud(options: {
               records.push(original);
               credentialHashes.set(input.deviceCredentialHash, hex(body.signer.toBytes()));
               creation = { request: input, mailbox, genesisHash };
+              options.onWorkspaceCreated?.({ name: input.name, slug: input.slug, genesisHash });
               return { ...describe(), name: input.name, slug: input.slug };
             });
             creating = create;

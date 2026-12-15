@@ -977,3 +977,79 @@ for (const mode of ['direct', 'portless', 'flags'] as const) {
     }
   );
 }
+
+test('client creation publishes the verified workspace to both mobile directories', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-mobile-create-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const server = await startMobileSelfhostServer({
+    port: 0,
+    certDir,
+    startDaemon: false,
+    seedE2ee: false,
+  });
+  t.after(() => server.close());
+  const dispatcher = new Agent({ connect: { ca: readFileSync(server.caCertPath!, 'utf8') } });
+  t.after(() => dispatcher.close());
+  const call = async (path: string, body?: unknown, bearer?: string) => {
+    const response = await undiciFetch(server.httpsOrigin + path, {
+      dispatcher,
+      headers: {
+        'content-type': 'application/json',
+        ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+    assert.equal(response.status, 200, path);
+    return response.json();
+  };
+  const { email, password, userId } = server.readyInfo.testAccount;
+  const login = (await call('/api/auth/sign-in/email', { email, password })) as { token: string };
+  const jwt = (await call('/api/auth/convex/token', undefined, login.token)) as { token: string };
+  const list = async () =>
+    (await call('/api/auth/organization/list', undefined, login.token)) as Array<{
+      id: string;
+      name: string;
+      contentMode: string;
+      genesisHash?: string;
+    }>;
+  const members = async () =>
+    (await call('/api/query', { path: 'e2eeMembers:workspaces', args: [{}] }, jwt.token)) as {
+      value: Array<{ id: string; name: string; genesisHash: string }>;
+    };
+  assert.deepEqual((await members()).value, []);
+  assert.equal(
+    (await list()).some((org) => org.contentMode === 'e2ee'),
+    false
+  );
+  const vector = JSON.parse(
+    readFileSync(join(REPO_ROOT, 'packages/e2ee-core/test/ledger-v2-vector.json'), 'utf8')
+  );
+  const create = (genesisRecordHex: string) =>
+    call(
+      '/api/action',
+      {
+        path: 'e2eeWorkspaces:create',
+        args: [
+          {
+            name: 'Mobile creation',
+            slug: 'mobile-creation',
+            accountId: userId,
+            requestId: 'mobile-create',
+            developerMode: true,
+            genesisRecordHex,
+            deviceCredentialHash: sha256Hex(Buffer.alloc(32)),
+          },
+        ],
+      },
+      jwt.token
+    );
+  const result = await create(vector.records[0]);
+  assert.deepEqual(await create(vector.records[0]), result);
+  const { e2eeWorkspaceId } = server.readyInfo;
+  for (const rows of [await list(), (await members()).value]) {
+    const encrypted = rows.filter((org) => org.id === e2eeWorkspaceId);
+    assert.equal(encrypted.length, 1);
+    assert.equal(encrypted[0]!.name, 'Mobile creation');
+    assert.equal(encrypted[0]!.genesisHash, vector.recordHashes[0]);
+  }
+});

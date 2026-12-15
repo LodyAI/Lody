@@ -419,7 +419,7 @@ fn parse_cli_args_with_offer_env(
             };
             let has_offer = args
                 .iter()
-                .any(|arg| arg == "--offer" || arg.starts_with("--offer="));
+                .any(|arg| matches!(arg.split('=').next(), Some("--offer" | "--e2ee-offer")));
             if is_pair
                 && !has_offer
                 && err.kind() == clap::error::ErrorKind::MissingRequiredArgument
