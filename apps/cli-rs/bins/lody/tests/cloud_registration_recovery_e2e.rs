@@ -59,6 +59,8 @@ struct E2eFakeCloud {
     upsert_error_workspaces: parking_lot::Mutex<BTreeSet<String>>,
     registered: parking_lot::Mutex<BTreeSet<(String, String)>>,
     presence_posts: parking_lot::Mutex<Vec<String>>,
+    ds_gets: parking_lot::Mutex<Vec<String>>,
+    validate_delay_ms: AtomicU64,
 }
 
 async fn e2e_query(State(st): State<Arc<E2eFakeCloud>>, Json(body): Json<Value>) -> Response {
@@ -71,6 +73,10 @@ async fn e2e_query(State(st): State<Arc<E2eFakeCloud>>, Json(body): Json<Value>)
         .unwrap_or("");
 
     if path == "deviceAuth:validateCliToken" {
+        let delay_ms = st.validate_delay_ms.load(Ordering::SeqCst);
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
         if st.valid_tokens.lock().contains(tok) {
             let uid = st.user_id.lock().clone();
             return Json(json!({
@@ -235,7 +241,11 @@ async fn e2e_streams_token(
     .into_response()
 }
 
-async fn e2e_ds_get(AxumPath(_tail): AxumPath<String>) -> Response {
+async fn e2e_ds_get(
+    State(st): State<Arc<E2eFakeCloud>>,
+    AxumPath(tail): AxumPath<String>,
+) -> Response {
+    st.ds_gets.lock().push(tail);
     (
         StatusCode::OK,
         [("stream-next-offset", "0"), ("stream-up-to-date", "true")],
@@ -258,13 +268,15 @@ async fn e2e_ds_post(
     (StatusCode::NO_CONTENT, Vec::<u8>::new()).into_response()
 }
 
-fn lody_cmd(
+fn lody_cmd_with_stdin(
     home: &Path,
     data_dir: &Path,
     locks_dir: &Path,
     base_url: &str,
     args: &[&str],
+    stdin_payload: Option<&str>,
 ) -> std::process::Output {
+    use std::io::Write as _;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_lody"));
     cmd.env_clear()
         .env("HOME", home)
@@ -278,8 +290,57 @@ fn lody_cmd(
         .env("LODY_AUTH_SITE_URL", base_url)
         .env("LODY_SERVER_URL", base_url)
         .env("LODY_MCP_HTTP_DISABLED", "1")
+        .env("LODY_LOG_LEVEL", "debug")
         .args(args);
-    cmd.output().expect("execute lody binary")
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn lody binary");
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_payload.unwrap_or("").as_bytes())
+                .expect("write credential to stdin");
+        }
+        child.wait_with_output().expect("wait for lody binary")
+    } else {
+        cmd.output().expect("execute lody binary")
+    }
+}
+
+fn lody_cmd(
+    home: &Path,
+    data_dir: &Path,
+    locks_dir: &Path,
+    base_url: &str,
+    args: &[&str],
+) -> std::process::Output {
+    lody_cmd_with_stdin(home, data_dir, locks_dir, base_url, args, None)
+}
+
+fn assert_secrets_absent_in_logs_and_text(data_dir: &Path, texts: &[&str], secrets: &[&str]) {
+    for secret in secrets {
+        for text in texts {
+            assert!(
+                !text.contains(secret),
+                "command/diagnostic output leaked secret"
+            );
+        }
+        let log_dir = data_dir.join("logs");
+        if let Ok(entries) = std::fs::read_dir(&log_dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_file()
+                    && let Ok(content) = std::fs::read_to_string(entry.path())
+                {
+                    assert!(
+                        !content.contains(secret),
+                        "log file {} leaked secret",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -322,20 +383,20 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
     let data_dir = TempDirGuard::new("data");
     let locks_dir = TempDirGuard::new("locks");
 
-    // 1. Standalone machine pairing login (`lody login --auth lody_pair_... --machine-name ... --json`).
-    let login_out = lody_cmd(
+    // 1. Standalone machine pairing login reading credential safely from stdin (`--auth-stdin`).
+    let login_out = lody_cmd_with_stdin(
         &home.path,
         &data_dir.path,
         &locks_dir.path,
         &base_url,
         &[
             "login",
-            "--auth",
-            "lody_pair_initial_e2e",
+            "--auth-stdin",
             "--machine-name",
             "IsolatedBox",
             "--json",
         ],
+        Some("lody_pair_initial_e2e\n"),
     );
     assert!(
         login_out.status.success(),
@@ -369,6 +430,7 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
         .env("LODY_AUTH_SITE_URL", &base_url)
         .env("LODY_SERVER_URL", &base_url)
         .env("LODY_MCP_HTTP_DISABLED", "1")
+        .env("LODY_LOG_LEVEL", "debug")
         .args(["daemon", "run"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -431,6 +493,10 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
     let pres_posts = st.presence_posts.lock().clone();
     assert!(pres_posts.iter().any(|p| p.contains("ws_ok")));
     assert!(!pres_posts.iter().any(|p| p.contains("ws_broken")));
+    assert!(
+        st.ds_gets.lock().iter().any(|p| p.contains("ws_broken")),
+        "degraded ws_broken must continue streams sync even when unregistered"
+    );
 
     // `doctor --daemon --json` must also clearly surface machine_not_registered vs online sibling.
     let doc_out = lody_cmd(
@@ -453,10 +519,10 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
         doc_json["workspaces"]
     );
 
-    // 3. Recover backend registration and re-authorize live via `lody login --auth ... --json`,
+    // 3. Recover backend registration and re-authorize live via `lody login --auth - --json` (stdin),
     //    preserving the exact same machineId and triggering immediate recovery.
     st.upsert_error_workspaces.lock().remove("ws_broken");
-    let relogin = lody_cmd(
+    let relogin = lody_cmd_with_stdin(
         &home.path,
         &data_dir.path,
         &locks_dir.path,
@@ -464,11 +530,12 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
         &[
             "login",
             "--auth",
-            "lody_api_key_e2e_rotated",
+            "-",
             "--machine-name",
             "IsolatedBox",
             "--json",
         ],
+        Some("lody_api_key_e2e_rotated\n"),
     );
     assert!(relogin.status.success());
     let relogin_json: Value = serde_json::from_slice(&relogin.stdout).expect("relogin json");
@@ -499,6 +566,11 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
                                 .iter()
                                 .all(|w| w["state"] == "registered" && w["online"] == true)
                     })
+                && st
+                    .presence_posts
+                    .lock()
+                    .iter()
+                    .any(|p| p.contains("ws_broken"))
             {
                 break;
             }
@@ -529,25 +601,38 @@ async fn cli_pair_failure_diagnosis_sibling_isolation_and_live_recovery_e2e() {
     );
     assert!(stop_out.status.success());
 
+    let login_stdout = String::from_utf8_lossy(&login_out.stdout);
+    let login_stderr = String::from_utf8_lossy(&login_out.stderr);
+    let relogin_stdout = String::from_utf8_lossy(&relogin.stdout);
+    let relogin_stderr = String::from_utf8_lossy(&relogin.stderr);
     let doc_text = String::from_utf8_lossy(&doc_out.stdout);
     let status_text = degraded_status.to_string();
-    for secret in [
-        "lody_pair_initial_e2e",
-        "lody_api_key_e2e_1",
-        "lody_api_key_e2e_rotated",
-    ] {
-        assert!(!doc_text.contains(secret), "doctor output leaked secret");
-        assert!(!status_text.contains(secret), "status output leaked secret");
-    }
+    assert_secrets_absent_in_logs_and_text(
+        &data_dir.path,
+        &[
+            &login_stdout,
+            &login_stderr,
+            &relogin_stdout,
+            &relogin_stderr,
+            &doc_text,
+            &status_text,
+        ],
+        &[
+            "lody_pair_initial_e2e",
+            "lody_api_key_e2e_1",
+            "lody_api_key_e2e_rotated",
+        ],
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daemon_start_preflight_distinguishes_unreachable_backend_from_rejected_auth() {
+async fn daemon_start_preflight_allows_unreachable_or_slow_timeout_cold_start_and_rejects_invalid_auth()
+ {
     let home = TempDirGuard::new("home");
     let data_dir = TempDirGuard::new("data");
     let locks_dir = TempDirGuard::new("locks");
 
-    // Create a reachable server just for initial login, then shut it down to test network outage.
+    // Create a reachable server for stdin login, then test closed port, slow timeout (>3s), and rejection.
     let st = Arc::new(E2eFakeCloud::default());
     *st.user_id.lock() = "u_preflight".to_string();
     st.valid_tokens.lock().insert("lody_api_pre_1".to_string());
@@ -556,6 +641,8 @@ async fn daemon_start_preflight_distinguishes_unreachable_backend_from_rejected_
     let app = Router::new()
         .route("/api/query", post(e2e_query))
         .route("/api/mutation", post(e2e_mutation))
+        .route("/api/loro-streams/token", post(e2e_streams_token))
+        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
         .with_state(Arc::clone(&st));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -568,61 +655,135 @@ async fn daemon_start_preflight_distinguishes_unreachable_backend_from_rejected_
     });
     let base_url = format!("http://{addr}");
 
-    let login_out = lody_cmd(
+    let login_out = lody_cmd_with_stdin(
         &home.path,
         &data_dir.path,
         &locks_dir.path,
         &base_url,
-        &["login", "--auth", "lody_api_pre_1", "--json"],
+        &["login", "--auth-stdin", "--json"],
+        Some("lody_api_pre_1\n"),
     );
     assert!(login_out.status.success());
 
-    // Stop server -> simulate genuine network/backend unreachable.
+    // 1. Closed-port unreachable backend -> preflight warns and proceeds with cold start.
     shutdown.0.send(()).expect("shutdown fake server");
     drop(srv_handle.await);
 
-    let preflight_offline = lody_cmd(
-        &home.path,
-        &data_dir.path,
-        &locks_dir.path,
-        &base_url,
-        &["daemon", "start"],
-    );
-    assert!(!preflight_offline.status.success());
-    let stderr = String::from_utf8_lossy(&preflight_offline.stderr);
+    let h1 = home.path.clone();
+    let d1 = data_dir.path.clone();
+    let l1 = locks_dir.path.clone();
+    let u1 = base_url.clone();
+    let preflight_offline =
+        tokio::task::spawn_blocking(move || lody_cmd(&h1, &d1, &l1, &u1, &["daemon", "start"]))
+            .await
+            .unwrap();
     assert!(
-        stderr.contains("Cannot reach Lody backend"),
-        "expected network unreachable error, got: {stderr}"
+        preflight_offline.status.success(),
+        "network outage must NOT block daemon cold start; stderr={}",
+        String::from_utf8_lossy(&preflight_offline.stderr)
+    );
+    let stderr_offline = String::from_utf8_lossy(&preflight_offline.stderr);
+    assert!(
+        stderr_offline.contains("Warning:") && stderr_offline.contains("Cannot reach Lody backend"),
+        "expected warning on unreachable preflight, got: {stderr_offline}"
     );
     assert!(
         data_dir.path.join("credentials.json").exists(),
         "network outage must NOT wipe existing credentials.json"
     );
+    let st_offline = lody_cmd(
+        &home.path,
+        &data_dir.path,
+        &locks_dir.path,
+        &base_url,
+        &["status", "--json"],
+    );
+    assert!(st_offline.status.success());
+    let st_offline_json: Value = serde_json::from_slice(&st_offline.stdout).unwrap();
+    assert_eq!(st_offline_json["running"], true);
+    assert!(
+        lody_cmd(
+            &home.path,
+            &data_dir.path,
+            &locks_dir.path,
+            &base_url,
+            &["daemon", "stop"],
+        )
+        .status
+        .success()
+    );
 
-    // Explicitly rejected token on live server -> clear credentials_rejected message.
+    // 2. Slow/hanging backend (10s delay > 3s preflight timeout) -> daemon start completes within
+    //    timeout, warns cleanly, and starts without blocking cold start.
+    st.validate_delay_ms.store(10_000, Ordering::SeqCst);
     let listener2 = TcpListener::bind(&addr)
         .await
         .unwrap_or(TcpListener::bind("127.0.0.1:0").await.expect("rebind"));
     let addr2 = listener2.local_addr().expect("addr2");
-    st.valid_tokens.lock().clear();
     let app2 = Router::new()
         .route("/api/query", post(e2e_query))
+        .route("/api/mutation", post(e2e_mutation))
+        .route("/api/loro-streams/token", post(e2e_streams_token))
+        .route("/ds/{*tail}", get(e2e_ds_get).post(e2e_ds_post))
         .with_state(Arc::clone(&st));
     tokio::spawn(async move {
         drop(axum::serve(listener2, app2).await);
     });
     let url2 = format!("http://{addr2}");
-    let preflight_rejected = lody_cmd(
-        &home.path,
-        &data_dir.path,
-        &locks_dir.path,
-        &url2,
-        &["daemon", "start"],
-    );
-    assert!(!preflight_rejected.status.success());
-    let stderr2 = String::from_utf8_lossy(&preflight_rejected.stderr);
+
+    let h2 = home.path.clone();
+    let d2 = data_dir.path.clone();
+    let l2 = locks_dir.path.clone();
+    let u2 = url2.clone();
+    let preflight_timeout = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::task::spawn_blocking(move || lody_cmd(&h2, &d2, &l2, &u2, &["daemon", "start"])),
+    )
+    .await
+    .expect("daemon start must bound slow preflight with 3s timeout")
+    .unwrap();
     assert!(
-        stderr2.contains("Stored cloud credentials were rejected"),
-        "expected credentials_rejected message, got: {stderr2}"
+        preflight_timeout.status.success(),
+        "slow preflight timeout must NOT block daemon cold start; stderr={}",
+        String::from_utf8_lossy(&preflight_timeout.stderr)
+    );
+    let stderr_timeout = String::from_utf8_lossy(&preflight_timeout.stderr);
+    assert!(
+        stderr_timeout.contains("Warning:") && stderr_timeout.contains("Cannot reach Lody backend"),
+        "expected timeout warning, got: {stderr_timeout}"
+    );
+    assert!(
+        lody_cmd(
+            &home.path,
+            &data_dir.path,
+            &locks_dir.path,
+            &url2,
+            &["daemon", "stop"],
+        )
+        .status
+        .success()
+    );
+
+    // 3. Explicitly rejected token on live server -> fail closed with clear error.
+    st.validate_delay_ms.store(0, Ordering::SeqCst);
+    st.valid_tokens.lock().clear();
+    let h3 = home.path.clone();
+    let d3 = data_dir.path.clone();
+    let l3 = locks_dir.path.clone();
+    let u3 = url2.clone();
+    let preflight_rejected =
+        tokio::task::spawn_blocking(move || lody_cmd(&h3, &d3, &l3, &u3, &["daemon", "start"]))
+            .await
+            .unwrap();
+    assert!(!preflight_rejected.status.success());
+    let stderr_rej = String::from_utf8_lossy(&preflight_rejected.stderr);
+    assert!(
+        stderr_rej.contains("Stored cloud credentials were rejected"),
+        "expected credentials_rejected message, got: {stderr_rej}"
+    );
+    assert_secrets_absent_in_logs_and_text(
+        &data_dir.path,
+        &[&stderr_offline, &stderr_timeout, &stderr_rej],
+        &["lody_api_pre_1"],
     );
 }

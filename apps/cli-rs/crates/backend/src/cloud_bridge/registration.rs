@@ -1,10 +1,13 @@
-use super::CloudCoordinator;
+use super::{CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId};
+use crate::cloud_link::{StreamBackoff, WorkspaceStreamMode, WorkspaceTokenRefresher};
 use lody_ports::{
-    ErrorCode, PortError, PortErrorKind, RemoteCloudDiagnostics, RemoteRegistrationState,
-    RemoteWorkspaceDiagnostic,
+    ErrorCode, LocalMachineRegistration, MachineAccessDecision, PortError, PortErrorKind,
+    RemoteCloudDiagnostics, RemoteRegistrationState, RemoteWorkspaceDiagnostic,
 };
+use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
@@ -29,6 +32,10 @@ pub(super) struct CatalogFailureRecord {
 pub(super) struct CloudRegistrationTracker {
     catalog_failure: Mutex<Option<CatalogFailureRecord>>,
     workspaces: Mutex<BTreeMap<String, WorkspaceRegistrationRecord>>,
+    activated_links: Mutex<BTreeMap<String, u64>>,
+    spawned_links: Mutex<BTreeSet<u64>>,
+    deferred_remote_names: Mutex<BTreeMap<String, Option<String>>>,
+    retry_inflight: Mutex<BTreeSet<(String, u64)>>,
 }
 
 pub(super) fn sanitize_error_text(raw: &str, token: &str) -> String {
@@ -183,6 +190,63 @@ impl CloudRegistrationTracker {
 
     pub(super) fn remove_workspace(&self, workspace_id: &str) {
         self.workspaces.lock().remove(workspace_id);
+        self.on_workspace_removed(workspace_id);
+    }
+
+    pub(super) fn on_workspace_removed(&self, workspace_id: &str) {
+        if let Some(link_id) = self.activated_links.lock().remove(workspace_id) {
+            self.spawned_links.lock().remove(&link_id);
+        }
+        self.deferred_remote_names.lock().remove(workspace_id);
+        self.retry_inflight
+            .lock()
+            .retain(|(ws, _)| ws != workspace_id);
+    }
+
+    pub(super) fn reserve_spawned_tasks(&self, link_id: u64) -> bool {
+        self.spawned_links.lock().insert(link_id)
+    }
+
+    pub(super) fn is_workspace_registered(&self, workspace_id: &str) -> bool {
+        self.workspaces
+            .lock()
+            .get(workspace_id)
+            .is_some_and(|r| r.state == RemoteRegistrationState::Registered)
+    }
+
+    pub(super) fn set_deferred_remote_name(&self, workspace_id: &str, name: Option<String>) {
+        self.deferred_remote_names
+            .lock()
+            .insert(workspace_id.to_string(), name);
+    }
+
+    pub(super) fn mark_link_activated(&self, workspace_id: &str, link_id: u64) -> bool {
+        let mut guard = self.activated_links.lock();
+        if guard.get(workspace_id) == Some(&link_id) {
+            return false;
+        }
+        guard.insert(workspace_id.to_string(), link_id);
+        true
+    }
+
+    pub(super) fn clear_activated_link(&self, workspace_id: &str) {
+        self.activated_links.lock().remove(workspace_id);
+    }
+
+    pub(super) fn is_link_activated(&self, workspace_id: &str, link_id: u64) -> bool {
+        self.activated_links.lock().get(workspace_id) == Some(&link_id)
+    }
+
+    pub(super) fn reserve_retry_task(&self, workspace_id: &str, link_id: u64) -> bool {
+        self.retry_inflight
+            .lock()
+            .insert((workspace_id.to_string(), link_id))
+    }
+
+    pub(super) fn release_retry_task(&self, workspace_id: &str, link_id: u64) {
+        self.retry_inflight
+            .lock()
+            .remove(&(workspace_id.to_string(), link_id));
     }
 
     pub(super) fn snapshot(&self, coord: &CloudCoordinator) -> RemoteCloudDiagnostics {
@@ -313,7 +377,316 @@ impl CloudRegistrationTracker {
     }
 }
 
+pub(super) enum InitialRegistrationVerdict {
+    Registered,
+    AssumedRegisteredByCanUse,
+    DegradedUnregistered,
+}
+
+fn is_auth_error(err: &PortError) -> bool {
+    err.kind == PortErrorKind::Forbidden
+        || err.kind == PortErrorKind::Unauthorized
+        || err.disposition.is_auth_revoked()
+}
+
 impl CloudCoordinator {
+    pub(super) async fn attempt_initial_machine_registration(
+        &self,
+        workspace_id: &str,
+    ) -> Result<InitialRegistrationVerdict, PortError> {
+        let is_plaintext =
+            self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext;
+        match self
+            .upsert_machine_registration_with_reload(workspace_id)
+            .await
+        {
+            Ok(()) => Ok(InitialRegistrationVerdict::Registered),
+            Err(err) if is_auth_error(&err) => {
+                self.record_registration_failure(workspace_id, &err, true);
+                Err(err)
+            }
+            Err(err) if is_plaintext => {
+                match self.probe_local_machine_can_use(workspace_id).await {
+                    Ok(MachineAccessDecision::Allowed) => {
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = workspace_id,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "upsertMachineRegistration failed temporarily, but canUse still allows machine; keeping workspace online with background refresh"
+                        );
+                        Ok(InitialRegistrationVerdict::AssumedRegisteredByCanUse)
+                    }
+                    Err(probe_err) if is_auth_error(&probe_err) => {
+                        self.record_registration_failure(workspace_id, &probe_err, true);
+                        Err(probe_err)
+                    }
+                    _ => {
+                        self.record_registration_failure(workspace_id, &err, true);
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = workspace_id,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "machine registration failed; keeping independent stream sync degraded without online presence until retry succeeds"
+                        );
+                        Ok(InitialRegistrationVerdict::DegradedUnregistered)
+                    }
+                }
+            }
+            Err(err) => {
+                Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
+                Ok(InitialRegistrationVerdict::Registered)
+            }
+        }
+    }
+
+    pub(super) async fn activate_registered_dispatch(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        link: &Arc<WorkspaceCloudLink>,
+    ) {
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return;
+        }
+        if !self
+            .registration
+            .mark_link_activated(workspace_id, link.link_id)
+        {
+            self.record_registration_success(workspace_id);
+            return;
+        }
+
+        let preserved_remote_name = self
+            .registration
+            .deferred_remote_names
+            .lock()
+            .get(workspace_id)
+            .cloned()
+            .flatten();
+        let reg = LocalMachineRegistration {
+            machine_id: self.ctx.machine_id.clone(),
+            machine_name: preserved_remote_name
+                .unwrap_or_else(|| self.ctx.default_machine_name.clone()),
+            owner_user_id: self.cloud_user_id.lock().clone(),
+            cli_version: self.ctx.cli_version.clone(),
+            os: self.ctx.os.clone(),
+        };
+        let reg_name = reg.machine_name.clone();
+        let sync_port = Arc::clone(&self.ctx.sync_port);
+        let ws_owned = WorkspaceId(workspace_id.to_string());
+        if let Some(res) =
+            tokio::task::spawn_blocking(move || sync_port.register_local_machine(&ws_owned, &reg))
+                .await
+                .warn_on_err("cloud_bridge.register_local_machine_join")
+            && res
+                .warn_on_err("cloud_bridge.register_local_machine")
+                .is_some()
+        {
+            emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                workspace_id: workspace_id.to_string(),
+                machine_id: self.ctx.machine_id.clone(),
+                machine_name: reg_name,
+            });
+        }
+
+        let meta_url = link
+            .auth
+            .current()
+            .map(|snap| self.meta_url_for_workspace(&snap.gateway_base_url, workspace_id))
+            .unwrap_or_default();
+        let meta_entry =
+            self.register_room_entry(workspace_id, DataPlaneRoom::Meta, meta_url, true, false);
+        meta_entry.dirty.store(true, Ordering::SeqCst);
+        let meta_push_res = {
+            let _guard = meta_entry.lock.lock().await;
+            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, link)
+                .await
+        };
+        if let Err(err) = meta_push_res {
+            self.maybe_schedule_room_push_retry(
+                workspace_id,
+                &DataPlaneRoom::Meta,
+                &meta_entry,
+                link,
+                &err,
+            );
+        }
+        self.ctx
+            .local_push_sink
+            .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
+
+        let should_spawn = self.registration.reserve_spawned_tasks(link.link_id);
+        if should_spawn {
+            let refresher: Arc<dyn WorkspaceTokenRefresher> =
+                Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
+            self.monitor
+                .spawn_workspace_sse(Arc::clone(link), refresher);
+        }
+        if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
+            self.post_machine_presence_internal(link).await;
+            self.record_registration_success(workspace_id);
+            if should_spawn {
+                self.spawn_presence_tasks(Arc::clone(link));
+                self.spawn_agent_rpc(Arc::clone(link));
+            }
+        } else {
+            self.record_registration_success(workspace_id);
+        }
+    }
+
+    pub(super) fn spawn_machine_registration_retry(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        link: Arc<WorkspaceCloudLink>,
+        soft_refresh_initially: bool,
+    ) {
+        if self.workspace_stream_mode(workspace_id) != WorkspaceStreamMode::Plaintext {
+            return;
+        }
+        let link_id = link.link_id;
+        if !self.registration.reserve_retry_task(workspace_id, link_id) {
+            return;
+        }
+        let coord = Arc::clone(self);
+        let ws_owned = workspace_id.to_string();
+        let link_task = Arc::clone(&link);
+        link.spawn(async move {
+            struct RetryGuard(Arc<CloudCoordinator>, String, u64);
+            impl Drop for RetryGuard {
+                fn drop(&mut self) {
+                    self.0.registration.release_retry_task(&self.1, self.2);
+                }
+            }
+            let _guard = RetryGuard(Arc::clone(&coord), ws_owned.clone(), link_id);
+            let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                0x5245_4752_4554_5259,
+                &[&coord.ctx.machine_id, &ws_owned],
+            ));
+            let mut reg_rx = coord.registration_wakeup_tx.subscribe();
+            let first_delay = if soft_refresh_initially {
+                std::time::Duration::from_millis(250)
+            } else {
+                let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                backoff.on_connection_closed(None, now_mono, None)
+            };
+            if !first_delay.is_zero() {
+                tokio::select! {
+                    _ = coord.root_cancel.cancelled() => return,
+                    _ = link_task.cancel.cancelled() => return,
+                    _ = tokio::time::sleep(first_delay) => {}
+                    changed = reg_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            loop {
+                if coord.root_cancel.is_cancelled()
+                    || link_task.cancel.is_cancelled()
+                    || link_task.auth.is_revoked()
+                {
+                    return;
+                }
+                match coord
+                    .upsert_machine_registration_with_reload(&ws_owned)
+                    .await
+                {
+                    Ok(()) => {
+                        if !coord.registration.is_link_activated(&ws_owned, link_id) {
+                            coord
+                                .activate_registered_dispatch(&ws_owned, &link_task)
+                                .await;
+                        } else {
+                            coord.record_registration_success(&ws_owned);
+                        }
+                        return;
+                    }
+                    Err(err) if is_auth_error(&err) => {
+                        coord.handle_registration_auth_revocation(&ws_owned, &link_task, &err);
+                        return;
+                    }
+                    Err(err) => {
+                        match coord.probe_local_machine_can_use(&ws_owned).await {
+                            Ok(MachineAccessDecision::Allowed) => {
+                                if !coord.registration.is_link_activated(&ws_owned, link_id) {
+                                    coord
+                                        .activate_registered_dispatch(&ws_owned, &link_task)
+                                        .await;
+                                } else {
+                                    coord.record_registration_success(&ws_owned);
+                                }
+                            }
+                            Err(probe_err) if is_auth_error(&probe_err) => {
+                                coord.handle_registration_auth_revocation(
+                                    &ws_owned, &link_task, &probe_err,
+                                );
+                                return;
+                            }
+                            Ok(MachineAccessDecision::Denied { .. }) => {
+                                // Backend definitively reports unregistered; do not claim online.
+                                coord.registration.clear_activated_link(&ws_owned);
+                                coord.record_registration_failure(&ws_owned, &err, true);
+                            }
+                            Err(_) => {
+                                if !coord.registration.is_link_activated(&ws_owned, link_id) {
+                                    coord.record_registration_failure(&ws_owned, &err, true);
+                                }
+                            }
+                        }
+                        let retry_after = match err.disposition {
+                            lody_ports::ErrorDisposition::Retryable { retry_after_ms } => {
+                                retry_after_ms
+                            }
+                            _ => err.retry_after_ms(),
+                        };
+                        let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
+                        let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                        if !delay.is_zero() {
+                            tokio::select! {
+                                _ = coord.root_cancel.cancelled() => return,
+                                _ = link_task.cancel.cancelled() => return,
+                                _ = tokio::time::sleep(delay) => {}
+                                changed = reg_rx.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                        0x5245_4752_4554_5259,
+                                        &[&coord.ctx.machine_id, &ws_owned],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_registration_auth_revocation(
+        &self,
+        workspace_id: &str,
+        link: &Arc<WorkspaceCloudLink>,
+        err: &PortError,
+    ) {
+        self.record_registration_failure(workspace_id, err, true);
+        if err.disposition.is_auth_revoked() || err.kind == PortErrorKind::Unauthorized {
+            link.auth.revoke("machine registration credentials revoked");
+        }
+        self.remove_workspace(workspace_id);
+        self.sync_machines
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .on_bootstrap_failed(err);
+        lody_telemetry::tracing::warn!(
+            workspace_id = workspace_id,
+            error_code = err.code.as_str(),
+            error = %err,
+            "workspace machine registration revoked/forbidden; failing closed and isolating workspace"
+        );
+    }
+
     pub(super) fn record_registration_failure(
         &self,
         workspace_id: &str,
@@ -374,15 +747,18 @@ impl CloudCoordinator {
         }
         let known: Vec<String> = self.known_cloud_workspaces.lock().keys().cloned().collect();
         for workspace_id in known {
-            let existing_revoked = self
-                .workspace_link_for(&workspace_id)
-                .is_some_and(|l| l.cancel.is_cancelled() || l.auth.is_revoked());
-            if existing_revoked {
+            let existing = self.workspace_link_for(&workspace_id);
+            if existing
+                .as_ref()
+                .is_some_and(|l| l.cancel.is_cancelled() || l.auth.is_revoked())
+            {
                 self.remove_workspace(&workspace_id);
             }
-            if self.workspace_link_for(&workspace_id).is_none()
-                && self.reserve_workspace_bootstrap(&workspace_id)
-            {
+            if let Some(link) = self.workspace_link_for(&workspace_id) {
+                self.spawn_machine_registration_retry(&workspace_id, link, true);
+                continue;
+            }
+            if self.reserve_workspace_bootstrap(&workspace_id) {
                 let coord = std::sync::Arc::clone(self);
                 tokio::spawn(async move {
                     coord.bootstrap_workspace_reserved(workspace_id).await;
@@ -419,10 +795,7 @@ impl CloudCoordinator {
                 .try_bootstrap_workspace_once_detailed(workspace_id)
                 .await
             {
-                Ok(_) => {
-                    self.record_registration_success(workspace_id);
-                    return;
-                }
+                Ok(_) => return,
                 Err((err, is_registration_step)) => {
                     let is_terminal = err.disposition.is_auth_revoked()
                         || err.kind == PortErrorKind::Forbidden

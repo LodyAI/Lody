@@ -21,8 +21,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
-    LocalMachineRegistration, LoroMetaSessionInfo, PortError, PortErrorKind, PortResult,
-    RemoteCatalogBootstrap, RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
+    LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
+    RemoteSyncContext, RoomObserverGeneration, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, emit_parity_event};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -413,6 +413,7 @@ impl CloudCoordinator {
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
         self.presence_states.lock().remove(workspace_id);
+        self.registration.on_workspace_removed(workspace_id);
         self.notify_link_state_changed();
     }
 
@@ -2104,6 +2105,16 @@ impl CloudCoordinator {
     }
 
     async fn post_machine_presence(&self, link: &WorkspaceCloudLink) {
+        if !self
+            .registration
+            .is_workspace_registered(&link.workspace_id)
+        {
+            return;
+        }
+        self.post_machine_presence_internal(link).await;
+    }
+
+    pub(super) async fn post_machine_presence_internal(&self, link: &WorkspaceCloudLink) {
         let Ok(snap) = link.auth.current_or_proactive_refresh(self).await else {
             return;
         };
@@ -2322,14 +2333,11 @@ impl CloudCoordinator {
         workspace_id: &str,
     ) -> PortResult<bool> {
         let mut is_registration_step = false;
-        let res = self
-            .try_bootstrap_workspace_once_with_stage(workspace_id, &mut is_registration_step)
-            .await;
-        match &res {
-            Ok(_) => self.record_registration_success(workspace_id),
-            Err(err) => self.record_registration_failure(workspace_id, err, is_registration_step),
-        }
-        res
+        self.try_bootstrap_workspace_once_with_stage(workspace_id, &mut is_registration_step)
+            .await
+            .inspect_err(|err| {
+                self.record_registration_failure(workspace_id, err, is_registration_step);
+            })
     }
 
     async fn try_bootstrap_workspace_once_with_stage(
@@ -2338,13 +2346,23 @@ impl CloudCoordinator {
         is_registration_step: &mut bool,
     ) -> PortResult<bool> {
         self.check_remote_pulls_allowed(workspace_id)?;
-        let (link, gateway_base_url) = match self.workspace_link_for(workspace_id) {
+        let (link, gateway_base_url, reg_verdict) = match self.workspace_link_for(workspace_id) {
             Some(existing) => {
                 let snap = existing
                     .auth
                     .current_or_proactive_refresh(self.as_ref())
                     .await?;
-                (existing, snap.gateway_base_url)
+                let verdict = if self
+                    .registration
+                    .is_link_activated(workspace_id, existing.link_id)
+                {
+                    registration::InitialRegistrationVerdict::Registered
+                } else {
+                    self.attempt_initial_machine_registration(workspace_id)
+                        .await
+                        .inspect_err(|_| *is_registration_step = true)?
+                };
+                (existing, snap.gateway_base_url, verdict)
             }
             None => {
                 let convex = self.current_convex();
@@ -2379,21 +2397,16 @@ impl CloudCoordinator {
                     .now_epoch_ms()
                     .as_u64()
                     .saturating_add(expires_in_secs.saturating_mul(1_000));
-                if let Err(err) = self
-                    .upsert_machine_registration_with_reload(workspace_id)
+                let reg_verdict = match self
+                    .attempt_initial_machine_registration(workspace_id)
                     .await
                 {
-                    let is_auth = err.kind == PortErrorKind::Forbidden
-                        || err.kind == PortErrorKind::Unauthorized
-                        || err.disposition.is_auth_revoked();
-                    let is_plaintext =
-                        self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext;
-                    if is_auth || is_plaintext {
+                    Ok(v) => v,
+                    Err(err) => {
                         *is_registration_step = true;
                         return Err(err);
                     }
-                    Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
-                }
+                };
 
                 let link = self.get_or_create_workspace_link(
                     workspace_id,
@@ -2404,7 +2417,7 @@ impl CloudCoordinator {
                         exp_ms: token_expires_at_ms,
                     },
                 );
-                (link, gateway_base_url)
+                (link, gateway_base_url, reg_verdict)
             }
         };
 
@@ -2448,32 +2461,8 @@ impl CloudCoordinator {
                 preserved_remote_name,
             } = fx
             {
-                let reg = LocalMachineRegistration {
-                    machine_id: self.ctx.machine_id.clone(),
-                    machine_name: preserved_remote_name
-                        .unwrap_or_else(|| self.ctx.default_machine_name.clone()),
-                    owner_user_id: self.cloud_user_id.lock().clone(),
-                    cli_version: self.ctx.cli_version.clone(),
-                    os: self.ctx.os.clone(),
-                };
-                let reg_name = reg.machine_name.clone();
-                let sync_port = Arc::clone(&self.ctx.sync_port);
-                let ws_owned = WorkspaceId(workspace_id.to_string());
-                if let Some(res) = tokio::task::spawn_blocking(move || {
-                    sync_port.register_local_machine(&ws_owned, &reg)
-                })
-                .await
-                .warn_on_err("cloud_bridge.register_local_machine_join")
-                    && res
-                        .warn_on_err("cloud_bridge.register_local_machine")
-                        .is_some()
-                {
-                    emit_parity_event(&ParityTraceEvent::MachineRegistered {
-                        workspace_id: workspace_id.to_string(),
-                        machine_id: self.ctx.machine_id.clone(),
-                        machine_name: reg_name,
-                    });
-                }
+                self.registration
+                    .set_deferred_remote_name(workspace_id, preserved_remote_name);
             }
         }
 
@@ -2516,25 +2505,6 @@ impl CloudCoordinator {
             return Ok(false);
         };
 
-        meta_entry.dirty.store(true, Ordering::SeqCst);
-        let meta_push_res = {
-            let _guard = meta_entry.lock.lock().await;
-            self.push_room_delta_locked(workspace_id, &DataPlaneRoom::Meta, &meta_entry, &link)
-                .await
-        };
-        if let Err(err) = meta_push_res {
-            self.maybe_schedule_room_push_retry(
-                workspace_id,
-                &DataPlaneRoom::Meta,
-                &meta_entry,
-                &link,
-                &err,
-            );
-        }
-        self.ctx
-            .local_push_sink
-            .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
-
         mf_entry.dirty.store(true, Ordering::SeqCst);
         let mf_push_res = {
             let _guard = mf_entry.lock.lock().await;
@@ -2561,14 +2531,20 @@ impl CloudCoordinator {
         );
         self.spawn_workspace_catalog_sync(Arc::clone(&link), gateway_base_url.clone());
         self.spawn_schedule_registry_sync(Arc::clone(&link), gateway_base_url.clone());
-        let refresher: Arc<dyn WorkspaceTokenRefresher> =
-            Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
-        self.monitor
-            .spawn_workspace_sse(Arc::clone(&link), refresher);
-        if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
-            self.post_machine_presence(&link).await;
-            self.spawn_presence_tasks(Arc::clone(&link));
-            self.spawn_agent_rpc(Arc::clone(&link));
+        match reg_verdict {
+            registration::InitialRegistrationVerdict::Registered => {
+                self.activate_registered_dispatch(workspace_id, &link).await;
+            }
+            registration::InitialRegistrationVerdict::AssumedRegisteredByCanUse => {
+                self.activate_registered_dispatch(workspace_id, &link).await;
+                self.spawn_machine_registration_retry(workspace_id, Arc::clone(&link), true);
+            }
+            registration::InitialRegistrationVerdict::DegradedUnregistered => {
+                // Streams link (`Meta`, `Today`, catalogs, schedules, Roost) remains live while
+                // local machine presence, Meta advertisement, and remote RPC stay disabled until
+                // background registration succeeds.
+                self.spawn_machine_registration_retry(workspace_id, Arc::clone(&link), false);
+            }
         }
         self.ensure_machine_sessions_synced(workspace_id).await;
         self.replay_retained_observers(&link, &gateway_base_url);

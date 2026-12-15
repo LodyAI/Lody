@@ -5,7 +5,7 @@ use crate::convex_client::{
     ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
-use lody_ports::{ErrorDisposition, PortError, PortErrorKind, PortResult};
+use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -165,6 +165,41 @@ impl CloudCoordinator {
                             .await
                         {
                             Ok(tok) => Ok(tok),
+                            Err(retry_err) if retry_err.kind == PortErrorKind::Unauthorized => {
+                                Err(PortError::auth_revoked(retry_err.message))
+                            }
+                            Err(retry_err) => Err(retry_err),
+                        }
+                    }
+                    CredentialReloadOutcome::Rejected(binding_err) => Err(PortError::auth_revoked(
+                        format!("reloaded credentials rejected: {}", binding_err.message),
+                    )),
+                    CredentialReloadOutcome::Unchanged => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) async fn probe_local_machine_can_use(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<MachineAccessDecision> {
+        let requester_user_id = self.cloud_user_id.lock().clone();
+        let convex = self.current_convex();
+        match convex
+            .can_use_machine(workspace_id, &self.ctx.machine_id, &requester_user_id)
+            .await
+        {
+            Ok(decision) => Ok(decision),
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                match self.try_reload_bound_credentials(Some(workspace_id)) {
+                    CredentialReloadOutcome::Updated(_, new_convex) => {
+                        match new_convex
+                            .can_use_machine(workspace_id, &self.ctx.machine_id, &requester_user_id)
+                            .await
+                        {
+                            Ok(decision) => Ok(decision),
                             Err(retry_err) if retry_err.kind == PortErrorKind::Unauthorized => {
                                 Err(PortError::auth_revoked(retry_err.message))
                             }

@@ -1,6 +1,6 @@
 use crate::cloud_auth::{
-    DaemonStartAuthPreflight, ValidateCliTokenOutcome, check_daemon_start_auth_preflight,
-    login_with_credential_blocking, resolve_cloud_auth_endpoints,
+    DaemonStartAuthPreflight, check_daemon_start_auth_preflight, login_with_credential_blocking,
+    resolve_cloud_auth_endpoints,
 };
 use crate::cloud_bridge::registration::CloudRegistrationTracker;
 use crate::cloud_bridge::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lody_ports::{
     BackendNetworkPolicy, ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, DataPlaneSyncResult, LocalMachineRegistration, PortResult,
+    DataPlaneSyncPort, DataPlaneSyncResult, ErrorCode, LocalMachineRegistration, PortResult,
     RemoteCatalogBootstrap, RemoteCatalogWorkspace, RemoteMachinePresence, RemoteRegistrationState,
     RemoteSyncContext, RemoteSyncHandle, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
@@ -33,27 +33,44 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 struct TrackingSyncPort {
     registered_machines: Mutex<Vec<(String, String)>>,
+    exported_rooms: Mutex<Vec<(String, String)>>,
+    imported_rooms: Mutex<Vec<(String, String)>>,
 }
 
 impl DataPlaneSyncPort for TrackingSyncPort {
     fn export_room_delta(
         &self,
-        _workspace_id: &WorkspaceId,
-        _room: &DataPlaneRoom,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
         _have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult> {
+        let label = format!("{room:?}");
+        self.exported_rooms
+            .lock()
+            .push((workspace_id.0.clone(), label));
+        let payload = match room {
+            DataPlaneRoom::Doc { doc_id } if doc_id.starts_with("today-") => {
+                Some(DataPlaneDelta::DocUpdate {
+                    data_base64: "AQID".to_string(),
+                })
+            }
+            _ => None,
+        };
         Ok(DataPlaneSyncResult {
-            payload: None,
-            server_version: None,
+            payload,
+            server_version: Some("1".to_string()),
         })
     }
 
     fn import_room_delta(
         &self,
-        _workspace_id: &WorkspaceId,
-        _room: &DataPlaneRoom,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
         _delta: DataPlaneDelta,
     ) -> PortResult<Option<String>> {
+        self.imported_rooms
+            .lock()
+            .push((workspace_id.0.clone(), format!("{room:?}")));
         Ok(None)
     }
 
@@ -99,9 +116,14 @@ struct FakeCloudState {
     workspaces: Mutex<Vec<String>>,
     /// Workspaces whose `upsertMachineRegistrationFromCliToken` currently returns HTTP 500 `Server Error`.
     upsert_server_error_workspaces: Mutex<BTreeSet<String>>,
+    /// Workspaces whose `upsertMachineRegistrationFromCliToken` currently returns HTTP 403 `Forbidden`.
+    upsert_forbidden_workspaces: Mutex<BTreeSet<String>>,
     /// Registered `(workspace_id, machine_id)` pairs stored in the fake backend.
     registered: Mutex<BTreeSet<(String, String)>>,
     presence_posts: Mutex<Vec<String>>,
+    ds_gets: Mutex<Vec<String>>,
+    ds_posts: Mutex<Vec<String>>,
+    today_payloads: Mutex<BTreeMap<String, Vec<u8>>>,
     validate_unavailable: AtomicBool,
     exchange_requests: Mutex<Vec<Value>>,
 }
@@ -218,6 +240,15 @@ async fn fake_mutation(State(st): State<Arc<FakeCloudState>>, Json(body): Json<V
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if st.upsert_forbidden_workspaces.lock().contains(&ws) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({ "status": "error", "errorMessage": "Machine registration forbidden" }),
+                ),
+            )
+                .into_response();
+        }
         if st.upsert_server_error_workspaces.lock().contains(&ws) {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -285,11 +316,22 @@ async fn fake_streams_token(
     .into_response()
 }
 
-async fn fake_ds_get(AxumPath(_tail): AxumPath<String>) -> Response {
+async fn fake_ds_get(
+    State(st): State<Arc<FakeCloudState>>,
+    AxumPath(tail): AxumPath<String>,
+) -> Response {
+    st.ds_gets.lock().push(tail.clone());
+    let body = st
+        .today_payloads
+        .lock()
+        .iter()
+        .find(|(k, _)| tail.contains(k.as_str()))
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     (
         StatusCode::OK,
-        [("stream-next-offset", "0"), ("stream-up-to-date", "true")],
-        Vec::<u8>::new(),
+        [("stream-next-offset", "1"), ("stream-up-to-date", "true")],
+        body,
     )
         .into_response()
 }
@@ -304,6 +346,8 @@ async fn fake_ds_post(
         .is_some_and(|q| q.contains("ephemeral=presence"))
     {
         st.presence_posts.lock().push(tail);
+    } else {
+        st.ds_posts.lock().push(tail);
     }
     (StatusCode::NO_CONTENT, Vec::<u8>::new()).into_response()
 }
@@ -519,8 +563,8 @@ async fn registration_server_error_prevents_online_keeps_sibling_healthy_and_rec
         "failed machine registration must never show local machine as Online"
     );
     assert!(
-        coord.workspace_link_for("ws_failing").is_none(),
-        "no workspace link may exist while machine registration is failing"
+        coord.workspace_link_for("ws_failing").is_some(),
+        "degraded workspace link must stay live for independently authorized streams/Today sync"
     );
     let posts = st.presence_posts.lock().clone();
     assert!(
@@ -589,6 +633,255 @@ async fn registration_server_error_prevents_online_keeps_sibling_healthy_and_rec
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_workspace_upsert_500_unregistered_still_syncs_today_and_recovers() {
+    let st = Arc::new(FakeCloudState::default());
+    *st.user_id.lock() = "u_reg".to_string();
+    st.valid_tokens.lock().insert("tok_single".to_string());
+    *st.workspaces.lock() = vec!["ws_single".to_string()];
+    st.upsert_server_error_workspaces
+        .lock()
+        .insert("ws_single".to_string());
+    st.today_payloads.lock().insert(
+        "ws_single:td:u_reg:2026-12-15".to_string(),
+        vec![9_u8, 8, 7],
+    );
+    let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let (coord, handle) = make_coordinator(
+        &base_url,
+        tmp.path(),
+        "tok_single",
+        &["ws_single"],
+        Arc::clone(&sync_port),
+    );
+
+    assert!(
+        coord
+            .try_bootstrap_workspace_once("ws_single")
+            .await
+            .expect("single workspace degraded mode should succeed"),
+        "expected degraded bootstrap for ws_single"
+    );
+    assert!(
+        coord.workspace_link_for("ws_single").is_some(),
+        "WorkspaceCloudLink must remain live for Today/CRDT sync even on upsert 500"
+    );
+    assert_eq!(
+        handle.machine_presence("ws_single", "m_reg"),
+        RemoteMachinePresence::Offline,
+        "unregistered workspace must never advertise Online presence"
+    );
+    assert!(
+        st.presence_posts.lock().is_empty(),
+        "unregistered workspace must not POST online machine presence"
+    );
+    assert!(
+        sync_port.registered_machines.lock().is_empty(),
+        "unregistered workspace must not publish machine registration to Meta"
+    );
+
+    let diag = handle.cloud_diagnostics().unwrap();
+    assert_eq!(diag.connection_state, "machine_not_registered");
+    assert_eq!(
+        diag.workspaces[0].state,
+        RemoteRegistrationState::NotRegistered
+    );
+    assert!(!diag.workspaces[0].online);
+    assert!(diag.workspaces[0].recoverable);
+
+    // Independently authorized Today sync continues working on the degraded link.
+    let today_handle = Arc::clone(&handle);
+    tokio::task::spawn_blocking(move || {
+        today_handle.authorize_today_write("ws_single").unwrap();
+        today_handle
+            .refresh_today_doc("ws_single", "today-u_reg-2026-12-15")
+            .unwrap();
+        today_handle
+            .flush_today_doc("ws_single", "today-u_reg-2026-12-15")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        st.ds_gets
+            .lock()
+            .iter()
+            .any(|p| p.contains("ws_single:td:u_reg:2026-12-15")),
+        "expected Today GET stream sync during degraded registration: {:?}",
+        *st.ds_gets.lock()
+    );
+    assert!(
+        st.ds_posts
+            .lock()
+            .iter()
+            .any(|p| p.contains("ws_single:td:u_reg:2026-12-15")),
+        "expected Today POST stream flush during degraded registration: {:?}",
+        *st.ds_posts.lock()
+    );
+    assert!(
+        sync_port
+            .imported_rooms
+            .lock()
+            .iter()
+            .any(|(ws, r)| ws == "ws_single" && r.contains("today-u_reg-2026-12-15")),
+        "expected Today CRDT import while unregistered"
+    );
+    assert!(
+        st.presence_posts.lock().is_empty(),
+        "Today sync must not trigger machine presence POST while unregistered"
+    );
+
+    // Clear 500 and wake background retry -> workspace recovers to Registered + Online.
+    st.upsert_server_error_workspaces.lock().remove("ws_single");
+    assert!(handle.trigger_cloud_recheck());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.connection_state == "connected"
+                && d.workspaces[0].state == RemoteRegistrationState::Registered
+                && d.workspaces[0].online
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for single workspace recovery");
+
+    assert_eq!(
+        handle.machine_presence("ws_single", "m_reg"),
+        RemoteMachinePresence::Online
+    );
+    assert!(
+        sync_port
+            .registered_machines
+            .lock()
+            .iter()
+            .any(|(ws, mid)| ws == "ws_single" && mid == "m_reg")
+    );
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn registered_workspace_tolerates_transient_500_when_can_use_allowed_revokes_on_403_and_recovers()
+ {
+    let st = Arc::new(FakeCloudState::default());
+    *st.user_id.lock() = "u_reg".to_string();
+    st.valid_tokens.lock().insert("tok_temp".to_string());
+    *st.workspaces.lock() = vec!["ws_live".to_string(), "ws_sibling".to_string()];
+    // ws_live is ALREADY registered in the cloud, even though upsert returns transient 500.
+    st.registered
+        .lock()
+        .insert(("ws_live".to_string(), "m_reg".to_string()));
+    st.upsert_server_error_workspaces
+        .lock()
+        .insert("ws_live".to_string());
+    let base_url = spawn_fake_cloud(Arc::clone(&st)).await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let (coord, handle) = make_coordinator(
+        &base_url,
+        tmp.path(),
+        "tok_temp",
+        &["ws_live", "ws_sibling"],
+        Arc::clone(&sync_port),
+    );
+
+    // 1. Bootstrap with upsert 500 + canUse Allowed -> MUST stay Registered & Online (no false offline).
+    assert!(
+        coord
+            .try_bootstrap_workspace_once("ws_sibling")
+            .await
+            .unwrap()
+    );
+    assert!(coord.try_bootstrap_workspace_once("ws_live").await.unwrap());
+
+    assert_eq!(
+        handle.machine_presence("ws_live", "m_reg"),
+        RemoteMachinePresence::Online,
+        "already-registered machine must not go false-offline when canUse explicitly returns Allowed"
+    );
+    let diag = handle.cloud_diagnostics().unwrap();
+    assert_eq!(diag.connection_state, "connected");
+    assert!(diag.workspaces.iter().all(|w| w.online));
+
+    // 2. Switch ws_live upsert from transient 500 to terminal 403 Forbidden and wake background retry.
+    st.upsert_server_error_workspaces.lock().remove("ws_live");
+    st.upsert_forbidden_workspaces
+        .lock()
+        .insert("ws_live".to_string());
+    assert!(handle.trigger_cloud_recheck());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.workspaces.iter().any(|w| {
+                w.workspace_id == "ws_live"
+                    && w.state == RemoteRegistrationState::AuthRejected
+                    && !w.online
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for 403 revocation on ws_live");
+
+    assert!(
+        coord.workspace_link_for("ws_live").is_none(),
+        "403 revocation must tear down ws_live link immediately"
+    );
+    assert_eq!(
+        handle.machine_presence("ws_live", "m_reg"),
+        RemoteMachinePresence::Offline
+    );
+    assert!(
+        coord.workspace_link_for("ws_sibling").is_some(),
+        "sibling workspace must remain connected when ws_live fails 403"
+    );
+    assert_eq!(
+        handle.machine_presence("ws_sibling", "m_reg"),
+        RemoteMachinePresence::Online
+    );
+
+    // 3. Recover permissions for ws_live and re-bootstrap via catalog refresh.
+    st.upsert_forbidden_workspaces.lock().remove("ws_live");
+    let mut consec_unauth = 0_u32;
+    let step = coord.refresh_catalog_once(&mut consec_unauth).await;
+    assert!(matches!(
+        step,
+        crate::cloud_bridge::auth_reload::CatalogRefreshStep::Ok
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let d = handle.cloud_diagnostics().unwrap();
+            if d.connection_state == "connected"
+                && d.workspaces
+                    .iter()
+                    .all(|w| w.state == RemoteRegistrationState::Registered && w.online)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ws_live recovery after 403 cleared");
+
+    assert_eq!(
+        handle.machine_presence("ws_live", "m_reg"),
+        RemoteMachinePresence::Online
+    );
+    handle.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn diagnostics_distinguish_network_unreachable_from_machine_not_registered() {
     // Bind and immediately drop a TCP port so connections refuse immediately (network unreachable).
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -609,6 +902,7 @@ async fn diagnostics_distinguish_network_unreachable_from_machine_not_registered
         .await
         .unwrap_err();
     assert_eq!(err_net.kind, lody_ports::PortErrorKind::Unavailable);
+    assert!(_coord_off.workspace_link_for("ws_offline").is_none());
     let diag_off = handle_off.cloud_diagnostics().unwrap();
     assert!(!diag_off.backend_reachable);
     assert_eq!(diag_off.connection_state, "network_unreachable");
@@ -637,16 +931,23 @@ async fn diagnostics_distinguish_network_unreachable_from_machine_not_registered
         &["ws_only_unreg"],
         Arc::new(TrackingSyncPort::default()),
     );
-    let err_reg = coord_unreg
-        .try_bootstrap_workspace_once("ws_only_unreg")
-        .await
-        .unwrap_err();
-    assert_eq!(err_reg.kind, lody_ports::PortErrorKind::Unavailable);
+    assert!(
+        coord_unreg
+            .try_bootstrap_workspace_once("ws_only_unreg")
+            .await
+            .expect("degraded link setup should succeed despite upsert 500")
+    );
+    assert!(coord_unreg.workspace_link_for("ws_only_unreg").is_some());
+    assert_eq!(
+        handle_unreg.machine_presence("ws_only_unreg", "m_reg"),
+        RemoteMachinePresence::Offline
+    );
     let diag_unreg = handle_unreg.cloud_diagnostics().unwrap();
     assert!(diag_unreg.backend_reachable);
     assert_eq!(diag_unreg.connection_state, "machine_not_registered");
     let ws_unreg = &diag_unreg.workspaces[0];
     assert_eq!(ws_unreg.state, RemoteRegistrationState::NotRegistered);
+    assert!(!ws_unreg.online);
     assert_eq!(
         ws_unreg.error_code.as_deref(),
         Some("machine_not_registered")
@@ -717,7 +1018,7 @@ async fn standalone_pairing_exchange_and_preflight_preserve_machine_id_and_secre
     assert_eq!(creds_json["token"], "lody_api_key_exchanged_secret");
     assert_eq!(creds_json["machine"]["machineId"], "own-machine-id-999");
 
-    // Transient backend outage during preflight MUST NOT wipe credentials.
+    // Transient backend outage during preflight MUST NOT wipe credentials or block startup.
     st.validate_unavailable.store(true, Ordering::SeqCst);
     let ep2 = endpoints.clone();
     let preflight_unavailable =
@@ -726,15 +1027,33 @@ async fn standalone_pairing_exchange_and_preflight_preserve_machine_id_and_secre
             .unwrap();
     assert!(matches!(
         preflight_unavailable,
-        DaemonStartAuthPreflight::Aborted {
-            reason: "backend_unreachable",
-            ..
-        }
+        DaemonStartAuthPreflight::DegradedUnreachable { error_code, .. }
+            if error_code == ErrorCode::UpstreamUnavailable
     ));
     assert!(tmp.path().join("credentials.json").exists());
 
-    // Recover -> Valid.
+    // Explicit credential rejection MUST return Rejected.
     st.validate_unavailable.store(false, Ordering::SeqCst);
+    st.valid_tokens
+        .lock()
+        .remove("lody_api_key_exchanged_secret");
+    let ep_rej = endpoints.clone();
+    let preflight_rejected =
+        tokio::task::spawn_blocking(move || check_daemon_start_auth_preflight(&ep_rej))
+            .await
+            .unwrap();
+    assert!(matches!(
+        preflight_rejected,
+        DaemonStartAuthPreflight::Rejected {
+            reason: "credentials_rejected",
+            ..
+        }
+    ));
+
+    // Recover -> Proceed.
+    st.valid_tokens
+        .lock()
+        .insert("lody_api_key_exchanged_secret".to_string());
     let ep3 = endpoints.clone();
     let preflight_ok = tokio::task::spawn_blocking(move || check_daemon_start_auth_preflight(&ep3))
         .await
@@ -768,7 +1087,4 @@ async fn standalone_pairing_exchange_and_preflight_preserve_machine_id_and_secre
         "error message leaked pairing secret: {}",
         err.message
     );
-    let _ = ValidateCliTokenOutcome::Invalid {
-        reason: "x".to_string(),
-    };
 }

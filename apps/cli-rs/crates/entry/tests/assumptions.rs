@@ -645,6 +645,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         parse_cli_args(&["daemon".to_string(), "runner".to_string()]).unwrap(),
         DispatchPlan::RunDaemonRunner
     );
+    use lody_entry::AuthCredentialSource;
     assert_eq!(
         parse_cli_args(&[
             "login".to_string(),
@@ -660,36 +661,48 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
             json: true,
         }
     );
+    let parsed_pair = parse_cli_args(&[
+        "login".to_string(),
+        "--auth".to_string(),
+        "lody_pair_test".to_string(),
+        "--machine-name".to_string(),
+        "dev-box".to_string(),
+    ])
+    .unwrap();
     assert_eq!(
-        parse_cli_args(&[
-            "login".to_string(),
-            "--auth".to_string(),
-            "lody_pair_test".to_string(),
-            "--machine-name".to_string(),
-            "dev-box".to_string(),
-        ])
-        .unwrap(),
+        parsed_pair,
         DispatchPlan::Login {
             server: None,
-            auth: Some("lody_pair_test".to_string()),
+            auth: Some(AuthCredentialSource::Inline("lody_pair_test".to_string())),
             machine_name: Some("dev-box".to_string()),
             json: false,
         }
+    );
+    assert!(
+        !format!("{parsed_pair:?}").contains("lody_pair_test"),
+        "Debug output must never expose credential values"
     );
     assert_eq!(
         parse_cli_args(&[
             "daemon".to_string(),
             "start".to_string(),
-            "--auth".to_string(),
-            "lody_key_test".to_string(),
+            "--auth-stdin".to_string(),
             "--machine-name".to_string(),
             "box-2".to_string(),
         ])
         .unwrap(),
         DispatchPlan::StartDaemonBackground {
             skip_auth_check: false,
-            auth: Some("lody_key_test".to_string()),
+            auth: Some(AuthCredentialSource::Stdin),
             machine_name: Some("box-2".to_string()),
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&["start".to_string(), "--auth".to_string(), "-".to_string(),]).unwrap(),
+        DispatchPlan::RunDaemonForeground {
+            exit_on_stdin_eof: false,
+            auth: Some(AuthCredentialSource::Stdin),
+            machine_name: None,
         }
     );
     assert_eq!(

@@ -1,5 +1,7 @@
 use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
-use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
+use crate::convex_client::{
+    ConvexAsyncClient, build_async_http_client, decode_can_use_machine_reply,
+};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
@@ -30,14 +32,6 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConvexCanUseMachineReply {
-    allowed: bool,
-    #[serde(default)]
-    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -445,20 +439,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .convex
             .call_convex("query", "machines:canUseMachineFromCliToken", args)
             .await?;
-        let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!("canUseMachineFromCliToken decode: {e}"),
-                e,
-            )
-        })?;
-        if reply.allowed {
-            Ok(MachineAccessDecision::Allowed)
-        } else {
-            Ok(MachineAccessDecision::Denied {
-                reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
-            })
-        }
+        decode_can_use_machine_reply("canUseMachineFromCliToken", val)
     }
 
     async fn verify_delegated_machine_access(
@@ -492,19 +473,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .await
         {
             Ok(val) => {
-                let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
-                    PortError::from_source(
-                        PortErrorKind::Internal,
-                        format!("canDelegateMachineUseFromCliToken decode: {e}"),
-                        e,
-                    )
-                })?;
-                if reply.allowed {
-                    return Ok(MachineAccessDecision::Allowed);
-                }
-                return Ok(MachineAccessDecision::Denied {
-                    reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
-                });
+                return decode_can_use_machine_reply("canDelegateMachineUseFromCliToken", val);
             }
             Err(err)
                 if err.kind == PortErrorKind::NotFound

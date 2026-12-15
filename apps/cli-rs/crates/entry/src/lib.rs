@@ -78,6 +78,7 @@ use serde_json::{Value, json};
 pub use session_call_tool::{
     SessionCallToolRequest, SessionToolBridgeOutput, execute_session_call_tool,
 };
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -108,8 +109,11 @@ enum CliCommand {
         /// Trigger graceful daemon shutdown when stdin reaches EOF (managed supervisor mode only).
         #[arg(long = "exit-on-stdin-eof")]
         exit_on_stdin_eof: bool,
-        #[arg(long)]
+        #[arg(long, value_name = "CREDENTIAL|-")]
         auth: Option<String>,
+        /// Read login credential or API key from stdin instead of argv.
+        #[arg(long = "auth-stdin", conflicts_with = "auth")]
+        auth_stdin: bool,
         #[arg(long = "machine-name")]
         machine_name: Option<String>,
     },
@@ -117,8 +121,11 @@ enum CliCommand {
     Login {
         #[arg(long)]
         server: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_name = "CREDENTIAL|-")]
         auth: Option<String>,
+        /// Read login credential or API key from stdin instead of argv.
+        #[arg(long = "auth-stdin", conflicts_with = "auth")]
+        auth_stdin: bool,
         #[arg(long = "machine-name")]
         machine_name: Option<String>,
         #[arg(long)]
@@ -152,8 +159,11 @@ enum DaemonSubcommand {
     Start {
         #[arg(long = "skip-auth-check")]
         skip_auth_check: bool,
-        #[arg(long)]
+        #[arg(long, value_name = "CREDENTIAL|-")]
         auth: Option<String>,
+        /// Read login credential or API key from stdin instead of argv.
+        #[arg(long = "auth-stdin", conflicts_with = "auth")]
+        auth_stdin: bool,
         #[arg(long = "machine-name")]
         machine_name: Option<String>,
     },
@@ -235,24 +245,97 @@ enum SessionSubcommand {
     },
 }
 
+const MAX_AUTH_CREDENTIAL_BYTES: usize = 16_384;
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum AuthCredentialSource {
+    Inline(String),
+    Stdin,
+}
+
+impl std::fmt::Debug for AuthCredentialSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inline(_) => formatter.write_str("Inline(\"[REDACTED]\")"),
+            Self::Stdin => formatter.write_str("Stdin"),
+        }
+    }
+}
+
+fn parse_auth_credential_source(
+    auth: Option<String>,
+    auth_stdin: bool,
+) -> Option<AuthCredentialSource> {
+    if auth_stdin {
+        return Some(AuthCredentialSource::Stdin);
+    }
+    auth.map(|raw| {
+        if raw.trim() == "-" {
+            AuthCredentialSource::Stdin
+        } else {
+            AuthCredentialSource::Inline(raw)
+        }
+    })
+}
+
+pub fn resolve_auth_credential_source(source: &AuthCredentialSource) -> PortResult<String> {
+    let raw = match source {
+        AuthCredentialSource::Inline(credential) => credential.clone(),
+        AuthCredentialSource::Stdin => {
+            let mut input = String::new();
+            std::io::stdin()
+                .lock()
+                .take((MAX_AUTH_CREDENTIAL_BYTES + 1) as u64)
+                .read_to_string(&mut input)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("Failed to read credential from stdin: {err}"),
+                    )
+                })?;
+            if input.len() > MAX_AUTH_CREDENTIAL_BYTES {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Credential read from stdin exceeds maximum allowed length",
+                ));
+            }
+            input
+        }
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Credential cannot be empty",
+        ));
+    }
+    if trimmed.len() > MAX_AUTH_CREDENTIAL_BYTES {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Credential exceeds maximum allowed length",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchPlan {
     PrintVersion,
     StartDaemonBackground {
         skip_auth_check: bool,
-        auth: Option<String>,
+        auth: Option<AuthCredentialSource>,
         machine_name: Option<String>,
     },
     RunDaemonForeground {
         exit_on_stdin_eof: bool,
-        auth: Option<String>,
+        auth: Option<AuthCredentialSource>,
         machine_name: Option<String>,
     },
     RunDaemonRunner,
     StopDaemon,
     Login {
         server: Option<String>,
-        auth: Option<String>,
+        auth: Option<AuthCredentialSource>,
         machine_name: Option<String>,
         json: bool,
     },
@@ -381,11 +464,12 @@ fn parse_cli_args_with_offer_env(
         Some(CliCommand::Start {
             exit_on_stdin_eof,
             auth,
+            auth_stdin,
             machine_name,
             ..
         }) => Ok(DispatchPlan::RunDaemonForeground {
             exit_on_stdin_eof,
-            auth,
+            auth: parse_auth_credential_source(auth, auth_stdin),
             machine_name,
         }),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
@@ -393,11 +477,12 @@ fn parse_cli_args_with_offer_env(
         Some(CliCommand::Login {
             server,
             auth,
+            auth_stdin,
             machine_name,
             json,
         }) => Ok(DispatchPlan::Login {
             server,
-            auth,
+            auth: parse_auth_credential_source(auth, auth_stdin),
             machine_name,
             json,
         }),
@@ -406,10 +491,11 @@ fn parse_cli_args_with_offer_env(
             Some(DaemonSubcommand::Start {
                 skip_auth_check,
                 auth,
+                auth_stdin,
                 machine_name,
             }) => Ok(DispatchPlan::StartDaemonBackground {
                 skip_auth_check,
-                auth,
+                auth: parse_auth_credential_source(auth, auth_stdin),
                 machine_name,
             }),
             Some(

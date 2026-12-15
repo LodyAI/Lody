@@ -69,7 +69,11 @@ pub enum DaemonStartAuthPreflight {
         has_credentials: bool,
         user_id: Option<String>,
     },
-    Aborted {
+    DegradedUnreachable {
+        error_code: ErrorCode,
+        message: String,
+    },
+    Rejected {
         reason: &'static str,
         error_code: ErrorCode,
         message: String,
@@ -276,6 +280,14 @@ pub fn validate_cli_token_blocking(
     endpoints: &CloudAuthEndpoints,
     token: &str,
 ) -> ValidateCliTokenOutcome {
+    validate_cli_token_blocking_with_timeout(endpoints, token, None)
+}
+
+pub fn validate_cli_token_blocking_with_timeout(
+    endpoints: &CloudAuthEndpoints,
+    token: &str,
+    request_timeout: Option<std::time::Duration>,
+) -> ValidateCliTokenOutcome {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return ValidateCliTokenOutcome::Invalid {
@@ -292,15 +304,15 @@ pub fn validate_cli_token_blocking(
         }
     };
     let url = build_convex_rpc_url(&endpoints.convex_url, "query");
-    let resp = match client
-        .post(&url)
-        .json(&json!({
-            "path": "deviceAuth:validateCliToken",
-            "args": { "token": trimmed },
-            "format": "json",
-        }))
-        .send()
-    {
+    let mut req = client.post(&url).json(&json!({
+        "path": "deviceAuth:validateCliToken",
+        "args": { "token": trimmed },
+        "format": "json",
+    }));
+    if let Some(timeout) = request_timeout {
+        req = req.timeout(timeout);
+    }
+    let resp = match req.send() {
         Ok(r) => r,
         Err(err) => {
             let classified = classify_transport_error("validate CLI token request failed", err);
@@ -598,30 +610,42 @@ pub fn login_with_credential_blocking(
 pub fn check_daemon_start_auth_preflight(
     endpoints: &CloudAuthEndpoints,
 ) -> DaemonStartAuthPreflight {
+    const PREFLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     let Some(creds) = read_cloud_credentials(&endpoints.effective_data_dir) else {
         return DaemonStartAuthPreflight::Proceed {
             has_credentials: false,
             user_id: None,
         };
     };
-    match validate_cli_token_blocking(endpoints, &creds.token) {
+    let mut preflight_endpoints = endpoints.clone();
+    preflight_endpoints.network.connect_timeout_ms = Some(
+        preflight_endpoints
+            .network
+            .connect_timeout_ms
+            .unwrap_or(3_000)
+            .min(3_000),
+    );
+    match validate_cli_token_blocking_with_timeout(
+        &preflight_endpoints,
+        &creds.token,
+        Some(PREFLIGHT_TIMEOUT),
+    ) {
         ValidateCliTokenOutcome::Valid { user_id, .. } => DaemonStartAuthPreflight::Proceed {
             has_credentials: true,
             user_id: Some(user_id),
         },
-        ValidateCliTokenOutcome::Invalid { reason } => DaemonStartAuthPreflight::Aborted {
+        ValidateCliTokenOutcome::Invalid { reason } => DaemonStartAuthPreflight::Rejected {
             reason: "credentials_rejected",
             error_code: ErrorCode::Unauthorized,
             message: format!(
-                "Stored cloud credentials were rejected ({reason}). Re-authorize this machine with `lody login --auth <credential>` or `lody daemon start --auth <credential>`."
+                "Stored cloud credentials were rejected ({reason}). Re-authorize this machine with `lody login --auth-stdin` or `lody daemon start --auth-stdin`."
             ),
         },
         ValidateCliTokenOutcome::Unreachable { error_code, reason } => {
-            DaemonStartAuthPreflight::Aborted {
-                reason: "backend_unreachable",
+            DaemonStartAuthPreflight::DegradedUnreachable {
                 error_code,
                 message: format!(
-                    "Cannot reach Lody backend to verify authentication ({reason}). Keeping stored credentials intact; check connectivity or pass `--skip-auth-check`."
+                    "Cannot reach Lody backend to verify authentication ({reason}); continuing cold start in degraded/offline mode while keeping stored credentials intact."
                 ),
             }
         }

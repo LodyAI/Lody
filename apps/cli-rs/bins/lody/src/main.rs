@@ -5,6 +5,8 @@ use lody::doctor;
 use lody::e2ee_wiring;
 
 use lody_app::ApplicationService;
+#[cfg(feature = "connected")]
+use lody_entry::{AuthCredentialSource, resolve_auth_credential_source};
 use lody_entry::{
     DaemonHostConfig, DispatchPlan, LocalDaemonOptions, McpRequestContext, OneShotAction,
     execute_offline_oneshot, format_restore_machine_id_error, format_restore_machine_id_output,
@@ -205,7 +207,7 @@ fn execute_login_with_network_and_ca(
 fn execute_login_command(
     host_env: &HostEnv,
     server: Option<&str>,
-    auth: Option<&str>,
+    auth: Option<&AuthCredentialSource>,
     machine_name: Option<&str>,
     overrides: &LoginNetworkOverrides,
     clock: &Arc<dyn ClockPort>,
@@ -215,14 +217,7 @@ fn execute_login_command(
         resolve_login_network_policies(host_env, overrides, env_ca);
     let cloud_env = cloud_env_from_host(host_env);
 
-    let auth_trimmed = auth.map(str::trim);
-    if matches!(auth_trimmed, Some("")) {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "missing credential for --auth",
-        ));
-    }
-
+    let resolved_auth = auth.map(resolve_auth_credential_source).transpose()?;
     let endpoints = lody_backend::resolve_cloud_auth_endpoints(
         &host_env.data_dir,
         &cloud_env,
@@ -231,7 +226,7 @@ fn execute_login_command(
         persisted_network,
     )?;
 
-    if let Some(credential) = auth_trimmed {
+    if let Some(credential) = resolved_auth.as_deref() {
         let machine_id = build_identity_store(
             host_env,
             &endpoints.effective_data_dir,
@@ -321,10 +316,11 @@ fn execute_login_command(
 #[cfg(feature = "connected")]
 fn authenticate_startup_flag(
     host_env: &HostEnv,
-    credential: &str,
+    auth_source: &AuthCredentialSource,
     machine_name: Option<&str>,
     clock: &Arc<dyn ClockPort>,
 ) -> PortResult<()> {
+    let credential = resolve_auth_credential_source(auth_source)?;
     let cloud_env = cloud_env_from_host(host_env);
     let net = lody_ports::BackendNetworkPolicy {
         custom_ca_bundle_path: env_ca_bundle_path(host_env),
@@ -353,7 +349,7 @@ fn authenticate_startup_flag(
         .unwrap_or_else(|| lody_entry::resolve_local_machine_name(&machine_id.0));
     lody_backend::login_with_credential_blocking(
         &endpoints,
-        credential,
+        &credential,
         &machine_id.0,
         &effective_machine_name,
         clock.as_ref(),
@@ -372,7 +368,7 @@ fn run_daemon_start_preflight(host_env: &HostEnv) -> Result<(), String> {
         custom_ca_bundle_path: env_ca_bundle_path(host_env),
         https_proxy: cloud_env.https_proxy.clone(),
         no_proxy: cloud_env.no_proxy.clone(),
-        connect_timeout_ms: Some(10_000),
+        connect_timeout_ms: Some(3_000),
     };
     let endpoints = lody_backend::resolve_cloud_auth_endpoints(
         &host_env.data_dir,
@@ -384,7 +380,11 @@ fn run_daemon_start_preflight(host_env: &HostEnv) -> Result<(), String> {
     .map_err(|e| e.message)?;
     match lody_backend::check_daemon_start_auth_preflight(&endpoints) {
         lody_backend::DaemonStartAuthPreflight::Proceed { .. } => Ok(()),
-        lody_backend::DaemonStartAuthPreflight::Aborted { message, .. } => Err(message),
+        lody_backend::DaemonStartAuthPreflight::DegradedUnreachable { message, .. } => {
+            eprintln!("Warning: {message}");
+            Ok(())
+        }
+        lody_backend::DaemonStartAuthPreflight::Rejected { message, .. } => Err(message),
     }
 }
 
@@ -856,20 +856,18 @@ fn main() -> ExitCode {
     match plan {
         DispatchPlan::PrintVersion => ExitCode::SUCCESS,
         DispatchPlan::StartDaemonBackground {
-            skip_auth_check,
-            auth,
+            skip_auth_check: _skip_auth_check,
+            auth: _auth,
             ..
         } => {
             #[cfg(feature = "connected")]
-            if !skip_auth_check
-                && auth.is_none()
+            if !_skip_auth_check
+                && _auth.is_none()
                 && let Err(msg) = run_daemon_start_preflight(&host_env)
             {
                 eprintln!("{msg}");
                 return ExitCode::FAILURE;
             }
-            #[cfg(not(feature = "connected"))]
-            drop((skip_auth_check, auth));
             match start_daemon_detached(&effective_data_dir, clock.as_ref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -925,7 +923,7 @@ fn main() -> ExitCode {
                 match execute_login_command(
                     &host_env,
                     server.as_deref(),
-                    auth.as_deref(),
+                    auth.as_ref(),
                     machine_name.as_deref(),
                     &login_network_overrides,
                     &clock,
