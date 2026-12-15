@@ -5,7 +5,8 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { register } from '../../cli/node_modules/tsx/dist/esm/api/index.mjs';
 register({ tsconfig: fileURLToPath(new URL('../../cli/tsconfig.json', import.meta.url)) });
@@ -2579,7 +2580,7 @@ async function runJ6(seed: string) {
   }
 }
 
-const journeyDeps: JourneyDeps = {
+export const journeyDeps: JourneyDeps = {
   createRig,
   pairDaemonWithElectronMain,
   setupMachineProjectAndScriptedAcp,
@@ -2590,6 +2591,8 @@ const journeyDeps: JourneyDeps = {
   runDoctorJson,
   waitFor,
 };
+
+export type E2eeRig = Rig;
 
 const ALL_HANDLERS: Record<JourneyId, (seed: string) => Promise<void>> = {
   J1: runJ1,
@@ -2632,7 +2635,9 @@ async function main() {
   console.log(`=== Track A ALL SELECTED PASSED (${selected.join(',')}) ===`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -154,6 +154,7 @@ pub use storage::{
     ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage,
     TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnFileTexts,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
+    UnreadCompletedItemSummary,
 };
 pub use workspace_bundle::{
     BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,

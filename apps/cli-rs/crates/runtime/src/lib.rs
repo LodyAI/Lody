@@ -2121,6 +2121,14 @@ impl DaemonRuntime {
                 self.mcp_get_session_history(caller, workspace_id, params)
                     .await
             }
+            AppQuery::McpListSessionQueue {
+                workspace_id,
+                invoking_session_id,
+                session_id,
+            } => {
+                self.mcp_list_session_queue(caller, workspace_id, invoking_session_id, session_id)
+                    .await
+            }
             AppQuery::McpCatalog {
                 workspace_id,
                 params,
@@ -2836,6 +2844,7 @@ impl DaemonRuntime {
             | AppQuery::McpListSessions { .. }
             | AppQuery::McpGetSessionStatuses { .. }
             | AppQuery::McpGetSessionHistory { .. }
+            | AppQuery::McpListSessionQueue { .. }
             | AppQuery::McpCatalog { .. }
             | AppQuery::McpOperationGet { .. }
             | AppQuery::McpOperationList { .. }
