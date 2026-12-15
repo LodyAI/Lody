@@ -1918,4 +1918,124 @@ mod cases {
             );
         }
     }
+
+    #[test]
+    fn append_user_turn_and_mq_promotion_preserve_image_attachment_items() {
+        for is_roost in [false, true] {
+            let hub = LoroEngineHub::in_memory(MachineId("m-att-items".to_string()));
+            let ws = WorkspaceId("ws-att-items".to_string());
+            let sid = if is_roost {
+                "s-att-roost"
+            } else {
+                "s-att-loro"
+            };
+            let backend = if is_roost { "roost" } else { "loro" };
+            let fields = BTreeMap::from([
+                ("machineId".to_string(), json!("m-att-items")),
+                ("historyBackend".to_string(), json!(backend)),
+                ("isArchived".to_string(), json!(false)),
+            ]);
+            use lody_ports::DataPlaneSyncPort as _;
+            hub.create_loro_session_meta(&ws, sid, &fields)
+                .expect("create meta");
+
+            let img_block = json!({
+                "type": "image",
+                "imageId": "img-remote-1",
+                "mimeType": "image/png",
+                "fileName": "chart.png",
+                "sizeBytes": 128,
+                "storageSessionId": sid,
+                "transport": "r2",
+            });
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: "u-direct-img".to_string(),
+                    user_id: "u1".to_string(),
+                    author: None,
+                    status: "pending".to_string(),
+                    text: "inspect chart".to_string(),
+                    items: Some(vec![
+                        json!({ "type": "text", "text": "inspect chart" }),
+                        img_block.clone(),
+                    ]),
+                    input_config: json!({
+                        "prompt": "inspect chart",
+                        "inputBlocks": [img_block.clone()],
+                    }),
+                    timestamp: "2026-12-15T00:00:00Z".to_string(),
+                },
+                None,
+            )
+            .expect("append direct turn with image");
+
+            mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "task": "queued with image",
+                        "userTurnId": "u-queued-img",
+                        "operationId": "op-queued-img",
+                        "userId": "u1",
+                        "acpSessionConfig": {
+                            "prompt": "queued with image",
+                            "inputBlocks": [img_block],
+                        },
+                        "paused": false,
+                        "createdAt": 1_000,
+                    }),
+                },
+                None,
+            )
+            .expect("enqueue mq message with image");
+
+            let promoted = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                    new_turn_id: "fallback".to_string(),
+                    timestamp: "2026-12-15T00:00:01Z".to_string(),
+                    now_ms: Some(2_000),
+                },
+                None,
+            )
+            .expect("promote mq message");
+            assert_eq!(promoted.as_deref(), Some("u-queued-img"));
+
+            let entries = if is_roost {
+                roost_read_raw_entries(&hub, &ws, sid).expect("read roost")
+            } else {
+                read_loro_session_history_entries(&hub, &ws, sid).expect("read loro")
+            };
+
+            for (turn_id, expected_text) in [
+                ("u-direct-img", "inspect chart"),
+                ("u-queued-img", "queued with image"),
+            ] {
+                let entry = entries
+                    .iter()
+                    .find(|e| e["id"] == turn_id)
+                    .unwrap_or_else(|| panic!("backend={backend}: missing {turn_id}"));
+                let items = entry["items"].as_array().expect("items array");
+                assert_eq!(
+                    items.len(),
+                    2,
+                    "backend={backend}, turn={turn_id}: expected [text, image], got {items:?}"
+                );
+                assert_eq!(items[0]["type"], "text");
+                assert_eq!(items[0]["text"], expected_text);
+                assert_eq!(items[1]["type"], "image");
+                assert_eq!(items[1]["imageId"], "img-remote-1");
+            }
+        }
+    }
 }
