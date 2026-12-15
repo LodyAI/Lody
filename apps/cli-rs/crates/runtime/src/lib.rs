@@ -1424,22 +1424,14 @@ impl DaemonRuntime {
                 schedule_id,
                 request_id,
             } => {
-                let author = self
-                    .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
-                    .await?;
-                let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
-                let valid_req = validate_schedule_identifier("requestId", &request_id)?;
-                let changed = self.deps.schedule_repo.pause_schedule(
-                    &workspace_id,
-                    invoking_session_id.as_ref(),
-                    &author,
-                    &valid_sched,
-                    &valid_req,
-                )?;
-                Ok(AppResponse::SchedulePaused {
-                    schedule_id: valid_sched,
-                    changed,
-                })
+                self.handle_pause_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                )
+                .await
             }
             AppCommand::CreateSchedule {
                 workspace_id,

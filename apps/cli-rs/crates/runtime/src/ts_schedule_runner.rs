@@ -1,7 +1,6 @@
 use crate::DaemonRuntime;
 use crate::acp_helpers::parse_agent_config_record;
 use crate::schedule_runner::{is_session_archived_or_deleted, mark_run_state};
-pub(crate) use crate::ts_schedule_sync_gate::verify_pure_local_ts_workspace_owner;
 use crate::ts_schedule_sync_gate::{
     TsLiveGateVerdict, TsWorkspaceExecutionGate, evaluate_ts_run_live_gate,
     evaluate_ts_workspace_gate, is_ts_schedule_doc_synced, is_ts_schedule_doc_synced_for_runtime,
@@ -14,15 +13,15 @@ use lody_app::{
 use lody_kernel::{
     KernelMisfirePolicy, KernelOverlapPolicy, KernelScheduleDestination, KernelScheduleTrigger,
     MisfireDisposition, PlannedSlotOutcome, SlotPlanningContext, decide_planned_slot_outcome,
-    evaluate_schedule_slot, schedule_run_ids, schedule_run_key,
+    evaluate_schedule_slot, schedule_run_ids, schedule_run_key, validate_trigger,
 };
 use lody_ports::{
-    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
+    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroSessionDocMutation,
     ScheduleCursorRecord, ScheduleLedgerRunRecord, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
     ScheduleRunAuthority, ScheduleRunExpectation, ScheduleRunState, TsExecutableSchedule,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const TS_CONFIG_RETRY_DELAY_MS: i64 = 30_000;
@@ -197,9 +196,9 @@ fn plan_single_ts_schedule(
     let Ok(trigger) = serde_json::from_value::<KernelScheduleTrigger>(schedule.rule.clone()) else {
         return Ok(());
     };
-    let KernelScheduleTrigger::Interval { .. } = trigger else {
+    if matches!(trigger, KernelScheduleTrigger::Manual) || validate_trigger(&trigger).is_err() {
         return Ok(());
-    };
+    }
     let cursor = runtime.deps.schedule_ledger.read_planning_cursor(
         workspace_id,
         &schedule.schedule_id,
@@ -367,12 +366,229 @@ fn plan_single_ts_schedule(
     Ok(())
 }
 
+fn raw_definition_local_project_id(raw_definition: &Value) -> Option<LocalProjectId> {
+    let project = raw_definition.get("project")?.as_object()?;
+    if project.get("kind").and_then(Value::as_str) != Some("local") {
+        return None;
+    }
+    project
+        .get("localProjectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| LocalProjectId(s.to_string()))
+}
+
+enum ResolvedScheduleProject {
+    None,
+    Ready(Value),
+    Unavailable,
+}
+
+fn resolve_ts_schedule_project_meta(
+    runtime: &DaemonRuntime,
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    raw_definition: &Value,
+) -> ResolvedScheduleProject {
+    let Some(project_val) = raw_definition.get("project") else {
+        return ResolvedScheduleProject::None;
+    };
+    let Some(obj) = project_val.as_object() else {
+        return ResolvedScheduleProject::Unavailable;
+    };
+    if obj.get("kind").and_then(Value::as_str) != Some("local") {
+        return ResolvedScheduleProject::Unavailable;
+    }
+    let Some(pid) = obj
+        .get("localProjectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return ResolvedScheduleProject::Unavailable;
+    };
+
+    let (name, root_path) = match dp.read_local_project_entry(workspace_id, machine_id, pid) {
+        Ok(Some(entry)) => {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(pid)
+                .to_string();
+            let Some(root_path) = entry
+                .get("rootPath")
+                .or_else(|| entry.get("path"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                return ResolvedScheduleProject::Unavailable;
+            };
+            (name, root_path)
+        }
+        _ => {
+            let store_match = runtime
+                .deps
+                .projects
+                .for_workspace(workspace_id)
+                .and_then(|s| s.list_projects().ok())
+                .and_then(|all| all.into_iter().find(|p| p.project_id.0 == pid));
+            let Some(rec) = store_match else {
+                return ResolvedScheduleProject::Unavailable;
+            };
+            (rec.name, rec.root_path.to_string_lossy().to_string())
+        }
+    };
+
+    let mut proj_map = serde_json::Map::from_iter([
+        ("kind".to_string(), json!("local")),
+        ("localProjectId".to_string(), json!(pid)),
+        ("name".to_string(), json!(name)),
+        ("rootPath".to_string(), json!(root_path)),
+    ]);
+    if let Some(use_wt) = obj.get("useWorktree").and_then(Value::as_bool) {
+        proj_map.insert("useWorktree".to_string(), json!(use_wt));
+    }
+    for key in ["branch", "githubRepoFullName"] {
+        if let Some(val) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            proj_map.insert(key.to_string(), json!(val));
+        }
+    }
+    ResolvedScheduleProject::Ready(Value::Object(proj_map))
+}
+
+fn project_mcp_key(project: Option<&Value>, machine_id: &str) -> Option<String> {
+    let obj = project?.as_object()?;
+    match obj.get("kind").and_then(Value::as_str)? {
+        "local" => {
+            let machine = machine_id.trim();
+            let id = obj.get("localProjectId")?.as_str()?.trim();
+            if machine.is_empty() || id.is_empty() {
+                return None;
+            }
+            serde_json::to_string(&["v1", "local", machine, id]).ok()
+        }
+        "github" => {
+            let repo = obj
+                .get("repoFullName")?
+                .as_str()?
+                .trim()
+                .to_ascii_lowercase();
+            if repo.is_empty() {
+                return None;
+            }
+            serde_json::to_string(&["v1", "github", repo.as_str()]).ok()
+        }
+        _ => None,
+    }
+}
+
+fn parse_mcp_default_ids(val: Option<&Value>) -> Option<Vec<String>> {
+    let ids = val?.as_object()?.get("ids")?.as_array()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for entry in ids {
+        let s = entry.as_str()?.trim();
+        if s.is_empty() {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn resolve_ts_schedule_mcp_server_ids(
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    raw_definition: &Value,
+) -> Vec<String> {
+    if let Some(explicit) = raw_definition.get("mcpServerIds").and_then(Value::as_array) {
+        return explicit
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    let wf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf", workspace_id.0),
+    };
+    let rows = dp
+        .flock_scan_prefix(workspace_id, &wf_room, &["mcpServer"])
+        .unwrap_or_default();
+    let mut available = BTreeSet::new();
+    let mut enabled_by_default = Vec::new();
+    for (key, val) in rows {
+        if key.len() != 2 || key[0] != "mcpServer" {
+            continue;
+        }
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key[1].as_str());
+        if id.is_empty() {
+            continue;
+        }
+        available.insert(id.to_string());
+        if obj.get("enabledByDefault").and_then(Value::as_bool) == Some(true) {
+            enabled_by_default.push(id.to_string());
+        }
+    }
+    if available.is_empty() {
+        return Vec::new();
+    }
+    let project_override = project_mcp_key(raw_definition.get("project"), machine_id)
+        .and_then(|key| {
+            dp.flock_get_value(workspace_id, &wf_room, &["projectMcpDefault", &key])
+                .ok()
+                .flatten()
+        })
+        .and_then(|val| parse_mcp_default_ids(Some(&val)));
+    let machine_override = if project_override.is_none() && !machine_id.trim().is_empty() {
+        let mf_room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.trim()),
+        };
+        dp.flock_get_value(workspace_id, &mf_room, &["mcpDefault"])
+            .ok()
+            .flatten()
+            .and_then(|val| parse_mcp_default_ids(Some(&val)))
+    } else {
+        None
+    };
+    let selected = project_override
+        .or(machine_override)
+        .unwrap_or(enabled_by_default);
+    let mut seen = BTreeSet::new();
+    selected
+        .into_iter()
+        .filter(|id| available.contains(id) && seen.insert(id.clone()))
+        .collect()
+}
+
 struct PreparedSessionInputSpec<'a> {
     ts_sched: &'a TsExecutableSchedule,
     local_uid: &'a str,
     machine_id: &'a str,
     cfg: &'a AgentConfigRecord,
     agent_prompt: Option<&'a str>,
+    project_meta: Option<Value>,
+    mcp_server_ids: Vec<String>,
     session_id: &'a str,
     user_turn_id: &'a str,
     source_entry_id: &'a str,
@@ -388,6 +604,8 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
         machine_id,
         cfg,
         agent_prompt,
+        project_meta,
+        mcp_server_ids,
         session_id,
         user_turn_id,
         source_entry_id,
@@ -406,23 +624,29 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
         "Scheduled task: {}\nSchedule: {}\nScheduled for: {}",
         ts_sched.record.title, ts_sched.record.schedule_id, scheduled_for_iso
     );
+    let mut meta = json!({
+        "id": session_id,
+        "machineId": machine_id,
+        "createdAt": created_at,
+        "userId": local_uid,
+        "status": { "type": "initializing" },
+        "isArchived": false,
+        "cliType": cfg.cli_type,
+        "agentType": cfg.agent_type,
+        "historyBackend": "loro",
+        "agentConfigId": cfg.id,
+        "title": ts_sched.record.title,
+        "titleSource": "user",
+        "scheduleId": ts_sched.record.schedule_id,
+    });
+    if let Some(project) = project_meta
+        && let Some(meta_obj) = meta.as_object_mut()
+    {
+        meta_obj.insert("project".to_string(), project);
+    }
     json!({
         "sessionId": session_id,
-        "meta": {
-            "id": session_id,
-            "machineId": machine_id,
-            "createdAt": created_at,
-            "userId": local_uid,
-            "status": { "type": "initializing" },
-            "isArchived": false,
-            "cliType": cfg.cli_type,
-            "agentType": cfg.agent_type,
-            "historyBackend": "loro",
-            "agentConfigId": cfg.id,
-            "title": ts_sched.record.title,
-            "titleSource": "user",
-            "scheduleId": ts_sched.record.schedule_id,
-        },
+        "meta": meta,
         "userTurn": {
             "id": user_turn_id,
             "role": "user",
@@ -440,7 +664,7 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
                 "text": ts_sched.record.prompt_text,
             }],
             "inputConfig": {
-                "mcpServerIds": [],
+                "mcpServerIds": mcp_server_ids,
                 "prompt": effective_prompt,
                 "cliType": cfg.cli_type,
                 "agentType": cfg.agent_type,
@@ -889,11 +1113,13 @@ pub(crate) async fn process_ts_active_run(
     let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return Ok(());
     };
+    let local_project_id = raw_definition_local_project_id(&initial_sched.raw_definition);
     if is_connected
         && !verify_connected_schedule_member_access(
             runtime,
             workspace_id,
             &initial_sched.record.author_user_id,
+            local_project_id.clone(),
         )
         .await
     {
@@ -1004,6 +1230,32 @@ pub(crate) async fn process_ts_active_run(
             });
         };
 
+        let project_meta = match resolve_ts_schedule_project_meta(
+            &rt,
+            dp_c.as_ref(),
+            &ws,
+            &rt.deps.machine_id.0,
+            &initial_c.raw_definition,
+        ) {
+            ResolvedScheduleProject::None => None,
+            ResolvedScheduleProject::Ready(val) => Some(val),
+            ResolvedScheduleProject::Unavailable => {
+                defer_ts_owner_or_agent_unavailable(
+                    &rt,
+                    &run_c.run_key,
+                    &states,
+                    &mut payload_p2,
+                    None,
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        };
+
         let ids = schedule_run_ids(
             &run_c.run_key,
             &initial_c.record.schedule_id,
@@ -1089,12 +1341,20 @@ pub(crate) async fn process_ts_active_run(
         }
 
         if payload_p2.get("prepared").is_none() {
+            let mcp_server_ids = resolve_ts_schedule_mcp_server_ids(
+                dp_c.as_ref(),
+                &ws,
+                &rt.deps.machine_id.0,
+                &initial_c.raw_definition,
+            );
             let prepared = build_prepared_session_input_json(PreparedSessionInputSpec {
                 ts_sched: &initial_c,
                 local_uid: &local_uid,
                 machine_id: &rt.deps.machine_id.0,
                 cfg: &cfg,
                 agent_prompt: agent_prompt.as_deref(),
+                project_meta,
+                mcp_server_ids,
                 session_id: &target_session_id.0,
                 user_turn_id: &turn_id.0,
                 source_entry_id: &source_entry_id,
@@ -1252,6 +1512,16 @@ pub(crate) async fn process_ts_active_run(
             &recheck_2.record.adapter_id,
         )
         .is_none()
+            || matches!(
+                resolve_ts_schedule_project_meta(
+                    &rt,
+                    dp_c.as_ref(),
+                    &ws,
+                    &rt.deps.machine_id.0,
+                    &recheck_2.raw_definition,
+                ),
+                ResolvedScheduleProject::Unavailable
+            )
         {
             defer_ts_owner_or_agent_unavailable(
                 &rt,
@@ -1310,7 +1580,13 @@ pub(crate) async fn process_ts_active_run(
     *payload = payload_after_p2;
 
     if is_connected
-        && !verify_connected_schedule_member_access(runtime, workspace_id, &recheck_author).await
+        && !verify_connected_schedule_member_access(
+            runtime,
+            workspace_id,
+            &recheck_author,
+            local_project_id,
+        )
+        .await
     {
         let rt = runtime.clone();
         let run_key = run.run_key.clone();

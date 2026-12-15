@@ -25,12 +25,12 @@ pub(super) fn ts_execution_eligible(
     ts_schedule_exec::ts_execution_eligible(row, doc, doc_val)
 }
 
-pub(super) fn verify_pure_local_ts_origin(
+pub(super) fn verify_plaintext_ts_origin(
     hub: &LoroEngineHub,
     workspace_id: &WorkspaceId,
     author: &UserId,
 ) -> PortResult<()> {
-    ts_schedule_exec::verify_pure_local_ts_origin(hub, workspace_id, author)
+    ts_schedule_exec::verify_plaintext_ts_origin(hub, workspace_id, author)
 }
 
 pub(super) const MAX_SCHEDULE_DATE_MS: i64 = 8_640_000_000_000_000;

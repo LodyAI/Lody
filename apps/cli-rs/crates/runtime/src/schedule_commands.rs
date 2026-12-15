@@ -1,8 +1,12 @@
 use crate::DaemonRuntime;
+use crate::ts_schedule_sync_gate::{
+    TsWorkspaceExecutionGate, evaluate_ts_workspace_gate, is_ts_schedule_doc_synced_for_runtime,
+    verify_connected_schedule_member_access,
+};
 use lody_app::AppResponse;
 use lody_kernel::{KernelScheduleTrigger, validate_trigger};
 use lody_ports::{
-    DataPlaneRoom, LoroSessionDocMutation, PortError, PortErrorKind, PortResult,
+    DataPlaneRoom, LocalProjectId, LoroSessionDocMutation, PortError, PortErrorKind, PortResult,
     ScheduleProposalInput, ScheduleProposalOutcome, SessionId, VerifiedPrincipal, WorkspaceId,
     WorkspaceSecurityMode, validate_schedule_identifier, validate_schedule_prompt,
     validate_schedule_rule, validate_schedule_title,
@@ -45,6 +49,19 @@ fn validate_draft_trigger(draft: &Value) -> PortResult<()> {
     validate_trigger(&parsed).map_err(|e| PortError::new(PortErrorKind::InvalidInput, e))
 }
 
+fn draft_local_project_id(draft: &Value) -> Option<LocalProjectId> {
+    let project = draft.get("project")?.as_object()?;
+    if project.get("kind").and_then(Value::as_str) != Some("local") {
+        return None;
+    }
+    project
+        .get("localProjectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| LocalProjectId(s.to_string()))
+}
+
 impl DaemonRuntime {
     fn notify_schedule_change(&self, workspace_id: &WorkspaceId) {
         if let Some(wake) = self
@@ -55,6 +72,125 @@ impl DaemonRuntime {
         {
             wake.notify_one();
         }
+    }
+
+    fn notify_schedule_rooms_updated(&self, workspace_id: &WorkspaceId, schedule_id: &str) {
+        self.notify_schedule_change(workspace_id);
+        if let Some(sink) = self.push_sink_slot.read().clone() {
+            sink.notify_room_updated(
+                &workspace_id.0,
+                DataPlaneRoom::FlockDoc {
+                    flock_doc_id: format!("{}:sr", workspace_id.0),
+                },
+            );
+            sink.notify_room_updated(
+                &workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("schedule-{schedule_id}"),
+                },
+            );
+        }
+    }
+
+    fn schedule_row_local_project_id(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> Option<LocalProjectId> {
+        let dp = self
+            .data_plane_slot
+            .read()
+            .clone()
+            .or_else(|| self.data_plane.clone())?;
+        let registry = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:sr", workspace_id.0),
+        };
+        let row = dp
+            .flock_get_value(workspace_id, &registry, &["schedule", schedule_id])
+            .ok()
+            .flatten()?;
+        if row.get("projectKind").and_then(Value::as_str) != Some("local") {
+            return None;
+        }
+        row.get("projectKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| LocalProjectId(s.to_string()))
+    }
+
+    fn is_schedule_tombstoned_in_registry(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> bool {
+        let Some(dp) = self
+            .data_plane_slot
+            .read()
+            .clone()
+            .or_else(|| self.data_plane.clone())
+        else {
+            return false;
+        };
+        let registry = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:sr", workspace_id.0),
+        };
+        dp.flock_get_value(workspace_id, &registry, &["tombstone", schedule_id])
+            .ok()
+            .flatten()
+            .is_some()
+    }
+
+    pub(crate) async fn handle_pause_schedule(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: WorkspaceId,
+        invoking_session_id: Option<SessionId>,
+        schedule_id: String,
+        request_id: String,
+    ) -> PortResult<AppResponse> {
+        let author = self
+            .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
+            .await?;
+        let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
+        let valid_req = validate_schedule_identifier("requestId", &request_id)?;
+        if self.deps.backend.is_some() {
+            match evaluate_ts_workspace_gate(self, &workspace_id) {
+                TsWorkspaceExecutionGate::ConnectedSyncPending => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "schedule registry is still syncing; wait for sync and retry",
+                    ));
+                }
+                TsWorkspaceExecutionGate::ConnectedReady { .. }
+                    if !is_ts_schedule_doc_synced_for_runtime(
+                        self,
+                        &workspace_id,
+                        &valid_sched,
+                    ) =>
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "schedule definition is still syncing and cannot be paused yet",
+                    ));
+                }
+                TsWorkspaceExecutionGate::ConnectedReady { .. }
+                | TsWorkspaceExecutionGate::PureLocal { .. }
+                | TsWorkspaceExecutionGate::Blocked => {}
+            }
+        }
+        let changed = self.deps.schedule_repo.pause_schedule(
+            &workspace_id,
+            invoking_session_id.as_ref(),
+            &author,
+            &valid_sched,
+            &valid_req,
+        )?;
+        self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
+        Ok(AppResponse::SchedulePaused {
+            schedule_id: valid_sched,
+            changed,
+        })
     }
 
     pub(crate) async fn handle_create_schedule(
@@ -81,19 +217,57 @@ impl DaemonRuntime {
                 "e2eeScheduleAuthorization",
             ));
         }
-        let Some(local_uid) =
-            crate::ts_schedule_runner::verify_pure_local_ts_workspace_owner(self, &workspace_id)
-        else {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "creating TS schedules is unavailable outside pure-local plaintext workspaces",
-            ));
-        };
-        if local_uid != author.0 {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "Schedules can run only on a machine owned by the creator",
-            ));
+        match evaluate_ts_workspace_gate(self, &workspace_id) {
+            TsWorkspaceExecutionGate::PureLocal { owner_user_id } => {
+                if owner_user_id != author.0 {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules can run only on a machine owned by the creator",
+                    ));
+                }
+            }
+            TsWorkspaceExecutionGate::ConnectedReady {
+                auth_user_id,
+                is_service_principal,
+            } => {
+                if is_service_principal {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules must belong to a workspace member",
+                    ));
+                }
+                if auth_user_id != author.0 {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules can run only on a machine owned by the creator",
+                    ));
+                }
+                if !verify_connected_schedule_member_access(
+                    self,
+                    &workspace_id,
+                    &author,
+                    draft_local_project_id(&draft),
+                )
+                .await
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules can run only for an authorized workspace member",
+                    ));
+                }
+            }
+            TsWorkspaceExecutionGate::ConnectedSyncPending => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "schedule registry is still syncing; wait for sync and retry",
+                ));
+            }
+            TsWorkspaceExecutionGate::Blocked => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "creating TS schedules is unavailable in this workspace",
+                ));
+            }
         }
         self.deps.schedule_repo.create_schedule(
             &workspace_id,
@@ -102,7 +276,7 @@ impl DaemonRuntime {
             &valid_req,
             &draft,
         )?;
-        self.notify_schedule_change(&workspace_id);
+        self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
         })
@@ -124,6 +298,66 @@ impl DaemonRuntime {
         let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
         let valid_req = validate_schedule_identifier("requestId", &request_id)?;
         validate_draft_trigger(&draft)?;
+        if matches!(
+            self.resolve_workspace_mode(&workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown)
+        ) {
+            return Err(PortError::capability_unavailable(
+                "e2eeScheduleAuthorization",
+            ));
+        }
+        if self.deps.backend.is_some() {
+            match evaluate_ts_workspace_gate(self, &workspace_id) {
+                TsWorkspaceExecutionGate::ConnectedReady {
+                    auth_user_id,
+                    is_service_principal,
+                } => {
+                    if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "schedule definition is still syncing and cannot be edited yet",
+                        ));
+                    }
+                    if is_service_principal {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Schedules must belong to a workspace member",
+                        ));
+                    }
+                    if auth_user_id != author.0 {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Schedules can run only on a machine owned by the creator",
+                        ));
+                    }
+                    if !verify_connected_schedule_member_access(
+                        self,
+                        &workspace_id,
+                        &author,
+                        draft_local_project_id(&draft),
+                    )
+                    .await
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Schedules can run only for an authorized workspace member",
+                        ));
+                    }
+                }
+                TsWorkspaceExecutionGate::ConnectedSyncPending => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "schedule registry is still syncing; wait for sync and retry",
+                    ));
+                }
+                TsWorkspaceExecutionGate::PureLocal { .. } | TsWorkspaceExecutionGate::Blocked => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "editing TS schedules is unavailable in this workspace",
+                    ));
+                }
+            }
+        }
         self.deps.schedule_repo.edit_schedule(
             &workspace_id,
             &author,
@@ -131,7 +365,7 @@ impl DaemonRuntime {
             &valid_req,
             &draft,
         )?;
-        self.notify_schedule_change(&workspace_id);
+        self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
         })
@@ -159,30 +393,98 @@ impl DaemonRuntime {
                 "e2eeScheduleAuthorization",
             ));
         }
-        let owner_ok =
-            crate::ts_schedule_runner::verify_pure_local_ts_workspace_owner(self, &workspace_id);
-        if owner_ok.as_deref() != Some(author.0.as_str()) {
-            if let Some(existing) = self
-                .deps
-                .schedule_repo
-                .get_schedule(&workspace_id, &valid_sched)?
-                && existing.author_user_id != author
-            {
+        match evaluate_ts_workspace_gate(self, &workspace_id) {
+            TsWorkspaceExecutionGate::PureLocal { owner_user_id } => {
+                if owner_user_id != author.0 {
+                    if let Some(existing) = self
+                        .deps
+                        .schedule_repo
+                        .get_schedule(&workspace_id, &valid_sched)?
+                        && existing.author_user_id != author
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "only the Schedule owner can resume it",
+                        ));
+                    }
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules can run only on a machine owned by the creator",
+                    ));
+                }
+            }
+            TsWorkspaceExecutionGate::ConnectedReady {
+                auth_user_id,
+                is_service_principal,
+            } => {
+                if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "schedule definition is still syncing and cannot be resumed yet",
+                    ));
+                }
+                if is_service_principal {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules must belong to a workspace member",
+                    ));
+                }
+                if let Some(existing) = self
+                    .deps
+                    .schedule_repo
+                    .get_schedule(&workspace_id, &valid_sched)?
+                    && existing.author_user_id != author
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "only the Schedule owner can resume it",
+                    ));
+                }
+                if auth_user_id != author.0 {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules can run only on a machine owned by the creator",
+                    ));
+                }
+                let local_project_id =
+                    self.schedule_row_local_project_id(&workspace_id, &valid_sched);
+                if !verify_connected_schedule_member_access(
+                    self,
+                    &workspace_id,
+                    &author,
+                    local_project_id,
+                )
+                .await
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Schedules can run only for an authorized workspace member",
+                    ));
+                }
+            }
+            TsWorkspaceExecutionGate::ConnectedSyncPending => {
                 return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "only the Schedule owner can resume it",
+                    PortErrorKind::Unavailable,
+                    "schedule registry is still syncing; wait for sync and retry",
                 ));
             }
-            if owner_ok.is_some() {
+            TsWorkspaceExecutionGate::Blocked => {
+                if let Some(existing) = self
+                    .deps
+                    .schedule_repo
+                    .get_schedule(&workspace_id, &valid_sched)?
+                    && existing.author_user_id != author
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "only the Schedule owner can resume it",
+                    ));
+                }
                 return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Schedules can run only on a machine owned by the creator",
+                    PortErrorKind::Unavailable,
+                    "resuming TS schedules is unavailable in this workspace",
                 ));
             }
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "resuming TS schedules is unavailable outside pure-local plaintext workspaces",
-            ));
         }
         let _changed = self.deps.schedule_repo.resume_schedule(
             &workspace_id,
@@ -190,7 +492,7 @@ impl DaemonRuntime {
             &valid_sched,
             &valid_req,
         )?;
-        self.notify_schedule_change(&workspace_id);
+        self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
         })
@@ -208,10 +510,44 @@ impl DaemonRuntime {
             .authorize_schedule_caller(caller, &workspace_id, None)
             .await?;
         let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
+        if self.deps.backend.is_some() {
+            if matches!(
+                self.resolve_workspace_mode(&workspace_id),
+                Ok(WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown)
+            ) {
+                return Err(PortError::capability_unavailable(
+                    "e2eeScheduleAuthorization",
+                ));
+            }
+            match evaluate_ts_workspace_gate(self, &workspace_id) {
+                TsWorkspaceExecutionGate::ConnectedReady { .. } => {
+                    if !self.is_schedule_tombstoned_in_registry(&workspace_id, &valid_sched)
+                        && !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched)
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "schedule definition is still syncing and cannot be deleted yet",
+                        ));
+                    }
+                }
+                TsWorkspaceExecutionGate::ConnectedSyncPending => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "schedule registry is still syncing; wait for sync and retry",
+                    ));
+                }
+                TsWorkspaceExecutionGate::PureLocal { .. } | TsWorkspaceExecutionGate::Blocked => {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "deleting TS schedules is unavailable in this workspace",
+                    ));
+                }
+            }
+        }
         self.deps
             .schedule_repo
             .delete_schedule(&workspace_id, &author, &valid_sched)?;
-        self.notify_schedule_change(&workspace_id);
+        self.notify_schedule_rooms_updated(&workspace_id, &valid_sched);
         Ok(AppResponse::ScheduleMutated {
             schedule_id: valid_sched,
         })
