@@ -1540,8 +1540,9 @@ impl E2eeMachineLifecycleController {
 
         let claim_req = E2eeMachinePairingClaimRequest::from_command(&command, material.clone())?;
         let control_url = self.cfg.profile.discovery.control_api_url.trim();
-        let is_loopback_http = control_url.starts_with("http://127.0.0.1")
-            || control_url.starts_with("http://localhost");
+        let is_loopback_http = reqwest::Url::parse(control_url).is_ok_and(|u| {
+            u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+        });
         let claim_base = if is_loopback_http {
             self.cfg
                 .profile
@@ -1550,7 +1551,11 @@ impl E2eeMachineLifecycleController {
                 .as_deref()
                 .unwrap_or(self.machine_backend.convex_base_url())
         } else {
-            if offer.deployment_url != control_url {
+            if !matches_deployment(
+                &offer.deployment_url,
+                control_url,
+                &self.cfg.profile.server_origin,
+            ) {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
                     "e2ee_pairing_conflict_create_new_command",
@@ -2956,4 +2961,39 @@ fn sanitize_secret(raw: Option<&str>) -> Option<SecretString> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(SecretString::new)
+}
+
+fn matches_deployment(deployment: &str, control: &str, server: &str) -> bool {
+    let Ok(candidate) = lody_core::normalize_server_origin(deployment) else {
+        return false;
+    };
+    let official = |origin: &str| {
+        lody_core::ServerId::from_origin(origin).is_ok_and(|id| id.is_official_cloud())
+    };
+    [control, server].into_iter().any(|endpoint| {
+        reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            let trusted = url.origin().ascii_serialization();
+            candidate == trusted || (official(&candidate) && official(&trusted))
+        })
+    })
+}
+
+#[test]
+fn pairing_matches_only_discovered_or_official_origins() {
+    let cloud = "https://lody.ai";
+    let api = "https://api.example.org:8443/api";
+    let host = "https://app.example.org";
+    let official = |url| matches_deployment(url, cloud, cloud);
+    assert!(official("https://convex.lody.ai"));
+    assert!(official("https://backend.lody.ai:443/"));
+    assert!(!official("https://lody.ai.evil.org"));
+    assert!(!official("https://evillody.ai"));
+    assert!(!official("https://convex.lody.ai:444"));
+    assert!(!official("http://lody.ai"));
+    assert!(!official("https://evil.org@lody.ai"));
+    let discovered = |url| matches_deployment(url, api, host);
+    assert!(discovered("https://API.EXAMPLE.org:8443/"));
+    assert!(discovered(host));
+    assert!(!discovered("https://api.example.org"));
+    assert!(!discovered(cloud));
 }

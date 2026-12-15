@@ -661,13 +661,77 @@ async fn handle_local_projects(
                 "machines": machines,
             }))
         }
-        LocalProjectsParams::Roots { .. }
-        | LocalProjectsParams::Browse { .. }
-        | LocalProjectsParams::CreateDirectory { .. }
-        | LocalProjectsParams::Add { .. } => Err(PortError::new(
-            PortErrorKind::CapabilityUnavailable,
-            "remote_machine_rpc_unavailable: localProjects directory actions require online machine RPC",
-        )),
+        action => {
+            let (ws, _, _) = resolve_workspace_ctx(runtime, effective_workspace).await?;
+            let (mid, outcome, mut request) = match action {
+                LocalProjectsParams::Roots { machine_id, .. } => (
+                    machine_id,
+                    "roots",
+                    json!({"type":"local-project/list-roots"}),
+                ),
+                LocalProjectsParams::Browse {
+                    machine_id,
+                    path,
+                    cursor,
+                    ..
+                } => {
+                    let mut req = json!({"type":"local-project/browse-dir","workspaceId":ws.0});
+                    if let Some(path) = path {
+                        req["absolutePath"] = json!(path);
+                    }
+                    if let Some(cursor) = cursor {
+                        req["cursor"] = json!(cursor);
+                    }
+                    (machine_id, "directory", req)
+                }
+                LocalProjectsParams::CreateDirectory {
+                    machine_id,
+                    path,
+                    name,
+                    ..
+                } => {
+                    crate::runtime_s3_s4::require_writable(runtime)?;
+                    (
+                        machine_id,
+                        "created",
+                        json!({"type":"local-project/create-directory","workspaceId":ws.0,"parentPath":path,"name":name}),
+                    )
+                }
+                LocalProjectsParams::Add {
+                    machine_id, path, ..
+                } => {
+                    crate::runtime_s3_s4::require_writable(runtime)?;
+                    (
+                        machine_id,
+                        "project",
+                        json!({"type":"local-project/add","rootPath":path,"workspace":ws.0}),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            request["machineId"] = json!(mid);
+            let mut result = crate::runtime_s3_s4::best_effort_feature_rpc(
+                runtime,
+                &ws,
+                &mid,
+                "local-project/control",
+                json!({"request":request}),
+            )
+            .await?;
+            if !result.is_object() {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "invalid_project_result",
+                ));
+            }
+            if outcome == "project" {
+                return Ok(
+                    json!({"outcome":outcome,"project":{"id":result["localProjectId"],"name":result["name"],"kind":"local","machineId":mid,"rootPath":result["rootPath"]}}),
+                );
+            }
+            result["outcome"] = json!(outcome);
+            Ok(result)
+        }
     }
 }
 

@@ -444,6 +444,7 @@ export interface MobileSelfhostServerOptions {
   publicUrl?: string;
   host?: string;
   httpOnly?: boolean;
+  splitOrigins?: boolean;
   certDir?: string;
   readyFile?: string;
   rustBin?: string;
@@ -458,6 +459,9 @@ export interface MobileSelfhostServerOptions {
 
 export interface MobileSelfhostReadyInfo {
   ready: true;
+  convexUrl: string;
+  siteUrl: string;
+  workerUrl: string;
   httpsOrigin: string;
   wsOrigin: string;
   caCertPath: string | null;
@@ -622,6 +626,9 @@ export async function startMobileSelfhostServer(
     throw new Error('Expected an HTTP(S) origin for --public-url or PORTLESS_URL');
   }
   const httpOnly = options.httpOnly ?? false;
+  if (options.splitOrigins && (httpOnly || advertised || host !== DEFAULT_HOST)) {
+    throw new Error('--split-origins requires direct HTTPS on 127.0.0.1');
+  }
   const portlessCa =
     httpOnly && advertised
       ? resolve(process.env.PORTLESS_CA_CERT || join(homedir(), '.portless', 'ca.pem'))
@@ -915,12 +922,14 @@ export async function startMobileSelfhostServer(
     };
 
     let publicOrigin = '';
+    let siteOrigin = '';
+    let workerOrigin = '';
     let internalHttpOrigin = '';
 
     const resolvePublicOriginForReq = (req?: IncomingMessage): string => {
       const header = req?.headers['x-lody-public-origin'];
       if (typeof header === 'string' && header.trim()) {
-        return header.trim();
+        return options.splitOrigins && header !== internalHttpOrigin ? workerOrigin : header.trim();
       }
       return internalHttpOrigin || publicOrigin;
     };
@@ -1954,18 +1963,30 @@ export async function startMobileSelfhostServer(
 
       const url = new URL(req.url ?? '/', callerOrigin);
       const pathname = url.pathname;
+      const split = options.splitOrigins && callerOrigin !== internalHttpOrigin;
 
       try {
+        if (split && callerOrigin === siteOrigin) {
+          if (pathname === '/api/mutation') {
+            res.writeHead(410, { 'content-type': 'text/plain' });
+            res.end('Mutation proxy is disabled');
+            return;
+          }
+          if (pathname === '/api/query' || pathname === '/api/action') {
+            sendJson(res, 403, { error: 'Forbidden' });
+            return;
+          }
+        }
         if (pathname === '/.well-known/lody-configuration' && method === 'GET') {
           sendJson(res, 200, {
             schemaVersion: 1,
             instanceId: `lody-mobile-selfhost-${sandbox.runId.slice(0, 8)}`,
-            controlApiUrl: callerOrigin,
-            authIssuerUrl: callerOrigin,
-            siteOrigin: callerOrigin,
+            controlApiUrl: split ? publicOrigin : callerOrigin,
+            authIssuerUrl: split ? siteOrigin : callerOrigin,
+            siteOrigin: split ? siteOrigin : callerOrigin,
             authMethods: [{ kind: 'personal_access_token' }, { kind: 'browser_token_exchange' }],
-            streamsSyncUrl: callerOrigin,
-            blobServiceUrl: callerOrigin,
+            streamsSyncUrl: split ? workerOrigin : callerOrigin,
+            blobServiceUrl: split ? workerOrigin : callerOrigin,
             capabilities: {
               features: {
                 capabilities: [
@@ -2409,6 +2430,7 @@ export async function startMobileSelfhostServer(
           });
           sendJson(res, 200, {
             image: {
+              type: 'image',
               imageId,
               storageId,
               mimeType,
@@ -2702,36 +2724,41 @@ export async function startMobileSelfhostServer(
       await new Promise<void>((done) => internalServer.close(() => done()));
     });
 
-    const publicServer = tlsBundle
-      ? https.createServer(
-          {
-            cert: readFileSync(tlsBundle.certPath),
-            key: readFileSync(tlsBundle.keyPath),
-          },
-          (req, res) => {
-            void handleGatewayRequest(req, res, publicOrigin);
-          }
-        )
-      : http.createServer((req, res) => {
-          void handleGatewayRequest(req, res, publicOrigin);
-        });
-    publicServer.on('upgrade', (req, socket, head) => {
-      proxyUpgradeToBackend(req, socket as net.Socket, head, publicOrigin);
-    });
-    await new Promise<void>((done, fail) => {
-      publicServer.once('error', fail);
-      publicServer.listen(requestedPort, host, () => {
-        publicServer.off('error', fail);
-        done();
+    const listenPublic = async (port: number): Promise<string> => {
+      let origin = '';
+      const serve = (req: IncomingMessage, res: ServerResponse) => {
+        void handleGatewayRequest(req, res, origin);
+      };
+      const server = tlsBundle
+        ? https.createServer(
+            {
+              cert: readFileSync(tlsBundle.certPath),
+              key: readFileSync(tlsBundle.keyPath),
+            },
+            serve
+          )
+        : http.createServer(serve);
+      server.on('upgrade', (req, socket, head) => {
+        proxyUpgradeToBackend(req, socket as net.Socket, head, origin);
       });
-    });
-    const publicAddr = publicServer.address() as net.AddressInfo;
-    publicOrigin =
-      advertised?.origin ?? `${tlsBundle ? 'https' : 'http'}://${host}:${publicAddr.port}`;
-    registerCleanup(async () => {
-      publicServer.closeAllConnections?.();
-      await new Promise<void>((done) => publicServer.close(() => done()));
-    });
+      await new Promise<void>((done, fail) => {
+        server.once('error', fail);
+        server.listen(port, host, () => {
+          server.off('error', fail);
+          done();
+        });
+      });
+      registerCleanup(async () => {
+        server.closeAllConnections();
+        await new Promise<void>((done) => server.close(() => done()));
+      });
+      const addr = server.address() as net.AddressInfo;
+      origin = advertised?.origin ?? `${tlsBundle ? 'https' : 'http'}://${host}:${addr.port}`;
+      return origin;
+    };
+    publicOrigin = await listenPublic(requestedPort);
+    siteOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
+    workerOrigin = options.splitOrigins ? await listenPublic(0) : publicOrigin;
 
     if (shouldStartDaemon) {
       const rustBin = await resolveRustBinaryOrBuild(
@@ -2866,6 +2893,9 @@ export async function startMobileSelfhostServer(
 
     const readyInfo: MobileSelfhostReadyInfo = {
       ready: true,
+      convexUrl: publicOrigin,
+      siteUrl: siteOrigin,
+      workerUrl: workerOrigin,
       httpsOrigin: publicOrigin,
       wsOrigin: publicOrigin.replace(/^http/i, 'ws'),
       caCertPath:
@@ -2939,6 +2969,7 @@ async function runCli() {
       port: { type: 'string' },
       'public-url': { type: 'string' },
       host: { type: 'string', default: DEFAULT_HOST },
+      'split-origins': { type: 'boolean', default: false },
       'http-only': { type: 'boolean', default: false },
       'cert-dir': { type: 'string' },
       'ready-file': { type: 'string' },
@@ -2966,6 +2997,7 @@ async function runCli() {
     publicUrl: values['public-url'],
     host: values.host,
     httpOnly: values['http-only'],
+    splitOrigins: values['split-origins'],
     certDir: values['cert-dir'],
     readyFile: values['ready-file'],
     rustBin: values['rust-bin'],

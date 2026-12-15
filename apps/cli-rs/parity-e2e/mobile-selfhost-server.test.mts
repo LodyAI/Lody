@@ -1053,3 +1053,76 @@ test('client creation publishes the verified workspace to both mobile directorie
     assert.equal(encrypted[0]!.genesisHash, vector.recordHashes[0]);
   }
 });
+
+test('--split-origins separates Convex, site and worker HTTPS routes', async (t) => {
+  const certDir = mkdtempSync(join(tmpdir(), 'lody-split-'));
+  t.after(() => rmSync(certDir, { recursive: true, force: true }));
+  const server = await startMobileSelfhostServer({
+    splitOrigins: true,
+    certDir,
+    port: 0,
+    startDaemon: false,
+    seedE2ee: false,
+  });
+  t.after(() => server.close());
+  const dispatcher = new Agent({ connect: { ca: readFileSync(server.caCertPath!, 'utf8') } });
+  t.after(() => dispatcher.close());
+  const { convexUrl, siteUrl, workerUrl, testAccount, workspaceId } = server.readyInfo;
+  assert.equal(new Set([convexUrl, siteUrl, workerUrl]).size, 3);
+  const discovery = await undiciFetch(convexUrl + '/.well-known/lody-configuration', {
+    dispatcher,
+  });
+  assert.partialDeepStrictEqual(await discovery.json(), {
+    controlApiUrl: convexUrl,
+    siteOrigin: siteUrl,
+    streamsSyncUrl: workerUrl,
+  });
+  const post = (url: string, body: unknown, bearer?: string) =>
+    undiciFetch(url, {
+      dispatcher,
+      method: 'POST',
+      body: JSON.stringify(body),
+      headers: {
+        'content-type': 'application/json',
+        ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+      },
+    });
+  const mutation = await post(siteUrl + '/api/mutation', {});
+  assert.equal(mutation.status, 410);
+  assert.equal(await mutation.text(), 'Mutation proxy is disabled');
+  for (const path of ['/api/query', '/api/action']) {
+    assert.equal((await post(siteUrl + path, {})).status, 403);
+  }
+  const { email, password } = testAccount;
+  const login = await post(siteUrl + '/api/auth/sign-in/email', { email, password });
+  const { token } = (await login.json()) as { token: string };
+  const jwt = await undiciFetch(siteUrl + '/api/auth/convex/token', {
+    dispatcher,
+    headers: { authorization: `Bearer ${token}` },
+  });
+  const query = await post(
+    convexUrl + '/api/query',
+    {
+      path: 'e2eeMembers:workspaces',
+      args: [{}],
+    },
+    ((await jwt.json()) as { token: string }).token
+  );
+  assert.equal(query.status, 200);
+  assert.partialDeepStrictEqual(await query.json(), { value: [] });
+  const upload = await undiciFetch(
+    workerUrl + `/api/workspaces/${workspaceId}/session-images/upload`,
+    {
+      dispatcher,
+      method: 'POST',
+      body: new Uint8Array(createTinyPngBuffer()),
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-session-id': 'session',
+        'x-file-mime-type': 'image/png',
+      },
+    }
+  );
+  assert.equal(upload.status, 200);
+  assert.partialDeepStrictEqual(await upload.json(), { image: { type: 'image' } });
+});
