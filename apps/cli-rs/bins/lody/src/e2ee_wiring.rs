@@ -1027,6 +1027,7 @@ struct RealtimeRpcStreamHandler {
 }
 
 struct DecodedRpcRequest {
+    feature: bool,
     request_id: [u8; 16],
     expires_at_ms: u64,
     method: String,
@@ -1140,7 +1141,13 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             }
         };
 
-        let req_body = decode_rpc_request_body(&plaintext)?;
+        let Ok(req_body) =
+            decode_rpc_request_body(&plaintext, &inbound.workspace_id, &inbound.machine_id)
+        else {
+            // Invalid or partial requests cannot become valid by reconnecting.
+            lody_telemetry::tracing::warn!("discarding malformed encrypted RPC body");
+            return Ok(None);
+        };
         if hex::encode(req_body.request_id) != inbound.envelope.id {
             return Err(PortError::new(
                 PortErrorKind::Conflict,
@@ -1151,6 +1158,18 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
         let requester_device_id_hex = hex::encode(requester_device_id);
         let e2ee_intent = extract_e2ee_intent(&req_body.params);
 
+        // An unsigned write is a permanent request rejection. Do not report it
+        // as a Streams credential failure and retry the same page indefinitely.
+        use lody_core::e2ee::rpc_secret::{E2eeRpcLane, e2ee_rpc_policy};
+        if req_body.feature
+            && e2ee_intent.is_none()
+            && e2ee_rpc_policy(&req_body.method).is_some_and(|p| p.lane == E2eeRpcLane::Write)
+        {
+            lody_telemetry::tracing::warn!(
+                "rejecting encrypted feature write without ExecutionIntentV2"
+            );
+            return Ok(None);
+        }
         let envelope = RemoteE2eeRpcEnvelope {
             workspace_id: WorkspaceId(inbound.workspace_id.clone()),
             machine_id: MachineId(inbound.machine_id.clone()),
@@ -1172,7 +1191,14 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             encrypted_frame: raw_frame.clone(),
         };
 
-        let request_digest: [u8; 32] = Sha256::digest(&raw_frame).into();
+        let feature = req_body.feature;
+        let mut hash = Sha256::new();
+        if feature {
+            // The feature protocol hashes packFrames, including each frame's BE length.
+            hash.update((raw_frame.len() as u32).to_be_bytes());
+        }
+        hash.update(&raw_frame);
+        let request_digest: [u8; 32] = hash.finalize().into();
         let req_id_arr = req_body.request_id;
         let controller_exec = Arc::clone(&self.controller);
         let runtime_exec = Arc::clone(&self.runtime);
@@ -1205,26 +1231,33 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                             .await
                     };
 
-                    let (kind, payload_val) = match exec_res {
-                        Ok(val) => (1_u8, val),
-                        Err(err) => (
-                            2_u8,
-                            json!({
-                                "type": "rpc_error",
-                                "message": err.message,
-                            }),
-                        ),
+                    let body = if feature {
+                        encode_feature_response(&req_id_arr, &request_digest, exec_res)?
+                    } else {
+                        let (kind, payload_val) = match exec_res {
+                            Ok(val) => (1_u8, val),
+                            Err(err) => (
+                                2_u8,
+                                json!({
+                                    "type": "rpc_error",
+                                    "message": err.message,
+                                }),
+                            ),
+                        };
+                        let payload_bytes = serde_json::to_vec(&payload_val).map_err(|err| {
+                            PortError::new(
+                                PortErrorKind::Internal,
+                                format!("encode response: {err}"),
+                            )
+                        })?;
+                        encode_rpc_response_body(
+                            &req_id_arr,
+                            &request_digest,
+                            kind,
+                            0,
+                            &payload_bytes,
+                        )?
                     };
-                    let payload_bytes = serde_json::to_vec(&payload_val).map_err(|err| {
-                        PortError::new(PortErrorKind::Internal, format!("encode response: {err}"))
-                    })?;
-                    let body = encode_rpc_response_body(
-                        &req_id_arr,
-                        &request_digest,
-                        kind,
-                        0,
-                        &payload_bytes,
-                    )?;
                     let epoch_key = controller_exec
                         .workspace_epoch_key(&ws_seal, active_epoch)?
                         .ok_or_else(|| {
@@ -1313,7 +1346,11 @@ fn extract_e2ee_intent(params: &Value) -> Option<String> {
         })
 }
 
-fn decode_rpc_request_body(plaintext: &[u8]) -> PortResult<DecodedRpcRequest> {
+fn decode_rpc_request_body(
+    plaintext: &[u8],
+    workspace: &str,
+    machine: &str,
+) -> PortResult<DecodedRpcRequest> {
     if plaintext.len() < 1 + 16 + 8 + 2 + 4 || plaintext[0] != 0 {
         return Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -1359,30 +1396,62 @@ fn decode_rpc_request_body(plaintext: &[u8]) -> PortResult<DecodedRpcRequest> {
         ));
     }
     let params_raw = &plaintext[params_start..];
-    let params: Value = if params_raw.is_empty() {
-        Value::Null
-    } else if let Ok(v) = serde_json::from_slice(params_raw) {
-        v
-    } else if params_raw.len() >= 8 {
-        // Feature chunk header [part_index: u32 BE][part_count: u32 BE][json_chunk]
-        serde_json::from_slice(&params_raw[8..]).map_err(|err| {
-            PortError::new(
-                PortErrorKind::InvalidInput,
-                format!("invalid encrypted RPC JSON params: {err}"),
-            )
-        })?
-    } else {
-        return Err(PortError::new(
+    // Direct RPCs carry raw JSON. Feature requests carry an indexed page
+    // containing the scoped request. Never dispatch a partial page as JSON.
+    let feature = params_raw.starts_with(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    let invalid = || {
+        PortError::new(
             PortErrorKind::InvalidInput,
             "invalid encrypted RPC params payload",
-        ));
+        )
+    };
+    let params = if feature {
+        let mut input: Value = serde_json::from_slice(&params_raw[8..]).map_err(|_| invalid())?;
+        let request = &input["request"];
+        if input["requestId"] != hex::encode(request_id)
+            || request["workspaceId"] != workspace
+            || request["machineId"] != machine
+            || request["method"] != method
+            || !request["params"].is_object()
+        {
+            return Err(invalid());
+        }
+        input["request"]["params"].take()
+    } else if params_raw.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(params_raw).map_err(|_| invalid())?
     };
     Ok(DecodedRpcRequest {
+        feature,
         request_id,
         expires_at_ms,
         method,
         params,
     })
+}
+
+// This transport journals one sealed reply per request. Return a bound
+// size error for a larger result instead of truncating it or sending raw JSON.
+fn encode_feature_response(
+    id: &[u8; 16],
+    digest: &[u8; 32],
+    result: PortResult<Value>,
+) -> PortResult<Vec<u8>> {
+    let outcome = match result {
+        Ok(value) => json!({"ok":true,"result":value}),
+        Err(error) => json!({"ok":false,"code":error.code.as_str(),"error":error.message}),
+    };
+    let mut bytes = serde_json::to_vec(&outcome)
+        .map_err(|_| PortError::new(PortErrorKind::Internal, "encode feature response"))?;
+    if bytes.len() > 256 * 1024 {
+        bytes = br#"{"ok":false,"code":"e2ee_query_too_large","error":"Request a smaller page or range."}"#.to_vec();
+    }
+    let mut page = Vec::with_capacity(8 + bytes.len());
+    page.extend_from_slice(&1_u32.to_be_bytes());
+    page.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    page.extend_from_slice(&bytes);
+    encode_rpc_response_body(id, digest, 1, 0, &page)
 }
 
 fn encode_rpc_response_body(

@@ -128,14 +128,47 @@ pub(super) async fn handle_create_session(
         .filter(|s| !s.is_empty())
         .and_then(|parent_id| resolve_tab_owner_meta(&meta_rows, parent_id));
 
-    let project_obj = resolve_project_object(
-        &snap.workspace_rows,
-        &meta_rows,
-        parsed.project_id.as_deref(),
-        parsed.branch.as_deref(),
-        parsed.use_worktree,
-        tab_owner.as_ref(),
-    );
+    // A catalog selection names a machine and its local project. Build a fresh
+    // reference instead of copying another session's checkout options or stale id-only metadata.
+    let project_obj = if tab_owner.is_none()
+        && let Some((owner, local_id)) = parsed
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.starts_with("github:"))
+            .and_then(|id| id.split_once(":local:"))
+    {
+        if owner != machine_id || local_id.trim().is_empty() {
+            return encode_result(
+                "createSession",
+                CreateSessionResult::Rejected {
+                    reason: Some(CreateSessionRejectReason::ProjectUnavailable),
+                },
+            );
+        }
+        let mut project = json!({"kind":"local", "localProjectId":local_id});
+        if parsed.use_worktree == Some(true) {
+            project["useWorktree"] = json!(true);
+            if let Some(branch) = parsed
+                .branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                project["branch"] = json!(branch);
+            }
+        }
+        Some(project)
+    } else {
+        resolve_project_object(
+            &snap.workspace_rows,
+            &meta_rows,
+            parsed.project_id.as_deref(),
+            parsed.branch.as_deref(),
+            parsed.use_worktree,
+            tab_owner.as_ref(),
+        )
+    };
     let project_id = parsed
         .project_id
         .as_deref()

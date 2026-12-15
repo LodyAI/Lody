@@ -107,6 +107,52 @@ fn dispatch(
     params: &Value,
 ) -> PortResult<Value> {
     match method {
+        "file/list-dir" => {
+            let rpc = context
+                .code_collab
+                .ok_or_else(|| PortError::capability_unavailable("codeCollabRpc"))?;
+            let params: SessionDirectoryParams = parse_params(params, method)?;
+            if params.v != 3 {
+                return Ok(json!({"status":"error","code":"unsupported_protocol"}));
+            }
+            let session = session_id(&params.session_id)?;
+            validate_max_chars(&params.path, "path", MAX_LIST_DIR_PATH_LEN)?;
+            validate_limit(params.limit, MAX_LIST_DIR_LIMIT)?;
+            let caller = scoped_code_collab_principal(
+                principal,
+                workspace_id,
+                &context.machine_id,
+                &session,
+            )?;
+            match rpc.list_dir(
+                &caller,
+                workspace_id,
+                &session,
+                None,
+                None,
+                &params.path,
+                params.limit,
+                None,
+            )? {
+                Ok(page) => {
+                    use lody_ports::CodeCollabDirEntryKind as Kind;
+                    let entries: Vec<_> = page
+                        .entries
+                        .into_iter()
+                        .filter_map(|entry| {
+                            let kind = match entry.kind {
+                                Kind::Dir => "directory",
+                                Kind::File => "file",
+                                Kind::Symlink | Kind::Special => return None,
+                            };
+                            Some(json!({"name":entry.name,"type":kind}))
+                        })
+                        .collect();
+                    Ok(json!({"status":"ok","entries":entries,"truncated":page.truncated}))
+                }
+                Err(error) => Ok(json!({"status":"error","code":error.code})),
+            }
+        }
         "machine/status" => machine_status(
             &context.service,
             &context.machine_id,
@@ -617,6 +663,15 @@ struct FileIndexParams {
     session_id: String,
     #[serde(default, deserialize_with = "present_non_null")]
     root_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SessionDirectoryParams {
+    v: u32,
+    session_id: String,
+    path: String,
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]

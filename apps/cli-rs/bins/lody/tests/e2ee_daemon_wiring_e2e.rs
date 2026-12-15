@@ -835,6 +835,7 @@ fn owner_execution_intent(
 }
 
 struct EncryptedRpcTestContext<'a> {
+    feature: bool,
     cloud: &'a Arc<Mutex<MockCloudState>>,
     owner: &'a OwnerGroupFixture,
     prep: &'a LocalE2eePrepareResponseV2,
@@ -878,7 +879,22 @@ async fn encrypted_rpc_call(
             .to_be_bytes(),
     );
     rpc_plain.extend_from_slice(method_bytes);
-    let params_bytes = wire_params.to_string().into_bytes();
+    let params_bytes = if context.feature {
+        let mut page = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        page.extend(
+            serde_json::to_vec(&json!({
+                "requestId": req_id_hex,
+                "request": {
+                    "workspaceId": context.workspace_id, "machineId": context.machine_id,
+                    "method": method, "params": wire_params,
+                }
+            }))
+            .expect("encode feature request"),
+        );
+        page
+    } else {
+        wire_params.to_string().into_bytes()
+    };
     rpc_plain.extend_from_slice(
         &u32::try_from(params_bytes.len())
             .expect("params length")
@@ -917,6 +933,9 @@ async fn encrypted_rpc_call(
     )
     .expect("seal request");
 
+    let mut digest = Sha256::new();
+    digest.update((sealed_req.len() as u32).to_be_bytes());
+    digest.update(&sealed_req);
     let mut response_changes = context.cloud.lock().notify.subscribe();
     {
         let mut state = context.cloud.lock();
@@ -998,6 +1017,22 @@ async fn encrypted_rpc_call(
     .expect("open encrypted response");
     assert_eq!(res_plain[0], 0);
     assert_eq!(&res_plain[1..17], &req_id_bytes);
+    if context.feature {
+        assert_eq!(&res_plain[17..49], &digest.finalize()[..]);
+        assert_eq!(res_plain[49], 1);
+        assert_eq!(&res_plain[50..54], &0_u32.to_be_bytes());
+        assert_eq!(
+            &res_plain[54..58],
+            &((res_plain.len() - 58) as u32).to_be_bytes()
+        );
+        assert_eq!(&res_plain[58..62], &1_u32.to_be_bytes());
+        assert_eq!(
+            &res_plain[62..66],
+            &((res_plain.len() - 66) as u32).to_be_bytes()
+        );
+        let response: Value = serde_json::from_slice(&res_plain[66..]).expect("feature response");
+        return (response["ok"] == true, response["result"].clone());
+    }
     let response: Value = serde_json::from_slice(&res_plain[58..]).expect("response payload json");
     (res_plain[49] == 1, response)
 }
@@ -1311,6 +1346,7 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
 
     // The same authenticated lody-ec stream now reaches real Code Collab and daemon methods.
     let rpc_context = EncryptedRpcTestContext {
+        feature: false,
         cloud: &cloud,
         owner: &owner,
         prep: &prep,
@@ -1318,6 +1354,43 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
         machine_id,
         base_ms,
     };
+    // A rejected unsigned feature write must not starve the next authenticated read.
+    let mobile = EncryptedRpcTestContext {
+        feature: true,
+        ..rpc_context
+    };
+    encrypted_rpc_call(
+        &mobile,
+        0xB1,
+        "local-project/control",
+        json!({"request":{}}),
+        None,
+        false,
+    )
+    .await;
+    let (ok, directory) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        encrypted_rpc_call(
+            &mobile,
+            0xB2,
+            "file/list-dir",
+            json!({"v":3,"sessionId":rpc_session_id.0,"path":"","limit":2000}),
+            None,
+            true,
+        ),
+    )
+    .await
+    .expect("directory response after denied write");
+    assert!(ok, "mobile request failed: {directory}");
+    assert_eq!(directory["status"], "ok");
+    assert!(
+        directory["entries"]
+            .as_array()
+            .expect("mobile directory")
+            .iter()
+            .any(|entry| entry["name"] == "real.txt" && entry["type"] == "file")
+    );
+
     let (list_ok, list_response) = encrypted_rpc_call(
         &rpc_context,
         0xA1,

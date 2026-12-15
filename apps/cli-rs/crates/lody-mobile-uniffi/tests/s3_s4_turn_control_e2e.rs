@@ -1255,11 +1255,19 @@ async fn s3_s4_full_roundtrip_on_real_disk_repo_engine_is_daemon_compatible() {
                 "machineId": machine_id,
                 "agentConfigId": "cfg-codex",
                 "title": "Parent Conversation",
+                "projectId": format!("{machine_id}:local:sample-repo"),
+                "branch": "unused-shared-branch",
                 "billingEntitlement": null,
             }),
         )
         .await
         .expect("createSession parent");
+    assert_eq!(
+        hub.read_session_meta_fields_map(&ws, sid_parent)
+            .expect("read local session meta")
+            .and_then(|m| m.get("project").cloned()),
+        Some(json!({"kind": "local", "localProjectId": "sample-repo"}))
+    );
 
     let parent_res: StatusViewCommandResult = serde_json::from_value(
         runtime
