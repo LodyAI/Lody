@@ -9,10 +9,10 @@ use lody_app::ApplicationService;
 use lody_entry::{AuthCredentialSource, resolve_auth_credential_source};
 use lody_entry::{
     DaemonHostConfig, DispatchPlan, LocalDaemonOptions, McpRequestContext, OneShotAction,
-    execute_offline_oneshot, format_restore_machine_id_error, format_restore_machine_id_output,
-    parse_cli_args, probe_live_daemon, run_daemon_runner_foreground, run_mcp_stdio_bridge,
-    serve_local_daemon_with_options, start_daemon_detached, stop_running_daemon,
-    try_execute_via_live_daemon,
+    execute_offline_oneshot_with_data_dir, format_restore_machine_id_error,
+    format_restore_machine_id_output, parse_cli_args, probe_live_daemon,
+    run_daemon_runner_foreground, run_mcp_stdio_bridge, serve_local_daemon_with_options,
+    start_daemon_detached, stop_running_daemon, try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
 #[cfg(feature = "connected")]
@@ -1276,7 +1276,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match execute_offline_oneshot(&runtime, action) {
+            match execute_offline_oneshot_with_data_dir(&runtime, Some(&effective_data_dir), action)
+            {
                 Ok(out) => {
                     println!("{out}");
                     ExitCode::SUCCESS
