@@ -2155,20 +2155,18 @@ pub(crate) fn session_startup_config_from_turn(
 pub(crate) async fn apply_turn_config_options(
     port: &Arc<dyn AcpSessionPort>,
     turn: &LoroPendingUserTurn,
-) {
+) -> lody_ports::PortResult<()> {
     let port_for_cfg = Arc::clone(port);
     let model_opt = turn.model_id.clone();
     let mode_opt = turn.mode_id.clone();
     let extra_opts = turn.config_option_values.clone();
-    tokio::task::spawn_blocking(move || {
+    match tokio::task::spawn_blocking(move || -> lody_ports::PortResult<()> {
         let mut applied_preset = false;
         if let Some(preset) = extra_opts.get("agent_preset")
             && preset.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_preset = true;
-            port_for_cfg
-                .set_config_option("agent_preset", preset)
-                .log_debug_if_err("loro_runner.set_agent_preset_option");
+            port_for_cfg.set_config_option("agent_preset", preset)?;
         }
 
         let mut applied_model = false;
@@ -2176,16 +2174,12 @@ pub(crate) async fn apply_turn_config_options(
             && !model_id.trim().is_empty()
         {
             applied_model = true;
-            port_for_cfg
-                .set_config_option("model", &json!(model_id))
-                .log_debug_if_err("loro_runner.set_model_option");
+            port_for_cfg.set_config_option("model", &json!(model_id))?;
         } else if let Some(model_val) = extra_opts.get("model")
             && model_val.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_model = true;
-            port_for_cfg
-                .set_config_option("model", model_val)
-                .log_debug_if_err("loro_runner.set_model_option");
+            port_for_cfg.set_config_option("model", model_val)?;
         }
 
         let mut applied_mode = false;
@@ -2195,33 +2189,25 @@ pub(crate) async fn apply_turn_config_options(
         {
             applied_mode = true;
             applied_perm_mode = true;
-            port_for_cfg
-                .set_config_option("mode", &json!(mode_id))
-                .log_debug_if_err("loro_runner.set_mode_option");
+            port_for_cfg.set_config_option("mode", &json!(mode_id))?;
         } else if let Some(mode_val) = extra_opts.get("mode")
             && mode_val.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_mode = true;
             applied_perm_mode = true;
-            port_for_cfg
-                .set_config_option("mode", mode_val)
-                .log_debug_if_err("loro_runner.set_mode_option");
+            port_for_cfg.set_config_option("mode", mode_val)?;
         } else if let Some(perm_val) = extra_opts.get("permission_mode")
             && perm_val.as_str().is_some_and(|s| !s.trim().is_empty())
         {
             applied_perm_mode = true;
-            port_for_cfg
-                .set_config_option("permission_mode", perm_val)
-                .log_debug_if_err("loro_runner.set_permission_mode_option");
+            port_for_cfg.set_config_option("permission_mode", perm_val)?;
         }
 
         for priority_key in ["ultracode", "fast_mode"] {
             if let Some(val) = extra_opts.get(priority_key) {
                 let valid = val.is_boolean() || val.as_str().is_some_and(|s| !s.trim().is_empty());
                 if valid {
-                    port_for_cfg
-                        .set_config_option(priority_key, val)
-                        .log_debug_if_err("loro_runner.set_config_option");
+                    port_for_cfg.set_config_option(priority_key, val)?;
                 }
             }
         }
@@ -2240,13 +2226,18 @@ pub(crate) async fn apply_turn_config_options(
             if !valid {
                 continue;
             }
-            port_for_cfg
-                .set_config_option(&k, &v)
-                .log_debug_if_err("loro_runner.set_config_option");
+            port_for_cfg.set_config_option(&k, &v)?;
         }
+        Ok(())
     })
     .await
-    .log_warn_if_err("loro_runner.apply_config_options_join");
+    {
+        Ok(res) => res,
+        Err(join_err) => Err(lody_ports::PortError::new(
+            lody_ports::PortErrorKind::Internal,
+            format!("apply_turn_config_options join failed: {join_err}"),
+        )),
+    }
 }
 
 pub(crate) fn map_native_activity(activity: AcpNativeActivity) -> NativeSessionActivity {

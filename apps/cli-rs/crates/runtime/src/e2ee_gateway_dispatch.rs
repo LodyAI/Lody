@@ -122,9 +122,15 @@ fn dispatch(
         ),
         "session/cancel" => session_cancel(&context.service, principal, workspace_id, params),
         "session/steer" => session_steer(&context.service, principal, workspace_id, params),
+        "session/withdraw-input" => {
+            session_withdraw_input(&context.service, principal, workspace_id, params)
+        }
         "session/fork" => session_fork(&context.service, principal, workspace_id, params),
         "session/generate-title" => {
             session_generate_title(&context.service, principal, workspace_id, params)
+        }
+        "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
+            session_preview(&context.service, principal, workspace_id, method, params)
         }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
         method if method.starts_with("code-collab/") => {
@@ -432,6 +438,68 @@ fn string_field(object: &Map<String, Value>, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn session_withdraw_input(
+    service: &Arc<dyn ApplicationService>,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: &Value,
+) -> PortResult<Value> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SessionWithdrawInputParams {
+        session_id: String,
+        user_turn_id: String,
+        requester_session_id: String,
+        user_id: String,
+    }
+
+    let params: SessionWithdrawInputParams = parse_params(params, "session/withdraw-input")?;
+    let session_id = session_id(&params.session_id)?;
+    let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
+    let requester_session_id = session_id_field(params.requester_session_id, "requesterSessionId")?;
+    let expected_uid = require_non_empty(params.user_id, "userId")?;
+    let caller_uid = verified_user_id(principal)?;
+    if expected_uid != caller_uid {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "session/withdraw-input userId does not match verified principal",
+        ));
+    }
+    let command = lody_app::AppCommand::McpSessionManage {
+        req: lody_app::McpSessionManageRequest {
+            workspace_id: workspace_id.clone(),
+            invoking_session_id: requester_session_id,
+            action: lody_app::McpSessionManageAction::WithdrawInput {
+                session_id: session_id.0.clone(),
+                user_turn_id: user_turn_id.clone(),
+            },
+        },
+    };
+    match service.execute(principal, command)? {
+        lody_app::AppResponse::McpOrchestration(lody_app::McpOrchestrationOutcome::Json {
+            payload,
+        }) => Ok(payload),
+        lody_app::AppResponse::McpOrchestration(lody_app::McpOrchestrationOutcome::Error {
+            error,
+        }) => Ok(json!({
+            "type": "session/withdraw-input_response",
+            "sessionId": session_id.0,
+            "userTurnId": user_turn_id,
+            "outcome": "error",
+            "error": error.message,
+        })),
+        other => Err(PortError::new(
+            PortErrorKind::Internal,
+            format!("unexpected withdraw-input response: {other:?}"),
+        )),
+    }
+}
+
+fn session_id_field(raw: String, key: &str) -> PortResult<SessionId> {
+    let trimmed = require_non_empty(raw, key)?;
+    Ok(SessionId(trimmed))
+}
+
 fn session_fork(
     service: &Arc<dyn ApplicationService>,
     principal: &VerifiedPrincipal,
@@ -499,6 +567,48 @@ fn session_generate_title(
         .to_wire_json());
     };
     json_value(port.generate_session_title(request)?.to_wire_json())
+}
+
+fn session_preview(
+    service: &Arc<dyn ApplicationService>,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    method: &str,
+    params: &Value,
+) -> PortResult<Value> {
+    let obj = params
+        .as_object()
+        .ok_or_else(|| invalid_input(format!("invalid {method} params: expected object")))?;
+    let sid_raw = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    session_id(sid_raw)?;
+    let requested_by = obj
+        .get("requestedByUserId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid_input("params.requestedByUserId must not be empty"))?;
+    let expected_account = match principal {
+        VerifiedPrincipal::EncryptedMember { account_id, .. } => account_id.0.as_str(),
+        _ => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_feature_requester",
+            ));
+        }
+    };
+    if requested_by != expected_account {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_requester",
+        ));
+    }
+    if !service.has_web_preview() {
+        return Err(PortError::capability_unavailable("webPreview"));
+    }
+    service.web_preview(principal, workspace_id, method, params.clone())
 }
 
 #[derive(Deserialize)]

@@ -1,11 +1,17 @@
+#[path = "mcp_today_mentions.rs"]
+mod mentions;
+
+use self::mentions::{
+    TodayMentionResolver, TodayRichText, check_mentions_preserved, configure_today_text_styles,
+    hydrate_today_text, read_node_rich_text, write_node_rich_text,
+};
 use crate::DaemonRuntime;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate};
 use lody_app::{PortError, PortErrorKind, PortResult, VerifiedPrincipal, WorkspaceId};
 use lody_ports::{DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, encode_uri_component};
 use loro::{
-    Container, ExportMode, LoroDoc, LoroMap, LoroText, LoroTree, LoroValue, TreeID, TreeParentId,
-    ValueOrContainer,
+    ExportMode, LoroDoc, LoroMap, LoroTree, LoroValue, TreeID, TreeParentId, ValueOrContainer,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -15,7 +21,6 @@ use url::Url;
 const TODAY_OUTLINE_TREE: &str = "outline";
 const TODAY_FRACTIONAL_INDEX_JITTER: u8 = 4;
 const TODAY_DOC_PREFIX: &str = "today-";
-const TODAY_MENTION_CHAR: char = '\u{FFFC}';
 const DEFAULT_READ_DEPTH: usize = 3;
 const DEFAULT_READ_LIMIT: usize = 200;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
@@ -393,6 +398,7 @@ fn open_today_doc(
     doc_id: &str,
 ) -> PortResult<(LoroDoc, bool)> {
     let doc = LoroDoc::new();
+    configure_today_text_styles(&doc);
     let tree = doc.get_tree(TODAY_OUTLINE_TREE);
     tree.enable_fractional_index(TODAY_FRACTIONAL_INDEX_JITTER);
 
@@ -478,14 +484,6 @@ fn persist_today_doc(
     Ok(())
 }
 
-fn read_node_text(meta: &LoroMap) -> String {
-    match meta.get("text") {
-        Some(ValueOrContainer::Container(Container::Text(text))) => text.to_string(),
-        Some(ValueOrContainer::Value(LoroValue::String(s))) => s.to_string(),
-        _ => String::new(),
-    }
-}
-
 fn read_node_todo(meta: &LoroMap) -> Option<&'static str> {
     match meta.get("todo") {
         Some(ValueOrContainer::Value(LoroValue::String(s))) => match s.as_str() {
@@ -502,25 +500,6 @@ fn read_node_collapsed(meta: &LoroMap) -> bool {
         meta.get("collapsed"),
         Some(ValueOrContainer::Value(LoroValue::Bool(true)))
     )
-}
-
-fn write_node_text(meta: &LoroMap, new_text: &str) -> PortResult<()> {
-    let text_container = match meta.get("text") {
-        Some(ValueOrContainer::Container(Container::Text(existing))) => existing,
-        _ => meta
-            .insert_container("text", LoroText::new())
-            .map_err(map_loro_err)?,
-    };
-    let current_len = text_container.len_unicode();
-    if current_len > 0 {
-        text_container
-            .delete(0, current_len)
-            .map_err(map_loro_err)?;
-    }
-    if !new_text.is_empty() {
-        text_container.insert(0, new_text).map_err(map_loro_err)?;
-    }
-    Ok(())
 }
 
 fn write_node_todo(meta: &LoroMap, state: Option<&str>) -> PortResult<()> {
@@ -547,12 +526,12 @@ struct FlatNode {
     id_str: String,
     parent_str: Option<String>,
     depth: usize,
-    text: String,
+    rich: TodayRichText,
     todo: Option<&'static str>,
     collapsed: bool,
     child_count: usize,
     descendant_count: usize,
-    ancestors: Vec<(String, String)>,
+    ancestors: Vec<(String, TodayRichText)>,
 }
 
 fn collect_tree_children(tree: &LoroTree, parent: TreeParentId) -> Vec<TreeID> {
@@ -581,7 +560,7 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
         tree: &LoroTree,
         parent: Option<TreeID>,
         depth: usize,
-        ancestors: &[(String, String)],
+        ancestors: &[(String, TodayRichText)],
         desc_cache: &mut HashMap<TreeID, usize>,
         out: &mut Vec<FlatNode>,
     ) {
@@ -592,13 +571,13 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
         let kids = collect_tree_children(tree, parent_id);
         for tid in kids {
             let id_str = tid.to_string();
-            let (text, todo, collapsed) = match tree.get_meta(tid) {
+            let (rich, todo, collapsed) = match tree.get_meta(tid) {
                 Ok(meta) => (
-                    read_node_text(&meta),
+                    read_node_rich_text(&meta),
                     read_node_todo(&meta),
                     read_node_collapsed(&meta),
                 ),
-                Err(_) => (String::new(), None, false),
+                Err(_) => (TodayRichText::default(), None, false),
             };
             let direct_kids = collect_tree_children(tree, TreeParentId::Node(tid));
             let child_count = direct_kids.len();
@@ -608,7 +587,7 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
                 id_str: id_str.clone(),
                 parent_str: parent.map(|p| p.to_string()),
                 depth,
-                text: text.clone(),
+                rich: rich.clone(),
                 todo,
                 collapsed,
                 child_count,
@@ -617,7 +596,7 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
             });
             if child_count > 0 {
                 let mut next_ancestors = ancestors.to_vec();
-                next_ancestors.push((id_str, text));
+                next_ancestors.push((id_str, rich));
                 visit(tree, Some(tid), depth + 1, &next_ancestors, desc_cache, out);
             }
         }
@@ -633,6 +612,7 @@ fn node_to_json(
     date: &str,
     doc_id: &str,
     node: &FlatNode,
+    resolver: &TodayMentionResolver,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("id".into(), json!(node.id_str));
@@ -657,12 +637,15 @@ fn node_to_json(
     obj.insert("collapsed".into(), json!(node.collapsed));
     obj.insert("childCount".into(), json!(node.child_count));
     obj.insert("descendantCount".into(), json!(node.descendant_count));
-    obj.insert("text".into(), json!(node.text));
-    obj.insert("mentions".into(), json!([]));
+    obj.insert("text".into(), json!(resolver.render_rich_text(&node.rich)));
+    obj.insert(
+        "mentions".into(),
+        Value::Array(resolver.resolve_mentions(&node.rich.mentions)),
+    );
     Value::Object(obj)
 }
 
-fn render_markdown(nodes: &[FlatNode]) -> String {
+fn render_markdown(nodes: &[FlatNode], resolver: &TodayMentionResolver) -> String {
     let mut lines = Vec::with_capacity(nodes.len());
     for node in nodes {
         let indent = "  ".repeat(node.depth);
@@ -671,7 +654,8 @@ fn render_markdown(nodes: &[FlatNode]) -> String {
             Some("done") => "- [x] ",
             _ => "- ",
         };
-        let escaped = node.text.replace('\n', &format!("\n{indent}  "));
+        let rendered = resolver.render_rich_text(&node.rich);
+        let escaped = rendered.replace('\n', &format!("\n{indent}  "));
         lines.push(format!("{indent}{prefix}{escaped}"));
     }
     lines.join("\n")
@@ -785,10 +769,13 @@ pub(crate) fn handle_today_read(
                 .collect();
             let truncated = depth_filtered.len() > limit || depth_filtered.len() < total_nodes;
             let bounded: Vec<FlatNode> = depth_filtered.into_iter().take(limit).collect();
-            let markdown = render_markdown(&bounded);
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let markdown = render_markdown(&bounded, &resolver);
             let nodes_json: Vec<Value> = bounded
                 .iter()
-                .map(|n| node_to_json(&workspace_id.0, &user_id, &date, &doc_id, n))
+                .map(|n| node_to_json(&workspace_id.0, &user_id, &date, &doc_id, n, &resolver))
                 .collect();
 
             Ok(json!({
@@ -907,6 +894,9 @@ pub(crate) fn handle_today_read(
                 to.as_deref(),
             )?;
 
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
             let mut hits = Vec::new();
             let mut scanned_pages = 0usize;
             let mut truncated = false;
@@ -925,7 +915,10 @@ pub(crate) fn handle_today_read(
                         continue;
                     }
                     if let Some(ref q) = query_lower
-                        && !node.text.to_ascii_lowercase().contains(q)
+                        && !resolver
+                            .render_rich_text(&node.rich)
+                            .to_lowercase()
+                            .contains(q)
                     {
                         continue;
                     }
@@ -933,12 +926,15 @@ pub(crate) fn handle_today_read(
                         truncated = true;
                         break;
                     }
-                    let mut val = node_to_json(&workspace_id.0, &uid, &date, &doc_id, &node);
+                    let mut val =
+                        node_to_json(&workspace_id.0, &uid, &date, &doc_id, &node, &resolver);
                     if let Some(map) = val.as_object_mut() {
                         let ancestors_json: Vec<Value> = node
                             .ancestors
                             .iter()
-                            .map(|(aid, atext)| json!({ "id": aid, "text": atext }))
+                            .map(|(aid, arich)| {
+                                json!({ "id": aid, "text": resolver.render_rich_text(arich) })
+                            })
                             .collect();
                         map.insert("ancestors".into(), Value::Array(ancestors_json));
                     }
@@ -1058,12 +1054,12 @@ fn create_node_with_content(
     tree: &LoroTree,
     parent: TreeParentId,
     index: usize,
-    text: &str,
+    rich: &TodayRichText,
     todo: Option<&str>,
 ) -> PortResult<TreeID> {
     let tid = tree.create_at(parent, index).map_err(map_loro_err)?;
     let meta = tree.get_meta(tid).map_err(map_loro_err)?;
-    write_node_text(&meta, text)?;
+    write_node_rich_text(&meta, rich)?;
     if let Some(t) = todo {
         write_node_todo(&meta, Some(t))?;
     }
@@ -1188,7 +1184,8 @@ pub(crate) fn handle_today_edit(
                             (base_parent, idx)
                         }
                     };
-                    let tid = create_node_with_content(&tree, parent, idx, &item.text, item.todo)?;
+                    let rich = hydrate_today_text(&item.text, &workspace_id.0);
+                    let tid = create_node_with_content(&tree, parent, idx, &rich, item.todo)?;
                     let id_str = tid.to_string();
                     created_links.push(build_today_node_link(
                         &workspace_id.0,
@@ -1201,7 +1198,8 @@ pub(crate) fn handle_today_edit(
                 }
             } else {
                 let todo_opt = if is_todo { Some("todo") } else { None };
-                let tid = create_node_with_content(&tree, base_parent, base_idx, text, todo_opt)?;
+                let rich = hydrate_today_text(text, &workspace_id.0);
+                let tid = create_node_with_content(&tree, base_parent, base_idx, &rich, todo_opt)?;
                 let id_str = tid.to_string();
                 created_links.push(build_today_node_link(
                     &workspace_id.0,
@@ -1253,31 +1251,23 @@ pub(crate) fn handle_today_edit(
                     ),
                 ));
             }
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
             let meta = tree.get_meta(tid).map_err(map_loro_err)?;
-            let existing_text = read_node_text(&meta);
-            if let Some(expected) = expect_text
-                && existing_text != expected
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "Node text does not match expectText",
-                ));
+            let existing_rich = read_node_rich_text(&meta);
+            if let Some(expected) = expect_text {
+                let rendered_existing = resolver.render_rich_text(&existing_rich);
+                if rendered_existing != expected && existing_rich.text != expected {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        "Node text does not match expectText",
+                    ));
+                }
             }
-            let existing_mentions = existing_text
-                .chars()
-                .filter(|&c| c == TODAY_MENTION_CHAR)
-                .count();
-            let new_mentions = new_text
-                .chars()
-                .filter(|&c| c == TODAY_MENTION_CHAR)
-                .count();
-            if existing_mentions > new_mentions && !allow_drop {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "Editing this node would drop an existing mention. Pass allowDropMentions: true to confirm.",
-                ));
-            }
-            write_node_text(&meta, new_text)?;
+            let next_rich = hydrate_today_text(new_text, &workspace_id.0);
+            check_mentions_preserved(&existing_rich.mentions, &next_rich.mentions, allow_drop)?;
+            write_node_rich_text(&meta, &next_rich)?;
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
 
             let updated_flat = flatten_tree(&tree, None)
@@ -1287,7 +1277,7 @@ pub(crate) fn handle_today_edit(
                     PortError::new(PortErrorKind::Internal, "Updated node missing after edit")
                 })?;
             Ok(json!({
-                "node": node_to_json(&workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat),
+                "node": node_to_json(&workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat, &resolver),
                 "sync": sync,
             }))
         }
@@ -1313,6 +1303,9 @@ pub(crate) fn handle_today_edit(
                 order.push((target.user_id, target.date, tid));
             }
 
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
             let mut updated_map: HashMap<(String, String, TreeID), Value> = HashMap::new();
             for ((uid, date), tids) in by_page {
                 let doc_id = today_doc_id(&uid, &date);
@@ -1352,7 +1345,7 @@ pub(crate) fn handle_today_edit(
                     if let Some(node) = flat.iter().find(|n| n.id == tid) {
                         updated_map.insert(
                             (uid.clone(), date.clone(), tid),
-                            node_to_json(&workspace_id.0, &uid, &date, &doc_id, node),
+                            node_to_json(&workspace_id.0, &uid, &date, &doc_id, node, &resolver),
                         );
                     }
                 }
@@ -1657,20 +1650,49 @@ mod today_runtime_tests {
     fn root_texts(tree: &LoroTree) -> Vec<String> {
         collect_tree_children(tree, TreeParentId::Root)
             .into_iter()
-            .map(|id| read_node_text(&tree.get_meta(id).unwrap()))
+            .map(|id| read_node_rich_text(&tree.get_meta(id).unwrap()).text)
             .collect()
     }
 
     #[test]
     fn today_tree_move_preserves_order_for_same_parent_before_after_and_under() {
         let doc = LoroDoc::new();
+        configure_today_text_styles(&doc);
         let tree = doc.get_tree(TODAY_OUTLINE_TREE);
         tree.enable_fractional_index(TODAY_FRACTIONAL_INDEX_JITTER);
 
-        let a = create_node_with_content(&tree, TreeParentId::Root, 0, "A", None).unwrap();
-        let b = create_node_with_content(&tree, TreeParentId::Root, 1, "B", None).unwrap();
-        let c = create_node_with_content(&tree, TreeParentId::Root, 2, "C", None).unwrap();
-        let d = create_node_with_content(&tree, TreeParentId::Root, 3, "D", None).unwrap();
+        let a = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            0,
+            &hydrate_today_text("A", "ws"),
+            None,
+        )
+        .unwrap();
+        let b = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            1,
+            &hydrate_today_text("B", "ws"),
+            None,
+        )
+        .unwrap();
+        let c = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            2,
+            &hydrate_today_text("C", "ws"),
+            None,
+        )
+        .unwrap();
+        let d = create_node_with_content(
+            &tree,
+            TreeParentId::Root,
+            3,
+            &hydrate_today_text("D", "ws"),
+            None,
+        )
+        .unwrap();
 
         // Move [A, B] after D -> [C, D, A, B]
         apply_today_tree_move(&tree, &[a, b], None, None, Some(d)).unwrap();
@@ -1689,7 +1711,7 @@ mod today_runtime_tests {
         assert_eq!(root_texts(&tree), vec!["A", "D", "C"]);
         let a_kids: Vec<String> = collect_tree_children(&tree, TreeParentId::Node(a))
             .into_iter()
-            .map(|id| read_node_text(&tree.get_meta(id).unwrap()))
+            .map(|id| read_node_rich_text(&tree.get_meta(id).unwrap()).text)
             .collect();
         assert_eq!(a_kids, vec!["B"]);
 

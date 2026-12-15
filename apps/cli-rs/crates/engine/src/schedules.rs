@@ -10,6 +10,10 @@ use lody_ports::{
 
 #[path = "ts_schedule_exec.rs"]
 mod ts_schedule_exec;
+#[path = "ts_schedule_messages.rs"]
+pub(crate) mod ts_schedule_messages;
+#[path = "ts_schedule_validation.rs"]
+mod ts_schedule_validation;
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, TxId, WirePatch, WirePath, WritePrecondition};
@@ -17,6 +21,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
 pub(super) fn ts_execution_eligible(
     row: &TsScheduleRegistryRow,
     doc: &ParsedTsScheduleDoc,
@@ -1159,6 +1164,22 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         self.get_ts_executable_schedule_impl(workspace_id, schedule_id)
     }
 
+    fn get_ts_executable_schedule_for_run(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        allow_disabled: bool,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
+        self.get_ts_executable_schedule_for_run_impl(workspace_id, schedule_id, allow_disabled)
+    }
+
+    fn list_ts_manual_run_requests(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<lody_ports::TsManualRunRequest>> {
+        self.list_ts_manual_run_requests_impl(workspace_id)
+    }
+
     fn inspect_schedule_run_authority(
         &self,
         workspace_id: &WorkspaceId,
@@ -1443,6 +1464,27 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         )
     }
 
+    fn validate_schedule_draft(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        draft: &Value,
+    ) -> PortResult<()> {
+        let valid_sched = validate_schedule_identifier("scheduleId", schedule_id)?;
+        self.preflight_draft_for_target(workspace_id, author, &valid_sched, draft)
+    }
+
+    fn has_ts_schedule_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<bool> {
+        Ok(self
+            .doc_read_with_tx(workspace_id, &schedule_doc_room(schedule_id))?
+            .is_some())
+    }
+
     fn create_schedule(
         &self,
         workspace_id: &WorkspaceId,
@@ -1482,6 +1524,16 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         schedule_id: &str,
     ) -> PortResult<()> {
         self.delete_schedule_impl(workspace_id, author, schedule_id)
+    }
+
+    fn request_run(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        manual_run_id: &str,
+    ) -> PortResult<()> {
+        self.request_run_impl(workspace_id, author, schedule_id, manual_run_id)
     }
 }
 

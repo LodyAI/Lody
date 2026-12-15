@@ -22,9 +22,8 @@ use super::send_queue::build_turn_input_config;
 use super::{
     S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
     decode_params, derive_owner_hex_from_seed, encode_result, load_session_meta_fields_cas,
-    now_epoch_ms, now_iso, read_machine_doc_fields, read_mode, read_session_doc_root,
-    require_user_id, require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str,
-    validate_non_empty_session_id,
+    now_epoch_ms, now_iso, read_machine_rows, read_mode, read_session_doc_root, require_user_id,
+    require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str, validate_non_empty_session_id,
 };
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::commands::is_precondition_failed;
@@ -102,15 +101,20 @@ pub(super) async fn handle_create_session(
         );
     }
 
-    let machine_fields = match read_machine_doc_fields(runtime, &ws, &machine_id).await {
-        Some(f) => Some(f),
-        None => snap.machine_rows.get(&machine_id).map(|rows| {
-            doc_fields_from_meta(rows, &format!("machine-{machine_id}"))
-                .into_iter()
-                .collect()
-        }),
+    let fresh_rows = read_machine_rows(runtime, &ws, &machine_id).await;
+    let rows = fresh_rows
+        .as_ref()
+        .or_else(|| snap.machine_rows.get(&machine_id));
+    let Some((cli_type, agent_type)) =
+        rows.and_then(|rows| resolve_agent_identity(rows, &machine_id, &agent_config_id))
+    else {
+        return encode_result(
+            "createSession",
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::AgentUnavailable),
+            },
+        );
     };
-    let (cli_type, agent_type) = resolve_agent_identity(&machine_fields, &agent_config_id);
     let history_backend = if parsed.prefer_roost == Some(true) {
         "roost"
     } else {
@@ -212,13 +216,9 @@ pub(super) async fn handle_create_session(
         ("lastUserActivityAt", json!(now_ms)),
         ("agentConfigId", json!(agent_config_id)),
         ("projectId", json!(project_id)),
+        ("cliType", json!(cli_type)),
+        ("agentType", json!(agent_type)),
     ];
-    if let Some(ref cli) = cli_type {
-        meta_map.push(("cliType", json!(cli)));
-    }
-    if let Some(ref ag) = agent_type {
-        meta_map.push(("agentType", json!(ag)));
-    }
     if let Some(ref proj) = project_obj {
         meta_map.push(("project", proj.clone()));
     }
@@ -295,8 +295,8 @@ pub(super) async fn handle_create_session(
             images: None,
             files: None,
             quotes: (!quotes.is_empty()).then_some(quotes.clone()),
-            cli_type: cli_type.clone(),
-            agent_type: agent_type.clone(),
+            cli_type: Some(cli_type.clone()),
+            agent_type: Some(agent_type.clone()),
             switch_agent_config_id: None,
             resume: None,
             model_id: parsed.model_id.clone(),
@@ -390,8 +390,8 @@ pub(super) async fn handle_create_session(
             .map(|(owner, _)| owner)
             .or_else(|| trimmed_str(parsed.parent_session_id.map(Value::String).as_ref())),
         created_at: iso,
-        cli_type,
-        agent_type,
+        cli_type: Some(cli_type),
+        agent_type: Some(agent_type),
     };
     encode_result(
         "createSession",
@@ -688,10 +688,14 @@ pub(super) async fn handle_respond_permission(
                 ));
             }
 
+            // The daemon stores permissionRequest as a single LoroValue. Replace
+            // it under the read transaction's CAS, preserving the request fields.
+            let mut answered = existing_perm.clone();
+            answered["outcome"] = outcome_val.clone();
             let ops = vec![json!({
                 "op": "set",
-                "path": ["history", h_idx, "items", i_idx, "permissionRequest", "outcome"],
-                "value": outcome_val.clone(),
+                "path": ["history", h_idx, "items", i_idx, "permissionRequest"],
+                "value": answered,
             })];
             match apply_doc_patch_cas(&doc, ops, room_tx_id).await? {
                 Ok(_) => {
@@ -829,33 +833,43 @@ fn map_quota_reject(reason: QuotaReason) -> CreateSessionRejectReason {
 }
 
 fn resolve_agent_identity(
-    machine_fields: &Option<BTreeMap<String, Value>>,
+    rows: &[FlockRow],
+    machine_id: &str,
     agent_config_id: &str,
-) -> (Option<String>, Option<String>) {
-    let Some(fields) = machine_fields else {
-        return (None, None);
-    };
-    let configs = fields
-        .get("agentConfigs")
-        .or_else(|| fields.get("agents"))
-        .and_then(Value::as_array);
-    let Some(list) = configs else {
-        return (None, None);
-    };
-    for item in list {
-        let id = item
-            .get("id")
-            .or_else(|| item.get("agentConfigId"))
-            .and_then(Value::as_str)
-            .map(str::trim);
-        if id == Some(agent_config_id) {
-            return (
-                trimmed_str(item.get("cliType")),
-                trimmed_str(item.get("agentType")),
-            );
+) -> Option<(String, String)> {
+    // Match creationOptions: current machine flocks store one keyed row per provider.
+    // Omitting either field makes the daemon interpret a custom session as builtin/codex.
+    let fields;
+    let config = if let Some(row) = rows.iter().find(|row| {
+        row.key.len() == 2 && row.key[0] == "agentConfig" && row.key[1] == agent_config_id
+    }) {
+        let value = row.value.as_ref()?;
+        if value.get("machineId")?.as_str()? != machine_id
+            || value.get("id")?.as_str()? != agent_config_id
+        {
+            return None;
         }
+        value
+    } else {
+        fields = doc_fields_from_meta(rows, &format!("machine-{machine_id}"))
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        fields
+            .get("agentConfigs")
+            .or_else(|| fields.get("agents"))?
+            .as_array()?
+            .iter()
+            .find(|item| {
+                trimmed_str(item.get("id").or_else(|| item.get("agentConfigId"))).as_deref()
+                    == Some(agent_config_id)
+            })?
+    };
+    if config.get("needsReview") == Some(&Value::Bool(true)) {
+        return None;
     }
-    (None, None)
+    let cli = trimmed_str(config.get("cliType"))?;
+    matches!(cli.as_str(), "builtin" | "registry" | "custom")
+        .then_some((cli, trimmed_str(config.get("agentType"))?))
 }
 
 fn resolve_project_object(
@@ -1031,6 +1045,14 @@ fn same_permission_outcome(a: &Value, b: &Value) -> bool {
         && a.get("answers") == b.get("answers")
 }
 
+// The mobile projection uses toolCallId for daemon tool calls. Older items may
+// carry itemId or id instead. The enclosing entry and request must also match.
+fn permission_item_matches(item: &Value, id: &str) -> bool {
+    ["toolCallId", "itemId", "id"]
+        .iter()
+        .any(|key| item.get(key).and_then(Value::as_str) == Some(id))
+}
+
 fn find_loro_permission_item<'a>(
     history: &'a [Value],
     target_entry_id: Option<&str>,
@@ -1048,8 +1070,7 @@ fn find_loro_permission_item<'a>(
         };
         for (i_idx, item) in items.iter().enumerate() {
             if let Some(iid) = target_item_id
-                && item.get("itemId").and_then(Value::as_str) != Some(iid)
-                && item.get("id").and_then(Value::as_str) != Some(iid)
+                && !permission_item_matches(item, iid)
             {
                 continue;
             }
@@ -1084,8 +1105,7 @@ fn find_roost_permission_turn(
         };
         for item in items {
             if let Some(expected_iid) = target_item_id
-                && item.get("itemId").and_then(Value::as_str) != Some(expected_iid)
-                && item.get("id").and_then(Value::as_str) != Some(expected_iid)
+                && !permission_item_matches(item, expected_iid)
             {
                 continue;
             }

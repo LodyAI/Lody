@@ -3373,4 +3373,358 @@ fn sqlite_automation_fast_exit_failure_outcome_inflight_cancel_and_read_invalida
     let woken = store.actionable_receipts(&scope, 6_500, 10).unwrap();
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].id, b_rcpt.id);
+
+    // 6) Atomic update_receipt_if_state CAS: rejects stale expected_state and preserves Cancelling.
+    let cas_miss = store
+        .update_receipt_if_state(
+            &scope,
+            &b_rcpt.id,
+            AutomationReceiptState::Accepted,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Superseded,
+                reason: Some("stale".to_string()),
+                turn_id: None,
+                attempts: 1,
+                retry_at: None,
+                now_ms: 6_600,
+            },
+        )
+        .unwrap();
+    assert!(!cas_miss);
+    assert_eq!(
+        store
+            .get_receipt(&scope, &b_rcpt.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Blocked
+    );
+    let cas_hit = store
+        .update_receipt_if_state(
+            &scope,
+            &b_rcpt.id,
+            AutomationReceiptState::Blocked,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Resolved,
+                reason: None,
+                turn_id: None,
+                attempts: 1,
+                retry_at: Some(6_600),
+                now_ms: 6_600,
+            },
+        )
+        .unwrap();
+    assert!(cas_hit);
+
+    // 7) wants_read_sessions retains demand across Matched wait with non-terminal receipt,
+    //    and releases demand once receipt settles terminal.
+    let matched_wait = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: Some("matched-demand".to_string()),
+                reason: Some("ci".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            7_000,
+        )
+        .unwrap();
+    store.claim_wait(&scope, &matched_wait.id, 7_000).unwrap();
+    let matched_rcpt = store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: matched_wait.id.clone(),
+                reads: vec!["github.pullRequests".to_string()],
+                evidence: Vec::new(),
+                now_ms: 7_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "matched pr".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .wants_read_sessions(&scope, "github.pullRequests")
+            .unwrap()
+            .contains(&sid)
+    );
+    assert!(
+        store
+            .update_receipt_if_state(
+                &scope,
+                &matched_rcpt.id,
+                AutomationReceiptState::Accepted,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Cancelled,
+                    reason: Some("done".to_string()),
+                    turn_id: None,
+                    attempts: 0,
+                    retry_at: None,
+                    now_ms: 7_100,
+                },
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .wants_read_sessions(&scope, "github.pullRequests")
+            .unwrap()
+            .contains(&sid)
+    );
+
+    // 8) Slot supersession of Queued receipt marks Cancelling with retry_at = Some(now_ms)
+    //    and supersedes non-inflight receipts with retry_at = None.
+    assert!(
+        store
+            .update_receipt_if_state(
+                &scope,
+                &b_rcpt.id,
+                AutomationReceiptState::Resolved,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Queued,
+                    reason: None,
+                    turn_id: Some(TurnId("t_slot_sup".to_string())),
+                    attempts: 1,
+                    retry_at: Some(99_000),
+                    now_ms: 7_200,
+                },
+            )
+            .unwrap()
+    );
+    let _replacement = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => false".to_string(),
+                key: Some("wake-blocked".to_string()),
+                reason: Some("new slot".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            7_500,
+        )
+        .unwrap();
+    let sup_rcpt = store.get_receipt(&scope, &b_rcpt.id).unwrap().unwrap();
+    assert_eq!(sup_rcpt.state, AutomationReceiptState::Cancelling);
+    assert_eq!(sup_rcpt.reason.as_deref(), Some("guard:slot_superseded"));
+    assert_eq!(sup_rcpt.retry_at, Some(7_500));
+    let actionable_sup = store.actionable_receipts(&scope, 7_500, 10).unwrap();
+    assert!(actionable_sup.iter().any(|r| r.id == b_rcpt.id));
+}
+
+#[test]
+fn i16_unread_completed_and_acknowledge_read_assistant_turns_lifecycle() {
+    use lody_ports::{
+        AcceptOperationRequest, OperationItemRecord, OperationItemStatus, OperationKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let layout = SqliteDataLayout::new(dir.path());
+    let store = SqliteStore::open(layout.clone()).unwrap();
+    let ws = WorkspaceId("ws_ack".to_string());
+    let req_sid = SessionId("sess_parent".to_string());
+    let uid = UserId("user_ack".to_string());
+
+    // Seed two operations: a 2-target chat_many op and a 1-target create op.
+    let accept_multi = |op_id: &str| AcceptOperationRequest {
+        workspace_id: ws.clone(),
+        owner_machine_id: "m1".to_string(),
+        requester_session_id: req_sid.clone(),
+        requester_user_id: uid.clone(),
+        operation_id: op_id.to_string(),
+        kind: OperationKind::SessionChat,
+        fingerprint: format!("fp_{op_id}"),
+        canonical_command_json: "{}".to_string(),
+        frozen_config_json: "{}".to_string(),
+        initiator_chain_depth: 0,
+        created_at_ms: 1_000,
+        deadline_at_ms: 61_000,
+        initial_items: vec![
+            OperationItemRecord {
+                index: 0,
+                key: "k0".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some("child_a".to_string()),
+                user_turn_id: Some("ut_a".to_string()),
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: false,
+                input_durable: true,
+            },
+            OperationItemRecord {
+                index: 1,
+                key: "k1".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some("child_b".to_string()),
+                user_turn_id: Some("ut_b".to_string()),
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: false,
+                input_durable: true,
+            },
+        ],
+    };
+    store
+        .accept_or_match_operation(&accept_multi("op_multi"))
+        .unwrap();
+    store
+        .settle_operation_by_target(
+            "child_a",
+            "ut_a",
+            OperationItemStatus::Succeeded,
+            Some("asst_a"),
+            Some("done a"),
+            None,
+            false,
+            2_000,
+        )
+        .unwrap();
+    store
+        .settle_operation_by_target(
+            "child_b",
+            "ut_b",
+            OperationItemStatus::Succeeded,
+            Some("asst_b"),
+            Some("done b"),
+            None,
+            false,
+            2_100,
+        )
+        .unwrap();
+
+    // Create a second op that we acknowledge directly via operation receipt.
+    store
+        .accept_or_match_operation(&AcceptOperationRequest {
+            workspace_id: ws.clone(),
+            owner_machine_id: "m1".to_string(),
+            requester_session_id: req_sid.clone(),
+            requester_user_id: uid.clone(),
+            operation_id: "op_direct".to_string(),
+            kind: OperationKind::SessionChat,
+            fingerprint: "fp_direct".to_string(),
+            canonical_command_json: "{}".to_string(),
+            frozen_config_json: "{}".to_string(),
+            initiator_chain_depth: 0,
+            created_at_ms: 1_500,
+            deadline_at_ms: 61_500,
+            initial_items: vec![OperationItemRecord {
+                index: 0,
+                key: "k0".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some("child_c".to_string()),
+                user_turn_id: Some("ut_c".to_string()),
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: false,
+                input_durable: true,
+            }],
+        })
+        .unwrap();
+    store
+        .settle_operation_by_target(
+            "child_c",
+            "ut_c",
+            OperationItemStatus::Succeeded,
+            Some("asst_c"),
+            Some("done c"),
+            None,
+            false,
+            2_200,
+        )
+        .unwrap();
+
+    // Direct operation receipt marks op_direct consumed and excludes it from both unread helpers.
+    store
+        .acknowledge_operation_receipt(&req_sid.0, "op_direct", 2_300)
+        .unwrap();
+    let delegated = store
+        .list_delegated_results(&ws, Some(&req_sid), 10)
+        .unwrap();
+    assert_eq!(
+        delegated
+            .iter()
+            .map(|r| r.operation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["op_multi"]
+    );
+
+    let unread_before = store
+        .list_unread_completed_items(&ws, &req_sid, &uid, 20)
+        .unwrap();
+    assert_eq!(unread_before.len(), 2);
+    assert_eq!(unread_before[0].target_session_id, "child_a");
+    assert_eq!(
+        unread_before[0].assistant_turn_id.as_deref(),
+        Some("asst_a")
+    );
+    assert!(unread_before[0].completed_at.is_some());
+
+    // Reading only child_a records inbox_read_turns without consuming op_multi.
+    let acked_partial = store
+        .acknowledge_read_assistant_turns(
+            &ws,
+            &req_sid,
+            &uid,
+            "child_a",
+            &["asst_a".to_string()],
+            2_400,
+        )
+        .unwrap();
+    assert!(acked_partial.is_empty());
+
+    // Reopen across restart and read child_b: op_multi becomes consumed and inbox_read_turns prunes.
+    drop(store);
+    let reopened = SqliteStore::open(layout.clone()).unwrap();
+    assert_eq!(
+        reopened
+            .list_unread_completed_items(&ws, &req_sid, &uid, 20)
+            .unwrap()
+            .len(),
+        2
+    );
+    let acked_full = reopened
+        .acknowledge_read_assistant_turns(
+            &ws,
+            &req_sid,
+            &uid,
+            "child_b",
+            &["asst_b".to_string()],
+            2_500,
+        )
+        .unwrap();
+    assert_eq!(acked_full, vec!["op_multi".to_string()]);
+    assert!(
+        reopened
+            .list_unread_completed_items(&ws, &req_sid, &uid, 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        reopened
+            .list_delegated_results(&ws, Some(&req_sid), 10)
+            .unwrap()
+            .is_empty()
+    );
+    let conn = Connection::open(layout.operations_db()).unwrap();
+    let remaining_read_turns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inbox_read_turns WHERE workspace_id = ?1 AND session_id = ?2",
+            rusqlite::params![&ws.0, &req_sid.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_read_turns, 0);
 }

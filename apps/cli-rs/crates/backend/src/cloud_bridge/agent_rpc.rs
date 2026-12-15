@@ -1016,6 +1016,8 @@ mod tests {
             )
             .unwrap(),
         );
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
         let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coord = Arc::new(CloudCoordinator {
             ctx: RemoteSyncContext {
@@ -1077,8 +1079,14 @@ mod tests {
             retained_observers: Mutex::new(BTreeMap::new()),
             bootstrap_inflight: Mutex::new(BTreeSet::new()),
             known_cloud_workspaces: Mutex::new(BTreeMap::new()),
+            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
             active_session_presence: Mutex::new(BTreeMap::new()),
             presence_states: Mutex::new(BTreeMap::new()),
+            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
             link_ready_tx,
             _link_ready_rx,
         });

@@ -752,25 +752,23 @@ impl WorkspaceCatalogCoordinator {
         let pres_coord = Arc::clone(self);
         let mut pres_obs = self.ns.ephemeral(RoomKey::meta(), "presence").observe();
         spawned.push(tokio::spawn(async move {
+            let mut presence = crate::rooms::PresenceRows::default();
             while let Some(ev) = pres_obs.next().await {
-                match ev {
-                    Observed::Snapshot(entries) | Observed::Delta(entries) => {
-                        let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
-                        let converted = wire_entries_to_ephemeral_rows(&entries);
-                        let changed = {
-                            let mut data = pres_coord.data.lock();
-                            data.presence_entries = converted;
-                            data.presence_live = true;
-                            data.recompute_presence(now_ms)
-                        };
-                        if let Some(p) = changed {
-                            pres_coord.emit_presence_if_changed(Some(p), false);
-                            pres_coord.mark_dirty();
-                        } else {
-                            pres_coord.notify_session_observers();
-                        }
-                    }
-                    Observed::Invalidated => {}
+                let Some(entries) = presence.apply(ev) else {
+                    continue;
+                };
+                let now_ms = pres_coord.clock.now_epoch_ms().as_u64();
+                let changed = {
+                    let mut data = pres_coord.data.lock();
+                    data.presence_entries = entries;
+                    data.presence_live = true;
+                    data.recompute_presence(now_ms)
+                };
+                if let Some(p) = changed {
+                    pres_coord.emit_presence_if_changed(Some(p), false);
+                    pres_coord.mark_dirty();
+                } else {
+                    pres_coord.notify_session_observers();
                 }
             }
         }));

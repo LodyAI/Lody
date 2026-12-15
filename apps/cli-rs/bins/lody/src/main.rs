@@ -5,6 +5,8 @@ use lody::doctor;
 use lody::e2ee_wiring;
 
 use lody_app::ApplicationService;
+#[cfg(feature = "connected")]
+use lody_entry::{AuthCredentialSource, resolve_auth_credential_source};
 use lody_entry::{
     DaemonHostConfig, DispatchPlan, LocalDaemonOptions, McpRequestContext, OneShotAction,
     execute_offline_oneshot, format_restore_machine_id_error, format_restore_machine_id_output,
@@ -13,6 +15,8 @@ use lody_entry::{
     try_execute_via_live_daemon,
 };
 use lody_env::{HostEnv, McpStdioEnv};
+#[cfg(feature = "connected")]
+use lody_ports::PortError;
 use lody_ports::{
     BackendPort, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineIdentityPort, PortErrorKind,
     PortResult, RemoteSyncBridge, SessionId, StorageLeaseMode, WorkspaceId,
@@ -184,7 +188,7 @@ fn resolve_login_network_policies(
     (discovery_network, persisted_network)
 }
 
-#[cfg(feature = "connected")]
+#[cfg(all(feature = "connected", test))]
 fn execute_login_with_network_and_ca(
     host_env: &HostEnv,
     server: &str,
@@ -200,12 +204,188 @@ fn execute_login_with_network_and_ca(
 }
 
 #[cfg(feature = "connected")]
-fn execute_login_with_network(
+fn execute_login_command(
     host_env: &HostEnv,
-    server: &str,
+    server: Option<&str>,
+    auth: Option<&AuthCredentialSource>,
+    machine_name: Option<&str>,
     overrides: &LoginNetworkOverrides,
-) -> PortResult<lody_backend::ServerProfile> {
-    execute_login_with_network_and_ca(host_env, server, overrides, env_ca_bundle_path(host_env))
+    clock: &Arc<dyn ClockPort>,
+) -> PortResult<serde_json::Value> {
+    let env_ca = env_ca_bundle_path(host_env);
+    let (discovery_network, persisted_network) =
+        resolve_login_network_policies(host_env, overrides, env_ca);
+    let cloud_env = cloud_env_from_host(host_env);
+
+    let resolved_auth = auth.map(resolve_auth_credential_source).transpose()?;
+    let endpoints = lody_backend::resolve_cloud_auth_endpoints(
+        &host_env.data_dir,
+        &cloud_env,
+        server,
+        discovery_network,
+        persisted_network,
+    )?;
+
+    if let Some(credential) = resolved_auth.as_deref() {
+        let machine_id = build_identity_store(
+            host_env,
+            &endpoints.effective_data_dir,
+            endpoints.has_isolated_backend_profile,
+            Arc::clone(clock),
+        )
+        .get_or_create_machine_id()?;
+        let effective_machine_name = machine_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| lody_entry::resolve_local_machine_name(&machine_id.0));
+        let outcome = lody_backend::login_with_credential_blocking(
+            &endpoints,
+            credential,
+            &machine_id.0,
+            &effective_machine_name,
+            clock.as_ref(),
+        )?;
+        let notified_daemon =
+            lody_entry::notify_live_daemon_cloud_recheck(&endpoints.effective_data_dir);
+        return Ok(serde_json::json!({
+            "ok": true,
+            "mode": "auth",
+            "authMethod": outcome.auth_method,
+            "userId": outcome.user_id,
+            "email": outcome.email,
+            "name": outcome.name,
+            "machineId": outcome.machine_id,
+            "machineName": outcome.machine_name,
+            "serverId": outcome.server_profile.as_ref().map(|p| p.server_id.0.clone()),
+            "origin": outcome.server_profile.as_ref().map(|p| p.server_origin.clone()),
+            "dataDir": outcome.effective_data_dir,
+            "notifiedLiveDaemon": notified_daemon,
+        }));
+    }
+
+    if let Some(profile) = endpoints
+        .server_profile
+        .as_ref()
+        .filter(|_| server.is_some())
+    {
+        return Ok(serde_json::json!({
+            "ok": true,
+            "mode": "server_profile",
+            "serverId": profile.server_id.0,
+            "origin": profile.server_origin,
+            "dataDir": profile.scoped_data_dir(&host_env.data_dir),
+        }));
+    }
+
+    if let Some(creds) =
+        lody_backend::cloud_config::read_cloud_credentials(&endpoints.effective_data_dir)
+    {
+        return match lody_backend::validate_cli_token_blocking(&endpoints, &creds.token) {
+            lody_backend::ValidateCliTokenOutcome::Valid { user_id, user } => {
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "mode": "already_logged_in",
+                    "userId": user_id,
+                    "email": user.email,
+                    "name": user.name,
+                    "dataDir": endpoints.effective_data_dir,
+                }))
+            }
+            lody_backend::ValidateCliTokenOutcome::Invalid { reason } => Err(PortError::new(
+                PortErrorKind::Unauthorized,
+                format!(
+                    "Stored credentials were rejected ({reason}). Re-authorize with `lody login --auth <credential>`."
+                ),
+            )),
+            lody_backend::ValidateCliTokenOutcome::Unreachable { error_code, reason } => {
+                Err(PortError::with_code(
+                    error_code,
+                    format!("Cannot reach Lody backend to verify existing credentials ({reason})."),
+                ))
+            }
+        };
+    }
+
+    Err(PortError::new(
+        PortErrorKind::Unauthorized,
+        "Not logged in. Pass `--auth <api-key-or-lody_pair-token>` or `--server <url>`.",
+    ))
+}
+
+#[cfg(feature = "connected")]
+fn authenticate_startup_flag(
+    host_env: &HostEnv,
+    auth_source: &AuthCredentialSource,
+    machine_name: Option<&str>,
+    clock: &Arc<dyn ClockPort>,
+) -> PortResult<()> {
+    let credential = resolve_auth_credential_source(auth_source)?;
+    let cloud_env = cloud_env_from_host(host_env);
+    let net = lody_ports::BackendNetworkPolicy {
+        custom_ca_bundle_path: env_ca_bundle_path(host_env),
+        https_proxy: cloud_env.https_proxy.clone(),
+        no_proxy: cloud_env.no_proxy.clone(),
+        connect_timeout_ms: Some(10_000),
+    };
+    let endpoints = lody_backend::resolve_cloud_auth_endpoints(
+        &host_env.data_dir,
+        &cloud_env,
+        None,
+        net.clone(),
+        net,
+    )?;
+    let machine_id = build_identity_store(
+        host_env,
+        &endpoints.effective_data_dir,
+        endpoints.has_isolated_backend_profile,
+        Arc::clone(clock),
+    )
+    .get_or_create_machine_id()?;
+    let effective_machine_name = machine_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| lody_entry::resolve_local_machine_name(&machine_id.0));
+    lody_backend::login_with_credential_blocking(
+        &endpoints,
+        &credential,
+        &machine_id.0,
+        &effective_machine_name,
+        clock.as_ref(),
+    )?;
+    lody_entry::notify_live_daemon_cloud_recheck(&endpoints.effective_data_dir);
+    Ok(())
+}
+
+#[cfg(feature = "connected")]
+fn run_daemon_start_preflight(host_env: &HostEnv) -> Result<(), String> {
+    let cloud_env = cloud_env_from_host(host_env);
+    if !cloud_env.is_cloud_platform {
+        return Ok(());
+    }
+    let net = lody_ports::BackendNetworkPolicy {
+        custom_ca_bundle_path: env_ca_bundle_path(host_env),
+        https_proxy: cloud_env.https_proxy.clone(),
+        no_proxy: cloud_env.no_proxy.clone(),
+        connect_timeout_ms: Some(3_000),
+    };
+    let endpoints = lody_backend::resolve_cloud_auth_endpoints(
+        &host_env.data_dir,
+        &cloud_env,
+        None,
+        net.clone(),
+        net,
+    )
+    .map_err(|e| e.message)?;
+    match lody_backend::check_daemon_start_auth_preflight(&endpoints) {
+        lody_backend::DaemonStartAuthPreflight::Proceed { .. } => Ok(()),
+        lody_backend::DaemonStartAuthPreflight::DegradedUnreachable { message, .. } => {
+            eprintln!("Warning: {message}");
+            Ok(())
+        }
+        lody_backend::DaemonStartAuthPreflight::Rejected { message, .. } => Err(message),
+    }
 }
 
 #[cfg(not(feature = "connected"))]
@@ -535,6 +715,37 @@ fn main() -> ExitCode {
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
     #[cfg(feature = "connected")]
+    if let Some(
+        DispatchPlan::StartDaemonBackground {
+            auth: Some(credential),
+            machine_name,
+            ..
+        }
+        | DispatchPlan::RunDaemonForeground {
+            auth: Some(credential),
+            machine_name,
+            ..
+        },
+    ) = &plan
+        && let Err(err) =
+            authenticate_startup_flag(&host_env, credential, machine_name.as_deref(), &clock)
+    {
+        eprintln!("{}", err.message);
+        return ExitCode::FAILURE;
+    }
+    #[cfg(not(feature = "connected"))]
+    if matches!(
+        &plan,
+        Some(
+            DispatchPlan::StartDaemonBackground { auth: Some(_), .. }
+                | DispatchPlan::RunDaemonForeground { auth: Some(_), .. }
+        )
+    ) {
+        eprintln!("connected backend feature is disabled in this local-only build");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(feature = "connected")]
     let (
         ResolvedBackendComposition {
             effective_data_dir,
@@ -644,7 +855,19 @@ fn main() -> ExitCode {
 
     match plan {
         DispatchPlan::PrintVersion => ExitCode::SUCCESS,
-        DispatchPlan::StartDaemonBackground => {
+        DispatchPlan::StartDaemonBackground {
+            skip_auth_check: _skip_auth_check,
+            auth: _auth,
+            ..
+        } => {
+            #[cfg(feature = "connected")]
+            if !_skip_auth_check
+                && _auth.is_none()
+                && let Err(msg) = run_daemon_start_preflight(&host_env)
+            {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
             match start_daemon_detached(&effective_data_dir, clock.as_ref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -689,25 +912,46 @@ fn main() -> ExitCode {
                 }
             }
         }
-        DispatchPlan::Login { server, json } => {
+        DispatchPlan::Login {
+            server,
+            auth,
+            machine_name,
+            json,
+        } => {
             #[cfg(feature = "connected")]
             {
-                match execute_login_with_network(&host_env, &server, &login_network_overrides) {
-                    Ok(profile) => {
+                match execute_login_command(
+                    &host_env,
+                    server.as_deref(),
+                    auth.as_ref(),
+                    machine_name.as_deref(),
+                    &login_network_overrides,
+                    &clock,
+                ) {
+                    Ok(payload) => {
                         if json {
+                            println!("{payload}");
+                        } else if payload.get("mode").and_then(|v| v.as_str())
+                            == Some("server_profile")
+                        {
                             println!(
-                                "{}",
-                                serde_json::json!({
-                                    "ok": true,
-                                    "serverId": profile.server_id.0,
-                                    "origin": profile.server_origin,
-                                    "dataDir": profile.scoped_data_dir(&host_env.data_dir),
-                                })
+                                "Configured server profile {} for {}",
+                                payload["serverId"].as_str().unwrap_or("-"),
+                                payload["origin"].as_str().unwrap_or("-"),
+                            );
+                        } else if payload.get("mode").and_then(|v| v.as_str())
+                            == Some("already_logged_in")
+                        {
+                            println!(
+                                "Already logged in (userId={})",
+                                payload["userId"].as_str().unwrap_or("-"),
                             );
                         } else {
                             println!(
-                                "Configured server profile {} for {}",
-                                profile.server_id.0, profile.server_origin
+                                "Logged in via {} (userId={}, machineId={})",
+                                payload["authMethod"].as_str().unwrap_or("auth"),
+                                payload["userId"].as_str().unwrap_or("-"),
+                                payload["machineId"].as_str().unwrap_or("-"),
                             );
                         }
                         ExitCode::SUCCESS
@@ -716,7 +960,7 @@ fn main() -> ExitCode {
                         if json {
                             println!(
                                 "{}",
-                                serde_json::json!({ "ok": false, "error": err.message })
+                                serde_json::json!({ "ok": false, "error": err.message, "code": err.code.as_str() })
                             );
                         } else {
                             eprintln!("{}", err.message);
@@ -727,8 +971,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "connected"))]
             {
-                let LoginNetworkOverrides = login_network_overrides;
-                drop(server);
+                drop((login_network_overrides, server, auth, machine_name));
                 let msg = "connected backend feature is disabled in this local-only build";
                 if json {
                     println!("{{\"ok\":false,\"error\":\"{msg}\"}}");
@@ -776,7 +1019,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        DispatchPlan::RunDaemonForeground { exit_on_stdin_eof } => {
+        DispatchPlan::RunDaemonForeground {
+            exit_on_stdin_eof, ..
+        } => {
             if probe_live_daemon(&effective_data_dir).is_some() {
                 let msg = format!("a live lody daemon already owns {:?}", effective_data_dir);
                 record_daemon_exit(1, Some(&msg));

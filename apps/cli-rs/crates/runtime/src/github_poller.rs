@@ -88,13 +88,15 @@ impl HttpGithubPollerClient {
             let status = resp.status();
             let now_ms = clock.now_epoch_ms().as_i64();
             let retry_after_ms = parse_retry_after_ms(resp.headers(), now_ms);
+            let has_retry_after_header = resp.headers().contains_key("retry-after");
             if status.as_u16() == 429
                 || (status.as_u16() == 403
-                    && resp
+                    && (resp
                         .headers()
                         .get("x-ratelimit-remaining")
                         .and_then(|v| v.to_str().ok())
-                        == Some("0"))
+                        == Some("0")
+                        || has_retry_after_header))
             {
                 return Err(GithubPollError {
                     kind: "rate_limited".to_string(),
@@ -107,6 +109,13 @@ impl HttpGithubPollerClient {
                     kind: "auth".to_string(),
                     retry_after_ms: None,
                     message: format!("GitHub API unauthorized ({status})"),
+                });
+            }
+            if status.as_u16() == 404 || status.as_u16() == 410 {
+                return Err(GithubPollError {
+                    kind: "not_found".to_string(),
+                    retry_after_ms: None,
+                    message: format!("GitHub API HTTP {status}"),
                 });
             }
             if !status.is_success() {
@@ -145,6 +154,11 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap, now_ms: i64) -> Op
     None
 }
 
+fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
+    raw.and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+        .map(|dt| dt.timestamp_millis())
+}
+
 impl GithubPollerClientPort for HttpGithubPollerClient {
     fn fetch_pull_request(
         &self,
@@ -159,6 +173,7 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             .and_then(Value::as_str)
             .unwrap_or("open")
             .to_string();
+        let draft = body.get("draft").and_then(Value::as_bool).unwrap_or(false);
         let merged = body
             .get("merged")
             .and_then(Value::as_bool)
@@ -168,6 +183,17 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let branch = body
+            .pointer("/head/ref")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let head_repository = body
+            .pointer("/head/repo/full_name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let updated_at_ms = parse_rfc3339_ms(body.get("updated_at").and_then(Value::as_str))
+            .or_else(|| parse_rfc3339_ms(body.get("merged_at").and_then(Value::as_str)))
+            .unwrap_or(0);
         let html_url = body
             .get("html_url")
             .and_then(Value::as_str)
@@ -178,9 +204,12 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             repository: repository.to_string(),
             pr_number,
             state,
+            draft,
             merged,
             head_sha,
-            updated_at_ms: self.clock.now_epoch_ms().as_i64(),
+            branch,
+            head_repository,
+            updated_at_ms,
         })
     }
 
@@ -203,6 +232,17 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
             .unwrap_or_default();
         let mut runs = Vec::with_capacity(raw_runs.len());
         for item in &raw_runs {
+            if let Some(item_repo) = item
+                .pointer("/repository/full_name")
+                .and_then(Value::as_str)
+                && !item_repo.eq_ignore_ascii_case(repository)
+            {
+                return Err(GithubPollError {
+                    kind: "decode".to_string(),
+                    retry_after_ms: None,
+                    message: "workflow run repository mismatch".to_string(),
+                });
+            }
             let id = item.get("id").and_then(Value::as_u64).unwrap_or(0);
             let name = item
                 .get("name")
@@ -222,6 +262,25 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
                 .get("html_url")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let run_attempt = item.get("run_attempt").and_then(Value::as_u64);
+            let updated_at_ms = parse_rfc3339_ms(item.get("updated_at").and_then(Value::as_str));
+            let head_repository = item
+                .pointer("/head_repository/full_name")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let branch = item
+                .get("head_branch")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let pr_numbers = item
+                .get("pull_requests")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| p.get("number").and_then(Value::as_u64))
+                        .collect()
+                })
+                .unwrap_or_default();
             runs.push(GithubWorkflowRunItem {
                 id,
                 name,
@@ -229,8 +288,14 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
                 conclusion,
                 head_sha: head_sha.to_string(),
                 html_url,
+                run_attempt,
+                updated_at_ms,
+                head_repository,
+                branch,
+                pr_numbers,
             });
         }
+        runs.sort_by_key(|r| (r.id, r.run_attempt.unwrap_or(0)));
         let gap = (total_count > runs.len() as u64)
             .then(|| format!("truncated:{}/{}", runs.len(), total_count));
         let now_ms = self.clock.now_epoch_ms().as_i64();

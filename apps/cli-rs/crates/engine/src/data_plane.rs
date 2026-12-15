@@ -274,7 +274,8 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
         "sessionDirectoryListing": 1,
-        // Advertise schedules after the Rust daemon supports the TS schedule index and cloud sync.
+        "schedules": 3,
+        "managedCloudSchedules": 1,
         "terminalNotifications": 1,
         "sessionCollaborationControl": 1,
         "acpCapabilityRefreshCache": 1,
@@ -1882,6 +1883,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
     ) -> PortResult<bool> {
         crate::session_loro::has_ready_mq_entry(self, workspace_id, session_id)
+    }
+
+    fn read_loro_session_mq_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        crate::session_loro::read_mq_entries(self, workspace_id, session_id)
     }
 
     fn repair_user_turn_status_if_matches(

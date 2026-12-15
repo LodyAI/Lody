@@ -511,6 +511,19 @@ pub struct ScheduleSummary {
 pub struct TsExecutableSchedule {
     pub record: ScheduleRecord,
     pub raw_definition: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_payload: Option<Value>,
+}
+
+/// A manual trigger request persisted in the `:sr` Flock under `['manual', scheduleId, manualRunId]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TsManualRunRequest {
+    pub schedule_id: String,
+    pub actor_id: String,
+    pub manual_run_id: String,
+    pub activation_id: String,
+    pub requested_at: i64,
 }
 
 /// Run-ledger expectations used when querying whether the local schedule store
@@ -596,6 +609,28 @@ pub trait ScheduleRepoPort: Send + Sync {
         Ok(None)
     }
 
+    /// Returns one TS-authored schedule for execution, optionally admitting paused schedules for manual runs.
+    fn get_ts_executable_schedule_for_run(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        allow_disabled: bool,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
+        if allow_disabled {
+            Ok(None)
+        } else {
+            self.get_ts_executable_schedule(workspace_id, schedule_id)
+        }
+    }
+
+    /// Lists pending manual trigger requests persisted in the `:sr` registry Flock.
+    fn list_ts_manual_run_requests(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<TsManualRunRequest>> {
+        Ok(Vec::new())
+    }
+
     /// Inspects whether the local repository has authoritative evidence to run,
     /// preserve, or invalidate an active ledger entry without conflating missing
     /// or unreadable external stores with explicit revocation.
@@ -640,6 +675,24 @@ pub trait ScheduleRepoPort: Send + Sync {
         schedule_id: &str,
         request_id: &str,
     ) -> PortResult<bool>;
+
+    fn validate_schedule_draft(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _draft: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn has_ts_schedule_doc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 
     fn create_schedule(
         &self,
@@ -687,6 +740,19 @@ pub trait ScheduleRepoPort: Send + Sync {
         _workspace_id: &WorkspaceId,
         _author: &UserId,
         _schedule_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn request_run(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _manual_run_id: &str,
     ) -> PortResult<()> {
         Err(PortError::new(
             PortErrorKind::Unavailable,
@@ -1888,6 +1954,14 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(false)
     }
 
+    fn read_loro_session_mq_entries(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
     /// Conditionally applies a terminal status repair to a late user turn when current Meta
     /// ownership/fences and the stored row still match `request` at write time.
     fn repair_user_turn_status_if_matches(
@@ -2010,8 +2084,57 @@ pub enum RemoteMachinePresence {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRegistrationState {
+    Pending,
+    Registered,
+    NotRegistered,
+    NetworkUnreachable,
+    AuthRejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspaceDiagnostic {
+    pub workspace_id: String,
+    pub state: RemoteRegistrationState,
+    pub online: bool,
+    pub recoverable: bool,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCloudDiagnostics {
+    pub connection_state: String,
+    pub backend_reachable: bool,
+    pub auth_revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_error: Option<String>,
+    pub workspaces: Vec<RemoteWorkspaceDiagnostic>,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
+
+    fn cloud_diagnostics(&self) -> Option<RemoteCloudDiagnostics> {
+        None
+    }
+
+    fn trigger_cloud_recheck(&self) -> bool {
+        false
+    }
 
     /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
     fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {

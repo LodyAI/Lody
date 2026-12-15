@@ -605,7 +605,7 @@ use system_notice::{
     build_system_notice_json, loro_system_notice_duplicate_or_insert_pos,
     roost_system_notice_exists, write_loro_system_notice_map,
 };
-pub(crate) use write::has_ready_mq_entry;
+pub(crate) use write::{has_ready_mq_entry, read_mq_entries};
 
 enum DrainList {
     History,
@@ -1264,10 +1264,51 @@ fn mutate_roost_session_entries_locked(
             },
             doc_guard,
         ),
-        LoroSessionDocMutation::EnsurePreparedHistoryEntries { .. } => Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            "EnsurePreparedHistoryEntries requires a Loro session history backend",
-        )),
+        LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries } => {
+            retry_roost_locked_write(
+                || {
+                    let existing = roost_read_raw_entries(hub, workspace_id, session_id)?;
+                    let mut last_inserted = None;
+                    for entry in entries {
+                        let id = entry
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "prepared entry missing id",
+                                )
+                            })?;
+                        if let Some(prior) = existing.iter().rev().find(|e| {
+                            e.get("id")
+                                .or_else(|| e.get("lodyTurnId"))
+                                .and_then(Value::as_str)
+                                == Some(id)
+                        }) {
+                            if prepared_entry_conflicts(prior, entry) {
+                                return Err(PortError::new(
+                                    PortErrorKind::Conflict,
+                                    "Prepared Session Turn identity conflict",
+                                ));
+                            }
+                        } else {
+                            roost_upsert_raw_entry_locked(
+                                hub,
+                                workspace_id,
+                                session_id,
+                                entry,
+                                doc_guard,
+                            )?;
+                            last_inserted = Some(id.to_string());
+                        }
+                    }
+                    Ok(last_inserted)
+                },
+                doc_guard,
+            )
+        }
     }
 }
 

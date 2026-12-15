@@ -1448,3 +1448,1145 @@ async fn real_worker_full_lifecycle_local_http_ws_teammate_stop_tunnel_recovery_
     assert_eq!(timers.pending_count(), 0);
     hold_server.close().await;
 }
+
+#[derive(Clone)]
+struct E2eeTestDevice {
+    seed: [u8; 32],
+    key_set: loro_e2ee_core::protocol::ledger::DeviceKeySet,
+    xwing_seed: [u8; 32],
+    xwing_pk: [u8; loro_e2ee_core::xwing_hpke::PK_LEN],
+}
+
+fn e2ee_test_device(seed_byte: u8) -> E2eeTestDevice {
+    let profile = loro_e2ee_core::ProtocolProfile::lody_v1();
+    let seed = [seed_byte; 32];
+    let encryption_seed = [seed_byte.wrapping_add(0x40); 32];
+    let transport_seed = [seed_byte.wrapping_add(0x80); 32];
+    let key_set = loro_e2ee_core::protocol::ledger::derive_device_key_set(
+        &seed,
+        &encryption_seed,
+        &transport_seed,
+        &profile,
+    )
+    .expect("derive e2ee test key_set");
+    let xwing_seed = [seed_byte.wrapping_add(0xa0); 32];
+    let xwing_pk = loro_e2ee_core::xwing_hpke::XWingSecretSeed::from_bytes(xwing_seed)
+        .derive_public_key()
+        .expect("derive xwing pk");
+    E2eeTestDevice {
+        seed,
+        key_set,
+        xwing_seed,
+        xwing_pk,
+    }
+}
+
+struct E2eePreviewTrustFixture {
+    ledger: loro_e2ee_core::protocol::ledger::LedgerView,
+    machine_device: E2eeTestDevice,
+    head_reply: parking_lot::RwLock<lody_core::MachineSharingReadHeadReply>,
+    revoked_devices: Mutex<HashSet<[u8; 32]>>,
+}
+
+impl crate::e2ee_gateway::VerifiedLedgerSnapshotSource for E2eePreviewTrustFixture {
+    fn read_verified_snapshot(
+        &self,
+        _ws: &WorkspaceId,
+    ) -> PortResult<Option<crate::e2ee_gateway::VerifiedLedgerSnapshot>> {
+        Ok(Some(crate::e2ee_gateway::VerifiedLedgerSnapshot {
+            ledger: self.ledger.clone(),
+            lifecycle: crate::e2ee_gateway::VerifiedWorkspaceLifecycle::Ready,
+        }))
+    }
+}
+
+impl crate::e2ee_gateway::MachineKeyProvider for E2eePreviewTrustFixture {
+    fn rpc_secret_seed(
+        &self,
+        _ws: &WorkspaceId,
+        _dev: &[u8; 32],
+        _k: &str,
+    ) -> PortResult<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        Ok(None)
+    }
+
+    fn workspace_epoch_key(
+        &self,
+        _ws: &WorkspaceId,
+        _dev: &[u8; 32],
+        _epoch: u32,
+    ) -> PortResult<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        Ok(Some(zeroize::Zeroizing::new([0x42; 32])))
+    }
+
+    fn p384_private_scalar(
+        &self,
+        _ws: &WorkspaceId,
+        dev: &[u8; 32],
+    ) -> PortResult<Option<zeroize::Zeroizing<[u8; 48]>>> {
+        if *dev == self.machine_device.key_set.device_id {
+            let p384 = loro_e2ee_core::pq_sig::derive_device_p384_key(
+                &self.machine_device.seed,
+                &loro_e2ee_core::ProtocolProfile::lody_v1(),
+            );
+            return Ok(Some(zeroize::Zeroizing::new(*p384.private_scalar())));
+        }
+        Ok(None)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::e2ee_gateway::MachineSharingReadPort for E2eePreviewTrustFixture {
+    async fn read_machine_sharing_head(
+        &self,
+        _scope: &lody_core::MachineSharingScope,
+    ) -> PortResult<lody_core::MachineSharingReadHeadReply> {
+        Ok(self.head_reply.read().clone())
+    }
+
+    async fn read_machine_sharing_version(
+        &self,
+        _scope: &lody_core::MachineSharingScope,
+        _rev: u64,
+    ) -> PortResult<lody_core::MachineSharingV4> {
+        match self.head_reply.read().clone() {
+            lody_core::MachineSharingReadHeadReply::Active {
+                inline_version: Some(version),
+                ..
+            } => Ok(*version),
+            _ => Err(PortError::new(
+                PortErrorKind::NotFound,
+                "sharing version unavailable",
+            )),
+        }
+    }
+}
+
+struct RevocableE2eeTrust {
+    inner: Arc<crate::e2ee_gateway::LedgerE2eeWorkspaceTrust>,
+    source: Arc<E2eePreviewTrustFixture>,
+}
+
+#[async_trait::async_trait]
+impl crate::e2ee_gateway::E2eeWorkspaceTrustPort for RevocableE2eeTrust {
+    fn workspace_trust(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<crate::e2ee_gateway::E2eeWorkspaceTrustState>> {
+        self.inner.workspace_trust(workspace_id)
+    }
+
+    fn resolve_device(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<Option<crate::e2ee_gateway::E2eeLedgerDeviceRecord>> {
+        let mut rec = self.inner.resolve_device(workspace_id, device_id)?;
+        if let Some(ref mut dev) = rec
+            && self.source.revoked_devices.lock().contains(&dev.device_id)
+        {
+            dev.revoked = true;
+        }
+        Ok(rec)
+    }
+
+    fn verify_ledger_position(
+        &self,
+        workspace_id: &WorkspaceId,
+        ledger_position: u64,
+        ledger_head: &[u8; 32],
+    ) -> PortResult<bool> {
+        self.inner
+            .verify_ledger_position(workspace_id, ledger_position, ledger_head)
+    }
+
+    fn rpc_secret_seed_for_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key_id: &str,
+    ) -> PortResult<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.rpc_secret_seed_for_key(workspace_id, key_id)
+    }
+
+    fn workspace_epoch_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        epoch: u32,
+    ) -> PortResult<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.inner.workspace_epoch_key(workspace_id, epoch)
+    }
+
+    async fn read_machine_sharing_head(
+        &self,
+        scope: &lody_core::MachineSharingScope,
+    ) -> PortResult<lody_core::MachineSharingReadHeadReply> {
+        self.inner.read_machine_sharing_head(scope).await
+    }
+
+    async fn read_machine_sharing_version(
+        &self,
+        scope: &lody_core::MachineSharingScope,
+        revision: u64,
+    ) -> PortResult<lody_core::MachineSharingV4> {
+        self.inner
+            .read_machine_sharing_version(scope, revision)
+            .await
+    }
+}
+
+struct E2eeLedgerAnchor {
+    ws: WorkspaceId,
+    machine_id: MachineId,
+    genesis: [u8; 32],
+    ledger_pos: u64,
+    ledger_head: [u8; 32],
+}
+
+fn sign_e2ee_sharing_policy_head(
+    scope: lody_core::MachineSharingScope,
+    owner: &E2eeTestDevice,
+    shared_with_team: bool,
+    projects: Vec<String>,
+    now_ms: u64,
+) -> lody_core::MachineSharingReadHeadReply {
+    let profile = loro_e2ee_core::ProtocolProfile::lody_v1();
+    let policy = lody_core::MachineSharingPolicyBody {
+        scope: scope.clone(),
+        revision: 1,
+        previous_digest: None,
+        shared_with_team,
+        projects,
+        signer: hex::encode(owner.key_set.device_id),
+        issued_at: now_ms,
+        request_id: hex::encode([3u8; 16]),
+        sessions: Vec::new(),
+    };
+    let policy_bytes = policy.encode_cbor().expect("encode sharing policy");
+    let sig = loro_e2ee_core::pq_sig::composite_sign(
+        &owner.seed,
+        &profile,
+        &[0; loro_e2ee_core::pq_sig::RND_LEN],
+        lody_core::MACHINE_SHARING_V4_DOMAIN,
+        &policy_bytes,
+    )
+    .expect("sign sharing policy");
+    let outer = lody_core::MachineSharingOuterEnvelope {
+        policy_bytes,
+        control_public_key: owner.key_set.bundle.control_public_key().to_vec(),
+        device_signing_public_key: owner.key_set.bundle.signing_public_key().to_vec(),
+        encryption_public_key: owner.key_set.bundle.encryption_public_key().to_vec(),
+        transport_public_key: owner.key_set.bundle.transport_public_key().to_vec(),
+        composite_signature: sig.to_vec(),
+    };
+    let p384 = loro_e2ee_core::pq_sig::derive_device_p384_key(&owner.seed, &profile);
+    let frame = lody_core::seal_machine_sharing_frame_v1_with_nonce(
+        &scope,
+        1,
+        &[0x42; 32],
+        &owner.key_set.device_id,
+        p384.private_scalar().as_slice(),
+        &outer,
+        &[2u8; loro_e2ee_core::content::CONTENT_NONCE_BYTES],
+    )
+    .expect("seal sharing frame");
+    let digest = hex::encode(Sha256::digest(&frame));
+    let version = lody_core::MachineSharingV4 {
+        version: lody_core::MACHINE_SHARING_V4_VERSION,
+        scope: scope.clone(),
+        revision: 1,
+        digest: digest.clone(),
+        previous_digest: None,
+        request_id: hex::encode([3u8; 16]),
+        frame_hex: hex::encode(frame),
+    };
+    lody_core::MachineSharingReadHeadReply::Active {
+        scope,
+        revision: 1,
+        digest,
+        inline_version: Some(Box::new(version)),
+    }
+}
+
+fn sign_e2ee_preview_intent(
+    device: &E2eeTestDevice,
+    anchor: &E2eeLedgerAnchor,
+    sid: &str,
+    request_id: &str,
+    method: &str,
+    params: &Value,
+) -> String {
+    let profile = loro_e2ee_core::ProtocolProfile::lody_v1();
+    let content_digest = lody_core::canonical_intent_digest(&json!({
+        "v": 1,
+        "method": method,
+        "params": params,
+    }))
+    .expect("canonical preview digest");
+    let subject = lody_core::ExecutionIntentSubject {
+        kind: lody_core::IntentKind::MemberMessage,
+        genesis: anchor.genesis,
+        workspace_id: anchor.ws.0.clone(),
+        target_machine_id: anchor.machine_id.0.clone(),
+        scope: sid.to_string(),
+        message_id: request_id.to_string(),
+        content_digest,
+        ledger_position: anchor.ledger_pos,
+        ledger_head: anchor.ledger_head,
+    };
+    subject
+        .sign_record_with_device_seed(&device.seed, device.key_set.device_id, &profile)
+        .expect("sign preview intent")
+        .encode_base64url()
+        .expect("encode preview intent")
+}
+
+fn assert_no_plaintext_preview_leak(blob: &[u8], secrets: &[&str]) {
+    let lossy = String::from_utf8_lossy(blob);
+    for needle in secrets {
+        assert!(
+            !lossy.contains(needle),
+            "sealed E2EE bytes must not leak plaintext '{needle}'"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plaintext_leak() {
+    use crate::e2ee_gateway::{
+        DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor, InMemoryRealtimeJournalStore,
+        LedgerE2eeWorkspaceTrust, RealtimeJournal, RealtimeJournalRequest, RealtimeJournalState,
+        RealtimeRequestKey, ledger_user_id_from_account_id,
+    };
+    use lody_app::{ApplicationService, RemoteE2eeRpcEnvelope};
+    use lody_core::e2ee::{open_xwing_sealed_box, seal_xwing_sealed_box};
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::pq_sig::RND_LEN;
+    use loro_e2ee_core::protocol::ledger::{
+        DeviceKind, LedgerTip, LedgerView, MemberAdmission, Operation,
+        sign_genesis_record_with_rnd, sign_ordinary_record_with_rnd,
+    };
+    use loro_e2ee_core::xwing_hpke::PK_LEN;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let node = resolve_node_binary();
+    let (worker_node, worker_script) = bundle_real_workers(dir.path());
+    let (cert_path, key_path) = generate_self_signed_tunnel_cert(dir.path());
+    let cf_state_path = dir.path().join("mock-cf-state.json");
+    let (_connect_guard, connect_port) =
+        spawn_local_connect_proxy(&node, dir.path(), &cf_state_path);
+    let (_target_guard, target_port) = spawn_loopback_http_ws_target(&node, dir.path());
+
+    let hold_socket = dir.path().join("tonbo-e2ee-hold.sock");
+    let hold_server = FakeUnixHoldServer::start(&hold_socket, |_req, mut stream| {
+        Box::pin(async move {
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            drop(tokio::io::AsyncWriteExt::write_all(&mut stream, resp).await);
+            drop(tokio::io::AsyncWriteExt::shutdown(&mut stream).await);
+        })
+    })
+    .await;
+
+    let timers = FakeClockAndTimers::new(1_797_292_800_000);
+    let hold = Arc::new(TonboHoldManager::new(TonboHoldOptions {
+        socket_path: Some(hold_socket),
+        hold_path: None,
+        ttl_seconds: Some(300),
+        idle_window_ms: Some(180_000),
+        renew_interval_ms: Some(60_000),
+        request_timeout_ms: Some(1_000),
+        enabled: Some(true),
+        clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        sleep_driver: Some(Arc::clone(&timers) as Arc<dyn TonboHoldSleep>),
+    }));
+
+    let ws = WorkspaceId("ws-e2ee-preview".to_string());
+    let machine = MachineId("m-e2ee-preview".to_string());
+    let owner_uid = "0wnere2ee1";
+    let bob_uid = "memberb0b2";
+    let carol_uid = "rec0vcar03";
+
+    let owner_dev = e2ee_test_device(11);
+    let machine_dev = e2ee_test_device(12);
+    let bob_dev = e2ee_test_device(13);
+    let carol_recovery_dev = e2ee_test_device(14);
+
+    let owner_membership = [0x11; 16];
+    let bob_membership = [0x22; 16];
+    let carol_membership = [0x33; 16];
+
+    let profile = ProtocolProfile::lody_v1();
+    let (r0, genesis) = sign_genesis_record_with_rnd(
+        &owner_dev.seed,
+        &owner_dev.key_set.bundle,
+        &ledger_user_id_from_account_id(owner_uid).unwrap(),
+        &owner_membership,
+        &[0x11; 32],
+        &[0; RND_LEN],
+        &profile,
+    )
+    .expect("genesis");
+    let (r1, h1) = sign_ordinary_record_with_rnd(
+        &owner_dev.seed,
+        &owner_dev.key_set.device_id,
+        &genesis,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2],
+        },
+        &[0; RND_LEN],
+        &profile,
+    )
+    .unwrap();
+    let (r2, h2) = sign_ordinary_record_with_rnd(
+        &owner_dev.seed,
+        &owner_dev.key_set.device_id,
+        &h1,
+        &Operation::AdmitDevice {
+            kind: DeviceKind::Machine,
+            key_bundle: machine_dev.key_set.bundle.clone(),
+            possession_digest: [0xA1; 32],
+            machine_id: Some(machine.0.clone()),
+            replaces: None,
+        },
+        &[0; RND_LEN],
+        &profile,
+    )
+    .unwrap();
+    let (r3, h3) = sign_ordinary_record_with_rnd(
+        &owner_dev.seed,
+        &owner_dev.key_set.device_id,
+        &h2,
+        &Operation::AdmitMember {
+            membership_id: bob_membership,
+            request: MemberAdmission {
+                request_id: [0x44; 16],
+                user_id: ledger_user_id_from_account_id(bob_uid).unwrap(),
+                key_bundle: bob_dev.key_set.bundle.clone(),
+                expires_at: None,
+                possession_digest: [0xA2; 32],
+            },
+        },
+        &[0; RND_LEN],
+        &profile,
+    )
+    .unwrap();
+    let (r4, ledger_head) = sign_ordinary_record_with_rnd(
+        &owner_dev.seed,
+        &owner_dev.key_set.device_id,
+        &h3,
+        &Operation::AdmitMember {
+            membership_id: carol_membership,
+            request: MemberAdmission {
+                request_id: [0x45; 16],
+                user_id: ledger_user_id_from_account_id(carol_uid).unwrap(),
+                key_bundle: carol_recovery_dev.key_set.bundle.clone(),
+                expires_at: None,
+                possession_digest: [0xA3; 32],
+            },
+        },
+        &[0; RND_LEN],
+        &profile,
+    )
+    .unwrap();
+    let ledger_pos = 5u64;
+    let raw_records = [r0, r1, r2, r3, r4];
+    let rec_refs: Vec<_> = raw_records.iter().map(Vec::as_slice).collect();
+    let ledger = LedgerView::verify_ledger(
+        genesis,
+        &rec_refs,
+        LedgerTip {
+            head: ledger_head,
+            length: ledger_pos,
+        },
+        &profile,
+    )
+    .expect("verified E2EE preview ledger");
+    let ledger_pos = ledger.position();
+    let ledger_head = ledger.head();
+
+    let generation = hex::encode(
+        ledger
+            .historical_device(&machine_dev.key_set.device_id)
+            .and_then(|d| d.generation_id)
+            .unwrap_or(machine_dev.key_set.device_id),
+    );
+    let now_ms = current_epoch_ms();
+    let sharing_head = sign_e2ee_sharing_policy_head(
+        lody_core::MachineSharingScope {
+            workspace_id: ws.clone(),
+            genesis_hash: hex::encode(genesis),
+            machine_id: machine.clone(),
+            owner_membership_id: hex::encode(owner_membership),
+            generation,
+        },
+        &owner_dev,
+        true,
+        vec!["proj-shared".to_string()],
+        now_ms,
+    );
+    let anchor = E2eeLedgerAnchor {
+        ws: ws.clone(),
+        machine_id: machine.clone(),
+        genesis,
+        ledger_pos,
+        ledger_head,
+    };
+    let source = Arc::new(E2eePreviewTrustFixture {
+        ledger,
+        machine_device: machine_dev.clone(),
+        head_reply: parking_lot::RwLock::new(sharing_head),
+        revoked_devices: Mutex::new(HashSet::from([carol_recovery_dev.key_set.device_id])),
+    });
+    let base_trust = Arc::new(LedgerE2eeWorkspaceTrust::new(
+        machine.clone(),
+        Arc::clone(&source) as Arc<dyn crate::e2ee_gateway::VerifiedLedgerSnapshotSource>,
+        Arc::clone(&source) as Arc<dyn crate::e2ee_gateway::MachineKeyProvider>,
+        Some(Arc::clone(&source) as Arc<dyn crate::e2ee_gateway::MachineSharingReadPort>),
+    ));
+    let trust_port: Arc<dyn crate::e2ee_gateway::E2eeWorkspaceTrustPort> =
+        Arc::new(RevocableE2eeTrust {
+            inner: base_trust,
+            source: Arc::clone(&source),
+        });
+
+    let backend = Arc::new(MockCloudBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("sim-cloud-e2ee".to_string()),
+            server_origin: "http://127.0.0.1:0".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-sim-e2ee".to_string(),
+                control_api_url: "http://127.0.0.1:0/api".to_string(),
+                auth_issuer_url: "http://127.0.0.1:0".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        control: MockCloudControl {
+            accept_proof: AtomicBool::new(true),
+            allowed_members: Mutex::new(HashSet::from([bob_uid.to_string()])),
+            access_checks: Mutex::new(Vec::new()),
+            verify_calls: Mutex::new(Vec::new()),
+        },
+    });
+
+    let hub = LoroEngineHub::in_memory(machine.clone());
+    hub.configure_workspace_e2ee(&ws, genesis, [0x42; 32], &[])
+        .expect("configure workspace e2ee");
+    let pty = Arc::new(crate::pty::PortablePtyManager::new());
+    let push_sink = Arc::new(NoopPushSink::default());
+    let data_dir = dir.path().join("isolated-e2ee-data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    seed_mock_cloudflared_binary(&data_dir, &cert_path, &key_path, &cf_state_path);
+
+    let journal_store = Arc::new(InMemoryRealtimeJournalStore::default());
+    let journal = Arc::new(RealtimeJournal::new(
+        Arc::clone(&journal_store) as Arc<dyn crate::e2ee_gateway::RealtimeJournalStorePort>
+    ));
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: machine.clone(),
+            identity: Arc::new(StaticMachineIdentity(machine.clone())),
+            default_cwd: dir.path().to_path_buf(),
+            shell_command: ("/bin/sh".into(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
+            inbox: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::Mirror {
+                    base_url: "http://127.0.0.1:0".to_string(),
+                },
+            }),
+            projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws.clone())),
+            schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(LocalTurnDiffStore::new(dir.path())),
+            artifacts: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::Mirror {
+                    base_url: "http://127.0.0.1:0".to_string(),
+                },
+            }),
+            acp: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::Disabled,
+            }),
+            pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
+            worktree: Arc::new(GitWorktreeManager::new(dir.path())),
+            backend: Some(Arc::clone(&backend) as Arc<dyn BackendPort>),
+            clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_secs(2),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+    .with_data_dir(data_dir)
+    .with_tonbo_hold(Arc::clone(&hold))
+    .with_e2ee_trust(trust_port)
+    .with_e2ee_remote_control(true)
+    .with_realtime_journal(Arc::clone(&journal));
+    runtime.attach_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn DataPlanePushSink>);
+    runtime.set_web_preview_worker_override_for_test(worker_node, worker_script);
+    runtime.set_web_preview_extra_env_for_test(BTreeMap::from([
+        (
+            "HTTPS_PROXY".to_string(),
+            format!("http://127.0.0.1:{connect_port}"),
+        ),
+        (
+            "NO_PROXY".to_string(),
+            "127.0.0.1,localhost,::1".to_string(),
+        ),
+        (
+            "NODE_EXTRA_CA_CERTS".to_string(),
+            cert_path.to_string_lossy().into_owned(),
+        ),
+    ]));
+
+    let executor: Arc<dyn E2eeBusinessRpcExecutor> = Arc::new(DaemonE2eeBusinessRpcExecutor::new(
+        Arc::new(runtime.clone()) as Arc<dyn ApplicationService>,
+        None,
+        machine.clone(),
+        None,
+    ));
+    runtime
+        .e2ee_gateway()
+        .set_business_rpc_executor(Arc::clone(&executor));
+
+    let sid_shared = "sess-e2ee-shared";
+    let sid_priv = "sess-e2ee-priv";
+    seed_plain_session(
+        &hub,
+        &ws,
+        sid_shared,
+        &machine,
+        owner_uid,
+        Some("proj-shared"),
+    );
+    seed_plain_session(
+        &hub,
+        &ws,
+        sid_priv,
+        &machine,
+        owner_uid,
+        Some("proj-private"),
+    );
+
+    let approval_for = |uid: &str, target: &Value| {
+        json!({
+            "source": "share_action",
+            "targetClass": "loopback",
+            "target": target,
+            "confirmedByUserId": uid,
+            "confirmedAt": current_epoch_ms(),
+        })
+    };
+    let secrets: Vec<String> = vec![
+        "127.0.0.1".to_string(),
+        target_port.to_string(),
+        "isolated-local-sim".to_string(),
+        "trycloudflare.com".to_string(),
+        "sess-e2ee-".to_string(),
+        owner_uid.to_string(),
+        bob_uid.to_string(),
+    ];
+
+    let sealed_rpc = |sender_dev: &E2eeTestDevice,
+                      req_id: &str,
+                      sid: &str,
+                      method: &str,
+                      params: Value| {
+        let rt = runtime.clone();
+        let ws = ws.clone();
+        let machine = machine.clone();
+        let journal = Arc::clone(&journal);
+        let store = Arc::clone(&journal_store);
+        let secrets = secrets.clone();
+        let machine_pk: [u8; PK_LEN] = machine_dev.xwing_pk;
+        let caller_pk: [u8; PK_LEN] = sender_dev.xwing_pk;
+        let caller_seed = sender_dev.xwing_seed;
+        let sender_device_id = sender_dev.key_set.device_id;
+        let intent = sign_e2ee_preview_intent(sender_dev, &anchor, sid, req_id, method, &params);
+        let req_id_s = req_id.to_string();
+        let method_s = method.to_string();
+        let sid_s = sid.to_string();
+        async move {
+            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let sealed_req = seal_xwing_sealed_box(
+                &machine_pk,
+                b"lody-e2ee-preview-v1",
+                req_id_s.as_bytes(),
+                &serde_json::to_vec(&json!({
+                    "method": method_s,
+                    "sessionId": sid_s,
+                    "params": params,
+                }))
+                .unwrap(),
+            )
+            .expect("seal request");
+            assert_no_plaintext_preview_leak(&sealed_req, &secret_refs);
+            let key = RealtimeRequestKey {
+                genesis,
+                workspace_id: ws.clone(),
+                target_machine_id: machine.0.clone(),
+                request_id: req_id_s.clone(),
+            };
+            let j_req = RealtimeJournalRequest {
+                key: key.clone(),
+                requester_device_id: sender_device_id,
+                expires_at_ms: current_epoch_ms() + 120_000,
+                encrypted_frame: sealed_req,
+            };
+            let env = RemoteE2eeRpcEnvelope {
+                workspace_id: ws,
+                machine_id: machine,
+                request_id: req_id_s.clone(),
+                method: method_s,
+                params,
+                requester_device_id_hex: hex::encode(sender_device_id),
+                e2ee_intent: Some(intent),
+            };
+            let gateway = rt.e2ee_gateway();
+            let exec_gw = Arc::clone(&gateway);
+            let req_id_for_aad = req_id_s.clone();
+            let sealed_resp = gateway
+                .authorize_and_execute_idempotent_async(
+                    env,
+                    &journal,
+                    j_req,
+                    current_epoch_ms(),
+                    Some(current_epoch_ms()),
+                    move |auth, envelope| {
+                        let gw = Arc::clone(&exec_gw);
+                        let aad_id = req_id_for_aad.clone();
+                        async move {
+                            let plain = gw.execute_authorized_async(&auth, envelope).await?;
+                            seal_xwing_sealed_box(
+                                &caller_pk,
+                                b"lody-e2ee-preview-v1",
+                                aad_id.as_bytes(),
+                                &serde_json::to_vec(&plain).unwrap(),
+                            )
+                        }
+                    },
+                )
+                .await?;
+            assert_no_plaintext_preview_leak(&sealed_resp, &secret_refs);
+            if let Some(rec) = journal.read(&key)? {
+                assert_no_plaintext_preview_leak(&rec.request.encrypted_frame, &secret_refs);
+                if let RealtimeJournalState::Completed { encrypted_outcome } = rec.state {
+                    assert_no_plaintext_preview_leak(&encrypted_outcome, &secret_refs);
+                }
+            }
+            let _ = &store;
+            let opened = open_xwing_sealed_box(
+                &caller_seed,
+                b"lody-e2ee-preview-v1",
+                req_id_s.as_bytes(),
+                &sealed_resp,
+            )?;
+            Ok::<Value, PortError>(serde_json::from_slice(&opened).expect("decode e2ee response"))
+        }
+    };
+
+    // 1. Preserve local-only / ordinary-cloud / target / proof guards in E2EE workspace.
+    let ordinary_err = runtime
+        .request_preview(
+            &VerifiedPrincipal::ConnectedMember {
+                profile_id: ProfileId("sim-cloud-e2ee".to_string()),
+                user_id: UserId(owner_uid.to_string()),
+            },
+            &ws,
+            "session/preview-status",
+            json!({ "sessionId": sid_shared, "requestedByUserId": owner_uid }),
+        )
+        .unwrap_err();
+    assert_eq!(ordinary_err.kind, PortErrorKind::Forbidden);
+
+    for local_only in [
+        "session/preview-endpoint-acquire",
+        "session/preview-endpoint-release",
+        "machine/preview-control",
+    ] {
+        let gw_err = runtime
+            .e2ee_gateway()
+            .authorize_and_execute_async(RemoteE2eeRpcEnvelope {
+                workspace_id: ws.clone(),
+                machine_id: machine.clone(),
+                request_id: format!("req-blocked-{local_only}"),
+                method: local_only.to_string(),
+                params: json!({ "sessionId": sid_shared, "requestedByUserId": owner_uid }),
+                requester_device_id_hex: hex::encode(owner_dev.key_set.device_id),
+                e2ee_intent: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(gw_err.kind, PortErrorKind::Forbidden);
+    }
+
+    let lan_target = json!({ "protocol": "http", "host": "192.168.10.25", "port": 3000 });
+    let lan_res = sealed_rpc(
+        &owner_dev,
+        "req-e2ee-lan",
+        sid_shared,
+        "session/preview-create",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+            "target": lan_target,
+            "approval": approval_for(owner_uid, &lan_target),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lan_res["success"], false);
+    assert_eq!(lan_res["error"], "host_not_loopback");
+
+    let target_json = json!({ "protocol": "http", "host": "127.0.0.1", "port": target_port });
+    let proof_req_id = uuid::Uuid::new_v4().to_string();
+    let proof_rejected = sealed_rpc(
+        &owner_dev,
+        "req-e2ee-proof-closed",
+        sid_shared,
+        "session/preview-revoke",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+            "stopProcess": true,
+            "proof": { "runtimeNonce": "any-nonce", "requestId": proof_req_id, "requestToken": "ok" },
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(proof_rejected["success"], false);
+    assert_eq!(proof_rejected["error"], "grant_denied");
+    assert!(
+        backend.control.verify_calls.lock().is_empty(),
+        "E2EE verify-control must stay closed without hitting ordinary cloud HTTP"
+    );
+
+    // 2. Owner E2EE create -> status -> journal replay -> revoke (with Tonbo hold lifecycle & zero leaks).
+    let created = sealed_rpc(
+        &owner_dev,
+        "req-e2ee-owner-create-1",
+        sid_shared,
+        "session/preview-create",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+            "target": target_json,
+            "approval": approval_for(owner_uid, &target_json),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["success"], true, "created={created}");
+    assert_eq!(created["connection"]["status"], "active");
+    let pub_url = created["connection"]["publicUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(pub_url.starts_with("https://isolated-local-sim.trycloudflare.com/"));
+    hold.flush().await;
+    assert!(
+        hold_server.snapshot().iter().any(|r| r.method == "PUT"),
+        "active E2EE tunnel must acquire Tonbo hold"
+    );
+
+    // Different sealed bytes under the same requestId fail closed; exact journal record replays identically.
+    let conflict_err = sealed_rpc(
+        &owner_dev,
+        "req-e2ee-owner-create-1",
+        sid_shared,
+        "session/preview-create",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+            "target": target_json,
+            "approval": approval_for(owner_uid, &target_json),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict_err.kind, PortErrorKind::Conflict);
+
+    let retained_key = RealtimeRequestKey {
+        genesis,
+        workspace_id: ws.clone(),
+        target_machine_id: machine.0.clone(),
+        request_id: "req-e2ee-owner-create-1".to_string(),
+    };
+    let retained_rec = journal
+        .read(&retained_key)
+        .unwrap()
+        .expect("retained journal record");
+    let replay_params = json!({
+        "sessionId": sid_shared,
+        "requestedByUserId": owner_uid,
+        "target": target_json,
+        "approval": approval_for(owner_uid, &target_json),
+    });
+    let replay_intent = sign_e2ee_preview_intent(
+        &owner_dev,
+        &anchor,
+        sid_shared,
+        "req-e2ee-owner-create-1",
+        "session/preview-create",
+        &replay_params,
+    );
+    let replay_sealed = runtime
+        .e2ee_gateway()
+        .authorize_and_execute_idempotent_async(
+            RemoteE2eeRpcEnvelope {
+                workspace_id: ws.clone(),
+                machine_id: machine.clone(),
+                request_id: "req-e2ee-owner-create-1".to_string(),
+                method: "session/preview-create".to_string(),
+                params: replay_params,
+                requester_device_id_hex: hex::encode(owner_dev.key_set.device_id),
+                e2ee_intent: Some(replay_intent),
+            },
+            &journal,
+            retained_rec.request,
+            current_epoch_ms(),
+            Some(current_epoch_ms()),
+            |_, _| async { unreachable!("exact replay must never re-execute preview worker") },
+        )
+        .await
+        .expect("exact replay");
+    let replayed: Value = serde_json::from_slice(
+        &open_xwing_sealed_box(
+            &owner_dev.xwing_seed,
+            b"lody-e2ee-preview-v1",
+            b"req-e2ee-owner-create-1",
+            &replay_sealed,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replayed, created);
+
+    let status_res = sealed_rpc(
+        &owner_dev,
+        "req-e2ee-owner-status-1",
+        sid_shared,
+        "session/preview-status",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_res["success"], true);
+    assert_eq!(status_res["connection"]["status"], "active");
+    assert_eq!(status_res["connection"]["publicUrl"], pub_url);
+
+    let owner_revoked = sealed_rpc(
+        &owner_dev,
+        "req-e2ee-owner-revoke-1",
+        sid_shared,
+        "session/preview-revoke",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+            "reason": "owner_revoked",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(owner_revoked["success"], true);
+    assert_eq!(owner_revoked["connection"]["status"], "closed");
+
+    // 3. Cross-member authorization, requester spoofing refusal, project isolation, stopProcess, and revocation.
+    // Spoofed requestedByUserId must be rejected cleanly.
+    let spoof_err = sealed_rpc(
+        &bob_dev,
+        "req-e2ee-bob-spoof",
+        sid_shared,
+        "session/preview-create",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": owner_uid,
+            "target": target_json,
+            "approval": approval_for(owner_uid, &target_json),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(spoof_err.kind, PortErrorKind::Forbidden);
+
+    // Bob is denied on unshared private project session (`proj-private`), while permitted on `proj-shared`.
+    let priv_err = sealed_rpc(
+        &bob_dev,
+        "req-e2ee-bob-priv",
+        sid_priv,
+        "session/preview-create",
+        json!({
+            "sessionId": sid_priv,
+            "requestedByUserId": bob_uid,
+            "target": target_json,
+            "approval": approval_for(bob_uid, &target_json),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(priv_err.kind, PortErrorKind::Forbidden);
+
+    // Revoked / unshared member Carol is rejected even on `proj-shared`.
+    let carol_err = sealed_rpc(
+        &carol_recovery_dev,
+        "req-e2ee-carol-denied",
+        sid_shared,
+        "session/preview-status",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": carol_uid,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(carol_err.kind, PortErrorKind::Forbidden);
+
+    // Start a real PTY-owned server in `sid_shared`, have shared teammate Bob create, inspect status, and revoke w/ stopProcess:true.
+    let owned_port_file = dir.path().join("e2ee-owned-pty-port.txt");
+    let owned_script =
+        write_server_script(dir.path(), "e2ee-owned-srv.cjs", Some(&owned_port_file));
+    let term = pty
+        .open_terminal(TerminalOpenSpec {
+            session_id: SessionId(sid_shared.to_string()),
+            cwd: dir.path().to_path_buf(),
+            shell_program: "/bin/sh".to_string(),
+            shell_args: vec![
+                "-c".to_string(),
+                format!(
+                    "exec {} {}",
+                    node.to_string_lossy(),
+                    owned_script.to_string_lossy()
+                ),
+            ],
+            env: BTreeMap::new(),
+            cols: 80,
+            rows: 24,
+        })
+        .expect("open e2ee PTY server");
+    let mut owned_port: Option<u16> = None;
+    for _ in 0..100 {
+        if let Ok(raw) = std::fs::read_to_string(&owned_port_file)
+            && let Ok(p) = raw.trim().parse::<u16>()
+        {
+            owned_port = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let owned_port = owned_port.expect("owned e2ee PTY server listening port");
+    let owned_target = json!({ "protocol": "http", "host": "127.0.0.1", "port": owned_port });
+
+    let bob_create = sealed_rpc(
+        &bob_dev,
+        "req-e2ee-bob-create",
+        sid_shared,
+        "session/preview-create",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": bob_uid,
+            "target": owned_target,
+            "approval": approval_for(bob_uid, &owned_target),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bob_create["success"], true, "bob_create={bob_create}");
+    assert_eq!(bob_create["connection"]["status"], "active");
+
+    let bob_status = sealed_rpc(
+        &bob_dev,
+        "req-e2ee-bob-status",
+        sid_shared,
+        "session/preview-status",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": bob_uid,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bob_status["success"], true);
+    assert_eq!(bob_status["connection"]["status"], "active");
+
+    let bob_revoke = sealed_rpc(
+        &bob_dev,
+        "req-e2ee-bob-revoke-stop",
+        sid_shared,
+        "session/preview-revoke",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": bob_uid,
+            "stopProcess": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bob_revoke["success"], true, "bob_revoke={bob_revoke}");
+    assert_eq!(bob_revoke["connection"]["status"], "closed");
+    let mut stopped_owned = false;
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(("127.0.0.1", owned_port)).is_err() {
+            stopped_owned = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        stopped_owned,
+        "authorized shared teammate E2EE stopProcess must stop session-owned listener"
+    );
+    drop(pty.close_terminal(&term.terminal_id));
+
+    // Revoking Bob in the verified ledger immediately cuts off further E2EE preview RPCs.
+    source
+        .revoked_devices
+        .lock()
+        .insert(bob_dev.key_set.device_id);
+    let bob_revoked_err = sealed_rpc(
+        &bob_dev,
+        "req-e2ee-bob-after-revoke",
+        sid_shared,
+        "session/preview-status",
+        json!({
+            "sessionId": sid_shared,
+            "requestedByUserId": bob_uid,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bob_revoked_err.kind, PortErrorKind::Forbidden);
+
+    // Zero ordinary cloud HTTP control / machine-access calls occurred across the entire E2EE run.
+    assert!(
+        backend.control.access_checks.lock().is_empty(),
+        "E2EE preview must never leak access checks to ordinary cloud HTTP"
+    );
+    assert!(
+        backend.control.verify_calls.lock().is_empty(),
+        "E2EE preview must never leak proof checks to ordinary cloud HTTP"
+    );
+
+    runtime.shutdown().await;
+    assert_eq!(hold_server.snapshot().last().unwrap().method, "DELETE");
+    assert_eq!(timers.pending_count(), 0);
+    hold_server.close().await;
+}

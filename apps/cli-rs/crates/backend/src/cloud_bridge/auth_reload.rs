@@ -1,10 +1,11 @@
 use super::CloudCoordinator;
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_link::StreamBackoff;
 use crate::convex_client::{
     ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
-use lody_ports::{ErrorDisposition, PortError, PortErrorKind, PortResult};
+use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -180,6 +181,41 @@ impl CloudCoordinator {
         }
     }
 
+    pub(super) async fn probe_local_machine_can_use(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<MachineAccessDecision> {
+        let requester_user_id = self.cloud_user_id.lock().clone();
+        let convex = self.current_convex();
+        match convex
+            .can_use_machine(workspace_id, &self.ctx.machine_id, &requester_user_id)
+            .await
+        {
+            Ok(decision) => Ok(decision),
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                match self.try_reload_bound_credentials(Some(workspace_id)) {
+                    CredentialReloadOutcome::Updated(_, new_convex) => {
+                        match new_convex
+                            .can_use_machine(workspace_id, &self.ctx.machine_id, &requester_user_id)
+                            .await
+                        {
+                            Ok(decision) => Ok(decision),
+                            Err(retry_err) if retry_err.kind == PortErrorKind::Unauthorized => {
+                                Err(PortError::auth_revoked(retry_err.message))
+                            }
+                            Err(retry_err) => Err(retry_err),
+                        }
+                    }
+                    CredentialReloadOutcome::Rejected(binding_err) => Err(PortError::auth_revoked(
+                        format!("reloaded credentials rejected: {}", binding_err.message),
+                    )),
+                    CredentialReloadOutcome::Unchanged => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) async fn upsert_machine_registration_with_reload(
         &self,
         workspace_id: &str,
@@ -233,9 +269,15 @@ impl CloudCoordinator {
         let data_dir = self.session.data_dir();
         let machine_id = self.ctx.machine_id.clone();
         let e2ee_provider = Arc::clone(&self.e2ee_provider);
+        let e2ee_workspace_roles = Arc::clone(&self.e2ee_workspace_roles);
         tokio::task::spawn_blocking(move || {
             let discovery =
                 discover_cloud_catalog_with_e2ee_blocking(&cfg, Some((&data_dir, &machine_id)))?;
+            *e2ee_workspace_roles.write() = discovery
+                .e2ee_workspaces
+                .iter()
+                .map(|ws| (ws.workspace_id.clone(), ws.role.clone()))
+                .collect();
             if !discovery.downgrade_conflicts.is_empty()
                 && let Some(provider) = e2ee_provider.read().as_ref()
             {
@@ -265,8 +307,12 @@ impl CloudCoordinator {
 
         match self.query_catalog_once(active_cfg).await {
             Ok(Ok(bootstrap)) => {
+                self.record_catalog_refresh_ok();
                 if self.reconcile_cloud_catalog(bootstrap).await {
                     *consecutive_unauthorized = 0;
+                    if reloaded_before_query {
+                        self.notify_registration_wakeup();
+                    }
                     CatalogRefreshStep::Ok
                 } else {
                     CatalogRefreshStep::Retry {
@@ -275,6 +321,7 @@ impl CloudCoordinator {
                 }
             }
             Ok(Err(err)) if err.kind == PortErrorKind::Forbidden => {
+                self.record_catalog_refresh_err(&err);
                 // Strict fail-closed: never reconcile or mutate workspace state on 403, and
                 // never terminate catalog discovery or tear down healthy sibling workspaces.
                 lody_telemetry::tracing::warn!(
@@ -297,8 +344,10 @@ impl CloudCoordinator {
                     CredentialReloadOutcome::Updated(reloaded_cfg, _) => {
                         match self.query_catalog_once(reloaded_cfg).await {
                             Ok(Ok(bootstrap)) => {
+                                self.record_catalog_refresh_ok();
                                 if self.reconcile_cloud_catalog(bootstrap).await {
                                     *consecutive_unauthorized = 0;
+                                    self.notify_registration_wakeup();
                                     CatalogRefreshStep::Ok
                                 } else {
                                     CatalogRefreshStep::Retry {
@@ -307,6 +356,7 @@ impl CloudCoordinator {
                                 }
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Unauthorized => {
+                                self.record_catalog_refresh_err(&retry_err);
                                 self.auth_revoked.store(true, Ordering::SeqCst);
                                 lody_telemetry::tracing::warn!(
                                     error_code = retry_err.code.as_str(),
@@ -316,6 +366,7 @@ impl CloudCoordinator {
                                 CatalogRefreshStep::StopRevoked
                             }
                             Ok(Err(retry_err)) if retry_err.kind == PortErrorKind::Forbidden => {
+                                self.record_catalog_refresh_err(&retry_err);
                                 lody_telemetry::tracing::warn!(
                                     error_code = retry_err.code.as_str(),
                                     error = %retry_err,
@@ -326,6 +377,7 @@ impl CloudCoordinator {
                                 }
                             }
                             Ok(Err(retry_err)) => {
+                                self.record_catalog_refresh_err(&retry_err);
                                 let retry_after_ms = match retry_err.disposition {
                                     ErrorDisposition::Retryable { retry_after_ms } => {
                                         retry_after_ms
@@ -346,6 +398,7 @@ impl CloudCoordinator {
                         }
                     }
                     CredentialReloadOutcome::Rejected(_) | CredentialReloadOutcome::Unchanged => {
+                        self.record_catalog_refresh_err(&err);
                         *consecutive_unauthorized = consecutive_unauthorized.saturating_add(1);
                         if is_explicit_revocation
                             || reloaded_before_query
@@ -372,6 +425,7 @@ impl CloudCoordinator {
                 }
             }
             Ok(Err(err)) => {
+                self.record_catalog_refresh_err(&err);
                 let retry_after_ms = match err.disposition {
                     ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
                     _ => err.retry_after_ms(),
@@ -390,6 +444,87 @@ impl CloudCoordinator {
                 );
                 CatalogRefreshStep::Retry {
                     retry_after_ms: None,
+                }
+            }
+        }
+    }
+
+    pub(super) async fn refresh_catalog_loop(self: &Arc<Self>) {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.tick().await;
+        let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
+            0x4341_5441_4C4F_4752,
+            &[&self.ctx.machine_id],
+        ));
+        let mut consecutive_unauthorized = 0u32;
+        let mut catalog_rx = self.catalog_wakeup_tx.subscribe();
+        let mut needs_initial_catchup = self.ctx.bootstrap.workspaces.is_empty();
+        if needs_initial_catchup {
+            tokio::select! {
+                _ = self.root_cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+                changed = catalog_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        loop {
+            if !needs_initial_catchup {
+                tokio::select! {
+                    _ = self.root_cancel.cancelled() => return,
+                    _ = ticker.tick() => {}
+                    changed = catalog_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            match self
+                .refresh_catalog_once(&mut consecutive_unauthorized)
+                .await
+            {
+                CatalogRefreshStep::Ok => {
+                    needs_initial_catchup = false;
+                    backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                        0x4341_5441_4C4F_4752,
+                        &[&self.ctx.machine_id],
+                    ));
+                }
+                CatalogRefreshStep::StopRevoked => loop {
+                    tokio::select! {
+                        _ = self.root_cancel.cancelled() => return,
+                        changed = catalog_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            if !self.auth_revoked.load(Ordering::SeqCst) {
+                                consecutive_unauthorized = 0;
+                                backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                    0x4341_5441_4C4F_4752,
+                                    &[&self.ctx.machine_id],
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                },
+                CatalogRefreshStep::Retry { retry_after_ms } => {
+                    let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
+                    let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);
+                    if !delay.is_zero() {
+                        tokio::select! {
+                            _ = self.root_cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                            changed = catalog_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
