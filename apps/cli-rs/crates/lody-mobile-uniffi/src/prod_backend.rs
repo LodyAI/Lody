@@ -1,4 +1,7 @@
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_backend::convex_client::build_async_http_client;
 use lody_backend::{
     ConvexControlBackend, ConvexE2eeBackend, DeviceCredentialResolver, SecretString,
 };
@@ -9,10 +12,10 @@ use lody_core::{
     SessionSharePublishRequest, SessionShareRecord, SessionSharingPort, StreamsTokenPort,
 };
 use lody_ports::{
-    BlobUploadRequest, ClockPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
-    MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan, PlatformCapability,
-    PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
-    ScmRepoCredential, StreamsSyncToken, UserId, WorkspaceId,
+    BlobUploadRequest, ClockPort, EntitlementStatus, ErrorCode, ErrorDisposition, IceServerConfig,
+    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan,
+    PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
+    ScmProviderKind, ScmRepoCredential, StreamsSyncToken, UserId, WorkspaceId,
 };
 use loro_e2ee::loro_e2ee_core::{DeviceId, GroupId};
 use loro_e2ee::{
@@ -23,13 +26,332 @@ use loro_e2ee::{
     RecoveryVaultCasOutcome, RecoveryVaultCiphertextDto, RecoveryVaultIndexVersionDto,
     SignedSnapshotRecord, StageToken, StagedEpochBundle,
 };
+use reqwest::StatusCode;
+use serde::Deserialize;
+use serde_json::Value;
 use std::sync::{Arc, RwLock, Weak};
+use std::time::Duration;
+
+const JWT_REFRESH_LEAD_MS: u64 = 60_000;
+const JWT_MISSING_EXP_FALLBACK_TTL_MS: u64 = 60_000;
+const JWT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+struct CachedConvexJwt {
+    credential: String,
+    jwt: String,
+    until_ms: u64,
+}
+
+#[derive(Clone)]
+struct ConvexTokenResolution {
+    token: String,
+    cacheable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BetterAuthConvexTokenReply {
+    token: Option<String>,
+}
+
+fn is_three_segment_jwt(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let Some(h) = parts.next() else {
+        return false;
+    };
+    let Some(p) = parts.next() else {
+        return false;
+    };
+    let Some(s) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !h.is_empty()
+        && !p.is_empty()
+        && !s.is_empty()
+        && !token.chars().any(char::is_whitespace)
+}
+
+fn parse_jwt_refresh_deadline_ms(jwt: &str, now_ms: u64) -> u64 {
+    let mut parts = jwt.split('.');
+    let _header = parts.next();
+    let Some(payload_b64) = parts.next() else {
+        return now_ms.saturating_add(JWT_MISSING_EXP_FALLBACK_TTL_MS);
+    };
+    let Some(_sig) = parts.next() else {
+        return now_ms.saturating_add(JWT_MISSING_EXP_FALLBACK_TTL_MS);
+    };
+    if parts.next().is_some() {
+        return now_ms.saturating_add(JWT_MISSING_EXP_FALLBACK_TTL_MS);
+    }
+
+    let trimmed_b64 = payload_b64.trim_end_matches('=');
+    let Ok(raw_payload) = URL_SAFE_NO_PAD.decode(trimmed_b64) else {
+        return now_ms.saturating_add(JWT_MISSING_EXP_FALLBACK_TTL_MS);
+    };
+    let Ok(claims) = serde_json::from_slice::<Value>(&raw_payload) else {
+        return now_ms.saturating_add(JWT_MISSING_EXP_FALLBACK_TTL_MS);
+    };
+    let exp_ms = match claims.get("exp") {
+        Some(val) if val.is_u64() => val.as_u64().map(|secs| secs.saturating_mul(1_000)),
+        Some(val) if val.is_f64() => val
+            .as_f64()
+            .filter(|secs| secs.is_finite() && *secs >= 0.0)
+            .map(|secs| (secs * 1_000.0) as u64),
+        _ => None,
+    };
+    match exp_ms {
+        Some(exp) => exp.saturating_sub(JWT_REFRESH_LEAD_MS),
+        None => now_ms.saturating_add(JWT_MISSING_EXP_FALLBACK_TTL_MS),
+    }
+}
+
+/// Shared Better Auth -> Convex JWT broker matching iOS `ConvexCloud.swift` semantics:
+/// - Caches exchanged Convex JWTs keyed by Better Auth credential until 60s before `exp`.
+/// - Passes through caller tokens that are already 3-segment JWTs.
+/// - Falls back to the caller credential with an explicit warning only when
+///   `GET <auth_issuer_url>/api/auth/convex/token` returns 404 (legacy mock servers).
+/// - Surfaces 401 and all non-404 failures explicitly (never swallows 401).
+pub(crate) struct ConvexJwtBroker {
+    profile: ServerProfile,
+    clock: Arc<dyn ClockPort>,
+    http: reqwest::Client,
+    cache: RwLock<Option<CachedConvexJwt>>,
+    exchange_flight: tokio::sync::Mutex<()>,
+}
+
+impl ConvexJwtBroker {
+    pub(crate) fn new(profile: ServerProfile, clock: Arc<dyn ClockPort>) -> PortResult<Self> {
+        let http = build_async_http_client(&profile.network, Some(JWT_EXCHANGE_TIMEOUT))?;
+        Ok(Self {
+            profile,
+            clock,
+            http,
+            cache: RwLock::new(None),
+            exchange_flight: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    fn cached_valid_token(&self, credential: &str) -> PortResult<Option<String>> {
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let guard = self
+            .cache
+            .read()
+            .map_err(|_| PortError::new(PortErrorKind::Internal, "jwt cache lock poisoned"))?;
+        if let Some(entry) = guard.as_ref()
+            && entry.credential == credential
+            && entry.until_ms > now_ms
+        {
+            return Ok(Some(entry.jwt.clone()));
+        }
+        Ok(None)
+    }
+
+    fn store_cached_token(&self, credential: &str, jwt: String) -> PortResult<()> {
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let until_ms = parse_jwt_refresh_deadline_ms(&jwt, now_ms);
+        let mut guard = self
+            .cache
+            .write()
+            .map_err(|_| PortError::new(PortErrorKind::Internal, "jwt cache lock poisoned"))?;
+        *guard = Some(CachedConvexJwt {
+            credential: credential.to_string(),
+            jwt,
+            until_ms,
+        });
+        Ok(())
+    }
+
+    fn clear_credential_if_matches(&self, credential: &str) {
+        if let Ok(mut guard) = self.cache.write()
+            && guard
+                .as_ref()
+                .is_some_and(|entry| entry.credential == credential)
+        {
+            *guard = None;
+        }
+    }
+
+    pub(crate) fn invalidate_if_matches(&self, failed_jwt: &str) {
+        if let Ok(mut guard) = self.cache.write()
+            && guard.as_ref().is_some_and(|entry| entry.jwt == failed_jwt)
+        {
+            *guard = None;
+        }
+    }
+
+    async fn resolve_convex_token(
+        &self,
+        better_auth_token: &str,
+    ) -> PortResult<ConvexTokenResolution> {
+        let trimmed = better_auth_token.trim();
+        if trimmed.is_empty() {
+            return Err(PortError::auth_revoked("missing backend auth token"));
+        }
+        if is_three_segment_jwt(trimmed) {
+            tracing::debug!(
+                server_id = %self.profile.server_id.as_str(),
+                "auth credential is already a 3-segment JWT; skipping /api/auth/convex/token exchange"
+            );
+            return Ok(ConvexTokenResolution {
+                token: trimmed.to_string(),
+                cacheable: false,
+            });
+        }
+        if let Some(cached) = self.cached_valid_token(trimmed)? {
+            return Ok(ConvexTokenResolution {
+                token: cached,
+                cacheable: true,
+            });
+        }
+
+        let _flight = self.exchange_flight.lock().await;
+        if let Some(cached) = self.cached_valid_token(trimmed)? {
+            return Ok(ConvexTokenResolution {
+                token: cached,
+                cacheable: true,
+            });
+        }
+
+        let issuer = self
+            .profile
+            .discovery
+            .auth_issuer_url
+            .trim()
+            .trim_end_matches('/');
+        let url = format!("{issuer}/api/auth/convex/token");
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(trimmed)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    url = %url,
+                    error = %err,
+                    "better auth -> convex JWT exchange transport failure"
+                );
+                PortError::retryable(format!("convex token exchange failed: {err}"), None)
+                    .with_source(err)
+            })?;
+
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        if status == StatusCode::UNAUTHORIZED {
+            self.clear_credential_if_matches(trimmed);
+            tracing::warn!(
+                url = %url,
+                status = 401,
+                "better auth -> convex JWT exchange rejected with 401 Unauthorized"
+            );
+            return Err(PortError::auth_revoked(
+                "convex token exchange rejected (HTTP 401)",
+            ));
+        }
+
+        if status == StatusCode::NOT_FOUND {
+            tracing::warn!(
+                url = %url,
+                status = 404,
+                "auth issuer does not expose /api/auth/convex/token; falling back to caller credential for legacy mock compatibility"
+            );
+            return Ok(ConvexTokenResolution {
+                token: trimmed.to_string(),
+                cacheable: false,
+            });
+        }
+
+        if !status.is_success() {
+            tracing::warn!(
+                url = %url,
+                status = status.as_u16(),
+                "better auth -> convex JWT exchange failed with unexpected HTTP status"
+            );
+            return Err(match status.as_u16() {
+                403 => PortError::with_code(
+                    ErrorCode::Forbidden,
+                    format!("convex token exchange forbidden (HTTP {status})"),
+                ),
+                429 => PortError::with_code(
+                    ErrorCode::RateLimited,
+                    format!("convex token exchange rate limited (HTTP {status})"),
+                )
+                .with_disposition(ErrorDisposition::Retryable {
+                    retry_after_ms: None,
+                }),
+                500..=599 => PortError::retryable(
+                    format!("convex token exchange server error (HTTP {status})"),
+                    None,
+                ),
+                _ => PortError::with_code(
+                    ErrorCode::UpstreamUnavailable,
+                    format!("convex token exchange failed (HTTP {status})"),
+                ),
+            });
+        }
+
+        let parsed: BetterAuthConvexTokenReply = serde_json::from_str(&body).map_err(|err| {
+            tracing::warn!(
+                url = %url,
+                error = %err,
+                "failed to decode /api/auth/convex/token response JSON"
+            );
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("invalid /api/auth/convex/token response: {err}"),
+                err,
+            )
+        })?;
+        let jwt = parsed
+            .token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                tracing::warn!(
+                    url = %url,
+                    "/api/auth/convex/token returned success without non-empty token"
+                );
+                PortError::auth_revoked("convex token exchange returned empty token")
+            })?;
+
+        self.store_cached_token(trimmed, jwt.clone())?;
+        Ok(ConvexTokenResolution {
+            token: jwt,
+            cacheable: true,
+        })
+    }
+}
+
+fn port_err_to_backend_err(err: PortError) -> BackendError {
+    match err.kind {
+        PortErrorKind::Unauthorized | PortErrorKind::Forbidden => {
+            BackendError::Unauthorized(err.message)
+        }
+        PortErrorKind::NotFound => BackendError::NotFound,
+        PortErrorKind::Conflict => BackendError::Conflict,
+        PortErrorKind::Timeout | PortErrorKind::Unavailable => BackendError::Network(err.message),
+        PortErrorKind::CapabilityUnavailable => BackendError::Unsupported("capability_unavailable"),
+        PortErrorKind::InvalidInput | PortErrorKind::EntitlementReadOnly => {
+            BackendError::Protocol(err.message)
+        }
+        PortErrorKind::Internal => BackendError::Protocol(err.message),
+    }
+}
 
 /// Dynamic `lody-backend` adapter for mobile production clients.
 ///
 /// Queries [`ClientHostBridge::current_auth_token`] on every request so bearer
 /// tokens refreshed or rotated by the Swift/Kotlin host shell take effect
 /// immediately without rebuilding the client runtime.
+///
+/// Routes `/api/loro-streams/token` with the raw Better Auth credential, and
+/// routes Convex `/api/query`, `/api/mutation`, `/api/action` calls with a
+/// short-lived Convex JWT exchanged via `GET /api/auth/convex/token` (with
+/// 60s-early expiry caching and 401 single retry).
 pub(crate) struct MobileConvexControlBackend {
     inner: Arc<MobileConvexBackendState>,
 }
@@ -40,6 +362,7 @@ struct MobileConvexBackendState {
     clock: Arc<dyn ClockPort>,
     read_only_offline: bool,
     fallback_user_id: Option<UserId>,
+    jwt_broker: Arc<ConvexJwtBroker>,
     cached: RwLock<Option<(Option<String>, Arc<ConvexControlBackend>)>>,
     scm_provider_kind: ScmProviderKind,
 }
@@ -51,21 +374,23 @@ impl MobileConvexBackendState {
         clock: Arc<dyn ClockPort>,
         read_only_offline: bool,
         fallback_user_id: Option<UserId>,
-    ) -> Self {
+    ) -> PortResult<Self> {
         let scm_provider_kind = if profile.server_id.is_official_cloud() {
             ScmProviderKind::GitHubCloud
         } else {
             ScmProviderKind::GenericGit
         };
-        Self {
+        let jwt_broker = Arc::new(ConvexJwtBroker::new(profile.clone(), Arc::clone(&clock))?);
+        Ok(Self {
             profile,
             host_bridge,
             clock,
             read_only_offline,
             fallback_user_id,
+            jwt_broker,
             cached: RwLock::new(None),
             scm_provider_kind,
-        }
+        })
     }
 
     async fn current_token(&self) -> PortResult<Option<String>> {
@@ -103,10 +428,52 @@ impl MobileConvexBackendState {
         Ok(built)
     }
 
-    async fn live_backend(&self) -> PortResult<(Option<String>, Arc<ConvexControlBackend>)> {
+    async fn live_better_auth_backend(
+        &self,
+    ) -> PortResult<(Option<String>, Arc<ConvexControlBackend>)> {
         let token = self.current_token().await?;
         let backend = self.backend_for_token(token.clone())?;
         Ok((token, backend))
+    }
+
+    async fn call_convex_with_retry<T, F>(
+        &self,
+        op: impl Fn(Arc<ConvexControlBackend>) -> F,
+    ) -> PortResult<T>
+    where
+        F: std::future::Future<Output = PortResult<T>> + Send,
+    {
+        let mut attempt = 0u8;
+        loop {
+            let raw_token = self.current_token().await?;
+            let (convex_token, invalidatable_jwt) = match raw_token {
+                Some(ref cred) => {
+                    let res = self.jwt_broker.resolve_convex_token(cred).await?;
+                    let inv = res.cacheable.then(|| res.token.clone());
+                    (Some(res.token), inv)
+                }
+                None => (None, None),
+            };
+            let backend = self.backend_for_token(convex_token)?;
+            match op(backend).await {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if err.kind == PortErrorKind::Unauthorized
+                        && attempt == 0
+                        && invalidatable_jwt.is_some() =>
+                {
+                    if let Some(ref jwt) = invalidatable_jwt {
+                        self.jwt_broker.invalidate_if_matches(jwt);
+                    }
+                    tracing::warn!(
+                        error = %err,
+                        "convex RPC returned 401/unauthorized; cleared cached Convex JWT and retrying once"
+                    );
+                    attempt = 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 }
 
@@ -117,16 +484,20 @@ impl MobileConvexControlBackend {
         clock: Arc<dyn ClockPort>,
         read_only_offline: bool,
         fallback_user_id: Option<UserId>,
-    ) -> Self {
-        Self {
+    ) -> PortResult<Self> {
+        Ok(Self {
             inner: Arc::new(MobileConvexBackendState::new(
                 profile,
                 host_bridge,
                 clock,
                 read_only_offline,
                 fallback_user_id,
-            )),
-        }
+            )?),
+        })
+    }
+
+    pub(crate) fn jwt_broker(&self) -> Arc<ConvexJwtBroker> {
+        Arc::clone(&self.inner.jwt_broker)
     }
 }
 
@@ -198,18 +569,24 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        backend.auth_and_access().verify_machine_access(check).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                backend.auth_and_access().verify_machine_access(check).await
+            })
+            .await
     }
 
     async fn verify_delegated_machine_access(
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        backend
-            .auth_and_access()
-            .verify_delegated_machine_access(check)
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                backend
+                    .auth_and_access()
+                    .verify_delegated_machine_access(check)
+                    .await
+            })
             .await
     }
 
@@ -218,10 +595,13 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
         workspace_id: &WorkspaceId,
         machine_id: &MachineId,
     ) -> PortResult<()> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        backend
-            .auth_and_access()
-            .register_machine(workspace_id, machine_id)
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                backend
+                    .auth_and_access()
+                    .register_machine(workspace_id, machine_id)
+                    .await
+            })
             .await
     }
 
@@ -229,11 +609,17 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
         if self.inner.read_only_offline {
             return Ok(self.inner.fallback_user_id.clone());
         }
-        let (token, backend) = self.inner.live_backend().await?;
-        if token.is_none() {
+        let raw_token = self.inner.current_token().await?;
+        if raw_token.is_none() {
             return Ok(self.inner.fallback_user_id.clone());
         }
-        match backend.auth_and_access().current_user_id().await {
+        match self
+            .inner
+            .call_convex_with_retry(|backend| async move {
+                backend.auth_and_access().current_user_id().await
+            })
+            .await
+        {
             Ok(Some(uid)) => Ok(Some(uid)),
             Ok(None) => Ok(self.inner.fallback_user_id.clone()),
             Err(err) => Err(err),
@@ -250,7 +636,7 @@ impl StreamsTokenPort for MobileConvexControlBackend {
         if self.inner.read_only_offline {
             return Err(PortError::capability_unavailable("cloud_sync"));
         }
-        let (token, backend) = self.inner.live_backend().await?;
+        let (token, backend) = self.inner.live_better_auth_backend().await?;
         let Some(host_token) = token else {
             return Err(PortError::auth_revoked("missing backend auth token"));
         };
@@ -284,11 +670,14 @@ impl E2eeControlPort for MobileConvexControlBackend {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .e2ee_control()
-            .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
-        port.mint_encrypted_content_token(workspace_id, credential)
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .e2ee_control()
+                    .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
+                port.mint_encrypted_content_token(workspace_id, credential)
+                    .await
+            })
             .await
     }
 
@@ -300,7 +689,7 @@ impl E2eeControlPort for MobileConvexControlBackend {
 #[async_trait]
 impl BlobStorePort for MobileConvexControlBackend {
     async fn negotiate_upload(&self, req: &BlobUploadRequest) -> PortResult<NegotiatedUploadPlan> {
-        let (_token, backend) = self.inner.live_backend().await?;
+        let (_token, backend) = self.inner.live_better_auth_backend().await?;
         let port = backend
             .blobs()
             .ok_or_else(|| PortError::capability_unavailable("cloud_sync"))?;
@@ -321,11 +710,14 @@ impl ScmControlPort for MobileConvexControlBackend {
         requester: &UserId,
         machine_id: &MachineId,
     ) -> PortResult<ScmRepoCredential> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .scm()
-            .ok_or_else(|| PortError::capability_unavailable("scm"))?;
-        port.issue_repo_write_token(workspace_id, repo_full_name, requester, machine_id)
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .scm()
+                    .ok_or_else(|| PortError::capability_unavailable("scm"))?;
+                port.issue_repo_write_token(workspace_id, repo_full_name, requester, machine_id)
+                    .await
+            })
             .await
     }
 
@@ -333,11 +725,14 @@ impl ScmControlPort for MobileConvexControlBackend {
         &self,
         association: &PullRequestAssociation,
     ) -> PortResult<bool> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .scm()
-            .ok_or_else(|| PortError::capability_unavailable("scm"))?;
-        port.associate_pull_request(association).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .scm()
+                    .ok_or_else(|| PortError::capability_unavailable("scm"))?;
+                port.associate_pull_request(association).await
+            })
+            .await
     }
 }
 
@@ -349,11 +744,14 @@ impl PreviewTunnelPort for MobileConvexControlBackend {
         machine_id: &MachineId,
         request_token: &str,
     ) -> PortResult<UserId> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .preview_tunnel()
-            .ok_or_else(|| PortError::capability_unavailable("preview_tunnel"))?;
-        port.verify_preview_control(workspace_id, machine_id, request_token)
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .preview_tunnel()
+                    .ok_or_else(|| PortError::capability_unavailable("preview_tunnel"))?;
+                port.verify_preview_control(workspace_id, machine_id, request_token)
+                    .await
+            })
             .await
     }
 
@@ -361,11 +759,14 @@ impl PreviewTunnelPort for MobileConvexControlBackend {
         &self,
         check: &MachineAccessCheck,
     ) -> PortResult<Vec<IceServerConfig>> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .preview_tunnel()
-            .ok_or_else(|| PortError::capability_unavailable("preview_tunnel"))?;
-        port.issue_ice_servers(check).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .preview_tunnel()
+                    .ok_or_else(|| PortError::capability_unavailable("preview_tunnel"))?;
+                port.issue_ice_servers(check).await
+            })
+            .await
     }
 }
 
@@ -375,11 +776,14 @@ impl SessionSharingPort for MobileConvexControlBackend {
         &self,
         req: &SessionSharePublishRequest,
     ) -> PortResult<SessionShareRecord> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .session_sharing()
-            .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
-        port.publish_session_share(req).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .session_sharing()
+                    .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
+                port.publish_session_share(req).await
+            })
+            .await
     }
 
     async fn revoke_session_share(
@@ -387,22 +791,28 @@ impl SessionSharingPort for MobileConvexControlBackend {
         workspace_id: &WorkspaceId,
         share_id: &str,
     ) -> PortResult<()> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .session_sharing()
-            .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
-        port.revoke_session_share(workspace_id, share_id).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .session_sharing()
+                    .ok_or_else(|| PortError::capability_unavailable("session_sharing"))?;
+                port.revoke_session_share(workspace_id, share_id).await
+            })
+            .await
     }
 }
 
 #[async_trait]
 impl NotificationPort for MobileConvexControlBackend {
     async fn register_push_device(&self, req: &PushDeviceRegistration) -> PortResult<()> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .notifications()
-            .ok_or_else(|| PortError::capability_unavailable("notifications"))?;
-        port.register_push_device(req).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .notifications()
+                    .ok_or_else(|| PortError::capability_unavailable("notifications"))?;
+                port.register_push_device(req).await
+            })
+            .await
     }
 }
 
@@ -412,11 +822,14 @@ impl EntitlementControlPort for MobileConvexControlBackend {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<EntitlementStatus> {
-        let (_token, backend) = self.inner.live_backend().await?;
-        let port = backend
-            .entitlement()
-            .ok_or_else(|| PortError::capability_unavailable("billing"))?;
-        port.workspace_entitlement(workspace_id).await
+        self.inner
+            .call_convex_with_retry(|backend| async move {
+                let port = backend
+                    .entitlement()
+                    .ok_or_else(|| PortError::capability_unavailable("billing"))?;
+                port.workspace_entitlement(workspace_id).await
+            })
+            .await
     }
 }
 
@@ -453,22 +866,64 @@ impl DeviceCredentialResolver for RuntimeDeviceCredentialResolver {
     }
 }
 
-struct MobileDynamicE2eeBackend {
+pub(crate) struct MobileDynamicE2eeBackend {
     profile: ServerProfile,
     host_bridge: Arc<dyn ClientHostBridge>,
+    jwt_broker: Arc<ConvexJwtBroker>,
     inner: ConvexE2eeBackend,
 }
 
 impl MobileDynamicE2eeBackend {
-    async fn refresh_auth(&self) -> Result<(), BackendError> {
+    async fn refresh_auth(&self) -> Result<Option<String>, BackendError> {
         let token = self
             .host_bridge
             .current_auth_token(&self.profile.server_id)
             .await
             .map_err(|err| BackendError::Unauthorized(err.message))?;
-        self.inner.set_auth_token(token);
-        Ok(())
+        let trimmed = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let (convex_tok, invalidatable_jwt) = match trimmed {
+            Some(ref cred) => {
+                let res = self
+                    .jwt_broker
+                    .resolve_convex_token(cred)
+                    .await
+                    .map_err(port_err_to_backend_err)?;
+                let inv = res.cacheable.then(|| res.token.clone());
+                (Some(res.token), inv)
+            }
+            None => (None, None),
+        };
+        self.inner.set_auth_token(convex_tok);
+        Ok(invalidatable_jwt)
     }
+}
+
+macro_rules! e2ee_with_jwt_retry {
+    ($self:expr, |$inner:ident| $call:expr) => {{
+        let mut attempt = 0u8;
+        loop {
+            let invalidatable_jwt = $self.refresh_auth().await?;
+            let $inner = &$self.inner;
+            match $call.await {
+                Ok(val) => break Ok(val),
+                Err(err @ BackendError::Unauthorized(_)) if attempt == 0 => {
+                    if let Some(ref jwt) = invalidatable_jwt {
+                        $self.jwt_broker.invalidate_if_matches(jwt);
+                        tracing::warn!(
+                            error = %err,
+                            "e2ee convex RPC returned 401 Unauthorized; cleared cached Convex JWT and retrying once"
+                        );
+                        attempt = 1;
+                    } else {
+                        break Err(err);
+                    }
+                }
+                Err(err) => break Err(err),
+            }
+        }
+    }};
 }
 
 #[async_trait]
@@ -479,10 +934,8 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         after_seq: u64,
         limit: u32,
     ) -> Result<LedgerPage, BackendError> {
-        self.refresh_auth().await?;
-        self.inner
-            .fetch_ledger_events(group, after_seq, limit)
-            .await
+        e2ee_with_jwt_retry!(self, |inner| inner
+            .fetch_ledger_events(group, after_seq, limit))
     }
 
     async fn append_ledger_event(
@@ -491,18 +944,16 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         expected_head_seq: u64,
         signed_event_cbor: Vec<u8>,
     ) -> Result<AppendLedgerReceipt, BackendError> {
-        self.refresh_auth().await?;
-        self.inner
-            .append_ledger_event(group, expected_head_seq, signed_event_cbor)
-            .await
+        e2ee_with_jwt_retry!(self, |inner| {
+            inner.append_ledger_event(group, expected_head_seq, signed_event_cbor.clone())
+        })
     }
 
     async fn fetch_latest_snapshot(
         &self,
         group: &GroupId,
     ) -> Result<Option<SignedSnapshotRecord>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.fetch_latest_snapshot(group).await
+        e2ee_with_jwt_retry!(self, |inner| inner.fetch_latest_snapshot(group))
     }
 
     async fn publish_snapshot(
@@ -510,8 +961,8 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         group: &GroupId,
         snapshot: SignedSnapshotRecord,
     ) -> Result<(), BackendError> {
-        self.refresh_auth().await?;
-        self.inner.publish_snapshot(group, snapshot).await
+        e2ee_with_jwt_retry!(self, |inner| inner
+            .publish_snapshot(group, snapshot.clone()))
     }
 
     async fn fetch_envelopes(
@@ -520,8 +971,8 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         recipient: &DeviceId,
         cursor: Option<&str>,
     ) -> Result<EnvelopePage, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.fetch_envelopes(group, recipient, cursor).await
+        e2ee_with_jwt_retry!(self, |inner| inner
+            .fetch_envelopes(group, recipient, cursor))
     }
 
     async fn ack_envelopes(
@@ -530,8 +981,7 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         recipient: &DeviceId,
         ids: &[String],
     ) -> Result<(), BackendError> {
-        self.refresh_auth().await?;
-        self.inner.ack_envelopes(group, recipient, ids).await
+        e2ee_with_jwt_retry!(self, |inner| inner.ack_envelopes(group, recipient, ids))
     }
 
     async fn stage_epoch(
@@ -539,8 +989,7 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         group: &GroupId,
         staged: StagedEpochBundle,
     ) -> Result<StageToken, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.stage_epoch(group, staged).await
+        e2ee_with_jwt_retry!(self, |inner| inner.stage_epoch(group, staged.clone()))
     }
 
     async fn commit_staged_epoch(
@@ -549,10 +998,9 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         stage_token: &StageToken,
         signed_commit_event_cbor: Vec<u8>,
     ) -> Result<AppendLedgerReceipt, BackendError> {
-        self.refresh_auth().await?;
-        self.inner
-            .commit_staged_epoch(group, stage_token, signed_commit_event_cbor)
-            .await
+        e2ee_with_jwt_retry!(self, |inner| {
+            inner.commit_staged_epoch(group, stage_token, signed_commit_event_cbor.clone())
+        })
     }
 
     async fn abort_staged_epoch(
@@ -560,8 +1008,7 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         group: &GroupId,
         stage_token: &StageToken,
     ) -> Result<(), BackendError> {
-        self.refresh_auth().await?;
-        self.inner.abort_staged_epoch(group, stage_token).await
+        e2ee_with_jwt_retry!(self, |inner| inner.abort_staged_epoch(group, stage_token))
     }
 
     async fn stage_epoch_group(
@@ -569,13 +1016,12 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         group: &GroupId,
         staged: EpochStagedGroupDto,
     ) -> Result<StageToken, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.stage_epoch_group(group, staged).await
+        e2ee_with_jwt_retry!(self, |inner| inner.stage_epoch_group(group, staged.clone()))
     }
 
     async fn pairing_post(&self, channel_id: &str, msg_cbor: Vec<u8>) -> Result<(), BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_post(channel_id, msg_cbor).await
+        e2ee_with_jwt_retry!(self, |inner| inner
+            .pairing_post(channel_id, msg_cbor.clone()))
     }
 
     async fn pairing_poll(
@@ -583,61 +1029,53 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         channel_id: &str,
         after_seq: u64,
     ) -> Result<Vec<PairingWireMsg>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_poll(channel_id, after_seq).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_poll(channel_id, after_seq))
     }
 
     async fn pairing_submit(
         &self,
         req: AccountPairingSubmitRequest,
     ) -> Result<AccountPairingSummary, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_submit(req).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_submit(req.clone()))
     }
 
     async fn pairing_list_pending(&self) -> Result<Vec<AccountPairingSummary>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_list_pending().await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_list_pending())
     }
 
     async fn pairing_read(
         &self,
         lookup_id: &str,
     ) -> Result<Option<AccountPairingRequestRecord>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_read(lookup_id).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_read(lookup_id))
     }
 
     async fn pairing_withdraw(
         &self,
         lookup_id: &str,
     ) -> Result<AccountPairingWithdrawReply, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_withdraw(lookup_id).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_withdraw(lookup_id))
     }
 
     async fn pairing_decline(
         &self,
         request_id: &str,
     ) -> Result<AccountPairingDeclineReply, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_decline(request_id).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_decline(request_id))
     }
 
     async fn pairing_publish(
         &self,
         req: AccountPairingPublishRequest,
     ) -> Result<AccountPairingPublishReply, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_publish(req).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_publish(req.clone()))
     }
 
     async fn pairing_claim(
         &self,
         lookup_id: &str,
     ) -> Result<Option<AccountPairingClaimReply>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.pairing_claim(lookup_id).await
+        e2ee_with_jwt_retry!(self, |inner| inner.pairing_claim(lookup_id))
     }
 
     async fn vault_put_entry(
@@ -645,8 +1083,7 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         vault_id: &str,
         entry: RecoveryVaultCiphertextDto,
     ) -> Result<(), BackendError> {
-        self.refresh_auth().await?;
-        self.inner.vault_put_entry(vault_id, entry).await
+        e2ee_with_jwt_retry!(self, |inner| inner.vault_put_entry(vault_id, entry.clone()))
     }
 
     async fn vault_read_entry(
@@ -654,16 +1091,14 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         vault_id: &str,
         entry_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.vault_read_entry(vault_id, entry_id).await
+        e2ee_with_jwt_retry!(self, |inner| inner.vault_read_entry(vault_id, entry_id))
     }
 
     async fn vault_read_index(
         &self,
         vault_id: &str,
     ) -> Result<Option<RecoveryVaultCiphertextDto>, BackendError> {
-        self.refresh_auth().await?;
-        self.inner.vault_read_index(vault_id).await
+        e2ee_with_jwt_retry!(self, |inner| inner.vault_read_index(vault_id))
     }
 
     async fn vault_cas_index(
@@ -673,10 +1108,14 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         next: RecoveryVaultCiphertextDto,
         referenced_entry_ids: Vec<String>,
     ) -> Result<RecoveryVaultCasOutcome, BackendError> {
-        self.refresh_auth().await?;
-        self.inner
-            .vault_cas_index(vault_id, expected, next, referenced_entry_ids)
-            .await
+        e2ee_with_jwt_retry!(self, |inner| {
+            inner.vault_cas_index(
+                vault_id,
+                expected.clone(),
+                next.clone(),
+                referenced_entry_ids.clone(),
+            )
+        })
     }
 
     async fn vault_delete_entry(
@@ -685,10 +1124,9 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         entry_id: &str,
         expected_index: RecoveryVaultIndexVersionDto,
     ) -> Result<(), BackendError> {
-        self.refresh_auth().await?;
-        self.inner
-            .vault_delete_entry(vault_id, entry_id, expected_index)
-            .await
+        e2ee_with_jwt_retry!(self, |inner| {
+            inner.vault_delete_entry(vault_id, entry_id, expected_index.clone())
+        })
     }
 
     async fn vault_replace_entry(
@@ -700,23 +1138,23 @@ impl E2eeBackend for MobileDynamicE2eeBackend {
         next_index: RecoveryVaultCiphertextDto,
         referenced_entry_ids: Vec<String>,
     ) -> Result<RecoveryVaultCasOutcome, BackendError> {
-        self.refresh_auth().await?;
-        self.inner
-            .vault_replace_entry(
+        e2ee_with_jwt_retry!(self, |inner| {
+            inner.vault_replace_entry(
                 vault_id,
                 old_entry_id,
-                new_entry,
-                expected,
-                next_index,
-                referenced_entry_ids,
+                new_entry.clone(),
+                expected.clone(),
+                next_index.clone(),
+                referenced_entry_ids.clone(),
             )
-            .await
+        })
     }
 }
 
 /// Builds the production [`LoroE2eeRuntimeEngine`] wired to [`ConvexE2eeBackend`] and dynamic
 /// `MobileAuthBridge` + [`RuntimeDeviceCredentialResolver`] injection.
 #[cfg(feature = "sqlite-store")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_production_e2ee_engine(
     repo_client: Arc<loro_repo_client::RepoClient>,
     control_backend: Arc<dyn LodyControlBackend>,
@@ -725,6 +1163,7 @@ pub(crate) fn build_production_e2ee_engine(
     profile: ServerProfile,
     read_only_offline: bool,
     clock: Arc<dyn ClockPort>,
+    jwt_broker: Arc<ConvexJwtBroker>,
 ) -> Arc<LoroE2eeRuntimeEngine> {
     Arc::new_cyclic(|weak_engine| {
         let resolver: Arc<dyn DeviceCredentialResolver> =
@@ -734,6 +1173,7 @@ pub(crate) fn build_production_e2ee_engine(
         let factory_profile = profile;
         let factory_bridge = Arc::clone(&host_bridge);
         let factory_clock = Arc::clone(&clock);
+        let factory_broker = jwt_broker;
         let factory: BlindE2eeBackendFactory = Arc::new(move |ws_id: &WorkspaceId| {
             if read_only_offline {
                 return None;
@@ -748,6 +1188,7 @@ pub(crate) fn build_production_e2ee_engine(
                 Ok(inner) => Some(Arc::new(MobileDynamicE2eeBackend {
                     profile: factory_profile.clone(),
                     host_bridge: Arc::clone(&factory_bridge),
+                    jwt_broker: Arc::clone(&factory_broker),
                     inner,
                 }) as Arc<dyn E2eeBackend>),
                 Err(err) => {
@@ -769,4 +1210,213 @@ pub(crate) fn build_production_e2ee_engine(
         )
         .with_blind_backend_factory(factory)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use lody_core::{BackendCapabilities, WellKnownDiscoveryDoc};
+    use lody_ports::{BackendNetworkPolicy, VirtualClock};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    fn make_jwt_with_exp(exp_secs: u64, sub: &str) -> String {
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({ "sub": sub, "aud": "convex", "exp": exp_secs })
+                .to_string()
+                .as_bytes(),
+        );
+        let sig = URL_SAFE_NO_PAD.encode(b"sig-bytes");
+        format!("{header}.{payload}.{sig}")
+    }
+
+    struct StubBridge {
+        token: RwLock<Option<String>>,
+    }
+
+    #[async_trait]
+    impl ClientHostBridge for StubBridge {
+        async fn current_auth_token(
+            &self,
+            _server_id: &lody_core::ServerId,
+        ) -> PortResult<Option<String>> {
+            Ok(self.token.read().expect("token read").clone())
+        }
+    }
+
+    #[derive(Clone)]
+    struct ExchangeState {
+        token_calls: Arc<AtomicUsize>,
+        query_bearers: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        fail_first_query_401: Arc<AtomicUsize>,
+        now_secs: u64,
+    }
+
+    #[tokio::test]
+    async fn e2ee_backend_exchanges_better_auth_for_convex_jwt_caches_and_retries_401() {
+        let now_secs = 2_000_000_000u64;
+        let state = ExchangeState {
+            token_calls: Arc::new(AtomicUsize::new(0)),
+            query_bearers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_first_query_401: Arc::new(AtomicUsize::new(1)),
+            now_secs,
+        };
+
+        async fn handle_token(
+            State(st): State<ExchangeState>,
+            headers: HeaderMap,
+        ) -> (StatusCode, Json<Value>) {
+            let auth = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if auth != Some("Bearer better-auth-cred-1") {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "code": "UNAUTHORIZED" })),
+                );
+            }
+            let n = st.token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let jwt = make_jwt_with_exp(st.now_secs + 600, &format!("u-jwt-{n}"));
+            (StatusCode::OK, Json(json!({ "token": jwt })))
+        }
+
+        async fn handle_query(
+            State(st): State<ExchangeState>,
+            headers: HeaderMap,
+            Json(_body): Json<Value>,
+        ) -> (StatusCode, Json<Value>) {
+            let bearer = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            st.query_bearers
+                .lock()
+                .expect("bearers lock")
+                .push(bearer.clone());
+            if st
+                .fail_first_query_401
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+            {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(
+                        json!({ "status": "error", "errorCode": "AUTH_EXPIRED", "errorMessage": "jwt expired" }),
+                    ),
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "success", "value": [] })),
+            )
+        }
+
+        let app = Router::new()
+            .route("/api/auth/convex/token", get(handle_token))
+            .route("/api/query", post(handle_query))
+            .with_state(state.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let profile = ServerProfile {
+            server_id: lody_core::ServerId::from_origin(&origin).expect("server_id"),
+            server_origin: origin.clone(),
+            discovery: WellKnownDiscoveryDoc {
+                schema_version: 1,
+                instance_id: "inst-jwt-test".to_string(),
+                control_api_url: origin.clone(),
+                auth_issuer_url: origin.clone(),
+                site_origin: None,
+                auth_methods: Vec::new(),
+                streams_sync_url: Some(format!("{origin}/streams")),
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: BackendCapabilities::local_only(),
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let clock = Arc::new(VirtualClock::new(now_secs * 1_000));
+        let bridge = Arc::new(StubBridge {
+            token: RwLock::new(Some("better-auth-cred-1".to_string())),
+        });
+        let broker =
+            Arc::new(ConvexJwtBroker::new(profile.clone(), clock.clone()).expect("broker"));
+        let inner =
+            ConvexE2eeBackend::from_profile(profile.clone(), "ws-jwt-1", None, None, clock.clone())
+                .expect("e2ee backend");
+        let dynamic = MobileDynamicE2eeBackend {
+            profile,
+            host_bridge: bridge.clone(),
+            jwt_broker: Arc::clone(&broker),
+            inner,
+        };
+
+        // 1. First query gets JWT #1, hits 401 -> clears cache -> exchanges JWT #2 -> retries -> succeeds!
+        let pending = dynamic
+            .pairing_list_pending()
+            .await
+            .expect("retry after 401 should succeed");
+        assert!(pending.is_empty());
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 2);
+
+        // 2. Second query reuses cached JWT #2 (still > 60s before exp), no extra /api/auth/convex/token hit.
+        let pending2 = dynamic
+            .pairing_list_pending()
+            .await
+            .expect("cached jwt succeeds");
+        assert!(pending2.is_empty());
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 2);
+
+        // 3. Advance clock within 60s of exp (now = exp - 30s) -> proactively refreshes JWT #3!
+        clock.advance_ms(570_000);
+        let pending3 = dynamic
+            .pairing_list_pending()
+            .await
+            .expect("proactive refresh within 60s of exp");
+        assert!(pending3.is_empty());
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 3);
+
+        // 4. Caller-provided 3-segment JWT passes through without calling /api/auth/convex/token.
+        let direct_jwt = make_jwt_with_exp(now_secs + 1200, "u-direct");
+        *bridge.token.write().expect("write token") = Some(direct_jwt.clone());
+        let pending4 = dynamic
+            .pairing_list_pending()
+            .await
+            .expect("direct 3-segment JWT passes through");
+        assert!(pending4.is_empty());
+        assert_eq!(state.token_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Invalid Better Auth token returning 401 from /api/auth/convex/token is NEVER swallowed.
+        *bridge.token.write().expect("write bad token") = Some("revoked-better-auth".to_string());
+        let err = dynamic
+            .pairing_list_pending()
+            .await
+            .expect_err("401 from token exchange must not be swallowed");
+        assert!(matches!(err, BackendError::Unauthorized(_)));
+
+        let bearers = state.query_bearers.lock().expect("bearers").clone();
+        assert_eq!(bearers.len(), 5);
+        assert_ne!(bearers[0], bearers[1], "401 retry must use fresh JWT #2");
+        assert_eq!(bearers[1], bearers[2], "cached JWT #2 must be reused");
+        assert_ne!(
+            bearers[2], bearers[3],
+            "clock within 60s of exp must refresh JWT #3"
+        );
+        assert_eq!(bearers[4], Some(format!("Bearer {direct_jwt}")));
+
+        server_task.abort();
+    }
 }

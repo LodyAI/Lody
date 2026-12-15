@@ -2551,6 +2551,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "lody-core",
+ "lody-mobile-projection",
  "lody-ports",
  "lody-telemetry",
  "loro",
@@ -2690,20 +2691,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "lody-mobile-projection"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lody-mobile-uniffi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "lody-backend",
  "lody-client",
  "lody-core",
+ "lody-mobile-projection",
  "lody-ports",
  "lody-telemetry",
  "loro",
  "loro-e2ee",
  "loro-repo-client",
  "loro-repo-engine",
+ "reqwest 0.13.5",
  "rustls",
  "serde",
  "serde_json",

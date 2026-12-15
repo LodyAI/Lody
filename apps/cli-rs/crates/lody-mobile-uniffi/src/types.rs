@@ -48,6 +48,14 @@ impl MobileClientError {
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::UpstreamUnavailable.as_str(), message)
     }
+
+    /// Constructs an `unsupported_method` error for runtime JSON-RPC methods not yet implemented.
+    pub fn unsupported_method(message: impl Into<String>) -> Self {
+        Self::new(
+            lody_mobile_projection::RUNTIME_ERROR_CODE_UNSUPPORTED_METHOD,
+            message,
+        )
+    }
 }
 
 impl fmt::Display for MobileClientError {
@@ -87,7 +95,9 @@ impl From<MobileClientError> for PortError {
                     "not_found" => ErrorCode::NotFound,
                     "conflict" => ErrorCode::Conflict,
                     "session_archived" => ErrorCode::SessionArchived,
-                    "capability_unavailable" => ErrorCode::CapabilityUnavailable,
+                    "capability_unavailable" | "unsupported_method" => {
+                        ErrorCode::CapabilityUnavailable
+                    }
                     "entitlement_read_only" => ErrorCode::EntitlementReadOnly,
                     "timeout" => ErrorCode::Timeout,
                     "upstream_unavailable" => ErrorCode::UpstreamUnavailable,
@@ -532,6 +542,7 @@ pub enum MobileClientEventKind {
     Session { event: MobileSessionEvent },
     E2ee { state: MobileE2eeState },
     Status { status: MobileClientStatus },
+    Runtime { event_json: String },
 }
 
 impl From<ClientEventKind> for MobileClientEventKind {
@@ -549,6 +560,7 @@ impl From<ClientEventKind> for MobileClientEventKind {
             ClientEventKind::Status(status) => Self::Status {
                 status: status.into(),
             },
+            ClientEventKind::Runtime { event_json } => Self::Runtime { event_json },
         }
     }
 }
@@ -579,6 +591,7 @@ pub enum MobileClientEventKindV2 {
     Session { event: MobileSessionEvent },
     E2ee { state: MobileE2eeStateV2 },
     Status { status: MobileClientStatus },
+    Runtime { event_json: String },
 }
 
 /// Strictly ordered V2 core event envelope emitted to [`crate::MobileEventListenerV2`].

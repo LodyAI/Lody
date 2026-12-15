@@ -20,6 +20,7 @@ members = [
   "crates/backend",
   "crates/lody-core",
   "crates/lody-client",
+  "crates/lody-mobile-projection",
   "crates/lody-app-protocol",
   "crates/lody-win-pipe-acl",
   "crates/lody-mobile-uniffi",
@@ -65,6 +66,7 @@ lody-engine = { path = "crates/engine" }
 lody-backend = { path = "crates/backend" }
 lody-core = { path = "crates/lody-core" }
 lody-client = { path = "crates/lody-client" }
+lody-mobile-projection = { path = "crates/lody-mobile-projection" }
 lody-app-protocol = { path = "crates/lody-app-protocol" }
 lody-win-pipe-acl = { path = "crates/lody-win-pipe-acl" }
 lody-mobile-uniffi = { path = "crates/lody-mobile-uniffi" }

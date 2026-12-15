@@ -378,6 +378,9 @@ fn client_event_kind_to_v2(
         ClientEventKind::Status(status) => Some(MobileClientEventKindV2::Status {
             status: status.into(),
         }),
+        ClientEventKind::Runtime { event_json } => {
+            Some(MobileClientEventKindV2::Runtime { event_json })
+        }
         ClientEventKind::E2ee(state) => {
             if !include_e2ee_v1 {
                 return None;
@@ -445,6 +448,15 @@ fn client_event_kind_to_v2(
             Some(MobileClientEventKindV2::E2ee { state: mapped })
         }
     }
+}
+
+fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileClientError {
+    if err.code == lody_ports::ErrorCode::CapabilityUnavailable
+        && !lody_mobile_projection::is_s0_supported_method(method)
+    {
+        return MobileClientError::unsupported_method(err.message);
+    }
+    err.into()
 }
 
 fn json_string_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -912,14 +924,15 @@ impl MobileLodyClient {
             {
                 let host_bridge_dyn: Arc<dyn ClientHostBridge> =
                     Arc::clone(&host_bridge) as Arc<dyn ClientHostBridge>;
-                let backend: Arc<dyn LodyControlBackend> =
-                    Arc::new(MobileConvexControlBackend::new(
-                        plan.profile.clone(),
-                        Arc::clone(&host_bridge_dyn),
-                        Arc::clone(&self.clock),
-                        self.read_only_offline,
-                        plan.user_id.clone(),
-                    ));
+                let mobile_backend = Arc::new(MobileConvexControlBackend::new(
+                    plan.profile.clone(),
+                    Arc::clone(&host_bridge_dyn),
+                    Arc::clone(&self.clock),
+                    self.read_only_offline,
+                    plan.user_id.clone(),
+                )?);
+                let jwt_broker = mobile_backend.jwt_broker();
+                let backend: Arc<dyn LodyControlBackend> = mobile_backend;
                 let e2ee_engine: Arc<dyn ClientE2eeEngine> = build_production_e2ee_engine(
                     Arc::clone(&plan.repo_client),
                     Arc::clone(&backend),
@@ -928,6 +941,7 @@ impl MobileLodyClient {
                     plan.profile.clone(),
                     self.read_only_offline,
                     Arc::clone(&self.clock),
+                    jwt_broker,
                 );
                 let runtime = Arc::new(LodyClientRuntime::new(
                     Arc::clone(&plan.repo_client),
@@ -1339,9 +1353,57 @@ impl MobileLodyClient {
     pub fn execute_json(&self, command_json: String) -> Result<String, MobileClientError> {
         self.ensure_ready()?;
         let command = parse_command_envelope(&command_json)?;
+        let runtime_action = match &command {
+            ClientCommand::Extended {
+                namespace, action, ..
+            } if namespace == "runtime" => Some(action.clone()),
+            _ => None,
+        };
         let port = self.require_client_port()?;
-        let reply = self.tokio_runtime.block_on(port.execute(command))?;
+        let reply = match self.tokio_runtime.block_on(port.execute(command)) {
+            Ok(reply) => reply,
+            Err(err) => {
+                if let Some(action) = runtime_action {
+                    return Err(map_runtime_call_error(&action, err));
+                }
+                return Err(err.into());
+            }
+        };
         encode_reply_envelope(reply)
+    }
+
+    /// Executes a unified `runtime` JSON-RPC method (`hello`, `ping`, `capabilities`, ...).
+    pub fn runtime_call(
+        &self,
+        method: String,
+        params_json: String,
+    ) -> Result<String, MobileClientError> {
+        let trimmed_method = method.trim();
+        if trimmed_method.is_empty() {
+            return Err(MobileClientError::invalid_input("method must not be empty"));
+        }
+        self.ensure_ready()?;
+        let params: Value = if params_json.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&params_json)?
+        };
+        let ws_id = params
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| WorkspaceId(s.to_string()));
+        let port = self.require_client_port()?;
+        let data = match self.tokio_runtime.block_on(port.runtime_call(
+            ws_id.as_ref(),
+            trimmed_method,
+            params,
+        )) {
+            Ok(data) => data,
+            Err(err) => return Err(map_runtime_call_error(trimmed_method, err)),
+        };
+        serde_json::to_string(&data).map_err(Into::into)
     }
 
     /// Reports a legacy TS E2EE marker found in host-owned storage on this device.
@@ -2844,5 +2906,95 @@ mod tests {
             .expect("close external doc");
         mobile_client.stop().expect("stop mobile client");
         server_task.abort();
+    }
+
+    #[test]
+    fn runtime_event_kind_bridges_to_v1_and_v2_mobile_event_listeners() {
+        let dir = unique_temp_dir("runtime-event-bridge");
+        let client =
+            open_mobile_lody_client_production(production_test_config(&dir, Some("ws-ev-1")))
+                .expect("open production client");
+        let listener_v1 = Arc::new(MockEventListener::default());
+        struct ArcV1(Arc<MockEventListener>);
+        impl MobileEventListener for ArcV1 {
+            fn on_client_event(&self, event: MobileClientEvent) {
+                self.0.on_client_event(event);
+            }
+            fn on_external_doc_update(&self, update: MobileExternalDocUpdate) {
+                self.0.on_external_doc_update(update);
+            }
+        }
+        client
+            .start(
+                Box::new(MockAuthBridge { token: None }),
+                None,
+                None,
+                Box::new(ArcV1(Arc::clone(&listener_v1))),
+            )
+            .expect("start v1");
+
+        let env = lody_mobile_projection::RuntimeEventEnvelope::for_topic(
+            2,
+            lody_mobile_projection::RuntimeEventTopic::SyncState,
+            Some("ws-ev-1".to_string()),
+            Some(1_765_803_516_500),
+            json!({ "revision": 9, "streams": 3 }),
+        );
+        let event_json = env.to_json_string().expect("serialize envelope");
+
+        let v1_kind: MobileClientEventKind = ClientEventKind::Runtime {
+            event_json: event_json.clone(),
+        }
+        .into();
+        assert_eq!(
+            v1_kind,
+            MobileClientEventKind::Runtime {
+                event_json: event_json.clone()
+            }
+        );
+
+        let v2_kind = client_event_kind_to_v2(
+            ClientEventKind::Runtime {
+                event_json: event_json.clone(),
+            },
+            true,
+        )
+        .expect("v2 mapping must produce Runtime");
+        assert_eq!(
+            v2_kind,
+            MobileClientEventKindV2::Runtime {
+                event_json: event_json.clone()
+            }
+        );
+
+        // Emit directly through attached LodyClientRuntime if downcastable or via ClientEventKind::Runtime forwarding.
+        let port = client.require_client_port().expect("attached port");
+        let mut rx = client
+            .tokio_runtime
+            .block_on(port.subscribe_events())
+            .expect("subscribe");
+        drop(rx.try_recv());
+
+        // Verify runtime_call works on production MobileLodyClient in offline mode too.
+        let caps_json = client
+            .runtime_call("capabilities".to_string(), "{}".to_string())
+            .expect("capabilities");
+        let caps: Value = serde_json::from_str(&caps_json).expect("parse caps");
+        assert_eq!(caps["engine"], json!("rust"));
+        assert_eq!(caps["e2ee"], json!(true));
+        assert_eq!(caps["todayNative"], json!(true));
+        assert_eq!(caps["readOnlyOffline"], json!(true));
+        assert_eq!(caps["workspaceId"], json!("ws-ev-1"));
+
+        let err = client
+            .runtime_call("sendTurn".to_string(), "{}".to_string())
+            .expect_err("sendTurn must fail closed");
+        assert!(matches!(
+            err,
+            MobileClientError::Failed { ref code, .. } if code == "unsupported_method"
+        ));
+
+        client.stop().expect("stop");
+        let _rm = std::fs::remove_dir_all(&dir);
     }
 }

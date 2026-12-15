@@ -2190,6 +2190,7 @@ async fn execute_extended(
         "preview" => execute_preview(runtime, action, payload).await,
         "settings" => execute_settings(runtime, action, payload).await,
         "client" | "mobile" => execute_client_meta(runtime, action, payload).await,
+        "runtime" => execute_runtime(runtime, action, payload).await,
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,
             format!("unsupported extended namespace '{other}' action '{action}'"),
@@ -2517,4 +2518,16 @@ async fn execute_client_meta(
             format!("unsupported client action '{other}'"),
         )),
     }
+}
+
+async fn execute_runtime(
+    runtime: &LodyClientRuntime,
+    action: &str,
+    payload: Value,
+) -> PortResult<ClientReply> {
+    let ws_id = optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string()));
+    let data = runtime
+        .runtime_call(ws_id.as_ref(), action, payload)
+        .await?;
+    json_reply(data)
 }

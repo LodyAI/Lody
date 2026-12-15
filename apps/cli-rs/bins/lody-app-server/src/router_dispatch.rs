@@ -1624,7 +1624,9 @@ impl ReadySessionContext {
                             continue;
                         }
                         last_seq = event.seq;
-                        let dto = from_lody_client_event(event);
+                        let Some(dto) = from_lody_client_event(event) else {
+                            continue;
+                        };
                         if !client_event_matches_filters(&dto, &filters) {
                             continue;
                         }
