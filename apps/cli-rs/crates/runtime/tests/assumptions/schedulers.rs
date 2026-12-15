@@ -154,6 +154,22 @@ impl ScheduleLedgerPort for MemoryScheduleLedger {
             .cloned()
             .collect())
     }
+    fn latest_schedule_runs(&self, ws: &WorkspaceId) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+        let mut rows: Vec<ScheduleLedgerRunRecord> = self
+            .runs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| &r.workspace_id == ws)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.planned_at
+                .cmp(&a.planned_at)
+                .then_with(|| b.run_key.cmp(&a.run_key))
+        });
+        Ok(rows)
+    }
     fn transition_run(
         &self,
         key: &str,

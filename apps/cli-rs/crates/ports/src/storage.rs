@@ -541,6 +541,13 @@ pub trait ScheduleLedgerPort: Send + Sync {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Vec<ScheduleLedgerRunRecord>>;
+    /// Returns the most recent ledger runs per schedule in a workspace (newest first).
+    fn latest_schedule_runs(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+        Ok(Vec::new())
+    }
     fn transition_run(
         &self,
         run_key: &str,
@@ -600,6 +607,16 @@ impl ScheduleLedgerPort for UnavailableScheduleLedger {
     }
 
     fn unfinished_runs(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule ledger unavailable",
+        ))
+    }
+
+    fn latest_schedule_runs(
         &self,
         _workspace_id: &WorkspaceId,
     ) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
