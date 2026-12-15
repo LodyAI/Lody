@@ -269,9 +269,15 @@ impl CloudCoordinator {
         let data_dir = self.session.data_dir();
         let machine_id = self.ctx.machine_id.clone();
         let e2ee_provider = Arc::clone(&self.e2ee_provider);
+        let e2ee_workspace_roles = Arc::clone(&self.e2ee_workspace_roles);
         tokio::task::spawn_blocking(move || {
             let discovery =
                 discover_cloud_catalog_with_e2ee_blocking(&cfg, Some((&data_dir, &machine_id)))?;
+            *e2ee_workspace_roles.write() = discovery
+                .e2ee_workspaces
+                .iter()
+                .map(|ws| (ws.workspace_id.clone(), ws.role.clone()))
+                .collect();
             if !discovery.downgrade_conflicts.is_empty()
                 && let Some(provider) = e2ee_provider.read().as_ref()
             {

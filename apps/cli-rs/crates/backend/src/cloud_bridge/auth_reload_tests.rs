@@ -391,6 +391,7 @@ fn build_coordinator(
                 .map(|s| ((*s).to_string(), "owner".into()))
                 .collect(),
         ),
+        e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
         active_session_presence: Mutex::new(BTreeMap::new()),
         presence_states: Mutex::new(BTreeMap::new()),
         registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),

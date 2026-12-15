@@ -574,6 +574,7 @@ fn make_coordinator_with_clock(
                 .map(|ws| ((*ws).to_string(), "owner".to_string()))
                 .collect(),
         ),
+        e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         active_session_presence: Mutex::new(BTreeMap::new()),
         presence_states: Mutex::new(BTreeMap::new()),
         registration: CloudRegistrationTracker::default(),

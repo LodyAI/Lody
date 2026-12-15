@@ -6,6 +6,7 @@ mod registration;
 mod remote_dispatch;
 mod schedule_sync;
 mod sync_bridge;
+mod today_pending;
 use crate::cloud_link::{
     E2eeWorkspaceAccessProvider, SecretString, StreamBackoff, TokenSnapshot, WorkspaceCloudLink,
     WorkspaceStreamMode, WorkspaceTokenRefresher,
@@ -158,6 +159,7 @@ struct CloudCoordinator {
     retained_observers: Mutex<BTreeMap<String, BTreeSet<DataPlaneRoom>>>,
     bootstrap_inflight: Mutex<BTreeSet<String>>,
     known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
+    e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
     registration: registration::CloudRegistrationTracker,
@@ -409,6 +411,7 @@ impl CloudCoordinator {
             watcher.transient_wake.notify_one();
         }
         self.pending_offline_rooms.lock().remove(workspace_id);
+        self.clear_workspace_today_pending(workspace_id);
         self.active_session_presence
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
@@ -439,8 +442,10 @@ impl CloudCoordinator {
             .into_iter()
             .map(|workspace| (workspace.workspace_id, workspace.role))
             .collect();
+        let e2ee_roles = self.e2ee_workspace_roles.read().clone();
         for id in self.e2ee_unlocked_workspace_ids() {
-            desired.entry(id).or_default();
+            let role = e2ee_roles.get(&id).cloned().unwrap_or_default();
+            desired.entry(id).or_insert(role);
         }
         let removed: Vec<String> = {
             let mut known = self.known_cloud_workspaces.lock();
@@ -899,6 +904,7 @@ impl CloudCoordinator {
                         .push_room_delta_locked(&ws, &room_owned, &entry_owned, &link_owned)
                         .await
                 };
+                coord.on_today_push_outcome(&ws, &room_owned, &res);
                 match res {
                     Ok(()) => {
                         if !entry_owned.dirty.load(Ordering::SeqCst) {
@@ -1022,6 +1028,7 @@ impl CloudCoordinator {
             self.push_room_delta_locked(workspace_id, room, entry, link)
                 .await
         };
+        self.on_today_push_outcome(workspace_id, room, &res);
         match res {
             Ok(()) => {
                 if let DataPlaneRoom::Doc { doc_id } = room
@@ -2611,6 +2618,7 @@ impl CloudCoordinator {
                 coord.push_room_delta(&ws_owned, offline_room).await;
             });
         }
+        self.replay_persisted_today_pending(&link, workspace_id);
         Ok(true)
     }
 
