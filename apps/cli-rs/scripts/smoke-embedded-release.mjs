@@ -174,15 +174,19 @@ function hasForbiddenNodeTool(dir) {
   const names =
     process.platform === 'win32'
       ? [
+          'node',
           'node.exe',
           'node.cmd',
           'node.bat',
+          'node.ps1',
           'npm',
           'npm.cmd',
           'npm.bat',
+          'npm.ps1',
           'npx',
           'npx.cmd',
           'npx.bat',
+          'npx.ps1',
         ]
       : ['node', 'npm', 'npx'];
   return names.some((name) => existsSync(path.join(dir, name)));
@@ -274,7 +278,6 @@ function buildIsolatedEnv({ noNodePath, homeDir, dataDir, locksDir, tempDir, run
     env.LOCALAPPDATA = localAppData;
     env.TEMP = tempDir;
     env.TMP = tempDir;
-    env.Path = noNodePath;
   } else {
     if (process.env.LANG) env.LANG = process.env.LANG;
     if (process.env.LC_ALL) env.LC_ALL = process.env.LC_ALL;
@@ -286,16 +289,38 @@ function buildIsolatedEnv({ noNodePath, homeDir, dataDir, locksDir, tempDir, run
   env.LODY_LOCKS_DIR = locksDir;
   env.LODY_RUNTIME_BASE_URL = runtimeBaseUrl;
 
-  const forbidden =
-    process.platform === 'win32'
-      ? ['node', 'node.exe', 'npm', 'npm.cmd', 'npx', 'npx.cmd']
-      : ['node', 'npm', 'npx'];
-  for (const tool of forbidden) {
+  for (const dir of noNodePath.split(path.delimiter).filter(Boolean)) {
+    if (existsSync(dir) && hasForbiddenNodeTool(dir)) {
+      throw new Error(`No-Node smoke PATH leaked a forbidden directory entry: ${dir}`);
+    }
+  }
+
+  const directProbeTools =
+    process.platform === 'win32' ? ['node', 'node.exe', 'npm', 'npx'] : ['node', 'npm', 'npx'];
+  for (const tool of directProbeTools) {
     const probe = spawnSync(tool, ['--version'], { env, encoding: 'utf8' });
     if (!probe.error || probe.error.code !== 'ENOENT') {
       throw new Error(
         `No-Node smoke PATH leaked ${tool} (status=${probe.status}, error=${probe.error?.code})`
       );
+    }
+  }
+  if (process.platform === 'win32') {
+    for (const tool of ['node', 'npm', 'npx']) {
+      const cmdProbe = spawnSync('cmd.exe', ['/d', '/c', `${tool} --version`], {
+        env,
+        encoding: 'utf8',
+      });
+      if (cmdProbe.error) {
+        throw new Error(
+          `Failed to verify cmd.exe no-Node probe for ${tool}: ${cmdProbe.error.message}`
+        );
+      }
+      if (cmdProbe.status === 0) {
+        throw new Error(
+          `No-Node smoke PATH resolved ${tool} via cmd.exe/PATHEXT: ${cmdProbe.stdout}`
+        );
+      }
     }
   }
   return env;
