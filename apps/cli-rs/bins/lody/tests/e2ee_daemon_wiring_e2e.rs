@@ -8,16 +8,17 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use lody::e2ee_wiring::{WiredE2eeBundle, rpc_resource_id};
-use lody_app::ApplicationService;
+use lody_app::{AppCommand, AppResponse, ApplicationService, RemoteE2eeRpcEnvelope};
 use lody_backend::{
     E2eeRpcLiveMode, e2ee_rpc_req_stream_id, e2ee_rpc_res_stream_id, save_server_profile,
 };
-use lody_core::ServerProfile;
 use lody_core::e2ee::LocalE2eePrepareResponseV2;
+use lody_core::{ExecutionIntentSubject, IntentKind, ServerProfile, canonical_intent_digest};
 use lody_env::HostEnv;
 use lody_ports::{
-    BackendNetworkPolicy, ClockPort, DataPlaneSyncPort, IdGeneratorPort, MachineId,
-    MachineIdentityPort as _, PortErrorKind, SequentialIdGenerator, StorageLeaseMode, WorkspaceId,
+    BackendNetworkPolicy, ClockPort, DataPlaneSyncPort, EnginePort, IdGeneratorPort, MachineId,
+    MachineIdentityPort as _, PortErrorKind, SequentialIdGenerator, SessionId, SessionMetaSnapshot,
+    SessionRunStatus, StorageLeaseMode, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_runtime::SystemClock;
 use lody_runtime::e2ee_gateway::{HumanExecutionRoot, RealtimeJournalRequest, RealtimeRequestKey};
@@ -792,6 +793,215 @@ fn activate_json(
     })
 }
 
+fn owner_execution_intent(
+    owner: &OwnerGroupFixture,
+    workspace_id: &str,
+    machine_id: &str,
+    request_id: &str,
+    method: &str,
+    params: &Value,
+) -> String {
+    let content_digest = canonical_intent_digest(&json!({
+        "v": 1,
+        "method": method,
+        "params": params,
+    }))
+    .expect("intent digest");
+    let scope = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or(machine_id)
+        .to_string();
+    let subject = ExecutionIntentSubject {
+        kind: IntentKind::MemberMessage,
+        genesis: owner.genesis_hash,
+        workspace_id: workspace_id.to_string(),
+        target_machine_id: machine_id.to_string(),
+        scope,
+        message_id: request_id.to_string(),
+        content_digest,
+        ledger_position: u64::try_from(owner.records.len() - 1).expect("ledger position"),
+        ledger_head: *owner.record_hashes.last().expect("ledger head"),
+    };
+    subject
+        .sign_record_with_device_seed(
+            &owner.owner_secrets.signature_seed,
+            owner.owner_device_id,
+            &ProtocolProfile::lody_v1(),
+        )
+        .expect("sign owner execution intent")
+        .encode_base64url()
+        .expect("encode owner execution intent")
+}
+
+struct EncryptedRpcTestContext<'a> {
+    cloud: &'a Arc<Mutex<MockCloudState>>,
+    owner: &'a OwnerGroupFixture,
+    prep: &'a LocalE2eePrepareResponseV2,
+    workspace_id: &'a str,
+    machine_id: &'a str,
+    base_ms: u64,
+}
+
+async fn encrypted_rpc_call(
+    context: &EncryptedRpcTestContext<'_>,
+    request_nonce_byte: u8,
+    method: &str,
+    params: Value,
+    intent: Option<String>,
+    wait_for_response: bool,
+) -> (bool, Value) {
+    let req_stream =
+        e2ee_rpc_req_stream_id(context.workspace_id, context.machine_id).expect("req stream id");
+    let res_stream = e2ee_rpc_res_stream_id(
+        context.workspace_id,
+        &hex::encode(context.owner.owner_device_id),
+    )
+    .expect("res stream id");
+    let req_id_bytes = [request_nonce_byte; 16];
+    let req_id_hex = hex::encode(req_id_bytes);
+    let mut wire_params = params;
+    if let Some(intent) = intent {
+        wire_params
+            .as_object_mut()
+            .expect("RPC params object")
+            .insert("e2eeIntent".to_string(), Value::String(intent));
+    }
+    let mut rpc_plain = Vec::new();
+    rpc_plain.push(0_u8);
+    rpc_plain.extend_from_slice(&req_id_bytes);
+    rpc_plain.extend_from_slice(&(context.base_ms + 60_000).to_be_bytes());
+    let method_bytes = method.as_bytes();
+    rpc_plain.extend_from_slice(
+        &u16::try_from(method_bytes.len())
+            .expect("method length")
+            .to_be_bytes(),
+    );
+    rpc_plain.extend_from_slice(method_bytes);
+    let params_bytes = wire_params.to_string().into_bytes();
+    rpc_plain.extend_from_slice(
+        &u32::try_from(params_bytes.len())
+            .expect("params length")
+            .to_be_bytes(),
+    );
+    rpc_plain.extend_from_slice(&params_bytes);
+
+    let owner_p384 = derive_device_p384_key(
+        &context.owner.owner_secrets.signature_seed,
+        &ProtocolProfile::lody_v1(),
+    );
+    let (owner_signing_key, _) =
+        parse_p384_signing_key(owner_p384.private_scalar()).expect("owner p384 key");
+    let req_nonce = [request_nonce_byte; CONTENT_NONCE_BYTES];
+    let resource = rpc_resource_id(context.machine_id);
+    let req_content_key = derive_content_key_v1(
+        &context.owner.epoch_keys[&0],
+        &context.owner.genesis_hash,
+        0,
+        &resource,
+        ContentPurpose::RpcRequest,
+    )
+    .expect("derive rpc request content key");
+    let sealed_req = seal_content_v1_with_nonce(
+        &req_content_key,
+        &context.owner.genesis_hash,
+        0,
+        &resource,
+        ContentPurpose::RpcRequest,
+        None,
+        &context.owner.owner_device_id,
+        &owner_signing_key,
+        &[],
+        &rpc_plain,
+        &req_nonce,
+    )
+    .expect("seal request");
+
+    let mut response_changes = context.cloud.lock().notify.subscribe();
+    {
+        let mut state = context.cloud.lock();
+        let slot = state
+            .streams
+            .entry(("lody-ec".to_string(), req_stream))
+            .or_insert_with(|| StreamSlot {
+                content_type: "application/json".to_string(),
+                items: Vec::new(),
+                total_bytes: 0,
+            });
+        let env_bytes = serde_json::to_vec(&json!({
+            "id": req_id_hex,
+            "frame": hex::encode(sealed_req),
+        }))
+        .expect("request envelope json");
+        let start = slot.total_bytes;
+        let end = start + env_bytes.len();
+        slot.total_bytes = end;
+        slot.items.push((start, end, env_bytes));
+        state
+            .notify
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+    if !wait_for_response {
+        return (false, Value::Null);
+    }
+
+    let response_frame = loop {
+        let frame = {
+            let state = context.cloud.lock();
+            state
+                .streams
+                .get(&("lody-ec".to_string(), res_stream.clone()))
+                .and_then(|slot| {
+                    slot.items.iter().find_map(|(_, _, payload)| {
+                        let envelope: Value = serde_json::from_slice(payload).ok()?;
+                        (envelope.get("id")?.as_str()? == req_id_hex)
+                            .then(|| hex::decode(envelope.get("frame")?.as_str()?).ok())
+                            .flatten()
+                    })
+                })
+        };
+        if let Some(frame) = frame {
+            break frame;
+        }
+        response_changes
+            .changed()
+            .await
+            .expect("response stream notification");
+    };
+    let (res_plain, _meta) = open_content_v1(
+        &response_frame,
+        &context.owner.genesis_hash,
+        &resource,
+        ContentPurpose::RpcResponse,
+        None,
+        &[],
+        |_epoch, _device_id| {
+            let (evidence, _) = decode_and_verify_device_evidence(
+                &context.prep.possession_evidence,
+            )
+            .map_err(|err| loro_e2ee::loro_e2ee_core::content::ContentError {
+                kind: loro_e2ee::loro_e2ee_core::content::ContentErrorKind::CryptoAuthFailed,
+                message: err.to_string(),
+            })?;
+            Ok(evidence.key_bundle.signing_public_key)
+        },
+        |epoch| {
+            derive_content_key_v1(
+                &context.owner.epoch_keys[&epoch],
+                &context.owner.genesis_hash,
+                epoch,
+                &resource,
+                ContentPurpose::RpcResponse,
+            )
+        },
+    )
+    .expect("open encrypted response");
+    assert_eq!(res_plain[0], 0);
+    assert_eq!(&res_plain[1..17], &req_id_bytes);
+    let response: Value = serde_json::from_slice(&res_plain[58..]).expect("response payload json");
+    (res_plain[49] == 1, response)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -904,6 +1114,75 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
     let doc_json: Value = serde_json::from_str(&doc_text).expect("doctor json");
     assert_eq!(doc_json["e2ee"]["enabled"], true);
     assert_eq!(doc_json["e2ee"]["workspaces"][0]["state"], "unlocked");
+
+    // Seed a real local project and session so encrypted Code Collab requests resolve through
+    // the daemon's normal project catalog and session metadata.
+    let project_root = base_dir.join("e2ee-rpc-project");
+    std::fs::create_dir_all(&project_root).expect("create E2EE RPC project");
+    std::fs::write(
+        project_root.join("real.txt"),
+        "content read through encrypted RPC\n",
+    )
+    .expect("write E2EE RPC project file");
+    std::fs::write(
+        base_dir.join("outside.txt"),
+        "must stay outside the project\n",
+    )
+    .expect("write traversal sentinel");
+    let local_principal = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId(account_id.to_string())),
+    };
+    daemon1
+        .runtime
+        .execute(
+            &local_principal,
+            AppCommand::AttachWorkspace {
+                workspace_id: WorkspaceId(ws_id.to_string()),
+                security_mode: Some(lody_ports::WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: to_lower_hex(&owner.genesis_hash),
+                }),
+            },
+        )
+        .expect("attach E2EE RPC workspace");
+    let project = match daemon1
+        .runtime
+        .execute(
+            &local_principal,
+            AppCommand::RegisterWorkspaceProject {
+                workspace_id: WorkspaceId(ws_id.to_string()),
+                name: "E2EE RPC project".to_string(),
+                root_path: project_root.clone(),
+            },
+        )
+        .expect("register local project")
+    {
+        AppResponse::ProjectRegistered(project) => project,
+        other => panic!("unexpected project registration response: {other:?}"),
+    };
+    let rpc_session_id = SessionId("session-e2ee-rpc".to_string());
+    let repo_engine = lody_engine::RepoEngineClient::new(Arc::clone(&daemon1.engine_hub));
+    repo_engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: WorkspaceId(ws_id.to_string()),
+            session_id: rpc_session_id.clone(),
+            root_session_id: rpc_session_id.clone(),
+            owner_user_id: UserId(hex::encode(Sha256::digest(account_id.as_bytes()))),
+            owner_machine_id: MachineId(machine_id.to_string()),
+            deleted: false,
+            local_project_id: Some(project.project_id),
+            base_branch: None,
+            title: Some("Encrypted RPC fixture".to_string()),
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: None,
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .expect("seed E2EE RPC session metadata");
 
     // Verify encrypted RPC over lody-ec Streams loop (`machine/ping`).
     let req_stream = e2ee_rpc_req_stream_id(ws_id, machine_id).expect("req stream id");
@@ -1025,7 +1304,155 @@ async fn full_daemon_e2ee_wiring_uds_restart_reset_wipe_quota_and_journal_e2e() 
     assert_eq!(res_plain[49], 1); // success
     let res_json: Value = serde_json::from_slice(&res_plain[58..]).expect("res json payload");
     assert_eq!(res_json["type"], "machine/ping_response");
-    assert_eq!(res_json["ok"], true);
+    assert_eq!(res_json["machineId"], machine_id);
+    assert_eq!(res_json["requestId"], req_id_hex);
+    assert_eq!(res_json["success"], true);
+    assert_eq!(res_json["message"], "pong");
+
+    // The same authenticated lody-ec stream now reaches real Code Collab and daemon methods.
+    let rpc_context = EncryptedRpcTestContext {
+        cloud: &cloud,
+        owner: &owner,
+        prep: &prep,
+        workspace_id: ws_id,
+        machine_id,
+        base_ms,
+    };
+    let (list_ok, list_response) = encrypted_rpc_call(
+        &rpc_context,
+        0xA1,
+        "code-collab/list-dir",
+        json!({
+            "sessionId": rpc_session_id.0,
+            "rootId": "main",
+            "path": "",
+        }),
+        None,
+        true,
+    )
+    .await;
+    assert!(list_ok, "list-dir RPC failed: {list_response}");
+    assert_eq!(list_response["ok"], true);
+    assert_eq!(list_response["result"]["status"], "ok");
+    assert!(
+        list_response["result"]["entries"]
+            .as_array()
+            .expect("list-dir entries")
+            .iter()
+            .any(|entry| entry["name"] == "real.txt")
+    );
+
+    let (read_ok, read_response) = encrypted_rpc_call(
+        &rpc_context,
+        0xA2,
+        "code-collab/open-text",
+        json!({
+            "sessionId": rpc_session_id.0,
+            "rootId": "main",
+            "path": "real.txt",
+        }),
+        None,
+        true,
+    )
+    .await;
+    assert!(read_ok, "open-text RPC failed: {read_response}");
+    assert_eq!(read_response["ok"], true);
+    assert_eq!(read_response["result"]["status"], "ok");
+    assert_eq!(
+        read_response["result"]["text"]["text"],
+        "content read through encrypted RPC\n"
+    );
+
+    let (traversal_ok, traversal_response) = encrypted_rpc_call(
+        &rpc_context,
+        0xA3,
+        "code-collab/open-text",
+        json!({
+            "sessionId": rpc_session_id.0,
+            "rootId": "main",
+            "path": "../outside.txt",
+        }),
+        None,
+        true,
+    )
+    .await;
+    assert!(
+        traversal_ok,
+        "domain path rejection should be an RPC result"
+    );
+    assert_eq!(traversal_response["ok"], true);
+    assert_eq!(traversal_response["result"]["status"], "error");
+    assert_eq!(traversal_response["result"]["code"], "invalid_path");
+
+    let (status_ok, status_response) = encrypted_rpc_call(
+        &rpc_context,
+        0xA4,
+        "machine/status",
+        json!({ "includeDisk": true }),
+        None,
+        true,
+    )
+    .await;
+    assert!(status_ok, "machine/status RPC failed: {status_response}");
+    assert_eq!(status_response["type"], "machine/status_response");
+    assert_eq!(status_response["machineId"], machine_id);
+    assert_eq!(status_response["success"], true);
+    assert!(status_response["resources"].is_object());
+    assert!(status_response["lifecycle"].is_object());
+
+    let cancel_params = json!({
+        "sessionId": rpc_session_id.0,
+        "turnId": "turn-e2ee-rpc-cancel",
+    });
+    let cancel_request_id = hex::encode([0xA5_u8; 16]);
+    let cancel_intent = owner_execution_intent(
+        &owner,
+        ws_id,
+        machine_id,
+        &cancel_request_id,
+        "session/cancel",
+        &cancel_params,
+    );
+    let (cancel_ok, cancel_response) = encrypted_rpc_call(
+        &rpc_context,
+        0xA5,
+        "session/cancel",
+        cancel_params,
+        Some(cancel_intent),
+        true,
+    )
+    .await;
+    assert!(cancel_ok, "session/cancel RPC failed: {cancel_response}");
+    assert_eq!(cancel_response["type"], "session/cancel_response");
+    assert_eq!(cancel_response["sessionId"], rpc_session_id.0);
+    assert_eq!(cancel_response["success"], true);
+
+    let (local_only_ok, local_only_response) = encrypted_rpc_call(
+        &rpc_context,
+        0xA6,
+        "session/call-tool",
+        json!({ "sessionId": rpc_session_id.0 }),
+        None,
+        false,
+    )
+    .await;
+    assert!(!local_only_ok);
+    assert_eq!(local_only_response, Value::Null);
+    let denied_local_only = daemon1
+        .runtime
+        .e2ee_gateway()
+        .authorize_request_async(&RemoteE2eeRpcEnvelope {
+            workspace_id: WorkspaceId(ws_id.to_string()),
+            machine_id: MachineId(machine_id.to_string()),
+            request_id: hex::encode([0xA6_u8; 16]),
+            method: "session/call-tool".to_string(),
+            params: json!({ "sessionId": rpc_session_id.0 }),
+            requester_device_id_hex: hex::encode(owner.owner_device_id),
+            e2ee_intent: None,
+        })
+        .await
+        .expect_err("local-only encrypted RPC must be rejected before dispatch");
+    assert_eq!(denied_local_only.kind, PortErrorKind::Forbidden);
 
     // ------------------------------------------------------------------
     // 2. Restart daemon assembly & verify restore_persisted_workspaces() auto-restores
