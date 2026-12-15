@@ -450,6 +450,7 @@ export interface MobileSelfhostServerOptions {
   scriptedAcpBin?: string;
   buildIfMissing?: boolean;
   startDaemon?: boolean;
+  seedE2ee?: boolean;
   email?: string;
   password?: string;
   signal?: AbortSignal;
@@ -979,6 +980,30 @@ export async function startMobileSelfhostServer(
       enableStreamsWebSocket: true,
       proxyPresenceToRiverrun: true,
       resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
+      onWorkspaceCreated: ({ name, slug, genesisHash }) => {
+        e2eeCreated = true;
+        const u = authUsers.get(userId)!;
+        organizations.set(e2eeWorkspaceId, {
+          id: e2eeWorkspaceId,
+          name,
+          slug,
+          createdAt: new Date().toISOString(),
+          contentMode: 'e2ee',
+          contentModeVersion: 1,
+          genesisHash,
+          cryptoOrgId: genesisHash,
+          members: [
+            {
+              id: `mem-${e2eeWorkspaceId}-${userId}`,
+              organizationId: e2eeWorkspaceId,
+              userId,
+              role: 'owner',
+              createdAt: new Date().toISOString(),
+              user: { id: userId, name: u.name, email: u.email, image: null },
+            },
+          ],
+        });
+      },
       extraConvex: async (path, wire, req) => {
         const input = (wire && typeof wire === 'object' ? wire : {}) as Record<string, unknown>;
 
@@ -1557,7 +1582,7 @@ export async function startMobileSelfhostServer(
               genesis,
               owner.deviceId
             );
-            const created = (yield* Effect.promise(() =>
+            yield* Effect.promise(() =>
               callFakeE2eeConvex('action', 'e2eeWorkspaces:create', {
                 accountId: userId,
                 name: 'Local Selfhost E2EE',
@@ -1567,34 +1592,12 @@ export async function startMobileSelfhostServer(
                 genesisRecordHex: Buffer.from(genesisRecord).toString('hex'),
                 deviceCredentialHash: credentialHash,
               })
-            )) as { genesisHash: string };
-            e2eeCreated = true;
-            const u = authUsers.get(userId)!;
-            organizations.set(e2eeWorkspaceId, {
-              id: e2eeWorkspaceId,
-              name: 'Local Selfhost E2EE',
-              slug: e2eeWorkspaceSlug,
-              createdAt: new Date().toISOString(),
-              contentMode: 'e2ee',
-              contentModeVersion: 1,
-              genesisHash: created.genesisHash,
-              cryptoOrgId: created.genesisHash,
-              members: [
-                {
-                  id: `mem-${e2eeWorkspaceId}-${userId}`,
-                  organizationId: e2eeWorkspaceId,
-                  userId,
-                  role: 'owner',
-                  createdAt: new Date().toISOString(),
-                  user: { id: userId, name: u.name, email: u.email, image: null },
-                },
-              ],
-            });
+            );
           })
         )
       );
     };
-    await seedE2eeWorkspace();
+    if (options.seedE2ee !== false) await seedE2eeWorkspace();
 
     const readMetaFlock = async (): Promise<InstanceType<typeof Flock> | null> => {
       const flock = new Flock(`meta-reader-${randomUUID().slice(0, 8)}`);
@@ -2942,6 +2945,7 @@ async function runCli() {
       'rust-bin': { type: 'string' },
       'scripted-acp-bin': { type: 'string' },
       build: { type: 'boolean', default: false },
+      'no-seed-e2ee': { type: 'boolean', default: false },
       'no-daemon': { type: 'boolean', default: false },
       email: { type: 'string' },
       password: { type: 'string' },
@@ -2968,6 +2972,7 @@ async function runCli() {
     scriptedAcpBin: values['scripted-acp-bin'],
     buildIfMissing: values.build,
     startDaemon: !values['no-daemon'],
+    seedE2ee: !values['no-seed-e2ee'],
     email: values.email,
     password: values.password,
     signal: shutdown.signal,

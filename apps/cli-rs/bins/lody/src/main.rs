@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use lody::doctor;
+#[cfg(all(feature = "connected", test))]
+use lody::env_ca_bundle_path_from_lookup;
 #[cfg(feature = "connected")]
-use lody::e2ee_wiring;
+use lody::{e2ee_wiring, env_ca_bundle_path};
 
 use lody_app::ApplicationService;
 #[cfg(feature = "connected")]
@@ -65,25 +67,6 @@ fn merge_no_proxy_lists(primary: &[String], secondary: &[String]) -> Vec<String>
         push_no_proxy_csv(&mut merged, item);
     }
     merged
-}
-
-#[cfg(feature = "connected")]
-fn env_ca_bundle_path_from_lookup<F>(lookup: F) -> Option<PathBuf>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    for key in ["LODY_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
-        if let Some(value) = normalize_non_empty(lookup(key)) {
-            return Some(PathBuf::from(value));
-        }
-    }
-    None
-}
-
-#[cfg(feature = "connected")]
-fn env_ca_bundle_path(host_env: &HostEnv) -> Option<PathBuf> {
-    let env_map = host_env.automation_command_env();
-    env_ca_bundle_path_from_lookup(|key| env_map.get(key).cloned())
 }
 
 #[cfg(feature = "connected")]
@@ -492,8 +475,11 @@ fn resolve_connected_composition(
         ));
     }
 
-    let bridge =
-        lody_backend::CloudSyncBridge::from_env_and_data_dir(cloud_env.clone(), &host_env.data_dir);
+    let bridge = lody_backend::CloudSyncBridge::from_env_with_ca(
+        cloud_env.clone(),
+        &host_env.data_dir,
+        env_ca_bundle_path(host_env),
+    );
     let backend = bridge
         .as_ref()
         .and_then(|b| match b.backend_port(Arc::clone(clock)) {

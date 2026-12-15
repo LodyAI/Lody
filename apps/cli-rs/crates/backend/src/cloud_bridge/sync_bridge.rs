@@ -33,7 +33,16 @@ pub struct CloudSyncBridge {
 
 impl CloudSyncBridge {
     pub fn from_env_and_data_dir(env: CloudEnvConfig, data_dir: &Path) -> Option<Arc<Self>> {
-        let cfg = CloudSessionConfig::resolve(&env, data_dir)?;
+        Self::from_env_with_ca(env, data_dir, None)
+    }
+
+    pub fn from_env_with_ca(
+        env: CloudEnvConfig,
+        data_dir: &Path,
+        ca: Option<std::path::PathBuf>,
+    ) -> Option<Arc<Self>> {
+        let mut cfg = CloudSessionConfig::resolve(&env, data_dir)?;
+        cfg.network.custom_ca_bundle_path = ca;
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).ok()?);
         let api_base_url = cfg.api_base_url.clone();
         let convex_base_url = cfg.convex_base_url.clone();

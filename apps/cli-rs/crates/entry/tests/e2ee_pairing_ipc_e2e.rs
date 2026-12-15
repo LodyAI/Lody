@@ -314,6 +314,17 @@ fn machine_pair_uses_the_oneshot_service_without_exposing_the_offer() {
         plan,
         parse(&["pair", "--offer", SYNTHETIC_SECRET, "--json"]).unwrap()
     );
+    assert_eq!(
+        plan,
+        parse(&[
+            "machine",
+            "pair",
+            "--e2ee-offer",
+            SYNTHETIC_SECRET,
+            "--json"
+        ])
+        .unwrap()
+    );
     assert!(!format!("{plan:?}").contains(SYNTHETIC_SECRET));
     let DispatchPlan::OneShot(action) = plan else {
         panic!("expected a one-shot command")

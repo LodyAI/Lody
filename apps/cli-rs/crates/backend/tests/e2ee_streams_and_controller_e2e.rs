@@ -95,7 +95,7 @@ struct MockPairingSession {
     claim_secret: [u8; 32],
     claim_mac: Option<[u8; 32]>,
     material: Option<LocalE2eePrepareResponseV2>,
-    inspect_polls: usize,
+    claim_polls: usize,
     admit_on_poll: usize,
     owner_secrets: NodeDeviceSecrets,
     owner_device_id: [u8; 32],
@@ -227,124 +227,6 @@ async fn handle_convex_rpc(
                 "attachmentExpiresIn": 300,
             }))
         }
-        "e2eeMachinePairing:inspect" => {
-            let psid = args
-                .get("pairingSessionId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let genesis_hex = guard.genesis_hash.clone();
-            let prev_hash: [u8; 32] = from_hex(guard.record_hashes.last().unwrap())
-                .unwrap()
-                .try_into()
-                .unwrap();
-            struct PendingAdmitRecord {
-                rec: Vec<u8>,
-                rec_hash: String,
-                epoch: u32,
-                recip_hex: String,
-                sender_hex: String,
-                frame_hex: String,
-                cred_hash: [u8; 32],
-            }
-            let mut admit_record: Option<PendingAdmitRecord> = None;
-            let reply_opt = {
-                if let Some(sess) = guard.pairing_sessions.get_mut(&psid) {
-                    sess.inspect_polls += 1;
-                    if sess.status == RemoteMachinePairingState::Claimed
-                        && sess.inspect_polls >= sess.admit_on_poll
-                    {
-                        let mat = sess.material.clone().expect("material after claim");
-                        let profile = ProtocolProfile::LODY_V1;
-                        let (ev_fields, ev_digest) =
-                            decode_and_verify_device_evidence(&mat.possession_evidence)
-                                .expect("verify machine evidence");
-                        let dev_id = mat.device_id;
-                        let mut rng = OsCryptoRng;
-                        let ledger_kb = LedgerKeyBundle::from_parts(
-                            &ev_fields.key_bundle.control_public_key,
-                            &ev_fields.key_bundle.signing_public_key,
-                            &ev_fields.key_bundle.encryption_public_key,
-                            &ev_fields.key_bundle.transport_public_key,
-                        )
-                        .expect("ledger key bundle");
-                        let op = Operation::AdmitDevice {
-                            kind: DeviceKind::Machine,
-                            key_bundle: ledger_kb,
-                            possession_digest: ev_digest,
-                            machine_id: Some(mat.machine_id.clone()),
-                            replaces: None,
-                        };
-                        let (rec, rec_hash) = sign_ordinary_record_with_rng(
-                            &sess.owner_secrets.signature_seed,
-                            &sess.owner_device_id,
-                            &prev_hash,
-                            &op,
-                            &mut rng,
-                            &profile,
-                        )
-                        .expect("sign AdmitDevice");
-                        let ctx = EpochEnvelopeContext {
-                            genesis: from_hex(&genesis_hex).unwrap().try_into().unwrap(),
-                            epoch: 0,
-                            sender_device_id: sess.owner_device_id,
-                            recipient_device_id: dev_id,
-                        };
-                        let frame = seal_epoch_envelope_with_rng(
-                            &ctx,
-                            &profile,
-                            &sess.owner_secrets.signature_seed,
-                            &ev_fields.key_bundle.encryption_public_key,
-                            &sess.epoch_0_key,
-                            Some(&sess.epoch_0_commitment),
-                            &mut rng,
-                        )
-                        .expect("seal epoch 0 envelope");
-                        sess.status = RemoteMachinePairingState::Admitted;
-                        admit_record = Some(PendingAdmitRecord {
-                            rec,
-                            rec_hash: to_lower_hex(&rec_hash),
-                            epoch: 0,
-                            recip_hex: to_lower_hex(&dev_id),
-                            sender_hex: to_lower_hex(&sess.owner_device_id),
-                            frame_hex: to_lower_hex(&frame),
-                            cred_hash: mat.credential_hash,
-                        });
-                    }
-                    let psid_bytes: [u8; 16] = from_hex(&psid).unwrap().try_into().unwrap();
-                    Some(
-                        serde_json::to_value(RemoteMachineStatusV2 {
-                            pairing_session_id: psid_bytes,
-                            status: sess.status,
-                            expires_at: sess.expires_at,
-                            material: sess.material.clone(),
-                            no_admission_reserved: None,
-                            location: None,
-                            claim_mac: sess.claim_mac,
-                        })
-                        .unwrap(),
-                    )
-                } else {
-                    None
-                }
-            };
-            if let Some(adm) = admit_record {
-                guard.records.push(adm.rec);
-                guard.record_hashes.push(adm.rec_hash);
-                guard
-                    .mailboxes
-                    .push((adm.epoch, adm.recip_hex, adm.sender_hex, adm.frame_hex));
-                guard.admitted_credential_hashes.push(adm.cred_hash);
-            }
-            match reply_opt {
-                Some(v) => convex_ok(v),
-                None => convex_err(
-                    StatusCode::NOT_FOUND,
-                    "e2ee_pairing_invalid_command",
-                    "unknown session",
-                ),
-            }
-        }
         "e2eeMachinePairing:complete" => {
             let psid = args
                 .get("pairingSessionId")
@@ -409,31 +291,125 @@ async fn handle_pairing_claim(
         serde_json::from_value(body.get("material").cloned().unwrap()).expect("material");
     let genesis_arr: [u8; 32] = from_hex(&guard.genesis_hash).unwrap().try_into().unwrap();
     let psid_arr: [u8; 16] = from_hex(&psid).unwrap().try_into().unwrap();
-    let cred_hash = material.credential_hash;
-
-    let Some(sess) = guard.pairing_sessions.get_mut(&psid) else {
-        return Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(axum::body::Body::from(
-                json!({"error": "e2ee_pairing_expired_create_new_command"}).to_string(),
-            ))
-            .unwrap();
-    };
+    let sess = guard
+        .pairing_sessions
+        .get_mut(&psid)
+        .expect("known session");
     let mac = remote_machine_claim_mac_v1(&sess.claim_secret, &psid_arr, &genesis_arr, &material)
         .unwrap();
-    sess.material = Some(material);
-    sess.claim_mac = Some(mac);
-    sess.status = RemoteMachinePairingState::Claimed;
-    let reply = RemoteMachineStatusV2 {
-        pairing_session_id: psid_arr,
-        status: sess.status,
-        expires_at: sess.expires_at,
-        material: sess.material.clone(),
-        no_admission_reserved: None,
-        location: None,
-        claim_mac: Some(mac),
+    assert_eq!(body["claimMac"], to_lower_hex(&mac));
+    if let Some(previous) = &sess.material {
+        assert_eq!(previous, &material);
+        assert_eq!(sess.claim_mac, Some(mac));
+    } else {
+        sess.material = Some(material);
+        sess.claim_mac = Some(mac);
+        sess.status = RemoteMachinePairingState::Claimed;
+    }
+    let genesis_hex = guard.genesis_hash.clone();
+    let prev_hash: [u8; 32] = from_hex(guard.record_hashes.last().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    struct PendingAdmitRecord {
+        rec: Vec<u8>,
+        rec_hash: String,
+        epoch: u32,
+        recip_hex: String,
+        sender_hex: String,
+        frame_hex: String,
+        cred_hash: [u8; 32],
+    }
+    let mut admit_record: Option<PendingAdmitRecord> = None;
+    let reply_opt = {
+        if let Some(sess) = guard.pairing_sessions.get_mut(&psid) {
+            sess.claim_polls += 1;
+            if sess.status == RemoteMachinePairingState::Claimed
+                && sess.claim_polls >= sess.admit_on_poll
+            {
+                let mat = sess.material.clone().expect("material after claim");
+                let profile = ProtocolProfile::LODY_V1;
+                let (ev_fields, ev_digest) =
+                    decode_and_verify_device_evidence(&mat.possession_evidence)
+                        .expect("verify machine evidence");
+                let dev_id = mat.device_id;
+                let mut rng = OsCryptoRng;
+                let ledger_kb = LedgerKeyBundle::from_parts(
+                    &ev_fields.key_bundle.control_public_key,
+                    &ev_fields.key_bundle.signing_public_key,
+                    &ev_fields.key_bundle.encryption_public_key,
+                    &ev_fields.key_bundle.transport_public_key,
+                )
+                .expect("ledger key bundle");
+                let op = Operation::AdmitDevice {
+                    kind: DeviceKind::Machine,
+                    key_bundle: ledger_kb,
+                    possession_digest: ev_digest,
+                    machine_id: Some(mat.machine_id.clone()),
+                    replaces: None,
+                };
+                let (rec, rec_hash) = sign_ordinary_record_with_rng(
+                    &sess.owner_secrets.signature_seed,
+                    &sess.owner_device_id,
+                    &prev_hash,
+                    &op,
+                    &mut rng,
+                    &profile,
+                )
+                .expect("sign AdmitDevice");
+                let ctx = EpochEnvelopeContext {
+                    genesis: from_hex(&genesis_hex).unwrap().try_into().unwrap(),
+                    epoch: 0,
+                    sender_device_id: sess.owner_device_id,
+                    recipient_device_id: dev_id,
+                };
+                let frame = seal_epoch_envelope_with_rng(
+                    &ctx,
+                    &profile,
+                    &sess.owner_secrets.signature_seed,
+                    &ev_fields.key_bundle.encryption_public_key,
+                    &sess.epoch_0_key,
+                    Some(&sess.epoch_0_commitment),
+                    &mut rng,
+                )
+                .expect("seal epoch 0 envelope");
+                sess.status = RemoteMachinePairingState::Admitted;
+                admit_record = Some(PendingAdmitRecord {
+                    rec,
+                    rec_hash: to_lower_hex(&rec_hash),
+                    epoch: 0,
+                    recip_hex: to_lower_hex(&dev_id),
+                    sender_hex: to_lower_hex(&sess.owner_device_id),
+                    frame_hex: to_lower_hex(&frame),
+                    cred_hash: mat.credential_hash,
+                });
+            }
+            let psid_bytes: [u8; 16] = from_hex(&psid).unwrap().try_into().unwrap();
+            Some(
+                serde_json::to_value(RemoteMachineStatusV2 {
+                    pairing_session_id: psid_bytes,
+                    status: sess.status,
+                    expires_at: sess.expires_at,
+                    material: sess.material.clone(),
+                    no_admission_reserved: None,
+                    location: None,
+                    claim_mac: sess.claim_mac,
+                })
+                .unwrap(),
+            )
+        } else {
+            None
+        }
     };
-    guard.admitted_credential_hashes.push(cred_hash);
+    if let Some(adm) = admit_record {
+        guard.records.push(adm.rec);
+        guard.record_hashes.push(adm.rec_hash);
+        guard
+            .mailboxes
+            .push((adm.epoch, adm.recip_hex, adm.sender_hex, adm.frame_hex));
+        guard.admitted_credential_hashes.push(adm.cred_hash);
+    }
+    let reply = reply_opt.expect("session status");
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -1348,7 +1324,7 @@ async fn e2ee_controller_pair_remote_offer_end_to_end() {
             claim_secret,
             claim_mac: None,
             material: None,
-            inspect_polls: 0,
+            claim_polls: 0,
             admit_on_poll: 2,
             owner_secrets: owner.owner_secrets.clone(),
             owner_device_id: owner.owner_device_id,

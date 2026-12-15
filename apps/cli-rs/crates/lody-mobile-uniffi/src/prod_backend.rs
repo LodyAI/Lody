@@ -672,15 +672,30 @@ impl E2eeControlPort for MobileConvexControlBackend {
         workspace_id: &WorkspaceId,
         credential: &str,
     ) -> PortResult<StreamsSyncToken> {
-        self.inner
-            .call_convex_with_retry(|backend| async move {
-                let port = backend
-                    .e2ee_control()
-                    .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
-                port.mint_encrypted_content_token(workspace_id, credential)
-                    .await
-            })
-            .await
+        // Mobile authenticates Convex with a bearer JWT. Only a CLI session
+        // may supply cliToken in the request body.
+        let response = self
+            .call_convex(
+                "action",
+                "e2eeContent:contentStreamsToken",
+                Some(&workspace_id.0),
+                serde_json::json!({"workspaceId":workspace_id.0,"credential":credential}),
+            )
+            .await?;
+        let invalid =
+            || PortError::new(PortErrorKind::Forbidden, "invalid encrypted content grant");
+        if response["bucketId"].as_str() != Some("lody-ec") {
+            return Err(invalid());
+        }
+        Ok(StreamsSyncToken {
+            token: response["token"].as_str().ok_or_else(invalid)?.to_owned(),
+            sync_url: response["gatewayBaseUrl"]
+                .as_str()
+                .ok_or_else(invalid)?
+                .trim_end_matches('/')
+                .to_owned(),
+            expires_at_epoch_ms: response["expiresAt"].as_u64().ok_or_else(invalid)?,
+        })
     }
 
     fn iroh_relays(&self) -> Option<&IrohRelaySet> {

@@ -554,12 +554,8 @@ impl CloudCoordinator {
             .mark_link_activated(workspace_id, link.link_id)
         {
             self.record_registration_success(workspace_id);
-            if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
-                if !self.registration.is_workspace_online(workspace_id) {
-                    self.publish_machine_presence_once(link).await;
-                }
-            } else {
-                self.record_presence_publish_success(workspace_id);
+            if !self.registration.is_workspace_online(workspace_id) {
+                self.publish_machine_presence_once(link).await;
             }
             return;
         }
@@ -634,14 +630,14 @@ impl CloudCoordinator {
         // an initial heartbeat failure leaves the link, Today sync, and authorized RPCs intact
         // without falsely reporting online to `doctor`.
         self.record_registration_success(workspace_id);
-        if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
-            self.publish_machine_presence_once(link).await;
-            if should_spawn {
+        self.publish_machine_presence_once(link).await;
+        if should_spawn {
+            if self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext {
                 self.spawn_presence_tasks(Arc::clone(link));
                 self.spawn_agent_rpc(Arc::clone(link));
+            } else {
+                self.spawn_machine_heartbeat(Arc::clone(link));
             }
-        } else {
-            self.record_presence_publish_success(workspace_id);
         }
     }
 
@@ -710,10 +706,7 @@ impl CloudCoordinator {
                                 .await;
                         } else {
                             coord.record_registration_success(&ws_owned);
-                            if coord.workspace_stream_mode(&ws_owned)
-                                == WorkspaceStreamMode::Plaintext
-                                && !coord.registration.is_workspace_online(&ws_owned)
-                            {
+                            if !coord.registration.is_workspace_online(&ws_owned) {
                                 coord.publish_machine_presence_once(&link_task).await;
                             }
                         }
@@ -732,10 +725,7 @@ impl CloudCoordinator {
                                         .await;
                                 } else {
                                     coord.record_registration_success(&ws_owned);
-                                    if coord.workspace_stream_mode(&ws_owned)
-                                        == WorkspaceStreamMode::Plaintext
-                                        && !coord.registration.is_workspace_online(&ws_owned)
-                                    {
+                                    if !coord.registration.is_workspace_online(&ws_owned) {
                                         coord.publish_machine_presence_once(&link_task).await;
                                     }
                                 }

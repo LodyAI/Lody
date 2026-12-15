@@ -11,7 +11,7 @@ const UNAVAILABLE: &str = "e2ee_pairing_unavailable";
 #[command(about = "Pair this machine with an encrypted workspace using a desktop offer")]
 pub struct PairArgs {
     /// Signed desktop offer. Use "-" to read it from stdin.
-    #[arg(long, value_name = "TOKEN")]
+    #[arg(long, visible_alias = "e2ee-offer", value_name = "TOKEN")]
     offer: String,
     /// Print the pairing receipt as JSON.
     #[arg(long)]

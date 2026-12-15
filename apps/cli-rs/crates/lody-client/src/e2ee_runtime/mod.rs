@@ -7,6 +7,7 @@
 
 mod binding;
 mod legacy;
+mod machine_admission;
 mod pairing;
 mod pins;
 mod projection;
@@ -73,6 +74,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    content_remotes: RwLock<BTreeSet<WorkspaceId>>,
     pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
     pub(super) pending_machine_offers:
@@ -126,6 +128,7 @@ impl LoroE2eeRuntimeEngine {
             runtime_event_sink: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: RwLock::new(BTreeMap::new()),
+            content_remotes: RwLock::new(BTreeSet::new()),
             unlocked_workspaces: RwLock::new(BTreeSet::new()),
             workspaces: AsyncMutex::new(BTreeMap::new()),
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
@@ -261,6 +264,46 @@ impl LoroE2eeRuntimeEngine {
 
 #[async_trait]
 impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
+    fn set_content_remote_ready(&self, workspace: &WorkspaceId, ready: bool) {
+        let mut remotes = self.content_remotes.write();
+        if ready {
+            remotes.insert(workspace.clone());
+        } else {
+            remotes.remove(workspace);
+        }
+    }
+
+    fn clear_content_remotes(&self) {
+        self.content_remotes.write().clear();
+    }
+
+    async fn content_grant(
+        &self,
+        workspace: &WorkspaceId,
+        genesis: &str,
+    ) -> PortResult<lody_ports::StreamsSyncToken> {
+        let credential = self
+            .resolve_active_device_credential_hex(workspace, Some(genesis))
+            .await?;
+        let port = self
+            .control_backend
+            .e2ee_control()
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_control"))?;
+        let grant = port
+            .mint_encrypted_content_token(workspace, credential.as_str())
+            .await?;
+        if grant.token.trim().is_empty()
+            || grant.token.trim() == credential.as_str()
+            || grant.expires_at_epoch_ms <= self.clock.now_epoch_ms().as_u64()
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "invalid encrypted content grant",
+            ));
+        }
+        Ok(grant)
+    }
+
     fn set_legacy_ts_data_dir(&self, base_data_dir: &Path) {
         *self.legacy_ts_data_dir.write() = Some(base_data_dir.to_path_buf());
     }
