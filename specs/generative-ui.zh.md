@@ -80,6 +80,10 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   的渲染或半个 DOM。完全无法挂载的 surface 回退成它自己的围栏代码块：解析诊断
   面向模型（下面的错误反馈回路），绝不面向读者。
 - 目录就是契约：目录之外的东西到不了 DOM、网络或宿主 API。
+- **渲染诊断反馈**：已落定且产生诊断的 surface 会把诊断上报给宿主；宿主按 surface、
+  围栏正文和诊断签名去重并限量排队，只把这些诊断追加到该客户端下一次用户回合的
+  执行提示词里。用户落笔的消息保持不变，流式围栏不上报，没有产生诊断的失败也不在
+  反馈范围内。
 
 ## 未决问题
 
@@ -91,8 +95,6 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
 - `lody.*` 能力：第一份清单发布 `sendPrompt(text)`，它在会话的普通发送路径上提交
   一条用户消息（queue/guide/dispatch 路由，与输入框一致）。后续成员（打开文件、
   复制）会扩展同一份静态清单。
-- 错误反馈回路：surface 诊断面向模型，但还没有回报给 agent，所以被拒绝的 surface
-  目前无法触发"描述并重试"的修复。
 
 ## 证据
 
@@ -100,6 +102,9 @@ Agent 用声明式的、有状态的 UI 嵌入 Markdown 来回答，超越了 `h
   `evaluate.ts`、`state.ts`、`surface.ts`）；测试在
   `packages/genui/test/genui.test.ts`。
 - React 适配器：`packages/components/src/components/ai-gui/genui/`。
+- 诊断反馈：`packages/components/src/components/ai-gui/genui/genui-diagnostics.ts`
+  以及 `session-chat-interface.tsx` 里的 `GenuiDiagnosticsContext` 接线；测试在
+  `packages/components/tests/genui-diagnostics.test.tsx`。
 - 内联分发：`remark-genui-inline.ts` 加 `markdown-renderer.tsx`
   `createMarkdownComponents` 里的 `genui-inline` 入口；测试在
   `remark-genui-inline.test.ts`。

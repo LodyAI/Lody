@@ -172,7 +172,7 @@ Read on demand for the component families in use:
 
 ## 6. Before You Emit
 
-Nothing validates the fence before it renders, and render diagnostics never come back to you — with the fallback fence configured they are not even shown to the reader. Re-read the block against these failure modes before committing it:
+Nothing validates the fence before it renders. Compiler and render diagnostics — unknown tags, malformed markup or state, evaluation errors — are reported back to you as a host-generated note appended to the execution prompt of your next turn. The loop is post-hoc and best-effort: it fires only after the fence settles (never while streaming), only from the client that rendered it, once per distinct failure per session, and only if a later turn is sent from that client; its note carries a bounded source excerpt and diagnostics and leaves the reader's authored message untouched. It also never fires for failures that produce no diagnostic — invented props, wrong callback names, `<Text>` inside `<svg>` — so re-read the block against these failure modes before committing it:
 
 - **Catalog tags only**: every tag is in §5. Raw HTML (`<div>`, `<span>`, `<strong>`) and invented tags render as an inline `<Tag>` placeholder instead of failing loudly.
 - **Exact prop names**: a prop outside its tag's catalog entry is ignored silently, leaving controls inert and dropping SVG attributes outside the whitelist.
