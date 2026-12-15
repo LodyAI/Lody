@@ -1292,11 +1292,13 @@ jobs:
   upload-mobile-ios-to-app-store-connect:
     needs:
       - release
+      - verify-daemon-installation
     permissions:
       contents: read
       actions: read
     if: |-
       ${{ !cancelled() && needs.release.result == 'success' &&
+        needs.verify-daemon-installation.result == 'success' &&
           ((github.event_name == 'push' || inputs.component == 'ios') &&
         needs.release.outputs.publish_requested == 'true' &&
         contains(fromJSON(needs.release.outputs.paths_released), 'apps/mobile-capacitor') &&
