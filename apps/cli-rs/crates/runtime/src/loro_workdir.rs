@@ -708,6 +708,9 @@ pub(crate) async fn prepare_loro_turn_start(
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
 ) -> Result<PreparedLoroTurnStart, String> {
+    if matches!(turn.status.as_str(), "pending" | "") {
+        sink.mark_turn_seen(turn_id).await;
+    }
     let cfg = resolve_loro_turn_config_for_start(
         data_plane,
         &deps.machine_id.0,

@@ -92,11 +92,22 @@ fn prepare_today(
     Ok(uid)
 }
 
-fn today_naive_date(runtime: &DaemonRuntime) -> NaiveDate {
+fn today_naive_date(runtime: &DaemonRuntime, time_zone: Option<&str>) -> PortResult<NaiveDate> {
     let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
-    DateTime::from_timestamp_millis(now_ms)
-        .map(|dt| dt.date_naive())
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2026, 1, 1).unwrap_or(NaiveDate::MIN))
+    let utc_dt = DateTime::from_timestamp_millis(now_ms).unwrap_or(DateTime::UNIX_EPOCH);
+    let tz_str = time_zone.map(str::trim).filter(|s| !s.is_empty());
+    match tz_str {
+        None | Some("UTC" | "Etc/UTC" | "GMT") => Ok(utc_dt.date_naive()),
+        Some(raw) => {
+            let tz: chrono_tz::Tz = raw.parse().map_err(|_| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("Invalid Today timeZone '{raw}'"),
+                )
+            })?;
+            Ok(utc_dt.with_timezone(&tz).date_naive())
+        }
+    }
 }
 
 fn parse_ymd(raw: &str) -> PortResult<NaiveDate> {
@@ -115,8 +126,12 @@ fn parse_ymd(raw: &str) -> PortResult<NaiveDate> {
     })
 }
 
-fn resolve_date_input(runtime: &DaemonRuntime, raw: Option<&str>) -> PortResult<NaiveDate> {
-    let base = today_naive_date(runtime);
+fn resolve_date_input(
+    runtime: &DaemonRuntime,
+    raw: Option<&str>,
+    time_zone: Option<&str>,
+) -> PortResult<NaiveDate> {
+    let base = today_naive_date(runtime, time_zone)?;
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("today") => Ok(base),
         Some("yesterday") => Ok(base - ChronoDuration::days(1)),
@@ -341,9 +356,10 @@ fn resolve_date_range(
     from: Option<&str>,
     to: Option<&str>,
     default_last: Option<&str>,
+    time_zone: Option<&str>,
 ) -> PortResult<(Option<String>, Option<String>)> {
     if let Some(d) = date {
-        let resolved = format_ymd(resolve_date_input(runtime, Some(d))?);
+        let resolved = format_ymd(resolve_date_input(runtime, Some(d), time_zone)?);
         return Ok((Some(resolved.clone()), Some(resolved)));
     }
     let effective_last = last.or_else(|| {
@@ -355,16 +371,16 @@ fn resolve_date_range(
     });
     if let Some(last_str) = effective_last {
         let days = parse_last_days(last_str)?;
-        let end = today_naive_date(runtime);
+        let end = today_naive_date(runtime, time_zone)?;
         let start = end - ChronoDuration::days(days - 1);
         return Ok((Some(format_ymd(start)), Some(format_ymd(end))));
     }
     let start = match from {
-        Some(f) => Some(format_ymd(resolve_date_input(runtime, Some(f))?)),
+        Some(f) => Some(format_ymd(resolve_date_input(runtime, Some(f), time_zone)?)),
         None => None,
     };
     let end = match to {
-        Some(t) => Some(format_ymd(resolve_date_input(runtime, Some(t))?)),
+        Some(t) => Some(format_ymd(resolve_date_input(runtime, Some(t), time_zone)?)),
         None => None,
     };
     Ok((start, end))
@@ -722,6 +738,7 @@ pub(crate) fn handle_today_read(
             let default_date = format_ymd(resolve_date_input(
                 runtime,
                 obj.and_then(|m| m.get("date")).and_then(Value::as_str),
+                Some(time_zone),
             )?);
             let mut user_id = resolve_member_id(
                 obj.and_then(|m| m.get("member")).and_then(Value::as_str),
@@ -809,6 +826,7 @@ pub(crate) fn handle_today_read(
                 obj.and_then(|m| m.get("from")).and_then(Value::as_str),
                 obj.and_then(|m| m.get("to")).and_then(Value::as_str),
                 None,
+                Some(time_zone),
             )?;
             let non_empty = obj
                 .and_then(|m| m.get("nonEmpty"))
@@ -873,6 +891,7 @@ pub(crate) fn handle_today_read(
                 obj.and_then(|m| m.get("from")).and_then(Value::as_str),
                 obj.and_then(|m| m.get("to")).and_then(Value::as_str),
                 Some("30d"),
+                Some(time_zone),
             )?;
             let limit = obj
                 .and_then(|m| m.get("limit"))
@@ -1087,6 +1106,7 @@ pub(crate) fn handle_today_edit(
     let default_date = format_ymd(resolve_date_input(
         runtime,
         obj.get("date").and_then(Value::as_str),
+        Some(time_zone),
     )?);
     let default_user = resolve_member_id(obj.get("member").and_then(Value::as_str), &caller_uid)?;
 
@@ -1392,21 +1412,22 @@ pub(crate) fn handle_today_edit(
                 }
                 tids.push(tid);
             }
-            // Deduplicate nodes already covered by a selected ancestor
+            // Deduplicate nodes already covered by a selected ancestor and preserve document order.
             let selected_set: HashSet<TreeID> = tids.iter().copied().collect();
-            let mut deduped = Vec::new();
-            let mut seen = HashSet::new();
-            for tid in tids {
-                if !seen.insert(tid) {
-                    continue;
-                }
-                let covered = selected_set
-                    .iter()
-                    .any(|&anc| anc != tid && is_descendant_of(&tree, tid, anc));
-                if !covered {
-                    deduped.push(tid);
-                }
-            }
+            let top_level_set: HashSet<TreeID> = selected_set
+                .iter()
+                .copied()
+                .filter(|&tid| {
+                    !selected_set
+                        .iter()
+                        .any(|&anc| anc != tid && is_descendant_of(&tree, tid, anc))
+                })
+                .collect();
+            let deduped: Vec<TreeID> = flatten_tree(&tree, None)
+                .into_iter()
+                .map(|n| n.id)
+                .filter(|id| top_level_set.contains(id))
+                .collect();
 
             let under_opt = match obj.get("under").and_then(Value::as_str) {
                 Some("root") => Some(TreeParentId::Root),
@@ -1444,53 +1465,13 @@ pub(crate) fn handle_today_edit(
                 None => None,
             };
 
-            let mut moved_links = Vec::with_capacity(deduped.len());
-            for (offset, &tid) in deduped.iter().enumerate() {
-                if let Some(anchor) = before_tid.or(after_tid) {
-                    if !tree.contains(anchor) {
-                        return Err(PortError::new(
-                            PortErrorKind::NotFound,
-                            format!("Anchor node '{anchor}' not found"),
-                        ));
-                    }
-                    if anchor == tid || is_descendant_of(&tree, anchor, tid) {
-                        return Err(PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "Cannot move a node relative to itself or its own descendant",
-                        ));
-                    }
-                    let parent = tree.parent(anchor).unwrap_or(TreeParentId::Root);
-                    let siblings = collect_tree_children(&tree, parent);
-                    let anchor_idx =
-                        siblings.iter().position(|&s| s == anchor).ok_or_else(|| {
-                            PortError::new(PortErrorKind::NotFound, "Anchor sibling missing")
-                        })?;
-                    let target_idx = if before_tid.is_some() {
-                        anchor_idx
-                    } else {
-                        anchor_idx + 1 + offset
-                    };
-                    let clamped = target_idx.min(siblings.len());
-                    tree.mov_to(tid, parent, clamped).map_err(map_loro_err)?;
-                } else if let Some(parent) = under_opt {
-                    if let TreeParentId::Node(p) = parent
-                        && (p == tid || is_descendant_of(&tree, p, tid))
-                    {
-                        return Err(PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "Cannot move a node under itself or its own descendant",
-                        ));
-                    }
-                    let idx = collect_tree_children(&tree, parent).len();
-                    tree.mov_to(tid, parent, idx).map_err(map_loro_err)?;
-                }
-                moved_links.push(build_today_node_link(
-                    &workspace_id.0,
-                    &page_user,
-                    &page_date,
-                    &tid.to_string(),
-                ));
-            }
+            apply_today_tree_move(&tree, &deduped, under_opt, before_tid, after_tid)?;
+            let moved_links: Vec<String> = deduped
+                .iter()
+                .map(|tid| {
+                    build_today_node_link(&workspace_id.0, &page_user, &page_date, &tid.to_string())
+                })
+                .collect();
 
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
             Ok(json!({
@@ -1576,5 +1557,145 @@ pub(crate) fn handle_today_edit(
             PortErrorKind::InvalidInput,
             format!("Unknown lody_today_edit action '{other}'"),
         )),
+    }
+}
+
+fn apply_today_tree_move(
+    tree: &LoroTree,
+    deduped: &[TreeID],
+    under_opt: Option<TreeParentId>,
+    before_tid: Option<TreeID>,
+    after_tid: Option<TreeID>,
+) -> PortResult<()> {
+    if let Some(anchor) = before_tid.or(after_tid) {
+        if !tree.contains(anchor) {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("Anchor node '{anchor}' not found"),
+            ));
+        }
+        let anchor_parent = tree.parent(anchor).unwrap_or(TreeParentId::Root);
+        if let Some(requested_parent) = under_opt
+            && requested_parent != anchor_parent
+        {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Anchor node '{anchor}' is not under the requested parent"),
+            ));
+        }
+        for &tid in deduped {
+            if anchor == tid || is_descendant_of(tree, anchor, tid) {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Cannot move a node relative to itself or its own descendant",
+                ));
+            }
+        }
+        if before_tid.is_some() {
+            for &tid in deduped {
+                let siblings_without_tid: Vec<TreeID> = collect_tree_children(tree, anchor_parent)
+                    .into_iter()
+                    .filter(|&s| s != tid)
+                    .collect();
+                let anchor_idx = siblings_without_tid
+                    .iter()
+                    .position(|&s| s == anchor)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::NotFound, "Anchor sibling missing")
+                    })?;
+                tree.mov_to(tid, anchor_parent, anchor_idx)
+                    .map_err(map_loro_err)?;
+            }
+        } else {
+            let mut prev_anchor = anchor;
+            for &tid in deduped {
+                let siblings_without_tid: Vec<TreeID> = collect_tree_children(tree, anchor_parent)
+                    .into_iter()
+                    .filter(|&s| s != tid)
+                    .collect();
+                let anchor_idx = siblings_without_tid
+                    .iter()
+                    .position(|&s| s == prev_anchor)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::NotFound, "Anchor sibling missing")
+                    })?;
+                tree.mov_to(tid, anchor_parent, anchor_idx + 1)
+                    .map_err(map_loro_err)?;
+                prev_anchor = tid;
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(parent) = under_opt {
+        for &tid in deduped {
+            if let TreeParentId::Node(p) = parent
+                && (p == tid || is_descendant_of(tree, p, tid))
+            {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "Cannot move a node under itself or its own descendant",
+                ));
+            }
+        }
+        for &tid in deduped {
+            let siblings_without_tid_len = collect_tree_children(tree, parent)
+                .into_iter()
+                .filter(|&s| s != tid)
+                .count();
+            tree.mov_to(tid, parent, siblings_without_tid_len)
+                .map_err(map_loro_err)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod today_runtime_tests {
+    use super::*;
+
+    fn root_texts(tree: &LoroTree) -> Vec<String> {
+        collect_tree_children(tree, TreeParentId::Root)
+            .into_iter()
+            .map(|id| read_node_text(&tree.get_meta(id).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn today_tree_move_preserves_order_for_same_parent_before_after_and_under() {
+        let doc = LoroDoc::new();
+        let tree = doc.get_tree(TODAY_OUTLINE_TREE);
+        tree.enable_fractional_index(TODAY_FRACTIONAL_INDEX_JITTER);
+
+        let a = create_node_with_content(&tree, TreeParentId::Root, 0, "A", None).unwrap();
+        let b = create_node_with_content(&tree, TreeParentId::Root, 1, "B", None).unwrap();
+        let c = create_node_with_content(&tree, TreeParentId::Root, 2, "C", None).unwrap();
+        let d = create_node_with_content(&tree, TreeParentId::Root, 3, "D", None).unwrap();
+
+        // Move [A, B] after D -> [C, D, A, B]
+        apply_today_tree_move(&tree, &[a, b], None, None, Some(d)).unwrap();
+        assert_eq!(root_texts(&tree), vec!["C", "D", "A", "B"]);
+
+        // Move [A, B] before D -> [C, A, B, D]
+        apply_today_tree_move(&tree, &[a, b], None, Some(d), None).unwrap();
+        assert_eq!(root_texts(&tree), vec!["C", "A", "B", "D"]);
+
+        // Move C under root (already a root child) -> [A, B, D, C] without OutOfBound
+        apply_today_tree_move(&tree, &[c], Some(TreeParentId::Root), None, None).unwrap();
+        assert_eq!(root_texts(&tree), vec!["A", "B", "D", "C"]);
+
+        // Move [B] under A -> root is [A, D, C], A's child is [B]
+        apply_today_tree_move(&tree, &[b], Some(TreeParentId::Node(a)), None, None).unwrap();
+        assert_eq!(root_texts(&tree), vec!["A", "D", "C"]);
+        let a_kids: Vec<String> = collect_tree_children(&tree, TreeParentId::Node(a))
+            .into_iter()
+            .map(|id| read_node_text(&tree.get_meta(id).unwrap()))
+            .collect();
+        assert_eq!(a_kids, vec!["B"]);
+
+        // Moving A under its own descendant B must fail
+        let err = apply_today_tree_move(&tree, &[a], Some(TreeParentId::Node(b)), None, None)
+            .expect_err("cycle move must fail");
+        assert_eq!(err.kind, PortErrorKind::InvalidInput);
     }
 }

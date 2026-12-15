@@ -2288,5 +2288,335 @@ async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconci
     restarted_runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_busy_cancel_child_fail_read_state_and_restart_deliver_receipt_once() {
+    let h = Harness::new("mach-inbox-e2e");
+    h.seed_agent_config("cfg-parity-v2", "custom", "parity-mock");
+    h.seed_loro_session(
+        "sess_root",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        vec![],
+    );
+    h.runtime
+        .attach_workspace(&h.ws, None)
+        .expect("attach workspace supervisor");
+
+    let (release_tx, release_rx) = watch::channel(false);
+    // 1. Parent turn starts and holds; verify read=true is persisted immediately on pickup.
+    h.acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: release_rx,
+        reply: "parent held reply".to_string(),
+    });
+    h.dispatch_user_turn(
+        "sess_root",
+        "parent-turn-busy",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        "start busy parent turn",
+    );
+    h.acp_state.prompt_signal.wait_for_at_least(1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let entries = h
+                .hub
+                .read_loro_session_history_entries(&h.ws, "sess_root")
+                .unwrap_or_default();
+            if entries.iter().any(|e| {
+                e.get("id").and_then(Value::as_str) == Some("parent-turn-busy")
+                    && e.get("read").and_then(Value::as_bool) == Some(true)
+            }) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("parent user turn marked read=true promptly");
+
+    // 2. While parent is busy, delegate child op; child succeeds, receipt stays deferred while busy.
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("child-ok-1".to_string()));
+    let (is_err, created) = h
+        .call_mcp(
+            "sess_root",
+            "lody_session_create",
+            json!({
+                "operationId": "op_busy_parent_cancel",
+                "prompt": "do child work",
+                "workContext": { "kind": "chat" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!is_err, "create failed: {created}");
+    h.acp_state.prompt_signal.wait_for_at_least(2).await;
+
+    // Wait until SQLite records the pending receipt for the finished child operation.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !h
+                .sqlite
+                .pending_operation_receipts(&h.ws, &h.mid.0)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child settled into pending inbox receipt");
+
+    // Verify receipt was NOT enqueued while parent is still busy.
+    let busy_snap = h
+        .hub
+        .read_session_doc_snapshot_fields(&h.ws, "sess_root")
+        .unwrap()
+        .unwrap();
+    let count_inbox = |queued_count: usize, history: &[Value]| -> usize {
+        queued_count
+            + history
+                .iter()
+                .filter(|t| t["id"].as_str().is_some_and(|id| id.starts_with("inbox-")))
+                .count()
+    };
+    assert_eq!(
+        count_inbox(busy_snap.queued_count, &busy_snap.history),
+        0,
+        "receipt must be deferred while parent session is busy"
+    );
+
+    // 3. Cancel the busy parent turn; drain exit must wake supervisor and deliver receipt ONCE.
+    h.acp_state.push_script(PromptScript::ImmediateReply(
+        "parent-got-child-1".to_string(),
+    ));
+    h.hub
+        .update_loro_session_meta_fields(
+            &h.ws,
+            "sess_root",
+            &BTreeMap::from([("lastCanceledTurn".to_string(), json!("parent-turn-busy"))]),
+        )
+        .expect("set lastCanceledTurn");
+    h.runtime
+        .notify_data_plane_room_changed(&h.ws, &DataPlaneRoom::Meta);
+    release_tx.send(true).expect("release parent turn 1");
+
+    h.acp_state.prompt_signal.wait_for_at_least(3).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let entries = h
+                .hub
+                .read_loro_session_history_entries(&h.ws, "sess_root")
+                .unwrap_or_default();
+            let inbox_users: Vec<&Value> = entries
+                .iter()
+                .filter(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("user")
+                        && e.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| id.starts_with("inbox-"))
+                })
+                .collect();
+            if inbox_users.len() == 1
+                && let Some(uid) = inbox_users[0].get("id").and_then(Value::as_str)
+                && entries.iter().any(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("userTurnId").and_then(Value::as_str) == Some(uid)
+                        && e.get("finished").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent woken once after cancel to consume child receipt");
+
+    assert!(
+        h.sqlite
+            .pending_operation_receipts(&h.ws, &h.mid.0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Child fails in ACP -> failure receipt wakes idle parent ONCE.
+    // Re-seed an active parent turn to invoke MCP, then release it so failure wakes idle parent.
+    let (rel2_tx, rel2_rx) = watch::channel(false);
+    h.acp_state.push_script(PromptScript::HoldUntilRelease {
+        release: rel2_rx,
+        reply: "parent-turn-2-done".to_string(),
+    });
+    h.dispatch_user_turn(
+        "sess_root",
+        "parent-turn-2",
+        &h.uid,
+        "cfg-parity-v2",
+        "custom",
+        "parity-mock",
+        "delegate failing child",
+    );
+    h.acp_state.prompt_signal.wait_for_at_least(4).await;
+    h.acp_state
+        .push_script(PromptScript::FailSend("child-acp-crash".to_string()));
+    h.acp_state.push_script(PromptScript::ImmediateReply(
+        "parent-got-child-failure".to_string(),
+    ));
+    let (is_err_f, created_f) = h
+        .call_mcp(
+            "sess_root",
+            "lody_session_create",
+            json!({
+                "operationId": "op_child_fail_wake",
+                "prompt": "failing child task",
+                "workContext": { "kind": "chat" },
+                "agentConfigId": "cfg-parity-v2",
+            }),
+        )
+        .await;
+    assert!(!is_err_f, "create failing child failed: {created_f}");
+    rel2_tx.send(true).expect("release parent turn 2");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let entries = h
+                .hub
+                .read_loro_session_history_entries(&h.ws, "sess_root")
+                .unwrap_or_default();
+            let fail_receipt = entries.iter().find(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("inputConfig")
+                        .and_then(|c| c.get("prompt"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| {
+                            p.contains("op_child_fail_wake") && p.contains("status=failed")
+                        })
+            });
+            if let Some(u) = fail_receipt
+                && let Some(uid) = u.get("id").and_then(Value::as_str)
+                && entries.iter().any(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("userTurnId").and_then(Value::as_str) == Some(uid)
+                        && e.get("finished").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("child failure receipt woke idle parent once");
+
+    // 5. Real restart with an unconsumed receipt in SQLite -> delivers once on mount.
+    h.runtime.shutdown().await;
+    drop(
+        h.sqlite
+            .accept_or_match_operation(&AcceptOperationRequest {
+                workspace_id: h.ws.clone(),
+                owner_machine_id: h.mid.0.clone(),
+                requester_session_id: SessionId("sess_root".to_string()),
+                requester_user_id: h.uid.clone(),
+                operation_id: "op_restart_pending_receipt".to_string(),
+                kind: OperationKind::SessionCreate,
+                fingerprint: "fp_restart_pending".to_string(),
+                canonical_command_json: json!({}).to_string(),
+                frozen_config_json: json!({}).to_string(),
+                initiator_chain_depth: 0,
+                created_at_ms: 20_000,
+                deadline_at_ms: 80_000,
+                initial_items: vec![OperationItemRecord {
+                    index: 0,
+                    key: "target-0".to_string(),
+                    status: OperationItemStatus::Accepted,
+                    target_session_id: Some("child_restart".to_string()),
+                    user_turn_id: Some("turn_restart".to_string()),
+                    assistant_turn_id: None,
+                    output_text: None,
+                    error: None,
+                    standalone: false,
+                    input_durable: true,
+                }],
+            })
+            .expect("seed restart op"),
+    );
+    h.sqlite
+        .settle_operation_direct(
+            "sess_root",
+            "op_restart_pending_receipt",
+            OperationItemStatus::Succeeded,
+            Some("child_restart"),
+            Some("turn_restart"),
+            Some("ans_restart"),
+            Some("completed before restart"),
+            None,
+            false,
+            false,
+            20_500,
+        )
+        .expect("settle restart op");
+
+    h.acp_state.push_script(PromptScript::ImmediateReply(
+        "parent-got-restart-receipt".to_string(),
+    ));
+    let restarted = Harness::make_runtime(
+        &h.mid,
+        &h.default_cwd,
+        &h.data_dir,
+        &h.worktree_base,
+        &h.hub,
+        &h.sqlite,
+        &h.projects,
+        &h.acp_state,
+    );
+    restarted
+        .attach_workspace(&h.ws, None)
+        .expect("reattach workspace after restart");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let entries = h
+                .hub
+                .read_loro_session_history_entries(&h.ws, "sess_root")
+                .unwrap_or_default();
+            let restart_receipts: Vec<&Value> = entries
+                .iter()
+                .filter(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("user")
+                        && e.get("inputConfig")
+                            .and_then(|c| c.get("prompt"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.contains("op_restart_pending_receipt"))
+                })
+                .collect();
+            if restart_receipts.len() == 1
+                && let Some(uid) = restart_receipts[0].get("id").and_then(Value::as_str)
+                && entries.iter().any(|e| {
+                    e.get("role").and_then(Value::as_str) == Some("assistant")
+                        && e.get("userTurnId").and_then(Value::as_str) == Some(uid)
+                        && e.get("finished").and_then(Value::as_bool) == Some(true)
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restarted daemon delivered pending receipt once");
+
+    assert!(
+        h.sqlite
+            .pending_operation_receipts(&h.ws, &h.mid.0)
+            .unwrap()
+            .is_empty()
+    );
+    restarted.shutdown().await;
+}
+
 #[path = "mcp_session_orchestration/roost_steer.rs"]
 mod roost_steer;

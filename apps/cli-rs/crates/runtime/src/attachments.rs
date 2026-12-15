@@ -883,14 +883,22 @@ fn materialize_effective_turn_attachments_blocking(
                     .or_else(|| block.get("base64"))
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty());
+                let transport = block
+                    .get("transport")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                let block_machine_id = block
+                    .get("machineId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
                 let has_local = block
                     .get("localImageId")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
-                    && block
-                        .get("machineId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
+                    && !block_machine_id.is_empty()
+                    && (transport == "local" || block_machine_id == deps.machine_id.0);
                 if has_inline || has_local {
                     out_blocks.push(block.clone());
                     continue;
@@ -1803,5 +1811,116 @@ mod upload_attachment_tests {
         .await
         .expect_err("untrusted CRDT local_attachment must remain blocked in E2EE workspace");
         assert_eq!(err.kind, lody_ports::PortErrorKind::Forbidden);
+    }
+
+    #[tokio::test]
+    async fn materialize_remote_image_downloads_even_when_sender_local_image_id_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = WorkspaceId("ws-remote-img".to_string());
+        let sid = SessionId("s-remote-img".to_string());
+        let png_bytes = b"\x89PNG\r\n\x1a\nremote-png-bytes".to_vec();
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+        let mid = MachineId("m-receiver".to_string());
+        let attachments: Arc<dyn SessionAttachmentPort> =
+            Arc::new(LocalSessionAttachmentStore::new(
+                mid.0.clone(),
+                dir.path().join("att"),
+                Arc::clone(&clock),
+                Arc::clone(&ids),
+            ));
+        let deps = Arc::new(DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid)),
+            default_cwd: dir.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(StubEngine),
+            history: Arc::new(StubHistory),
+            inbox: Arc::new(StubInbox),
+            projects: Arc::new(StubProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(StubDiff),
+            artifacts: Arc::new(StubArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(StubLauncher),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(StubWorktree),
+            backend: Some(Arc::new(StubBackend {
+                profile: BackendProfile {
+                    profile_id: ProfileId("prof-remote-img".to_string()),
+                    server_origin: "https://mock.lody.local".to_string(),
+                    discovery: WellKnownDiscoveryDocument {
+                        schema_version: 1,
+                        instance_id: "inst-remote-img".to_string(),
+                        control_api_url: "https://mock.lody.local".to_string(),
+                        auth_issuer_url: "https://mock.lody.local".to_string(),
+                        site_origin: None,
+                        auth_methods: Vec::new(),
+                        streams_sync_url: None,
+                        blob_service_url: None,
+                        artifact_mirror_url: None,
+                        preview_tunnel_url: None,
+                        iroh_relays: None,
+                        capabilities: CapabilitySet::local_only(),
+                    },
+                    network: BackendNetworkPolicy::default(),
+                },
+                control: StubControlPlane,
+                uploader: StubCloudUploader {
+                    file_bytes: Vec::new(),
+                    image_bytes: png_bytes.clone(),
+                },
+            })),
+            clock,
+            ids,
+        });
+        let turn = lody_ports::LoroPendingUserTurn {
+            turn_id: "u-remote-img".to_string(),
+            prompt: "inspect".to_string(),
+            user_id: Some("u1".to_string()),
+            input_blocks: vec![serde_json::json!({
+                "type": "image",
+                "imageId": "img-r2-99",
+                "localImageId": "local-on-sender",
+                "machineId": "m-sender",
+                "mimeType": "image/png",
+                "fileName": "remote.png",
+                "transport": "r2",
+                "storageSessionId": sid.0,
+            })],
+            mcp_server_ids: Vec::new(),
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: std::collections::BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+
+        let materialized = materialize_turn_async(
+            deps,
+            attachments,
+            None,
+            &ws,
+            &sid.0,
+            dir.path(),
+            &turn,
+            false,
+        )
+        .await;
+        assert_eq!(materialized.turn.input_blocks.len(), 1);
+        assert_eq!(
+            materialized.turn.input_blocks[0]["data"].as_str(),
+            Some(STANDARD.encode(&png_bytes).as_str())
+        );
     }
 }

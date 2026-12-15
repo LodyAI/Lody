@@ -56,6 +56,7 @@ pub mod system_effects;
 pub mod task_scope;
 mod text;
 mod title_generator;
+pub mod tonbo_hold;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
 mod web_preview;
@@ -75,6 +76,7 @@ pub use sorbet_bridge::{
     assert_sorbet_mirror_has_no_secrets, sorbet_rpc_secret_context,
 };
 pub use system_effects::{SystemClock, SystemIdGenerator};
+pub use tonbo_hold::{TONBO_HOLD_PATH, TonboHoldManager, TonboHoldOptions, TonboWorkGuard};
 
 use acp_helpers::{
     build_acp_capability_cache_entry, normalize_auth_methods_json, parse_agent_config_record,
@@ -200,6 +202,7 @@ pub struct DaemonRuntime {
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
     launch_mode: String,
+    tonbo_hold: Arc<TonboHoldManager>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -227,6 +230,13 @@ impl DaemonRuntime {
                 .ok()
                 .map(Arc::new)
         });
+        let tokio_handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| owned_tokio.as_ref().map(|rt| rt.handle().clone()));
+        let tonbo_hold = Arc::new(TonboHoldManager::from_env(
+            Arc::clone(&deps.clock),
+            tokio_handle,
+        ));
         let machine_monitor: Arc<dyn MachineMonitorSampler> =
             Arc::new(machine_monitor::HostMachineMonitorSampler::new(
                 deps.machine_id.0.clone(),
@@ -303,8 +313,21 @@ impl DaemonRuntime {
             )
             .min(settling_timeout.max(Duration::from_millis(50))),
             launch_mode: "unknown".to_string(),
+            tonbo_hold,
             owned_tokio,
         }
+    }
+
+    pub fn tonbo_hold(&self) -> &Arc<TonboHoldManager> {
+        &self.tonbo_hold
+    }
+
+    pub fn with_tonbo_hold(mut self, tonbo_hold: Arc<TonboHoldManager>) -> Self {
+        if let Some(runner) = &mut self.loro_runner {
+            runner.set_tonbo_hold(Arc::clone(&tonbo_hold));
+        }
+        self.tonbo_hold = tonbo_hold;
+        self
     }
 
     pub fn store_mirror_sink(&self) -> &Arc<DaemonStoreMirrorSink> {
@@ -373,6 +396,9 @@ impl DaemonRuntime {
         &self,
         request: lody_app::RemoteE2eeRpcEnvelope,
     ) -> PortResult<Value> {
+        let _hold = self
+            .tonbo_hold
+            .enter_work(format!("e2ee-rpc:{}", request.method));
         self.e2ee_gateway.authorize_and_execute_async(request).await
     }
 
@@ -930,6 +956,7 @@ impl DaemonRuntime {
                 permission_timeout: self.permission_timeout,
                 cancel_drain_timeout: self.cancel_drain_timeout,
                 supervisor_wake,
+                tonbo_hold: Some(Arc::clone(&self.tonbo_hold)),
             },
             Arc::clone(&self.deps),
             &spawner,
@@ -976,6 +1003,7 @@ impl DaemonRuntime {
             existing.shutdown().await;
         }
         let requester = self.resolve_session_dispatch_requester(caller).await?;
+        self.tonbo_hold.mark_activity("user-turn");
         let signed_intent_verified = matches!(
             caller,
             VerifiedPrincipal::LocalHost { .. }
@@ -1332,6 +1360,7 @@ impl DaemonRuntime {
                 decision,
             } => {
                 let request_id = decision.request_id.clone();
+                self.tonbo_hold.mark_activity("permission-resolved");
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
                     handle.reply_permission(decision).await?;
                 } else if let Some(runner) = &self.loro_runner {
@@ -1437,22 +1466,14 @@ impl DaemonRuntime {
                 schedule_id,
                 request_id,
             } => {
-                let author = self
-                    .authorize_schedule_caller(caller, &workspace_id, invoking_session_id.as_ref())
-                    .await?;
-                let valid_sched = validate_schedule_identifier("scheduleId", &schedule_id)?;
-                let valid_req = validate_schedule_identifier("requestId", &request_id)?;
-                let changed = self.deps.schedule_repo.pause_schedule(
-                    &workspace_id,
-                    invoking_session_id.as_ref(),
-                    &author,
-                    &valid_sched,
-                    &valid_req,
-                )?;
-                Ok(AppResponse::SchedulePaused {
-                    schedule_id: valid_sched,
-                    changed,
-                })
+                self.handle_pause_schedule(
+                    caller,
+                    workspace_id,
+                    invoking_session_id,
+                    schedule_id,
+                    request_id,
+                )
+                .await
             }
             AppCommand::CreateSchedule {
                 workspace_id,
@@ -1945,6 +1966,8 @@ impl DaemonRuntime {
                     candidate.reported_at_ms = self.deps.clock.now_epoch_ms().as_i64();
                 }
                 if lody_app::ApplicationService::has_web_preview(self) {
+                    let _hold = self.tonbo_hold.enter_work("preview:candidate-report");
+                    self.tonbo_hold.mark_activity("web-preview-candidate");
                     let mut target = serde_json::json!({
                         "protocol":candidate.protocol, "host":candidate.host, "port":candidate.port
                     });
@@ -2353,6 +2376,7 @@ impl DaemonRuntime {
         if let Some(scope) = root_scope {
             scope.shutdown(budget).await;
         }
+        self.tonbo_hold.stop_bounded(budget).await;
     }
 
     /// Returns the number of currently active agent turns across SQLite actors and Loro runners.

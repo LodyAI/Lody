@@ -1,0 +1,970 @@
+use super::test_support::{FakeClockAndTimers, FakeUnixHoldServer};
+use super::{TonboHoldManager, TonboHoldOptions, TonboHoldSleep};
+use crate::automation_runner::{ManagedRunLaunchSpec, ManagedRunRegistry};
+use crate::task_scope::TaskScope;
+use crate::{DaemonDependencies, DaemonRuntime};
+use lody_app::{
+    AppCommand, ApplicationService, MachineId, PermissionDecision, SessionId, TurnId, UserId,
+    VerifiedPrincipal, WorkspaceId,
+};
+use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore};
+use lody_ports::{
+    AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
+    AdmittedTurnInput, ArtifactRegistryPort, AutomationRunExit, AutomationStorePort,
+    AutomationWaitCompletion, AutomationWaitRecord, AutomationWorkspaceScope, ClockPort,
+    DataPlaneSyncPort, DiffCaptureScope, DiffStorePort, InboxStorePort, InstalledArtifact,
+    LoroPendingUserTurn, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    SequentialIdGenerator, StaticMachineIdentity, SteerVerdict, StorageLeaseMode, SubmissionStage,
+    TurnDiffSummary, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
+    UnavailableScheduleLedger, UnavailableScheduleRepo,
+};
+use lody_worktree::GitWorktreeManager;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct ControlledAcpState {
+    sinks: Mutex<Vec<Arc<dyn AcpEventSink>>>,
+    sink_notify: Notify,
+    prompts: Mutex<Vec<String>>,
+    prompt_notify: Notify,
+    perm_replies: Mutex<Vec<PermissionDecision>>,
+    perm_notify: Notify,
+}
+
+struct ControlledAcpSession {
+    acp_sid: String,
+    state: Arc<ControlledAcpState>,
+}
+
+impl AcpSessionPort for ControlledAcpSession {
+    fn acp_session_id(&self) -> &str {
+        &self.acp_sid
+    }
+
+    fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state.prompts.lock().push(prompt.to_string());
+        self.state.prompt_notify.notify_one();
+        Ok(())
+    }
+
+    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::NotApplied)
+    }
+
+    fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        self.state.perm_replies.lock().push(decision.clone());
+        self.state.perm_notify.notify_one();
+        Ok(())
+    }
+
+    fn cancel_turn(&self) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+struct ControlledAcpLauncher {
+    state: Arc<ControlledAcpState>,
+}
+
+impl AcpLauncherPort for ControlledAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        2
+    }
+
+    fn launch_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state.sinks.lock().push(sink);
+        self.state.sink_notify.notify_one();
+        Ok(Box::new(ControlledAcpSession {
+            acp_sid: "acp-controlled-1".to_string(),
+            state: Arc::clone(&self.state),
+        }))
+    }
+}
+
+#[derive(Default)]
+struct TestInboxStore {
+    queue: Mutex<HashMap<(WorkspaceId, SessionId), Vec<AdmittedTurnInput>>>,
+    ended: Mutex<std::collections::HashSet<(WorkspaceId, SessionId, TurnId)>>,
+}
+
+impl InboxStorePort for TestInboxStore {
+    fn store_name(&self) -> &'static str {
+        "test-inbox"
+    }
+
+    fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+        let mut guard = self.queue.lock();
+        guard
+            .entry((input.workspace_id.clone(), input.session_id.clone()))
+            .or_default()
+            .push(input.clone());
+        Ok(AdmissionVerdict::Admitted)
+    }
+
+    fn claim_next_runnable(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Option<AdmittedTurnInput>> {
+        let mut guard = self.queue.lock();
+        let Some(list) = guard.get_mut(&(ws.clone(), sid.clone())) else {
+            return Ok(None);
+        };
+        if list.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(list.remove(0)))
+    }
+
+    fn update_submission_stage(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+        stage: SubmissionStage,
+    ) -> PortResult<()> {
+        if matches!(stage, SubmissionStage::Settled | SubmissionStage::Retired) {
+            self.ended
+                .lock()
+                .insert((ws.clone(), sid.clone(), tid.clone()));
+        }
+        Ok(())
+    }
+
+    fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
+        Ok(self
+            .ended
+            .lock()
+            .contains(&(ws.clone(), sid.clone(), tid.clone())))
+    }
+}
+
+struct TestArtifacts;
+
+impl ArtifactRegistryPort for TestArtifacts {
+    fn source(&self) -> &ManagedArtifactSource {
+        &ManagedArtifactSource::Disabled
+    }
+
+    fn resolve_acp_launch_spec(
+        &self,
+        cfg: &lody_ports::AgentConfigRecord,
+        cwd: &Path,
+        _: Vec<lody_ports::McpServerMount>,
+    ) -> PortResult<AcpSpawnSpec> {
+        Ok(AcpSpawnSpec {
+            adapter_id: cfg.agent_type.clone(),
+            command: PathBuf::from("true"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: cwd.to_path_buf(),
+            mcp_mounts: Vec::new(),
+            resume_session_id: None,
+        })
+    }
+
+    fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+        Err(PortError::new(PortErrorKind::Unavailable, "disabled"))
+    }
+}
+
+#[derive(Default)]
+struct NoopDiff;
+
+impl DiffStorePort for NoopDiff {
+    fn capture_turn_snapshot(
+        &self,
+        _: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+        _: &Path,
+        _: &DiffCaptureScope,
+        _: i64,
+    ) -> PortResult<TurnDiffSummary> {
+        Ok(TurnDiffSummary {
+            session_id: sid.clone(),
+            turn_id: tid.clone(),
+            files: Vec::new(),
+        })
+    }
+
+    fn read_turn_diff(
+        &self,
+        _: &WorkspaceId,
+        _: &SessionId,
+        _: &TurnId,
+        _: i64,
+    ) -> PortResult<Option<TurnDiffSummary>> {
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct NoopManagedRunStore {
+    exits: Mutex<Vec<AutomationRunExit>>,
+    exit_notify: Notify,
+}
+
+impl AutomationStorePort for NoopManagedRunStore {
+    fn workspace_run_logs_dir(&self, _: &AutomationWorkspaceScope) -> PathBuf {
+        PathBuf::new()
+    }
+
+    fn register_wait(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &SessionId,
+        _: &UserId,
+        _: &lody_ports::AutomationRegistrationInput,
+        _: i64,
+    ) -> PortResult<AutomationWaitRecord> {
+        Err(PortError::capability_unavailable("test"))
+    }
+
+    fn register_run(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &SessionId,
+        _: &UserId,
+        _: &lody_ports::AutomationRunInput,
+        _: i64,
+    ) -> PortResult<AutomationWaitRecord> {
+        Err(PortError::capability_unavailable("test"))
+    }
+
+    fn record_run_pid(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+        _: u32,
+        _: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn record_run_exit(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+        exit: &AutomationRunExit,
+        _: i64,
+    ) -> PortResult<Option<AutomationWaitRecord>> {
+        self.exits.lock().push(exit.clone());
+        self.exit_notify.notify_one();
+        Ok(None)
+    }
+
+    fn read_session_settings(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &SessionId,
+    ) -> PortResult<Value> {
+        Ok(json!({}))
+    }
+
+    fn configure_session_settings(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &SessionId,
+        _: &UserId,
+        _: &Value,
+        _: i64,
+    ) -> PortResult<Value> {
+        Ok(json!({}))
+    }
+
+    fn get_wait(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+    ) -> PortResult<Option<AutomationWaitRecord>> {
+        Ok(None)
+    }
+
+    fn list_waits(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: Option<&UserId>,
+        _: Option<&SessionId>,
+    ) -> PortResult<Vec<AutomationWaitRecord>> {
+        Ok(Vec::new())
+    }
+
+    fn due_waits(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: i64,
+        _: usize,
+    ) -> PortResult<Vec<AutomationWaitRecord>> {
+        Ok(Vec::new())
+    }
+
+    fn next_due_at(&self, _: &AutomationWorkspaceScope) -> PortResult<Option<i64>> {
+        Ok(None)
+    }
+
+    fn has_pending_supervisor_work(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: Option<&UserId>,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    fn claim_wait(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+        _: i64,
+    ) -> PortResult<Option<AutomationWaitRecord>> {
+        Ok(None)
+    }
+
+    fn claim_run_start(&self, _: &AutomationWorkspaceScope, _: &str, _: i64) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    fn orphan_started_runs(&self, _: &AutomationWorkspaceScope, _: i64) -> PortResult<usize> {
+        Ok(0)
+    }
+
+    fn finish_wait_not_ready(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &AutomationWaitCompletion,
+        _: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn finish_wait_error(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+        _: &str,
+        _: bool,
+        _: i64,
+        _: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn finish_wait_matched(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &AutomationWaitCompletion,
+        _: &lody_ports::AutomationMatchResult,
+    ) -> PortResult<Option<lody_ports::AutomationReceiptRecord>> {
+        Ok(None)
+    }
+
+    fn expire_wait(&self, _: &AutomationWorkspaceScope, _: &str, _: i64) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn actionable_receipts(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: i64,
+        _: usize,
+    ) -> PortResult<Vec<lody_ports::AutomationReceiptRecord>> {
+        Ok(Vec::new())
+    }
+
+    fn get_receipt(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+    ) -> PortResult<Option<lody_ports::AutomationReceiptRecord>> {
+        Ok(None)
+    }
+
+    fn update_receipt(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+        _: &lody_ports::AutomationReceiptPatch,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn cancel_item(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: &str,
+        _: i64,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
+    fn list_activities(
+        &self,
+        _: &AutomationWorkspaceScope,
+        _: Option<&UserId>,
+        _: Option<&SessionId>,
+        _: usize,
+        _: Option<&lody_ports::AutomationActivityCursor>,
+    ) -> PortResult<lody_ports::AutomationActivityPage> {
+        Ok(lody_ports::AutomationActivityPage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn erase_workspace_store(&self, _: &AutomationWorkspaceScope) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+fn build_test_deps(
+    data_dir: &Path,
+    machine_id: &str,
+    engine_hub: &Arc<LoroEngineHub>,
+    acp_state: Arc<ControlledAcpState>,
+    clock: Arc<dyn ClockPort>,
+    automation_store: Arc<dyn AutomationStorePort>,
+) -> DaemonDependencies {
+    let mid = MachineId(machine_id.to_string());
+    DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid)),
+        default_cwd: data_dir.to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(engine_hub))),
+        history: Arc::new(RoostHistoryStore::new(Arc::clone(engine_hub))),
+        inbox: Arc::new(TestInboxStore::default()),
+        projects: Arc::new(FlockProjectStore::local(Arc::clone(engine_hub))),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store,
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(TestArtifacts),
+        acp: Arc::new(ControlledAcpLauncher { state: acp_state }),
+        pty: Arc::new(UnavailablePtyPort),
+        worktree: Arc::new(GitWorktreeManager::new(data_dir.join("repos"))),
+        backend: None,
+        clock,
+        ids: Arc::new(SequentialIdGenerator::new(1)),
+    }
+}
+
+async fn wait_for_sink(state: &ControlledAcpState, index: usize) -> Arc<dyn AcpEventSink> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(sink) = state.sinks.lock().get(index).cloned() {
+                return sink;
+            }
+            state.sink_notify.notified().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ACP sink launch")
+}
+
+async fn wait_for_prompt_count(state: &ControlledAcpState, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state.prompts.lock().len() >= count {
+                return;
+            }
+            state.prompt_notify.notified().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ACP send_prompt")
+}
+
+async fn wait_for_permission_reply_count(state: &ControlledAcpState, count: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if state.perm_replies.lock().len() >= count {
+                return;
+            }
+            state.perm_notify.notified().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for ACP permission reply")
+}
+
+async fn wait_for_live_state(
+    runtime: &DaemonRuntime,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    expected_state: &str,
+) {
+    for _ in 0..200 {
+        if let Ok(status) = runtime.session_live_status(caller, ws, sid, false)
+            && status.state == expected_state
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for session live status {expected_state}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("hold.sock");
+    let server = FakeUnixHoldServer::start_ok(&socket_path).await;
+    let timers = FakeClockAndTimers::new(1_760_000_000_000);
+    let hold = Arc::new(TonboHoldManager::new(TonboHoldOptions {
+        socket_path: Some(socket_path),
+        hold_path: None,
+        ttl_seconds: Some(300),
+        idle_window_ms: Some(180_000),
+        renew_interval_ms: Some(60_000),
+        request_timeout_ms: None,
+        enabled: Some(true),
+        clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        sleep_driver: Some(Arc::clone(&timers) as Arc<dyn TonboHoldSleep>),
+    }));
+
+    let machine_id = "m_tonbo_hold_loro";
+    let engine_hub = LoroEngineHub::open_dir(dir.path(), MachineId(machine_id.to_string()))
+        .expect("open loro engine hub");
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let deps = build_test_deps(
+        dir.path(),
+        machine_id,
+        &engine_hub,
+        Arc::clone(&acp_state),
+        Arc::clone(&timers) as Arc<dyn ClockPort>,
+        Arc::new(UnavailableAutomationStore),
+    );
+    let dp: Arc<dyn DataPlaneSyncPort> = Arc::clone(&engine_hub) as Arc<dyn DataPlaneSyncPort>;
+    let runtime = DaemonRuntime::with_settling_timeout(deps, Duration::from_secs(2))
+        .with_data_dir(dir.path().to_path_buf())
+        .with_data_plane(Arc::clone(&dp))
+        .with_tonbo_hold(Arc::clone(&hold));
+
+    let ws = WorkspaceId("ws-tonbo-loro".to_string());
+    let sid = SessionId("sess-tonbo-loro".to_string());
+    let mf_room = lody_ports::DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{machine_id}", ws.0),
+    };
+    let cfg_val = json!({
+        "id": "cfg-1",
+        "machineId": machine_id,
+        "cliType": "custom",
+        "agentType": "custom",
+        "name": "Custom",
+        "customAcp": { "command": "true", "args": [] }
+    });
+    engine_hub
+        .flock_put_batch(&ws, &mf_room, &[(&["agentConfig", "cfg-1"], &cfg_val)])
+        .expect("seed agentConfig");
+    let room_id = format!("session-{}", sid.0);
+    engine_hub
+        .flock_put_batch(
+            &ws,
+            &lody_ports::DataPlaneRoom::Meta,
+            &[
+                (&["e", &room_id], &json!(true)),
+                (&["m", &room_id, "id"], &json!(sid.0)),
+                (&["m", &room_id, "machineId"], &json!(machine_id)),
+                (&["m", &room_id, "userId"], &json!("user-owner")),
+                (&["m", &room_id, "cliType"], &json!("custom")),
+                (&["m", &room_id, "agentType"], &json!("custom")),
+                (&["m", &room_id, "agentConfigId"], &json!("cfg-1")),
+                (&["m", &room_id, "isArchived"], &json!(false)),
+                (&["m", &room_id, "status"], &json!({ "type": "idle" })),
+            ],
+        )
+        .expect("seed meta");
+
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+    let turn = LoroPendingUserTurn {
+        turn_id: "turn-loro-1".to_string(),
+        user_id: Some("user-owner".to_string()),
+        prompt: "run controlled task".to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: Some("cfg-1".to_string()),
+        cli_type: Some("custom".to_string()),
+        agent_type: Some("custom".to_string()),
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let disposition = runtime
+        .dispatch_session_turn(&caller, &ws, &sid, turn)
+        .expect("dispatch turn");
+    assert_eq!(disposition, "accepted");
+
+    let sink = wait_for_sink(&acp_state, 0).await;
+    wait_for_prompt_count(&acp_state, 1).await;
+    hold.flush().await;
+    assert_eq!(
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["PUT"]
+    );
+
+    // Advance 120s while agent turn is actively running: renews at 60s and 120s without releasing.
+    timers.advance_by(&hold, 120_000).await;
+    assert_eq!(server.snapshot().len(), 3);
+    assert!(server.snapshot().iter().all(|r| r.method == "PUT"));
+
+    // Agent requests human approval: work hold must release so waiting indefinitely cannot keep Tonbo awake forever.
+    sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+        request_id: "perm-1".to_string(),
+        tool_call_id: "tc-1".to_string(),
+        title: "Approve edit".to_string(),
+        options: vec![json!({ "optionId": "allow_once", "name": "Allow" })],
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid, "waiting").await;
+    hold.flush().await;
+
+    // Waiting 180s without approval expires the idle window and releases the Tonbo hold.
+    timers.advance_by(&hold, 180_000).await;
+    let after_wait_reqs = server.snapshot();
+    assert_eq!(
+        after_wait_reqs.last().map(|r| r.method.as_str()),
+        Some("DELETE"),
+        "expected DELETE after unanswered permission wait exceeded idle window, got {after_wait_reqs:?}"
+    );
+    let count_before_reply = after_wait_reqs.len();
+
+    // User approves permission -> hold immediately re-acquires with PUT.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::ReplyPermission {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                decision: PermissionDecision {
+                    request_id: "perm-1".to_string(),
+                    selected_option_id: Some("allow_once".to_string()),
+                    cancelled: false,
+                    notes: None,
+                },
+            },
+        )
+        .await
+        .expect("reply permission");
+    wait_for_permission_reply_count(&acp_state, 1).await;
+    hold.flush().await;
+    let after_reply_reqs = server.snapshot();
+    assert_eq!(after_reply_reqs.len(), count_before_reply + 1);
+    assert_eq!(
+        after_reply_reqs.last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+
+    // Turn completes -> post-turn idle window holds for 179s and releases at 180s.
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    wait_for_live_state(&runtime, &caller, &ws, &sid, "idle").await;
+    hold.flush().await;
+
+    timers.advance_by(&hold, 179_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("PUT")
+    );
+    timers.advance_by(&hold, 1_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+
+    runtime.shutdown().await;
+    engine_hub.suspend_storage().await.expect("suspend engine");
+    server.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_actor_concurrent_managed_run_holds_until_both_finish() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket_path = dir.path().join("hold.sock");
+    let server = FakeUnixHoldServer::start_ok(&socket_path).await;
+    let timers = FakeClockAndTimers::new(1_760_000_000_000);
+    let hold = Arc::new(TonboHoldManager::new(TonboHoldOptions {
+        socket_path: Some(socket_path),
+        hold_path: None,
+        ttl_seconds: Some(300),
+        idle_window_ms: Some(180_000),
+        renew_interval_ms: Some(60_000),
+        request_timeout_ms: None,
+        enabled: Some(true),
+        clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        sleep_driver: Some(Arc::clone(&timers) as Arc<dyn TonboHoldSleep>),
+    }));
+
+    let machine_id = "m_tonbo_hold_actor";
+    let engine_hub = LoroEngineHub::open_dir(dir.path(), MachineId(machine_id.to_string()))
+        .expect("open loro engine hub");
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let auto_store = Arc::new(NoopManagedRunStore::default());
+    let deps = build_test_deps(
+        dir.path(),
+        machine_id,
+        &engine_hub,
+        Arc::clone(&acp_state),
+        Arc::clone(&timers) as Arc<dyn ClockPort>,
+        Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+    );
+    let deps_arc = Arc::new(deps);
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_test_deps(
+            dir.path(),
+            machine_id,
+            &engine_hub,
+            Arc::clone(&acp_state),
+            Arc::clone(&timers) as Arc<dyn ClockPort>,
+            Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+        ),
+        Duration::from_secs(2),
+    )
+    .with_tonbo_hold(Arc::clone(&hold));
+
+    let ws = WorkspaceId("ws-tonbo-actor".to_string());
+    let sid = SessionId("sess-tonbo-actor".to_string());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: Some(1),
+        account_id: None,
+    };
+
+    // Start a real SessionActor turn.
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("turn-actor-1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "custom".to_string(),
+                custom_acp: Some(lody_ports::CustomCommandSpec {
+                    command: PathBuf::from("true"),
+                    args: Vec::new(),
+                }),
+                mcp_server_ids: Vec::new(),
+                prompt: "actor prompt".to_string(),
+            },
+        )
+        .await
+        .expect("create actor session");
+    let sink = wait_for_sink(&acp_state, 0).await;
+    wait_for_prompt_count(&acp_state, 1).await;
+
+    // Launch a concurrent background managed run blocked on a FIFO until explicitly unblocked.
+    let fifo_path = dir.path().join("run-gate.fifo");
+    let mkfifo_status = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo");
+    assert!(mkfifo_status.success());
+
+    let managed_runs = Arc::new(ManagedRunRegistry::default());
+    let scope = TaskScope::root("test_managed_runs");
+    let wake = Arc::new(Notify::new());
+    managed_runs.spawn_managed_run(
+        &scope.spawner(),
+        Arc::clone(&deps_arc),
+        Arc::clone(&wake),
+        ManagedRunLaunchSpec {
+            scope: AutomationWorkspaceScope {
+                machine_id: MachineId(machine_id.to_string()),
+                workspace_id: ws.clone(),
+            },
+            wait_id: "wait-bg-1".to_string(),
+            command: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                "read line < \"$1\"".to_string(),
+                "sh".to_string(),
+                fifo_path.to_string_lossy().into_owned(),
+            ],
+            cwd: dir.path().to_path_buf(),
+            env: BTreeMap::new(),
+            log_path: dir.path().join("managed.log"),
+            tonbo_hold: Some(Arc::clone(&hold)),
+        },
+    );
+    assert!(managed_runs.is_live("wait-bg-1"));
+    hold.flush().await;
+    assert_eq!(server.snapshot().len(), 1);
+    assert_eq!(server.snapshot()[0].method, "PUT");
+
+    // Finish the SessionActor turn while the background managed run is still live.
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
+    let actor_handle = runtime.session_handle(&ws, &sid).expect("actor handle");
+    for _ in 0..200 {
+        if let Ok(phase) = actor_handle.inspect_phase().await
+            && matches!(phase, lody_kernel::SessionPhase::Idle { .. })
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Advance 240s (> 180s idle window): hold stays active and renews because managed run is still live!
+    timers.advance_by(&hold, 240_000).await;
+    assert_eq!(server.snapshot().len(), 5);
+    assert!(server.snapshot().iter().all(|r| r.method == "PUT"));
+
+    // Unblock the managed run FIFO and wait for exit.
+    std::fs::write(&fifo_path, b"go\n").expect("unblock fifo");
+    for _ in 0..200 {
+        if !managed_runs.is_live("wait-bg-1") && !auto_store.exits.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!managed_runs.is_live("wait-bg-1"));
+    hold.flush().await;
+
+    // Now the 180s post-work idle window runs out cleanly and sends DELETE.
+    timers.advance_by(&hold, 179_000).await;
+    assert!(server.snapshot().iter().all(|r| r.method == "PUT"));
+    timers.advance_by(&hold, 1_000).await;
+    assert_eq!(
+        server.snapshot().last().map(|r| r.method.as_str()),
+        Some("DELETE")
+    );
+
+    scope.shutdown(Duration::from_secs(2)).await;
+    runtime.shutdown().await;
+    engine_hub.suspend_storage().await.expect("suspend engine");
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_hook_non_tonbo_degradation_and_shutdown_release() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine_hub = LoroEngineHub::open_dir(dir.path(), MachineId("m_degrade".to_string()))
+        .expect("open loro engine hub");
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let timers = FakeClockAndTimers::new(1_760_000_000_000);
+
+    // 1. Non-Tonbo degradation: missing socket never enables or blocks startup/shutdown.
+    let missing_hold = Arc::new(TonboHoldManager::new(TonboHoldOptions {
+        socket_path: Some(dir.path().join("does-not-exist.sock")),
+        hold_path: None,
+        ttl_seconds: None,
+        idle_window_ms: None,
+        renew_interval_ms: None,
+        request_timeout_ms: None,
+        enabled: None,
+        clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        sleep_driver: Some(Arc::clone(&timers) as Arc<dyn TonboHoldSleep>),
+    }));
+    assert!(!missing_hold.is_enabled());
+    let deps_degraded = build_test_deps(
+        dir.path(),
+        "m_degrade",
+        &engine_hub,
+        Arc::clone(&acp_state),
+        Arc::clone(&timers) as Arc<dyn ClockPort>,
+        Arc::new(UnavailableAutomationStore),
+    );
+    let degraded_rt = DaemonRuntime::with_settling_timeout(deps_degraded, Duration::from_secs(1))
+        .with_tonbo_hold(Arc::clone(&missing_hold));
+    degraded_rt.tonbo_hold().mark_activity("daemon-start");
+    degraded_rt.shutdown().await;
+    assert_eq!(timers.pending_count(), 0);
+
+    // 2. Preview lightweight hook + clean daemon shutdown releases active hold immediately.
+    let socket_path = dir.path().join("hold.sock");
+    let server = FakeUnixHoldServer::start_ok(&socket_path).await;
+    let active_hold = Arc::new(TonboHoldManager::new(TonboHoldOptions {
+        socket_path: Some(socket_path),
+        hold_path: None,
+        ttl_seconds: Some(300),
+        idle_window_ms: Some(300_000),
+        renew_interval_ms: Some(60_000),
+        request_timeout_ms: None,
+        enabled: Some(true),
+        clock: Arc::clone(&timers) as Arc<dyn ClockPort>,
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        sleep_driver: Some(Arc::clone(&timers) as Arc<dyn TonboHoldSleep>),
+    }));
+    let deps_active = build_test_deps(
+        dir.path(),
+        "m_degrade",
+        &engine_hub,
+        Arc::clone(&acp_state),
+        Arc::clone(&timers) as Arc<dyn ClockPort>,
+        Arc::new(UnavailableAutomationStore),
+    );
+    let active_rt = DaemonRuntime::with_settling_timeout(deps_active, Duration::from_secs(2))
+        .with_tonbo_hold(Arc::clone(&active_hold));
+
+    // Lightweight preview integration point via DaemonRuntime::tonbo_hold() + ReportPreviewCandidate path.
+    let preview_guard = active_rt
+        .tonbo_hold()
+        .enter_work("preview:session/preview-create");
+    active_rt.tonbo_hold().mark_activity("web-preview");
+    active_rt.tonbo_hold().flush().await;
+    assert_eq!(
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["PUT"]
+    );
+    drop(preview_guard);
+
+    active_rt.shutdown().await;
+    assert_eq!(
+        server
+            .snapshot()
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        vec!["PUT", "DELETE"]
+    );
+    assert_eq!(timers.pending_count(), 0);
+
+    engine_hub.suspend_storage().await.expect("suspend engine");
+    server.close().await;
+}

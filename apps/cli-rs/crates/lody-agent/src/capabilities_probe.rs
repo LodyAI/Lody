@@ -288,6 +288,91 @@ pub(crate) fn extract_observed_session_capabilities(
     }
 }
 
+const ACP_MODEL_OPTIONS_SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+const CLAUDE_ENV_AUTH_KEYS: [&str; 14] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_VERTEX_PROJECT_ID",
+];
+
+fn has_claude_env_auth(env: &BTreeMap<String, String>) -> bool {
+    CLAUDE_ENV_AUTH_KEYS
+        .iter()
+        .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn builtin_fallback_auth_methods(
+    cli_type: &str,
+    agent_type: &str,
+) -> Vec<lody_ports::AcpAuthMethodSummary> {
+    if cli_type != "builtin" {
+        return Vec::new();
+    }
+    let login_args = crate::launch::builtin::find_builtin_spec(agent_type)
+        .and_then(|s| s.auth_args.as_ref())
+        .and_then(|a| a.login.clone());
+    match agent_type {
+        "claude" => vec![lody_ports::AcpAuthMethodSummary {
+            id: "claude-ai-login".into(),
+            name: "Claude subscription".into(),
+            method_type: Some("terminal".into()),
+            description: Some(
+                "Sign in with a Claude Pro, Max, Team, or Enterprise subscription".into(),
+            ),
+            args: login_args,
+        }],
+        "codex" => vec![lody_ports::AcpAuthMethodSummary {
+            id: "chat-gpt".into(),
+            name: "ChatGPT".into(),
+            method_type: None,
+            description: Some("Sign in with a ChatGPT account".into()),
+            args: None,
+        }],
+        "kimi" => vec![lody_ports::AcpAuthMethodSummary {
+            id: "login".into(),
+            name: "Kimi Code".into(),
+            method_type: Some("terminal".into()),
+            description: Some("Sign in with Kimi Code".into()),
+            args: login_args,
+        }],
+        "grok" => vec![lody_ports::AcpAuthMethodSummary {
+            id: "xai-device-login".into(),
+            name: "xAI".into(),
+            method_type: Some("terminal".into()),
+            description: Some("Sign in with an xAI account".into()),
+            args: login_args,
+        }],
+        "antigravity" => vec![lody_ports::AcpAuthMethodSummary {
+            id: "google-login".into(),
+            name: "Google".into(),
+            method_type: Some("terminal".into()),
+            description: Some("Sign in with a Google account".into()),
+            args: login_args,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+fn current_model_option_value(opts: &[AcpConfigOptionSummary]) -> Option<&str> {
+    opts.iter()
+        .find(|o| o.category.as_deref() == Some("model") && o.option_type == "select")
+        .and_then(|o| o.current_value.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe_acp_capabilities(
     registry: &InFlightRegistry,
@@ -296,22 +381,17 @@ pub(crate) fn probe_acp_capabilities(
     install_root: &Path,
     proxy_url: Option<&str>,
     config: &AgentConfigRecord,
+    base_env: &BTreeMap<String, String>,
     read_model_options: bool,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> Result<AcpCapabilityRefreshOutcome, AcpFailure> {
-    let base_env: BTreeMap<_, _> = config
-        .env
-        .iter()
-        .filter(|(key, _)| matches!(key.as_str(), "HOME" | "USERPROFILE" | "PATH" | "SystemRoot"))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
     let launch_req = LaunchRequest::new(
         registry,
         source,
         install_root,
         proxy_url,
         config,
-        &base_env,
+        base_env,
         on_progress,
     );
     let launch = resolve_acp_launch(&launch_req)?;
@@ -326,13 +406,7 @@ pub(crate) fn probe_acp_capabilities(
 
     if config.cli_type == "builtin"
         && config.agent_type == "claude"
-        && ![
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_BASE_URL",
-        ]
-        .iter()
-        .any(|k| config.env.get(*k).is_some_and(|v| !v.trim().is_empty()))
+        && !has_claude_env_auth(&launch.env)
     {
         use std::process::{Command, Stdio};
         if let Some(spec) = crate::launch::builtin::find_builtin_spec("claude")
@@ -345,6 +419,7 @@ pub(crate) fn probe_acp_capabilities(
             let mut command = Command::new(exe);
             command
                 .args(args)
+                .env_clear()
                 .envs(&launch.env)
                 .current_dir(probe_workdir.path())
                 .stdin(Stdio::null())
@@ -383,13 +458,10 @@ pub(crate) fn probe_acp_capabilities(
                     goal_actions: vec![],
                     source_version: launch.source_version,
                     auth_required: true,
-                    auth_methods: vec![lody_ports::AcpAuthMethodSummary {
-                        id: "claude-ai-login".into(),
-                        name: "Claude subscription".into(),
-                        method_type: Some("terminal".into()),
-                        description: None,
-                        args: spec.auth_args.as_ref().and_then(|a| a.login.clone()),
-                    }],
+                    auth_methods: builtin_fallback_auth_methods(
+                        &config.cli_type,
+                        &config.agent_type,
+                    ),
                     error: None,
                 });
             }
@@ -461,6 +533,11 @@ pub(crate) fn probe_acp_capabilities(
         Ok(val) => val,
         Err(AcpFailure::AuthRequired { detail, .. }) => {
             rpc.shutdown();
+            let auth_methods = if negotiated.auth_methods.is_empty() {
+                builtin_fallback_auth_methods(&config.cli_type, &config.agent_type)
+            } else {
+                negotiated.auth_methods
+            };
             return Ok(AcpCapabilityRefreshOutcome {
                 config_id: config.id.clone(),
                 cli_type: config.cli_type.clone(),
@@ -477,7 +554,7 @@ pub(crate) fn probe_acp_capabilities(
                 goal_actions: negotiated.goal_actions,
                 source_version: launch.source_version,
                 auth_required: true,
-                auth_methods: negotiated.auth_methods,
+                auth_methods,
                 error: Some(detail),
             });
         }
@@ -487,6 +564,11 @@ pub(crate) fn probe_acp_capabilities(
             ..
         }) => {
             rpc.shutdown();
+            let auth_methods = if negotiated.auth_methods.is_empty() {
+                builtin_fallback_auth_methods(&config.cli_type, &config.agent_type)
+            } else {
+                negotiated.auth_methods
+            };
             return Ok(AcpCapabilityRefreshOutcome {
                 config_id: config.id.clone(),
                 cli_type: config.cli_type.clone(),
@@ -503,7 +585,7 @@ pub(crate) fn probe_acp_capabilities(
                 goal_actions: negotiated.goal_actions,
                 source_version: launch.source_version,
                 auth_required: true,
-                auth_methods: negotiated.auth_methods,
+                auth_methods,
                 error: Some(message),
             });
         }
@@ -608,16 +690,19 @@ pub(crate) fn probe_acp_capabilities(
             match rpc.call_blocking(
                 "session/set_config_option",
                 sw_params,
-                launch.handshake_timeout,
+                ACP_MODEL_OPTIONS_SWITCH_TIMEOUT,
             ) {
                 Ok(sw_resp) => {
                     let sw_opts = normalize_config_options(sw_resp.get("configOptions"));
-                    if !sw_opts.is_empty() {
+                    if !sw_opts.is_empty()
+                        && current_model_option_value(&sw_opts) == Some(choice.value.as_str())
+                    {
                         observed
                             .observed_model_config_options
                             .insert(choice.value.clone(), strip_model_selector(&sw_opts));
                     }
                 }
+                Err(AcpFailure::AgentRpc { .. }) => continue,
                 Err(_) => break,
             }
         }
@@ -697,5 +782,260 @@ mod tests {
                 .map(|opts| opts.iter().map(|o| o.id.as_str()).collect::<Vec<_>>()),
             Some(vec!["reasoning"])
         );
+    }
+
+    #[test]
+    fn claude_env_auth_covers_bedrock_vertex_foundry_and_fallback_methods() {
+        let mut env = BTreeMap::new();
+        assert!(!has_claude_env_auth(&env));
+        env.insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
+        assert!(has_claude_env_auth(&env));
+        let codex_fallback = builtin_fallback_auth_methods("builtin", "codex");
+        assert_eq!(codex_fallback.len(), 1);
+        assert_eq!(codex_fallback[0].id, "chat-gpt");
+        let kimi_fallback = builtin_fallback_auth_methods("builtin", "kimi");
+        assert_eq!(kimi_fallback.len(), 1);
+        assert_eq!(kimi_fallback[0].id, "login");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_read_model_options_skips_single_model_rpc_error_and_verifies_switched_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-model-probe.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const send = (id, body) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...body }) + "\n");
+const mkOpts = (current, reasoningVals) => ([
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: current,
+    options: [
+      { value: "m-default", name: "Default" },
+      { value: "m-broken", name: "Broken" },
+      { value: "m-stale", name: "Stale" },
+      { value: "m-pro", name: "Pro" }
+    ]
+  },
+  {
+    id: "reasoning",
+    name: "Reasoning",
+    category: "thought_level",
+    type: "select",
+    currentValue: reasoningVals[0],
+    options: reasoningVals.map((v) => ({ value: v, name: v }))
+  }
+]);
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    send(req.id, { result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (req.method === "session/new") {
+    send(req.id, { result: { sessionId: "s-probe", configOptions: mkOpts("m-default", ["low"]) } });
+  } else if (req.method === "session/set_config_option") {
+    if (req.params.value === "m-broken") {
+      send(req.id, { error: { code: -32602, message: "model unavailable" } });
+    } else if (req.params.value === "m-stale") {
+      // Silently rejects switch by reporting previous model as currentValue.
+      send(req.id, { result: { configOptions: mkOpts("m-default", ["low"]) } });
+    } else if (req.params.value === "m-pro") {
+      send(req.id, { result: { configOptions: mkOpts("m-pro", ["medium", "high"]) } });
+    }
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let cfg = AgentConfigRecord {
+            id: "cfg-probe-models".to_string(),
+            name: "Mock".to_string(),
+            cli_type: "custom".to_string(),
+            agent_type: "custom".to_string(),
+            env: BTreeMap::new(),
+            runtime_overrides: None,
+            custom_acp: Some(lody_ports::CustomCommandSpec {
+                command: std::path::PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+            }),
+        };
+        let out = probe_acp_capabilities(
+            &InFlightRegistry::default(),
+            &ProtocolVersionCache::default(),
+            &ManagedArtifactSource::Disabled,
+            temp.path(),
+            None,
+            &cfg,
+            &BTreeMap::new(),
+            true,
+            &|_| {},
+        )
+        .expect("probe outcome");
+        assert!(out.success);
+        assert!(out.observed_model_config_options.contains_key("m-default"));
+        assert!(!out.observed_model_config_options.contains_key("m-broken"));
+        assert!(
+            !out.observed_model_config_options.contains_key("m-stale"),
+            "silently rejected model switch must not be recorded under requested model"
+        );
+        let pro_opts = out
+            .observed_model_config_options
+            .get("m-pro")
+            .expect("remaining model after RPC error must still be probed");
+        assert_eq!(pro_opts[0].options.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_provider_expiry_login_retry_and_config_switch_lifecycle() {
+        use lody_ports::{
+            AcpAuthenticateAction, AcpAuthenticateRequest, ArtifactRegistryPort, WorkspaceId,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let fake_home = temp.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let cred_file = fake_home.join(".mock-provider-token");
+        let script = temp.path().join("mock-lifecycle-acp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const home = process.env.HOME;
+const credPath = path.join(home, ".mock-provider-token");
+const endpoint = process.env.MOCK_ENDPOINT || "default";
+const send = (id, body) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...body }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+rl.on("line", (line) => {
+  const req = JSON.parse(line);
+  if (req.method === "initialize") {
+    send(req.id, {
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {},
+        authMethods: [{ id: "mock-login", name: "Mock Sign-In", type: "agent" }]
+      }
+    });
+  } else if (req.method === "authenticate") {
+    fs.writeFileSync(credPath, "fresh-token");
+    send(req.id, { result: {} });
+  } else if (req.method === "session/new") {
+    const token = fs.existsSync(credPath) ? fs.readFileSync(credPath, "utf8").trim() : "";
+    if (token !== "fresh-token") {
+      send(req.id, { error: { code: -32000, message: "Token expired" } });
+      return;
+    }
+    const models = endpoint === "alt"
+      ? [{ value: "alt-reasoner", name: "Alt Reasoner" }]
+      : [{ value: "primary-chat", name: "Primary Chat" }, { value: "primary-reasoner", name: "Primary Reasoner" }];
+    send(req.id, {
+      result: {
+        sessionId: "s-live",
+        configOptions: [{
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: models[0].value,
+          options: models
+        }]
+      }
+    });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        // Seed an expired token in isolated HOME.
+        std::fs::write(&cred_file, "expired-token").unwrap();
+
+        let mut launch_paths = BTreeMap::new();
+        launch_paths.insert("HOME".to_string(), fake_home.to_string_lossy().into_owned());
+        let installer = crate::ManagedArtifactInstaller::with_install_root(
+            ManagedArtifactSource::Disabled,
+            temp.path().join("install"),
+        )
+        .with_launch_paths(launch_paths);
+
+        let node_out = std::process::Command::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .expect("resolve node executable");
+        assert!(node_out.status.success());
+        let node_exe = std::path::PathBuf::from(
+            String::from_utf8(node_out.stdout)
+                .expect("utf8 node path")
+                .trim(),
+        );
+
+        let mut cfg = AgentConfigRecord {
+            id: "cfg-lifecycle".to_string(),
+            name: "Mock Lifecycle".to_string(),
+            cli_type: "custom".to_string(),
+            agent_type: "custom".to_string(),
+            env: BTreeMap::new(),
+            runtime_overrides: None,
+            custom_acp: Some(lody_ports::CustomCommandSpec {
+                command: node_exe,
+                args: vec![script.to_string_lossy().into_owned()],
+            }),
+        };
+
+        // 1. Expired auth -> probe detects auth_required + advertises auth_methods.
+        let expired_probe = installer
+            .probe_acp_capabilities(&cfg, false, &|_| {})
+            .expect("expired probe");
+        assert!(!expired_probe.success);
+        assert!(expired_probe.auth_required);
+        assert_eq!(expired_probe.auth_methods.len(), 1);
+        assert_eq!(expired_probe.auth_methods[0].id, "mock-login");
+
+        // 2. Login -> succeeds and updates credentials in isolated HOME.
+        let auth_out = installer
+            .authenticate_acp(
+                Some(&cfg),
+                &AcpAuthenticateRequest {
+                    workspace_id: WorkspaceId("ws-lifecycle".to_string()),
+                    request_id: "req-login-1".to_string(),
+                    action: AcpAuthenticateAction::Start {
+                        config_id: cfg.id.clone(),
+                        method_id: Some("mock-login".to_string()),
+                    },
+                },
+                &|_| {},
+            )
+            .expect("login");
+        assert!(auth_out.success);
+        assert_eq!(auth_out.disposition, "authenticated");
+
+        // 3. Post-login retry probe -> models become available.
+        let ready_probe = installer
+            .probe_acp_capabilities(&cfg, false, &|_| {})
+            .expect("post-login probe");
+        assert!(ready_probe.success);
+        assert!(!ready_probe.auth_required);
+        assert_eq!(ready_probe.models.len(), 2);
+        assert_eq!(ready_probe.models[0].model_id, "primary-chat");
+
+        // 4. Switch config (endpoint env) -> probe reflects new model catalog.
+        cfg.env
+            .insert("MOCK_ENDPOINT".to_string(), "alt".to_string());
+        let switched_probe = installer
+            .probe_acp_capabilities(&cfg, false, &|_| {})
+            .expect("switched probe");
+        assert!(switched_probe.success);
+        assert_eq!(switched_probe.models.len(), 1);
+        assert_eq!(switched_probe.models[0].model_id, "alt-reasoner");
     }
 }

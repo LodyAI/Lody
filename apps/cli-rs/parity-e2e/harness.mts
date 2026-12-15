@@ -1347,7 +1347,11 @@ rl.on('line', (line) => {
       turnCounter,
       resumed,
       blocks: blocks.map((b) =>
-        b && b.type === 'text' ? { type: 'text', text: String(b.text ?? '') } : { type: b?.type ?? 'unknown' }
+        b && b.type === 'text'
+          ? { type: 'text', text: String(b.text ?? '') }
+          : b && b.type === 'image'
+            ? { type: 'image', mimeType: b.mimeType, data: b.data }
+            : { type: b?.type ?? 'unknown' }
       ),
       text,
       receivedAtMs: Date.now(),

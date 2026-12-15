@@ -67,15 +67,16 @@ pub(crate) fn append_user_turn_to_loro_history(
         map.insert("author", json_to_loro_value(author))
             .map_err(map_loro_err)?;
     }
-    if let Some(items) = items {
-        map.insert("items", json_to_loro_value(&Value::Array(items.to_vec())))
-            .map_err(map_loro_err)?;
-    }
     map.insert("inputConfig", json_to_loro_value(input_config))
         .map_err(map_loro_err)?;
     map.insert_container("fileDiff", LoroList::new())
         .map_err(map_loro_err)?;
-    append_streaming_text_item(&map, "text", text)?;
+    if let Some(items) = items {
+        map.insert("items", json_to_loro_value(&Value::Array(items.to_vec())))
+            .map_err(map_loro_err)?;
+    } else {
+        append_streaming_text_item(&map, "text", text)?;
+    }
     Ok((true, status.to_string()))
 }
 
@@ -129,13 +130,16 @@ pub(crate) fn append_user_turn_to_roost_locked(
             if let Some(author) = author.filter(|v| v.is_object()) {
                 map.insert("author".to_string(), author.clone());
             }
-            if let Some(items) = items {
-                map.insert("items".to_string(), Value::Array(items.to_vec()));
-            }
             map.insert("inputConfig".to_string(), input_config.clone());
             map.insert("fileDiff".to_string(), json!([]));
             let mut entry = Value::Object(map);
-            append_json_streaming_text(&mut entry, "text", text);
+            if let Some(items) = items {
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("items".to_string(), Value::Array(items.to_vec()));
+                }
+            } else {
+                append_json_streaming_text(&mut entry, "text", text);
+            }
             roost_append_raw_entry_locked(hub, workspace_id, session_id, &entry, doc_guard)?;
             Ok(status.to_string())
         },

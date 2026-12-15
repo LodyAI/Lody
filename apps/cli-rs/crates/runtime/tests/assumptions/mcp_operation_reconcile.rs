@@ -3563,3 +3563,309 @@ async fn mounting_a_workspace_delivers_a_missed_child_result_without_operation_g
     );
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn cancelled_operation_receipt_delivers_cancelled_status_and_deduplicates_after_unacked_retry()
+ {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-cancel-receipt".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+    seed_op(
+        &inbox,
+        &ws,
+        "child-cancel-op",
+        "child-c",
+        "child-turn-c",
+        false,
+        true,
+    );
+    {
+        let mut ops = inbox.ops.lock().expect("ops");
+        let rec = ops
+            .get_mut(&("sess-caller".to_string(), "child-cancel-op".to_string()))
+            .expect("op");
+        rec.state = OperationState::Finished;
+        rec.completion_json = Some(json!({ "type": "cancelled" }).to_string());
+        rec.finished_at = Some(format_iso_millis(clock.now_epoch_ms().as_i64()));
+    }
+    inbox
+        .receipts
+        .lock()
+        .expect("receipts")
+        .insert(("sess-caller".to_string(), "child-cancel-op".to_string()));
+
+    runtime.attach_workspace(&ws, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("cancelled receipt delivered");
+
+    let snapshot = hub
+        .read_session_doc_snapshot_fields(&ws, "sess-caller")
+        .unwrap()
+        .unwrap();
+    let count_inbox_turns = |queued_count: usize, history: &[Value]| -> usize {
+        queued_count
+            + history
+                .iter()
+                .filter(|turn| {
+                    turn["id"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("inbox-"))
+                })
+                .count()
+    };
+    assert_eq!(
+        count_inbox_turns(snapshot.queued_count, &snapshot.history),
+        1
+    );
+    let combined_text = format!(
+        "{:?} {:?}",
+        snapshot.history,
+        hub.read_loro_session_history_entries(&ws, "sess-caller")
+            .unwrap_or_default()
+    );
+    // If already promoted to history, verify status=cancelled is present and status=accepted is not.
+    if combined_text.contains("child-cancel-op") {
+        assert!(combined_text.contains("status=cancelled"));
+        assert!(!combined_text.contains("status=accepted"));
+    }
+
+    // Simulate crash between queue write and SQLite ack: re-arm unconsumed receipt and notify Meta.
+    inbox
+        .acked
+        .lock()
+        .expect("acked")
+        .remove(&("sess-caller".to_string(), "child-cancel-op".to_string()));
+    inbox
+        .receipts
+        .lock()
+        .expect("receipts")
+        .insert(("sess-caller".to_string(), "child-cancel-op".to_string()));
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("unacked retry re-acknowledges without duplicating");
+
+    let snapshot_after = hub
+        .read_session_doc_snapshot_fields(&ws, "sess-caller")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        count_inbox_turns(snapshot_after.queued_count, &snapshot_after.history),
+        1,
+        "retry after crash before ack must never duplicate the inbox continuation"
+    );
+    assert!(
+        inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty()
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn meta_unpause_wakes_deferred_receipt_without_waiting_for_fallback_timer() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-unpause".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+    hub.update_loro_session_meta_fields(
+        &ws,
+        "sess-caller",
+        &BTreeMap::from([("queuePaused".to_string(), json!(true))]),
+    )
+    .unwrap();
+    seed_op(
+        &inbox,
+        &ws,
+        "paused-child-op",
+        "child-p",
+        "child-turn-p",
+        false,
+        true,
+    );
+    inbox
+        .settle_operation_direct(
+            "sess-caller",
+            "paused-child-op",
+            OperationItemStatus::Succeeded,
+            Some("child-p"),
+            Some("child-turn-p"),
+            Some("ans-p"),
+            Some("paused child reply"),
+            None,
+            false,
+            false,
+            clock.now_epoch_ms().as_i64(),
+        )
+        .unwrap();
+
+    runtime.attach_workspace(&ws, None).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty(),
+        "receipt must remain deferred while parent queuePaused=true"
+    );
+
+    hub.update_loro_session_meta_fields(
+        &ws,
+        "sess-caller",
+        &BTreeMap::from([("queuePaused".to_string(), json!(false))]),
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("Meta unpause immediately wakes supervisor to deliver deferred receipt");
+    assert!(
+        inbox
+            .pending_operation_receipts(&ws, "m-reconcile-1")
+            .unwrap()
+            .is_empty()
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn offline_remote_completion_signaled_in_meta_reconciles_and_wakes_parent_once() {
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    let ws = WorkspaceId("ws-remote-meta-reconnect".into());
+    seed_session_meta(&hub, &ws, "sess-caller", "loro");
+
+    // Seed a remote child session owned by m-remote-peer and an Active durable op on m-reconcile-1.
+    let child_room = "session-child-remote-1";
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", child_room], &json!(true)),
+            (&["m", child_room, "id"], &json!("child-remote-1")),
+            (&["m", child_room, "machineId"], &json!("m-remote-peer")),
+            (&["m", child_room, "userId"], &json!("user-1")),
+            (&["m", child_room, "historyBackend"], &json!("loro")),
+            (&["m", child_room, "latestUserMsgId"], &json!("turn-rem-1")),
+        ],
+    )
+    .unwrap();
+    let op_req = AcceptOperationRequest {
+        workspace_id: ws.clone(),
+        owner_machine_id: "m-reconcile-1".to_string(),
+        requester_session_id: SessionId("sess-caller".to_string()),
+        requester_user_id: UserId("user-1".to_string()),
+        operation_id: "remote-meta-op-1".to_string(),
+        kind: OperationKind::SessionCreate,
+        fingerprint: "fp-remote-meta-op-1".to_string(),
+        canonical_command_json: json!({ "machineId": "m-remote-peer" }).to_string(),
+        frozen_config_json: json!({ "targetMachineId": "m-remote-peer" }).to_string(),
+        initiator_chain_depth: 0,
+        created_at_ms: clock.now_epoch_ms().as_i64(),
+        deadline_at_ms: clock.now_epoch_ms().as_i64() + 60_000,
+        initial_items: vec![OperationItemRecord {
+            index: 0,
+            key: "target-0".to_string(),
+            status: OperationItemStatus::Accepted,
+            target_session_id: Some("child-remote-1".to_string()),
+            user_turn_id: Some("turn-rem-1".to_string()),
+            assistant_turn_id: None,
+            output_text: None,
+            error: None,
+            standalone: false,
+            input_durable: true,
+        }],
+    };
+    inbox.seed_active_op(&op_req);
+
+    runtime.attach_workspace(&ws, None).unwrap();
+
+    // Remote peer finishes while our Doc SSE was offline, writing terminal assistant entry and updating Meta.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-remote-1",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "turn-rem-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "handled".to_string(),
+            timestamp: format_iso_millis(clock.now_epoch_ms().as_i64()),
+            text: "do remote work".to_string(),
+            items: Some(vec![json!({ "type": "text", "text": "do remote work" })]),
+            input_config: json!({ "prompt": "do remote work" }),
+        },
+    )
+    .unwrap();
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-remote-1",
+        false,
+        &LoroSessionDocMutation::EnsureAssistantTurn {
+            assistant_id: "assistant-turn-rem-1".to_string(),
+            user_turn_id: "turn-rem-1".to_string(),
+            timestamp: format_iso_millis(clock.now_epoch_ms().as_i64()),
+            started_at: clock.now_epoch_ms().as_u64(),
+            model_info: None,
+        },
+    )
+    .unwrap();
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-remote-1",
+        false,
+        &LoroSessionDocMutation::AppendAssistantText {
+            assistant_id: "assistant-turn-rem-1".to_string(),
+            text: "remote peer completed".to_string(),
+        },
+    )
+    .unwrap();
+    hub.mutate_loro_session_doc(
+        &ws,
+        "child-remote-1",
+        false,
+        &LoroSessionDocMutation::FinishAssistantTurn {
+            assistant_id: "assistant-turn-rem-1".to_string(),
+            ended_at: clock.now_epoch_ms().as_u64() + 50,
+            error_text: None,
+        },
+    )
+    .unwrap();
+    hub.update_loro_session_meta_fields(
+        &ws,
+        "child-remote-1",
+        &BTreeMap::from([("lastHandledUserMsgId".to_string(), json!("turn-rem-1"))]),
+    )
+    .unwrap();
+
+    // Only Meta room change arrives after reconnect (Doc SSE missed while offline).
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+
+    tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
+        .await
+        .expect("Meta reconnect reconciles offline remote completion and delivers receipt");
+
+    let settled = inbox.get_op("sess-caller", "remote-meta-op-1");
+    assert_eq!(settled.state, OperationState::Finished);
+    assert_eq!(settled.items[0].status, OperationItemStatus::Succeeded);
+    assert_eq!(
+        settled.items[0].output_text.as_deref(),
+        Some("remote peer completed")
+    );
+    let snapshot = hub
+        .read_session_doc_snapshot_fields(&ws, "sess-caller")
+        .unwrap()
+        .unwrap();
+    let inbox_turns = snapshot.queued_count
+        + snapshot
+            .history
+            .iter()
+            .filter(|turn| {
+                turn["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("inbox-"))
+            })
+            .count();
+    assert_eq!(inbox_turns, 1);
+    runtime.shutdown().await;
+}

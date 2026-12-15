@@ -59,7 +59,19 @@ pub mod keys {
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
+    pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
+    pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
+    pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
 }
+
+pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
+pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 300;
+pub const MIN_TONBO_HOLD_TTL_SECONDS: u64 = 60;
+pub const MAX_TONBO_HOLD_TTL_SECONDS: u64 = 3_600;
+pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 300_000;
+pub const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 60_000;
+pub const MIN_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 15_000;
+pub const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS: u64 = 5_000;
 
 pub const LOOPBACK_NO_PROXY_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
 pub const DEFAULT_MAX_CONCURRENT_ACP_SESSION_STARTS: usize = 2;
@@ -774,6 +786,87 @@ impl ConformanceEnv {
     }
 }
 
+pub fn clamp_tonbo_hold_ttl_seconds(value: f64) -> u64 {
+    if !value.is_finite() {
+        return DEFAULT_TONBO_HOLD_TTL_SECONDS;
+    }
+    let rounded = value.round();
+    if rounded <= MIN_TONBO_HOLD_TTL_SECONDS as f64 {
+        MIN_TONBO_HOLD_TTL_SECONDS
+    } else if rounded >= MAX_TONBO_HOLD_TTL_SECONDS as f64 {
+        MAX_TONBO_HOLD_TTL_SECONDS
+    } else {
+        rounded as u64
+    }
+}
+
+pub fn resolve_tonbo_hold_renew_interval_ms(ttl_seconds: u64) -> u64 {
+    let clamped = ttl_seconds.clamp(MIN_TONBO_HOLD_TTL_SECONDS, MAX_TONBO_HOLD_TTL_SECONDS);
+    let third_ms = clamped.saturating_mul(1_000) / 3;
+    third_ms.clamp(
+        MIN_TONBO_HOLD_RENEW_INTERVAL_MS,
+        DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TonboHoldEnv {
+    pub socket_path: PathBuf,
+    pub ttl_seconds: u64,
+    pub idle_window_ms: u64,
+}
+
+impl Default for TonboHoldEnv {
+    fn default() -> Self {
+        Self {
+            socket_path: PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET),
+            ttl_seconds: DEFAULT_TONBO_HOLD_TTL_SECONDS,
+            idle_window_ms: DEFAULT_TONBO_HOLD_IDLE_MS,
+        }
+    }
+}
+
+impl TonboHoldEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let trimmed = |key: &str| {
+            lookup(key)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let socket_path = trimmed(keys::LODY_TONBO_HOLD_SOCKET)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
+        let ttl_seconds = trimmed(keys::LODY_TONBO_HOLD_TTL_SECONDS)
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .map(clamp_tonbo_hold_ttl_seconds)
+            .unwrap_or(DEFAULT_TONBO_HOLD_TTL_SECONDS);
+        let idle_window_ms = trimmed(keys::LODY_TONBO_HOLD_IDLE_MS)
+            .and_then(|raw| raw.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| {
+                let rounded = v.round();
+                if rounded >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    rounded as u64
+                }
+            })
+            .unwrap_or(DEFAULT_TONBO_HOLD_IDLE_MS);
+        Self {
+            socket_path,
+            ttl_seconds,
+            idle_window_ms,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +998,54 @@ mod tests {
         let unset = HostEnv::from_lookup(|_| None).unwrap();
         assert!(!unset.e2ee_dev_custody);
         assert_eq!(unset.e2ee_offer_env, None);
+    }
+
+    #[test]
+    fn tonbo_hold_env_resolves_socket_clamped_ttl_and_idle_window() {
+        let empty = TonboHoldEnv::from_lookup(|_| None);
+        assert_eq!(empty.socket_path, PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
+        assert_eq!(empty.ttl_seconds, 300);
+        assert_eq!(empty.idle_window_ms, 300_000);
+
+        let custom = BTreeMap::from([
+            (
+                keys::LODY_TONBO_HOLD_SOCKET.to_string(),
+                "  /tmp/custom.sock  ".to_string(),
+            ),
+            (
+                keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
+                "15".to_string(),
+            ),
+            (
+                keys::LODY_TONBO_HOLD_IDLE_MS.to_string(),
+                "120000".to_string(),
+            ),
+        ]);
+        let parsed = TonboHoldEnv::from_lookup(|k| custom.get(k).cloned());
+        assert_eq!(parsed.socket_path, PathBuf::from("/tmp/custom.sock"));
+        assert_eq!(parsed.ttl_seconds, 60);
+        assert_eq!(parsed.idle_window_ms, 120_000);
+
+        let upper = BTreeMap::from([
+            (
+                keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
+                "9999".to_string(),
+            ),
+            (keys::LODY_TONBO_HOLD_IDLE_MS.to_string(), "-10".to_string()),
+        ]);
+        let parsed_upper = TonboHoldEnv::from_lookup(|k| upper.get(k).cloned());
+        assert_eq!(parsed_upper.ttl_seconds, 3600);
+        assert_eq!(parsed_upper.idle_window_ms, 300_000);
+
+        let bad = BTreeMap::from([(
+            keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
+            "not-a-number".to_string(),
+        )]);
+        assert_eq!(
+            TonboHoldEnv::from_lookup(|k| bad.get(k).cloned()).ttl_seconds,
+            300
+        );
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(300), 60_000);
     }
 }

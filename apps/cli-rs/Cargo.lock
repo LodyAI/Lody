@@ -2427,6 +2427,7 @@ name = "lody-agent"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "fd-lock",
  "hex",
  "lody-ports",
  "lody-telemetry",
@@ -2731,6 +2732,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chrono",
+ "chrono-tz",
  "fd-lock",
  "flock-rs",
  "futures-util",

@@ -63,6 +63,7 @@ pub struct ManagedRunLaunchSpec {
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
     pub log_path: PathBuf,
+    pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
 }
 
 #[cfg(unix)]
@@ -174,7 +175,14 @@ impl ManagedRunRegistry {
 
         let registry = Arc::clone(self);
         let spawner_inner = spawner.clone();
+        let hold_guard = spec.tonbo_hold.as_ref().map(|hold| {
+            hold.enter_work(format!(
+                "managed-run:{}:{}",
+                spec.scope.workspace_id.0, spec.wait_id
+            ))
+        });
         drop(spawner.spawn_cooperative(move |scope_cancel| async move {
+            let _hold_guard = hold_guard;
             let wait_id = spec.wait_id.clone();
             let scope = spec.scope.clone();
             let now_start = deps.clock.now_epoch_ms().as_i64();
@@ -1556,6 +1564,7 @@ async fn evaluate_claimed_managed_run(
                     cwd,
                     env,
                     log_path: PathBuf::from(&run.log_path),
+                    tonbo_hold: Some(Arc::clone(&runtime.tonbo_hold)),
                 },
             );
             let deps_post = Arc::clone(&runtime.deps);

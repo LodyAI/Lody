@@ -544,10 +544,13 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                rt_clone
-                    .deliver_operation_receipts(&ws_clone)
-                    .await
-                    .log_warn_if_err("inbox.deliver_operation_receipts");
+                let inbox_next = match rt_clone.deliver_operation_receipts(&ws_clone).await {
+                    Ok(next) => next,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("inbox.deliver_operation_receipts");
+                        None
+                    }
+                };
                 let sched_next = tick_workspace_schedules(&rt_clone, &ws_clone, now_ms)
                     .await
                     .ok()
@@ -627,7 +630,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let combined = [remote_next, sched_next, auto_next, pr_next]
+                let combined = [remote_next, inbox_next, sched_next, auto_next, pr_next]
                     .into_iter()
                     .flatten()
                     .min();
@@ -805,6 +808,7 @@ impl DaemonRuntime {
         expected_turn_id: Option<&str>,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        self.tonbo_hold.mark_activity("rpc:session/steer");
         let fut =
             self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
