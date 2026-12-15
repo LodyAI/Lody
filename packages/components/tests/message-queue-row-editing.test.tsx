@@ -737,10 +737,13 @@ describe('composer edit of a queued message', () => {
   let writes: Array<{ cid: string; next: MessageQueueItem }>;
   let saves: Array<{ cid: string; patch: Record<string, unknown> }>;
   let finished: string[];
+  let begun: Array<{ text: string; extra?: unknown }>;
   let now: number;
 
   const composer = {
-    beginQueueEdit: () => {},
+    beginQueueEdit: (text: string, _mentions?: unknown, extra?: unknown) => {
+      begun.push({ text, extra });
+    },
     finishQueueEdit: (mode: 'restore' | 'keep') => {
       finished.push(mode);
     },
@@ -779,6 +782,7 @@ describe('composer edit of a queued message', () => {
     writes = [];
     saves = [];
     finished = [];
+    begun = [];
     now = Date.parse('2026-11-27T10:00:00Z');
     vi.useFakeTimers({ now, toFake: ['setInterval', 'clearInterval', 'Date'] });
     container = document.createElement('div');
@@ -920,5 +924,179 @@ describe('composer edit of a queued message', () => {
     await render([]);
     expect(finished).toEqual(['keep']);
     expect(current!.edit).toBeUndefined();
+  });
+
+  it('offers Edit on a failed pending queue row and invokes onEditPendingSend', async () => {
+    const store = createStore();
+    const failedSend = {
+      id: 'failed-queued-turn',
+      sessionId: 'session-test' as SessionId,
+      workspaceId: 'workspace-test' as WorkspaceId,
+      sequence: 1,
+      error: 'Image upload failed',
+      delivery: { kind: 'queue' as const },
+      queue: { task: 'Check this image' },
+      attachments: [
+        {
+          id: 'img-1',
+          kind: 'image' as const,
+          source: new Blob(['img']),
+          name: 'shot.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+          error: 'Image upload failed',
+          progress: 0,
+        },
+      ],
+      entry: {
+        id: 'failed-queued-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-10-01T00:00:00.000Z',
+        status: 'pending',
+        read: false,
+        finished: true,
+        items: [{ type: 'text', text: 'Check this image' }],
+        fileDiff: [],
+      },
+    };
+    const snapshot = [failedSend];
+    const pendingSends = {
+      getSnapshot: () => snapshot,
+      subscribe: () => () => {},
+      retry: () => {},
+      cancel: async () => {},
+    };
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-test',
+      pendingSends,
+    } as never);
+    const edited: string[] = [];
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const hostRoot = createRoot(host);
+    try {
+      await act(async () => {
+        hostRoot.render(
+          createElement(
+            Provider,
+            { store },
+            createElement(MessageQueueDisplay, {
+              sessionId: 'session-test' as SessionId,
+              items: [],
+              onRemove: () => undefined,
+              onReorder: () => undefined,
+              onEditStart: () => undefined,
+              onEditPendingSend: (record) => {
+                edited.push(record.id);
+              },
+              onSteer: () => undefined,
+            })
+          )
+        );
+      });
+      const row = host.querySelector<HTMLElement>('[data-pending-queue-row="failed-queued-turn"]')!;
+      const editButton = row.querySelector<HTMLButtonElement>('[aria-label="Edit"]');
+      expect(editButton).not.toBeNull();
+      await act(async () => {
+        editButton!.click();
+      });
+      expect(edited).toEqual(['failed-queued-turn']);
+    } finally {
+      await act(async () => hostRoot.unmount());
+      host.remove();
+    }
+  });
+
+  it('resumes a failed held queue edit with its kept blocks and failed draft attachments', async () => {
+    const item = {
+      ...makeItem(),
+      acpSessionConfig: {
+        ...makeItem().acpSessionConfig!,
+        inputBlocks: [
+          {
+            type: 'image',
+            imageId: 'kept-img-1',
+            mimeType: 'image/png',
+            sizeBytes: 120,
+            fileName: 'kept.png',
+          },
+          { type: 'text', text: ORIGINAL_TASK },
+        ],
+      },
+    } as unknown as MessageQueueItem;
+    const failedPendingEdit = {
+      id: 'failed-edit-turn',
+      sessionId: 'session-test' as SessionId,
+      workspaceId: 'workspace-test' as WorkspaceId,
+      sequence: 1,
+      error: 'Upload failed',
+      delivery: { kind: 'queue' as const },
+      queue: { task: 'Updated text with new image' },
+      queueReplace: { cid: item.$cid },
+      attachments: [
+        {
+          id: 'added-img-1',
+          kind: 'image' as const,
+          source: new Blob(['new-img']),
+          name: 'added.png',
+          mimeType: 'image/png',
+          lastModified: 0,
+          error: 'Upload failed',
+          progress: 0,
+        },
+      ],
+      entry: {
+        id: 'failed-edit-turn',
+        role: 'user',
+        userId: 'user-1',
+        timestamp: '2026-10-01T00:00:00.000Z',
+        status: 'pending',
+        read: false,
+        finished: true,
+        items: [{ type: 'text', text: 'Updated text with new image' }],
+        inputConfig: {
+          prompt: 'Updated text with new image',
+          inputBlocks: [
+            {
+              type: 'image',
+              imageId: 'kept-img-1',
+              mimeType: 'image/png',
+              sizeBytes: 120,
+              fileName: 'kept.png',
+            },
+            { type: 'text', text: 'Updated text with new image' },
+          ],
+        },
+        fileDiff: [],
+      },
+    };
+    await render([locked(item)]);
+    await act(async () => {
+      await current!.resumeFailedSave(item, failedPendingEdit as never);
+    });
+    expect(current!.edit).toMatchObject({
+      cid: item.$cid,
+      text: 'Updated text with new image',
+      keptBlocks: [
+        {
+          type: 'image',
+          imageId: 'kept-img-1',
+          fileName: 'kept.png',
+        },
+      ],
+    });
+    expect(begun).toHaveLength(1);
+    expect(begun[0]!.text).toBe('Updated text with new image');
+    expect(begun[0]!.extra).toMatchObject({
+      images: [
+        expect.objectContaining({
+          localId: 'added-img-1',
+          source: 'restored',
+          status: 'failed',
+          error: 'Upload failed',
+        }),
+      ],
+    });
   });
 });

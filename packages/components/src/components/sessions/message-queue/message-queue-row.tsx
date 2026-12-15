@@ -310,6 +310,7 @@ export type QueuedRowPendingEdit = {
   error?: string;
   busy: boolean;
   onRetry: () => void;
+  onEdit?: () => void;
   onCancel: () => void;
 };
 
@@ -612,6 +613,11 @@ function CompactHeldStatus({ props }: { props: MessageQueueRowProps }) {
           <Menu.Item icon={Send} onClick={pendingEdit.onRetry}>
             {t('sessions.retryPendingSend')}
           </Menu.Item>
+          {pendingEdit.onEdit ? (
+            <Menu.Item icon={Pencil} onClick={pendingEdit.onEdit}>
+              {t('sessions.editPendingSend')}
+            </Menu.Item>
+          ) : null}
           <Menu.Item icon={Trash2} tone="destructive" onClick={pendingEdit.onCancel}>
             {t('sessions.messageQueue.discardEdit', 'Discard this edit')}
           </Menu.Item>
@@ -676,6 +682,13 @@ function HeldStatus({ props }: { props: MessageQueueRowProps }) {
             ariaLabel={t('sessions.retryPendingSend')}
             onClick={pendingEdit.onRetry}
           />
+          {pendingEdit.onEdit ? (
+            <IconAction
+              icon={Pencil}
+              label={t('sessions.editPendingSend')}
+              onClick={pendingEdit.onEdit}
+            />
+          ) : null}
           <IconAction
             icon={X}
             label={t('sessions.messageQueue.discardEdit', 'Discard this edit')}

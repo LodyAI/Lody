@@ -5873,6 +5873,8 @@
   "sessions.prMergeStatus.failedNumber": "Échec de la fusion de la PR #{{number}}",
   "sessions.retryPendingSend": "Poursuivre l'envoi",
   "sessions.cancelPendingSend": "Annuler l'envoi",
+  "sessions.editPendingSend": "Modifier",
+  "sessions.editPendingSendBlockedByQueueEdit": "Terminez ou annulez d’abord la modification du message en file d’attente en cours.",
   "sessions.attachmentDraft": "En attente d'envoi",
   "sessions.attachmentPrepared": "Prêt",
   "sessions.attachmentUploading": "Envoi en cours · {{progress}} %",
