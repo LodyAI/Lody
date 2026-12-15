@@ -292,12 +292,13 @@ pub(crate) fn commit_mq_withdraw_only(
         return Ok(None);
     }
     if !target_op_id.is_empty()
-        && meta
-            .get("queuePromotionLedger")
-            .and_then(|ledger| ledger.get(target_op_id))
-            .and_then(|entry| entry.get("state"))
-            .and_then(Value::as_str)
-            == Some("promoted")
+        && matches!(
+            meta.get("queuePromotionLedger")
+                .and_then(|ledger| ledger.get(target_op_id))
+                .and_then(|entry| entry.get("state"))
+                .and_then(Value::as_str),
+            Some("promoted" | "history_accepted" | "activation_published" | "queue_consumed")
+        )
     {
         return Ok(None);
     }

@@ -108,7 +108,9 @@ use lody_ports::{
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
-pub use pr_poller_runner::{PrPollPassSummary, PrPollTargetSpec, poll_github_targets};
+pub use pr_poller_runner::{
+    PrPollPassSummary, PrPollTargetSpec, collect_workspace_pr_poll_targets, poll_github_targets,
+};
 pub use remote_sync_runner::{
     DEFAULT_CLOUD_REMOTE_ID, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
     tick_workspace_remote_sync, tick_workspace_remote_sync_at,
@@ -172,6 +174,10 @@ pub struct DaemonDependencies {
     pub storage_lease: Option<Arc<dyn StorageLeasePort>>,
 }
 
+type AmbientGhTokenCache = Arc<parking_lot::Mutex<Option<(u64, Option<String>)>>>;
+type FallbackDispatchLockMap =
+    Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub struct DaemonRuntime {
     machine_monitor: Arc<dyn MachineMonitorSampler>,
@@ -200,6 +206,8 @@ pub struct DaemonRuntime {
     preview_worker: Arc<web_preview::Supervisor>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
+    fallback_dispatch_locks: FallbackDispatchLockMap,
+    gh_token_cache: AmbientGhTokenCache,
     settling_timeout: Duration,
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
@@ -308,6 +316,8 @@ impl DaemonRuntime {
             auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
                 std::collections::BTreeSet::new(),
             )),
+            fallback_dispatch_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
+            gh_token_cache: Arc::new(parking_lot::Mutex::new(None)),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
             cancel_drain_timeout: Duration::from_millis(
@@ -710,6 +720,26 @@ impl DaemonRuntime {
         for wake in wakes {
             wake.notify_one();
         }
+    }
+
+    pub(crate) fn automation_dispatch_lock_for(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        if let Some(lock) = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .and_then(|m| m.automation_dispatch_lock().cloned())
+        {
+            return lock;
+        }
+        let mut guard = self.fallback_dispatch_locks.lock();
+        Arc::clone(
+            guard
+                .entry(workspace_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     #[allow(clippy::type_complexity)]

@@ -1,7 +1,7 @@
 use super::*;
 use lody_app::{ApplicationService, ClockPort};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
-use lody_kernel::pull_request_checkpoint_id;
+use lody_kernel::{pull_request_checkpoint_id, workflow_checkpoint_id};
 use lody_ports::{
     AcpInboundEvent, AutomationActivityCursor, AutomationActivityPage, AutomationHostOps,
     AutomationManagedRun, AutomationMatchResult, AutomationProgramContext,
@@ -14,7 +14,10 @@ use lody_ports::{
     PrPollerRepoCooldown, PrPollerScopeBucket, PrPollerStorePort, QueuedDraftItem,
     SessionPullRequestLink, VirtualClock,
 };
-use lody_runtime::{PrPollTargetSpec, poll_github_targets};
+use lody_runtime::{
+    HttpGithubPollerClient, PrPollTargetSpec, collect_workspace_pr_poll_targets,
+    poll_github_targets,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -560,6 +563,30 @@ impl AutomationStorePort for ParityAutomationStore {
         }
         Ok(())
     }
+    fn update_receipt_if_state(
+        &self,
+        _: &AutomationWorkspaceScope,
+        id: &str,
+        expected_state: AutomationReceiptState,
+        patch: &AutomationReceiptPatch,
+    ) -> PortResult<bool> {
+        let mut receipts = self.receipts.lock().unwrap();
+        let Some(r) = receipts.get_mut(id) else {
+            return Ok(false);
+        };
+        if r.state != expected_state {
+            return Ok(false);
+        }
+        r.state = patch.state;
+        r.reason = patch.reason.clone();
+        if patch.turn_id.is_some() {
+            r.turn_id = patch.turn_id.clone();
+        }
+        r.attempts = patch.attempts;
+        r.retry_at = patch.retry_at;
+        r.updated_at = patch.now_ms;
+        Ok(true)
+    }
     fn read_session_settings(
         &self,
         _: &AutomationWorkspaceScope,
@@ -614,13 +641,23 @@ impl AutomationStorePort for ParityAutomationStore {
         _: &AutomationWorkspaceScope,
         resource: &str,
     ) -> PortResult<HashSet<SessionId>> {
+        let receipts = self.receipts.lock().unwrap();
         Ok(self
             .waits
             .lock()
             .unwrap()
             .values()
             .filter(|w| {
-                !w.state.is_terminal()
+                let active_wait = matches!(
+                    w.state,
+                    AutomationWaitState::Waiting | AutomationWaitState::Checking
+                );
+                let active_receipt = w.state == AutomationWaitState::Matched
+                    && w.invocation_id
+                        .as_ref()
+                        .and_then(|id| receipts.get(id))
+                        .is_some_and(|r| !r.state.is_terminal());
+                (active_wait || active_receipt)
                     && w.reads
                         .as_ref()
                         .is_some_and(|r| r.iter().any(|x| x == resource))
@@ -784,6 +821,27 @@ impl AutomationSandboxPort for ScriptSandbox {
                 evidence: wf.evidence,
             });
         }
+        if source.contains("CAPTURE_GITHUB_READS") {
+            let prs = host_ops.read_resource("github.pullRequests", &json!({}))?;
+            let wf = host_ops.read_resource("github.workflowRuns", &json!({}))?;
+            let mut evidence = prs.evidence;
+            evidence.extend(wf.evidence);
+            let matched = source.contains("MATCH_NOW").then(|| AutomationMatchResult {
+                resume_text: "github snapshot captured".to_string(),
+                payload: Some(json!({
+                    "prs": prs.value,
+                    "wfs": wf.value,
+                })),
+            });
+            return Ok(AutomationProgramEvaluation {
+                matched,
+                reads: vec![
+                    "github.pullRequests".to_string(),
+                    "github.workflowRuns".to_string(),
+                ],
+                evidence,
+            });
+        }
         Ok(AutomationProgramEvaluation {
             matched: Some(AutomationMatchResult {
                 resume_text: "recovered once".to_string(),
@@ -815,6 +873,7 @@ impl GithubPollerClientPort for StubGithubPoller {
             merged: false,
             head_sha: self.head_sha.lock().expect("sha").clone(),
             updated_at_ms: 1_000_000,
+            ..Default::default()
         })
     }
 
@@ -2081,6 +2140,7 @@ async fn github_poller_invalidate_reads_wakes_ci_wait_and_verifies_evidence() {
         conclusion: Some("success".to_string()),
         head_sha: "sha_aaa".to_string(),
         html_url: None,
+        ..Default::default()
     }];
     poll_github_targets(&runtime, std::slice::from_ref(&target), 1_020_000)
         .await
@@ -2403,6 +2463,1149 @@ async fn loro_mq_unreadable_defers_cancel_and_reconcile_without_false_terminal()
     let sub_cancelling = auto_store.get_receipt(&scope, &r_sub.id).unwrap().unwrap();
     assert_eq!(sub_cancelling.state, AutomationReceiptState::Cancelling);
     assert!(sub_cancelling.retry_at.is_some());
+
+    runtime.shutdown().await;
+}
+
+#[derive(Clone)]
+struct OfflineGithubFixture {
+    pr_status: u16,
+    pr_body: Value,
+    wf_status: u16,
+    wf_body: Value,
+    requests: Vec<String>,
+}
+
+async fn spawn_offline_github_server(
+    state: Arc<Mutex<OfflineGithubFixture>>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let (status, body) = {
+                            let mut guard = st.lock().unwrap();
+                            guard.requests.push(path.clone());
+                            if path.contains("/actions/runs") {
+                                (guard.wf_status, guard.wf_body.to_string())
+                            } else if path.contains("/pulls/4501") {
+                                (
+                                    200,
+                                    json!({
+                                        "number": 4501,
+                                        "state": "open",
+                                        "merged": null,
+                                        "draft": false,
+                                        "title": "Fork PR",
+                                        "html_url": "https://github.com/LodyAI/Lody/pull/4501",
+                                        "updated_at": "2026-12-15T13:50:00Z",
+                                        "head": {
+                                            "sha": "sha_fork_1",
+                                            "ref": "fork-branch",
+                                            "repo": { "full_name": "fork-user/Lody" }
+                                        }
+                                    })
+                                    .to_string(),
+                                )
+                            } else if path.contains("/pulls/") {
+                                (guard.pr_status, guard.pr_body.to_string())
+                            } else {
+                                (404, json!({"message": "unknown path"}).to_string())
+                            }
+                        };
+                        let reason = match status {
+                            200 => "OK",
+                            403 => "Forbidden",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if let Err(err) = stream.write_all(resp.as_bytes()).await {
+                            lody_telemetry::tracing::debug!(error = %err, "offline fixture write failed");
+                        }
+                    });
+                }
+            }
+        }
+    });
+    (addr, shutdown_tx, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_poller_offline_fixtures_preserve_unchanged_revision_track_rerun_draft_and_reject_fork()
+ {
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_gh_fixture".to_string());
+    let ws = WorkspaceId("ws_gh_fixture".to_string());
+    let sid_upstream = SessionId("00000000-0000-4000-8000-000000000951".to_string());
+    let sid_fork = SessionId("00000000-0000-4000-8000-000000000952".to_string());
+    let uid = UserId("u_gh_fixture".to_string());
+
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(ParityAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+    let poller_store = Arc::new(MemoryPrPollerStore::default());
+
+    let fixture = Arc::new(Mutex::new(OfflineGithubFixture {
+        pr_status: 200,
+        // Shaped from real public LodyAI/Lody PR #4499 (merged: null, open) in draft state.
+        pr_body: json!({
+            "number": 4499,
+            "state": "open",
+            "merged": null,
+            "draft": true,
+            "title": "Demo offline draft PR",
+            "html_url": "https://github.com/LodyAI/Lody/pull/4499",
+            "updated_at": "2026-12-15T13:48:14Z",
+            "head": {
+                "sha": "sha_draft_1",
+                "ref": "feat/offline-pr",
+                "repo": { "full_name": "LodyAI/Lody" }
+            }
+        }),
+        wf_status: 200,
+        // Shaped from real public LodyAI/Lody /actions/runs (pull_requests: [], run_attempt, updated_at, head_repository).
+        wf_body: json!({
+            "total_count": 1,
+            "workflow_runs": [{
+                "id": 9001,
+                "name": "CI",
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": "sha_draft_1",
+                "html_url": "https://github.com/LodyAI/Lody/actions/runs/9001",
+                "run_attempt": 1,
+                "updated_at": "2026-12-15T13:49:00Z",
+                "repository": { "full_name": "LodyAI/Lody" },
+                "head_repository": { "full_name": "LodyAI/Lody" },
+                "head_branch": "feat/offline-pr",
+                "pull_requests": []
+            }]
+        }),
+        requests: Vec::new(),
+    }));
+    let (addr, shutdown_tx, srv_handle) = spawn_offline_github_server(Arc::clone(&fixture)).await;
+
+    let pr_url_upstream = "https://github.com/LodyAI/Lody/pull/4499".to_string();
+    let pr_url_fork = "https://github.com/LodyAI/Lody/pull/4501".to_string();
+    for (sid, pr_url) in [(&sid_upstream, &pr_url_upstream), (&sid_fork, &pr_url_fork)] {
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: vec![SessionPullRequestLink {
+                    url: pr_url.clone(),
+                    status: "open".to_string(),
+                }],
+            })
+            .unwrap();
+    }
+
+    let gh_client = HttpGithubPollerClient::new(format!("http://{addr}"));
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(ScriptSandbox),
+            pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
+            github_poller: Arc::new(gh_client),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(LoroLaunchArtifacts),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(1_000_000)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    // Wait on upstream draft PR + CI without matching immediately; pushes next_check_at into future.
+    let wait_up = auto_store
+        .register_wait(
+            &scope,
+            &sid_upstream,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "CAPTURE_GITHUB_READS".to_string(),
+                key: Some("gh-watch".to_string()),
+                reason: Some("watch draft pr and ci".to_string()),
+                interval_ms: 120_000,
+                expires_at: None,
+            },
+            1_000_000,
+        )
+        .unwrap();
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(1_000_000),
+            },
+        )
+        .await
+        .unwrap();
+    let initial_next_check = auto_store
+        .get_wait(&scope, &wait_up.id)
+        .unwrap()
+        .unwrap()
+        .next_check_at;
+    assert_eq!(initial_next_check, 1_120_000);
+
+    let target_up = PrPollTargetSpec {
+        workspace_id: ws.clone(),
+        session_id: sid_upstream.clone(),
+        pr_url: pr_url_upstream.clone(),
+        scope_key: format!("{}:{}", ws.0, uid.0),
+        interval_ms: 15_000,
+        token: None,
+    };
+
+    // Pass 1: Observe initial draft PR + run_attempt=1.
+    let p1 = poll_github_targets(&runtime, std::slice::from_ref(&target_up), 1_000_000)
+        .await
+        .unwrap();
+    assert_eq!(p1.polled, 1);
+    let pr_cp_id = pull_request_checkpoint_id(&sid_upstream.0, &pr_url_upstream);
+    let pr_cp_1 = auto_store
+        .read_source_checkpoint(&scope, &pr_cp_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr_cp_1["data"]["status"], "draft");
+    assert_eq!(pr_cp_1["data"]["draft"], true);
+    let wf_cp_id = workflow_checkpoint_id(&sid_upstream.0, "LodyAI/Lody", "sha_draft_1");
+    let wf_cp_1 = auto_store
+        .read_source_checkpoint(&scope, &wf_cp_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(wf_cp_1["data"]["runs"][0]["runAttempt"], 1);
+    assert_eq!(
+        auto_store
+            .get_wait(&scope, &wait_up.id)
+            .unwrap()
+            .unwrap()
+            .next_check_at,
+        1_000_000
+    );
+
+    // Push next_check_at back out to 1_120_000 and re-poll IDENTICAL PR/CI at later wall-clock.
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(1_000_000),
+            },
+        )
+        .await
+        .unwrap();
+    let pushed_next = auto_store
+        .get_wait(&scope, &wait_up.id)
+        .unwrap()
+        .unwrap()
+        .next_check_at;
+    assert_eq!(pushed_next, 1_120_000);
+
+    let p_unchanged = poll_github_targets(&runtime, std::slice::from_ref(&target_up), 1_020_000)
+        .await
+        .unwrap();
+    assert_eq!(p_unchanged.polled, 1);
+    let pr_cp_unchanged = auto_store
+        .read_source_checkpoint(&scope, &pr_cp_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pr_cp_unchanged["revision"], pr_cp_1["revision"],
+        "unchanged PR fixture must preserve checkpoint revision"
+    );
+    assert_eq!(
+        auto_store
+            .get_wait(&scope, &wait_up.id)
+            .unwrap()
+            .unwrap()
+            .next_check_at,
+        1_120_000,
+        "unchanged poll must not spuriously wake wait"
+    );
+
+    // Pass 2: Same run id + conclusion ("success"), bumped run_attempt=2 + updated_at -> must bump wf_cp revision and wake wait.
+    {
+        let mut g = fixture.lock().unwrap();
+        g.wf_body = json!({
+            "total_count": 1,
+            "workflow_runs": [{
+                "id": 9001,
+                "name": "CI",
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": "sha_draft_1",
+                "html_url": "https://github.com/LodyAI/Lody/actions/runs/9001",
+                "run_attempt": 2,
+                "updated_at": "2026-12-15T13:55:00Z",
+                "repository": { "full_name": "LodyAI/Lody" },
+                "head_repository": { "full_name": "LodyAI/Lody" },
+                "head_branch": "feat/offline-pr",
+                "pull_requests": []
+            }]
+        });
+    }
+    let p_rerun = poll_github_targets(&runtime, std::slice::from_ref(&target_up), 1_040_000)
+        .await
+        .unwrap();
+    assert_eq!(p_rerun.polled, 1);
+    let wf_cp_2 = auto_store
+        .read_source_checkpoint(&scope, &wf_cp_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(wf_cp_2["revision"], wf_cp_1["revision"]);
+    assert_eq!(wf_cp_2["data"]["runs"][0]["runAttempt"], 2);
+    assert_eq!(
+        auto_store
+            .get_wait(&scope, &wait_up.id)
+            .unwrap()
+            .unwrap()
+            .next_check_at,
+        1_040_000
+    );
+
+    // Pass 3: PR transitions to merged (shaped from #4492) + new head_sha; checkpoint exposes status="merged".
+    {
+        let mut g = fixture.lock().unwrap();
+        g.pr_body = json!({
+            "number": 4499,
+            "state": "closed",
+            "merged": true,
+            "draft": false,
+            "title": "Demo offline merged PR",
+            "html_url": "https://github.com/LodyAI/Lody/pull/4499",
+            "updated_at": "2026-12-15T14:00:00Z",
+            "head": {
+                "sha": "sha_merged_2",
+                "ref": "feat/offline-pr",
+                "repo": { "full_name": "LodyAI/Lody" }
+            }
+        });
+    }
+    let p_merged = poll_github_targets(&runtime, std::slice::from_ref(&target_up), 1_060_000)
+        .await
+        .unwrap();
+    assert_eq!(p_merged.polled, 1);
+    let pr_cp_merged = auto_store
+        .read_source_checkpoint(&scope, &pr_cp_id)
+        .unwrap()
+        .unwrap();
+    assert_ne!(pr_cp_merged["revision"], pr_cp_1["revision"]);
+    assert_eq!(pr_cp_merged["data"]["status"], "merged");
+    assert_eq!(pr_cp_merged["data"]["headSha"], "sha_merged_2");
+
+    // Pass 4: Fork PR is rejected cleanly when evaluating github.workflowRuns.
+    let target_fork = PrPollTargetSpec {
+        workspace_id: ws.clone(),
+        session_id: sid_fork.clone(),
+        pr_url: pr_url_fork.clone(),
+        scope_key: format!("{}:{}", ws.0, uid.0),
+        interval_ms: 15_000,
+        token: None,
+    };
+    let p_fork = poll_github_targets(&runtime, std::slice::from_ref(&target_fork), 1_060_000)
+        .await
+        .unwrap();
+    assert_eq!(p_fork.polled, 1);
+    let wait_fork = auto_store
+        .register_wait(
+            &scope,
+            &sid_fork,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "WORKFLOW_CI".to_string(),
+                key: Some("fork-watch".to_string()),
+                reason: Some("reject fork ci".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            1_060_000,
+        )
+        .unwrap();
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(1_060_000),
+            },
+        )
+        .await
+        .unwrap();
+    let fork_rcpts: Vec<_> = auto_store
+        .receipts
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|r| r.session_id.as_ref() == Some(&sid_fork))
+        .cloned()
+        .collect();
+    assert!(
+        fork_rcpts.is_empty(),
+        "fork PR must never match or emit green CI receipt, got {fork_rcpts:?}"
+    );
+    assert_eq!(
+        auto_store
+            .get_wait(&scope, &wait_fork.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationWaitState::Waiting
+    );
+
+    if shutdown_tx.send(()).is_err() {
+        lody_telemetry::tracing::debug!("offline server already stopped");
+    }
+    if let Err(err) = srv_handle.await {
+        lody_telemetry::tracing::debug!(error = %err, "offline server join ended");
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_poller_pr_link_flock_reconciliation_and_actions_error_isolation() {
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_pr_link".to_string());
+    let ws = WorkspaceId("ws_pr_link".to_string());
+    let sid_linked = SessionId("00000000-0000-4000-8000-000000000961".to_string());
+    let sid_unlinked = SessionId("00000000-0000-4000-8000-000000000962".to_string());
+    let uid = UserId("u_pr_link".to_string());
+
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(ParityAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+    let poller_store = Arc::new(MemoryPrPollerStore::default());
+
+    let fixture = Arc::new(Mutex::new(OfflineGithubFixture {
+        pr_status: 200,
+        pr_body: json!({
+            "number": 4492,
+            "state": "open",
+            "merged": false,
+            "draft": false,
+            "title": "PR link reconciliation",
+            "html_url": "https://github.com/LodyAI/Lody/pull/4492",
+            "updated_at": "2026-12-15T13:20:00Z",
+            "head": {
+                "sha": "sha_pr4492_a",
+                "ref": "fix/cli-rs-automation-recovery",
+                "repo": { "full_name": "LodyAI/Lody" }
+            }
+        }),
+        wf_status: 404,
+        wf_body: json!({"message": "Not Found"}),
+        requests: Vec::new(),
+    }));
+    let (addr, shutdown_tx, srv_handle) = spawn_offline_github_server(Arc::clone(&fixture)).await;
+
+    for sid in [&sid_linked, &sid_unlinked] {
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    let linked_room = format!("session-{}", sid_linked.0);
+    let unlinked_room = format!("session-{}", sid_unlinked.0);
+    let pr_url = "https://github.com/LodyAI/Lody/pull/4492";
+    let key = "https://github.com/lodyai/lody/pull/4492";
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", &linked_room], &json!(true)),
+            (&["e", &unlinked_room], &json!(true)),
+            (
+                &["m", &linked_room, &format!("prLink:{key}")],
+                &json!({
+                    "v": 1,
+                    "u": pr_url,
+                    "r": "LodyAI/Lody",
+                    "n": 4492,
+                    "k": "l",
+                    "at": 1_900_000,
+                    "by": mid.0,
+                }),
+            ),
+            (
+                &["m", &unlinked_room, &format!("prLink:{key}")],
+                &json!({
+                    "v": 1,
+                    "u": pr_url,
+                    "r": "LodyAI/Lody",
+                    "n": 4492,
+                    "k": "u",
+                    "at": 1_900_000,
+                    "by": mid.0,
+                }),
+            ),
+        ],
+    )
+    .unwrap();
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(ScriptSandbox),
+            pr_poller_store: Arc::clone(&poller_store) as Arc<dyn PrPollerStorePort>,
+            github_poller: Arc::new(HttpGithubPollerClient::new(format!("http://{addr}"))),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(LoroLaunchArtifacts),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(2_000_000)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+
+    let collected = collect_workspace_pr_poll_targets(&runtime, &ws).await;
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].session_id, sid_linked);
+
+    let pass = poll_github_targets(&runtime, &collected, 2_000_000)
+        .await
+        .unwrap();
+    assert_eq!(pass.polled, 1);
+
+    // Reconciled Flock Meta should contain promoted `pullRequests` and `prLifecycle:machine:*`,
+    // and checkpoint should record `headSha`.
+    let raw_meta = hub
+        .read_session_meta_fields_map(&ws, &sid_linked.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_meta["pullRequests"][0]["url"], collected[0].pr_url);
+    assert_eq!(raw_meta["pullRequests"][0]["status"], "open");
+    let lifecycle_key = format!("prLifecycle:machine:{key}");
+    assert_eq!(raw_meta[&lifecycle_key]["s"], "open");
+    assert!(raw_meta[&lifecycle_key]["u"].as_i64().unwrap_or(0) > 0);
+    let pr_cp_id = pull_request_checkpoint_id(&sid_linked.0, &collected[0].pr_url);
+    let pr_cp_1 = auto_store
+        .read_source_checkpoint(
+            &AutomationWorkspaceScope {
+                machine_id: mid.clone(),
+                workspace_id: ws.clone(),
+            },
+            &pr_cp_id,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr_cp_1["data"]["headSha"], "sha_pr4492_a");
+
+    // Non-transient Actions 404 keeps repo PR polling healthy while isolating cooldown under `actions:*`.
+    let success_key = format!("{}:{}:{}", ws.0, sid_linked.0, collected[0].pr_url);
+    assert_eq!(
+        poller_store.read_target_last_success(&success_key).unwrap(),
+        Some(2_000_000),
+        "404 Actions denial must allow PR lane cadence to advance"
+    );
+    let actions_cd_key = format!("actions:{}:{}:lodyai/lody", ws.0, uid.0);
+    let repo_cd_key = format!("{}:{}:lodyai/lody", ws.0, uid.0);
+    assert!(
+        poller_store
+            .read_repo_cooldown(&actions_cd_key)
+            .unwrap()
+            .is_some(),
+        "404 on actions/runs must cool only actions lane"
+    );
+    assert_eq!(
+        poller_store.read_repo_cooldown(&repo_cd_key).unwrap(),
+        None,
+        "404 on actions/runs must not block PR polling"
+    );
+
+    // Transition PR to merged at 2_060_000 while Actions is still cooled: PR endpoint still polled & reconciled, Actions skipped.
+    {
+        let mut g = fixture.lock().unwrap();
+        g.requests.clear();
+        g.pr_body = json!({
+            "number": 4492,
+            "state": "closed",
+            "merged": true,
+            "draft": false,
+            "title": "PR link merged while actions cooled",
+            "html_url": "https://github.com/LodyAI/Lody/pull/4492",
+            "updated_at": "2026-12-15T13:25:00Z",
+            "head": {
+                "sha": "sha_pr4492_b",
+                "ref": "fix/cli-rs-automation-recovery",
+                "repo": { "full_name": "LodyAI/Lody" }
+            }
+        });
+    }
+    poll_github_targets(&runtime, &collected, 2_060_000)
+        .await
+        .unwrap();
+    let reqs = fixture.lock().unwrap().requests.clone();
+    assert!(reqs.iter().any(|r| r.contains("/pulls/4492")));
+    assert!(
+        !reqs.iter().any(|r| r.contains("/actions/runs")),
+        "cooled actions lane must skip workflowRuns request, got {reqs:?}"
+    );
+    let raw_meta_2 = hub
+        .read_session_meta_fields_map(&ws, &sid_linked.0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_meta_2["pullRequests"][0]["status"], "merged");
+    assert_eq!(raw_meta_2[&lifecycle_key]["s"], "merged");
+    let pr_cp_2 = auto_store
+        .read_source_checkpoint(
+            &AutomationWorkspaceScope {
+                machine_id: mid.clone(),
+                workspace_id: ws.clone(),
+            },
+            &pr_cp_id,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr_cp_2["data"]["headSha"], "sha_pr4492_b");
+
+    // Transient 500 on workflowRuns must NOT stamp target_last_success and must cool repo lane.
+    poller_store.clear_repo_cooldown(&actions_cd_key).unwrap();
+    {
+        let mut g = fixture.lock().unwrap();
+        g.wf_status = 500;
+        g.wf_body = json!({"message": "Internal Server Error"});
+        g.pr_body = json!({
+            "number": 4492,
+            "state": "open",
+            "merged": false,
+            "draft": false,
+            "title": "PR open with transient 500 workflow",
+            "html_url": "https://github.com/LodyAI/Lody/pull/4492",
+            "updated_at": "2026-12-15T13:30:00Z",
+            "head": {
+                "sha": "sha_pr4492_c",
+                "ref": "fix/cli-rs-automation-recovery",
+                "repo": { "full_name": "LodyAI/Lody" }
+            }
+        });
+    }
+    let transient_pass = poll_github_targets(&runtime, &collected, 2_120_000)
+        .await
+        .unwrap();
+    assert_eq!(transient_pass.failed, 1);
+    assert_eq!(
+        poller_store.read_target_last_success(&success_key).unwrap(),
+        Some(2_060_000),
+        "transient workflowRuns error must not stamp 2_120_000 as target_last_success"
+    );
+    assert!(
+        poller_store
+            .read_repo_cooldown(&repo_cd_key)
+            .unwrap()
+            .is_some()
+    );
+
+    if shutdown_tx.send(()).is_err() {
+        lody_telemetry::tracing::debug!("offline server already stopped");
+    }
+    if let Err(err) = srv_handle.await {
+        lody_telemetry::tracing::debug!(error = %err, "offline server join ended");
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_cas_guards_submitting_reverification_and_single_receipt_execution() {
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_recovery_cas".to_string());
+    let ws = WorkspaceId("ws_recovery_cas".to_string());
+    let sid_loro = SessionId("00000000-0000-4000-8000-000000000971".to_string());
+    let sid_ev = SessionId("00000000-0000-4000-8000-000000000972".to_string());
+    let sid_arch = SessionId("00000000-0000-4000-8000-000000000973".to_string());
+    let uid = UserId("u_recovery_cas".to_string());
+
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let auto_store = Arc::new(ParityAutomationStore::with_logs_dir(
+        temp.path().to_path_buf(),
+    ));
+
+    for (sid, deleted) in [(&sid_loro, false), (&sid_ev, false), (&sid_arch, true)] {
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                root_session_id: sid.clone(),
+                owner_user_id: uid.clone(),
+                owner_machine_id: mid.clone(),
+                deleted,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: if deleted {
+                    SessionRunStatus::Archived
+                } else {
+                    SessionRunStatus::Idle
+                },
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: temp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(ScriptSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(LoroLaunchArtifacts),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(50_000)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+
+    // A) Crash during Submitting after turn already reached Loro history (`in_doc_history == true`) ->
+    // reconciles to `Running` without creating a duplicate turn or re-queuing into `mq`.
+    let tid_hist = TurnId("t_crash_in_history".to_string());
+    append_loro_pending_user_turn(&hub, &ws, &sid_loro, &uid, &tid_hist.0, "already in doc");
+    let wait_hist = auto_store
+        .register_wait(
+            &scope,
+            &sid_loro,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "OK".to_string(),
+                key: Some("crash-hist".to_string()),
+                reason: Some("crash hist".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            50_000,
+        )
+        .unwrap();
+    auto_store
+        .claim_wait(&scope, &wait_hist.id, 50_000)
+        .unwrap();
+    let rcpt_hist = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait_hist.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: 50_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "resume crash hist".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    auto_store
+        .update_receipt(
+            &scope,
+            &rcpt_hist.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Submitting,
+                reason: None,
+                turn_id: Some(tid_hist.clone()),
+                attempts: 1,
+                retry_at: Some(50_000),
+                now_ms: 50_000,
+            },
+        )
+        .unwrap();
+
+    // B) Unsubmitted `Submitting` receipt whose CI evidence has moved to a merged/newer PR head_sha ->
+    // re-verifies evidence and supersedes cleanly without re-dispatching.
+    let pr_url = "https://github.com/LodyAI/Lody/pull/4492";
+    let pr_cp_id = pull_request_checkpoint_id(&sid_ev.0, pr_url);
+    auto_store
+        .write_source_checkpoint(
+            &scope,
+            &pr_cp_id,
+            &json!({
+                "v": 1,
+                "revision": "rev_merged_new",
+                "updatedAt": 50_000,
+                "data": {
+                    "prUrl": pr_url,
+                    "repository": "LodyAI/Lody",
+                    "number": 4492,
+                    "status": "merged",
+                    "state": "closed",
+                    "merged": true,
+                    "headSha": "sha_new",
+                    "headRepository": "LodyAI/Lody"
+                }
+            }),
+        )
+        .unwrap();
+    let wf_cp_id = workflow_checkpoint_id(&sid_ev.0, "LodyAI/Lody", "sha_old");
+    auto_store
+        .write_source_checkpoint(
+            &scope,
+            &wf_cp_id,
+            &json!({
+                "v": 1,
+                "revision": "wf_rev_1",
+                "updatedAt": 50_000,
+                "data": {
+                    "observedAt": 50_000,
+                    "pullRequests": [{
+                        "prUrl": pr_url,
+                        "repository": "LodyAI/Lody",
+                        "headSha": "sha_old",
+                        "observedAt": 50_000,
+                        "status": "observed"
+                    }]
+                }
+            }),
+        )
+        .unwrap();
+    let wait_ev = auto_store
+        .register_wait(
+            &scope,
+            &sid_ev,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "WORKFLOW_CI".to_string(),
+                key: Some("ev-submitting".to_string()),
+                reason: Some("ci stale check".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            50_000,
+        )
+        .unwrap();
+    auto_store.claim_wait(&scope, &wait_ev.id, 50_000).unwrap();
+    let ev_entry = lody_ports::AutomationEvidenceEntry {
+        source_id: wf_cp_id.clone(),
+        revision: "wf_rev_1".to_string(),
+        session_id: sid_ev.0.clone(),
+        pr_url: pr_url.to_string(),
+        repository: "LodyAI/Lody".to_string(),
+        head_sha: "sha_old".to_string(),
+    };
+    let rcpt_ev = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait_ev.id.clone(),
+                reads: vec!["github.workflowRuns".to_string()],
+                evidence: vec![ev_entry],
+                now_ms: 50_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "old ci green".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    auto_store
+        .update_receipt(
+            &scope,
+            &rcpt_ev.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Submitting,
+                reason: None,
+                turn_id: Some(TurnId("t_ev_unsubmitted".to_string())),
+                attempts: 1,
+                retry_at: Some(50_000),
+                now_ms: 50_000,
+            },
+        )
+        .unwrap();
+
+    // C) Queued receipt for archived/deleted target reconciles to Failed(target_archived).
+    let wait_arch = auto_store
+        .register_wait(
+            &scope,
+            &sid_arch,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "OK".to_string(),
+                key: Some("arch-queued".to_string()),
+                reason: Some("arch".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            50_000,
+        )
+        .unwrap();
+    auto_store
+        .claim_wait(&scope, &wait_arch.id, 50_000)
+        .unwrap();
+    let rcpt_arch = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait_arch.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: 50_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "archived target".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    auto_store
+        .update_receipt(
+            &scope,
+            &rcpt_arch.id,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Queued,
+                reason: None,
+                turn_id: Some(TurnId("t_arch_queued".to_string())),
+                attempts: 1,
+                retry_at: Some(50_000),
+                now_ms: 50_000,
+            },
+        )
+        .unwrap();
+
+    // D) Cancelled receipt cannot be resurrected by dispatch even if actionable sweep runs concurrently.
+    let wait_can = auto_store
+        .register_wait(
+            &scope,
+            &sid_ev,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "OK".to_string(),
+                key: Some("cas-cancel".to_string()),
+                reason: Some("cas cancel".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            50_000,
+        )
+        .unwrap();
+    auto_store.claim_wait(&scope, &wait_can.id, 50_000).unwrap();
+    let rcpt_can = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait_can.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: 50_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "cancel race".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        auto_store
+            .update_receipt_if_state(
+                &scope,
+                &rcpt_can.id,
+                AutomationReceiptState::Accepted,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Cancelled,
+                    reason: Some("user_cancel_requested".to_string()),
+                    turn_id: None,
+                    attempts: 0,
+                    retry_at: None,
+                    now_ms: 50_000,
+                },
+            )
+            .unwrap()
+    );
+
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(50_000),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Verify all 4 recovery guarantees:
+    let hist_after = auto_store
+        .get_receipt(&scope, &rcpt_hist.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(hist_after.state, AutomationReceiptState::Running);
+    let probe_hist = engine
+        .probe_session_doc_automation_turn(
+            &ws,
+            &sid_loro,
+            &rcpt_hist.id,
+            &TurnId("t_crash_in_history".to_string()),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(probe_hist.in_doc_history);
+    assert!(!probe_hist.in_message_queue);
+
+    let ev_after = auto_store
+        .get_receipt(&scope, &rcpt_ev.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_after.state, AutomationReceiptState::Superseded);
+    assert_eq!(ev_after.reason.as_deref(), Some("workflow_superseded"));
+
+    let arch_after = auto_store
+        .get_receipt(&scope, &rcpt_arch.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(arch_after.state, AutomationReceiptState::Failed);
+    assert_eq!(arch_after.reason.as_deref(), Some("target_archived"));
+
+    let can_after = auto_store
+        .get_receipt(&scope, &rcpt_can.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(can_after.state, AutomationReceiptState::Cancelled);
 
     runtime.shutdown().await;
 }
