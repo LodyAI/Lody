@@ -1,7 +1,7 @@
 /**
  * Run with node --test apps/cli-rs/parity-e2e/mcp-contract-parity.test.mts
- * after CLI dependency and ACP adapter preparation. To review a bundle refresh,
- * run the file directly with --print-bundle and diff stdout against mcp_skills.rs.
+ * after CLI dependency and ACP adapter preparation. Review --print-bundle against
+ * mcp_skills.rs and --print-tools against mcp_http.rs.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -17,296 +17,13 @@ type Obj = Record<string, any>;
 type Tool = { name: string; inputSchema: Obj };
 type Rpc = { jsonrpc: '2.0'; id: number; method: string; params: Obj };
 type Case = { request: Rpc; expected: Obj };
+process.env.LODY_PLATFORM = 'local';
 const manifest = 'apps/cli-rs/Cargo.toml';
 const cargoEnv = { ...process.env, CARGO_INCREMENTAL: '0' };
 
-const KNOWN_TOOL_GAPS = [
-  'lody_feedback',
-  'lody_simulator_preview',
-  'lody_today',
-  'lody_today_edit',
-  'lody_upload',
-];
-
-/** Each schema entry pins [TS, Rust], including the values of existing differences. */
-const KNOWN_PARAM_GAPS = {
-  schema: {
-    lody_help: {
-      $descriptions: [
-        '{"action":"One action of an action tool.","command":"Command name; omit for the command index."}',
-        '{}',
-      ],
-      action: ['{"maxLength":100,"minLength":1,"type":"string"}', 'absent'],
-      command: ['{"maxLength":100,"minLength":1,"type":"string"}', '{"type":"string"}'],
-      detail: ['{"enum":["full"],"type":"string"}', 'absent'],
-      section: ['{"enum":["batch","legacy"],"type":"string"}', 'absent'],
-    },
-    lody_session_create: {
-      $descriptions: ['sha256:ae68d1c4138e489157709583', '{}'],
-      adapterId: ['absent', '{"type":"string"}'],
-      agentConfigId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      agentRoleId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      agentRoleMachineId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      attachments: [
-        '{"items":{"minLength":1,"type":"string"},"maxItems":8,"type":"array"}',
-        '{"type":"array"}',
-      ],
-      configOptionValues: [
-        '{"additionalProperties":{},"propertyNames":{"minLength":1,"type":"string"},"type":"object"}',
-        '{"type":"object"}',
-      ],
-      deadlineSeconds: ['{"maximum":604800,"minimum":60,"type":"integer"}', '{"type":"number"}'],
-      deliveryMode: ['absent', '{"type":"string"}'],
-      fastMode: ['{"type":"boolean"}', 'absent'],
-      items: ['{"items":{"type":"object"},"maxItems":20,"type":"array"}', '{"type":"array"}'],
-      machineId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      mcpServerIds: [
-        '{"items":{"maxLength":256,"minLength":1,"type":"string"},"maxItems":1000,"type":"array"}',
-        '{"items":{"type":"string"},"type":"array"}',
-      ],
-      modeId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      modelId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      operationId: [
-        '{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9._-]+$","type":"string"}',
-        '{"minLength":1,"type":"string"}',
-      ],
-      parentConversationId: ['{"minLength":1,"type":"string"}', '{"type":["string","null"]}'],
-      planMode: ['{"type":"boolean"}', 'absent'],
-      prompt: ['{"type":"string"}', '{"minLength":1,"type":"string"}'],
-      reasoningEffort: ['{"minLength":1,"type":"string"}', 'absent'],
-      sessionId: ['absent', '{"type":"string"}'],
-      speedTier: ['{"enum":["normal","fast","ultrafast"],"type":"string"}', 'absent'],
-      title: ['{"maxLength":200,"minLength":1,"type":"string"}', '{"type":"string"}'],
-      wait: ['absent', '{"type":"boolean"}'],
-      workContext: ['sha256:f3bee2fbff37df33ac959ed7', '{"type":"object"}'],
-    },
-    lody_session_chat: {
-      $descriptions: ['sha256:bb79f5fa23855091d2fc8d2e', '{}'],
-      $root: [
-        '{"additionalProperties":false,"type":"object"}',
-        '{"additionalProperties":false,"required":["sessionId","prompt"],"type":"object"}',
-      ],
-      attachments: [
-        '{"items":{"minLength":1,"type":"string"},"maxItems":8,"type":"array"}',
-        '{"type":"array"}',
-      ],
-      configOptionValues: ['absent', '{"type":"object"}'],
-      deadlineSeconds: ['{"maximum":604800,"minimum":60,"type":"integer"}', '{"type":"number"}'],
-      defaults: ['sha256:ae446baa367959029e344899', '{"type":"object"}'],
-      deliveryMode: [
-        '{"enum":["queue","steer"],"type":"string"}',
-        '{"enum":["queue","steer","interrupt"],"type":"string"}',
-      ],
-      items: ['sha256:344b5997f2e6b3b6523919e5', '{"type":"array"}'],
-      mcpServerIds: [
-        '{"items":{"maxLength":256,"minLength":1,"type":"string"},"maxItems":1000,"type":"array"}',
-        '{"items":{"type":"string"},"type":"array"}',
-      ],
-      modeId: ['absent', '{"type":"string"}'],
-      modelId: ['absent', '{"type":"string"}'],
-      operationId: [
-        '{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9._-]+$","type":"string"}',
-        '{"minLength":1,"type":"string"}',
-      ],
-      prompt: ['{"type":"string"}', '{"minLength":1,"type":"string"}'],
-      quotes: ['sha256:b0393df9a5ee1b6f98ebe960', '{"type":"array"}'],
-      steerActiveTurn: ['absent', '{"type":"boolean"}'],
-      wait: ['absent', '{"type":"boolean"}'],
-    },
-    lody_session_cancel: {
-      $descriptions: ['{"sessionId":"Target session id."}', '{}'],
-    },
-    lody_session_list: {
-      $descriptions: ['sha256:af40b82c6878aab93c8d4704', 'sha256:17832e66c4e4047ed891bcbb'],
-      agentConfigId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      agentRoleId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      archive: [
-        '{"default":"active","enum":["active","archived","any"],"type":"string"}',
-        '{"enum":["active","archived","any"],"type":"string"}',
-      ],
-      createdBy: ['{"const":"me","type":"string"}', '{"type":"string"}'],
-      cursor: ['{"type":["string","null"]}', '{"type":"string"}'],
-      executionContext: ['sha256:eb8bb9936c4193f2cc5b5d75', 'sha256:ee62721a4c6cec56ad8c5af3'],
-      executionState: [
-        '{"enum":["idle","busy"],"type":"string"}',
-        '{"enum":["busy","idle"],"type":"string"}',
-      ],
-      limit: [
-        '{"exclusiveMinimum":0,"maximum":100,"type":"integer"}',
-        '{"maximum":100,"minimum":1,"type":"integer"}',
-      ],
-      machineId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      openedBy: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      parent: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      parentConversation: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      pullRequest: ['sha256:5dd43d61de88b717123e6d36', 'sha256:8fe355bdcefab177250d390d'],
-      query: ['{"maxLength":200,"minLength":1,"type":"string"}', '{"type":"string"}'],
-      updatedAfter: ['{"format":"date-time","type":"string"}', '{"type":"string"}'],
-    },
-    lody_session_history: {
-      $descriptions: ['sha256:1198052ffbc5f7349c8e4075', 'sha256:8ecd9a1bc953073298236dc3'],
-      cursor: ['{"type":["string","null"]}', '{"type":"string"}'],
-      format: [
-        '{"enum":["json","compact"],"type":"string"}',
-        '{"enum":["compact","json"],"type":"string"}',
-      ],
-      limit: [
-        '{"exclusiveMinimum":0,"maximum":50,"type":"integer"}',
-        '{"maximum":50,"minimum":1,"type":"integer"}',
-      ],
-      maxChars: [
-        '{"exclusiveMinimum":0,"maximum":100000,"type":"integer"}',
-        '{"maximum":100000,"minimum":100,"type":"integer"}',
-      ],
-      maxTokens: [
-        '{"exclusiveMinimum":0,"maximum":32000,"type":"integer"}',
-        '{"maximum":32000,"minimum":500,"type":"integer"}',
-      ],
-      offset: [
-        '{"maximum":9007199254740991,"minimum":0,"type":"integer"}',
-        '{"minimum":0,"type":"integer"}',
-      ],
-      role: [
-        '{"enum":["user","assistant"],"type":"string"}',
-        '{"enum":["user","assistant","all"],"type":"string"}',
-      ],
-      sessionId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      since: ['{"format":"date-time","type":"string"}', '{"type":"string"}'],
-      turnId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-    },
-    lody_session_status_many: {
-      sessionIds: [
-        '{"items":{"minLength":1,"type":"string"},"maxItems":1000,"type":"array"}',
-        '{"items":{"minLength":1,"type":"string"},"maxItems":50,"minItems":1,"type":"array"}',
-      ],
-    },
-    lody_catalog: {
-      $descriptions: ['sha256:fbb81e565203b07d1be4ff54', 'sha256:7303e673f298f9c2470c4316'],
-      arguments: [
-        '{"additionalProperties":{},"propertyNames":{"type":"string"},"type":"object"}',
-        '{"type":"object"}',
-      ],
-    },
-    lody_schedule: {
-      $descriptions: [
-        '{"action":"propose | propose_edit | pause","arguments":"Fields of the chosen action; lody_help({command, action}) lists them."}',
-        '{}',
-      ],
-      arguments: [
-        '{"additionalProperties":{},"propertyNames":{"type":"string"},"type":"object"}',
-        '{"type":"object"}',
-      ],
-    },
-    lody_automation: {
-      command: ['sha256:0c03385a8fa476f9b9694860', '{"type":"object"}'],
-    },
-    lody_operation: {
-      $descriptions: [
-        '{"action":"get{operationId} | batch | list","arguments":"Fields of the chosen action; lody_help({command, action}) lists them."}',
-        '{}',
-      ],
-      $root: [
-        '{"additionalProperties":false,"required":["action"],"type":"object"}',
-        '{"additionalProperties":false,"type":"object"}',
-      ],
-      action: [
-        '{"enum":["get","batch","list"],"type":"string"}',
-        '{"enum":["get","list"],"type":"string"}',
-      ],
-      arguments: [
-        '{"additionalProperties":{},"propertyNames":{"type":"string"},"type":"object"}',
-        '{"type":"object"}',
-      ],
-      cursor: ['absent', '{"type":"string"}'],
-      limit: ['absent', '{"maximum":100,"minimum":1,"type":"integer"}'],
-      operationId: ['absent', '{"type":"string"}'],
-      state: ['absent', '{"enum":["active","finished"],"type":"string"}'],
-    },
-    lody_operation_cancel: {
-      operationId: [
-        '{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9._-]+$","type":"string"}',
-        '{"minLength":1,"type":"string"}',
-      ],
-    },
-    lody_session_create_options: {
-      $descriptions: ['sha256:2007299c6b6338695c6abd87', '{}'],
-    },
-    lody_session_manage: {
-      $descriptions: ['sha256:39afcc257734987557453b3b', 'sha256:bc63089eb80f2d9d5768a3ee'],
-      action: [
-        '{"enum":["rename","archive","set_parent","settle","share","pr_link","pr_unlink","pr_list"],"type":"string"}',
-        '{"enum":["rename","archive","set_parent","settle","pr_link","pr_unlink","pr_list"],"type":"string"}',
-      ],
-      arguments: [
-        '{"additionalProperties":{},"propertyNames":{"type":"string"},"type":"object"}',
-        '{"type":"object"}',
-      ],
-    },
-    lody_agent_role: {
-      $descriptions: [
-        '{"action":"create | update","arguments":"Fields of the chosen action; lody_help({command, action}) lists them."}',
-        '{}',
-      ],
-      arguments: [
-        '{"additionalProperties":{},"propertyNames":{"type":"string"},"type":"object"}',
-        '{"type":"object"}',
-      ],
-    },
-    lody_mcp_configure: {
-      $descriptions: [
-        '{"description":"Optional human-readable purpose.","name":"Unique workspace display name. Existing names must be updated in trusted UI/CLI."}',
-        '{}',
-      ],
-      connection: ['sha256:20e4aa90115b980820a4738c', '{"type":"object"}'],
-    },
-    lody_session_queue: {
-      action: [
-        '{"enum":["list","withdraw","replace"],"type":"string"}',
-        '{"enum":["list","withdraw"],"type":"string"}',
-      ],
-      operationId: [
-        '{"maxLength":64,"minLength":1,"pattern":"^[A-Za-z0-9._-]+$","type":"string"}',
-        'absent',
-      ],
-      prompt: ['{"minLength":1,"type":"string"}', 'absent'],
-      userTurnId: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-    },
-    lody_report_preview_candidate: {
-      $descriptions: ['sha256:0702b1d8dfd3f032debede15', '{}'],
-      command: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      cwd: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      devServerType: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      path: ['{"minLength":1,"type":"string"}', '{"type":"string"}'],
-      pid: [
-        '{"exclusiveMinimum":0,"maximum":9007199254740991,"type":"integer"}',
-        '{"type":"integer"}',
-      ],
-      protocol: ['{"const":"http","default":"http","type":"string"}', '{"type":"string"}'],
-    },
-  },
-  unsupported: {
-    lody_session_create: ['attachments', 'defaults', 'items', 'sessionId', 'wait'],
-    lody_session_chat: ['attachments', 'defaults', 'items', 'quotes', 'wait'],
-  },
-  legacyTimeoutIgnored: ['lody_session_chat', 'lody_session_create'],
-};
-const KNOWN_PROTOCOL_GAPS = [
-  'initialize.capabilities',
-  'initialize.instructions',
-  'lody_help',
-  'lody_help.action',
-  'lody_help.action.full',
-  'lody_help.errors',
-  'lody_help.full',
-  'lody_help.index',
-  'lody_help.section.batch',
-  'lody_help.section.legacy',
-  'resources/list',
-  'resources/read',
-  'server/discover',
-  'skills/get',
-  'skills/list',
-];
+const KNOWN_TOOL_GAPS: string[] = [];
+const KNOWN_PARAM_GAPS = { schema: {}, unsupported: {}, legacyTimeoutIgnored: [] };
+const KNOWN_PROTOCOL_GAPS: string[] = [];
 
 function catalog(tools: Tool[]) {
   const result = new Map(tools.map((tool) => [tool.name, tool.inputSchema]));
@@ -333,6 +50,14 @@ function describe(value: any) {
     : 'sha256:' + createHash('sha256').update(text).digest('hex').slice(0, 24);
 }
 
+/** For integers only, > 0 and >= 1 accept precisely the same values. Some
+ * existing Rust MCP clients read minimum directly for transcript budgets. */
+function integerBound(shape: Obj): Obj {
+  if (shape.type !== 'integer' || shape.exclusiveMinimum !== 0 || 'minimum' in shape) return shape;
+  const { exclusiveMinimum, ...rest } = shape;
+  return { ...rest, minimum: exclusiveMinimum + 1 };
+}
+
 function schemaGaps(ts: Map<string, Obj>, rust: Map<string, Obj>) {
   const gaps: Obj = {};
   for (const [name, schema] of rust) {
@@ -342,7 +67,10 @@ function schemaGaps(ts: Map<string, Obj>, rust: Map<string, Obj>) {
       const fields: Obj = {};
       const notes: Obj = {};
       for (const [key, { description, ...shape }] of Object.entries<Obj>(properties)) {
-        fields[key] = shape;
+        fields[key] =
+          name === 'lody_session_history' && ['maxChars', 'maxTokens'].includes(key)
+            ? integerBound(shape)
+            : shape;
         if (description !== undefined) notes[key] = description;
       }
       return { ...fields, $root: root, $descriptions: notes };
@@ -426,13 +154,15 @@ async function runtimeGaps(d: DaemonHandle, rust: Map<string, Obj>, schemas: Obj
       else assert.equal(error.code, 'INVALID_INPUT', name + '.' + key);
     }
     unsupported[name]?.sort();
-    if (
-      executing.timeoutSeconds &&
-      !properties.timeoutSeconds &&
-      isDeepStrictEqual(await call({ timeoutSeconds: 'invalid' }), control) &&
-      isDeepStrictEqual(await call({ timeoutSeconds: 60 }), control)
-    )
-      legacyTimeoutIgnored.push(name);
+    if (executing.timeoutSeconds && !properties.timeoutSeconds) {
+      const bad = await call({ timeoutSeconds: 'invalid' });
+      if (isDeepStrictEqual(bad, control)) legacyTimeoutIgnored.push(name);
+      else {
+        assert.equal(bad.code, 'INVALID_INPUT');
+        assert.match(bad.message, /timeoutSeconds/);
+      }
+      assert.deepEqual(await call({ timeoutSeconds: 60 }), control);
+    }
   }
   return { unsupported, legacyTimeoutIgnored };
 }
@@ -582,7 +312,19 @@ async function readOracle() {
         };
         printBundle(cases, await simulator(['ios', 'android']), await simulator(['android']));
       }
-      return { tools, schemas: registeredCommandSchemas(server), cases };
+      const protocolCases = cases.slice();
+      const share = {
+        name: 'lody_session_manage',
+        arguments: { action: 'share', arguments: { requestId: 'local-probe', purpose: 'Test' } },
+      };
+      const unavailable = await ask('tools/call', share, true);
+      return {
+        tools,
+        schemas: registeredCommandSchemas(server),
+        cases: protocolCases,
+        share,
+        unavailable,
+      };
     } finally {
       await Promise.all([handler.close(), server.close()]);
     }
@@ -591,58 +333,20 @@ async function readOracle() {
   }
 }
 
-/** Only allow the exact old responses until the daemon exposes the new handler. */
-async function protocolGaps(d: DaemonHandle, tools: Tool[], cases: Case[]) {
+async function protocolGaps(d: DaemonHandle, cases: Case[]) {
   const gaps = new Set<string>();
   for (const { request, expected } of cases) {
-    const { method, params } = request;
     const actual = await rustRpc(d, request);
-    if (method === 'initialize') {
+    if (request.method === 'initialize') {
       for (const field of ['instructions', 'capabilities']) {
-        if (!isDeepStrictEqual(actual.result[field], expected.result[field])) {
-          assert.deepEqual(
-            actual.result[field],
-            field === 'instructions' ? undefined : { tools: { listChanged: false } }
-          );
+        if (!isDeepStrictEqual(actual.result[field], expected.result[field]))
           gaps.add('initialize.' + field);
-        }
       }
       continue;
     }
-    if (method !== 'tools/call') {
-      if (actual.error?.code === -32601) {
-        assert.equal(actual.error.message, 'Method not found: ' + method);
-        gaps.add(method);
-      } else assert.deepEqual(actual, expected);
-      continue;
-    }
-    const result = actual.result;
-    if (!result.isError) result.content[0].text = JSON.parse(result.content[0].text);
-    if (isDeepStrictEqual(actual, expected)) continue;
-    const { command, action, detail, section } = params.arguments;
-    const tool = tools.find((t) => t.name === command);
-    const old =
-      command === undefined
-        ? { command: 'index', tools }
-        : tool
-          ? { command, tool }
-          : { ok: false, code: 'NOT_FOUND', error: "unknown Lody MCP command '" + command + "'" };
-    const error = command !== undefined && !tool;
-    if (error) result.content[0].text = JSON.parse(result.content[0].text);
-    assert.deepEqual(
-      result,
-      { content: [{ type: 'text', text: old }], isError: error },
-      JSON.stringify(params.arguments)
-    );
-    if (expected.result.isError) {
-      gaps.add('lody_help.errors');
-      continue;
-    }
-    const key =
-      'lody_help' +
-      (!command ? '.index' : action ? '.action' : section ? '.section.' + section : '') +
-      (detail ? '.full' : '');
-    gaps.add(key);
+    if (request.method === 'tools/call' && !actual.result.isError)
+      actual.result.content[0].text = JSON.parse(actual.result.content[0].text);
+    assert.deepEqual(actual, expected, JSON.stringify(request));
   }
   return [...gaps].sort();
 }
@@ -685,7 +389,47 @@ function printBundle(cases: Case[], mac: Obj, android: Obj) {
   emit('ANDROID_HELP', JSON.stringify(android, null, 2));
 }
 
-if (process.argv.includes('--print-bundle')) await readOracle();
+if (process.argv.includes('--print-tools')) {
+  const separate = new Set([
+    'lody_today',
+    'lody_today_edit',
+    'lody_feedback',
+    'lody_upload',
+    'lody_simulator_preview',
+  ]);
+  for (const tool of (await readOracle()).tools) {
+    if (separate.has(tool.name)) continue;
+    const { properties, ...schema } = tool.inputSchema;
+    const { inputSchema: _, ...metadata } = tool;
+    if (tool.name === 'lody_session_history') {
+      for (const field of ['maxChars', 'maxTokens'])
+        properties[field] = integerBound(properties[field]);
+    }
+    if (
+      ['lody_session_list', 'lody_session_history', 'lody_session_status_many'].includes(tool.name)
+    )
+      Object.assign(metadata, { annotations: { readOnlyHint: true } });
+    const lines = (obj: Obj, indent: number) =>
+      Object.entries(obj)
+        .map(
+          ([k, v]) =>
+            ' '.repeat(indent) +
+            JSON.stringify(k) +
+            ': ' +
+            JSON.stringify(v).replaceAll('9007199254740991', '9007199254740991_i64')
+        )
+        .join(',\n');
+    console.log(
+      '        {\n' +
+        lines(metadata, 12) +
+        ',\n            "inputSchema": {\n' +
+        lines(schema, 16) +
+        ',\n                "properties": {\n' +
+        lines(properties, 20) +
+        '\n                }\n            }\n        },'
+    );
+  }
+} else if (process.argv.includes('--print-bundle')) await readOracle();
 else
   test('MCP contracts follow the executing TS registrations', async (t) => {
     const oracle = await readOracle();
@@ -758,8 +502,16 @@ else
         const runtime = await runtimeGaps(daemon, rust, oracle.schemas);
         assert.deepEqual({ ...runtime, schema: schemaGaps(ts, rust) }, KNOWN_PARAM_GAPS);
       });
+      await t.test('local share fails closed like TS', async () => {
+        const actual = await rustRpc(daemon, rpc('tools/call', oracle.share));
+        assert.equal(actual.result.isError, true);
+        assert.deepEqual(
+          JSON.parse(actual.result.content[0].text),
+          JSON.parse(oracle.unavailable.content[0].text)
+        );
+      });
       await t.test('daemon protocol and help', async () => {
-        assert.deepEqual(await protocolGaps(daemon, tools, oracle.cases), KNOWN_PROTOCOL_GAPS);
+        assert.deepEqual(await protocolGaps(daemon, oracle.cases), KNOWN_PROTOCOL_GAPS);
       });
     } finally {
       await daemon.stop();

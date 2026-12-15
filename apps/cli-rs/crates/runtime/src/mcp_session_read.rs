@@ -810,7 +810,7 @@ impl DaemonRuntime {
         )
     }
 
-    fn authorize_session_history_read(
+    pub(super) fn authorize_session_history_read(
         &self,
         workspace_id: &WorkspaceId,
         requester_user_id: &UserId,
@@ -859,13 +859,6 @@ impl DaemonRuntime {
     ) -> Result<(), McpStructuredError> {
         let same_machine =
             target.machine_id.is_empty() || target.machine_id == self.deps.machine_id.0;
-        if !same_machine {
-            return Err(McpStructuredError::new(
-                "FORBIDDEN",
-                "Session belongs to another machine and cannot be cancelled from this host.",
-                false,
-            ));
-        }
         let parent = target
             .parent_session_id
             .as_deref()
@@ -877,7 +870,7 @@ impl DaemonRuntime {
         };
         let same_owner = root.owner_user_id == requester_user_id.0
             && (!target.has_explicit_owner || target.owner_user_id == requester_user_id.0);
-        if same_owner {
+        if same_machine && same_owner {
             return Ok(());
         }
         if let Some(backend) = &self.deps.backend {
@@ -899,7 +892,11 @@ impl DaemonRuntime {
                     .verify_machine_access(&lody_ports::MachineAccessCheck {
                         workspace_id: workspace_id.clone(),
                         requester_user_id: requester_user_id.clone(),
-                        machine_id: Some(self.deps.machine_id.clone()),
+                        machine_id: Some(if same_machine {
+                            self.deps.machine_id.clone()
+                        } else {
+                            lody_ports::MachineId(target.machine_id.clone())
+                        }),
                         local_project_id,
                     }),
                 Ok(lody_ports::MachineAccessDecision::Allowed)
@@ -1015,6 +1012,58 @@ impl DaemonRuntime {
                 },
             ));
         };
+        let remote =
+            !target_meta.machine_id.is_empty() && target_meta.machine_id != self.deps.machine_id.0;
+        if remote
+            && (!crate::remote_sync_runner::is_cloud_workspace_id(&workspace_id)
+                || !matches!(
+                    crate::invocation_context::effective_workspace_security_mode(
+                        self,
+                        &workspace_id
+                    ),
+                    lody_ports::WorkspaceSecurityMode::Plaintext
+                )
+                || !matches!(
+                    self.resolve_workspace_mode(&workspace_id),
+                    Ok(lody_ports::WorkspaceSecurityMode::Plaintext)
+                ))
+        {
+            return Ok(AppResponse::McpSessionCancel(
+                McpSessionCancelOutcome::Error {
+                    error: McpStructuredError::new(
+                        "UNSUPPORTED",
+                        "Remote session cancel requires a verified plaintext workspace mode",
+                        false,
+                    ),
+                },
+            ));
+        }
+        let requester_user_id =
+            if remote && matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+                match crate::invocation_context::resolve_active_invocation_context(
+                    self,
+                    caller,
+                    &workspace_id,
+                    &caller_sid,
+                )? {
+                    Some(ctx) if !ctx.requester_user_id.trim().is_empty() => {
+                        UserId(ctx.requester_user_id)
+                    }
+                    _ => {
+                        return Ok(AppResponse::McpSessionCancel(
+                            McpSessionCancelOutcome::Error {
+                                error: McpStructuredError::new(
+                                    "SESSION_NOT_ACTIVE",
+                                    "Remote cancellation requires an active turn",
+                                    false,
+                                ),
+                            },
+                        ));
+                    }
+                }
+            } else {
+                requester_user_id
+            };
         if let Err(err) =
             self.authorize_session_cancel(&workspace_id, &requester_user_id, target_meta, &all)
         {
@@ -1053,7 +1102,7 @@ impl DaemonRuntime {
         )
         .await;
 
-        let pre_active_turn_id = if turn_id.is_some() {
+        let pre_active_turn_id = if remote || turn_id.is_some() {
             let (live, active_tid, _, _) = self
                 .resolve_session_live_and_snapshot(&workspace_id, target_meta, true)
                 .await;
@@ -1062,8 +1111,54 @@ impl DaemonRuntime {
             None
         };
 
-        let outcome = self
-            .execute_cancel_session_core(
+        let applied = if remote {
+            if subagent_task_id.is_some() {
+                return Ok(AppResponse::McpSessionCancel(
+                    McpSessionCancelOutcome::Error {
+                        error: McpStructuredError::new(
+                            "UNSUPPORTED",
+                            "Remote subagent cancellation requires target-machine support",
+                            false,
+                        ),
+                    },
+                ));
+            }
+            let active = target_meta
+                .processing_user_msg_id
+                .as_ref()
+                .or(pre_active_turn_id.as_ref());
+            if let Some(active) = active.filter(|id| {
+                !id.trim().is_empty()
+                    && !id.trim().starts_with("cancel-request:")
+                    && turn_id
+                        .as_ref()
+                        .is_none_or(|expected| lody_kernel::turn_id_matches_target(id, &expected.0))
+            }) {
+                if self.push_sink_slot.read().is_none() {
+                    return Ok(AppResponse::McpSessionCancel(
+                        McpSessionCancelOutcome::Error {
+                            error: McpStructuredError::new(
+                                "UNAVAILABLE",
+                                "Remote session sync is unavailable",
+                                true,
+                            ),
+                        },
+                    ));
+                }
+                if let Err(error) = self
+                    .dispatch_remote_session_cancel_signal(&workspace_id, &target_sid, active)
+                    .await
+                {
+                    return Ok(AppResponse::McpSessionCancel(
+                        McpSessionCancelOutcome::Error { error },
+                    ));
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            self.execute_cancel_session_core(
                 &workspace_id,
                 &SessionId(target_sid.clone()),
                 turn_id.as_ref().map(|t| t.0.as_str()),
@@ -1071,9 +1166,11 @@ impl DaemonRuntime {
                 None,
                 false,
             )
-            .await?;
+            .await?
+            .applied
+        };
 
-        if outcome.applied {
+        if applied {
             return Ok(AppResponse::McpSessionCancel(
                 McpSessionCancelOutcome::Json {
                     payload: json!({

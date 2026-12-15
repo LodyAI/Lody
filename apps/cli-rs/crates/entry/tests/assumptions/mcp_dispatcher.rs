@@ -22,17 +22,25 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
                     self.previews.lock().unwrap().push(candidate.clone());
                     Ok(AppResponse::PreviewCandidateReported(candidate))
                 }
-                AppCommand::WithdrawQueuedInput {
-                    session_id,
-                    turn_id,
-                    ..
-                } => {
-                    self.withdrawn.lock().unwrap().push(turn_id.clone());
-                    Ok(AppResponse::QueuedInputWithdrawn {
+                AppCommand::McpSessionManage { req } => {
+                    let lody_app::McpSessionManageAction::WithdrawInput {
                         session_id,
-                        turn_id,
-                        withdrawn: true,
-                    })
+                        user_turn_id,
+                    } = req.action
+                    else {
+                        panic!("expected queue withdrawal")
+                    };
+                    self.withdrawn
+                        .lock()
+                        .unwrap()
+                        .push(TurnId(user_turn_id.clone()));
+                    Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Json {
+                            payload: json!({
+                                "sessionId":session_id,"userTurnId":user_turn_id,"outcome":"withdrawn"
+                            }),
+                        },
+                    ))
                 }
                 _ => Err(PortError::new(PortErrorKind::Unavailable, "stub")),
             }
@@ -89,7 +97,7 @@ async fn mcp_dispatcher_supports_targeted_help_preview_candidate_queue_and_opera
         .unwrap();
     let help_text = help_resp["result"]["content"][0]["text"].as_str().unwrap();
     let help_payload: Value = serde_json::from_str(help_text).unwrap();
-    assert_eq!(help_payload["tool"]["name"], "lody_operation");
+    assert_eq!(help_payload["command"], "lody_operation");
 
     let preview_resp = dispatcher
         .dispatch_jsonrpc(
@@ -985,6 +993,8 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
                         McpSessionManageAction::SetParent { .. } => "set_parent",
                         McpSessionManageAction::SettleSingle { .. }
                         | McpSessionManageAction::SettleMany { .. } => "settle",
+                        McpSessionManageAction::Share { .. } => "share",
+                        McpSessionManageAction::WithdrawInput { .. } => "withdraw",
                         McpSessionManageAction::PrLink { .. } => "pr_link",
                         McpSessionManageAction::PrUnlink { .. } => "pr_unlink",
                         McpSessionManageAction::PrList => "pr_list",
@@ -1111,6 +1121,7 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
         "archive",
         "set_parent",
         "settle",
+        "share",
         "pr_link",
         "pr_unlink",
         "pr_list"
@@ -1118,20 +1129,6 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
     assert_eq!(
         manage_tool["inputSchema"]["properties"]["action"]["enum"],
         expected_manage_actions
-    );
-    assert!(
-        !manage_tool["description"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("share"),
-        "lody_session_manage description must not advertise share"
-    );
-    assert!(
-        !manage_tool["inputSchema"]["properties"]["action"]["description"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("share"),
-        "lody_session_manage action description must not advertise share"
     );
     let help_resp = dispatcher
         .dispatch_jsonrpc(
@@ -1145,19 +1142,15 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
         )
         .await
         .expect("lody_help lody_session_manage");
-    assert_eq!(help_resp["result"]["isError"], false);
+    assert_eq!(help_resp["result"]["resultType"], "complete");
     let help_env = parse_text_env(&help_resp);
-    assert_eq!(
-        help_env["tool"]["inputSchema"]["properties"]["action"]["enum"],
-        expected_manage_actions
-    );
-    assert!(
-        !help_env["tool"]["description"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("share"),
-        "lody_help description must not advertise share"
-    );
+    let actions: Vec<_> = help_env["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["action"])
+        .collect();
+    assert_eq!(json!(actions), expected_manage_actions);
     let mut readonly_names: Vec<&str> = tools
         .iter()
         .filter(|t| t["annotations"]["readOnlyHint"] == true)
@@ -1207,7 +1200,7 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
         ),
         (
             "lody_session_manage",
-            json!({ "action": "share", "arguments": { "requestId": "req_s1", "purpose": "review" } }),
+            json!({ "action": "share", "arguments": { "requestId": "req.s1", "purpose": "review" } }),
         ),
         (
             "lody_session_manage",
@@ -1237,8 +1230,8 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
             let msg = env["error"]["message"].as_str().unwrap_or_default();
             if let Some((_, supported)) = msg.split_once("actions:") {
                 assert!(
-                    !supported.contains("share"),
-                    "lody_session_manage help must not list share: {msg}"
+                    supported.contains("share"),
+                    "lody_session_manage help must list share: {msg}"
                 );
             }
         }
@@ -1250,6 +1243,11 @@ async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
 
     // 3. Valid calls dispatch cleanly to ApplicationService.
     let valid_cases = [
+        (
+            "lody_session_manage",
+            json!({ "action": "share", "arguments": { "requestId": "req_s1", "purpose": "review" } }),
+            "session_manage:share",
+        ),
         (
             "lody_operation_cancel",
             json!({ "operationId": "op_cancel_1" }),

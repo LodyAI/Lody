@@ -407,234 +407,60 @@ fn jsonrpc_http_error(
     }
 }
 
+/// Refresh static entries with mcp-contract-parity.test.mts --print-tools.
 fn builtin_mcp_tool_definitions() -> Value {
+    let mut upload = mcp_upload::upload_tool_definition();
+    let fields = &mut upload["inputSchema"]["properties"];
+    fields["kind"]["description"] = json!("images: shown inline. files: downloadable attachments.");
+    fields["paths"]["description"] =
+        json!("Absolute or session-workspace-relative paths; images max 8, files max 8.");
+    let mut today = mcp_today::today_tool_definition();
+    let mut edit = mcp_today::today_edit_tool_definition();
+    for (tool, actions) in [
+        (
+            &mut today,
+            "read{date?,member?,under?,depth?,limit?,timeZone?} | list | search{query?,todo?,date?,last?,from?,to?,member?,allMembers?,limit?,timeZone?}",
+        ),
+        (
+            &mut edit,
+            "add{text,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,date?,member?,expectText?,allowDropMentions?,timeZone?} | todo | move | rm",
+        ),
+    ] {
+        let fields = &mut tool["inputSchema"]["properties"];
+        fields["action"]["description"] = json!(actions);
+        fields["arguments"]["propertyNames"] = json!({"type":"string"});
+        fields["arguments"]["additionalProperties"] = json!({});
+    }
     json!([
         {
             "name": "lody_help",
-            "description": "Read documentation for a built-in Lody MCP command.",
-            "annotations": { "readOnlyHint": true },
+            "title": "Read Lody command help",
+            "description": "Command semantics on demand; detail:\"full\" adds the complete signature; section:\"batch\"/\"legacy\" read those parts.",
+            "annotations": {"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
             "inputSchema": {
                 "type": "object",
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "additionalProperties": false,
                 "properties": {
-                    "command": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 100,
-                        "description": "Command name; omit for the command index."
-                    },
-                    "action": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 100,
-                        "description": "One action of an action tool."
-                    },
-                    "detail": {
-                        "type": "string",
-                        "enum": ["full"]
-                    },
-                    "section": {
-                        "type": "string",
-                        "enum": ["batch", "legacy"]
-                    }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_create",
-            "description": "Create or resume a delegated session in the current workspace and return an Operation snapshot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "operationId": { "type": "string", "minLength": 1 },
-                    "prompt": { "type": "string", "minLength": 1 },
-                    "workContext": { "type": "object" },
-                    "agentConfigId": { "type": "string" },
-                    "agentRoleId": { "type": "string" },
-                    "agentRoleMachineId": { "type": "string" },
-                    "title": { "type": "string" },
-                    "machineId": { "type": "string" },
-                    "standalone": { "type": "boolean" },
-                    "parentConversationId": { "type": ["string", "null"] },
-                    "useCurrentSessionAsParent": { "type": "boolean" },
-                    "deliveryMode": { "type": "string" },
-                    "modeId": { "type": "string" },
-                    "modelId": { "type": "string" },
-                    "configOptionValues": { "type": "object" },
-                    "mcpServerIds": { "type": "array", "items": { "type": "string" } },
-                    "deadlineSeconds": { "type": "number" },
-                    "resume": { "type": "boolean" },
-                    "attachments": { "type": "array" },
-                    "items": { "type": "array" },
-                    "defaults": { "type": "object" },
-                    "wait": { "type": "boolean" },
-                    "adapterId": { "type": "string" },
-                    "sessionId": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_chat",
-            "description": "Send a follow-up turn to a local session (queue, steer, or interrupt) and return an Operation snapshot.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": "string", "minLength": 1 },
-                    "operationId": { "type": "string", "minLength": 1 },
-                    "prompt": { "type": "string", "minLength": 1 },
-                    "deliveryMode": { "type": "string", "enum": ["queue", "steer", "interrupt"] },
-                    "steerActiveTurn": { "type": "boolean" },
-                    "quotes": { "type": "array" },
-                    "modeId": { "type": "string" },
-                    "modelId": { "type": "string" },
-                    "configOptionValues": { "type": "object" },
-                    "mcpServerIds": { "type": "array", "items": { "type": "string" } },
-                    "deadlineSeconds": { "type": "number" },
-                    "attachments": { "type": "array" },
-                    "items": { "type": "array" },
-                    "defaults": { "type": "object" },
-                    "wait": { "type": "boolean" }
-                },
-                "required": ["sessionId", "prompt"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_cancel",
-            "description": "Request stopping the current turn of a session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": "string", "minLength": 1 }
-                },
-                "required": ["sessionId"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_list",
-            "description": "Search and filter workspace sessions for discovery. Excludes archived sessions by default.",
-            "annotations": { "readOnlyHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "query": { "type": "string", "description": "Filter by session title substring." },
-                    "machineId": { "type": "string", "description": "Filter by machine ID." },
-                    "agentConfigId": { "type": "string", "description": "Filter by agent provider/config ID." },
-                    "agentRoleId": { "type": "string", "description": "Filter by agent role ID." },
-                    "archive": { "type": "string", "enum": ["active", "archived", "any"], "description": "Archive visibility scope. Defaults to active." },
-                    "createdBy": { "type": "string", "description": "Filter by creator filter (\"me\")." },
-                    "openedBy": { "type": "string", "description": "Filter by opener ID." },
-                    "parentConversation": { "type": "string", "description": "Filter by parent session URI/ID." },
-                    "parent": { "type": "string", "description": "Alias for parentConversation." },
-                    "executionState": { "type": "string", "enum": ["busy", "idle"], "description": "Filter by live execution state." },
-                    "executionContext": {
-                        "type": "object",
-                        "oneOf": [
-                            { "type": "object", "properties": { "kind": { "const": "chat" } }, "required": ["kind"], "additionalProperties": false },
-                            { "type": "object", "properties": { "kind": { "const": "github" }, "repo": { "type": "string" } }, "required": ["kind", "repo"], "additionalProperties": false },
-                            { "type": "object", "properties": { "kind": { "const": "local" }, "projectId": { "type": "string" } }, "required": ["kind", "projectId"], "additionalProperties": false }
-                        ]
-                    },
-                    "pullRequest": {
-                        "type": "object",
-                        "properties": {
-                            "url": { "type": "string" },
-                            "number": { "type": "integer", "minimum": 1 },
-                            "exists": { "type": "boolean" },
-                            "state": { "type": "string", "enum": ["open", "closed", "merged"] },
-                            "draft": { "type": "boolean" }
-                        },
-                        "additionalProperties": false
-                    },
-                    "updatedAfter": { "type": "string", "description": "Filter to sessions updated on or after an ISO-8601 timestamp." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_history",
-            "description": "Read turns from a session's persisted history with token-bounded truncation.",
-            "annotations": { "readOnlyHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "sessionId": { "type": "string", "description": "Session ID, URI, title, or \"current\". Defaults to the current session." },
-                    "cursor": { "type": "string", "description": "Opaque pagination cursor from a previous lody_session_history response." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max turns per page (1-50). Defaults to 10." },
-                    "direction": { "type": "string", "enum": ["backward", "forward"], "description": "Pagination direction. Defaults to backward." },
-                    "role": { "type": "string", "enum": ["user", "assistant", "all"], "description": "Filter content to user prompts, assistant replies, or all (default)." },
-                    "since": { "type": "string", "description": "Filter to turns updated on or after this ISO timestamp." },
-                    "maxChars": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: exact characters to read." },
-                    "maxTokens": { "type": "integer", "minimum": 1, "maximum": 32000, "description": "Estimated token budget for the response (default 8000, max 32000) to avoid host tool-output truncation." },
-                    "format": { "type": "string", "enum": ["compact", "json"], "description": "Output format: json (default) or compact markdown text." },
-                    "turnId": { "type": "string", "description": "Inspect one specific turn in detail with offset paging." },
-                    "offset": { "type": "integer", "minimum": 0, "description": "Character offset within the turn when turnId is set." },
-                    "verbose": { "type": "boolean", "description": "Return complete author records." }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_status_many",
-            "description": "Batch read live status snapshots for one or more sessions.",
-            "annotations": { "readOnlyHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "sessionIds": {
-                        "type": "array",
-                        "items": { "type": "string", "minLength": 1 },
-                        "minItems": 1,
-                        "maxItems": 50
-                    }
-                },
-                "required": ["sessionIds"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_catalog",
-            "description": "Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.",
-            "annotations": { "readOnlyHint": true },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["machines", "projects", "mcp_servers", "agent_configs", "agent_roles", "schedules", "members"],
-                        "description": "machines{query, limit, cursor, onlineStatus, includeResources, verbose} | projects | mcp_servers | agent_configs | agent_roles | schedules | members"
-                    },
-                    "arguments": {
-                        "type": "object",
-                        "description": "Fields of the chosen action."
-                    }
-                },
-                "required": ["action"],
-                "additionalProperties": false
+                    "command": {"description":"Command name; omit for the command index.","type":"string","minLength":1,"maxLength":100},
+                    "action": {"description":"One action of an action tool.","type":"string","minLength":1,"maxLength":100},
+                    "detail": {"type":"string","enum":["full"]},
+                    "section": {"type":"string","enum":["batch","legacy"]}
+                }
             }
         },
         {
             "name": "lody_schedule",
-            "description": "Propose scheduled work or a change to an owned Schedule for user confirmation, or pause an owned Schedule.",
+            "title": "Change Lody Schedules",
+            "description": "Propose scheduled work or a change to an owned Schedule for user confirmation, or pause an owned Schedule. Read Schedules with lody_catalog.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["propose", "propose_edit", "pause"],
-                        "description": "propose | propose_edit | pause"
-                    },
-                    "arguments": {
-                        "type": "object",
-                        "description": "Fields of the chosen action; lody_help({command, action}) lists them."
-                    }
-                },
                 "required": ["action"],
-                "additionalProperties": false
+                "additionalProperties": false,
+                "properties": {
+                    "action": {"description":"propose | propose_edit | pause","type":"string","enum":["propose","propose_edit","pause"]},
+                    "arguments": {"description":"Fields of the chosen action; lody_help({command, action}) lists them.","type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}
+                }
             }
         },
         {
@@ -642,139 +468,288 @@ fn builtin_mcp_tool_definitions() -> Value {
             "description": "Run commands beyond the current turn, register background conditions, and manage Session settings.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "command": { "type": "object" }
-                },
                 "required": ["command"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_operation",
-            "description": "Inspect delegated asynchronous operations owned by this session: get one by operationId or list recent operations.",
-            "annotations": { "readOnlyHint": true },
-            "inputSchema": {
-                "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "action": { "type": "string", "enum": ["get", "list"] },
-                    "operationId": { "type": "string" },
-                    "state": { "type": "string", "enum": ["active", "finished"] },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
-                    "cursor": { "type": "string" },
-                    "arguments": { "type": "object" }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_operation_cancel",
-            "description": "Cancel one owned asynchronous request; stopping its target turns is best-effort.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "operationId": { "type": "string", "minLength": 1 }
-                },
-                "required": ["operationId"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_create_options",
-            "description": "Discover this Session/worktree mode and available machine, project and agent configuration choices.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "machineId": { "type": "string", "minLength": 1 },
-                    "repoQuery": { "type": "string", "minLength": 1 },
-                    "agentConfigQuery": { "type": "string", "minLength": 1 },
-                    "localProjectQuery": { "type": "string", "minLength": 1 }
-                },
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_manage",
-            "description": "Manage Sessions: rename, archive, settle, change logical parent, and link, unlink or list pull requests (PR) of this Session.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["rename", "archive", "set_parent", "settle", "pr_link", "pr_unlink", "pr_list"],
-                        "description": "archive{sessionId|sessionIds} | rename{sessionId?,title|items} | settle | set_parent | pr_link | pr_unlink | pr_list"
-                    },
-                    "arguments": {
-                        "type": "object",
-                        "description": "Fields of the chosen action."
-                    }
-                },
-                "required": ["action"],
-                "additionalProperties": false
+                    "command": {"oneOf":[{"type":"object","properties":{"program":{"type":"string","minLength":1,"maxLength":65536},"key":{"type":"string","minLength":1,"maxLength":128},"reason":{"type":"string","maxLength":2000},"intervalMs":{"default":30000,"type":"integer","minimum":1000,"maximum":86400000},"expiresAt":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991_i64},"type":{"type":"string","const":"register"},"sessionId":{"type":"string","minLength":1,"maxLength":512}},"required":["program","type"],"additionalProperties":false},{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":4096},"args":{"default":[],"maxItems":256,"type":"array","items":{"type":"string","maxLength":8192}},"cwd":{"type":"string","minLength":1,"maxLength":4096},"env":{"type":"object","propertyNames":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":8192}},"reason":{"type":"string","maxLength":2000},"type":{"type":"string","const":"run"},"sessionId":{"type":"string","minLength":1,"maxLength":512}},"required":["command","type"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"configure"},"sessionId":{"type":"string","minLength":1,"maxLength":512},"settings":{"type":"object","properties":{"recoverCapacity":{"type":"boolean"},"archiveAfterMerge":{"type":"boolean"},"compactWhenIdle":{"anyOf":[{"type":"boolean"},{"type":"object","properties":{"contextTokens":{"default":300000,"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991_i64},"cacheTtlMs":{"type":"integer","minimum":60000,"maximum":86400000},"leadTimeMs":{"default":60000,"type":"integer","minimum":1000,"maximum":9007199254740991_i64}},"required":["cacheTtlMs"],"additionalProperties":false}]},"autoDeliver":{"anyOf":[{"type":"boolean"},{"type":"object","properties":{"fixCi":{"default":true,"type":"boolean"},"resolveConflicts":{"default":true,"type":"boolean"},"merge":{"default":true,"type":"boolean"},"mergeMethod":{"type":"string","enum":["auto","squash","merge","rebase"]},"prUrls":{"maxItems":32,"type":"array","items":{"type":"string","format":"uri"}}},"additionalProperties":false}]}},"additionalProperties":false}},"required":["type","settings"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"settings"},"sessionId":{"type":"string","minLength":1,"maxLength":512}},"required":["type"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"list"},"sessionId":{"type":"string","minLength":1,"maxLength":512}},"required":["type"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"show"},"id":{"type":"string","minLength":1,"maxLength":512}},"required":["type","id"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"cancel"},"id":{"type":"string","minLength":1,"maxLength":512}},"required":["type","id"],"additionalProperties":false},{"type":"object","properties":{"type":{"type":"string","const":"activities"},"sessionId":{"type":"string","minLength":1,"maxLength":512},"limit":{"default":50,"type":"integer","minimum":1,"maximum":100},"before":{"type":"object","properties":{"updatedAt":{"type":"integer","minimum":0,"maximum":9007199254740991_i64},"id":{"type":"string","minLength":1,"maxLength":512}},"required":["updatedAt","id"],"additionalProperties":false}},"required":["type"],"additionalProperties":false}]}
+                }
             }
         },
         {
             "name": "lody_agent_role",
+            "title": "Propose Lody Agent Roles",
             "description": "Propose a new agent Role or edits to a saved one; the user must press Save. Read Roles with lody_catalog.",
             "inputSchema": {
                 "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["create", "update"] },
-                    "arguments": { "type": "object" }
-                },
                 "required": ["action"],
-                "additionalProperties": false
+                "additionalProperties": false,
+                "properties": {
+                    "action": {"description":"create | update","type":"string","enum":["create","update"]},
+                    "arguments": {"description":"Fields of the chosen action; lody_help({command, action}) lists them.","type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}
+                }
+            }
+        },
+        {
+            "name": "lody_catalog",
+            "title": "Read the Lody workspace catalog",
+            "description": "Read-only workspace listings: machines, projects, MCP servers, agent configs, agent Roles, Schedules and members.",
+            "annotations": {"readOnlyHint":true},
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": {"description":"machines{query?,limit?,cursor?,onlineStatus?,includeResources?,verbose?} | projects | mcp_servers | agent_configs | agent_roles | schedules | members","type":"string","enum":["machines","projects","mcp_servers","agent_configs","agent_roles","schedules","members"]},
+                    "arguments": {"description":"Fields of the chosen action; lody_help({command, action}) lists them.","type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}
+                }
             }
         },
         {
             "name": "lody_mcp_configure",
+            "title": "Configure a workspace MCP server",
             "description": "Add an MCP server for later turns on explicit user request; user review and selection are required.",
             "inputSchema": {
                 "type": "object",
+                "required": ["name","connection"],
+                "additionalProperties": false,
                 "properties": {
-                    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
-                    "description": { "type": "string", "minLength": 1, "maxLength": 1024 },
-                    "connection": { "type": "object" }
-                },
-                "required": ["name", "connection"],
-                "additionalProperties": false
-            }
-        },
-        {
-            "name": "lody_session_queue",
-            "description": "Inspect or withdraw pending queued inputs without cancelling an active turn.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["list", "withdraw"] },
-                    "sessionId": { "type": "string", "minLength": 1 },
-                    "userTurnId": { "type": "string" }
-                },
-                "required": ["action", "sessionId"],
-                "additionalProperties": false
+                    "name": {"description":"Unique workspace display name. Existing names must be updated in trusted UI/CLI.","type":"string","minLength":1,"maxLength":128},
+                    "description": {"description":"Optional human-readable purpose.","type":"string","minLength":1,"maxLength":1024},
+                    "connection": {"oneOf":[{"type":"object","properties":{"transport":{"type":"string","const":"stdio"},"command":{"type":"string","minLength":1,"maxLength":4096},"args":{"maxItems":64,"type":"array","items":{"type":"string","maxLength":4096}},"env":{"type":"object","propertyNames":{"type":"string","maxLength":256,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":4096,"pattern":"^\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}$"}},"envPassthrough":{"maxItems":64,"type":"array","items":{"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}}},"required":["transport","command"],"additionalProperties":false},{"type":"object","properties":{"transport":{"type":"string","const":"http"},"url":{"type":"string","minLength":1,"maxLength":4096},"bearerToken":{"type":"string","maxLength":4096,"pattern":"^\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}$"},"headers":{"type":"object","propertyNames":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$"},"additionalProperties":{"type":"string","maxLength":4096,"pattern":"^\\$\\{[A-Za-z_][A-Za-z0-9_]*\\}$"}}},"required":["transport","url"],"additionalProperties":false}]}
+                }
             }
         },
         {
             "name": "lody_report_preview_candidate",
-            "description": "Report the current local web dev server so Lody can prepare its Browser preview.",
+            "title": "Report frontend dev server preview",
+            "description": "Report the current web dev server so Lody can prepare its Browser preview.",
             "inputSchema": {
                 "type": "object",
+                "required": ["host","port"],
+                "additionalProperties": false,
                 "properties": {
-                    "host": { "type": "string", "minLength": 1 },
-                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                    "protocol": { "type": "string" },
-                    "path": { "type": "string" },
-                    "devServerType": { "type": "string" },
-                    "command": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "pid": { "type": "integer" }
-                },
-                "required": ["host", "port"],
-                "additionalProperties": false
+                    "protocol": {"default":"http","type":"string","const":"http"},
+                    "host": {"description":"Loopback host for the local dev server, usually 127.0.0.1 or localhost.","type":"string","minLength":1},
+                    "port": {"description":"Local frontend dev server port, such as 5173 or 3000.","type":"integer","minimum":1,"maximum":65535},
+                    "path": {"description":"Optional initial path to open first, such as /.","type":"string","minLength":1},
+                    "devServerType": {"description":"Optional dev server type, such as vite, next, astro, or storybook.","type":"string","minLength":1},
+                    "command": {"description":"Optional command used to start the server.","type":"string","minLength":1},
+                    "cwd": {"description":"Optional working directory of the server command.","type":"string","minLength":1},
+                    "pid": {"description":"Optional dev server process id.","type":"integer","exclusiveMinimum":0,"maximum":9007199254740991_i64}
+                }
             }
         },
-        mcp_upload::upload_tool_definition(),
-        mcp_today::today_tool_definition(),
-        mcp_today::today_edit_tool_definition(),
+        {
+            "name": "lody_session_create_options",
+            "title": "List session create options",
+            "description": "Discover this Session/worktree mode and available machine, project and agent configuration choices.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "machineId": {"description":"Optional machine id to filter local projects and agent configs.","type":"string","minLength":1},
+                    "repoQuery": {"description":"Case-insensitive substring filter for GitHub repos. Repositories are omitted until this is supplied.","type":"string","minLength":1},
+                    "agentConfigQuery": {"description":"Optional case-insensitive id/name/description filter. By default only the current agent config is returned.","type":"string","minLength":1},
+                    "localProjectQuery": {"description":"Optional case-insensitive id/name/path filter. By default only the current local project is returned.","type":"string","minLength":1}
+                }
+            }
+        },
+        {
+            "name": "lody_session_create",
+            "title": "Create a Lody session",
+            "description": "Delegate work to a new conversation with a chosen machine and shared or isolated code directory.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
+                    "mcpServerIds": {"description":"Workspace MCP ids for this turn. Omit for project defaults on create or the target conversation selection on chat; [] selects none.","maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},
+                    "deadlineSeconds": {"description":"Result deadline seconds since acceptance (default 86400); call remains asynchronous.","type":"integer","minimum":60,"maximum":604800},
+                    "prompt": {"description":"Self-contained task/context; optional with attachments.","type":"string"},
+                    "title": {"description":"Session title; like a rename, generated titles never replace it.","type":"string","minLength":1,"maxLength":200},
+                    "agentRoleId": {"description":"Workspace Role ID, @mention/alias, unique name, or ID prefix; overrides target/run config as described above.","type":"string","minLength":1},
+                    "agentRoleMachineId": {"description":"Role target machine ID, unique name, alias, or ID prefix: required for multi-machine Roles unless implied by a target @mention/alias; otherwise must match.","type":"string","minLength":1},
+                    "machineId": {"description":"Execution machine ID, unique name, or ID prefix; defaults to caller. Ignored with agentRoleId; no file transfer.","type":"string","minLength":1},
+                    "agentConfigId": {"description":"Target agent config ID, unique name, or ID prefix; required if ambiguous, ignored with agentRoleId. Defaults above.","type":"string","minLength":1},
+                    "standalone": {"description":"true: create an independent top-level conversation (parentConversationId=null) without waiting for a completion receipt back to this conversation. Forbidden with useCurrentSessionAsParent=true or parentConversationId.","type":"boolean"},
+                    "parentConversationId": {"description":"Optional existing conversation ID, @mention, URI, or prefix to nest this sub-conversation under instead of the current conversation. Forbidden with useCurrentSessionAsParent=true or standalone=true.","type":"string","minLength":1},
+                    "modeId": {"description":"runConfig.modes id. Permissions may exceed parent only within caller user authorization.","type":"string","minLength":1},
+                    "configOptionValues": {"description":"runConfig.configOptions ids/choices (string or boolean values), including uncategorized permissions. Semantic model/reasoning/Fast/Plan controls keep precedence. Broader permissions must fit existing user authorization.","type":"object","propertyNames":{"type":"string","minLength":1},"additionalProperties":{}},
+                    "modelId": {"description":"runConfig.models id.","type":"string","minLength":1},
+                    "reasoningEffort": {"description":"runConfig.reasoningEffortValues choice.","type":"string","minLength":1},
+                    "fastMode": {"description":"Fast on/off; requires runConfig.fastMode support.","type":"boolean"},
+                    "speedTier": {"description":"Speed tier choice; requires runConfig.speedTiers support.","type":"string","enum":["normal","fast","ultrafast"]},
+                    "planMode": {"description":"Plan on/off; requires runConfig.planMode support.","type":"boolean"},
+                    "operationId": {"description":"Caller-chosen durable Operation id, or the id of an Operation to resume.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
+                    "resume": {"description":"Set to true to resume an accepted Operation without resending its input.","type":"boolean"},
+                    "useCurrentSessionAsParent": {"description":"false: sidebar conversation. true: shared-directory Tab. See directory/default rules above.","type":"boolean"},
+                    "workContext": {"description":"Independent directory on target machine; choices/omission rules above. Forbidden for Tabs.","oneOf":[{"type":"object","properties":{"kind":{"type":"string","const":"chat"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"github"},"repo":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1}},"required":["kind","repo"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"local"},"projectId":{"type":"string","minLength":1},"branch":{"type":"string","minLength":1},"worktree":{"type":"boolean"}},"required":["kind","projectId"],"additionalProperties":false}]},
+                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly. Item fields: the single-mode fields except operationId, attachments, resume and deadlineSeconds, plus label.","type":"object"},
+                    "items": {"description":"Batch mode: 1-20 creates in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches. Item fields: the single-mode fields except operationId, attachments, resume and deadlineSeconds, plus label.","type":"array","maxItems":20,"items":{"type":"object"}}
+                }
+            }
+        },
+        {
+            "name": "lody_session_chat",
+            "title": "Send a prompt to a Lody session",
+            "description": "Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode=\"steer\".",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "mcpServerIds": {"description":"Workspace MCP ids for this turn. Omit for project defaults on create or the target conversation selection on chat; [] selects none.","maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},
+                    "deliveryMode": {"description":"queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.","type":"string","enum":["queue","steer"]},
+                    "operationId": {"description":"Caller-chosen durable Operation id. Required unless using the temporary wait=true compatibility adapter.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
+                    "deadlineSeconds": {"type":"integer","minimum":60,"maximum":604800},
+                    "sessionId": {"description":"Target session ID, @mention, lody:// link, or ID prefix (single mode).","type":"string","minLength":1},
+                    "prompt": {"description":"User prompt; optional with attachments.","type":"string"},
+                    "quotes": {"description":"Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.","maxItems":3,"type":"array","items":{"type":"object","properties":{"sessionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1}},"required":["messageId"],"additionalProperties":false}},
+                    "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
+                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
+                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
+                }
+            }
+        },
+        {
+            "name": "lody_session_queue",
+            "title": "Manage queued inputs of a Lody session",
+            "description": "Inspect, withdraw or replace your pending inputs without cancelling an active turn.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action","sessionId"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": {"type":"string","enum":["list","withdraw","replace"]},
+                    "sessionId": {"type":"string","minLength":1},
+                    "userTurnId": {"type":"string","minLength":1},
+                    "prompt": {"type":"string","minLength":1},
+                    "operationId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"}
+                }
+            }
+        },
+        {
+            "name": "lody_session_cancel",
+            "title": "Cancel a Lody session turn",
+            "description": "Request stopping the current conversation turn; queued inputs and other Sessions are preserved.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["sessionId"],
+                "additionalProperties": false,
+                "properties": {
+                    "sessionId": {"description":"Target session id.","type":"string","minLength":1}
+                }
+            }
+        },
+        {
+            "name": "lody_operation",
+            "title": "Read Lody Operations",
+            "description": "Inspect your asynchronous requests: one snapshot, an announced completion batch, or a list.",
+            "annotations": {"readOnlyHint":true},
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": {"description":"get{operationId} | batch | list","type":"string","enum":["get","batch","list"]},
+                    "arguments": {"description":"Fields of the chosen action; lody_help({command, action}) lists them.","type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}
+                }
+            }
+        },
+        {
+            "name": "lody_operation_cancel",
+            "title": "Cancel a Lody Operation",
+            "description": "Cancel one owned asynchronous request; stopping its target turns is best-effort.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["operationId"],
+                "additionalProperties": false,
+                "properties": {
+                    "operationId": {"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"}
+                }
+            }
+        },
+        {
+            "name": "lody_session_manage",
+            "title": "Manage Lody sessions",
+            "description": "Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "additionalProperties": false,
+                "properties": {
+                    "action": {"description":"rename | archive{sessionId?,sessionIds?} | set_parent | settle | share | pr_link | pr_unlink | pr_list","type":"string","enum":["rename","archive","set_parent","settle","share","pr_link","pr_unlink","pr_list"]},
+                    "arguments": {"description":"Fields of the chosen action; lody_help({command, action}) lists them.","type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}
+                }
+            }
+        },
+        {
+            "name": "lody_session_list",
+            "title": "List Lody sessions",
+            "description": "Find conversations by project, agent, creator, activity or execution state, with pagination.",
+            "annotations": {"readOnlyHint":true},
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "query": {"type":"string","minLength":1,"maxLength":200},
+                    "machineId": {"type":"string","minLength":1},
+                    "agentConfigId": {"type":"string","minLength":1},
+                    "agentRoleId": {"type":"string","minLength":1},
+                    "archive": {"default":"active","type":"string","enum":["active","archived","any"]},
+                    "createdBy": {"type":"string","const":"me"},
+                    "openedBy": {"type":"string","minLength":1},
+                    "parentConversation": {"description":"Filter by current logical parent conversation ID, \"current\", or \"none\" for standalone top-level conversations.","type":"string","minLength":1},
+                    "parent": {"type":"string","minLength":1},
+                    "executionState": {"type":"string","enum":["idle","busy"]},
+                    "executionContext": {"oneOf":[{"type":"object","properties":{"kind":{"type":"string","const":"chat"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"github"},"repo":{"type":"string","minLength":1}},"required":["kind","repo"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"local"},"projectId":{"type":"string","minLength":1}},"required":["kind","projectId"],"additionalProperties":false}]},
+                    "pullRequest": {"type":"object","properties":{"url":{"type":"string","minLength":1},"number":{"type":"integer","exclusiveMinimum":0,"maximum":9007199254740991_i64},"exists":{"type":"boolean"},"state":{"type":"string","enum":["open","closed","merged"]},"draft":{"type":"boolean"}},"additionalProperties":false},
+                    "updatedAfter": {"type":"string","format":"date-time"},
+                    "limit": {"description":"Maximum sessions to return. Defaults to 20.","type":"integer","exclusiveMinimum":0,"maximum":100},
+                    "cursor": {"description":"Opaque nextCursor from the previous page. Omit, null or empty reads the first page.","type":["string","null"]}
+                }
+            }
+        },
+        {
+            "name": "lody_session_status_many",
+            "title": "Get Lody session statuses",
+            "description": "Inspect execution, machine liveness and recent failures for known conversations.",
+            "annotations": {"readOnlyHint":true},
+            "inputSchema": {
+                "type": "object",
+                "required": ["sessionIds"],
+                "additionalProperties": false,
+                "properties": {
+                    "sessionIds": {"maxItems":1000,"type":"array","items":{"type":"string","minLength":1}}
+                }
+            }
+        },
+        {
+            "name": "lody_session_history",
+            "title": "Read Lody session history",
+            "description": "Read messages from one conversation for task context or evidence, with pagination.",
+            "annotations": {"readOnlyHint":true},
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "sessionId": {"description":"Target session ID, @mention, ID prefix, or current. Defaults to current. Also accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.","type":"string","minLength":1},
+                    "cursor": {"description":"Opaque nextCursor from the previous page. Omit, null or empty reads the first page.","type":["string","null"]},
+                    "limit": {"description":"Maximum transcript turns to return. Defaults to 10.","type":"integer","exclusiveMinimum":0,"maximum":50},
+                    "direction": {"description":"backward (default) starts at the newest page and nextCursor reads older entries; forward starts at the oldest and nextCursor reads newer ones, including entries appended later.","type":"string","enum":["backward","forward"]},
+                    "role": {"description":"Only return entries from this role.","type":"string","enum":["user","assistant"]},
+                    "since": {"description":"Only return entries at or after this time.","type":"string","format":"date-time"},
+                    "maxChars": {"description":"Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: exact characters to read.","type":"integer","maximum":100000,"minimum":1},
+                    "maxTokens": {"description":"Estimated token budget for the response (default 8000, max 32000) to avoid host tool-output truncation.","type":"integer","maximum":32000,"minimum":1},
+                    "format": {"description":"json (default): structured JSON. compact: lightweight plain text with headers and unescaped message bodies.","type":"string","enum":["json","compact"]},
+                    "turnId": {"description":"Read one entry by id (an item id, or a completion's assistantTurnId) instead of a page.","type":"string","minLength":1},
+                    "offset": {"description":"With turnId: character offset to read from, such as output.continue.offset.","type":"integer","minimum":0,"maximum":9007199254740991_i64},
+                    "verbose": {"description":"Return complete author records.","type":"boolean"}
+                }
+            }
+        },
+        upload,
+        today,
+        edit,
         mcp_feedback::feedback_tool_definition(),
         mcp_simulator_preview::simulator_preview_tool_definition()
     ])
@@ -962,6 +937,19 @@ async fn execute_tool_call(
     }
     let caller = principal.clone();
     let service = Arc::clone(&st.service);
+
+    if matches!(tool_name, "lody_session_chat" | "lody_session_create")
+        && let Some(id) = args.get("operationId")
+        && !id
+            .as_str()
+            .is_some_and(crate::mcp_extra_tools::valid_operation_id)
+    {
+        return crate::mcp_envelope::mcp_structured_error_result(
+            "INVALID_INPUT",
+            "operationId must match [A-Za-z0-9._-]{1,64}",
+            false,
+        );
+    }
 
     match tool_name {
         "lody_help" => {
@@ -1243,85 +1231,7 @@ async fn execute_tool_call(
             crate::mcp_extra_tools::handle_lody_mcp_configure(service, ctx, caller, args).await
         }
         "lody_session_queue" => {
-            let Some(action) = args.get("action").and_then(Value::as_str) else {
-                return mcp_tool_result(
-                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "action is required" }),
-                    true,
-                );
-            };
-            let Some(target_sid) = args
-                .get("sessionId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            else {
-                return mcp_tool_result(
-                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": "sessionId is required" }),
-                    true,
-                );
-            };
-            let session_id = SessionId(target_sid.to_string());
-            match action {
-                "list" => {
-                    let q = AppQuery::ListSessionQueue {
-                        workspace_id: ctx.workspace_id.clone(),
-                        session_id,
-                    };
-                    match tokio::task::spawn_blocking(move || service.query(&caller, q)).await {
-                        Ok(Ok(AppResponse::SessionQueueListed { items, .. })) => {
-                            mcp_tool_result(&json!({ "ok": true, "items": items }), false)
-                        }
-                        Ok(Ok(_)) => {
-                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
-                        }
-                        Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
-                            true,
-                        ),
-                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                    }
-                }
-                "withdraw" => {
-                    let Some(user_turn_id) = args
-                        .get("userTurnId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                    else {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "userTurnId is required" }),
-                            true,
-                        );
-                    };
-                    let cmd = AppCommand::WithdrawQueuedInput {
-                        workspace_id: ctx.workspace_id.clone(),
-                        session_id,
-                        turn_id: TurnId(user_turn_id.to_string()),
-                    };
-                    match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
-                        Ok(Ok(AppResponse::QueuedInputWithdrawn {
-                            turn_id, withdrawn, ..
-                        })) => mcp_tool_result(
-                            &json!({
-                                "ok": true,
-                                "userTurnId": turn_id.0,
-                                "withdrawn": withdrawn,
-                            }),
-                            false,
-                        ),
-                        Ok(Ok(_)) => {
-                            mcp_tool_result(&json!({ "error": "unexpected response" }), true)
-                        }
-                        Ok(Err(err)) => mcp_tool_result(
-                            &json!({ "ok": false, "code": mcp_error_code(&err), "error": err.message }),
-                            true,
-                        ),
-                        Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
-                    }
-                }
-                other => mcp_tool_result(
-                    &json!({ "ok": false, "code": "INVALID_INPUT", "error": format!("unknown session_queue action '{other}'") }),
-                    true,
-                ),
-            }
+            crate::mcp_extra_tools::handle_session_queue(service, ctx, caller, args).await
         }
         "lody_report_preview_candidate" => {
             let Some(host) = args
