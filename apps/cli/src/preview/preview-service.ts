@@ -34,7 +34,8 @@ type Deps = {
     localProjectId?: string;
   }) => Promise<{ allowed: boolean; message?: string }>;
   now?: () => number;
-  stopTargetProcess?: (t: S.PreviewTarget) => Promise<unknown>;
+  runtimeNonce?: string;
+  stopTargetProcess?: (t: S.PreviewTarget, sessionId?: S.SessionId) => Promise<unknown>;
 };
 type Fail = { code: S.PreviewErrorCode; message: string; retryable: boolean };
 type AccessOpts = {
@@ -185,8 +186,9 @@ export class PreviewService {
   private readonly attempts: number[] = [];
   private readonly localProxy: LocalPreviewProxyManager;
   /** Remote-only admission nonce; restart invalidates retained RPCs. */
-  readonly controlAuthority = { runtimeNonce: randomUUID() } as const;
+  readonly controlAuthority: { readonly runtimeNonce: string };
   constructor(private readonly deps: Deps) {
+    this.controlAuthority = { runtimeNonce: deps.runtimeNonce ?? randomUUID() };
     this.localProxy = new LocalPreviewProxyManager({ logger: deps.logger, now: deps.now });
   }
   async reportCandidate(
@@ -259,12 +261,60 @@ export class PreviewService {
       .catch((e) => !ac.signal.aborted && this.deps.logger.error('Failed to prepare preview', e))
       .finally(() => this.reported.get(sid) === entry && this.reported.delete(sid));
   }
+  private async validateCreateRequest(
+    req: Omit<S.SessionPreviewCreateRequest, 'approval'> & {
+      approval?: S.SessionPreviewCreateRequest['approval'];
+    },
+    src: 'user' | 'agent-report',
+    opts?: AccessOpts
+  ): Promise<
+    | { ok: true; meta: Awaited<ReturnType<PreviewService['getMeta']>>; target: S.PreviewTarget }
+    | { ok: false; response: S.SessionPreviewCreateResponse }
+  > {
+    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    if (this.badScope(req))
+      return { ok: false, response: bad(base, fail('session_mismatch', SCOPE)) };
+    const now = this.now();
+    const rej = (f: Fail, t?: S.PreviewTarget): S.SessionPreviewCreateResponse =>
+      bad(base, f, { connection: failConn('create', f, now, undefined, t) });
+    const meta = await this.getMeta(sid, req, opts);
+    if (isFail(meta)) return { ok: false, response: rej(meta) };
+    if (
+      src === 'user' &&
+      (!app ||
+        app.confirmedByUserId !== uid ||
+        app.confirmedAt < now - 300_000 ||
+        app.confirmedAt > now + 60_000)
+    )
+      return {
+        ok: false,
+        response: rej(fail('user_confirmation_required', 'Confirmation required.'), req.target),
+      };
+    const target = normalizeTarget(req.target);
+    if (isFail(target)) return { ok: false, response: rej(target, req.target) };
+    if (src === 'user' && app) {
+      const ok = normalizeTarget(app.target);
+      if (
+        isFail(ok) ||
+        S.classifyBrowserHostname(target.host) !== app.targetClass ||
+        !sameOrigin(ok, target)
+      )
+        return {
+          ok: false,
+          response: rej(fail('target_changed', 'Approved target origin mismatch.'), target),
+        };
+    }
+    return { ok: true, meta, target };
+  }
   async createPreview(
     req: S.SessionPreviewCreateRequest,
     opts?: AccessOpts
   ): Promise<S.SessionPreviewCreateResponse> {
     const sid = req.sessionId;
     const base = { type: 'session/preview-create_response' as const, sessionId: sid };
+    const pre = await this.validateCreateRequest(req, 'user', opts);
+    if (!pre.ok) return pre.response;
     const rep = this.reported.get(sid);
     if (rep) {
       await rep.done.catch(() => {});
@@ -290,33 +340,15 @@ export class PreviewService {
     src: 'user' | 'agent-report',
     opts?: AccessOpts
   ): Promise<S.SessionPreviewCreateResponse> {
-    const { sessionId: sid, requestedByUserId: uid, approval: app } = req;
+    const { sessionId: sid, requestedByUserId: uid } = req;
     const base = { type: 'session/preview-create_response' as const, sessionId: sid };
-    if (this.badScope(req)) return bad(base, fail('session_mismatch', SCOPE));
+    const validated = await this.validateCreateRequest(req, src, opts);
+    if (!validated.ok) return validated.response;
     const now = this.now();
     const rej = (f: Fail, t?: S.PreviewTarget) =>
       bad(base, f, { connection: failConn('create', f, now, undefined, t) });
-    const meta = await this.getMeta(sid, req, opts);
+    const { meta, target } = validated;
     if (isFail(meta)) return rej(meta);
-    if (
-      src === 'user' &&
-      (!app ||
-        app.confirmedByUserId !== uid ||
-        app.confirmedAt < now - 300_000 ||
-        app.confirmedAt > now + 60_000)
-    )
-      return rej(fail('user_confirmation_required', 'Confirmation required.'), req.target);
-    const target = normalizeTarget(req.target);
-    if (isFail(target)) return rej(target, req.target);
-    if (src === 'user' && app) {
-      const ok = normalizeTarget(app.target);
-      if (
-        isFail(ok) ||
-        S.classifyBrowserHostname(target.host) !== app.targetClass ||
-        !sameOrigin(ok, target)
-      )
-        return rej(fail('target_changed', 'Approved target origin mismatch.'), target);
-    }
     sig.throwIfAborted();
     const probe = await probeLoopback(target);
     sig.throwIfAborted();
@@ -510,7 +542,7 @@ export class PreviewService {
         else if (norm) {
           const stop = this.deps.stopTargetProcess;
           const p = stop
-            ? stop(norm)
+            ? stop(norm, sid)
             : stopPreviewTargetProcess(norm, { logger: this.deps.logger });
           await p.catch((e) => (stopErr = formatErrorMessage(e)));
         }

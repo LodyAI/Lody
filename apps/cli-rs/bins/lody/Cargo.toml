@@ -52,6 +52,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+lody-runtime = { workspace = true, features = ["test-support"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

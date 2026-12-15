@@ -101,6 +101,67 @@ async function findListeningPids(port: number, signal?: AbortSignal) {
   }
   return owned;
 }
+async function readParentPid(pid: number, signal?: AbortSignal): Promise<number | null> {
+  if (process.platform === 'win32') {
+    const ps = `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").ParentProcessId`;
+    const res = await execText(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', ps],
+      signal,
+      2_000
+    );
+    const next = res?.code === 0 ? Number(res.stdout.trim()) : NaN;
+    return Number.isSafeInteger(next) && next > 1 ? next : null;
+  }
+  const res = await execText('ps', ['-o', 'ppid=', '-p', String(pid)], signal, 2_000);
+  const next = res?.code === 0 ? Number(res.stdout.trim()) : NaN;
+  return Number.isSafeInteger(next) && next > 1 ? next : null;
+}
+
+async function isProvablyOwnedPid(
+  pid: number,
+  ownedRoots: ReadonlySet<number>,
+  protectedPids: ReadonlySet<number>,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (protectedPids.has(pid) || ownedRoots.size === 0) return false;
+  if (ownedRoots.has(pid)) return true;
+  const visited = new Set<number>([pid]);
+  let cur = pid;
+  for (let i = 0; i < 16; i += 1) {
+    const parent = await readParentPid(cur, signal);
+    if (!parent || visited.has(parent) || protectedPids.has(parent)) return false;
+    if (ownedRoots.has(parent)) return true;
+    visited.add(parent);
+    cur = parent;
+  }
+  return false;
+}
+
+async function terminateListeningPids(
+  port: number,
+  pids: readonly number[],
+  logger?: Logger,
+  signal?: AbortSignal
+): Promise<{ stoppedPids: number[] }> {
+  const stoppedPids: number[] = [];
+  let failures = 0;
+  for (const pid of pids) {
+    try {
+      const fx = Effect.flatMap(NodeProcess, (np) => terminateTree(pidTree(np, pid), POLICY));
+      await runFx(fx, signal);
+      stoppedPids.push(pid);
+    } catch (e) {
+      failures += 1;
+      const msg = e instanceof Error ? e.message : String(e);
+      logger?.warn(`Failed to stop preview server process ${pid} on port ${port}: ${msg}`);
+    }
+  }
+  if (failures > 0 && !stoppedPids.length)
+    throw new Error(`Unable to stop the server process listening on port ${port}.`);
+  return { stoppedPids };
+}
+
 /** Stop user-owned loopback server process(es) on an approved target port. Never signals Lody or ancestors. */
 export async function stopPreviewTargetProcess(
   target: PreviewTarget,
@@ -113,22 +174,35 @@ export async function stopPreviewTargetProcess(
     findListeningPids(target.port, o?.signal),
     collectProtectedPids(o?.signal),
   ]);
-  const stoppedPids: number[] = [];
-  let failures = 0;
-  for (const pid of list.filter((p) => !prot.has(p))) {
-    try {
-      const fx = Effect.flatMap(NodeProcess, (np) => terminateTree(pidTree(np, pid), POLICY));
-      await runFx(fx, o?.signal);
-      stoppedPids.push(pid);
-    } catch (e) {
-      failures += 1;
-      const msg = e instanceof Error ? e.message : String(e);
-      o?.logger?.warn(
-        `Failed to stop preview server process ${pid} on port ${target.port}: ${msg}`
-      );
-    }
+  return terminateListeningPids(
+    target.port,
+    list.filter((p) => !prot.has(p)),
+    o?.logger,
+    o?.signal
+  );
+}
+
+/**
+ * Stop only loopback listener(s) whose ancestry traces to a provably session-owned PID.
+ * When ownership cannot be confirmed, returns `{ stoppedPids: [] }` so caller revokes the link only.
+ */
+export async function stopProvablyOwnedPreviewTargetProcess(
+  target: PreviewTarget,
+  o: { ownedRootPids: readonly number[]; logger?: Logger; signal?: AbortSignal }
+): Promise<{ stoppedPids: number[] }> {
+  const okPort = Number.isInteger(target.port) && target.port >= 1 && target.port <= 65535;
+  if (!isLoopbackPreviewHost(target.host) || !okPort)
+    throw new Error('Refusing to stop process for non-loopback or invalid preview target.');
+  const prot = await collectProtectedPids(o.signal);
+  const ownedRoots = new Set(
+    o.ownedRootPids.filter((p) => Number.isSafeInteger(p) && p > 1 && !prot.has(p))
+  );
+  if (ownedRoots.size === 0) return { stoppedPids: [] };
+  const list = await findListeningPids(target.port, o.signal);
+  const ownedListeners: number[] = [];
+  for (const pid of list) {
+    if (await isProvablyOwnedPid(pid, ownedRoots, prot, o.signal)) ownedListeners.push(pid);
   }
-  if (failures > 0 && !stoppedPids.length)
-    throw new Error(`Unable to stop the server process listening on port ${target.port}.`);
-  return { stoppedPids };
+  if (ownedListeners.length === 0) return { stoppedPids: [] };
+  return terminateListeningPids(target.port, ownedListeners, o.logger, o.signal);
 }

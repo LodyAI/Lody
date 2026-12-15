@@ -906,6 +906,7 @@ impl AgentRunnerPort for DaemonAgentRunnerPort {
             command: None,
             cwd: None,
             pid: None,
+            status: None,
             reported_at_ms: now_ms as i64,
         };
         let caller = self.agent_session_caller(

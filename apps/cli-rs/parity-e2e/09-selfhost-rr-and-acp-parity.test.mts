@@ -46,6 +46,44 @@ function resolveRrBinary(): { bin: string | null; explicitMissing: string | null
   return { bin: null, explicitMissing: null };
 }
 
+const OFFLINE_NODE_RUNTIME_SHAS: Record<string, string> = {
+  'linux:arm64': '439e9c438acdf6a6ffe47418da709153d66c4bed812e30a473faacb107dd2791',
+  'linux:x64': '5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455',
+  'darwin:arm64': 'd38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6',
+  'darwin:x64': '525c9b29bb0263d687de60a4cec0e2a6db876a8eb032369e5795eca71e7c358e',
+  'win32:arm64': 'a9427139595156ef484e1fb08957676e09d4232368dd1743a2a9f93f3d241b14',
+  'win32:x64': 'dcc60d59a0746999f99064a01c020445d54d84228c691cdbf25b49ac3b59150a',
+};
+
+function seedOfflineNodeRuntimeFixture(dataDir: string): void {
+  const sha = OFFLINE_NODE_RUNTIME_SHAS[`${process.platform}:${process.arch}`];
+  if (!sha) return;
+  const runtimeDir = path.join(dataDir, 'runtimes', 'node', sha);
+  const nodeBin =
+    process.platform === 'win32'
+      ? path.join(runtimeDir, 'node.exe')
+      : path.join(runtimeDir, 'bin', 'node');
+  const npxScript =
+    process.platform === 'win32'
+      ? path.join(runtimeDir, 'node_modules', 'npm', 'bin', 'npx-cli.js')
+      : path.join(runtimeDir, 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js');
+  fs.mkdirSync(path.dirname(nodeBin), { recursive: true });
+  fs.mkdirSync(path.dirname(npxScript), { recursive: true });
+  if (!fs.existsSync(nodeBin)) {
+    if (process.platform === 'win32') {
+      fs.copyFileSync(process.execPath, nodeBin);
+    } else {
+      try {
+        fs.symlinkSync(process.execPath, nodeBin);
+      } catch {
+        fs.writeFileSync(nodeBin, `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+      }
+    }
+  }
+  fs.writeFileSync(npxScript, '// offline test npx-cli stub\n');
+  fs.writeFileSync(path.join(runtimeDir, '.lody-ready'), `${sha}\n`);
+}
+
 function readDaemonDoctorJson(dataDir: string, homeDir: string, platform: 'local' | 'cloud'): any {
   const rustLody = resolveRustBinary('lody');
   const out = execFileSync(rustLody, ['doctor', '--daemon', '--json'], {
@@ -258,6 +296,7 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
         );
         git(homeDir, 'config', '--file', '.gitconfig', 'protocol.https.allow', 'never');
         fs.writeFileSync(path.join(dataDir, 'machine-id'), `${machineId}\n`);
+        seedOfflineNodeRuntimeFixture(dataDir);
         fs.writeFileSync(
           path.join(dataDir, 'credentials.json'),
           JSON.stringify({
@@ -421,9 +460,12 @@ test('09.1 Selfhost local Riverrun (rr) + control proxy + scripted ACP + 401 ref
         assert.ok(!response.json.result.isError, result.code);
         return result;
       };
-      if (
-        fs.existsSync(path.join(path.dirname(resolveRustBinary('lody')), 'lody-preview-worker.mjs'))
-      ) {
+      const stateRes = await host.getState();
+      const hasPreviewWorker =
+        fs.existsSync(
+          path.join(path.dirname(resolveRustBinary('lody')), 'lody-preview-worker.mjs')
+        ) || stateRes.json?.webPreview === true;
+      if (hasPreviewWorker) {
         await waitUntil(
           () =>
             (remoteMetaFlock.get(['m', machineRoomId, 'protocolCapabilities']) as any)

@@ -132,6 +132,7 @@ pub(crate) async fn handle_preview_candidate_report(
         command: command.clone(),
         cwd: cwd.clone(),
         pid,
+        status: None,
         reported_at_ms: now_ms as i64,
     };
 
@@ -142,16 +143,21 @@ pub(crate) async fn handle_preview_candidate_report(
         candidate: record,
     };
     let exec_res = tokio::task::spawn_blocking(move || service.execute(&caller_owned, cmd)).await;
-    if let Ok(Err(err)) = exec_res {
-        return session_control_ok(
-            headers,
-            &[crate::error_map::session_control_err_envelope(
-                "session/preview-candidate-report_response",
-                &session_id_str,
-                &err,
-            )],
-        );
-    }
+    let reported_status = match exec_res {
+        Ok(Err(err)) => {
+            return session_control_ok(
+                headers,
+                &[crate::error_map::session_control_err_envelope(
+                    "session/preview-candidate-report_response",
+                    &session_id_str,
+                    &err,
+                )],
+            );
+        }
+        Ok(Ok(AppResponse::PreviewCandidateReported(cand))) => cand.status,
+        _ => None,
+    };
+    let effective_status = reported_status.as_deref().unwrap_or(status_str);
 
     let source_wire = source_obj.and_then(|src| {
         let tool_name = src
@@ -184,7 +190,7 @@ pub(crate) async fn handle_preview_candidate_report(
             session_id: session_id_str,
             success: true,
             candidate: Some(SessionPreviewCandidateWire {
-                status: status_str.to_string(),
+                status: effective_status.to_string(),
                 candidate_id: Some(candidate_id),
                 target: Some(SessionPreviewTargetWire {
                     protocol,

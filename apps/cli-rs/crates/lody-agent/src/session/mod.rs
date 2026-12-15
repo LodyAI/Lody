@@ -1329,6 +1329,11 @@ impl AcpSessionPort for StdioAcpSession {
         &self.acp_session_id
     }
 
+    fn process_id(&self) -> Option<u32> {
+        let pid = self.rpc.supervisor.pid();
+        (pid > 1).then_some(pid)
+    }
+
     fn last_adapter_turn_id(&self) -> Option<String> {
         self.rpc.state.lock().last_adapter_turn_id.clone()
     }

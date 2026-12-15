@@ -553,6 +553,10 @@ async fn handle_probe_state(
     })?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
+        obj.insert(
+            "webPreview".to_string(),
+            json!(st.service.has_web_preview()),
+        );
         if let Some(ref sup) = st.supervisor {
             obj.insert(
                 "supervisor".to_string(),
@@ -2357,17 +2361,24 @@ async fn serve_local_daemon_inner(
                 let ctx = RemoteSyncContext {
                     preview_control: if service.has_web_preview() {
                         Some(Arc::new(move |ws, method, params| {
-                            if params["requestedByUserId"] != preview_owner
-                                || params["stopProcess"] == true
-                            {
-                                return Err(PortError::new(
-                                    PortErrorKind::Forbidden,
-                                    "preview owner mismatch or unsupported action",
-                                ));
-                            }
+                            let caller_user_id = if method == "machine/preview-control" {
+                                preview_owner.clone()
+                            } else {
+                                params["requestedByUserId"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        PortError::new(
+                                            PortErrorKind::InvalidInput,
+                                            "missing requestedByUserId",
+                                        )
+                                    })?
+                                    .to_owned()
+                            };
                             let caller = VerifiedPrincipal::ConnectedMember {
                                 profile_id: lody_app::ProfileId("cloud".into()),
-                                user_id: UserId(preview_owner.clone()),
+                                user_id: UserId(caller_user_id),
                             };
                             preview_service
                                 .upgrade()

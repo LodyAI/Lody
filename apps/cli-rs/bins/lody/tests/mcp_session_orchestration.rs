@@ -2618,5 +2618,7 @@ async fn parent_busy_cancel_child_fail_read_state_and_restart_deliver_receipt_on
     restarted.shutdown().await;
 }
 
+#[path = "mcp_session_orchestration/preview_stdio.rs"]
+mod preview_stdio;
 #[path = "mcp_session_orchestration/roost_steer.rs"]
 mod roost_steer;
