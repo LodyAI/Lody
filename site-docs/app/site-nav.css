@@ -6,7 +6,6 @@
   border-bottom: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.72);
   background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.86);
   color: hsl(var(--landing-ink, 0 0% 10%));
-  backdrop-filter: saturate(1.3) blur(12px);
 }
 
 .site-nav__inner {
@@ -219,8 +218,6 @@
   border-radius: 12px;
   background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.96);
   box-shadow: 0 14px 36px hsl(210 40% 6% / 0.24);
-  -webkit-backdrop-filter: saturate(1.3) blur(16px);
-  backdrop-filter: saturate(1.3) blur(16px);
 }
 
 .site-nav__lang-option {
@@ -360,8 +357,6 @@
   .site-nav:has(.site-nav__mobile[open]) {
     border-bottom-color: transparent;
     background: hsl(var(--landing-surface-1, 0 0% 100%) / 0.88);
-    -webkit-backdrop-filter: saturate(1.25) blur(18px);
-    backdrop-filter: saturate(1.25) blur(18px);
   }
 
   /* Dropdown panel — continuous with the bar, soft bottom edge. */
@@ -380,8 +375,7 @@
     box-shadow:
       0 1px 0 hsl(var(--landing-border, 214 32% 91%) / 0.35) inset,
       0 18px 40px hsl(210 40% 8% / 0.14);
-    -webkit-backdrop-filter: saturate(1.25) blur(18px);
-    backdrop-filter: saturate(1.25) blur(18px);
+
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -427,10 +421,7 @@
     border-top: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.45);
   }
 
-  /*
-   * Scrim under the sheet: blur the page, soft vertical wash — not a flat
-   * ink slab that hard-cuts the hero. Outside the header; top: 64px clears the bar.
-   */
+  /* The scrim stays below the sheet and never blurs the full viewport. */
   .site-nav__backdrop {
     position: fixed;
     inset: 64px 0 0;
@@ -441,12 +432,11 @@
     cursor: pointer;
     background: linear-gradient(
       to bottom,
-      hsl(214 40% 8% / 0.28) 0%,
-      hsl(214 40% 8% / 0.18) 35%,
-      hsl(214 40% 8% / 0.08) 100%
+      hsl(214 40% 8% / 0.5) 0%,
+      hsl(214 40% 8% / 0.35) 35%,
+      hsl(214 40% 8% / 0.24) 100%
     );
-    -webkit-backdrop-filter: blur(10px) saturate(0.95);
-    backdrop-filter: blur(10px) saturate(0.95);
+
     opacity: 0;
     visibility: hidden;
     pointer-events: none;

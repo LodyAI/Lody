@@ -1,285 +1,382 @@
-/* Marketing shell — restrained deep-ocean brand (homepage dark).
-   Price / download / changelog only. Prefer type + hairlines over glass cards. */
-
-.marketing-shell {
-  /*
-   * Default = light shallow water (matches atmosphere uTheme=1).
-   * Dark abyss tokens under html.dark below.
-   */
-  color-scheme: light;
-  /* Slightly cooler/deeper so panels sit on visible water, not white fog. */
-  --landing-bg: 205 42% 88%;
-  --landing-ink: 210 45% 14%;
-  --landing-ink-muted: 207 24% 34%;
-  --landing-border: 205 26% 62%;
-  --landing-surface-1: 200 38% 97%;
-  --landing-surface-2: 200 32% 94%;
-  --landing-surface-3: 200 28% 90%;
-  --landing-primary: 195 72% 34%;
-  --landing-primary-contrast: 0 0% 100%;
-  --landing-glow-1: 195 70% 38%;
-  --landing-glow-2: 200 55% 40%;
-  --landing-shadow: none;
-  --landing-shadow-soft: none;
-  --landing-shadow-button: none;
-  --ocean-aqua: 195 72% 34%;
-  --ocean-ice: 205 40% 28%;
-
-  --mkt-panel-bg: hsl(var(--landing-surface-1) / 0.78);
-  --mkt-panel-bg-strong: hsl(var(--landing-surface-2) / 0.9);
-  --mkt-panel-border: hsl(var(--landing-border) / 0.7);
-  --mkt-panel-border-strong: hsl(195 40% 40% / 0.45);
-  --mkt-panel-blur: blur(16px) saturate(1.05);
-
-  position: relative;
+/* Each page uses the homepage navigation and light. Fade into a quiet ground
+   before the first long paragraph, independently of the document height. */
+.site-page {
+  --page-width: min(1100px, 90vw);
+  --page-top: clamp(138px, 16vh, 184px);
+  --page-gap: clamp(40px, 6vh, 60px);
+  --page-header-bottom: calc(var(--landing-nav-offset) + var(--landing-nav-height));
+  --page-rule: hsl(var(--landing-ink) / 0.11);
+  --panel-radius: 22px;
+  --panel-fill:
+    linear-gradient(145deg, #ffffff08, transparent 62%), hsl(var(--landing-surface-1) / 0.78);
+  --panel-shadow: 0 28px 64px -32px #0008, inset 0 1px #ffffff05;
+  --panel-light: radial-gradient(ellipse 96% 52% at 12% 0%, #54cbe216, transparent);
+  --control-fill: hsl(var(--landing-ink) / 0.055);
+  --control-hover: hsl(var(--landing-ink) / 0.09);
+  --page-focus: hsl(var(--landing-primary));
   min-height: 100vh;
   min-height: 100dvh;
-  color: hsl(var(--landing-ink));
-  background: transparent;
-  overflow-x: clip;
-  isolation: isolate;
-}
-
-/* Dark abyss — locked to marketing-atmosphere mid water (≈ dMid navy-teal). */
-html.dark .marketing-shell {
-  color-scheme: dark;
-  --landing-bg: 208 55% 8%;
-  --landing-ink: 200 30% 94%;
-  --landing-ink-muted: 200 18% 72%;
-  --landing-border: 200 28% 38%;
-  --landing-surface-1: 208 42% 14%;
-  --landing-surface-2: 207 40% 17%;
-  --landing-surface-3: 206 36% 20%;
-  --landing-primary: 195 78% 58%;
-  --landing-primary-contrast: 210 50% 8%;
-  --landing-glow-1: 195 80% 52%;
-  --landing-glow-2: 200 65% 48%;
-  --ocean-aqua: 195 78% 58%;
-  --ocean-ice: 200 35% 84%;
-
-  --mkt-panel-bg: hsl(var(--landing-surface-1) / 0.58);
-  --mkt-panel-bg-strong: hsl(var(--landing-surface-2) / 0.68);
-  --mkt-panel-border: hsl(var(--landing-border) / 0.42);
-  --mkt-panel-border-strong: hsl(195 35% 52% / 0.38);
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .marketing-shell {
-    --mkt-panel-bg: hsl(var(--landing-surface-1) / 0.94);
-    --mkt-panel-bg-strong: hsl(var(--landing-surface-2) / 0.97);
-    --mkt-panel-blur: none;
-  }
-}
-
-/* Pricing also carries `.landing-page-root`, which sets an opaque solid bg —
-   clear it so the shader field is not painted over by a flat fill. */
-.landing-page-root.marketing-shell {
-  background: transparent;
-  background-color: transparent;
-}
-
-/* Static fallback field (used before the WebGL atmosphere mounts, or when
-   WebGL is unavailable). Extremely faint dotted wash near the top only. */
-.marketing-shell::before {
-  position: absolute;
-  inset: 0 0 auto;
-  z-index: 0;
-  height: 42vh;
-  pointer-events: none;
-  content: '';
-  background-image: radial-gradient(hsl(200 50% 75% / 0.14) 0.55px, transparent 0.7px);
-  background-size: 32px 32px;
-  opacity: 0.35;
-  mask-image: linear-gradient(to bottom, black, transparent 100%);
-}
-
-/* When the fragment shader is running, drop the CSS dots — the shader owns the field. */
-html.marketing-atmosphere-active .marketing-shell::before {
-  opacity: 0;
-}
-
-/* Fixed deep-ocean fragment shader (see marketing-atmosphere.tsx). */
-.marketing-atmosphere {
-  position: fixed;
-  inset: 0;
-  z-index: 0;
-  pointer-events: none;
-  /* Light shallow fallback — mid blue, not near-white (matches shader lMid). */
-  background: linear-gradient(
-    to bottom,
-    rgb(224, 237, 250) 0%,
-    rgb(158, 199, 234) 52%,
-    rgb(122, 168, 214) 100%
-  );
-}
-
-/* Dark abyss fallback when html.dark (or after atmosphere marks light off). */
-html.dark .marketing-atmosphere {
-  background: linear-gradient(
-    to bottom,
-    rgb(7, 24, 43) 0%,
-    rgb(14, 45, 73) 50%,
-    rgb(6, 17, 35) 100%
-  );
-}
-
-.marketing-atmosphere__canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  transition: opacity 400ms ease;
-}
-
-.marketing-atmosphere__canvas[data-ready='true'] {
-  opacity: 1;
-}
-
-/* Host stays mounted off-route; hide without destroying the GL context. */
-.marketing-atmosphere[data-page-active='false'] {
-  visibility: hidden;
-  pointer-events: none;
-}
-
-.marketing-atmosphere[data-page-active='false'] .marketing-atmosphere__canvas {
-  opacity: 0;
-}
-
-/* No-WebGL: keep the richer CSS gradient (already on the wrapper). */
-.marketing-atmosphere__canvas[data-fallback='true'] {
-  display: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .marketing-atmosphere__canvas {
-    transition: none;
-  }
-}
-
-/* Lift page sections above the fixed atmosphere.
-   Exclusions, all of which own their own layer and must not be flattened into
-   flow at z-index 1:
-   - `.site-nav` / `.site-nav__backdrop`: this rule has the same specificity as
-     `.site-nav` but lands later in the cascade, so without the exclusion the open
-     mobile sheet paints *under* every later section and the scrim stops being
-     fixed. Keep site-nav.css the single owner of the nav's layer.
-   - `.marketing-atmosphere`: the `:not()` list makes this rule (0,3,0), which
-     outranks the (0,2,0) `> .marketing-atmosphere` override below, so listing it
-     here is what keeps the field fixed and behind. The atmosphere is currently
-     hosted at the document root, not inside the shell, but this rule must not be
-     the thing that breaks if it ever moves back in. */
-.marketing-shell > *:not(.site-nav, .site-nav__backdrop, .marketing-atmosphere) {
   position: relative;
-  z-index: 1;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+}
+html.light .site-page {
+  --panel-fill: var(--landing-glass), #ffffffb5;
+  --panel-shadow: 0 20px 60px -32px #21406142, 0 3px 12px -8px #18395828, inset 0 1px #ffffffd4;
+  --panel-light: radial-gradient(ellipse 100% 66% at 0 0, #56b5ed1c, transparent);
+  --control-fill: #28435e09;
+  --control-hover: #28435e12;
 }
 
-/* Atmosphere stays fixed behind content, wherever it is hosted. */
-.marketing-shell > .marketing-atmosphere {
-  position: fixed;
-  z-index: 0;
+.site-page > .landing-ribbon {
+  height: clamp(480px, 52vw, 740px);
+  mask-image: linear-gradient(black 24%, transparent);
 }
-
-/* ---- Nav: continuous with page (no frosted band / no hard divider) --------
-   Same idea as `.underwater-landing .site-nav` — melts into the field. */
-.marketing-shell .site-nav {
-  border-bottom: 0;
-  background: linear-gradient(
-    to bottom,
-    hsl(var(--landing-bg) / 0.92) 0%,
-    hsl(var(--landing-bg) / 0.55) 55%,
-    hsl(var(--landing-bg) / 0) 100%
-  );
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+.site-page[data-reading] > .landing-ribbon {
+  height: clamp(315px, 30vw, 460px);
+  mask-image: linear-gradient(black, transparent 95%);
+}
+.site-page > main {
+  flex: 1;
+  width: var(--page-width);
+  min-width: 0;
+  margin-inline: auto;
+  padding-block: var(--page-top) clamp(72px, 11vh, 120px);
+}
+.site-page :where(h1, h2, h3, h4, h5, h6, button) {
+  font-family: inherit;
+}
+.site-page :where(h1, h2, h3, h4, h5, h6, [id]) {
+  scroll-margin-top: calc(var(--page-header-bottom) + 28px);
+}
+.site-page :is(.site-nav, .underwater-footer) a {
+  font-family: inherit;
+}
+.site-frame .site-nav__link[aria-current] {
+  position: relative;
   color: hsl(var(--landing-ink));
 }
-
-.marketing-shell .site-nav__link,
-.marketing-shell .site-nav__theme-toggle {
-  color: hsl(var(--landing-ink-muted));
+.site-frame .site-nav__link[aria-current]::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 -9px;
+  height: 1px;
+  background: currentColor;
+  opacity: 0.55;
+}
+.site-frame .site-nav__link[aria-current]:hover {
+  text-decoration: none;
+}
+.site-frame .site-nav__menu-link[aria-current] {
+  background: hsl(var(--landing-ink) / 0.07);
 }
 
-.marketing-shell .site-nav__theme-toggle:hover {
-  color: hsl(var(--landing-ink));
-  background: transparent;
-}
-
-.marketing-shell .site-nav__theme-toggle:hover {
-  background: hsl(var(--landing-ink) / 0.06);
-}
-
-/* Mobile sheet: frosted continuation of the bar (not a solid ink slab). */
-.marketing-shell .site-nav[data-open='true'] {
-  background: hsl(var(--landing-surface-1) / 0.9);
-  -webkit-backdrop-filter: saturate(1.2) blur(18px);
-  backdrop-filter: saturate(1.2) blur(18px);
-}
-
-.marketing-shell .site-nav__menu {
-  background: hsl(var(--landing-surface-1) / 0.9);
-  border-color: transparent;
-  box-shadow:
-    0 1px 0 hsl(var(--landing-border) / 0.3) inset,
-    0 18px 40px hsl(210 40% 8% / 0.18);
-  -webkit-backdrop-filter: saturate(1.2) blur(18px);
-  backdrop-filter: saturate(1.2) blur(18px);
-}
-
-html.dark .marketing-shell .site-nav[data-open='true'],
-html.dark .marketing-shell .site-nav__menu {
-  background: hsl(214 55% 7% / 0.92);
-  box-shadow:
-    0 1px 0 hsl(var(--landing-border) / 0.22) inset,
-    0 20px 48px hsl(214 80% 4% / 0.4);
-}
-
-/* Shared homepage footer on marketing pages — continuous with the field. */
-.marketing-shell .underwater-footer {
-  margin-top: clamp(2rem, 5vh, 3.5rem);
-}
-
-.marketing-shell .underwater-footer__inner {
-  width: var(--site-content-width);
-  border-top-color: hsl(var(--landing-border) / 0.4);
-}
-
-/* Shared type — quiet, not badge-y. */
-.marketing-shell .mkt-eyebrow {
-  display: block;
-  margin: 0 0 0.85rem;
-  color: hsl(var(--landing-ink-muted));
-  font-family: var(--lody-docs-font-sans);
-  font-size: 0.8rem;
-  font-weight: 500;
-  letter-spacing: 0.02em;
-}
-
-.marketing-shell .mkt-eyebrow-dot {
-  display: none;
-}
-
-.marketing-shell .mkt-title {
-  margin: 0;
-  color: hsl(var(--landing-ink));
-  font-family: var(--lody-docs-font-heading);
-  font-size: clamp(2.15rem, 4.2vw, 3.1rem);
-  font-weight: 650;
-  letter-spacing: -0.03em;
-  line-height: 1.08;
+.site-heading {
+  margin: 0 auto var(--page-gap);
+  text-align: center;
   text-wrap: balance;
 }
-
-.marketing-shell .mkt-lead {
-  margin: 0.9rem 0 0;
-  max-width: 38rem;
+.site-heading h1 {
+  font-size: clamp(44px, 4.9vw, 68px);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.043em;
+}
+.site-heading > p {
+  max-width: 620px;
+  margin: 19px auto 0;
   color: hsl(var(--landing-ink-muted));
-  font-size: clamp(0.98rem, 1.35vw, 1.08rem);
-  font-weight: 400;
-  line-height: 1.65;
+  font-size: clamp(16px, 1.38vw, 19px);
+  line-height: 1.55;
+  letter-spacing: -0.01em;
+}
+html.light .site-heading {
+  --landing-ink-muted: 207 43% 22%;
+  color: #0d293c;
+}
+.site-frame:is([data-locale^='zh'], [data-locale='ja'], [data-locale='ko']) .site-heading h1 {
+  font-size: clamp(38px, 4.5vw, 60px);
+  letter-spacing: -0.035em;
+  line-height: 1.18;
 }
 
-/* Reuse the same shader and fallback field, with a muted slate-lavender Nightly palette.
-   Only the atmosphere layer is recolored; text, logos and controls stay untouched. */
-.marketing-atmosphere--nightly {
-  filter: hue-rotate(38deg) saturate(0.32);
+/* Tinted surfaces avoid filtering the page as content scrolls. */
+.site-page :is(.pricing-card, .download-card, .blog-lead) {
+  border: 1px solid var(--landing-glass-edge);
+  border-radius: var(--panel-radius);
+  background: var(--panel-fill);
+  box-shadow: var(--panel-shadow);
+}
+.site-page :is(.pricing-card-featured, .download-card[data-active='true']) {
+  background: var(--panel-light), var(--panel-fill);
+  border-color: hsl(var(--landing-primary) / 0.32);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .site-frame.site-page {
+    --panel-fill: hsl(var(--landing-surface-1));
+  }
+}
+
+.site-page :is(.download-card__action, .pricing-card-cta) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.6rem;
+  min-height: 44px;
+  padding: 0.65rem 1rem;
+  border: 1px solid var(--landing-glass-edge);
+  border-radius: 11px;
+  background: var(--control-fill);
+  color: hsl(var(--landing-ink));
+  font: inherit;
+  font-weight: 500;
+  font-size: 0.925rem;
+  line-height: 1.45;
+  text-decoration: none;
+  transition:
+    background-color 0.18s ease,
+    opacity 0.18s ease;
+}
+.site-page :is(.download-card__action, .pricing-card-cta):hover {
+  background-color: var(--control-hover);
+}
+.site-page
+  :is(
+    .pricing-card-cta-primary,
+    .download-card[data-active='true'] .download-card__action:first-child
+  ) {
+  border-color: transparent;
+  color: hsl(var(--landing-bg));
+  background: hsl(var(--landing-ink));
+  box-shadow:
+    0 0 0 3px var(--landing-glass-edge),
+    inset 0 -1px 2px #0002;
+}
+.site-page
+  :is(
+    .pricing-card-cta-primary,
+    .download-card[data-active='true'] .download-card__action:first-child
+  ):hover {
+  opacity: 0.9;
+}
+
+.site-page :is(.blog-article, .cl-detail) {
+  max-width: 736px;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.site-page :is(.blog-back, .cl-back, .cl-permalink, .download-nightly__stable) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 400;
+  font-size: 14px;
+  color: hsl(var(--landing-ink-muted));
+  text-decoration: none;
+}
+.site-page :is(.blog-back, .cl-back, .cl-permalink, .download-nightly__stable):hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.site-page :is(.blog-back, .cl-back, .cl-permalink, .blog-lead__read, .blog-adjacent) svg {
+  width: 1em;
+  height: 1em;
+}
+.site-page :is(.blog-article-header, .cl-detail-header) {
+  padding-block: clamp(26px, 5vh, 48px) 32px;
+  margin-bottom: 34px;
+  border-bottom: 1px solid var(--page-rule);
+}
+.site-page :is(.blog-article-title, .cl-detail-title) {
+  margin: 16px 0 0;
+  font-size: clamp(32px, 3.5vw, 48px);
+  font-weight: 600;
+  line-height: 1.13;
+  letter-spacing: -0.036em;
+  text-wrap: balance;
+}
+.site-page :is(.blog-article-dek, .cl-detail-lead) {
+  margin-top: 18px;
+  color: hsl(var(--landing-ink-muted));
+  font-size: clamp(16px, 1.5vw, 19px);
+  line-height: 1.6;
+}
+@media (max-width: 768px) {
+  .site-page {
+    --page-width: min(92vw, calc(100% - 36px));
+    --page-top: 116px;
+    --page-gap: 34px;
+    --panel-radius: 18px;
+  }
+  .site-heading > p {
+    margin-top: 14px;
+  }
+  .site-page > .landing-ribbon {
+    height: 430px;
+  }
+}
+@media (max-width: 480px) {
+  .site-heading h1 {
+    font-size: clamp(34px, 10.8vw, 43px);
+  }
+}
+
+/* Release notes and posts share typesetting for Markdown and code. */
+.site-page :is(.blog-prose, .cl-prose) {
+  font-size: clamp(16px, 1.24vw, 17px);
+  line-height: 1.78;
+  color: hsl(var(--landing-ink) / 0.86);
+  overflow-wrap: anywhere;
+}
+:is(.blog-prose, .cl-prose) :is(h2, h3, h4) {
+  color: hsl(var(--landing-ink));
+  font-weight: 570;
+  line-height: 1.35;
+  letter-spacing: -0.02em;
+  margin: 1.85em 0 0.64em;
+}
+:is(.blog-prose, .cl-prose) h2 {
+  font-size: 1.42em;
+}
+:is(.blog-prose, .cl-prose) h3 {
+  font-size: 1.18em;
+}
+:is(.blog-prose, .cl-prose) h4 {
+  font-size: 1em;
+}
+:is(.blog-prose, .cl-prose) :is(p, ul, ol) {
+  margin: 0.95em 0;
+}
+:is(.blog-prose, .cl-prose) ul {
+  list-style: disc;
+  padding-inline-start: 1.24em;
+}
+:is(.blog-prose, .cl-prose) ol {
+  list-style: decimal;
+  padding-inline-start: 1.24em;
+}
+:is(.blog-prose, .cl-prose) li {
+  margin: 0.42em 0;
+  padding-inline-start: 0.21em;
+}
+:is(.blog-prose, .cl-prose) li::marker {
+  color: hsl(var(--landing-ink-muted));
+}
+:is(.blog-prose, .cl-prose) a {
+  color: inherit;
+  text-decoration: none;
+}
+:is(.blog-prose, .cl-prose) a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+:is(.blog-prose, .cl-prose) :not(pre) > code {
+  background: var(--control-fill);
+  padding: 0.12em 0.32em;
+  border-radius: 5px;
+  font-size: 0.89em;
+}
+:is(.blog-prose, .cl-prose) :not(figure) > pre {
+  overflow-x: auto;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--page-rule);
+  margin-block: 1.25em;
+  background: hsl(var(--landing-surface-1));
+  font-size: 14px;
+}
+:is(.blog-prose, .cl-prose) :is(img, video) {
+  max-width: 100%;
+  height: auto;
+  border-radius: 12px;
+  outline: 1px solid var(--page-rule);
+  outline-offset: -1px;
+  margin-block: 1.6em;
+}
+:is(.blog-prose, .cl-prose) hr {
+  border-color: var(--page-rule);
+  margin-block: 2em;
+}
+:is(.blog-prose, .cl-prose) blockquote {
+  margin-block: 1.15em;
+  border-inline-start: 2px solid hsl(var(--landing-primary) / 0.48);
+  color: hsl(var(--landing-ink-muted));
+  padding-inline-start: 1em;
+}
+:is(.blog-prose, .cl-prose) table {
+  display: block;
+  overflow: auto;
+  text-align: start;
+  font-size: 0.9em;
+}
+:is(.blog-prose, .cl-prose) :is(th, td) {
+  padding: 8px 12px;
+  border: 1px solid var(--page-rule);
+}
+:is(.blog-prose, .cl-prose) > :first-child {
+  margin-top: 0;
+}
+:is(.blog-prose, .cl-prose) > :last-child {
+  margin-bottom: 0;
+}
+
+:is(.blog-adjacent, .cl-pager) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+  margin-top: 64px;
+  border-top: 1px solid var(--page-rule);
+  padding-top: 28px;
+}
+:is(.blog-adjacent, .cl-pager) a {
+  display: grid;
+  gap: 6px;
+  align-content: start;
+  color: inherit;
+}
+:is(.blog-adjacent__link--next, .cl-pager-link--next) {
+  grid-column: 2;
+  justify-items: end;
+  text-align: end;
+}
+:is(.blog-adjacent__label, .cl-pager-dir, .cl-pager-version) {
+  font-size: 14px;
+  display: flex;
+  gap: 6px;
+  color: hsl(var(--landing-ink-muted));
+  align-items: center;
+}
+:is(.blog-adjacent, .cl-pager) a:hover :is(.blog-adjacent__title, .cl-pager-label) {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+:is(.download-meta, .blog-meta) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  line-height: 1.5;
+  gap: 5px 10px;
+  font-size: 14px;
+  color: hsl(var(--landing-ink-muted));
+}
+.download-meta {
+  justify-content: center;
+  margin-top: 16px;
+}
+.download-meta__version {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.download-meta__version b {
+  color: hsl(var(--landing-ink));
+  font-weight: 510;
+}
+:is(.download-meta__dot, .blog-meta-dot) {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.65;
 }

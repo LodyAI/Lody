@@ -27,7 +27,10 @@ export const DocsRoutePage = lazyRouteComponent(
   'DocsRoutePage'
 );
 
-export async function preloadDocsContent(locale: SiteLocale, docPath: string) {
+export async function preloadDocsContent(locale: SiteLocale, data: DocsRouteData) {
   // Both the layout and the article must be ready before the router restores anchors.
-  await Promise.all([DocsRoutePage.preload?.(), preloadArticle('docs', locale, docPath)]);
+  await Promise.all([
+    DocsRoutePage.preload?.(),
+    preloadArticle('docs', locale, data.docPath, data.hasPreviews),
+  ]);
 }

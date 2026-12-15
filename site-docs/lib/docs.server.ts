@@ -30,6 +30,8 @@ export async function loadDocsRouteData(
     path,
     faqJsonLd: faqJsonLd(docsFaqForPath(path)),
     docPath: page.path,
+    // Evaluate this once during prerender. No registry of filenames to keep in sync.
+    hasPreviews: /<[A-Z]\w*Preview\b/u.test(await page.data.getText('raw')),
     pageTree: await source.serializePageTree(source.getPageTree()),
     toc: page.data.toc.map((item) => ({
       ...item,

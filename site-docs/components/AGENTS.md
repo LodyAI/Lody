@@ -49,13 +49,23 @@ Screenshot notes live in
   `scripts/generate-landing-agents.mjs`, then run
   `pnpm --filter @lody/site-docs generate:landing-agents`.
 
+## Subpages
+
+- SitePage owns the subpage navigation, static water background and footer.
+  Docs keeps Fumadocs search and navigation. Theme and locale live in SiteNav.
+  Avoid a second set of controls in the sidebar and table of contents.
+- Render the changelog index from metadata. Keep direct links and native
+  disclosures for the archive. Never preload every release on the index.
+
 ## Article rendering
 
 - Import the generated browser collection and MDX renderers inside
   `preloadArticle` in `article-content.tsx`. Route heads are eager. A top-level
   import makes the landing pay for the whole MDX registry and code highlighter.
   Preload the matching article and docs layout before hydration. A deferred
-  heading can break direct fragment navigation.
+  heading can break direct fragment navigation. Only documents embedding
+  preview tags should import docs-previews.ts. Preserve both variants when
+  navigating between documents of the same language.
 - `docs-replica/` uses pure `@lody/views` in `SiteViewsPreviewScope` and the
   remaining `landing-replica/` primitives with `.lody-app-preview` tokens from
   `app/global.css`. Keep previews independent of app runtime imports and real data.

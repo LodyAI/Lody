@@ -1,6 +1,6 @@
 import '@site/app/legal.css';
 import { ArticleContent, preloadArticle } from '@site/components/article-content';
-import { SiteNav } from '@site/components/site-nav';
+import { SitePage } from './site-page';
 import type { LegalPageEntry, PageLocale } from '@site/lib/pages';
 
 export async function preloadLegalPageContent(locale: PageLocale, docPath: string) {
@@ -9,8 +9,7 @@ export async function preloadLegalPageContent(locale: PageLocale, docPath: strin
 
 export function LegalPage({ entry, locale }: { entry: LegalPageEntry; locale: PageLocale }) {
   return (
-    <div className="landing-page-root legal-page-root">
-      <SiteNav locale={locale} />
+    <SitePage locale={locale} reading>
       <main className="legal-page">
         <article className="legal-page__article max-w-3xl">
           <header className="legal-page__header">
@@ -22,6 +21,6 @@ export function LegalPage({ entry, locale }: { entry: LegalPageEntry; locale: Pa
           </div>
         </article>
       </main>
-    </div>
+    </SitePage>
   );
 }

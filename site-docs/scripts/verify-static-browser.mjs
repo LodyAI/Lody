@@ -98,7 +98,7 @@ function snapshot(page) {
     paragraphs: [...document.querySelectorAll('main p, #nd-page p')]
       .map((el) => el.textContent.trim())
       .filter(Boolean),
-    articleText: document.querySelector('#nd-page .prose, .blog-prose')?.innerText,
+    articleText: document.querySelector('#nd-page .prose, .blog-prose, .cl-prose')?.innerText,
     text: (document.querySelector('main, #nd-page') ?? document.body).innerText,
     stylesheets: [...document.querySelectorAll('link[rel~="stylesheet"][href]')].map(
       (el) => el.href
@@ -627,6 +627,30 @@ const navName = (prefix, mobile) =>
       : 'Primary';
 
 async function navigation() {
+  const releaseContext = await newContext({ js: false, mobile: true });
+  try {
+    await run('All releases remain reachable on a phone without JavaScript', async () => {
+      const page = await releaseContext.newPage();
+      await page.goto(origin + '/changelog/');
+      const releases = pagePaths.filter((path) => /^\/changelog\/.+/u.test(path));
+      assert.ok(releases.length > 0);
+      const links = await page
+        .locator('main a[href^="/changelog/"]')
+        .evaluateAll((anchors) => anchors.map((a) => a.pathname));
+      assert.deepEqual(new Set(links.map(normalize)), new Set(releases.map(normalize)));
+      const oldest = page.locator('main details').last();
+      await oldest.locator('summary').click();
+      const link = oldest.getByRole('link').last();
+      const path = await link.getAttribute('href');
+      const version = await link.locator('span').innerText();
+      await link.click();
+      await page.waitForURL((url) => url.pathname === path);
+      assert.equal(await page.locator('h1').innerText(), version);
+      assert.ok((await snapshot(page)).articleText?.length > 40);
+    });
+  } finally {
+    await releaseContext.close();
+  }
   for (const mobile of [false, true]) {
     const context = await newContext({ mobile });
     try {
@@ -960,7 +984,12 @@ async function anchors() {
           await page.goto(`${origin}${prefix}/docs/session/`);
           await settled(page);
           if (mobile) await page.getByRole('button', { name: 'Open Sidebar', exact: true }).click();
-          await clickTo(page, page.locator(`a[href="${source}"]`).first(), normalize(source));
+          // The site header also links to /docs/. Use the open docs sidebar
+          // so both screen sizes exercise the Fumadocs link adapter.
+          const sidebarLink = page
+            .locator('a[href="' + source + '"]:visible:not(.site-nav *)')
+            .first();
+          await clickTo(page, sidebarLink, normalize(source));
           const expectedHref = `${prefix}/docs/cli/${query}#${encodeURI(id)}`;
           const link = page.locator('#nd-page').getByRole('link', {
             name: prefix ? 'CLI 命令' : 'Daemon Mode',

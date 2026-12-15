@@ -20,6 +20,7 @@ import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
 import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
 import { LandingDownloads } from './landing-hero-download';
 import { CopyCommand, FeatureRail, ThemedCapture } from './landing-interactions';
+import { canUseRichEffects } from '@site/lib/site-effects';
 import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
 import { LandingPromoBanner } from './promo-banner';
@@ -193,7 +194,7 @@ function liftPanel(event: PointerEvent<HTMLDivElement>) {
   if (event.pointerType !== 'mouse') return;
   const panel = event.currentTarget;
   if (!panel.hasAttribute('data-lifted')) {
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (!canUseRichEffects()) return;
     panel.dataset.lifted = '';
   }
   const rect = panel.getBoundingClientRect();
@@ -209,15 +210,7 @@ function GlassPanel({ machine, children }: { machine: boolean; children: ReactNo
   const stage = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const host = stage.current;
-    const connection = (navigator as Navigator & { connection?: { saveData?: boolean } })
-      .connection;
-    if (
-      !host ||
-      connection?.saveData ||
-      !window.WebGL2RenderingContext ||
-      !window.IntersectionObserver
-    )
-      return;
+    if (!host || !window.IntersectionObserver || !canUseRichEffects()) return;
 
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     let dispose: (() => void) | undefined;
@@ -458,7 +451,7 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
   return (
-    <div className="landing-home" data-locale={locale}>
+    <div className="site-frame landing-home" data-locale={locale}>
       <SiteAnchor className="landing-skip" href="#main-content">
         {t.skipToContent}
       </SiteAnchor>

@@ -5,15 +5,12 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
 
 - `app/` is CSS-only. Do not add route logic here; framework boundary files live under
   `src/` (see [`../src/AGENTS.md`](../src/AGENTS.md)).
-- `reading-theme.css` owns the dark **reading** palette (`--ink-*`) shared by blog and
-  docs, and is the single source of truth for both: `blog.css` maps the `--landing-*`
-  tokens onto it and the same file remaps Fumadocs' `--color-fd-*`. It exists because
-  the stock grounds (marketing `222 55% 9.6%`, Fumadocs ocean `220 60% 8%`) are too
-  saturated for long-form reading. It also cancels the ocean preset's `.dark body` blue
-  glow. Light mode intentionally keeps stock values.
-- Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
-  `--mkt-*` and reference no `fd-` token, which is what keeps the reading override off
-  them — check that before moving a component between marketing and reading surfaces.
+- The site-frame class supplies the homepage palette and typography. Subpages
+  use marketing-shell.css for their static water header, surfaces and reading
+  widths. Avoid backdrop filters on large panels or touch devices.
+- reading-theme.css maps the shared palette onto Fumadocs. Keep the desktop
+  sidebar and table of contents below the site navigation. On mobile, search,
+  the drawer and the section picker share a row. Test anchor offsets in both.
 - `landing-first-paint.css` owns the homepage theme, navigation overrides, hero,
   responsive picture and download links. `landing-home.css` covers the story,
   promo strip, closing section and shared footer. Pricing uses `pricing.css`.

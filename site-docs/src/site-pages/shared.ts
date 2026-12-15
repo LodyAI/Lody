@@ -107,6 +107,7 @@ export type SerializedTocItem = Omit<TOCItemType, 'title'> & {
 };
 
 export type DocsRouteData = {
+  hasPreviews: boolean;
   title: string;
   description?: string;
   path: string;

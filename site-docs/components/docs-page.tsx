@@ -1,5 +1,5 @@
-import { DocsTocLanguageSelect } from '@site/components/docs-toc-language-select';
-import { DocsSidebarFooter } from '@site/components/docs-sidebar-footer';
+import { SitePage } from './site-page';
+import { docsLabel } from './site-nav';
 import { ArticleContent } from '@site/components/article-content';
 import { baseOptions } from '@site/lib/layout.shared';
 import { deserializePageTree } from 'fumadocs-core/source/client';
@@ -21,31 +21,29 @@ export function DocsRoutePage({ locale, data }: { locale: SiteLocale; data: Docs
   const titleId = titleAnchor ? decodeURIComponent(titleAnchor.slice(1)) : undefined;
 
   return (
-    <DocsLayout
-      {...baseOptions(locale)}
-      tree={deserializePageTree(data.pageTree)}
-      sidebar={{
-        defaultOpenLevel: 1,
-        footer: <DocsSidebarFooter />,
-      }}
-    >
-      <DocsPage
-        toc={deserializeToc(data.toc)}
-        tableOfContent={{
-          header: <DocsTocLanguageSelect />,
-        }}
-        tableOfContentPopover={{
-          header: <DocsTocLanguageSelect />,
-        }}
-      >
-        <DocsTitle id={titleId} className="scroll-m-28">
-          {data.title}
-        </DocsTitle>
-        <DocsDescription>{data.description}</DocsDescription>
-        <DocsBody>
-          <ArticleContent collection="docs" locale={locale} docPath={data.docPath} />
-        </DocsBody>
-      </DocsPage>
-    </DocsLayout>
+    <SitePage locale={locale} reading>
+      <main className="docs-content">
+        <DocsLayout
+          {...baseOptions(locale, docsLabel(locale))}
+          tree={deserializePageTree(data.pageTree)}
+          sidebar={{ defaultOpenLevel: 1 }}
+        >
+          <DocsPage toc={deserializeToc(data.toc)}>
+            <DocsTitle id={titleId} className="scroll-m-28">
+              {data.title}
+            </DocsTitle>
+            <DocsDescription>{data.description}</DocsDescription>
+            <DocsBody>
+              <ArticleContent
+                collection="docs"
+                locale={locale}
+                docPath={data.docPath}
+                hasPreviews={data.hasPreviews}
+              />
+            </DocsBody>
+          </DocsPage>
+        </DocsLayout>
+      </main>
+    </SitePage>
   );
 }

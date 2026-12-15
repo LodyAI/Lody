@@ -13,6 +13,7 @@ import {
 
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useTheme } from 'fumadocs-ui/provider/base';
+import { canUseRichEffects } from '@site/lib/site-effects';
 import { type MouseEvent, useCallback, useEffect, useId, useRef, useState } from 'react';
 
 type SiteNavProps = {
@@ -287,12 +288,7 @@ function ThemeToggle({ ariaLabel }: { ariaLabel: string }) {
 }
 
 /**
- * Route these links through the router instead of letting the browser do a full
- * document load. Beyond being faster, it is what keeps the shared WebGL field in
- * `MarketingAtmosphereHost` alive across price ↔ download ↔ changelog: a document
- * navigation tears down the GL context and the canvas has to fade back in from the
- * CSS gradient, which reads as the background blinking dark on every switch.
- *
+ * Navigate within the site without a full document reload.
  * The `href` stays on the anchor so middle-click, cmd-click, "copy link" and
  * crawlers all behave normally; only an unmodified primary click is intercepted.
  */
@@ -312,17 +308,23 @@ function useRouteLink() {
   );
 }
 
+export function docsLabel(locale: SiteLocale) {
+  return copy[locale].docs;
+}
+
 export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
   const t = copy[locale];
   const location = useLocation();
   const menuId = useId();
   const langMenuId = useId();
   const [open, setOpen] = useState(false);
+  const [glass, setGlass] = useState(false);
   const [langOpen, setLangOpen] = useState(false);
   const menuRef = useRef<HTMLDetailsElement>(null);
   const langRef = useRef<HTMLDetailsElement>(null);
 
   useEffect(() => {
+    setGlass(canUseRichEffects());
     // Preserve native disclosures opened before hydration completed.
     setOpen(menuRef.current?.open ?? false);
     setLangOpen(langRef.current?.open ?? false);
@@ -338,6 +340,11 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
     { label: t.download, href: localizeSitePath('/download', locale) },
   ];
 
+  function currentSection(href: string) {
+    const current = location.pathname.replace(/\/$/u, '');
+    if (current === href) return 'page';
+    return current.startsWith(`${href}/`) ? 'location' : undefined;
+  }
   const languageItems = SITE_LOCALES.map((targetLocale) => ({
     locale: targetLocale,
     label: SITE_LOCALE_META[targetLocale].label,
@@ -392,7 +399,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
 
   return (
     <>
-      <header className="site-nav" data-open={open}>
+      <header className="site-nav" data-open={open} data-glass={glass || undefined}>
         <div className="site-nav__inner">
           <SiteAnchor className="site-nav__brand" href={homeHref} onClick={routeLink(homeHref)}>
             <img alt="" decoding="async" height={24} src="/landing/mark.webp" width={24} />
@@ -402,6 +409,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
             <nav aria-label={t.primaryNav} className="site-nav__links">
               {navItems.map((item) => (
                 <SiteAnchor
+                  aria-current={currentSection(item.href)}
                   className="site-nav__link"
                   href={item.href}
                   key={item.href}
@@ -475,6 +483,7 @@ export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
                   <nav aria-label={t.primaryMobileNav} className="site-nav__menu-links">
                     {navItems.map((item) => (
                       <SiteAnchor
+                        aria-current={currentSection(item.href)}
                         className="site-nav__menu-link"
                         href={item.href}
                         key={item.href}

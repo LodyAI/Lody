@@ -7,9 +7,12 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   and is the one path source. `generate-sitemap.mjs` writes the Sitemap Index `public/sitemap.xml`
   and per-locale `public/sitemap-<locale>.xml` files with content-derived `<lastmod>` dates from
   git history and MDX frontmatter (omitting `<lastmod>` when no reliable content date exists).
-- `generate-docs-search.mjs` writes the multilingual, browser-side docs index to
-  `public/docs-search.json`. Docs search stays local and must not depend on a runtime
-  API or hosted search service.
+- generate-docs-search.mjs builds a search index per language and the combined
+  docs-search.json for existing clients. Search is local. Load just the current
+  language on first use.
+- compress-article-images.mjs refreshes the checked-in size table and WebP
+  derivatives of inline PNG images and blog covers using cwebp. Run it when changing source
+  screenshots. The site build only consumes the table and images.
 - `generate-llms.mjs` validates docs title/description frontmatter and generates root
   `public/llms.txt` + `public/llms-full.txt` from the sidebar-ordered English docs,
   then any remaining English MDX (including `compare/`) so crawler-only pages still

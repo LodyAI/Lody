@@ -7,46 +7,26 @@ and [`site-docs/components/AGENTS.md`](../../site-docs/components/AGENTS.md);
 file-by-file ownership is in [`site-docs/README.md`](../../site-docs/README.md).
 Capture settings and visual checks live in `site-docs/context/landing-demos.md`.
 
-## Marketing shell palette
+## Shared appearance and rendering cost
 
-`marketing-shell` is a deep-ocean field for pricing, download and changelog:
-ice ink, restrained aqua, seamless nav. Surfaces share one atmosphere hue
-(~208 navy-teal) through the `--mkt-panel-*` frosted panels. Light mode is
-shallow water with dark ink; dark mode is abyss with
-ice ink.
+SitePage reuses the homepage navigation, static water image and footer.
+The background ends near the top of the page. Article pages use a shorter
+fade to keep the text readable. Light and dark themes share this layout.
+Large panels use tinted fills. Only the small navigation bar on capable
+desktops can use backdrop blur.
 
-## Ambient field cost and pacing
+The previous fixed water field sampled and blended textures even while a
+visitor was reading. A long changelog also loaded every MDX article and its
+illustrations. The index now renders localized descriptions from frontmatter.
+Earlier releases are grouped by month with native disclosures. Every release
+has a normal link and only opening it loads the full article. The article
+compiler adds dimensions and lazy loading to inline screenshots.
 
-`components/marketing-atmosphere.tsx` samples at up to 15Hz into two
-full-drawing-buffer textures and blends cached endpoints on display frames, at
-most 60 per second; a frame identical to the one on screen is not redrawn.
-Every presented frame also makes the compositor re-blur the frosted
-`--mkt-panel-*` panels over the canvas, which is why presentation is capped.
-
-The field is an expensive pass: four `warped()` calls per pixel at about 100
-`sin()` each. Two of them are the forward-difference taps feeding `ridge`, one
-ridge step (0.016 field units, about 27px on a 1620px buffer) to the right and
-above. They look redundant but carry the filigree, so they are never replaced
-by a cheaper difference. Temporal samples instead split the field
-(`marketing-atmosphere-shaders.ts`): pass one stores `n` and `n2` as 16-bit
-fixed point in an RGBA8 target that extends one ridge step past the right and
-top edges, and pass two reads the taps as exact neighbour texels. The step is
-rounded to whole buffer pixels (under 2% change on desktop-sized canvases). On
-SwiftShader at 960×540 the split sample is about 1.8× cheaper than the single
-pass, and differs from it by at most 2/255 per channel (mean under 0.07/255).
-The single-pass program remains for still frames when the split target cannot
-be allocated.
-
-Sample pacing keeps the field near 20% of GPU time. It uses a GPU timer query
-where the browser exposes one (`EXT_disjoint_timer_query_webgl2` on WebGL2, the
-WebGL1 extension otherwise). Without a timer, a WebGL2 fence measures the sample;
-because fence status reaches script frames after the GPU finishes, the sampler
-subtracts the latency of a reference fence placed after a cheap present frame.
-A sample that takes 25ms or more drops presentation to 30fps. The floor was
-12ms while no browser exposed the timer the old code read; once timers worked,
-12ms fired on an M2 Max at dpr 2 and halved its blend rate (~38fps measured). Software
-rasterisers (SwiftShader, llvmpipe) get one still frame, as reduced motion does:
-an animated full-screen sample costs them seconds of every CPU core.
+The static version is the default on touch devices, with data saving enabled,
+and on machines reporting at most four logical processors or 4 GiB of memory.
+To check for regressions, profile a fresh page on mobile with normal motion
+settings, scroll to the end and check idle frames after scrolling stops.
+Opening a subpage should never create a WebGL context.
 
 ## Homepage rendering
 
@@ -71,7 +51,7 @@ The hero and closing section reuse a compressed first frame. After load and
 idle, the hero can run `landing-light.ts` at up to 30 fps. The stationary
 grain sits on a separate CSS layer. The renderer pauses offscreen and in
 background tabs. Reduced motion, data saving and WebGL failure all keep the
-poster. The shared marketing field above stays inactive here.
+poster.
 
 The previous homepage used a full-screen three.js point cloud, a terrain worker
 and scripted previews after the hero. Deferring those imports reduced contention
@@ -89,7 +69,9 @@ Route metadata is part of the initial client graph. Loading the MDX registry
 there also downloads code highlighting, docs previews and unrelated content.
 Article loaders fetch those modules only for matching routes. The docs layout
 and the selected article both finish loading before hydration so direct links
-to a heading retain a scroll target. Search loads on first use.
+to a heading retain a scroll target. Only documentation with preview tags
+needs the product view library. Search fetches the current language index
+on first use and normalizes it once.
 
 ## Why pricing carries no clock
 

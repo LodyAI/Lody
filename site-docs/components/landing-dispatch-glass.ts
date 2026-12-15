@@ -133,6 +133,7 @@ void main() {
 
 export function makeGlass(canvas: HTMLCanvasElement) {
   const gl = canvas.getContext('webgl2', {
+    failIfMajorPerformanceCaveat: true,
     alpha: true,
     antialias: true,
     depth: false,

@@ -19,22 +19,17 @@ visual checks are in [`README.md`](README.md).
   app-id-only. For conversation-only native links and recovery credentials,
   follow [domain association policy](public/AGENTS.md#domain-association-policy).
 
-## Marketing shell (pricing / download / changelog)
+## Public pages
 
-- These pages use `marketing-shell`: ice ink, restrained aqua, **seamless nav**
-  (gradient fade — no frosted bar / hard divider), `--mkt-panel-*` frosted panels on the
-  shared ~208 navy-teal atmosphere hue. Light and dark are both supported.
-- Ambient field: `components/marketing-atmosphere.tsx` (GLSL in
-  `marketing-atmosphere-shaders.ts`) — one fixed full-screen WebGL field with `uTheme`
-  (tracks `html.dark`), mid-density caustics, dpr≤1.5, paused on hidden tab; reduced
-  motion and software rasterisers get one still frame; CSS gradient fallback until
-  ready. Texture allocation failure must retain the direct 30fps renderer. Do not fold
-  the two gradient taps feeding `ridge` into a cheaper finite difference — they carry
-  the filigree; the split sampler reads them as exact neighbour texels of the full
-  `warped()` field. Do not lower temporal texture resolution or shader quality as a
-  performance shortcut.
-- The field is **hosted once** via `MarketingAtmosphereHost` in `site-root-provider`
-  (price / download / changelog share one GL context; off-route pauses without teardown).
+- The homepage and SitePage share navigation, footer, the two theme palettes
+  and the first frame of the water background. Subpages always show a static
+  image at the top and fade out before long reads. They allocate no WebGL
+  context. The homepage can enhance the hero and two panels on capable
+  desktops. Keep the static version on touch, reduced motion, data saving and
+  constrained hardware. Avoid full-screen blur on scroll.
+- The changelog index uses localized frontmatter summaries. Link every
+  older release under a native month disclosure. Load the matching article
+  body only on its detail route. Preserve links without JavaScript.
 - Pricing content lives in `components/pricing-page.tsx` + `app/pricing.css` (Vue-ported table +
   plans + FAQ). Prerendered HTML keeps standard list pricing (`$8`/seat/mo (`$96`/yr),
   monthly `$10`) so static HTML never depends on a build clock; after mount,
@@ -42,11 +37,9 @@ visual checks are in [`README.md`](README.md).
   `VITE_PUBLIC_PROMO_URL` / `VITE_CONVEX_SITE_URL` (`/api/billing/public-promo`) on `/price`
   and in the narrow strip below `SiteNav` on the landing page, expiring immediately at
   the server-authoritative `endsAt`. Billing toggle animates via `@number-flow/react`
-  (digit odometer) and the billing note swap.
-- Marketing pages (landing/pricing/changelog/download) must stay on `--landing-*` /
-  `--mkt-*` and reference no `fd-` token — check that before moving a component between
-  marketing and reading (blog/docs) surfaces.
-- Nightly uses standalone `/download/nightly` pages and recolors the shared atmosphere.
+  (digit odometer) and updates the billing note.
+- Nightly keeps a separate /download/nightly page, manifest and stable link.
+  SitePage owns the visual treatment in both themes.
 
 ## Content pipeline and build
 

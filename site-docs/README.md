@@ -50,9 +50,11 @@ builds to `site-docs/out/client`. Binding rules live in
   goals, quota, usage, and notification chrome. They use pure `@lody/views`
   in `SiteViewsPreviewScope` alongside the remaining site-owned primitives.
   They accept synthetic data and a locale and never import the app runtime.
-- `components/marketing-atmosphere.tsx` — the shared marketing ambient field,
-  hosted once by `components/site-root-provider.tsx`; its GLSL (single-pass and
-  split field, temporal blend) is in `components/marketing-atmosphere-shaders.ts`.
+- components/site-page.tsx shares the homepage navigation, footer and static
+  waterline across the site. app/marketing-shell.css styles shared surfaces
+  and typography. app/reading-theme.css adapts the Docs layout.
+- components/changelog.tsx renders six recent summaries and a monthly archive
+  of direct links. Release details and posts use the same reading width.
 - `components/pricing-page.tsx` — pricing table, plans, and FAQ.
 
 ## Changing landing visuals
@@ -62,7 +64,17 @@ the scroll sections. The static build inlines the same files so deferred styles
 do not move the screenshot. Check both themes and both screenshot shapes with
 the [capture and review guide](context/landing-demos.md). The
 [marketing internals](../.agents/docs/site-landing-and-marketing.md) describe
-how the homepage avoids loading the renderer used by other marketing pages.
+when the optional hero and glass renderers load.
+
+## Updating screenshots and blog covers
+
+Keep original images under `public/_docs-assets`. To add a responsive blog
+cover, list its original path and dimensions in `scripts/blog-covers.json`.
+After changing a cover or an inline PNG, run
+`node scripts/compress-article-images.mjs` from site-docs with cwebp installed.
+Review the generated WebP, size table and the article at mobile and desktop
+widths. The MDX compiler adds dimensions and native lazy loading. The
+compression tool is only needed to refresh the tracked assets.
 
 ## Local development
 
