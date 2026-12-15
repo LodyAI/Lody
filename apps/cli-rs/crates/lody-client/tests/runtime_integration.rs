@@ -2651,6 +2651,18 @@ async fn attach_workspace_routes_e2ee_bucket_and_rejects_unknown_mode() {
         ) -> PortResult<Vec<u8>> {
             Ok(payload.to_vec())
         }
+
+        async fn content_grant(
+            &self,
+            _workspace_id: &WorkspaceId,
+            _genesis: &str,
+        ) -> PortResult<StreamsSyncToken> {
+            Ok(StreamsSyncToken {
+                token: "enc-grant-tok".to_string(),
+                sync_url: "https://streams.invalid".to_string(),
+                expires_at_epoch_ms: 2_000_000_000_000,
+            })
+        }
     }
 
     let e2ee = Arc::new(ConfigurableModeE2eeEngine {
@@ -2732,6 +2744,7 @@ async fn attach_workspace_routes_e2ee_bucket_and_rejects_unknown_mode() {
     let enc_remote = find_remote(&ws_enc).expect("encrypted remote configured");
     assert!(enc_remote.encrypted);
     assert_eq!(enc_remote.bucket.as_deref(), Some("lody-ec"));
+    assert_eq!(enc_remote.auth_token.as_deref(), Some("enc-grant-tok"));
     assert_eq!(
         enc_remote.aad_domain.as_deref(),
         Some(format!("lody-e2ee:{genesis_hash}").as_str())

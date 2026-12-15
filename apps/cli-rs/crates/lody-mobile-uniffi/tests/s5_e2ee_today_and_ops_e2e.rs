@@ -1877,6 +1877,16 @@ impl RemoteMachineRpcPort for MockRemoteRpc {
                 ],
                 "truncated": false
             }),
+            "local-project/control" if payload["request"]["type"] == "local-project/list-dir" => {
+                json!({
+                    "status": "ok",
+                    "entries": [
+                        { "name": "src", "type": "directory", "sizeBytes": 0 },
+                        { "name": "Cargo.toml", "type": "file", "sizeBytes": 420 }
+                    ],
+                    "truncated": false
+                })
+            }
             "file/preview" => json!({
                 "status": "ok",
                 "kind": "text",
@@ -2198,7 +2208,7 @@ async fn s5_collab_discovery_settings_schedules_and_code_collab_rpcs() {
     assert!(unlink.is_object());
 
     // 2. Settings & Schedules RPCs
-    let sched_create = runtime
+    let sched_err = runtime
         .runtime_call(
             Some(&ws),
             "scheduleCommand",
@@ -2215,8 +2225,42 @@ async fn s5_collab_discovery_settings_schedules_and_code_collab_rpcs() {
             }),
         )
         .await
-        .expect("scheduleCommand create");
-    assert_eq!(sched_create["scheduleId"], "sch-1");
+        .expect_err("scheduleCommand must fail closed without daemon-owned definition");
+    assert_eq!(sched_err.kind, PortErrorKind::CapabilityUnavailable);
+    assert_eq!(sched_err.message, "unsupported_method: scheduleCommand");
+
+    // Seed daemon-owned schedule registry row & schedule doc for read projections (`schedules` / `scheduleDetail`).
+    ns.flock("ws-ops-1:sr")
+        .batch(
+            vec![flock_put_val(
+                &["schedule", "sch-1"],
+                &json!({
+                    "scheduleId": "sch-1",
+                    "title": "Nightly Build Check",
+                    "ownerId": "user-1",
+                    "machineId": "m-ops-1",
+                    "enabled": true,
+                    "trigger": { "kind": "manual" },
+                    "destination": { "kind": "new_session" },
+                    "activationId": "act-1",
+                    "definitionFingerprint": "fp-1",
+                    "createdAt": 1_760_000_000_000.0,
+                    "updatedAt": 1_760_000_000_000.0,
+                }),
+            )],
+            None,
+        )
+        .await
+        .expect("seed schedule registry row");
+    let sched_doc = ns.doc("schedule-sch-1", None);
+    let sched_patch: WirePatch = serde_json::from_value(json!([
+        { "op": "set", "path": ["prompt"], "value": "cargo check" }
+    ]))
+    .expect("schedule patch");
+    sched_doc
+        .apply_patch(sched_patch.0, None)
+        .await
+        .expect("seed schedule doc");
 
     let schedules = runtime
         .runtime_call(Some(&ws), "schedules", json!({ "workspaceId": "ws-ops-1" }))
@@ -2233,6 +2277,7 @@ async fn s5_collab_discovery_settings_schedules_and_code_collab_rpcs() {
         .await
         .expect("scheduleDetail");
     assert_eq!(sched_detail["item"]["title"], "Nightly Build Check");
+    assert_eq!(sched_detail["prompt"], "cargo check");
 
     let mach_settings = runtime
         .runtime_call(
@@ -2699,7 +2744,7 @@ fn workspace_read_only_allows_e2ee_unlock_and_sync_while_blocking_writes() {
         let att = viewer
             .e2ee_attachment_token(ws_id.clone())
             .expect("viewer can mint attachment token for downloads");
-        assert_eq!(att.token, "att-tok-s5-1");
+        assert_eq!(att, "att-tok-s5-1");
 
         let _opened = viewer
             .today_open_page(

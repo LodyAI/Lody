@@ -7,8 +7,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEventV2, MobileClientStatus,
-    MobileE2eeAttachmentToken, MobileEventListenerV2, MobileExternalDocUpdate,
-    MobileKekCustodyBridge, MobileProductionConfig, open_mobile_lody_client_production,
+    MobileEventListenerV2, MobileExternalDocUpdate, MobileKekCustodyBridge, MobileProductionConfig,
+    open_mobile_lody_client_production,
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -241,6 +241,14 @@ fn production_client_hits_real_loopback_http_uses_system_clock_and_releases_lock
         )
         .expect("start production client #1");
     assert!(matches!(client.status(), MobileClientStatus::Ready { .. }));
+    let host_bridge = client
+        .host_bridge_adapter()
+        .expect("host_bridge_adapter lock")
+        .expect("host_bridge_adapter attached after start_v2");
+    assert!(
+        host_bridge.remote_machine_rpc().is_some(),
+        "production MobileLodyClient must wire StreamsRemoteMachineRpc into MobileHostBridgeAdapter"
+    );
 
     // 1. Live control plane HTTP check (`POST /api/query`) uses MobileAuthBridge Bearer token.
     let status_json = client
@@ -1118,13 +1126,11 @@ fn dual_origin_separation_routes_e2ee_and_control_rpcs_to_control_api_url_and_ma
     .expect("parse autoPair");
     assert_eq!(auto_pair["ok"], json!(true));
 
-    // R01: e2ee_attachment_token mints and caches real attachmentToken from control_origin
-    let att1: MobileE2eeAttachmentToken = client
+    // R01: e2ee_attachment_token mints and caches real attachmentToken string from control_origin
+    let att1: String = client
         .e2ee_attachment_token(ws_id.clone())
         .expect("e2ee_attachment_token mints");
-    assert_eq!(att1.token, "att-tok-dual-1");
-    assert_eq!(att1.expires_in_secs, Some(300));
-    assert_eq!(att1.bucket_id, "lody-ec");
+    assert_eq!(att1, "att-tok-dual-1");
 
     let att2 = client
         .e2ee_attachment_token(ws_id.clone())

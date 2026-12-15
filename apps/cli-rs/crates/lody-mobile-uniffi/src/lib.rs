@@ -30,18 +30,18 @@ pub use today::{
 pub use types::{
     MobileCatalogEvent, MobileClientConfig, MobileClientError, MobileClientEvent,
     MobileClientEventKind, MobileClientEventKindV2, MobileClientEventV2, MobileClientStatus,
-    MobileDeviceInfo, MobileE2eeAttachmentToken, MobileE2eeState, MobileE2eeStateV2,
-    MobileExternalDocUpdate, MobileMemoryTrimResult, MobileNotificationSubkey, MobileOpenedDoc,
+    MobileDeviceInfo, MobileE2eeState, MobileE2eeStateV2, MobileExternalDocUpdate,
+    MobileMemoryTrimResult, MobileNotificationSubkey, MobileOpenedDoc,
     MobilePasskeyAssertionOutcome, MobilePasskeyRegistrationOutcome, MobilePendingPairing,
     MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
 
-use callbacks::MobileHostBridgeAdapter;
+use callbacks::{MobileHostBridgeAdapter, MobileRpcHttp};
 use command_json::{encode_reply_envelope, parse_command_envelope};
 use lody_client::runtime::DEFAULT_REMOTE_ID;
 use lody_client::{
     ClientCommand, ClientE2eeEngine, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
-    ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime,
+    ClientStartConfig, E2eeStateV2, LodyClientPort, LodyClientRuntime, StreamsRemoteMachineRpc,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, OFFICIAL_CLOUD_SERVER_ID,
@@ -963,7 +963,7 @@ impl MobileLodyClient {
                     };
                 let backend: Arc<dyn LodyControlBackend> =
                     Arc::clone(&mobile_backend) as Arc<dyn LodyControlBackend>;
-                let e2ee_engine: Arc<dyn ClientE2eeEngine> = build_production_e2ee_engine(
+                let lody_e2ee_engine = build_production_e2ee_engine(
                     Arc::clone(&plan.repo_client),
                     Arc::clone(&backend),
                     Arc::clone(&host_bridge_dyn),
@@ -974,6 +974,14 @@ impl MobileLodyClient {
                     jwt_broker,
                     cloud_rpc,
                 );
+                if !self.read_only_offline {
+                    let rpc_http = Arc::new(MobileRpcHttp::new(&plan.profile.network)?);
+                    host_bridge.attach_remote_rpc(Arc::new(StreamsRemoteMachineRpc::new(
+                        &lody_e2ee_engine,
+                        rpc_http,
+                    )))?;
+                }
+                let e2ee_engine: Arc<dyn ClientE2eeEngine> = lody_e2ee_engine;
                 let runtime = Arc::new(LodyClientRuntime::new(
                     Arc::clone(&plan.repo_client),
                     backend,
@@ -1970,10 +1978,7 @@ impl MobileLodyClient {
 
     /// Mints or returns a cached scoped encrypted attachment token for `workspace_id`
     /// via verified `content_grant` (`e2eeContent:contentStreamsToken`).
-    pub fn e2ee_attachment_token(
-        &self,
-        workspace_id: String,
-    ) -> Result<MobileE2eeAttachmentToken, MobileClientError> {
+    pub fn e2ee_attachment_token(&self, workspace_id: String) -> Result<String, MobileClientError> {
         if workspace_id.trim().is_empty() {
             return Err(MobileClientError::invalid_input(
                 "workspace_id must not be empty",
@@ -2014,11 +2019,7 @@ impl MobileLodyClient {
         };
 
         if let Some(cached) = backend.cached_attachment_token(&ws_id)? {
-            return Ok(MobileE2eeAttachmentToken {
-                token: cached.token,
-                expires_in_secs: cached.expires_in_secs,
-                bucket_id: cached.bucket_id,
-            });
+            return Ok(cached.token);
         }
 
         drop(
@@ -2030,11 +2031,7 @@ impl MobileLodyClient {
                 "e2ee attachmentToken missing from contentStreamsToken reply",
             )
         })?;
-        Ok(MobileE2eeAttachmentToken {
-            token: minted.token,
-            expires_in_secs: minted.expires_in_secs,
-            bucket_id: minted.bucket_id,
-        })
+        Ok(minted.token)
     }
 }
 

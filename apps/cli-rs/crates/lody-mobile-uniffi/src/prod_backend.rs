@@ -365,8 +365,6 @@ fn port_err_to_backend_err(err: PortError) -> BackendError {
 #[derive(Clone)]
 pub(crate) struct CachedAttachmentToken {
     pub(crate) token: String,
-    pub(crate) expires_in_secs: Option<u64>,
-    pub(crate) bucket_id: String,
     refresh_after_ms: u64,
 }
 
@@ -756,8 +754,6 @@ impl E2eeControlPort for MobileConvexControlBackend {
                     workspace_id.0.clone(),
                     CachedAttachmentToken {
                         token: att_tok.to_string(),
-                        expires_in_secs,
-                        bucket_id: "lody-ec".to_string(),
                         refresh_after_ms,
                     },
                 );
