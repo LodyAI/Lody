@@ -275,6 +275,9 @@ export type ProjectSettingsViewProps = {
   onAddLocalProject?: (machineId?: MachineId | null) => void;
   onAddGitHubProject?: () => void;
   onAddGitLabProject?: (machineId?: MachineId, instanceId?: string) => void;
+  getGitLabProjectsForMachine?: (
+    machineId: MachineId
+  ) => ReturnType<ReturnType<typeof useGitLabProjects>['forMachine']>;
   onOpenGitHubSettings?: (target?: { repoFullName?: string }) => void;
   /** Opens Settings > MCP, where the workspace catalog a project draws on is managed. */
   onOpenMcpSettings?: (target?: { serverId?: McpServerId; machineId?: MachineId }) => void;
@@ -1168,6 +1171,8 @@ export function ProjectSettingsComponent({
     setRequestedProjectPage(act.page);
   }, [actionIntent, handleAddLocalProject, requestProjectEditor, setActionIntent]);
 
+  const { forMachine: getGitLabProjectsForMachine } = useGitLabProjects();
+
   return (
     <>
       <ProjectSettingsView
@@ -1196,6 +1201,7 @@ export function ProjectSettingsComponent({
                 openSettings('github', { machineId, projectKey: 'gitlab:' + (instanceId ?? '') })
             : undefined
         }
+        getGitLabProjectsForMachine={getGitLabProjectsForMachine}
         onAddGitHubProject={workspaceSlug ? () => handleOpenGitHubSettings() : undefined}
         onOpenGitHubSettings={workspaceSlug ? handleOpenGitHubSettings : undefined}
         onOpenMcpSettings={handleOpenMcpSettings}
@@ -1244,6 +1250,7 @@ function ProjectSettingsDesktop({
   onAddLocalProject,
   onAddGitHubProject,
   onAddGitLabProject,
+  getGitLabProjectsForMachine,
   onOpenGitHubSettings,
   onOpenMcpSettings,
   onOpenAgentSettings,
@@ -1263,7 +1270,6 @@ function ProjectSettingsDesktop({
   const onlineMachineIds = useOnlineMachineIds();
   const localMachineId = useAtomValue(localMachineIdAtom);
 
-  const { forMachine } = useGitLabProjects();
   const totalProjects = sections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalGithubProjects = githubSections.reduce((sum, section) => sum + section.rows.length, 0);
   const totalCount = totalProjects + totalGithubProjects + multiRepoProjects.length;
@@ -1438,7 +1444,10 @@ function ProjectSettingsDesktop({
             {machineEntries.map((machine) => {
               const rows =
                 sections.find((section) => section.machineId === machine.machineId)?.rows ?? [];
-              const gitlabProjects = onAddGitLabProject ? forMachine(machine.machineId) : [];
+              const gitlabProjects =
+                onAddGitLabProject && getGitLabProjectsForMachine
+                  ? getGitLabProjectsForMachine(machine.machineId)
+                  : [];
               const boundProjects = multiRepoProjects.filter(
                 (project) => project.boundMachineId === machine.machineId
               );

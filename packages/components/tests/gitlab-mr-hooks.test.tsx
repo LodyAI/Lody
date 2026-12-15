@@ -15,6 +15,7 @@ import type {
 
 import { PlatformContext } from '@lody/platform/react';
 import { currentWorkspaceIdAtom, userAtom } from '../src/atoms';
+import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { getLocalPlatformProvider } from '../src/providers/local-platform-provider';
 import {
@@ -139,6 +140,7 @@ function makeStore(
   } as unknown as WorkspaceRuntime);
   store.set(currentWorkspaceIdAtom, workspaceId);
   store.set(userAtom, { id: 'user-1' } as never);
+  store.set(localProbeResultAtom, { ok: true, machineId: 'm-1' });
   return store;
 }
 

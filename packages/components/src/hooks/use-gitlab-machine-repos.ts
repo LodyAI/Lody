@@ -12,17 +12,19 @@ import {
   type MachineViewMeta,
 } from '@lody/shared';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
+import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
+import { localMachineIdAtom } from '@/atoms/local-probe';
+import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
 import {
   useLegacyWorkspaceMutation,
   useLegacyWorkspaceQuery,
 } from '@/hooks/use-legacy-workspace-query';
-import { useIsWorkspaceAdmin, useMachineAccessMap } from '@/hooks/use-machine-access';
-import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
+import { useIsWorkspaceAdmin, useWorkspaceSecurityContext } from '@/hooks/use-machine-access';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { resolveMachineGitLabPolicy } from '@/lib/machine-access';
+import { isWorkspaceServicePrincipalForWorkspace } from '@/lib/cloud-machines';
+import { resolveMachineAccess, resolveMachineGitLabPolicy } from '@/lib/machine-access';
 import { toast } from '@/lib/toast';
-import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
 
 const REPOS_CACHE_TTL_MS = 60_000;
 const BRANCHES_CACHE_TTL_MS = 30_000;
@@ -219,25 +221,29 @@ const projectsAtom = atomWithStorage<Record<string, Project[]>>(
   { getOnInit: true }
 );
 
-const EMPTY_VISIBILITY_ACCESS_MAP: ReadonlyMap<MachineId, MachineVisibilityAccess> = new Map();
-
 export function useGitLabProjects() {
   const workspace = useAtomValue(currentWorkspaceIdAtom);
   const user = useAtomValue(userAtom);
+  const localMachineId = useAtomValue(localMachineIdAtom);
+  const rawMachines = useAtomValue(getMachineMetaMapAtom);
+  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
+  const security = useWorkspaceSecurityContext(workspace);
   const isWorkspaceAdmin = useIsWorkspaceAdmin(workspace);
-  const visibleMachines = useVisibleMachineMetas({
-    includeMachineFlock: false,
-    syncMachineFlock: false,
-  });
-  const machineAccessMap = useMachineAccessMap({
-    machines: visibleMachines.machines,
-    accessByMachineId: visibleMachines.accessByMachineId ?? EMPTY_VISIBILITY_ACCESS_MAP,
-    workspaceId: workspace,
-    isWorkspaceAdmin,
-  });
+  const hasCloudMachine = useMemo(() => {
+    if (cloudMachinesById.size > 0) return true;
+    for (const meta of rawMachines.values()) {
+      if (
+        meta.hostType === 'cloud' ||
+        isWorkspaceServicePrincipalForWorkspace(meta.ownerUserId, workspace)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }, [cloudMachinesById, rawMachines, workspace]);
   const cloudRows = useLegacyWorkspaceQuery(
     cloudOperations.machines.listCloudMachineGitLabProjects,
-    workspace ? { workspaceId: workspace } : 'skip'
+    workspace && hasCloudMachine ? { workspaceId: workspace } : 'skip'
   );
   const setCloudProjectEnabled = useLegacyWorkspaceMutation(
     cloudOperations.machines.setCloudMachineGitLabProjectEnabled
@@ -251,8 +257,32 @@ export function useGitLabProjects() {
     [user?.id, workspace]
   );
   const policyForMachine = useCallback(
-    (machineId: MachineId) => resolveMachineGitLabPolicy(machineAccessMap.get(machineId)),
-    [machineAccessMap]
+    (machineId: MachineId) => {
+      const meta = rawMachines.get(machineId);
+      const ownerUserId =
+        meta?.ownerUserId ??
+        (cloudMachinesById.has(machineId) && workspace ? `svc_ws_${workspace}` : null);
+      return resolveMachineGitLabPolicy(
+        resolveMachineAccess({
+          machineId,
+          machineOwnerUserId: ownerUserId,
+          currentUserId: user?.id ?? null,
+          localMachineId,
+          security,
+          shareEvidence: { kind: 'meta_only' },
+          isWorkspaceAdmin,
+        })
+      );
+    },
+    [
+      cloudMachinesById,
+      isWorkspaceAdmin,
+      localMachineId,
+      rawMachines,
+      security,
+      user?.id,
+      workspace,
+    ]
   );
   const forMachine = useCallback(
     (machineId: MachineId | null | undefined): GitHostRepositorySummary[] => {
