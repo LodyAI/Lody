@@ -11,10 +11,9 @@ use lody_mobile_projection::{
     ConversationShareMessage, ConversationShareMessageRole, ConversationShareMessagesParams,
     ConversationShareMessagesResult, MentionCatalog, MentionCatalogCategory, MentionCatalogItem,
     MentionCatalogItemKind, MentionCatalogParams, ParentConversationCandidatesParams,
-    ParentConversationCandidatesResult, PromptShortcut, PromptShortcutIndexEntry,
-    PromptShortcutsParams, PromptShortcutsResult, SessionAutomationCommand,
-    SessionAutomationParams, SessionPreviewAction, SessionPreviewParams, SessionSharingAction,
-    SessionSharingCandidateItem, SessionSharingParams, SessionSharingResult,
+    ParentConversationCandidatesResult, PromptShortcutIndexEntry, PromptShortcutsParams,
+    PromptShortcutsResult, SessionAutomationParams, SessionPreviewAction, SessionPreviewParams,
+    SessionSharingAction, SessionSharingCandidateItem, SessionSharingParams, SessionSharingResult,
     SessionWorkspacePathParams, SessionWorkspacePathResult, UnlinkPullRequestParams,
     compute_parent_conversation_candidates, merge_workspace_catalog, present_message_text,
     resolve_session_workspace_path,
@@ -27,8 +26,8 @@ use super::{decode_params, encode_result};
 use crate::catalog_sync::{map_to_flock_rows, scan_flock_room_all};
 use crate::error::map_client_err;
 use crate::rooms::{
-    flock_entry_key_strings, flock_key, flock_put, json_from_wire_value, machine_flock_id,
-    session_doc, session_doc_id, wire_value_from_json,
+    flock_key, flock_put, json_from_wire_value, machine_flock_id, session_doc, session_doc_id,
+    wire_value_from_json,
 };
 use crate::runtime::LodyClientRuntime;
 use crate::runtime_s3_s4::{
@@ -203,79 +202,182 @@ pub(super) async fn handle_mention_catalog(
                 },
             )
         }
-        MentionCatalogCategory::File
-        | MentionCatalogCategory::Skill
-        | MentionCatalogCategory::Cmd => {
-            if let Some(mid) = p.machine_id.as_deref()
-                && runtime.host_bridge_ref().remote_machine_rpc().is_some()
-            {
-                let rpc_method = match p.category {
-                    MentionCatalogCategory::File => "file/list-dir",
-                    MentionCatalogCategory::Skill => "skills/list",
-                    _ => "agent/commands",
-                };
-                if let Ok(resp) = best_effort_feature_rpc(
-                    runtime,
-                    &ws,
-                    mid,
-                    rpc_method,
+        MentionCatalogCategory::Cmd => {
+            let list = handle_prompt_shortcuts(
+                runtime,
+                Some(ws.clone()),
+                json!({
+                    "action":"list","workspaceId":ws.0,"userId":p.user_id
+                }),
+            )
+            .await?;
+            let items = list["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|entry| {
+                    let scope = &entry["scope"];
+                    scope["project"]["machineId"]
+                        .as_str()
+                        .is_none_or(|id| Some(id) == p.machine_id.as_deref())
+                        && scope["machineId"]
+                            .as_str()
+                            .is_none_or(|id| Some(id) == p.machine_id.as_deref())
+                        && scope["providerKey"]
+                            .as_str()
+                            .is_none_or(|id| Some(id) == p.agent_config_id.as_deref())
+                        && (scope["project"].is_null()
+                            || scope["project"]["id"]
+                                .as_str()
+                                .or_else(|| scope["project"]["repository"].as_str())
+                                .is_some_and(|id| Some(id) == p.project_id.as_deref()))
+                })
+                .map(|entry| {
                     json!({
-                        "sessionId": p.session_id,
-                        "projectId": p.project_id,
-                        "agentConfigId": p.agent_config_id,
-                        "cliType": p.cli_type,
-                        "agentType": p.agent_type,
-                    }),
-                )
-                .await
-                {
-                    if let Ok(parsed) = serde_json::from_value::<MentionCatalog>(resp.clone()) {
-                        return encode_result("mentionCatalog", parsed);
-                    }
-                    if let Some(arr) = resp["entries"].as_array() {
-                        let items = arr
-                            .iter()
-                            .filter_map(|e| {
-                                let name = e.get("name").and_then(Value::as_str)?.to_string();
-                                Some(MentionCatalogItem {
-                                    path: name.clone(),
-                                    name,
-                                    kind: if e.get("type").and_then(Value::as_str)
-                                        == Some("directory")
-                                    {
-                                        MentionCatalogItemKind::Directory
-                                    } else {
-                                        MentionCatalogItemKind::File
-                                    },
-                                    subtitle: String::new(),
-                                    insert_text: None,
-                                    role_name: None,
-                                    emoji: None,
-                                    revision: None,
-                                })
-                            })
-                            .collect();
-                        return encode_result(
-                            "mentionCatalog",
-                            MentionCatalog {
-                                items,
-                                truncated: resp["truncated"].as_bool().unwrap_or(false),
-                                incomplete: false,
-                            },
-                        );
+                        "kind":"cmd","path":entry["id"],"name":entry["name"],
+                        "subtitle":entry["description"].as_str().unwrap_or_default(),
+                        "insertText":format!("/{}",entry["slug"].as_str().unwrap_or_default()),
+                        "emoji":entry["emoji"],"revision":entry["revision"]
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(json!({"items":items,"incomplete":false,"truncated":false}))
+        }
+        MentionCatalogCategory::File | MentionCatalogCategory::Skill => {
+            let (Some(mid), Some(pid)) = (p.machine_id, p.project_id) else {
+                return Ok(json!({"items":[],"incomplete":true,"truncated":false}));
+            };
+            let skills = matches!(p.category, MentionCatalogCategory::Skill);
+            let mut req = json!({"machineId":mid,"workspaceId":ws.0,"localProjectId":pid,"requestedByUserId":p.user_id});
+            if skills {
+                req["type"] = json!("local-project/list-skills");
+                req["skillDirs"] = json!([]);
+            } else {
+                req["type"] = json!("local-project/list-files");
+            }
+            let reply = best_effort_feature_rpc(
+                runtime,
+                &ws,
+                &mid,
+                "local-project/control",
+                json!({"request":req}),
+            )
+            .await?;
+            let mut items = Vec::new();
+            let mut truncated = reply["truncated"].as_bool().unwrap_or(false);
+            if skills {
+                for group in reply["groups"].as_array().into_iter().flatten() {
+                    truncated |= group["truncated"].as_bool().unwrap_or(false);
+                    for skill in group["skills"].as_array().into_iter().flatten() {
+                        items.push(json!({"path":skill["relativePath"],"name":skill["name"],"kind":"skill","subtitle":skill["description"].as_str().unwrap_or_default()}));
                     }
                 }
+            } else {
+                for path in reply["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    items.push(json!({"path":path,"name":path.rsplit('/').next(),"kind":"file","subtitle":path}));
+                }
             }
-            encode_result(
-                "mentionCatalog",
-                MentionCatalog {
-                    items: Vec::new(),
-                    truncated: false,
-                    incomplete: true,
-                },
-            )
+            Ok(json!({"items":items,"incomplete":false,"truncated":truncated}))
         }
     }
+}
+
+async fn shortcut_entries(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<Vec<Value>> {
+    let scan = scan_flock_room_all(
+        runtime.repo_client(),
+        ws,
+        loro_repo_client::loro_repo_types::RoomKey::flock(shortcut_index_flock_id(ws)),
+    )
+    .await?;
+    let mut deleted = BTreeSet::new();
+    let mut entries = std::collections::BTreeMap::new();
+    for (_, (key, mut row)) in scan.rows {
+        let [Value::String(kind), Value::String(id)] = key.as_slice() else {
+            continue;
+        };
+        match kind.as_str() {
+            "deletedPromptShortcut" | "deleted" if !row.is_null() => {
+                deleted.insert(id.clone());
+            }
+            "promptShortcut" if row["kind"] == "deleted" => {
+                deleted.insert(id.clone());
+            }
+            "promptShortcut" if row["kind"] == "active" => {
+                entries.insert(id.clone(), row["entry"].take());
+            }
+            // Preserve previously saved mobile-only entries until they are migrated.
+            "entry" => {
+                entries.entry(id.clone()).or_insert(row);
+            }
+            _ => {}
+        }
+    }
+    let mut entries = entries
+        .into_iter()
+        .filter_map(|(id, entry)| {
+            (!deleted.contains(&id)
+                && entry["id"] == id
+                && entry["workspaceId"] == ws.0
+                && ["slug", "revision", "bodyDocId", "name"]
+                    .iter()
+                    .all(|field| entry[field].as_str().is_some_and(|v| !v.is_empty())))
+            .then_some(entry)
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a["slug"].as_str().cmp(&b["slug"].as_str()));
+    Ok(entries)
+}
+
+async fn read_shortcut(
+    ns: &loro_repo_client::Namespace,
+    ws: &WorkspaceId,
+    id: &str,
+    revision: &str,
+    body: &str,
+    mode: ReadMode,
+) -> PortResult<Value> {
+    let doc = ns.doc(shortcut_body_doc_id(ws, body), None);
+    let (_, root) = read_session_doc_root(&doc, mode).await?;
+    let shortcut = if let Some(revisions) = root["revisions"].as_object() {
+        // A concurrent save must not silently substitute another revision.
+        let conflict = || PortError::new(PortErrorKind::Conflict, "shortcut_revision_conflict");
+        let mut pending = vec![revision];
+        let mut seen = BTreeSet::new();
+        while let Some(key) = pending.pop() {
+            if !seen.insert(key) {
+                continue;
+            }
+            let parents = revisions
+                .get(key)
+                .and_then(|r| r["parents"].as_array())
+                .ok_or_else(conflict)?;
+            for parent in parents {
+                let parent = parent.as_str().ok_or_else(conflict)?;
+                if parent == revision {
+                    return Err(conflict());
+                }
+                pending.push(parent);
+            }
+        }
+        if seen.len() != revisions.len() {
+            return Err(conflict());
+        }
+        &root["contents"][revision]
+    } else {
+        &root
+    };
+    if shortcut["workspaceId"] != ws.0 || shortcut["id"] != id || shortcut["revision"] != revision {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "shortcut_revision_unavailable",
+        ));
+    }
+    Ok(json!({"action":"read","shortcut":shortcut}))
 }
 
 pub(super) async fn handle_prompt_shortcuts(
@@ -296,78 +398,36 @@ pub(super) async fn handle_prompt_shortcuts(
     let idx_flock = ns.flock(shortcut_index_flock_id(&ws));
 
     match p {
-        PromptShortcutsParams::List { workspace_id, .. } => {
-            let rows = idx_flock
-                .scan(Default::default(), read_mode(runtime))
-                .await
-                .map_err(map_client_err)?;
-            let mut tombstones = BTreeSet::new();
-            let mut entries = Vec::new();
-            for row in &rows {
-                let keys = flock_entry_key_strings(row);
-                if keys.first().map(String::as_str) == Some("deleted")
-                    && let Some(id) = keys.get(1)
-                {
-                    tombstones.insert(id.clone());
-                }
-            }
-            for row in rows {
-                let keys = flock_entry_key_strings(&row);
-                if keys.first().map(String::as_str) == Some("entry")
-                    && let Some(id) = keys.get(1)
-                    && !tombstones.contains(id)
-                    && let Ok(val) = json_from_wire_value(row.value)
-                    && let Ok(entry) = serde_json::from_value::<PromptShortcutIndexEntry>(val)
-                    && entry.workspace_id == workspace_id
-                {
-                    entries.push(entry);
-                }
-            }
-            entries.sort_by(|a, b| a.slug.cmp(&b.slug));
-            encode_result("promptShortcuts", PromptShortcutsResult::List { entries })
+        PromptShortcutsParams::List { .. } => {
+            let entries = shortcut_entries(runtime, &ws).await?;
+            Ok(json!({"action":"list","entries":entries}))
         }
         PromptShortcutsParams::Read { entry, .. } => {
-            let doc_id = shortcut_body_doc_id(&ws, &entry.body_doc_id);
-            let doc = ns.doc(doc_id, None);
-            let (_tx, val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-            let shortcut: PromptShortcut = serde_json::from_value(val).map_err(|_| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("shortcut_not_found: {}", entry.id),
-                )
-            })?;
-            encode_result("promptShortcuts", PromptShortcutsResult::Read { shortcut })
+            read_shortcut(
+                &ns,
+                &ws,
+                &entry.id,
+                &entry.revision,
+                &entry.body_doc_id,
+                read_mode(runtime),
+            )
+            .await
         }
         PromptShortcutsParams::Select { id, .. } => {
-            let entry_row = idx_flock
-                .get(flock_key(&["entry", &id]), read_mode(runtime))
-                .await
-                .map_err(map_client_err)?;
-            if !entry_row.found {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("shortcut_not_found: {id}"),
-                ));
-            }
-            let entry_json = json_from_wire_value(loro_repo_client::loro_repo_types::WireValue(
-                entry_row.value,
-            ))?;
-            let entry: PromptShortcutIndexEntry =
-                serde_json::from_value(entry_json).map_err(|e| {
-                    PortError::new(
-                        PortErrorKind::Internal,
-                        format!("decode shortcut index: {e}"),
-                    )
-                })?;
-            let doc = ns.doc(shortcut_body_doc_id(&ws, &entry.body_doc_id), None);
-            let (_tx, val) = read_session_doc_root(&doc, read_mode(runtime)).await?;
-            let shortcut: PromptShortcut = serde_json::from_value(val).map_err(|_| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("shortcut_body_not_found: {id}"),
-                )
-            })?;
-            encode_result("promptShortcuts", PromptShortcutsResult::Read { shortcut })
+            let entry = shortcut_entries(runtime, &ws)
+                .await?
+                .into_iter()
+                .find(|entry| entry["id"] == id)
+                .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "shortcut_not_found"))?;
+            read_shortcut(
+                &ns,
+                &ws,
+                &id,
+                entry["revision"].as_str().unwrap_or_default(),
+                entry["bodyDocId"].as_str().unwrap_or_default(),
+                read_mode(runtime),
+            )
+            .await
         }
         PromptShortcutsParams::Save {
             workspace_id,
@@ -760,39 +820,16 @@ pub(super) async fn handle_session_sharing(
 }
 
 pub(super) async fn handle_session_automation(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
+    _runtime: &LodyClientRuntime,
+    _effective_workspace: Option<WorkspaceId>,
     params: Value,
 ) -> PortResult<Value> {
-    let p: SessionAutomationParams = decode_params("sessionAutomation", params)?;
-    let ws = effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()));
-    if runtime.is_workspace_e2ee(&ws) {
-        return Ok(json!({ "ok": false, "error": "unsupported" }));
-    }
-    let sid = validate_non_empty_session_id(&p.session_id)?;
-    let (_tx_id, fields) = load_session_meta_fields_cas(runtime, &ws, &sid).await?;
-    let Some(machine_id) = fields.get("machineId").and_then(Value::as_str) else {
-        return Ok(json!({ "ok": false, "error": "session_not_ready" }));
-    };
-    let (rpc_method, rpc_payload) = match p.command {
-        SessionAutomationCommand::List {} => (
-            "automation/list",
-            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id }),
-        ),
-        SessionAutomationCommand::Settings {} => (
-            "automation/settings",
-            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id }),
-        ),
-        SessionAutomationCommand::Configure { settings } => (
-            "automation/configure",
-            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id, "settings": settings }),
-        ),
-        SessionAutomationCommand::Cancel { id } => (
-            "automation/cancel",
-            json!({ "workspaceId": ws.0, "sessionId": p.session_id, "userId": p.user_id, "id": id }),
-        ),
-    };
-    best_effort_feature_rpc(runtime, &ws, machine_id, rpc_method, rpc_payload).await
+    let _: SessionAutomationParams = decode_params("sessionAutomation", params)?;
+    // session/automation-control requires a target-verified operation proof and response key.
+    Err(PortError::new(
+        PortErrorKind::CapabilityUnavailable,
+        "unsupported_method: sessionAutomation",
+    ))
 }
 
 pub(super) async fn handle_session_preview(
@@ -809,24 +846,24 @@ pub(super) async fn handle_session_preview(
         .and_then(Value::as_str)
         .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "session_not_ready"))?;
     let action = p.action.unwrap_or(SessionPreviewAction::Status);
-    let rpc_method = match action {
-        SessionPreviewAction::Create => "preview/create",
-        SessionPreviewAction::Status => "preview/status",
-        SessionPreviewAction::Revoke => "preview/revoke",
+    let mut payload = json!({"sessionId":p.session_id,"requestedByUserId":p.user_id});
+    let method = match action {
+        // The mobile DTO has no user-approved target. Do not fabricate consent.
+        SessionPreviewAction::Create => {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                "unsupported_method: sessionPreview.create",
+            ));
+        }
+        SessionPreviewAction::Status => "session/preview-status",
+        SessionPreviewAction::Revoke => {
+            if let Some(stop) = p.stop_process {
+                payload["stopProcess"] = json!(stop);
+            }
+            "session/preview-revoke"
+        }
     };
-    best_effort_feature_rpc(
-        runtime,
-        &ws,
-        machine_id,
-        rpc_method,
-        json!({
-            "sessionId": p.session_id,
-            "userId": p.user_id,
-            "restart": p.restart,
-            "stopProcess": p.stop_process,
-        }),
-    )
-    .await
+    best_effort_feature_rpc(runtime, &ws, machine_id, method, payload).await
 }
 
 pub(super) async fn handle_session_workspace_path(

@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use lody_mobile_projection::{
     CatalogLabels, FlockRow, MachineSettingsParams, PlannedStatusViewWrite, ProjectSettingsParams,
     RemoteSetting, RemoteSettingKind, RemoteSettingsParams, RemoteSettingsResult,
-    ScheduleCommandAction, ScheduleCommandParams, ScheduleCommandResult, ScheduleDetailParams,
-    SchedulesParams, StatusViewCommandParams, StatusViewCommandResult, doc_fields_from_meta,
-    merge_workspace_catalog, plan_status_view_writes,
+    ScheduleDetailParams, SchedulesParams, StatusViewCommandParams, StatusViewCommandResult,
+    doc_fields_from_meta, merge_workspace_catalog, plan_status_view_writes,
 };
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::ReadMode;
@@ -39,6 +38,10 @@ fn build_schedule_item_json(
     let owner_id = row["ownerId"].as_str().unwrap_or("").to_string();
     let machine_id = row["machineId"].as_str().unwrap_or("").to_string();
     let enabled = row["enabled"].as_bool().unwrap_or(true);
+    let runtime_row = runtime_row.filter(|r| {
+        r["activationId"] == row["activationId"]
+            && r["observedDefinitionFingerprint"] == row["definitionFingerprint"]
+    });
     let state = runtime_row
         .and_then(|r| r.get("state").cloned())
         .unwrap_or_else(|| {
@@ -63,15 +66,15 @@ fn build_schedule_item_json(
         "agentType": row.get("agentType").cloned().unwrap_or(Value::Null),
         "enabled": enabled,
         "scheduledMessage": row["scheduledMessage"].as_bool().unwrap_or(false),
-        "rule": row.get("rule").cloned().unwrap_or_else(|| json!({ "kind": "manual" })),
-        "destination": row["destination"].as_str().unwrap_or("new_session"),
-        "destinationSessionId": row.get("destinationSessionId").cloned().unwrap_or(Value::Null),
+        "rule": row.get("trigger").cloned().unwrap_or_else(|| json!({ "kind": "manual" })),
+        "destination": row["destination"]["kind"].as_str().unwrap_or("new_session"),
+        "destinationSessionId": row["destination"].get("sessionId").cloned().unwrap_or(Value::Null),
         "projectKind": row.get("projectKind").cloned().unwrap_or(Value::Null),
         "projectKey": row.get("projectKey").cloned().unwrap_or(Value::Null),
         "projectName": row.get("projectName").cloned().unwrap_or(Value::Null),
         "state": state,
-        "lastRunAt": runtime_row.and_then(|r| r.get("lastRunAt").cloned()).unwrap_or(Value::Null),
-        "lastSessionId": runtime_row.and_then(|r| r.get("lastSessionId").cloned()).unwrap_or(Value::Null),
+        "lastRunAt": runtime_row.and_then(|r| r["lastDispatch"].get("dispatchedAt").cloned()).unwrap_or(Value::Null),
+        "lastSessionId": runtime_row.and_then(|r| r["lastDispatch"].get("sessionId").cloned()).unwrap_or(Value::Null),
         "createdAt": row["createdAt"].as_f64().unwrap_or(0.0),
         "updatedAt": row["updatedAt"].as_f64().unwrap_or(0.0),
     })
@@ -113,7 +116,9 @@ pub(super) async fn handle_schedules(
                     schedules.insert(sid.to_string(), val);
                 }
                 "runtime" if !val.is_null() => {
-                    runtimes.insert(sid.to_string(), val);
+                    if let Some(mid) = key.get(2).and_then(Value::as_str) {
+                        runtimes.insert((sid.to_string(), mid.to_string()), val);
+                    }
                 }
                 _ => {}
             }
@@ -128,7 +133,10 @@ pub(super) async fn handle_schedules(
         items.push(build_schedule_item_json(
             sid,
             row,
-            runtimes.get(sid),
+            runtimes.get(&(
+                sid.clone(),
+                row["machineId"].as_str().unwrap_or_default().to_owned(),
+            )),
             current_user.as_deref(),
             &online_machines,
         ));
@@ -212,7 +220,14 @@ pub(super) async fn handle_schedule_detail(
     }
     let row = json_from_wire_value(WireValue(row_entry.value))?;
     let rt_entry = sr
-        .get(flock_key(&["runtime", &p.schedule_id]), read_mode(runtime))
+        .get(
+            flock_key(&[
+                "runtime",
+                &p.schedule_id,
+                row["machineId"].as_str().unwrap_or_default(),
+            ]),
+            read_mode(runtime),
+        )
         .await
         .map_err(map_client_err)?;
     let rt_row = if rt_entry.found {
@@ -249,140 +264,23 @@ pub(super) async fn handle_schedule_detail(
     Ok(json!({
         "item": item,
         "prompt": prompt,
-        "modelId": doc_root.get("modelId").cloned().or_else(|| row.get("modelId").cloned()).unwrap_or(Value::Null),
-        "modeId": doc_root.get("modeId").cloned().or_else(|| row.get("modeId").cloned()).unwrap_or(Value::Null),
-        "project": row.get("project").cloned().unwrap_or(Value::Null),
+        "modelId": doc_root["definition"]["agent"]["modelId"],
+        "modeId": doc_root["definition"]["agent"]["modeId"],
+        "project": doc_root["definition"]["project"],
     }))
 }
 
 pub(super) async fn handle_schedule_command(
-    runtime: &LodyClientRuntime,
-    effective_workspace: Option<WorkspaceId>,
-    params: Value,
+    _runtime: &LodyClientRuntime,
+    _effective_workspace: Option<WorkspaceId>,
+    _params: Value,
 ) -> PortResult<Value> {
-    let p: ScheduleCommandParams = decode_params("scheduleCommand", params)?;
-    let (ws, ns, _coord) = resolve_s1_ctx(
-        runtime,
-        Some(effective_workspace.unwrap_or_else(|| WorkspaceId(p.workspace_id.clone()))),
-    )
-    .await?;
-    let sr = ns.flock(schedule_registry_flock_id(&ws));
-    let now_ms = now_epoch_ms(runtime) as f64;
-    let owner = runtime.resolved_user_id().await.unwrap_or_default();
-
-    match p.action {
-        ScheduleCommandAction::Create => {
-            let mut val = p.draft.unwrap_or_else(|| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("scheduleId".to_string(), json!(p.schedule_id));
-                obj.entry("ownerId").or_insert_with(|| json!(owner));
-                obj.entry("enabled").or_insert_with(|| json!(true));
-                obj.entry("createdAt").or_insert_with(|| json!(now_ms));
-                obj.insert("updatedAt".to_string(), json!(now_ms));
-            }
-            sr.batch(vec![flock_put(&["schedule", &p.schedule_id], &val)?], None)
-                .await
-                .map_err(map_client_err)?;
-        }
-        ScheduleCommandAction::Edit => {
-            let existing = sr
-                .get(flock_key(&["schedule", &p.schedule_id]), read_mode(runtime))
-                .await
-                .map_err(map_client_err)?;
-            let mut val = if existing.found {
-                json_from_wire_value(WireValue(existing.value))?
-            } else {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("schedule_not_found: {}", p.schedule_id),
-                ));
-            };
-            if let (Some(base), Some(patch)) = (
-                val.as_object_mut(),
-                p.draft.as_ref().and_then(Value::as_object),
-            ) {
-                for (k, v) in patch {
-                    base.insert(k.clone(), v.clone());
-                }
-                base.insert("updatedAt".to_string(), json!(now_ms));
-            }
-            sr.batch(vec![flock_put(&["schedule", &p.schedule_id], &val)?], None)
-                .await
-                .map_err(map_client_err)?;
-        }
-        ScheduleCommandAction::Pause | ScheduleCommandAction::Resume => {
-            let existing = sr
-                .get(flock_key(&["schedule", &p.schedule_id]), read_mode(runtime))
-                .await
-                .map_err(map_client_err)?;
-            if !existing.found {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("schedule_not_found: {}", p.schedule_id),
-                ));
-            }
-            let mut val = json_from_wire_value(WireValue(existing.value))?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "enabled".to_string(),
-                    json!(matches!(p.action, ScheduleCommandAction::Resume)),
-                );
-                obj.insert("updatedAt".to_string(), json!(now_ms));
-            }
-            sr.batch(vec![flock_put(&["schedule", &p.schedule_id], &val)?], None)
-                .await
-                .map_err(map_client_err)?;
-        }
-        ScheduleCommandAction::Delete => {
-            sr.batch(
-                vec![flock_put(
-                    &["tombstone", &p.schedule_id],
-                    &json!({ "deletedAt": now_ms }),
-                )?],
-                None,
-            )
-            .await
-            .map_err(map_client_err)?;
-        }
-        ScheduleCommandAction::Run => {
-            let existing = sr
-                .get(flock_key(&["schedule", &p.schedule_id]), read_mode(runtime))
-                .await
-                .map_err(map_client_err)?;
-            if !existing.found {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("schedule_not_found: {}", p.schedule_id),
-                ));
-            }
-            let val = json_from_wire_value(WireValue(existing.value))?;
-            if let Some(mid) = val["machineId"].as_str()
-                && runtime.host_bridge_ref().remote_machine_rpc().is_some()
-            {
-                drop(
-                    best_effort_feature_rpc(
-                        runtime,
-                        &ws,
-                        mid,
-                        "schedule/run",
-                        json!({
-                            "workspaceId": ws.0,
-                            "scheduleId": p.schedule_id,
-                            "requestId": p.request_id,
-                        }),
-                    )
-                    .await?,
-                );
-            }
-        }
-    }
-
-    encode_result(
-        "scheduleCommand",
-        ScheduleCommandResult {
-            schedule_id: p.schedule_id,
-        },
-    )
+    // A draft is not a registry row. Writes require an owned definition, fingerprint,
+    // authorization and actor-bound tombstones from the shared schedule repository.
+    Err(PortError::new(
+        PortErrorKind::CapabilityUnavailable,
+        "unsupported_method: scheduleCommand",
+    ))
 }
 
 async fn collect_machine_settings(
@@ -558,13 +456,39 @@ pub(super) async fn handle_machine_settings(
             .await?;
             let t0 = now_epoch_ms(runtime);
             drop(
-                best_effort_feature_rpc(runtime, &ws, &machine_id, "machine/ping", json!({}))
-                    .await?,
+                best_effort_feature_rpc(
+                    runtime,
+                    &ws,
+                    &machine_id,
+                    "machine/ping",
+                    json!({"requestId":crate::runtime_s1::random_uuid_v4()}),
+                )
+                .await?,
             );
             let elapsed = now_epoch_ms(runtime).saturating_sub(t0) as i64;
             collect_machine_settings(runtime, &ws, Some(elapsed)).await
         }
     }
+}
+
+async fn project_history_request(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    mut request: Value,
+) -> PortResult<Value> {
+    request["workspaceId"] = json!(ws.0);
+    request["machineId"] = json!(machine_id);
+    request["requestedByUserId"] =
+        json!(crate::runtime_s3_s4::require_user_id(runtime, None).await?);
+    best_effort_feature_rpc(
+        runtime,
+        ws,
+        machine_id,
+        "local-project/control",
+        json!({ "request": request }),
+    )
+    .await
 }
 
 pub(super) async fn handle_project_settings(
@@ -743,22 +667,10 @@ pub(super) async fn handle_project_settings(
                 .map_err(map_client_err)?;
             Ok(json!({ "outcome": "deleted" }))
         }
-        ProjectSettingsParams::GetHistory {
-            workspace_id,
-            machine_id,
-            local_project_id,
-            ..
-        } => {
-            let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            best_effort_feature_rpc(
-                runtime,
-                &ws,
-                &machine_id,
-                "project/history-list",
-                json!({ "localProjectId": local_project_id }),
-            )
-            .await
-        }
+        ProjectSettingsParams::GetHistory { .. } => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "unsupported_method: projectSettings.getHistory",
+        )),
         ProjectSettingsParams::SyncHistory {
             workspace_id,
             machine_id,
@@ -767,12 +679,15 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            best_effort_feature_rpc(
+            project_history_request(
                 runtime,
                 &ws,
                 &machine_id,
-                "project/history-sync",
-                json!({ "localProjectId": local_project_id, "provider": provider }),
+                json!({
+                    "type": "local-project/sync-history",
+                    "localProjectId": local_project_id,
+                    "provider": provider,
+                }),
             )
             .await
         }
@@ -785,12 +700,12 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            best_effort_feature_rpc(
+            project_history_request(
                 runtime,
                 &ws,
                 &machine_id,
-                "project/history-import",
                 json!({
+                    "type": "local-project/import-history",
                     "localProjectId": local_project_id,
                     "provider": provider,
                     "acpSessionIds": acp_session_ids,
@@ -808,12 +723,12 @@ pub(super) async fn handle_project_settings(
             ..
         } => {
             let ws = effective_workspace.unwrap_or(WorkspaceId(workspace_id));
-            best_effort_feature_rpc(
+            project_history_request(
                 runtime,
                 &ws,
                 &machine_id,
-                "project/history-resolve-conflict",
                 json!({
+                    "type": "local-project/resolve-history-conflict",
                     "localProjectId": local_project_id,
                     "provider": provider,
                     "sessionId": session_id,

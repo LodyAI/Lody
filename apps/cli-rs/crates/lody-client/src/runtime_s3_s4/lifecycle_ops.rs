@@ -23,10 +23,9 @@ use loro_repo_client::loro_repo_types::RoomKey;
 use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use serde_json::{Value, json};
 
-use super::send_queue::publish_send_meta_cas;
 use super::{
-    S3_S4_CAS_RETRIES, apply_doc_patch_cas, batch_session_meta_cas, best_effort_feature_rpc,
-    decode_params, encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
+    S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, decode_params,
+    encode_result, load_session_meta_fields_cas, now_epoch_ms, now_iso,
     read_machine_acp_capability, read_machine_doc_fields, read_mode, read_session_doc_root,
     require_user_id, require_writable, resolve_s1_ctx, resolve_s2_ctx, trimmed_str,
     upsert_meta_fields_cas, validate_non_empty_session_id,
@@ -222,12 +221,12 @@ pub(super) async fn handle_fork_session(
             runtime,
             &ws,
             mid,
-            "local-project/inspect-git",
-            json!({ "localProjectId": pid }),
+            "local-project/git-state",
+            json!({ "localProjectId": pid, "requestedByUserId": require_user_id(runtime,None).await? }),
         )
         .await
     {
-        worktree_status = if probe.get("git").and_then(Value::as_bool) == Some(true) {
+        worktree_status = if probe["success"] == true && probe["state"]["git"] == true && probe["localProjectId"] == pid && probe["machineId"] == mid && probe["workspaceId"] == ws.0 {
             ForkWorktreeStatus::Available
         } else {
             ForkWorktreeStatus::Unavailable
@@ -282,17 +281,18 @@ pub(super) async fn handle_fork_session(
         "sourceSessionId": sid.0,
         "sourceTurnId": parsed.source_turn_id.trim(),
         "targetSessionId": target_session_id,
-        "userId": user_id,
-        "destination": match destination {
-            ForkSessionDestination::Shared => "shared",
-            ForkSessionDestination::NewWorktree => "new_worktree",
+        "requestedByUserId": user_id,
+        "targetContext": match destination {
+            ForkSessionDestination::Shared => json!({"kind":"shared"}),
+            ForkSessionDestination::NewWorktree if parsed.acknowledge_dirty_source == Some(true) => json!({"kind":"new-worktree","acknowledgeDirtySource":true}),
+            ForkSessionDestination::NewWorktree => json!({"kind":"new-worktree"}),
         },
-        "acknowledgeDirtySource": parsed.acknowledge_dirty_source.unwrap_or(false),
     });
 
     match best_effort_feature_rpc(runtime, &ws, &mid, "session/fork", rpc_payload).await {
         Ok(reply) => {
-            if reply.get("confirmationRequired").and_then(Value::as_bool) == Some(true)
+            if reply["disposition"] == "confirmation-required"
+                || reply.get("confirmationRequired").and_then(Value::as_bool) == Some(true)
                 || reply.get("state").and_then(Value::as_str) == Some("confirmation_required")
             {
                 return encode_result(
@@ -302,7 +302,9 @@ pub(super) async fn handle_fork_session(
                     },
                 );
             }
-            if reply.get("ok").and_then(Value::as_bool) == Some(false)
+            if reply["success"] != true
+                || reply["sourceSessionId"] != sid.0
+                || reply["targetSessionId"] != target_session_id
                 || reply.get("error").is_some()
             {
                 let code = reply
@@ -432,81 +434,46 @@ pub(super) async fn handle_edit_session(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| expected_tid.clone());
-            let now_ms = now_epoch_ms(runtime);
-            let now_iso_str = now_iso(now_ms);
-            let eff_uid = require_user_id(runtime, Some(&user_id)).await?;
-
-            // Patch Loro history entry if present in Loro doc root.
-            let mut updated_doc = None;
-            for _attempt in 0..S3_S4_CAS_RETRIES {
-                let (room_tx_id, cur_root) = read_session_doc_root(&doc, mode).await?;
-                let cur_hist = cur_root
-                    .get("history")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let Some(idx) = cur_hist.iter().position(|e| {
-                    e.get("role").and_then(Value::as_str) == Some("user")
-                        && e.get("id").and_then(Value::as_str) == Some(expected_tid.as_str())
-                }) else {
-                    break;
-                };
-                let ops = vec![
-                    json!({
-                        "op": "set",
-                        "path": ["history", idx, "inputConfig"],
-                        "value": new_cfg.clone(),
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["history", idx, "status"],
-                        "value": "pending",
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["history", idx, "timestamp"],
-                        "value": now_iso_str,
-                    }),
-                    json!({
-                        "op": "set",
-                        "path": ["history", idx, "userId"],
-                        "value": eff_uid,
-                    }),
-                ];
-                if (apply_doc_patch_cas(&doc, ops, room_tx_id).await?).is_ok() {
-                    if let Ok((_, fresh)) = read_session_doc_root(&doc, mode).await {
-                        updated_doc = Some(fresh);
-                    }
-                    break;
-                }
+                .filter(|id| *id != expected_tid)
+                .unwrap_or_else(random_uuid_v4);
+            let mid = trimmed_str(meta_fields.get("machineId"))
+                .ok_or_else(|| PortError::capability_unavailable("machine_unavailable"))?;
+            // Only the daemon can atomically check the editable turn and accept its replacement.
+            let reply = best_effort_feature_rpc(
+                runtime,
+                &ws,
+                &mid,
+                "session/edit-and-resend",
+                json!({
+                    "sessionId":sid.0, "expectedUserTurnId":expected_tid,
+                    "replacementUserTurnId":new_turn_id,
+                    "requestedByUserId":require_user_id(runtime,Some(&user_id)).await?,
+                    "timestamp":now_iso(now_epoch_ms(runtime)), "inputConfig":new_cfg
+                }),
+            )
+            .await?;
+            if reply["type"] != "session/edit-and-resend_response"
+                || reply["sessionId"] != sid.0
+                || reply["replacementUserTurnId"] != new_turn_id
+                || !reply["success"].is_boolean()
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "invalid_edit_response",
+                ));
             }
-
-            publish_send_meta_cas(runtime, &ws, &ns, &sid, &new_turn_id, now_ms, true).await?;
-            if let Some(doc_val) = updated_doc {
-                session_coord.set_doc_value_and_flush(&sid, doc_val);
-            }
-
-            if let Some(mid) = trimmed_str(meta_fields.get("machineId")) {
-                drop(
-                    best_effort_feature_rpc(
-                        runtime,
-                        &ws,
-                        &mid,
-                        "session/edit-turn",
-                        json!({
-                            "sessionId": sid.0,
-                            "expectedUserTurnId": expected_tid,
-                            "turnId": new_turn_id,
-                            "userId": eff_uid,
-                            "inputConfig": new_cfg,
-                        }),
-                    )
-                    .await,
+            if reply["success"] != true || reply.get("error").is_some() {
+                return encode_result(
+                    "editSession",
+                    EditSessionResult::NotSent {
+                        reason: reply["error"]["code"]
+                            .as_str()
+                            .unwrap_or("edit_rejected")
+                            .to_owned(),
+                    },
                 );
             }
 
-            catalog_coord.flush_after_mutation().await?;
             drop(session_coord.refresh_session(&sid, false, true).await);
 
             encode_result(
@@ -597,6 +564,7 @@ pub(super) async fn handle_generate_session_title(
                 );
             }
 
+            let user_id = require_user_id(runtime, None).await?;
             let req_key = request_id
                 .as_deref()
                 .map(str::trim)
@@ -616,7 +584,6 @@ pub(super) async fn handle_generate_session_title(
                     },
                 );
             };
-            let user_id = runtime.resolved_user_id().await;
             let rpc_req_id = random_uuid_v4();
             let machine_id_typed = MachineId(mid);
             let rpc_fut = rpc.send_feature_rpc(

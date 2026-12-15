@@ -334,7 +334,7 @@ pub(super) async fn handle_list_dir(
                 "v": 3,
                 "sessionId": p.session_id,
                 "ownerSessionId": target.owner_session_id,
-                "path": if rel.is_empty() { "/" } else { rel.as_str() },
+                "path": rel.as_str(),
                 "limit": LIST_DIR_LIMIT,
             }),
         )
@@ -365,14 +365,16 @@ pub(super) async fn handle_list_dir(
         let resp = forward_file_rpc(
             runtime,
             &target,
-            "local-project/list-dir",
-            json!({
+            "local-project/control",
+            json!({"request":{
                 "type": "local-project/list-dir",
+                "machineId": target.machine_id,
+                "workspaceId": ws.0,
                 "localProjectId": local_project_id,
                 "relativePath": rel,
                 "requestedByUserId": p.user_id,
                 "limit": LIST_DIR_LIMIT,
-            }),
+            }}),
         )
         .await?;
         return encode_result(
@@ -393,7 +395,7 @@ pub(super) async fn handle_list_dir(
             "v": 3,
             "sessionId": p.session_id,
             "ownerSessionId": target.owner_session_id,
-            "path": if rel.is_empty() { "/" } else { rel.as_str() },
+            "path": rel.as_str(),
             "limit": LIST_DIR_LIMIT,
         }),
     )

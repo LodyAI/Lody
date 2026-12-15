@@ -10,10 +10,13 @@ use lody_client::{
     ClientHostBridge, HostBridgeKekAdapter, KekCustodyPort, PasskeyAssertionOutcome,
     PasskeyAssertionPort, PasskeyRegistrationOutcome,
 };
+use lody_client::{RemoteMachineRpcPort, streams_remote_rpc::RpcStreamsHttp};
 use lody_core::ServerId;
-use lody_ports::{PortError, PortResult};
+use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro_e2ee::{KekCustody, KekError, WrappedKekBlob};
+use serde_json::Value;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use zeroize::Zeroizing;
 
 /// Host authentication token callback implemented by iOS / Android shells.
@@ -375,15 +378,17 @@ impl KekCustody for MobileLoroKekCustody {
     }
 }
 
-/// Internal adapter implementing [`ClientHostBridge`] over UniFFI callback interfaces.
-pub(crate) struct MobileHostBridgeAdapter {
+/// Rust composition adapter implementing [`ClientHostBridge`] over UniFFI callback interfaces.
+pub struct MobileHostBridgeAdapter {
+    remote_rpc: OnceLock<Arc<dyn RemoteMachineRpcPort>>,
     auth_bridge: Arc<dyn MobileAuthBridge>,
     kek_adapter: Option<MobileKekCustodyAdapter>,
     passkey_adapter: Option<PasskeyBridgeAdapter>,
 }
 
 impl MobileHostBridgeAdapter {
-    pub(crate) fn new(
+    /// Create the host before constructing the engine that depends on it.
+    pub fn new(
         auth_bridge: Arc<dyn MobileAuthBridge>,
         kek_bridge: Option<Arc<dyn MobileKekCustodyBridge>>,
         passkey_v1: Option<Arc<dyn MobilePasskeyBridge>>,
@@ -398,15 +403,33 @@ impl MobileHostBridgeAdapter {
             None
         };
         Self {
+            remote_rpc: OnceLock::new(),
             auth_bridge,
             kek_adapter: kek_bridge.map(MobileKekCustodyAdapter::new),
             passkey_adapter,
         }
     }
+
+    /// Attach after building the engine. A second installation would cross host lifetimes.
+    pub fn attach_remote_rpc(&self, rpc: Arc<dyn RemoteMachineRpcPort>) -> PortResult<()> {
+        self.remote_rpc
+            .set(rpc)
+            .map_err(|_| PortError::new(PortErrorKind::Conflict, "remote_rpc_already_attached"))
+    }
+
+    /// Builder for hosts that already have a transport.
+    pub fn with_remote_rpc(self, rpc: Arc<dyn RemoteMachineRpcPort>) -> PortResult<Self> {
+        self.attach_remote_rpc(rpc)?;
+        Ok(self)
+    }
 }
 
 #[async_trait]
 impl ClientHostBridge for MobileHostBridgeAdapter {
+    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
+        self.remote_rpc.get().map(AsRef::as_ref)
+    }
+
     async fn current_auth_token(&self, server_id: &ServerId) -> PortResult<Option<String>> {
         self.auth_bridge
             .current_auth_token(server_id.as_str().to_string())
@@ -423,5 +446,146 @@ impl ClientHostBridge for MobileHostBridgeAdapter {
         self.passkey_adapter
             .as_ref()
             .map(|adapter| adapter as &dyn PasskeyAssertionPort)
+    }
+}
+
+/// Rustls transport for JSON Streams. Never follow redirects carrying RPC bodies.
+pub struct MobileRpcHttp(reqwest::Client);
+
+fn http_failure(_: reqwest::Error) -> PortError {
+    PortError::new(PortErrorKind::Unavailable, "rpc_stream_transport_failed")
+}
+
+impl MobileRpcHttp {
+    /// Build once per mobile host, including the self-host CA and explicit proxy.
+    pub fn new(network: &lody_core::BackendNetworkPolicy) -> PortResult<Self> {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(std::time::Duration::from_millis(
+                network
+                    .connect_timeout_ms
+                    .unwrap_or(10_000)
+                    .clamp(500, 60_000),
+            ));
+        if let Some(path) = &network.custom_ca_bundle_path {
+            let pem = std::fs::read(path)
+                .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "rpc_ca_unavailable"))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(http_failure)?;
+            if certs.is_empty() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "rpc_ca_invalid",
+                ));
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        if let Some(proxy) = &network.https_proxy {
+            let bypass = reqwest::NoProxy::from_string(&network.no_proxy.join(","));
+            builder = builder.proxy(
+                reqwest::Proxy::https(proxy)
+                    .map_err(http_failure)?
+                    .no_proxy(bypass),
+            );
+        }
+        builder.build().map(Self).map_err(http_failure)
+    }
+
+    async fn perform(
+        request: reqwest::RequestBuilder,
+        creating: bool,
+    ) -> PortResult<reqwest::Response> {
+        let response = request.send().await.map_err(http_failure)?;
+        let code = response.status().as_u16();
+        if response.status().is_success() || (creating && code == 409) {
+            return Ok(response);
+        }
+        let kind = match code {
+            401 => PortErrorKind::Unauthorized,
+            403 => PortErrorKind::Forbidden,
+            404 | 410 => PortErrorKind::NotFound,
+            408 | 504 => PortErrorKind::Timeout,
+            _ => PortErrorKind::Unavailable,
+        };
+        Err(PortError::new(kind, format!("rpc_stream_http_{code}")))
+    }
+
+    fn offset(response: &reqwest::Response) -> PortResult<String> {
+        response
+            .headers()
+            .get("stream-next-offset")
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "rpc_stream_missing_offset"))
+    }
+}
+
+#[async_trait]
+impl RpcStreamsHttp for MobileRpcHttp {
+    async fn ensure(&self, url: &str, token: &str) -> PortResult<()> {
+        let response = Self::perform(
+            self.0
+                .put(url)
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .header("stream-ttl", "86400"),
+            true,
+        )
+        .await?;
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            drop(self.tail(url, token).await?);
+        }
+        Ok(())
+    }
+    async fn tail(&self, url: &str, token: &str) -> PortResult<String> {
+        let response = Self::perform(self.0.head(url).bearer_auth(token), false).await?;
+        if response
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_none_or(|typ| typ.split(';').next() != Some("application/json"))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                "rpc_stream_not_json",
+            ));
+        }
+        Self::offset(&response)
+    }
+    async fn append(&self, url: &str, token: &str, body: &Value) -> PortResult<()> {
+        Self::perform(self.0.post(url).bearer_auth(token).json(body), false).await?;
+        Ok(())
+    }
+    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<Value>)> {
+        let mut response = Self::perform(
+            self.0
+                .get(format!(
+                    "{url}?offset={}&live=long-poll",
+                    lody_ports::encode_uri_component(offset)
+                ))
+                .bearer_auth(token),
+            false,
+        )
+        .await?;
+        let next = Self::offset(&response)?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_failure)? {
+            if bytes.len() + chunk.len() > 40 * 1024 * 1024 {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "rpc_batch_too_large",
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Ok((next, Vec::new()));
+        }
+        let batch = serde_json::from_slice(&bytes)
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "rpc_invalid_batch"))?;
+        Ok((next, batch))
     }
 }

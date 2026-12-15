@@ -25,6 +25,8 @@ mod runtime_s2;
 mod runtime_s3_s4;
 mod runtime_s5;
 mod session_sync;
+pub mod streams_remote_rpc;
+pub use streams_remote_rpc::StreamsRemoteMachineRpc;
 pub mod today;
 
 pub use auth::LodyAuthTokenProvider;
