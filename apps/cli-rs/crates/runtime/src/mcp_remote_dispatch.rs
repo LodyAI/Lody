@@ -1083,11 +1083,11 @@ impl DaemonRuntime {
         delivery_mode: &str,
         req_mcp_server_ids: Option<&[String]>,
     ) -> Result<RemoteChatTarget, McpStructuredError> {
-        if delivery_mode == "steer" || delivery_mode == "interrupt" {
+        if delivery_mode == "interrupt" {
             return Err(err_struct(
                 "UNSUPPORTED",
                 format!(
-                    "Remote deliveryMode='{delivery_mode}' is not supported yet; use deliveryMode='queue'"
+                    "Remote deliveryMode='{delivery_mode}' is not supported yet; use deliveryMode='queue' or deliveryMode='steer'"
                 ),
                 false,
             ));
@@ -2298,6 +2298,46 @@ impl DaemonRuntime {
         Ok(out)
     }
 
+    pub(crate) async fn dispatch_remote_session_cancel_signal(
+        &self,
+        workspace_id: &WorkspaceId,
+        target_sid: &str,
+        user_turn_id: &str,
+    ) -> Result<(), McpStructuredError> {
+        match self.resolve_workspace_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => {}
+            Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
+                return Err(err_struct(
+                    "UNSUPPORTED",
+                    "Remote session cancel is not yet supported for encrypted (E2EE) workspaces",
+                    false,
+                ));
+            }
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
+                return Err(err_struct(
+                    "UNSUPPORTED",
+                    "Remote session cancel requires a verified plaintext workspace mode",
+                    false,
+                ));
+            }
+        }
+        let Some(dp) = &self.data_plane else {
+            return Err(err_struct(
+                "UNAVAILABLE",
+                "Data plane is unavailable for remote session cancel",
+                true,
+            ));
+        };
+        let mut updates = BTreeMap::new();
+        updates.insert("lastCanceledTurn".to_string(), json!(user_turn_id));
+        dp.update_loro_session_meta_fields(workspace_id, target_sid, &updates)
+            .map_err(map_port_err)?;
+        if let Some(push_sink) = self.push_sink_slot.read().clone() {
+            push_sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+        Ok(())
+    }
+
     /// Reconciles active MCP operations whose target matches `session_id` after a session room
     /// update arrives (for example from cloud SSE on remote execution completion).
     pub(crate) fn reconcile_active_operations_for_session(
@@ -2312,14 +2352,31 @@ impl DaemonRuntime {
             return;
         };
         for op in &active {
-            if op.workspace_id == workspace_id.0
-                && op
-                    .items
-                    .first()
-                    .and_then(|it| it.target_session_id.as_deref())
-                    == Some(session_id)
+            if op.workspace_id != workspace_id.0 {
+                continue;
+            }
+            let matches_first = op
+                .items
+                .first()
+                .and_then(|it| it.target_session_id.as_deref())
+                == Some(session_id);
+            let settled_any = if matches_first && op.items.len() == 1 {
+                self.reconcile_single_active_operation(dp, op, false)
+                    .is_some_and(|r| r.state == OperationState::Finished)
+            } else if op
+                .items
+                .iter()
+                .any(|it| it.target_session_id.as_deref() == Some(session_id))
             {
-                drop(self.reconcile_single_active_operation(dp, op, false));
+                self.reconcile_batch_items_for_session(dp, op, session_id)
+            } else {
+                false
+            };
+            if settled_any {
+                crate::mcp_session_orchestration::notify_wait_operation(
+                    &op.requester_session_id,
+                    &op.operation_id,
+                );
             }
         }
     }

@@ -50,6 +50,63 @@ pub(crate) fn render_orchestration_response(
     }
 }
 
+fn parse_config_option_values(args: &Value) -> Result<Option<BTreeMap<String, Value>>, Value> {
+    let Some(raw) = args.get("configOptionValues").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = raw.as_object() else {
+        return Err(mcp_structured_error_result(
+            "INVALID_INPUT",
+            "configOptionValues must be an object",
+            false,
+        ));
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        if !(v.is_string() || v.is_boolean()) {
+            return Err(mcp_structured_error_result(
+                "INVALID_INPUT",
+                format!("configOptionValues.{k} must be a string or boolean"),
+                false,
+            ));
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Ok(Some(out))
+}
+
+fn pack_defaults_with_meta(ctx: &McpRequestContext, args: &Value) -> Option<Value> {
+    let mut meta = serde_json::Map::new();
+    for key in [
+        "timeoutSeconds",
+        "reasoningEffort",
+        "fastMode",
+        "speedTier",
+        "planMode",
+    ] {
+        if let Some(val) = args.get(key).filter(|v| !v.is_null()) {
+            meta.insert(key.to_string(), val.clone());
+        }
+    }
+    let workdir = ctx.workdir.trim();
+    if !workdir.is_empty() {
+        meta.insert(
+            "callerWorkdir".to_string(),
+            Value::String(workdir.to_string()),
+        );
+    }
+    let raw_defaults = args.get("defaults").filter(|v| !v.is_null()).cloned();
+    if meta.is_empty() {
+        return raw_defaults;
+    }
+    let mut carrier = serde_json::Map::new();
+    carrier.insert("__lodyMeta".to_string(), Value::Object(meta));
+    if let Some(raw) = raw_defaults {
+        carrier.insert("__lodyRawDefaults".to_string(), raw);
+    }
+    Some(Value::Object(carrier))
+}
+
 fn parse_create_request(ctx: &McpRequestContext, args: &Value) -> Result<McpCreateRequest, Value> {
     Ok(McpCreateRequest {
         workspace_id: ctx.workspace_id.clone(),
@@ -69,12 +126,12 @@ fn parse_create_request(ctx: &McpRequestContext, args: &Value) -> Result<McpCrea
         delivery_mode: field(args, "deliveryMode")?,
         mode_id: field(args, "modeId")?,
         model_id: field(args, "modelId")?,
-        config_option_values: field::<BTreeMap<String, String>>(args, "configOptionValues")?,
+        config_option_values: parse_config_option_values(args)?,
         mcp_server_ids: field::<Vec<String>>(args, "mcpServerIds")?,
         deadline_seconds: args.get("deadlineSeconds").cloned(),
         attachments: args.get("attachments").cloned(),
         items: args.get("items").cloned(),
-        defaults: args.get("defaults").cloned(),
+        defaults: pack_defaults_with_meta(ctx, args),
         wait: field(args, "wait")?,
         session_id: field(args, "sessionId")?,
         adapter_id: field(args, "adapterId")?,
@@ -83,20 +140,35 @@ fn parse_create_request(ctx: &McpRequestContext, args: &Value) -> Result<McpCrea
 }
 
 fn parse_chat_request(ctx: &McpRequestContext, args: &Value) -> Result<McpChatRequest, Value> {
-    let Some(session_id) = field::<String>(args, "sessionId")?.filter(|s| !s.trim().is_empty())
-    else {
-        return Err(mcp_structured_error_result(
-            "INVALID_INPUT",
-            "sessionId is required",
-            false,
-        ));
+    let has_batch_inputs = args.get("items").is_some_and(|v| !v.is_null())
+        || args.get("defaults").is_some_and(|v| !v.is_null());
+    let has_attachments = args
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+
+    let session_id = match field::<String>(args, "sessionId")?.filter(|s| !s.trim().is_empty()) {
+        Some(s) => s,
+        None if has_batch_inputs => String::new(),
+        None => {
+            return Err(mcp_structured_error_result(
+                "INVALID_INPUT",
+                "sessionId is required",
+                false,
+            ));
+        }
     };
-    let Some(prompt) = field::<String>(args, "prompt")?.filter(|s| !s.trim().is_empty()) else {
-        return Err(mcp_structured_error_result(
-            "INVALID_INPUT",
-            "prompt must be a non-empty string",
-            false,
-        ));
+    let prompt = match field::<String>(args, "prompt")? {
+        Some(p) if !p.trim().is_empty() => p,
+        Some(_) if has_batch_inputs || has_attachments => String::new(),
+        None if has_batch_inputs || has_attachments => String::new(),
+        _ => {
+            return Err(mcp_structured_error_result(
+                "INVALID_INPUT",
+                "prompt must be a non-empty string",
+                false,
+            ));
+        }
     };
     Ok(McpChatRequest {
         workspace_id: ctx.workspace_id.clone(),
@@ -109,12 +181,12 @@ fn parse_chat_request(ctx: &McpRequestContext, args: &Value) -> Result<McpChatRe
         quotes: args.get("quotes").cloned(),
         mode_id: field(args, "modeId")?,
         model_id: field(args, "modelId")?,
-        config_option_values: field::<BTreeMap<String, String>>(args, "configOptionValues")?,
+        config_option_values: parse_config_option_values(args)?,
         mcp_server_ids: field::<Vec<String>>(args, "mcpServerIds")?,
         deadline_seconds: args.get("deadlineSeconds").cloned(),
         attachments: args.get("attachments").cloned(),
         items: args.get("items").cloned(),
-        defaults: args.get("defaults").cloned(),
+        defaults: pack_defaults_with_meta(ctx, args),
         wait: field(args, "wait")?,
         source_turn_id: trusted_source_turn_id(ctx),
     })
@@ -165,6 +237,7 @@ pub(crate) async fn handle_lody_operation(
 
     let inferred_action = match action {
         Some(a) => a,
+        None if sub.get("batchId").is_some() || args.get("batchId").is_some() => "batch",
         None if sub.get("operationId").is_some() || args.get("operationId").is_some() => "get",
         None => {
             return mcp_structured_error_result("INVALID_INPUT", "action is required", false);
@@ -217,6 +290,57 @@ pub(crate) async fn handle_lody_operation(
                 state,
                 limit,
                 cursor,
+                batch_id: None,
+            };
+            let q = AppQuery::McpOperationList { req };
+            let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;
+            render_orchestration_response(res)
+        }
+        "batch" => {
+            let Some(batch_id) = sub
+                .get("batchId")
+                .or_else(|| args.get("batchId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                return mcp_structured_error_result("INVALID_INPUT", "batchId is required", false);
+            };
+            let limit_val = sub.get("limit").or_else(|| args.get("limit"));
+            let limit = match limit_val {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n >= 1 => Some(n as usize),
+                    _ => {
+                        return mcp_structured_error_result(
+                            "INVALID_INPUT",
+                            "limit must be a positive integer",
+                            false,
+                        );
+                    }
+                },
+            };
+            let cursor = match sub.get("cursor").or_else(|| args.get("cursor")) {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(s) => Some(s.to_string()),
+                    None => {
+                        return mcp_structured_error_result(
+                            "INVALID_INPUT",
+                            "cursor must be a string",
+                            false,
+                        );
+                    }
+                },
+            };
+            let req = McpOperationListRequest {
+                workspace_id: ctx.workspace_id.clone(),
+                invoking_session_id: ctx.session_id.clone(),
+                state: None,
+                limit,
+                cursor,
+                batch_id: Some(batch_id),
             };
             let q = AppQuery::McpOperationList { req };
             let res = tokio::task::spawn_blocking(move || service.query(&caller, q)).await;

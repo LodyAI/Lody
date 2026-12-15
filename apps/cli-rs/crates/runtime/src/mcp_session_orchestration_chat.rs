@@ -1,0 +1,1293 @@
+use super::mcp_session_orchestration_media::{
+    append_quote_blocks_to_prompt, build_user_turn_items_with_attachments, parse_wait_timeout_ms,
+    resolve_chat_quotes, resolve_run_config_for_agent, unpack_defaults_and_meta,
+    validate_and_resolve_attachments,
+};
+use super::{
+    build_delegated_author, canonicalize_json, err_resp, err_struct, has_collaboration_stopped,
+    is_ancestor_of, is_valid_operation_id, last_user_input_defaults, map_port_err, ok_json,
+    reused_operation_error, sha256_hex,
+};
+use crate::DaemonRuntime;
+use crate::mcp_session_read_helpers::{format_iso_millis, non_empty_str};
+use crate::text::non_empty_trimmed_owned;
+use lody_app::{AppResponse, McpChatRequest, McpOrchestrationOutcome};
+use lody_kernel::{FrozenTurnInvocation, TurnSourceKind};
+use lody_ports::{
+    AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, DataPlaneRoom,
+    LoroSessionDocMutation, OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS,
+    OPERATION_MIN_DEADLINE_MS, OperationItemError, OperationItemRecord, OperationItemStatus,
+    OperationKind, OperationState, PortError, PortErrorKind, PortResult, SessionId, SteerVerdict,
+    VerifiedPrincipal,
+};
+use lody_telemetry::ResultObserveExt as _;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub(super) fn parse_chat_deadline_ms(
+    raw: Option<&Value>,
+) -> Result<i64, lody_app::McpStructuredError> {
+    match raw {
+        None | Some(Value::Null) => Ok(OPERATION_DEFAULT_DEADLINE_MS),
+        Some(v) => {
+            let secs = v.as_i64().ok_or_else(|| {
+                err_struct(
+                    "INVALID_INPUT",
+                    "deadlineSeconds must be an integer between 10 and 86400",
+                    false,
+                )
+            })?;
+            let ms = secs.saturating_mul(1_000);
+            if !(OPERATION_MIN_DEADLINE_MS..=OPERATION_MAX_DEADLINE_MS).contains(&ms) {
+                return Err(err_struct(
+                    "INVALID_INPUT",
+                    "deadlineSeconds must be between 10 and 86400",
+                    false,
+                ));
+            }
+            Ok(ms)
+        }
+    }
+}
+
+impl DaemonRuntime {
+    pub(crate) async fn mcp_session_chat(
+        &self,
+        caller: &VerifiedPrincipal,
+        req: McpChatRequest,
+    ) -> PortResult<AppResponse> {
+        let (raw_defaults, extra_meta) = unpack_defaults_and_meta(req.defaults.as_ref());
+        let has_batch_items = req.items.as_ref().is_some_and(|v| !v.is_null())
+            || raw_defaults.as_ref().is_some_and(|v| !v.is_null());
+        if has_batch_items {
+            return self
+                .mcp_session_chat_many(caller, &req, raw_defaults.as_ref(), &extra_meta)
+                .await;
+        }
+
+        let wait_timeout_ms =
+            match parse_wait_timeout_ms(req.wait, extra_meta.timeout_seconds.as_ref()) {
+                Ok(ms) => ms,
+                Err(err) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: err },
+                    ));
+                }
+            };
+
+        let operation_id = match non_empty_trimmed_owned(req.operation_id.as_deref()) {
+            Some(id) => {
+                if !is_valid_operation_id(&id) {
+                    return Ok(err_resp(
+                        "INVALID_INPUT",
+                        "operationId must be a non-empty string under 128 characters without control chars",
+                        false,
+                    ));
+                }
+                id
+            }
+            None if req.wait == Some(true) => self.deps.ids.next_prefixed("op-wait"),
+            None => return Ok(err_resp("INVALID_INPUT", "operationId is required", false)),
+        };
+
+        let base_workdir = extra_meta
+            .caller_workdir
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.deps.default_cwd.clone());
+        let validated_attachments =
+            match validate_and_resolve_attachments(req.attachments.as_ref(), &base_workdir) {
+                Ok(att) => att,
+                Err(err) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: err },
+                    ));
+                }
+            };
+
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() && validated_attachments.is_empty() {
+            return Ok(err_resp(
+                "INVALID_INPUT",
+                "prompt or attachments must be provided",
+                false,
+            ));
+        }
+
+        let selector = req.session_id.trim();
+        if selector.is_empty() {
+            return Ok(err_resp(
+                "INVALID_INPUT",
+                "sessionId must be a non-empty string",
+                false,
+            ));
+        }
+
+        let delivery_mode = match req.delivery_mode.as_deref().map(str::trim) {
+            None | Some("") => {
+                if req.steer_active_turn == Some(true) {
+                    "steer"
+                } else {
+                    "queue"
+                }
+            }
+            Some("queue") => "queue",
+            Some("steer") => "steer",
+            Some("interrupt") => "interrupt",
+            Some(other) => {
+                return Ok(err_resp(
+                    "INVALID_INPUT",
+                    format!(
+                        "Unsupported deliveryMode '{other}'; expected queue, steer, or interrupt"
+                    ),
+                    false,
+                ));
+            }
+        };
+
+        let deadline_ms = match parse_chat_deadline_ms(req.deadline_seconds.as_ref()) {
+            Ok(ms) => ms,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: err },
+                ));
+            }
+        };
+
+        let (requester_uid, data_plane, metas, raw_fields, invoking_active_tid, chain_depth) =
+            match self
+                .resolve_invoking_state(caller, &req.workspace_id, &req.invoking_session_id, true)
+                .await
+            {
+                Ok(state) => state,
+                Err(err) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: err },
+                    ));
+                }
+            };
+        let trusted_source_turn_id =
+            non_empty_trimmed_owned(req.source_turn_id.as_deref()).or(invoking_active_tid);
+
+        if chain_depth >= CHAIN_DEPTH_MAX {
+            return Ok(err_resp(
+                "CHAIN_DEPTH_EXCEEDED",
+                format!("Maximum delegation chain depth ({CHAIN_DEPTH_MAX}) exceeded"),
+                false,
+            ));
+        }
+
+        let target_sid = match self.resolve_session_selector(
+            Some(selector),
+            &req.workspace_id,
+            &req.invoking_session_id,
+            &requester_uid,
+            &metas,
+        ) {
+            Ok(sid) => sid,
+            Err(e) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: e },
+                ));
+            }
+        };
+
+        if target_sid == req.invoking_session_id.0 {
+            return Ok(err_resp(
+                "SELF_CHAT_FORBIDDEN",
+                "Cannot send lody_session_chat to the invoking session itself",
+                false,
+            ));
+        }
+
+        let Some(target_meta) = metas.get(&target_sid) else {
+            return Ok(err_resp(
+                "SESSION_NOT_FOUND",
+                format!("Target session '{target_sid}' not found"),
+                false,
+            ));
+        };
+        if target_meta.archived
+            || self.is_session_archived(&req.workspace_id, &SessionId(target_sid.clone()))
+        {
+            return Ok(err_resp(
+                "SESSION_ARCHIVED",
+                format!("Target session '{target_sid}' is archived"),
+                false,
+            ));
+        }
+        if target_meta.has_explicit_owner && target_meta.owner_user_id != requester_uid.0 {
+            return Ok(err_resp(
+                "SESSION_PERMISSION_DENIED",
+                "Target session belongs to another user",
+                false,
+            ));
+        }
+        let local_machine_id = self.deps.machine_id.0.clone();
+        let is_remote =
+            !target_meta.machine_id.is_empty() && target_meta.machine_id != local_machine_id;
+        let target_machine_id = if is_remote {
+            target_meta.machine_id.clone()
+        } else {
+            local_machine_id.clone()
+        };
+        if is_ancestor_of(&target_sid, &req.invoking_session_id.0, &metas) {
+            return Ok(err_resp(
+                "REVERSE_CHAT_FORBIDDEN",
+                "Cannot send lody_session_chat upstream to an ancestor session",
+                false,
+            ));
+        }
+        if has_collaboration_stopped(&target_sid, &metas, &raw_fields) {
+            return Ok(err_resp(
+                "COLLABORATION_STOPPED",
+                "Delegated orchestration has been stopped for the target conversation tree",
+                false,
+            ));
+        }
+
+        let (quote_blocks, quote_refs) = match resolve_chat_quotes(
+            self,
+            &req.workspace_id,
+            &req.invoking_session_id,
+            &requester_uid,
+            &metas,
+            req.quotes.as_ref(),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: err },
+                ));
+            }
+        };
+        let effective_prompt = append_quote_blocks_to_prompt(&prompt, &quote_blocks);
+
+        let canonical_quotes: Option<Vec<Value>> = quote_refs.as_ref().map(|refs| {
+            refs.iter()
+                .map(|r| json!({ "sessionId": r.session_id, "messageId": r.message_id }))
+                .collect()
+        });
+        let canonical_att_paths: Option<Vec<String>> =
+            (!validated_attachments.is_empty()).then(|| {
+                validated_attachments
+                    .iter()
+                    .map(|a| a.resolved_path.to_string_lossy().to_string())
+                    .collect()
+            });
+
+        let target_raw_fields = raw_fields.get(&target_sid);
+        let Some(agent_config_id) = target_meta.agent_config_id.clone() else {
+            return Ok(err_resp(
+                "INVALID_INPUT",
+                format!("Target session '{target_sid}' has no agentConfigId"),
+                false,
+            ));
+        };
+
+        let (
+            target_machine_id,
+            local_runner_opt,
+            entries,
+            agent_cfg,
+            mcp_server_ids,
+            remote_target_busy,
+        ) = if is_remote {
+            let prepared = match self
+                .prepare_remote_chat_target(
+                    &data_plane,
+                    &req.workspace_id,
+                    &requester_uid,
+                    &target_sid,
+                    target_meta,
+                    delivery_mode,
+                    req.mcp_server_ids.as_deref(),
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: e },
+                    ));
+                }
+            };
+            if prepared.target_machine_id != target_machine_id {
+                return Ok(err_resp(
+                    "SESSION_PERMISSION_DENIED",
+                    "Prepared remote target machine does not match target session machineId",
+                    false,
+                ));
+            }
+            (
+                prepared.target_machine_id,
+                None,
+                prepared.entries,
+                prepared.agent_config,
+                prepared.mcp_server_ids,
+                Some(prepared.target_busy),
+            )
+        } else {
+            let Some(runner) = &self.loro_runner else {
+                return Ok(err_resp(
+                    "UNAVAILABLE",
+                    "Loro session runner is not running on this daemon",
+                    true,
+                ));
+            };
+            let (entries, _) = self
+                .read_session_raw_history_entries(
+                    &req.workspace_id,
+                    &target_sid,
+                    target_meta.history_backend.as_deref(),
+                )
+                .await
+                .unwrap_or_default();
+            let agent_cfg = match super::resolve_agent_config(
+                &data_plane,
+                &req.workspace_id,
+                &local_machine_id,
+                &agent_config_id,
+            ) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    return Ok(AppResponse::McpOrchestration(
+                        McpOrchestrationOutcome::Error { error: e },
+                    ));
+                }
+            };
+            let mcp_server_ids = match req.mcp_server_ids.as_deref() {
+                Some(ids) => match super::normalize_mcp_server_ids(
+                    &data_plane,
+                    &req.workspace_id,
+                    &local_machine_id,
+                    ids,
+                ) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: e },
+                        ));
+                    }
+                },
+                None => None,
+            };
+            (
+                target_machine_id,
+                Some(runner),
+                entries,
+                agent_cfg,
+                mcp_server_ids,
+                None,
+            )
+        };
+
+        let resolved_run_cfg = match resolve_run_config_for_agent(
+            data_plane.as_ref(),
+            &req.workspace_id,
+            &target_machine_id,
+            &agent_cfg,
+            req.mode_id.as_deref(),
+            req.model_id.as_deref(),
+            req.config_option_values.as_ref(),
+            &extra_meta,
+        ) {
+            Ok(rc) => rc,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: err },
+                ));
+            }
+        };
+
+        let (last_mode, last_model, last_cov, last_mcp) = last_user_input_defaults(&entries);
+        let cli_type = target_raw_fields
+            .and_then(|f| non_empty_str(f, "cliType"))
+            .or_else(|| agent_cfg.get("cliType").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let agent_type = target_raw_fields
+            .and_then(|f| non_empty_str(f, "agentType"))
+            .or_else(|| agent_cfg.get("agentType").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let mcp_server_ids = mcp_server_ids.or(last_mcp);
+        let mode_id = resolved_run_cfg
+            .mode_id
+            .clone()
+            .or_else(|| {
+                target_raw_fields.and_then(|f| non_empty_str(f, "modeId").map(ToOwned::to_owned))
+            })
+            .or(last_mode);
+        let model_id = resolved_run_cfg
+            .model_id
+            .clone()
+            .or_else(|| {
+                target_raw_fields.and_then(|f| non_empty_str(f, "modelId").map(ToOwned::to_owned))
+            })
+            .or(last_model);
+        let config_option_values = resolved_run_cfg.config_option_values.clone().or(last_cov);
+
+        let mut canonical_obj = serde_json::Map::from_iter([
+            ("kind".to_string(), json!("session_chat")),
+            ("workspaceId".to_string(), json!(req.workspace_id.0)),
+            (
+                "requesterSessionId".to_string(),
+                json!(req.invoking_session_id.0),
+            ),
+            ("targetSessionId".to_string(), json!(target_sid)),
+            ("prompt".to_string(), json!(prompt)),
+            ("deliveryMode".to_string(), json!(delivery_mode)),
+            ("modeId".to_string(), json!(resolved_run_cfg.mode_id)),
+            ("modelId".to_string(), json!(resolved_run_cfg.model_id)),
+            (
+                "configOptionValues".to_string(),
+                json!(resolved_run_cfg.config_option_values),
+            ),
+            ("mcpServerIds".to_string(), json!(req.mcp_server_ids)),
+            ("deadlineSeconds".to_string(), json!(req.deadline_seconds)),
+        ]);
+        if let Some(ref q) = canonical_quotes {
+            canonical_obj.insert("quotes".to_string(), json!(q));
+        }
+        if let Some(ref att) = canonical_att_paths {
+            canonical_obj.insert("attachments".to_string(), json!(att));
+        }
+        let canonical_command = canonicalize_json(&Value::Object(canonical_obj));
+        let canonical_command_json = serde_json::to_string(&canonical_command)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let fingerprint = sha256_hex(&canonical_command_json);
+
+        let deps_pre = Arc::clone(&self.deps);
+        let req_sid_pre = req.invoking_session_id.0.clone();
+        let op_id_pre = operation_id.clone();
+        let precheck_op = match tokio::task::spawn_blocking(move || {
+            deps_pre
+                .inbox
+                .get_operation_for_requester(&req_sid_pre, &op_id_pre)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        {
+            Ok(found) => found,
+            Err(err) => {
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: Self::map_inbox_port_err(err),
+                    },
+                ));
+            }
+        };
+        if let Some(existing_op) = precheck_op {
+            if !super::mcp_operation_reconcile::existing_operation_matches_retry_identity(
+                &existing_op,
+                &req.workspace_id.0,
+                OperationKind::SessionChat,
+                &requester_uid.0,
+                trusted_source_turn_id.as_deref(),
+            ) || super::mcp_operation_reconcile::parse_canonical_command_object(
+                &existing_op.canonical_command_json,
+            )
+            .is_none()
+            {
+                return Ok(reused_operation_error(&operation_id));
+            }
+            if fingerprint != existing_op.fingerprint {
+                return Ok(reused_operation_error(&operation_id));
+            }
+            if existing_op.state == OperationState::Finished
+                || existing_op.items.first().is_some_and(|it| it.input_durable)
+            {
+                let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+                match self
+                    .resolve_locked_mcp_operation_retry(
+                        crate::mcp_remote_dispatch::LockedMcpRetryCheck {
+                            data_plane: &data_plane,
+                            workspace_id: &req.workspace_id,
+                            invoking_session_id: &req.invoking_session_id.0,
+                            operation_id: &operation_id,
+                            expected_kind: OperationKind::SessionChat,
+                            expected_fingerprint: &fingerprint,
+                            requester_uid: &requester_uid,
+                            source_turn_id: trusted_source_turn_id.as_deref(),
+                            is_remote,
+                            ack_label: "mcp_orchestration.ack_chat_retry",
+                            now_ms,
+                        },
+                    )
+                    .await
+                {
+                    Ok(Some(resolved)) => {
+                        let snap = resolved.to_snapshot_json();
+                        if let Some(timeout_ms) = wait_timeout_ms {
+                            return self
+                                .wait_for_mcp_operation(
+                                    &req.workspace_id,
+                                    &req.invoking_session_id.0,
+                                    &operation_id,
+                                    Some(&target_machine_id),
+                                    timeout_ms,
+                                    snap,
+                                )
+                                .await;
+                        }
+                        return Ok(ok_json(snap));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: err },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let deterministic_turn_id = format!(
+            "turn-{}",
+            &sha256_hex(&format!(
+                "lody-op-chat:{}:{}:{}:{}",
+                req.workspace_id.0, req.invoking_session_id.0, target_sid, operation_id
+            ))[..24]
+        );
+        let now_ms = self.deps.clock.now_epoch_ms().as_i64();
+        let accept_req = AcceptOperationRequest {
+            workspace_id: req.workspace_id.clone(),
+            owner_machine_id: local_machine_id.clone(),
+            requester_session_id: req.invoking_session_id.clone(),
+            requester_user_id: requester_uid.clone(),
+            operation_id: operation_id.clone(),
+            kind: OperationKind::SessionChat,
+            fingerprint: fingerprint.clone(),
+            canonical_command_json,
+            frozen_config_json: super::mcp_operation_reconcile::build_frozen_config_json(
+                json!({
+                    "targetMachineId": target_machine_id,
+                    "targetSessionId": target_sid,
+                    "deliveryMode": delivery_mode,
+                    "agentConfigId": agent_config_id,
+                    "cliType": cli_type,
+                    "agentType": agent_type,
+                }),
+                trusted_source_turn_id.as_deref(),
+            ),
+            initiator_chain_depth: chain_depth,
+            created_at_ms: now_ms,
+            deadline_at_ms: now_ms.saturating_add(deadline_ms),
+            initial_items: vec![OperationItemRecord {
+                index: 0,
+                key: "chat".to_string(),
+                status: OperationItemStatus::Accepted,
+                target_session_id: Some(target_sid.clone()),
+                user_turn_id: Some(deterministic_turn_id.clone()),
+                assistant_turn_id: None,
+                output_text: None,
+                error: None,
+                standalone: false,
+                input_durable: false,
+            }],
+        };
+
+        let _op_guard = self
+            .acquire_mcp_op_lock(&req.invoking_session_id.0, &operation_id)
+            .await;
+
+        let deps_acc = Arc::clone(&self.deps);
+        let accept_req_c = accept_req.clone();
+        let accept_outcome = tokio::task::spawn_blocking(move || {
+            deps_acc.inbox.accept_or_match_operation(&accept_req_c)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        let op_record = match accept_outcome {
+            AcceptOperationOutcome::Created(op) => op,
+            AcceptOperationOutcome::MatchedExisting(op) => {
+                if !lody_ports::operation_retry_identity_matches(
+                    &op,
+                    &req.workspace_id.0,
+                    OperationKind::SessionChat,
+                    &accept_req.fingerprint,
+                    &requester_uid.0,
+                    trusted_source_turn_id.as_deref(),
+                ) || super::mcp_operation_reconcile::parse_canonical_command_object(
+                    &op.canonical_command_json,
+                )
+                .is_none()
+                {
+                    return Ok(reused_operation_error(&operation_id));
+                }
+                let fallback_op = op.clone();
+                match self
+                    .resolve_matched_mcp_operation_retry(
+                        &data_plane,
+                        &req.workspace_id,
+                        op,
+                        is_remote,
+                        &requester_uid,
+                        "mcp_orchestration.ack_chat_retry",
+                        now_ms,
+                    )
+                    .await
+                {
+                    Ok(Some(resolved)) => {
+                        let snap = resolved.to_snapshot_json();
+                        if let Some(timeout_ms) = wait_timeout_ms {
+                            return self
+                                .wait_for_mcp_operation(
+                                    &req.workspace_id,
+                                    &req.invoking_session_id.0,
+                                    &operation_id,
+                                    Some(&target_machine_id),
+                                    timeout_ms,
+                                    snap,
+                                )
+                                .await;
+                        }
+                        return Ok(ok_json(snap));
+                    }
+                    Ok(None) => fallback_op,
+                    Err(err) => {
+                        return Ok(AppResponse::McpOrchestration(
+                            McpOrchestrationOutcome::Error { error: err },
+                        ));
+                    }
+                }
+            }
+            AcceptOperationOutcome::ReusedConflict | AcceptOperationOutcome::Retired => {
+                return Ok(reused_operation_error(&operation_id));
+            }
+        };
+
+        let user_turn_id = op_record
+            .items
+            .first()
+            .and_then(|i| i.user_turn_id.clone())
+            .unwrap_or(deterministic_turn_id);
+        let is_roost = target_meta.history_backend.as_deref() == Some("roost");
+        let target_chain_depth = chain_depth + 1;
+
+        let staged_blocks = match self
+            .stage_attachments_for_target(
+                &req.workspace_id,
+                &target_sid,
+                is_remote,
+                &validated_attachments,
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                let op_err = OperationItemError {
+                    code: err.code.clone(),
+                    message: err.message.clone(),
+                    retryable: err.retryable,
+                };
+                self.settle_failed_operation_async(super::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
+                    standalone: false,
+                    now_ms,
+                    log_label: "mcp_orchestration.fail_chat_stage_attachments",
+                })
+                .await;
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error { error: err },
+                ));
+            }
+        };
+        let turn_items = build_user_turn_items_with_attachments(&effective_prompt, &staged_blocks);
+
+        let mut cfg_obj = serde_json::Map::new();
+        cfg_obj.insert("prompt".to_string(), json!(effective_prompt));
+        cfg_obj.insert("cliType".to_string(), json!(cli_type));
+        cfg_obj.insert("agentType".to_string(), json!(agent_type));
+        cfg_obj.insert("agentConfigId".to_string(), json!(agent_config_id));
+        cfg_obj.insert("chainDepth".to_string(), json!(target_chain_depth));
+        if is_remote && delivery_mode == "steer" {
+            cfg_obj.insert("deliveryMode".to_string(), json!("steer"));
+        }
+        if !staged_blocks.is_empty() {
+            cfg_obj.insert("inputBlocks".to_string(), json!(staged_blocks));
+        }
+        if let Some(ref m) = mode_id {
+            cfg_obj.insert("modeId".to_string(), json!(m));
+        }
+        if let Some(ref m) = model_id {
+            cfg_obj.insert("modelId".to_string(), json!(m));
+        }
+        if let Some(ref cov) = config_option_values {
+            cfg_obj.insert("configOptionValues".to_string(), cov.clone());
+        }
+        if let Some(ref ids) = mcp_server_ids {
+            cfg_obj.insert("mcpServerIds".to_string(), json!(ids));
+        }
+        let input_config = Value::Object(cfg_obj);
+
+        let invoking_meta = metas.get(&req.invoking_session_id.0);
+        let author = build_delegated_author(
+            &req.invoking_session_id.0,
+            invoking_meta,
+            trusted_source_turn_id.as_deref(),
+        );
+        let now_iso = format_iso_millis(now_ms);
+        let observed_active_tid = local_runner_opt
+            .and_then(|runner| runner.observed_active_turn_id(&req.workspace_id, &target_sid));
+        let target_busy = remote_target_busy.unwrap_or_else(|| observed_active_tid.is_some());
+        let has_ready_mq = data_plane
+            .has_ready_loro_mq_entry(&req.workspace_id, &target_sid)
+            .unwrap_or(false);
+
+        let delivery_label: String;
+        let persist_turn_ordinarily = |use_mq: bool| -> PortResult<()> {
+            if use_mq {
+                data_plane.mutate_loro_session_doc(
+                    &req.workspace_id,
+                    &target_sid,
+                    is_roost,
+                    &LoroSessionDocMutation::EnqueueMqMessage {
+                        item: json!({
+                            "task": effective_prompt,
+                            "userTurnId": user_turn_id,
+                            "operationId": operation_id,
+                            "userId": requester_uid.0,
+                            "author": author,
+                            "acpSessionConfig": input_config,
+                            "paused": false,
+                            "createdAt": now_ms,
+                        }),
+                    },
+                )?;
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane.update_loro_session_meta_fields(
+                    &req.workspace_id,
+                    &target_sid,
+                    &meta_patch,
+                )?;
+            } else {
+                data_plane.mutate_loro_session_doc(
+                    &req.workspace_id,
+                    &target_sid,
+                    is_roost,
+                    &LoroSessionDocMutation::AppendUserTurn {
+                        turn_id: user_turn_id.clone(),
+                        user_id: requester_uid.0.clone(),
+                        author: Some(author.clone()),
+                        status: "pending".to_string(),
+                        text: effective_prompt.clone(),
+                        items: turn_items.clone(),
+                        input_config: input_config.clone(),
+                        timestamp: now_iso.clone(),
+                    },
+                )?;
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane.update_loro_session_meta_fields(
+                    &req.workspace_id,
+                    &target_sid,
+                    &meta_patch,
+                )?;
+            }
+            Ok(())
+        };
+
+        let (
+            already_delivery_unknown,
+            already_progressed,
+            entry_status,
+            entry_input_config,
+            already_has_user_entry,
+            is_latest_user_turn,
+        ) = {
+            let entries = if is_roost {
+                data_plane
+                    .roost_read_raw_entries(&req.workspace_id, &target_sid)
+                    .unwrap_or_default()
+            } else {
+                data_plane
+                    .read_loro_session_history_entries(&req.workspace_id, &target_sid)
+                    .unwrap_or_default()
+            };
+            let is_latest_user_turn = entries
+                .iter()
+                .rev()
+                .find(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+                .and_then(|e| e.get("id").and_then(Value::as_str))
+                == Some(user_turn_id.as_str());
+            let entry = entries.iter().rev().find(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())
+            });
+            let already_has_user_entry = entry.is_some();
+            let entry_status = entry
+                .and_then(|e| e.get("status").and_then(Value::as_str))
+                .map(ToOwned::to_owned);
+            let entry_input_config = entry.and_then(|e| e.get("inputConfig")).cloned();
+            let is_steer_delivery_kind = entry
+                .and_then(|e| e.get("inputConfig"))
+                .and_then(|cfg| cfg.get("_lodyDeliveryKind"))
+                .and_then(Value::as_str)
+                == Some("steer");
+            let meta_steer_status = if is_roost {
+                target_raw_fields
+                    .and_then(|f| f.get("steerTurnStatuses"))
+                    .and_then(|s| s.get(&user_turn_id))
+                    .and_then(Value::as_str)
+            } else {
+                None
+            };
+            let ledger_key = format!("steer:{user_turn_id}");
+            let ledger_decided = if is_roost {
+                target_raw_fields
+                    .and_then(|f| f.get("steerOperationLedger"))
+                    .and_then(|l| l.get(&ledger_key))
+                    .filter(|op| op.get("phase").and_then(Value::as_str) != Some("prepared"))
+            } else {
+                None
+            };
+            let ledger_delivery = ledger_decided.and_then(|op| op.get("delivery")?.as_str());
+            let unknown = entry_status.as_deref() == Some("delivery_unknown")
+                || meta_steer_status == Some("delivery_unknown")
+                || ledger_delivery == Some("unknown");
+            let progressed = matches!(
+                entry_status.as_deref(),
+                Some("processing" | "handled" | "completed" | "failed" | "canceled" | "cancelled")
+            ) || is_steer_delivery_kind
+                || matches!(
+                    meta_steer_status,
+                    Some(
+                        "processing"
+                            | "handled"
+                            | "completed"
+                            | "failed"
+                            | "canceled"
+                            | "cancelled"
+                    )
+                )
+                || ledger_delivery == Some("applied");
+            (
+                unknown,
+                progressed,
+                entry_status,
+                entry_input_config,
+                already_has_user_entry,
+                is_latest_user_turn,
+            )
+        };
+        let meta_latest_matches = target_raw_fields
+            .and_then(|f| f.get("latestUserMsgId"))
+            .and_then(Value::as_str)
+            == Some(user_turn_id.as_str());
+
+        if already_delivery_unknown {
+            if is_roost && let Some(runner) = local_runner_opt {
+                runner
+                    .record_roost_steer_delivery_unknown(
+                        &req.workspace_id,
+                        &target_sid,
+                        None,
+                        &user_turn_id,
+                    )
+                    .await;
+            }
+            let op_err = OperationItemError {
+                code: "STEER_DELIVERY_UNKNOWN".to_string(),
+                message: "Steer delivery outcome is unknown; refusing automatic replay".to_string(),
+                retryable: false,
+            };
+            self.settle_failed_operation_async(super::FailedOperationSettlement {
+                requester_session_id: &req.invoking_session_id.0,
+                operation_id: &operation_id,
+                target_sid: &target_sid,
+                user_turn_id: &user_turn_id,
+                op_err,
+                standalone: false,
+                now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                log_label: "mcp_orchestration.fail_steer_unknown_retry",
+            })
+            .await;
+            return Ok(err_resp(
+                "STEER_DELIVERY_UNKNOWN",
+                "Steer delivery outcome is unknown; refusing automatic replay",
+                false,
+            ));
+        }
+
+        if already_progressed {
+            if is_roost
+                && entry_status.as_deref() == Some("pending_apply")
+                && let Some(runner) = local_runner_opt
+            {
+                runner
+                    .record_roost_steer_applied(&req.workspace_id, &target_sid, None, &user_turn_id)
+                    .await;
+            }
+            delivery_label = if delivery_mode == "steer" {
+                "steered".to_string()
+            } else if target_busy || has_ready_mq {
+                "queued".to_string()
+            } else {
+                "dispatched".to_string()
+            };
+        } else if delivery_mode == "steer"
+            && target_busy
+            && !has_ready_mq
+            && !already_has_user_entry
+            && let Some(runner) = local_runner_opt
+        {
+            let _roost_steer_guard = if is_roost {
+                let lock = runner.steer_lock_for(&req.workspace_id, &target_sid);
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            };
+            if let Err(err) = data_plane.mutate_loro_session_doc(
+                &req.workspace_id,
+                &target_sid,
+                is_roost,
+                &LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: user_turn_id.clone(),
+                    user_id: requester_uid.0.clone(),
+                    author: Some(author.clone()),
+                    status: "pending_apply".to_string(),
+                    text: effective_prompt.clone(),
+                    items: turn_items.clone(),
+                    input_config: input_config.clone(),
+                    timestamp: now_iso.clone(),
+                },
+            ) {
+                let op_err = OperationItemError {
+                    code: "CHAT_WRITE_FAILED".to_string(),
+                    message: err.message().to_string(),
+                    retryable: true,
+                };
+                self.settle_failed_operation_async(super::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
+                    standalone: false,
+                    now_ms,
+                    log_label: "mcp_orchestration.fail_steer_write",
+                })
+                .await;
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: map_port_err(err),
+                    },
+                ));
+            }
+
+            let (steer_adapter_id, steer_mcp_digest) = if req.mcp_server_ids.is_none()
+                && let Some((adapter_id, digest)) =
+                    runner.running_invocation_digests(&req.workspace_id, &target_sid)
+            {
+                (adapter_id, digest)
+            } else {
+                let ids = mcp_server_ids.clone().unwrap_or_default();
+                let mounts = crate::mcp_mounts::resolve_external_mcp(
+                    Some(Arc::clone(&data_plane)),
+                    &req.workspace_id,
+                    &SessionId(target_sid.clone()),
+                    ids,
+                )
+                .await;
+                (
+                    agent_config_id.clone(),
+                    crate::mcp_mounts::external_mcp_digest(&mounts),
+                )
+            };
+            let invocation = FrozenTurnInvocation {
+                turn_id: user_turn_id.clone(),
+                requester_user_id: requester_uid.0.clone(),
+                prompt_text: effective_prompt.clone(),
+                source: TurnSourceKind::AgentDelegationChat,
+                adapter_id: steer_adapter_id,
+                mcp_selection_digest: steer_mcp_digest,
+                signed_intent_verified: true,
+                from_inbox: false,
+            };
+            let steer_res = runner
+                .steer_session(&req.workspace_id, &target_sid, invocation)
+                .await;
+            if let Ok(SteerVerdict::Applied) = steer_res {
+                if is_roost {
+                    runner
+                        .record_roost_steer_applied(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                } else {
+                    data_plane
+                        .mutate_loro_session_doc(
+                            &req.workspace_id,
+                            &target_sid,
+                            false,
+                            &LoroSessionDocMutation::SetUserTurnStatus {
+                                turn_id: user_turn_id.clone(),
+                                status: "processing".to_string(),
+                                mark_read: false,
+                            },
+                        )
+                        .log_warn_if_err("mcp_orchestration.steer_status");
+                }
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane
+                    .update_loro_session_meta_fields(&req.workspace_id, &target_sid, &meta_patch)
+                    .log_warn_if_err("mcp_orchestration.steer_meta");
+                delivery_label = "steered".to_string();
+            } else if matches!(steer_res, Ok(SteerVerdict::NotApplied))
+                || matches!(&steer_res, Err(err) if err.kind() == PortErrorKind::NotFound)
+            {
+                data_plane.mutate_loro_session_doc(
+                    &req.workspace_id,
+                    &target_sid,
+                    is_roost,
+                    &LoroSessionDocMutation::SetUserTurnStatus {
+                        turn_id: user_turn_id.clone(),
+                        status: "pending".to_string(),
+                        mark_read: false,
+                    },
+                )?;
+                if is_roost {
+                    runner
+                        .record_roost_steer_not_applied(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                }
+                let mut meta_patch = BTreeMap::new();
+                meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane.update_loro_session_meta_fields(
+                    &req.workspace_id,
+                    &target_sid,
+                    &meta_patch,
+                )?;
+                delivery_label = if target_busy {
+                    "queued".to_string()
+                } else {
+                    "dispatched".to_string()
+                };
+            } else if let Err(err) = steer_res
+                && err.kind() == PortErrorKind::Conflict
+            {
+                return Ok(err_resp("CONFLICT", err.message(), true));
+            } else {
+                if is_roost {
+                    runner
+                        .record_roost_steer_delivery_unknown(
+                            &req.workspace_id,
+                            &target_sid,
+                            None,
+                            &user_turn_id,
+                        )
+                        .await;
+                }
+                let op_err = OperationItemError {
+                    code: "STEER_DELIVERY_UNKNOWN".to_string(),
+                    message: "Steer delivery outcome is unknown; refusing automatic replay"
+                        .to_string(),
+                    retryable: false,
+                };
+                self.settle_failed_operation_async(super::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
+                    standalone: false,
+                    now_ms: self.deps.clock.now_epoch_ms().as_i64(),
+                    log_label: "mcp_orchestration.fail_steer_unknown",
+                })
+                .await;
+                return Ok(err_resp(
+                    "STEER_DELIVERY_UNKNOWN",
+                    "Steer delivery outcome is unknown; refusing automatic replay",
+                    false,
+                ));
+            }
+        } else if is_remote
+            && delivery_mode == "steer"
+            && target_busy
+            && !has_ready_mq
+            && !already_has_user_entry
+        {
+            if let Err(err) = persist_turn_ordinarily(false) {
+                let op_err = OperationItemError {
+                    code: "CHAT_WRITE_FAILED".to_string(),
+                    message: err.message().to_string(),
+                    retryable: true,
+                };
+                self.settle_failed_operation_async(super::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
+                    standalone: false,
+                    now_ms,
+                    log_label: "mcp_orchestration.fail_remote_steer_write",
+                })
+                .await;
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: map_port_err(err),
+                    },
+                ));
+            }
+            delivery_label = "steered".to_string();
+        } else {
+            let write_res = if !already_has_user_entry {
+                persist_turn_ordinarily(has_ready_mq)
+            } else {
+                self.recover_existing_chat_entry(
+                    super::mcp_chat_recovery::ExistingChatRecoveryParams {
+                        data_plane: &data_plane,
+                        workspace_id: &req.workspace_id,
+                        target_sid: &target_sid,
+                        user_turn_id: &user_turn_id,
+                        requester_uid: &requester_uid,
+                        prompt: &effective_prompt,
+                        agent_config_id: &agent_config_id,
+                        cli_type: &cli_type,
+                        agent_type: &agent_type,
+                        mode_id: mode_id.as_deref(),
+                        model_id: model_id.as_deref(),
+                        config_option_values: config_option_values.as_ref(),
+                        mcp_server_ids: mcp_server_ids.as_deref(),
+                        entry_input_config: entry_input_config.as_ref(),
+                        entry_status: entry_status.as_deref(),
+                        is_remote,
+                        is_roost,
+                        is_latest_user_turn,
+                        meta_latest_matches,
+                        now_ms,
+                        local_runner_opt,
+                    },
+                )
+                .await
+            };
+            if let Err(err) = write_res {
+                let op_err = OperationItemError {
+                    code: "CHAT_WRITE_FAILED".to_string(),
+                    message: err.message().to_string(),
+                    retryable: true,
+                };
+                self.settle_failed_operation_async(super::FailedOperationSettlement {
+                    requester_session_id: &req.invoking_session_id.0,
+                    operation_id: &operation_id,
+                    target_sid: &target_sid,
+                    user_turn_id: &user_turn_id,
+                    op_err,
+                    standalone: false,
+                    now_ms,
+                    log_label: "mcp_orchestration.fail_chat_write",
+                })
+                .await;
+                return Ok(AppResponse::McpOrchestration(
+                    McpOrchestrationOutcome::Error {
+                        error: map_port_err(err),
+                    },
+                ));
+            }
+            delivery_label = if has_ready_mq || target_busy {
+                "queued".to_string()
+            } else {
+                "dispatched".to_string()
+            };
+        }
+
+        if is_roost {
+            self.roost_history
+                .notify_external_change(&req.workspace_id, &SessionId(target_sid.clone()));
+        }
+        if let Some(runner) = local_runner_opt {
+            runner.notify_room_changed(&req.workspace_id, &DataPlaneRoom::Meta);
+            runner.schedule_session_drain(req.workspace_id.clone(), target_sid.clone());
+        }
+
+        let updated = self
+            .finalize_session_write_operation(
+                &req.invoking_session_id.0,
+                &operation_id,
+                &req.workspace_id,
+                &target_sid,
+                &user_turn_id,
+                is_remote,
+                false,
+            )
+            .await?;
+
+        let mut final_delivery = delivery_label;
+        if delivery_mode == "interrupt"
+            && let Some(ref obs_tid) = observed_active_tid
+            && let Some(runner) = local_runner_opt
+        {
+            let still_observed = runner
+                .observed_active_turn_id(&req.workspace_id, &target_sid)
+                .as_deref()
+                == Some(obs_tid.as_str());
+            let same_owner = target_meta.owner_user_id == requester_uid.0;
+            if still_observed
+                && same_owner
+                && target_sid != req.invoking_session_id.0
+                && let Ok(cancel_out) = runner
+                    .cancel_session_targeted(
+                        &req.workspace_id,
+                        &target_sid,
+                        Some(obs_tid),
+                        None,
+                        Some(&format!("interrupt-{operation_id}")),
+                        false,
+                    )
+                    .await
+                && cancel_out.applied
+            {
+                final_delivery = "interrupt_requested".to_string();
+            }
+        }
+
+        let mut snapshot = updated
+            .map(|o| o.to_snapshot_json())
+            .unwrap_or_else(|| op_record.to_snapshot_json());
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("delivery".to_string(), json!(final_delivery));
+        }
+
+        if let Some(timeout_ms) = wait_timeout_ms {
+            return self
+                .wait_for_mcp_operation(
+                    &req.workspace_id,
+                    &req.invoking_session_id.0,
+                    &operation_id,
+                    Some(&target_machine_id),
+                    timeout_ms,
+                    snapshot,
+                )
+                .await;
+        }
+        Ok(ok_json(snapshot))
+    }
+}
