@@ -326,22 +326,34 @@ pub(super) fn verify_plaintext_ts_origin(
             "Target machine is deleted",
         ));
     }
-    if let Some(host_type) = fields.get("hostType")
-        && host_type.as_str() != Some("user")
-    {
-        return Err(unavailable());
-    }
+    let host_type = fields.get("hostType").and_then(Value::as_str);
     let meta_owner = non_empty_str(fields.get("ownerUserId")).ok_or_else(|| {
         PortError::new(
             PortErrorKind::Unavailable,
             "local machine owner is not registered",
         )
     })?;
-    if meta_owner != expected_uid || author.0 != expected_uid {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            "Schedules can run only on a machine owned by the creator",
-        ));
+    let is_cloud = host_type == Some("cloud");
+    if is_cloud {
+        let svc_uid = format!("svc_ws_{}", workspace_id.0);
+        if workspace_id.0.is_empty()
+            || expected_uid != svc_uid
+            || meta_owner != svc_uid
+            || author.0.trim().is_empty()
+            || author.0 == svc_uid
+        {
+            return Err(unavailable());
+        }
+    } else {
+        if host_type.is_some_and(|kind| kind != "user") {
+            return Err(unavailable());
+        }
+        if meta_owner != expected_uid || author.0 != expected_uid {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Schedules can run only on a machine owned by the creator",
+            ));
+        }
     }
 
     Ok(())

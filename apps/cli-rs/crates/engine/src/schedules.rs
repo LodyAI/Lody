@@ -1464,6 +1464,27 @@ impl ScheduleRepoPort for EngineScheduleRepo {
         )
     }
 
+    fn validate_schedule_draft(
+        &self,
+        workspace_id: &WorkspaceId,
+        author: &UserId,
+        schedule_id: &str,
+        draft: &Value,
+    ) -> PortResult<()> {
+        let valid_sched = validate_schedule_identifier("scheduleId", schedule_id)?;
+        self.preflight_draft_for_target(workspace_id, author, &valid_sched, draft)
+    }
+
+    fn has_ts_schedule_doc(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+    ) -> PortResult<bool> {
+        Ok(self
+            .doc_read_with_tx(workspace_id, &schedule_doc_room(schedule_id))?
+            .is_some())
+    }
+
     fn create_schedule(
         &self,
         workspace_id: &WorkspaceId,

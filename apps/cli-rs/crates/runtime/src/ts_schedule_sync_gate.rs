@@ -600,8 +600,7 @@ pub(crate) fn should_auto_attach_connected_schedule_workspace(
             .deps
             .schedule_repo
             .list_ts_manual_run_requests(workspace_id)
-        {
-            return manual_reqs.iter().any(|req| {
+            && manual_reqs.iter().any(|req| {
                 runtime
                     .deps
                     .schedule_repo
@@ -615,10 +614,12 @@ pub(crate) fn should_auto_attach_connected_schedule_workspace(
                             && ts_schedule_author_matches(&gate, &s.author_user_id)
                             && is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &s.schedule_id)
                     })
-            });
+            })
+        {
+            return true;
         }
     }
-    false
+    crate::ts_schedule_cloud_wake::has_owned_cloud_runtime_sync_work(runtime, workspace_id, &gate)
 }
 
 pub(crate) fn handle_schedule_room_changed(

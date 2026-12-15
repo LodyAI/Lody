@@ -32,7 +32,9 @@ pub use attachments::{
 };
 pub use backend::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobTransferPort,
-    BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, ControlPlanePort, E2eeControlPort,
+    BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, CloudScheduleAlarmDeleteRequest,
+    CloudScheduleAlarmDeleteResult, CloudScheduleAlarmUpsertRequest,
+    CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, E2eeControlPort,
     EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
     MachineAccessDecision, NegotiatedUploadPlan, PullRequestAssociation, ScmProviderKind,
     ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,

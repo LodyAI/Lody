@@ -318,6 +318,20 @@ pub async fn tick_workspace_schedules(
         return Ok(None);
     }
 
+    if crate::ts_schedule_cloud_wake::is_schedules_disabled_for_runtime(runtime) {
+        let rt = runtime.clone();
+        let ws = workspace_id.clone();
+        return tokio::task::spawn_blocking(move || {
+            let mut wake = None;
+            crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(
+                &rt, &ws, now_ms, &mut wake,
+            );
+            wake
+        })
+        .await
+        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()));
+    }
+
     let rt = runtime.clone();
     let ws = workspace_id.clone();
     let (ready, active_runs, mut earliest_wake) = tokio::task::spawn_blocking(move || {
@@ -358,7 +372,17 @@ pub async fn tick_workspace_schedules(
     .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
     if !ready {
-        return Ok(earliest_wake);
+        let rt = runtime.clone();
+        let ws = workspace_id.clone();
+        return tokio::task::spawn_blocking(move || {
+            let mut wake = earliest_wake;
+            crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(
+                &rt, &ws, now_ms, &mut wake,
+            );
+            wake
+        })
+        .await
+        .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()));
     }
 
     let mut record_wake = |candidate: Option<i64>| {
@@ -399,6 +423,16 @@ pub async fn tick_workspace_schedules(
             );
         }
     }
+
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    earliest_wake = tokio::task::spawn_blocking(move || {
+        let mut wake = earliest_wake;
+        crate::ts_schedule_cloud_wake::publish_runtime_states_and_hold(&rt, &ws, now_ms, &mut wake);
+        wake
+    })
+    .await
+    .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
     Ok(earliest_wake)
 }

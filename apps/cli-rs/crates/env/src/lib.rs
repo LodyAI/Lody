@@ -58,6 +58,7 @@ pub mod keys {
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
+    pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
@@ -877,6 +878,11 @@ impl TonboHoldEnv {
             idle_window_ms,
         }
     }
+}
+
+/// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
+pub fn schedules_disabled_from_process() -> bool {
+    std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
 #[cfg(test)]
