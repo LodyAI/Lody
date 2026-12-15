@@ -832,8 +832,10 @@ pub(crate) fn truncate_utf8_tail(buf: &mut Vec<u8>, limit: usize) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     type WaitResult = Result<TerminalExitStatus, TerminalRpcError>;
 
+    #[cfg(unix)]
     fn wait_channel() -> (TerminalWaitReply, mpsc::Receiver<WaitResult>) {
         let (tx, rx) = mpsc::channel();
         let reply: TerminalWaitReply = Box::new(move |res| {

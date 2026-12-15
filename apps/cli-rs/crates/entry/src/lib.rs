@@ -80,6 +80,7 @@ pub use session_call_tool::{
 };
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::time::Duration;
 pub use terminal::{
@@ -689,13 +690,21 @@ pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
-    Command::new(exe)
-        .args(["daemon", "run"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn daemon run: {e}"))?;
+    #[cfg(windows)]
+    {
+        lody_win_pipe_acl::spawn_detached_nul_stdio(&exe, &["daemon", "run"])
+            .map_err(|e| format!("spawn daemon run: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new(exe)
+            .args(["daemon", "run"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn daemon run: {e}"))?;
+    }
 
     let started = clock.now_monotonic_ms();
     while clock.now_monotonic_ms().elapsed_since(started) < 15_000 {

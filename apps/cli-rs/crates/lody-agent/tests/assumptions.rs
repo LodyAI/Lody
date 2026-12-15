@@ -1,10 +1,14 @@
 #![allow(clippy::let_underscore_must_use)]
 
-use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher, StdioAcpSession};
+#[cfg(unix)]
+use lody_agent::StdioAcpSession;
+use lody_agent::{ManagedArtifactInstaller, StdioAcpLauncher};
+#[cfg(unix)]
+use lody_ports::AcpSessionPort;
 use lody_ports::{
     AcpAuthenticateAction, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
     AcpEventSink, AcpInboundEvent, AcpLauncherPort, AcpNativeActivity, AcpSessionArchiveOutcome,
-    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, CustomCommandSpec,
+    AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, CustomCommandSpec,
     ManagedArtifactSource, McpServerMount, McpServerTransport, PortErrorKind, SteerVerdict,
     WorkspaceId,
 };

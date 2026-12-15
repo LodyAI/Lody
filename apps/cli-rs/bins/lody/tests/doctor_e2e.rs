@@ -1,13 +1,19 @@
 use lody_telemetry::serde_json::{self, Value, json};
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 const WIRE_HEADER_LEN: usize = 18;
+#[cfg(unix)]
 const WIRE_KIND_RPC_JSON: u8 = 1;
+#[cfg(unix)]
 const WIRE_KIND_CLOSE: u8 = 9;
+#[cfg(unix)]
 const WIRE_FLAG_FIN: u8 = 0x01;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -35,6 +41,7 @@ impl Drop for TempDirGuard {
     }
 }
 
+#[cfg(unix)]
 fn send_rpc_json_frame<W: Write>(stream: &mut W, seq_id: u32, body: &Value) {
     let payload = serde_json::to_vec(body).expect("encode json");
     let payload_len = u32::try_from(payload.len()).expect("len fits u32");
