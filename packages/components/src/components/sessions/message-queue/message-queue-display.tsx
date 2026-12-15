@@ -41,6 +41,7 @@ import { MessageQueueRow } from './message-queue-row';
 import { ScheduledQueueRow, type ScheduledQueueItem } from './scheduled-queue-row';
 import { PendingQueueRow } from './pending-queue-row';
 import type { QueuedRunConfigSummary } from './queued-message-details';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
 import { deriveSessionSendProgress } from '@/lib/session-send-status';
 import { isNativeAppShell } from '@/lib/native-platform';
 import { queueSurface } from './surface';
@@ -63,6 +64,13 @@ export type MessageQueueDisplayProps = {
   onFocusEdit?: (item: MessageQueueItem) => void;
   /** A held edit was discarded before it saved; release the row. */
   onPendingEditDiscarded?: (item: MessageQueueItem) => void | Promise<void>;
+  /** Return a failed held queued-message edit back to the composer. */
+  onEditPendingEdit?: (
+    item: MessageQueueItem,
+    pendingEdit: PendingSessionSend
+  ) => void | Promise<void>;
+  /** Return a failed queue-bound pending send back to the composer. */
+  onEditPendingSend?: (record: PendingSessionSend) => void | Promise<boolean | void>;
   onSteer: (item: MessageQueueItem) => void | Promise<void>;
   showSteerAction?: boolean;
   /** Native acknowledged steer: lets every queued row steer, not just the first. */
@@ -215,6 +223,8 @@ export function MessageQueueDisplay({
   editingCid = null,
   onFocusEdit,
   onPendingEditDiscarded,
+  onEditPendingEdit,
+  onEditPendingSend,
   onSteer,
   showSteerAction = false,
   nativeSteerAvailable = false,
@@ -333,10 +343,20 @@ export function MessageQueueDisplay({
                 error: pendingEdit.error,
                 busy: pendingActions.busyId === pendingEdit.id,
                 onRetry: () => void pendingActions.run(pendingEdit, 'retry'),
+                onEdit:
+                  onEditPendingEdit && !editBlocked
+                    ? () => {
+                        void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                          if (ok) return onEditPendingEdit(item, pendingEdit);
+                          return undefined;
+                        });
+                      }
+                    : undefined,
                 onCancel: () => {
-                  void pendingActions
-                    .run(pendingEdit, 'cancel')
-                    .then(() => onPendingEditDiscarded?.(item));
+                  void pendingActions.run(pendingEdit, 'cancel').then((ok) => {
+                    if (ok) return onPendingEditDiscarded?.(item);
+                    return undefined;
+                  });
                 },
               }
             : undefined
@@ -464,6 +484,14 @@ export function MessageQueueDisplay({
                     touch={touch}
                     busy={pendingActions.busyId === record.id}
                     onRetry={() => void pendingActions.run(record, 'retry')}
+                    onEdit={
+                      onEditPendingSend
+                        ? () =>
+                            void pendingActions.runAction(record.id, () =>
+                              onEditPendingSend(record)
+                            )
+                        : undefined
+                    }
                     onCancel={() => void pendingActions.run(record, 'cancel')}
                   />
                 ))}

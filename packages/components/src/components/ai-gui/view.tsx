@@ -1158,7 +1158,15 @@ const viewStyles = stylex.create({
     fontWeight: themeFontWeight.medium,
     color: themeColors.foreground,
   },
-  turnConfigValueText: { minWidth: 0, overflowWrap: 'break-word' },
+  /** One line, clipped: measured middle ellipsis (below) shortens long values
+      before paint; the CSS ellipsis is only the no-measure fallback. */
+  turnConfigValueText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  turnConfigValueTooltip: { [tooltip.maxWidth]: '20rem', overflowWrap: 'anywhere' },
   /** The turn-config trigger's own box: the size the footer gives it. */
   turnConfigButtonSize: {
     height: themeSpace[7],
@@ -7237,6 +7245,151 @@ const AssistantTurnTimingRows = ({
   );
 };
 
+const TURN_CONFIG_VALUE_SEPARATORS = new Set(['/', '\\', ':', '-', '_', '.', ' ']);
+
+/**
+ * Middle-ellipsis `text` to at most `keepChars` characters, preferring to end
+ * the head / start the tail at a separator so hierarchical ids read as
+ * `magpie/…deepseek-flash` instead of cutting through a segment.
+ */
+export const truncateMiddleToChars = (text: string, keepChars: number): string => {
+  if (keepChars >= text.length) return text;
+  if (keepChars < 2) return '…';
+  const budget = keepChars - 1;
+  const headBudget = Math.ceil(budget / 2);
+  let head = text.slice(0, headBudget);
+  let lastSeparator = -1;
+  for (let index = 0; index < head.length; index += 1) {
+    if (TURN_CONFIG_VALUE_SEPARATORS.has(head[index]!)) lastSeparator = index;
+  }
+  if (lastSeparator >= Math.floor(headBudget / 2)) {
+    head = text.slice(0, lastSeparator + 1);
+  }
+  let tailBudget = budget - head.length;
+  if (tailBudget < 1) {
+    head = text.slice(0, Math.max(1, budget - 1));
+    tailBudget = budget - head.length;
+  }
+  let tail = text.slice(text.length - tailBudget);
+  let firstSeparator = -1;
+  for (let index = 0; index < tail.length; index += 1) {
+    if (TURN_CONFIG_VALUE_SEPARATORS.has(tail[index]!)) {
+      firstSeparator = index;
+      break;
+    }
+  }
+  if (firstSeparator >= 0 && firstSeparator < tailBudget / 2 && firstSeparator < tail.length - 1) {
+    tail = tail.slice(firstSeparator + 1);
+  }
+  return `${head}…${tail}`;
+};
+
+let turnConfigMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+const measureTurnConfigTextWidth = (element: HTMLElement, text: string): number | null => {
+  if (turnConfigMeasureContext === undefined) {
+    turnConfigMeasureContext =
+      typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+  }
+  const context = turnConfigMeasureContext;
+  if (!context) return null;
+  const style = window.getComputedStyle(element);
+  context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  if ('letterSpacing' in context) {
+    (context as CanvasRenderingContext2D & { letterSpacing?: string }).letterSpacing =
+      style.letterSpacing;
+  }
+  return context.measureText(text).width;
+};
+
+/**
+ * A run-config value on one line. When the value is wider than the row leaves
+ * for it (row width minus label, avatar and gaps — all measured, so font or
+ * label changes re-fit), it is shortened in the middle and the full value is
+ * offered in a tooltip; a value that fits gets no tooltip. Where measurement
+ * is unavailable (no layout) the full value stays, clipped by CSS ellipsis.
+ */
+const AssistantTurnConfigValueText = ({ value }: { value: string }) => {
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [displayText, setDisplayText] = useState(value);
+
+  useLayoutEffect(() => {
+    const element = textRef.current;
+    if (!element) return undefined;
+    const availableWidth = (): number => {
+      const valueCell = element.parentElement;
+      const row = valueCell?.parentElement;
+      if (!valueCell || !row) return element.clientWidth;
+      const labelWidth = row.querySelector('dt')?.clientWidth ?? 0;
+      const rowGap = Number.parseFloat(window.getComputedStyle(row).columnGap) || 0;
+      const cellGap = Number.parseFloat(window.getComputedStyle(valueCell).columnGap) || 0;
+      const siblingsWidth = [...valueCell.children]
+        .filter((child) => child !== element)
+        .reduce((sum, child) => sum + child.clientWidth, 0);
+      const innerGaps = Math.max(0, valueCell.children.length - 1) * cellGap;
+      const available = row.clientWidth - labelWidth - rowGap - siblingsWidth - innerGaps;
+      return available > 0 ? available : element.clientWidth;
+    };
+    const fit = () => {
+      const available = availableWidth();
+      if (available <= 0) return;
+      const fullWidth = measureTurnConfigTextWidth(element, value);
+      if (fullWidth === null) return;
+      if (fullWidth <= available) {
+        setDisplayText((previous) => (previous === value ? previous : value));
+        return;
+      }
+      let low = 2;
+      let high = value.length - 1;
+      let bestKeep = 2;
+      while (low <= high) {
+        const mid = Math.floor((low + high) / 2);
+        const candidateWidth = measureTurnConfigTextWidth(
+          element,
+          truncateMiddleToChars(value, mid)
+        );
+        if (candidateWidth !== null && candidateWidth <= available) {
+          bestKeep = mid;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
+      }
+      const next = truncateMiddleToChars(value, bestKeep);
+      setDisplayText((previous) => (previous === next ? previous : next));
+    };
+    fit();
+    if (typeof ResizeObserver === 'undefined') return undefined;
+    const row = element.parentElement?.parentElement;
+    const label = row?.querySelector('dt');
+    const observer = new ResizeObserver(fit);
+    if (row) observer.observe(row);
+    if (label) observer.observe(label);
+    return () => observer.disconnect();
+  }, [value]);
+
+  const isTruncated = displayText !== value;
+  return (
+    <span ref={textRef} {...stylex.props(viewStyles.turnConfigValueText)}>
+      {isTruncated ? (
+        <Tooltip.Provider>
+          <Tooltip.Root>
+            <Tooltip.Trigger render={<span>{displayText}</span>} />
+            <Tooltip.Content
+              side="top"
+              align="end"
+              className={stylex.props(viewStyles.turnConfigValueTooltip).className}
+            >
+              {value}
+            </Tooltip.Content>
+          </Tooltip.Root>
+        </Tooltip.Provider>
+      ) : (
+        displayText
+      )}
+    </span>
+  );
+};
 /** Hover tooltip + click popover for turn model / run-config. */
 const AssistantTurnConfigInfoButton = ({
   message,
@@ -7362,7 +7515,7 @@ const AssistantTurnConfigInfoButton = ({
                     env={avatarAgentConfig?.env ?? sessionAvatarMeta.env}
                   />
                 ) : null}
-                <span {...stylex.props(viewStyles.turnConfigValueText)}>{row.value}</span>
+                <AssistantTurnConfigValueText value={row.value} />
               </dd>
             </div>
           ))}

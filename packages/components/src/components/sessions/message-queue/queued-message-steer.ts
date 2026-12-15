@@ -32,3 +32,19 @@ export function shouldShowQueuedItemSteer(options: {
 }): boolean {
   return options.showSteerAction && (options.isFirst || options.nativeSteerAvailable);
 }
+
+export type QueuedItemPrimaryAction = 'send' | 'steer' | 'interrupt-and-send';
+
+/**
+ * The queued row's primary action. Idle sends now, native steering steers the
+ * running turn, and the fallback interrupts that turn and sends instead.
+ * Callers pass `nativeSteerAvailable` already gated by `isSessionActive` so
+ * the label matches what `handleSteerQueuedMessage` will actually do.
+ */
+export function resolveQueuedItemPrimaryAction(options: {
+  sendWhileIdle: boolean;
+  nativeSteerAvailable: boolean;
+}): QueuedItemPrimaryAction {
+  if (options.sendWhileIdle) return 'send';
+  return options.nativeSteerAvailable ? 'steer' : 'interrupt-and-send';
+}
