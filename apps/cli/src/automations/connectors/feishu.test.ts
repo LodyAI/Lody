@@ -149,6 +149,16 @@ describe('FeishuApiClient & text chunking', () => {
           { status: 200 }
         );
       }
+      if (url.includes('/reactions')) {
+        sentBodies.push({
+          url,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response(
+          JSON.stringify({ code: 0, data: { reaction_id: `rx_${sentBodies.length}` } }),
+          { status: 200 }
+        );
+      }
       if (url.includes('/open-apis/im/v1/messages')) {
         sentBodies.push({
           url,
@@ -183,6 +193,13 @@ describe('FeishuApiClient & text chunking', () => {
     expect(replyRes.messageId).toBe('om_out_1');
     expect(tokenCalls).toBe(2);
     expect(sentBodies[0]?.url).toContain('/open-apis/im/v1/messages/om_in_1/reply');
+
+    const reactRes = await api.addReaction({ messageId: 'om_in_1', emoji: 'OnIt' });
+    expect(reactRes.reactionId).toBe('rx_2');
+    expect(sentBodies[1]).toEqual({
+      url: 'https://open.feishu.cn/open-apis/im/v1/messages/om_in_1/reactions',
+      body: { reaction_type: { emoji_type: 'OnIt' } },
+    });
 
     // Long text splits cleanly on newline boundaries.
     const longText = `${'line-a\n'.repeat(600)}${'line-b\n'.repeat(600)}`;

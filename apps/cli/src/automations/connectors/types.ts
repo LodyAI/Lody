@@ -84,6 +84,8 @@ export interface ConnectorMessenger {
   }): Promise<{ messageId?: string }>;
   /** Optional best-effort lookup for a human-readable group/channel title. */
   getChatTitle?(chatId: string): Promise<string | undefined>;
+  /** Optional best-effort emoji reaction on an inbound message (e.g. Feishu `OnIt`). */
+  addReaction?(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }>;
 }
 
 export interface ConnectorConnectionTestResult {
@@ -148,6 +150,8 @@ export interface ConnectorPluginRuntime<
   readonly capabilities?: readonly ConnectorCapability[];
   /** Secret keys required in the local credential vault for persistent connections (e.g. `['appSecret']`). */
   readonly requiredSecretKeys?: readonly string[];
+  /** Optional provider-native emoji code attached immediately on accepted inbound channel messages (e.g. Feishu `'OnIt'`). */
+  readonly ackReactionEmoji?: string;
   /**
    * When true, each triggered run uses a fresh one-shot hidden background context
    * that is archived immediately upon turn settlement (e.g. recurring schedules).

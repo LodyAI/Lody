@@ -325,6 +325,24 @@ export class FeishuApiClient {
     }
     return { ...(lastMessageId ? { messageId: lastMessageId } : {}) };
   }
+
+  async addReaction(args: { messageId: string; emoji: string }): Promise<{ reactionId?: string }> {
+    const cleanMessageId = args.messageId.trim();
+    const cleanEmoji = args.emoji.trim();
+    if (!cleanMessageId || !cleanEmoji) return {};
+    const res = await this.requestJson<{ data?: { reaction_id?: string } }>(
+      `/open-apis/im/v1/messages/${encodeURIComponent(cleanMessageId)}/reactions`,
+      {
+        method: 'POST',
+        body: {
+          reaction_type: {
+            emoji_type: cleanEmoji,
+          },
+        },
+      }
+    );
+    return { ...(res.data?.reaction_id ? { reactionId: res.data.reaction_id } : {}) };
+  }
 }
 
 export interface FeishuWsSocketLike {

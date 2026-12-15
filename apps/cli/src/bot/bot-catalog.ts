@@ -1,6 +1,7 @@
 import {
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
+  CONNECTOR_PLUGIN_CATALOG,
   canAccessBotSessionForUser,
   deleteWorkspaceBotConnectionFromFlock,
   deleteWorkspaceBotRequestFromFlock,
@@ -430,8 +431,22 @@ export async function resolveBotSessionBootstrap(
   const contextKind = readSessionBotContextKind(meta);
   const isSharedMemberChat =
     contextKind === 'chat' && Boolean(bot && meta?.userId && bot.ownerUserId !== meta.userId);
+  const botConnections = bot ? await readBotConnectionsFromRepo(repo, workspaceId, bot.id) : {};
+  const connectedChannels = [
+    ...new Set(
+      Object.values(botConnections).flatMap((conn) => {
+        if (!conn.enabled) return [];
+        const manifest = CONNECTOR_PLUGIN_CATALOG.find((item) => item.id === conn.pluginId);
+        if (manifest && !manifest.capabilities.includes('channel')) return [];
+        return [manifest?.defaultTitle || conn.pluginId];
+      })
+    ),
+  ];
   return {
-    systemPrompt: resolveBotSystemPrompt('v1', profile, { contextKind }),
+    systemPrompt: resolveBotSystemPrompt('v1', profile, {
+      contextKind,
+      ...(connectedChannels.length > 0 ? { connectedChannels } : {}),
+    }),
     exposeBotTools:
       contextKind === 'collab_request'
         ? 'collab_request'

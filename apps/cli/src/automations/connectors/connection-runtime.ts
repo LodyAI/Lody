@@ -123,10 +123,20 @@ export interface ChannelTurnOutcomeInput {
   readonly errorMessage?: string;
 }
 
+export interface ExtractedBotMessage {
+  readonly id: string;
+  readonly body: string;
+  readonly card?: BotProactiveCardSpec;
+}
+
 export interface ExtractedAssistantReply {
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
   readonly hasStandaloneActions: boolean;
+  /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
+  readonly botMessages?: readonly ExtractedBotMessage[];
+  /** True when the turn invoked `lody_session_create` or `lody_session_chat`. */
+  readonly dispatchedWork?: boolean;
 }
 
 export interface BotConnectionRuntimeDeps {
@@ -169,6 +179,26 @@ function summarizeLine(raw: string, maxChars = 180): string {
   return `${firstLine.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
+function formatBotMessageText(body: string, card?: BotProactiveCardSpec): string {
+  const parts: string[] = [];
+  if (body.trim()) {
+    parts.push(body.trim());
+  }
+  if (card) {
+    const cardLines: string[] = [];
+    if (card.title?.trim() && !body.includes(card.title.trim())) {
+      cardLines.push(card.title.trim());
+    }
+    if (card.summary?.trim() && !body.includes(card.summary.trim())) {
+      cardLines.push(card.summary.trim());
+    }
+    if (cardLines.length > 0) {
+      parts.push(cardLines.join('\n'));
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
 function formatOutboundReplyText(
   extracted: ExtractedAssistantReply,
   outcomeKind: ChannelTurnOutcomeInput['outcomeKind'],
@@ -179,23 +209,7 @@ function formatOutboundReplyText(
     const detail = errorMessage?.trim() || extracted.body.trim();
     return detail ? `处理消息时遇到错误：${detail}` : '处理消息时遇到错误，请在 Lody 中查看详情。';
   }
-  const parts: string[] = [];
-  if (extracted.body.trim()) {
-    parts.push(extracted.body.trim());
-  }
-  if (extracted.card) {
-    const cardLines: string[] = [];
-    if (extracted.card.title?.trim() && !extracted.body.includes(extracted.card.title.trim())) {
-      cardLines.push(extracted.card.title.trim());
-    }
-    if (extracted.card.summary?.trim() && !extracted.body.includes(extracted.card.summary.trim())) {
-      cardLines.push(extracted.card.summary.trim());
-    }
-    if (cardLines.length > 0) {
-      parts.push(cardLines.join('\n'));
-    }
-  }
-  return parts.join('\n\n').trim();
+  return formatBotMessageText(extracted.body, extracted.card);
 }
 
 /**
@@ -1699,6 +1713,19 @@ export class BotConnectionRuntime {
       return;
     }
 
+    // Immediately acknowledge accepted inbound messages with a provider-native processing reaction
+    // (e.g. Feishu `OnIt`) so the user gets instant visual status before the LLM even starts.
+    const ackEmoji = this.deps.registry.get(ref.pluginId)?.ackReactionEmoji;
+    if (ackEmoji && handle?.messenger?.addReaction && ref.messageId) {
+      void handle.messenger
+        .addReaction({ messageId: ref.messageId, emoji: ackEmoji })
+        .catch((error) => {
+          this.deps.logger.debug(
+            `[bot-connections] Failed to add inbound reaction on ${connectionId}: ${error instanceof Error ? error.message : String(error)}`
+          );
+        });
+    }
+
     const effectiveBotId = botId ?? (await this.deps.resolveBotIdForSession(primarySessionId));
     const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
       connectionRow: row,
@@ -2017,10 +2044,163 @@ export class BotConnectionRuntime {
     }
   }
 
+  private async deliverTextToChannel(args: {
+    ctxRow: StoredChannelContextRow;
+    sessionId: SessionId;
+    candidateTurnIds: readonly string[];
+    text: string;
+    idempotencyKey: string;
+  }): Promise<{ remoteMessageId?: string; deliveryError?: string }> {
+    const { ctxRow, sessionId, candidateTurnIds, text, idempotencyKey } = args;
+    const handle = this.activeHandles.get(ctxRow.connection_id);
+    if (!handle?.messenger) {
+      return { deliveryError: 'Connection messenger unavailable' };
+    }
+
+    const connectionRow = this.getRow(ctxRow.connection_id);
+    const configParsed = connectionRow
+      ? BotConnectionConfigSchema.safeParse(JSON.parse(connectionRow.config_json))
+      : null;
+    const replyToMessage = configParsed?.success ? configParsed.data.channel.replyToMessage : true;
+
+    const normalizedTurnIds = [...new Set(candidateTurnIds.map((id) => id.trim()).filter(Boolean))];
+    let matchedInbound: { message_id: string; thread_id: string | null } | undefined;
+    if (normalizedTurnIds.length > 0) {
+      const placeholders = normalizedTurnIds.map(() => '?').join(', ');
+      matchedInbound = this.deps.connection.raw
+        .prepare(
+          `SELECT message_id, thread_id FROM bot_channel_inbound_turns
+           WHERE context_session_id = ? AND user_turn_id IN (${placeholders})
+           ORDER BY created_at DESC
+           LIMIT 1`
+        )
+        .get(sessionId, ...normalizedTurnIds) as
+        | { message_id: string; thread_id: string | null }
+        | undefined;
+    }
+    const isDirectReplyToInbound = Boolean(
+      matchedInbound ||
+      (ctxRow.last_inbound_message_id &&
+        ctxRow.last_inbound_user_turn_id &&
+        normalizedTurnIds.includes(ctxRow.last_inbound_user_turn_id))
+    );
+    const anchorMessageId = matchedInbound?.message_id ?? ctxRow.last_inbound_message_id;
+    const anchorThreadId = matchedInbound ? matchedInbound.thread_id : ctxRow.thread_id;
+    // In group chats, anchor EVERY turn (including async Worker completions) to the
+    // originating message/thread so replies never float unanchored in a busy group.
+    const shouldReplyToMessage =
+      Boolean(anchorMessageId) &&
+      (ctxRow.chat_type === 'group' || (isDirectReplyToInbound && replyToMessage));
+
+    try {
+      if (shouldReplyToMessage && anchorMessageId) {
+        try {
+          const sent = await handle.messenger.replyMessage({
+            messageId: anchorMessageId,
+            text,
+            ...(anchorThreadId ? { replyInThread: true } : {}),
+            idempotencyKey,
+          });
+          return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
+        } catch {
+          const sent = await handle.messenger.sendMessage({
+            chatId: ctxRow.chat_id,
+            text,
+            idempotencyKey,
+          });
+          return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
+        }
+      }
+      const sent = await handle.messenger.sendMessage({
+        chatId: ctxRow.chat_id,
+        text,
+        idempotencyKey,
+      });
+      return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
+    } catch (error) {
+      const deliveryError = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+      this.deps.logger.warn(
+        `[bot-connections] Outbound delivery failed on ${ctxRow.connection_id}: ${deliveryError}`
+      );
+      return { deliveryError };
+    }
+  }
+
+  /**
+   * Immediately delivers one `lody_bot_send_message` bubble to the originating external IM
+   * chat mid-turn so the user gets instant acknowledgements without waiting for turn end.
+   * Deduplicated by `msg:<messageId>` so `handleTurnOutcome` never double-sends it.
+   */
+  async deliverChannelBotMessage(args: {
+    sessionId: SessionId;
+    turnId?: string;
+    messageId: string;
+    body: string;
+    card?: BotProactiveCardSpec;
+  }): Promise<boolean> {
+    if (this.disposed) return false;
+    const ctxRow = this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_channel_contexts WHERE context_session_id = ?`)
+      .get(args.sessionId) as StoredChannelContextRow | undefined;
+    if (!ctxRow) return false;
+
+    const replyText = formatBotMessageText(args.body, args.card);
+    if (!replyText) return false;
+
+    const deliveryKey = `msg:${args.messageId}`;
+    const now = this.deps.now();
+    const claimed = this.deps.connection.withImmediate(() => {
+      const res = this.deps.connection.raw
+        .prepare(
+          `INSERT OR IGNORE INTO bot_channel_deliveries (
+            context_session_id, assistant_turn_id, connection_id, chat_id, status, created_at
+          ) VALUES (?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(args.sessionId, deliveryKey, ctxRow.connection_id, ctxRow.chat_id, now);
+      return res.changes > 0;
+    });
+    if (!claimed) return false;
+
+    const candidateTurnIds: string[] = [];
+    if (args.turnId?.trim()) {
+      candidateTurnIds.push(args.turnId.trim());
+      if (args.turnId.startsWith('assistant:')) {
+        candidateTurnIds.push(args.turnId.slice('assistant:'.length));
+      }
+    }
+
+    const { remoteMessageId, deliveryError } = await this.deliverTextToChannel({
+      ctxRow,
+      sessionId: args.sessionId,
+      candidateTurnIds,
+      text: replyText,
+      idempotencyKey: `out:${ctxRow.connection_id}:${deliveryKey}`,
+    });
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `UPDATE bot_channel_deliveries
+           SET remote_message_id = ?, status = ?, error = ?
+           WHERE context_session_id = ? AND assistant_turn_id = ?`
+        )
+        .run(
+          remoteMessageId ?? null,
+          deliveryError ? 'failed' : 'sent',
+          deliveryError ?? null,
+          args.sessionId,
+          deliveryKey
+        );
+    });
+
+    return !deliveryError;
+  }
+
   /**
    * Delivers EVERY settled assistant turn from a bound `contextKind: 'channel'` session
    * back to its originating IM conversation (both immediate replies AND asynchronous
-   * child Worker completion turns!), deduplicated per `(context_session_id, assistant_turn_id)`.
+   * child Worker completion turns!), deduplicated per `(context_session_id, assistant_turn_id)`
+   * and skipping individual `bot_message` bubbles already delivered mid-turn.
    */
   async handleTurnOutcome(input: ChannelTurnOutcomeInput): Promise<boolean> {
     if (this.disposed) return false;
@@ -2045,87 +2225,61 @@ export class BotConnectionRuntime {
     if (!claimed) return false;
 
     const extracted = await this.deps.extractAssistantOutcome(input.sessionId, assistantTurnId);
-    const replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
     const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
-
-    const connectionRow = this.getRow(ctxRow.connection_id);
-    const configParsed = connectionRow
-      ? BotConnectionConfigSchema.safeParse(JSON.parse(connectionRow.config_json))
-      : null;
-    const replyToMessage = configParsed?.success ? configParsed.data.channel.replyToMessage : true;
     const providerLabel = this.pluginDisplayName(ctxRow.plugin_id);
 
+    const botMessages = extracted.botMessages ?? [];
+    const alreadyDeliveredIds = new Set<string>();
+    if (botMessages.length > 0) {
+      const msgKeys = botMessages.map((m) => `msg:${m.id}`);
+      const placeholders = msgKeys.map(() => '?').join(', ');
+      const sentRows = this.deps.connection.raw
+        .prepare(
+          `SELECT assistant_turn_id FROM bot_channel_deliveries
+           WHERE context_session_id = ? AND assistant_turn_id IN (${placeholders}) AND status = 'sent'`
+        )
+        .all(input.sessionId, ...msgKeys) as Array<{ assistant_turn_id: string }>;
+      for (const row of sentRows) {
+        alreadyDeliveredIds.add(row.assistant_turn_id.slice('msg:'.length));
+      }
+    }
+
+    let replyText = '';
+    if (isFailure) {
+      replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
+    } else if (botMessages.length > 0) {
+      const unsentParts = botMessages
+        .filter((m) => !alreadyDeliveredIds.has(m.id))
+        .map((m) => formatBotMessageText(m.body, m.card))
+        .filter(Boolean);
+      replyText = unsentParts.join('\n\n').trim();
+    } else {
+      replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
+      // Safety net for weaker models that delegate via lody_session_create / lody_session_chat
+      // and end their turn without calling lody_bot_send_message or emitting fallback text.
+      if (!replyText && input.outcomeKind === 'succeeded' && extracted.dispatchedWork) {
+        replyText = '已收到并派发后台任务处理，完成后会在这里同步结果。';
+      }
+    }
+
+    const hadPriorLiveDelivery = alreadyDeliveredIds.size > 0;
     let remoteMessageId: string | undefined;
     let deliveryError: string | undefined;
 
     if (replyText) {
-      const handle = this.activeHandles.get(ctxRow.connection_id);
-      if (!handle?.messenger) {
-        deliveryError = 'Connection messenger unavailable';
-      } else {
-        const candidateTurnIds = [...new Set([input.turnId, ...(input.originTurnIds ?? [])])];
-        let matchedInbound: { message_id: string; thread_id: string | null } | undefined;
-        if (candidateTurnIds.length > 0) {
-          const placeholders = candidateTurnIds.map(() => '?').join(', ');
-          matchedInbound = this.deps.connection.raw
-            .prepare(
-              `SELECT message_id, thread_id FROM bot_channel_inbound_turns
-               WHERE context_session_id = ? AND user_turn_id IN (${placeholders})
-               ORDER BY created_at DESC
-               LIMIT 1`
-            )
-            .get(input.sessionId, ...candidateTurnIds) as
-            | { message_id: string; thread_id: string | null }
-            | undefined;
-        }
-        const isDirectReplyToInbound = Boolean(
-          matchedInbound ||
-          (ctxRow.last_inbound_message_id &&
-            ctxRow.last_inbound_user_turn_id &&
-            candidateTurnIds.includes(ctxRow.last_inbound_user_turn_id))
-        );
-        const anchorMessageId = matchedInbound?.message_id ?? ctxRow.last_inbound_message_id;
-        const anchorThreadId = matchedInbound ? matchedInbound.thread_id : ctxRow.thread_id;
-        const idempotencyKey = `out:${ctxRow.connection_id}:${assistantTurnId}`;
-        // In group chats, anchor EVERY turn (including async Worker completions) to the
-        // originating message/thread so replies never float unanchored in a busy group.
-        const shouldReplyToMessage =
-          Boolean(anchorMessageId) &&
-          (ctxRow.chat_type === 'group' || (isDirectReplyToInbound && replyToMessage));
-        try {
-          if (shouldReplyToMessage && anchorMessageId) {
-            try {
-              const sent = await handle.messenger.replyMessage({
-                messageId: anchorMessageId,
-                text: replyText,
-                ...(anchorThreadId ? { replyInThread: true } : {}),
-                idempotencyKey,
-              });
-              remoteMessageId = sent.messageId;
-            } catch {
-              const sent = await handle.messenger.sendMessage({
-                chatId: ctxRow.chat_id,
-                text: replyText,
-                idempotencyKey,
-              });
-              remoteMessageId = sent.messageId;
-            }
-          } else {
-            const sent = await handle.messenger.sendMessage({
-              chatId: ctxRow.chat_id,
-              text: replyText,
-              idempotencyKey,
-            });
-            remoteMessageId = sent.messageId;
-          }
-        } catch (error) {
-          deliveryError = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-          this.deps.logger.warn(
-            `[bot-connections] Outbound delivery failed on ${ctxRow.connection_id}: ${deliveryError}`
-          );
-        }
-      }
+      const delivered = await this.deliverTextToChannel({
+        ctxRow,
+        sessionId: input.sessionId,
+        candidateTurnIds: [input.turnId, ...(input.originTurnIds ?? [])],
+        text: replyText,
+        idempotencyKey: `out:${ctxRow.connection_id}:${assistantTurnId}`,
+      });
+      remoteMessageId = delivered.remoteMessageId;
+      deliveryError = delivered.deliveryError;
     }
+
+    const finalSummaryText =
+      replyText || formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
 
     this.deps.connection.withImmediate(() => {
       this.deps.connection.raw
@@ -2136,7 +2290,7 @@ export class BotConnectionRuntime {
         )
         .run(
           remoteMessageId ?? null,
-          !replyText ? 'skipped' : deliveryError ? 'failed' : 'sent',
+          !replyText && !hadPriorLiveDelivery ? 'skipped' : deliveryError ? 'failed' : 'sent',
           deliveryError ?? null,
           input.sessionId,
           assistantTurnId
@@ -2157,7 +2311,7 @@ export class BotConnectionRuntime {
           origin: 'channel',
           pluginId: ctxRow.plugin_id as ConnectorPluginId,
           contextSessionId: input.sessionId,
-          summary: replyText ? summarizeLine(replyText, 240) : existing?.summary,
+          summary: finalSummaryText ? summarizeLine(finalSummaryText, 240) : existing?.summary,
           progressNote: deliveryError
             ? `Failed to deliver reply to ${providerLabel}: ${deliveryError}`.slice(0, 260)
             : isFailure

@@ -1050,6 +1050,20 @@ describe('AgentClient session startup', () => {
     expect(specialistPrompt).toContain('Own release branches and publish checklists.');
     expect(specialistPrompt).toContain('release-checklist, changelog-sync');
     expect(specialistPrompt).toContain('Confirm tag versions before dispatching.');
+    expect(specialistPrompt).not.toContain('Connected external IM channels');
+
+    const feishuChannelPrompt = resolveBotSystemPrompt(
+      'v1',
+      {
+        botKind: 'primary',
+        visibility: 'private',
+        name: 'Chief',
+      },
+      { contextKind: 'channel', connectedChannels: ['Feishu / Lark'] }
+    );
+    expect(feishuChannelPrompt).toContain('Connected external IM channels: Feishu / Lark');
+    expect(feishuChannelPrompt).toContain('Call `lody_bot_send_message` IMMEDIATELY');
+    expect(feishuChannelPrompt).toContain('processing emoji reaction');
 
     // Verify first-class Bot bootstrap reads WorkspaceBot from Workspace Flock.
     const wsId = 'ws-bot-bootstrap' as WorkspaceId;

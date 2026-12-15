@@ -35,7 +35,10 @@ export const BOT_CHANNEL_SYSTEM_PROMPT = botChannelSystemPrompt.trimEnd();
 export function resolveBotSystemPrompt(
   botKind: SessionBotKind | undefined,
   profile?: BotProfile | null,
-  options?: { contextKind?: SessionBotContextKind }
+  options?: {
+    contextKind?: SessionBotContextKind;
+    connectedChannels?: readonly string[];
+  }
 ): string | undefined {
   switch (botKind) {
     case undefined:
@@ -46,6 +49,9 @@ export function resolveBotSystemPrompt(
       const isCollabRequestContext = options?.contextKind === 'collab_request';
       const isChannelContext = options?.contextKind === 'channel';
       const isBackgroundContext = isTriggerContext || isCollabRequestContext;
+      const connectedChannels = (options?.connectedChannels ?? [])
+        .map((c) => c.trim())
+        .filter(Boolean);
       const name = profile?.name.trim() || DEFAULT_BOT_NAME;
       const description = profile?.description?.trim() || '';
       const voice = profile?.tone?.trim() || DEFAULT_BOT_TONE;
@@ -70,6 +76,11 @@ export function resolveBotSystemPrompt(
       }
       if (profile?.skillNames && profile.skillNames.length > 0) {
         workingLines.push(`- Preferred skills: ${profile.skillNames.join(', ')}.`);
+      }
+      if (connectedChannels.length > 0) {
+        workingLines.push(
+          `- Connected external IM channels: ${connectedChannels.join(', ')}. External channel chats do not display Lody's internal status bar or child-session badges; Lody adds a processing emoji reaction on receipt and delivers every \`lody_bot_send_message\` call straight back to the external chat.`
+        );
       }
       if (workingLines.length > 0) {
         sections.push(`Bot Scope & Capabilities\n\n${workingLines.join('\n')}`);

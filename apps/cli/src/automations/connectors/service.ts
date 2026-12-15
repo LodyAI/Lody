@@ -2158,6 +2158,8 @@ export class BotTriggerService {
     body: string;
     card?: BotProactiveCardSpec;
     hasStandaloneActions: boolean;
+    botMessages: Array<{ id: string; body: string; card?: BotProactiveCardSpec }>;
+    dispatchedWork: boolean;
   }> {
     try {
       const record = await this.deps.manager.repo.getDocMeta(getSessionRoomId(contextSessionId));
@@ -2166,32 +2168,56 @@ export class BotTriggerService {
       const backend = await createSessionBackend(doc, meta);
       const read = await backend.readTurn(assistantTurnId);
       if (read.state !== 'ready') {
-        return { body: '', hasStandaloneActions: false };
+        return { body: '', hasStandaloneActions: false, botMessages: [], dispatchedWork: false };
       }
 
       const botBodies: string[] = [];
+      const botMessages: Array<{ id: string; body: string; card?: BotProactiveCardSpec }> = [];
       const fallbackTexts: string[] = [];
       let card: BotProactiveCardSpec | undefined;
       let hasStandaloneActions = false;
+      let dispatchedWork = false;
 
       for (const item of read.turn.items ?? []) {
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
         if (rec.type === 'bot_message') {
-          if (typeof rec.body === 'string' && rec.body.trim()) {
-            botBodies.push(rec.body.trim());
+          const itemId = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
+          const itemBody = typeof rec.body === 'string' ? rec.body.trim() : '';
+          if (itemBody) {
+            botBodies.push(itemBody);
           }
+          let itemCard: BotProactiveCardSpec | undefined;
           if (rec.card && typeof rec.card === 'object') {
             const candidateCard = rec.card as BotProactiveCardSpec;
+            itemCard = candidateCard;
             if (Array.isArray(candidateCard.actions) && candidateCard.actions.length > 0) {
               card = candidateCard;
             }
+          }
+          if (itemId && (itemBody || itemCard)) {
+            botMessages.push({
+              id: itemId,
+              body: itemBody,
+              ...(itemCard ? { card: itemCard } : {}),
+            });
           }
           if (Array.isArray(rec.actions) && rec.actions.length > 0) {
             hasStandaloneActions = true;
           }
         } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
           fallbackTexts.push(rec.text.trim());
+        } else if (rec.type === 'tool_call' && rec.status !== 'failed') {
+          const toolName = typeof rec.toolName === 'string' ? rec.toolName : '';
+          const title = typeof rec.title === 'string' ? rec.title : '';
+          if (
+            toolName.includes('lody_session_create') ||
+            toolName.includes('lody_session_chat') ||
+            title.includes('lody_session_create') ||
+            title.includes('lody_session_chat')
+          ) {
+            dispatchedWork = true;
+          }
         }
       }
 
@@ -2199,9 +2225,11 @@ export class BotTriggerService {
         body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
         ...(card ? { card } : {}),
         hasStandaloneActions,
+        botMessages,
+        dispatchedWork,
       };
     } catch {
-      return { body: '', hasStandaloneActions: false };
+      return { body: '', hasStandaloneActions: false, botMessages: [], dispatchedWork: false };
     }
   }
 

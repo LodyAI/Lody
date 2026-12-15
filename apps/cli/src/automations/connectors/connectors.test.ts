@@ -2772,6 +2772,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       text: string;
       replyInThread?: boolean;
     }> = [];
+    const addedReactions: Array<{ messageId: string; emoji: string }> = [];
     const enqueuedSessions: SessionId[] = [];
     let testConnectionCount = 0;
     let startConnectionCount = 0;
@@ -2786,6 +2787,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       deliveryMode: 'push',
       capabilities: ['channel', 'trigger'],
       requiredSecretKeys: ['appSecret'],
+      ackReactionEmoji: 'OnIt',
       getConnectionAccountKey: (c) => `feishu:${String(c.settings?.appId ?? '')}`,
       checkAuth: async () => ({ status: 'needs_auth' }),
       seedCursor: () => ({}),
@@ -2825,6 +2827,10 @@ describe('BotTriggerService & pluggable connectors', () => {
             },
             getChatTitle: async (chatId) =>
               chatId === 'oc_eng' ? '研发群' : chatId === 'oc_product' ? '产品群' : undefined,
+            addReaction: async (args) => {
+              addedReactions.push(args);
+              return { reactionId: `rx_${addedReactions.length}` };
+            },
           },
           dispose: () => {},
         };
@@ -2942,6 +2948,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       },
     });
     expect(enqueuedSessions).toHaveLength(0);
+    expect(addedReactions).toHaveLength(0);
     expect(sentReplies[3]!.text).toContain('尚未向群成员开放使用权限');
     expect(sentReplies[3]!.text).not.toMatch(/\d{6}/);
     const statusWithDiscoveredGroup = await service.handleAction(primarySessionId, {
@@ -3001,6 +3008,11 @@ describe('BotTriggerService & pluggable connectors', () => {
     });
     expect(enqueuedSessions).toHaveLength(2);
     expect(enqueuedSessions[1]).toBe(enqueuedSessions[0]);
+    // Both accepted group @mentions immediately received the `OnIt` processing emoji reaction!
+    expect(addedReactions).toEqual([
+      { messageId: 'om_topic_1', emoji: 'OnIt' },
+      { messageId: 'om_main_2', emoji: 'OnIt' },
+    ]);
     const groupSessionId = enqueuedSessions[0]!;
     expect(metaMap.get(groupSessionId)?.title).toBe('Feishu Group · 研发群');
 
@@ -3010,7 +3022,22 @@ describe('BotTriggerService & pluggable connectors', () => {
     const turn1Id = mq[0]!.userTurnId;
     const turn2InboundId = mq[1]!.userTurnId;
 
-    // Turn 1 settles AFTER om_main_2 already arrived -> STILL replies to om_topic_1 with replyInThread!
+    // Live mid-turn `lody_bot_send_message` delivers IMMEDIATELY before Turn 1 settles!
+    const liveSent = await service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: groupSessionId,
+      turnId: `assistant:${turn1Id}`,
+      messageId: 'g-1',
+      body: '已派发 Worker 检查 CI。',
+    });
+    expect(liveSent).toBe(true);
+    expect(sentReplies[4]).toEqual({
+      kind: 'reply',
+      target: 'om_topic_1',
+      text: '已派发 Worker 检查 CI。',
+      replyInThread: true,
+    });
+
+    // When Turn 1 later settles with the same `bot_message` id (`g-1`), handleTurnOutcome does NOT double-send!
     await groupDoc.sessionData.commands.appendTurn({
       id: `assistant:${turn1Id}`,
       role: 'assistant',
@@ -3025,12 +3052,7 @@ describe('BotTriggerService & pluggable connectors', () => {
       assistantTurnId: `assistant:${turn1Id}`,
       outcomeKind: 'succeeded',
     });
-    expect(sentReplies[4]).toEqual({
-      kind: 'reply',
-      target: 'om_topic_1',
-      text: '已派发 Worker 检查 CI。',
-      replyInThread: true,
-    });
+    expect(sentReplies).toHaveLength(5);
 
     // Turn 2 settles -> replies to om_main_2 (without stale replyInThread from om_topic_1!).
     await groupDoc.sessionData.commands.appendTurn({
@@ -3153,6 +3175,36 @@ describe('BotTriggerService & pluggable connectors', () => {
     );
     expect(coworkerParsed?.header.verifiedOwner).toBe(false);
     expect(coworkerParsed?.header.senderId).toBe('ou_coworker');
+
+    // Weak-model safety net: if the model calls `lody_session_create` and ends silently without
+    // calling `lody_bot_send_message` or emitting text, Lody still replies with an automatic confirmation!
+    const coworkerTurnId = mqAfterCoworker[mqAfterCoworker.length - 1]!.userTurnId;
+    await groupDoc.sessionData.commands.appendTurn({
+      id: `assistant:${coworkerTurnId}`,
+      role: 'assistant',
+      userTurnId: coworkerTurnId,
+      timestamp: new Date(now + 76_000).toISOString(),
+      finished: true,
+      items: [
+        {
+          type: 'tool_call',
+          toolCallId: 'tc_silent_1',
+          toolName: 'lody_session_create',
+          status: 'completed',
+        },
+      ],
+    } as never);
+    await service.handleTurnOutcome({
+      sessionId: groupSessionId,
+      turnId: coworkerTurnId,
+      assistantTurnId: `assistant:${coworkerTurnId}`,
+      outcomeKind: 'succeeded',
+    });
+    expect(sentReplies[sentReplies.length - 1]).toEqual({
+      kind: 'reply',
+      target: 'om_coworker_allowed',
+      text: '已收到并派发后台任务处理，完成后会在这里同步结果。',
+    });
 
     // Same coworker in unauthorized `oc_product` is STILL blocked!
     await emitFromFeishu!({

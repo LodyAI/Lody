@@ -33,6 +33,7 @@ import {
   isBotSession,
   normalizeBotActionSpecs,
   normalizeBotProactiveCard,
+  readSessionBotContextKind,
   readSessionBotId,
   validateScheduleTrigger,
   verifyWorkspaceBotOwnership,
@@ -7182,6 +7183,19 @@ export function buildSessionToolServer(
       }
       if (output.kind === 'message') {
         await sessionDoc.setLastMessageAt(now);
+        // Deliver external IM channel bubbles immediately mid-turn instead of buffering until turn end.
+        if (readSessionBotContextKind(meta) === 'channel' && daemon.botTriggers) {
+          await daemon.botTriggers
+            .getConnectionRuntime()
+            .deliverChannelBotMessage({
+              sessionId: ctx.sessionId,
+              ...(turnId ? { turnId } : {}),
+              messageId: messageId!,
+              body: output.markdown ?? '',
+              ...(normalizedCard ? { card: normalizedCard } : {}),
+            })
+            .catch(() => {});
+        }
         const totalActionCount =
           (normalizedCard?.actions.length ?? 0) + (normalizedActions?.length ?? 0);
         if (totalActionCount > 0 && meta?.bot && !isBotBackgroundContextSession(meta)) {

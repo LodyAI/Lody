@@ -184,6 +184,7 @@ export function createFeishuConnectorPlugin(options?: {
     deliveryMode: 'push',
     capabilities: ['channel', 'trigger'],
     requiredSecretKeys: ['appSecret'],
+    ackReactionEmoji: 'OnIt',
 
     validateConnectionConfig(config) {
       parseFeishuConnectionSettings(config);
@@ -280,6 +281,7 @@ export function createFeishuConnectorPlugin(options?: {
         sendMessage: async (msg) => await api.sendMessage(msg),
         replyMessage: async (msg) => await api.replyMessage(msg),
         getChatTitle: async (chatId) => await api.getChatName(chatId),
+        addReaction: async (msg) => await api.addReaction(msg),
       };
 
       const wsClient = new FeishuWsClient({
