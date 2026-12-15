@@ -1,3 +1,6 @@
+use super::ts_schedule_validation::{
+    is_safe_schedule_agent_spec, is_safe_schedule_mcp_server_ids, is_safe_schedule_project_ref,
+};
 use super::{
     EngineScheduleRepo, MAX_SCHEDULE_DATE_MS, ParsedTsScheduleDoc, TsScheduleRegistryRow,
     json_as_i64, json_as_u64, non_empty_str, parse_ts_registry_row, parse_ts_schedule_doc,
@@ -388,13 +391,6 @@ fn is_safe_new_session_destination(def_obj: &Map<String, Value>) -> bool {
     }
 }
 
-fn is_safe_agent_only_config_id(val: Option<&Value>) -> bool {
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return false;
-    };
-    obj.len() == 1 && non_empty_str(obj.get("agentConfigId")).is_some()
-}
-
 fn is_safe_misfire_policy(val: Option<&Value>) -> bool {
     let Some(obj) = val.and_then(Value::as_object) else {
         return false;
@@ -421,53 +417,12 @@ fn is_safe_retry_policy(val: Option<&Value>) -> bool {
             .is_some_and(|v| (1..=86_400_000).contains(&v))
 }
 
-fn is_safe_project_ref(row: &TsScheduleRegistryRow, val: Option<&Value>) -> bool {
-    let Some(project_val) = val else {
-        return row.project_kind.is_none() && row.project_key.is_none();
-    };
-    let Some(obj) = project_val.as_object() else {
-        return false;
-    };
-    if obj.get("kind").and_then(Value::as_str) != Some("local") {
-        return false;
-    }
-    const ALLOWED_LOCAL_PROJECT_KEYS: &[&str] = &[
-        "kind",
-        "localProjectId",
-        "branch",
-        "githubRepoFullName",
-        "useWorktree",
-    ];
-    if !obj
-        .keys()
-        .all(|k| ALLOWED_LOCAL_PROJECT_KEYS.contains(&k.as_str()))
-    {
-        return false;
-    }
-    let Some(lpid) = non_empty_str(obj.get("localProjectId")) else {
-        return false;
-    };
-    for opt_str in ["branch", "githubRepoFullName"] {
-        if let Some(v) = obj.get(opt_str)
-            && trimmed_non_empty_str(Some(v)).is_none()
-        {
-            return false;
-        }
-    }
-    if let Some(v) = obj.get("useWorktree")
-        && !v.is_boolean()
-    {
-        return false;
-    }
-    row.project_kind.as_deref() == Some("local") && row.project_key.as_deref() == Some(lpid)
-}
-
 pub(super) fn ts_execution_eligible(
     row: &TsScheduleRegistryRow,
     doc: &ParsedTsScheduleDoc,
     doc_val: &Value,
 ) -> bool {
-    if !row.enabled || !doc.enabled || row.elevated_permissions {
+    if !row.enabled || !doc.enabled {
         return false;
     }
     if !ts_doc_matches_registry_row(row, doc) {
@@ -484,7 +439,7 @@ pub(super) fn ts_execution_eligible(
     {
         return false;
     }
-    if !is_safe_project_ref(row, doc.definition_obj.get("project")) {
+    if !is_safe_schedule_project_ref(row, doc.definition_obj.get("project")) {
         return false;
     }
     if validate_schedule_identifier("scheduleId", &doc.schedule_id).is_err()
@@ -511,7 +466,7 @@ pub(super) fn ts_execution_eligible(
     if !is_safe_timed_trigger(doc.definition_obj.get("trigger"))
         || !is_safe_new_session_destination(&doc.definition_obj)
         || doc.destination != ScheduleDestination::NewSession
-        || !is_safe_agent_only_config_id(doc.definition_obj.get("agent"))
+        || !is_safe_schedule_agent_spec(row, doc.definition_obj.get("agent"))
         || !is_safe_misfire_policy(doc.definition_obj.get("misfirePolicy"))
         || !matches!(
             doc.definition_obj
@@ -523,13 +478,7 @@ pub(super) fn ts_execution_eligible(
     {
         return false;
     }
-    // Allow omitted `mcpServerIds` (default MCP resolved at run preparation) and explicit `[]`.
-    // Non-empty explicit `mcpServerIds` selections are deferred to a follow-up PR.
-    match doc.definition_obj.get("mcpServerIds") {
-        None => true,
-        Some(Value::Array(ids)) if ids.is_empty() => true,
-        _ => false,
-    }
+    is_safe_schedule_mcp_server_ids(doc.definition_obj.get("mcpServerIds"))
 }
 
 impl EngineScheduleRepo {

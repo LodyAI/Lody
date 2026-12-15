@@ -1147,29 +1147,25 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         .unwrap()
         .expect("expected seeded executable registry row");
 
-    // 1) Switching trigger to cron, adding project, adding extra agent field, or omitting mcpServerIds
-    //    must reject with Unavailable and zero writes while keeping the executable interval schedule intact.
-    let mut cron_edit = executable_draft.clone();
-    cron_edit["trigger"] = json!({ "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" });
+    // 1) Switching trigger to manual, switching destination to own_session, or adding unsupported
+    //    agent.memory must reject with Unavailable and zero writes while keeping the executable
+    //    interval schedule intact.
+    let mut manual_edit = executable_draft.clone();
+    manual_edit["trigger"] = json!({ "kind": "manual" });
 
-    let mut project_edit = executable_draft.clone();
-    project_edit["project"] = json!({ "kind": "local", "localProjectId": "proj_exec_1" });
+    let mut own_sess_edit = executable_draft.clone();
+    own_sess_edit["destination"] = json!({ "kind": "own_session", "epoch": 0 });
 
-    let mut agent_extra_edit = executable_draft.clone();
-    agent_extra_edit["agent"] =
-        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
-
-    let mut omit_mcp_edit = executable_draft.clone();
-    omit_mcp_edit
-        .as_object_mut()
-        .unwrap()
-        .remove("mcpServerIds");
+    let mut agent_memory_edit = executable_draft.clone();
+    agent_memory_edit["agent"] = json!({
+        "agentConfigId": "agent_codex",
+        "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
+    });
 
     for (req_id, bad_draft) in [
-        ("req_edit_cron", cron_edit.clone()),
-        ("req_edit_proj", project_edit),
-        ("req_edit_agent", agent_extra_edit),
-        ("req_edit_omit_mcp", omit_mcp_edit),
+        ("req_edit_manual", manual_edit.clone()),
+        ("req_edit_own_sess", own_sess_edit),
+        ("req_edit_agent_memory", agent_memory_edit),
     ] {
         assert_eq!(
             repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
@@ -1235,17 +1231,23 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
     );
     assert_eq!(exec_after_title[0].record.activation_id, "req_edit_title");
 
-    // 3) Paused schedule can still be edited into non-executable forms (cron, etc.) and stays paused.
+    // 3) Paused schedule can still be edited into non-executable forms (manual, etc.) and stays paused.
     clock.advance_ms(1_000);
     assert!(
         repo.pause_schedule(&ws, None, &owner, "sched_exec_1", "req_pause_exec")
             .unwrap()
     );
     clock.advance_ms(1_000);
-    repo.edit_schedule(&ws, &owner, "sched_exec_1", "req_paused_cron", &cron_edit)
-        .unwrap();
-    let paused_cron = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
-    assert!(!paused_cron.enabled);
+    repo.edit_schedule(
+        &ws,
+        &owner,
+        "sched_exec_1",
+        "req_paused_manual",
+        &manual_edit,
+    )
+    .unwrap();
+    let paused_manual = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(!paused_manual.enabled);
     assert!(
         repo.list_ts_executable_schedules(&ws, 10, 0)
             .unwrap()
@@ -1463,34 +1465,19 @@ fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
 
         // 4) Negative gates: unsupported fields / cloud / e2ee / unregistered owner fail closed
         //    with zero partial writes on both create and paused resume.
-        let mut cron_draft = executable_draft.clone();
-        cron_draft["trigger"] =
-            json!({ "kind": "cron", "expression": "0 * * * *", "timeZone": "UTC" });
-        let mut omit_mcp_draft = executable_draft.clone();
-        omit_mcp_draft
-            .as_object_mut()
-            .unwrap()
-            .remove("mcpServerIds");
-        let mut non_empty_mcp_draft = executable_draft.clone();
-        non_empty_mcp_draft["mcpServerIds"] = json!(["mcp_a"]);
+        let mut manual_draft = executable_draft.clone();
+        manual_draft["trigger"] = json!({ "kind": "manual" });
         let mut own_sess_draft = executable_draft.clone();
         own_sess_draft["destination"] = json!({ "kind": "own_session", "epoch": 0 });
-        let mut mode_draft = executable_draft.clone();
-        mode_draft["agent"] =
-            json!({ "agentConfigId": "agent_codex", "modeId": "agent-full-access" });
-        let mut proj_draft = executable_draft.clone();
-        proj_draft["project"] = json!({ "kind": "local", "localProjectId": "proj_b2" });
+        let mut memory_draft = executable_draft.clone();
+        memory_draft["agent"] = json!({
+            "agentConfigId": "agent_codex",
+            "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
+        });
 
-        for (idx, bad_draft) in [
-            cron_draft,
-            omit_mcp_draft,
-            non_empty_mcp_draft,
-            own_sess_draft,
-            mode_draft,
-            proj_draft,
-        ]
-        .into_iter()
-        .enumerate()
+        for (idx, bad_draft) in [manual_draft, own_sess_draft, memory_draft]
+            .into_iter()
+            .enumerate()
         {
             let sid = format!("sched_bad_sub_{idx}");
             assert_eq!(
