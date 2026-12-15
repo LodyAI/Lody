@@ -32,8 +32,8 @@ use crate::rooms::{
 use crate::runtime::LodyClientRuntime;
 use crate::runtime_s3_s4::{
     S3_S4_CAS_RETRIES, batch_session_meta_cas, best_effort_feature_rpc, load_merged_history,
-    load_session_meta_fields_cas, read_mode, read_session_doc_root, resolve_s1_ctx, resolve_s2_ctx,
-    validate_non_empty_session_id,
+    load_session_meta_fields_cas, read_machine_acp_capability, read_mode, read_session_doc_root,
+    resolve_s1_ctx, resolve_s2_ctx, validate_non_empty_session_id,
 };
 
 fn shortcut_index_flock_id(ws: &WorkspaceId) -> String {
@@ -46,6 +46,101 @@ fn shortcut_body_doc_id(ws: &WorkspaceId, body_doc_id: &str) -> String {
     } else {
         format!("{}:shortcut:{body_doc_id}", ws.0)
     }
+}
+
+fn capability_matches_filter(cap: &Value, p: &MentionCatalogParams) -> bool {
+    let cli_ok = p
+        .cli_type
+        .as_deref()
+        .is_none_or(|cli| cap.get("cliType").and_then(Value::as_str) == Some(cli));
+    let agent_ok = p
+        .agent_type
+        .as_deref()
+        .is_none_or(|agent| cap.get("agentType").and_then(Value::as_str) == Some(agent));
+    cli_ok && agent_ok
+}
+
+async fn resolve_available_commands(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    p: &MentionCatalogParams,
+) -> Vec<Value> {
+    if let Some(sid) = p
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(ns) = runtime.open_namespace(ws).await
+    {
+        let doc = session_doc(&ns, &SessionId(sid.to_string()));
+        if let Ok((_, root)) = read_session_doc_root(&doc, read_mode(runtime)).await
+            && let Some(cmds) = root
+                .get("acpRuntimeConfig")
+                .and_then(|cfg| cfg.get("availableCommands"))
+                .and_then(Value::as_array)
+        {
+            return cmds.clone();
+        }
+    }
+
+    let Some(mid) = p
+        .machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+
+    if let Some(cfg_id) = p
+        .agent_config_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(cap) = read_machine_acp_capability(runtime, ws, mid, cfg_id, None).await
+            && capability_matches_filter(&cap, p)
+        {
+            return cap
+                .get("availableCommands")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+        }
+        return Vec::new();
+    }
+
+    let mf_room = loro_repo_client::loro_repo_types::RoomKey::flock(machine_flock_id(
+        ws,
+        &MachineId(mid.to_string()),
+    ));
+    let Ok(scan) = scan_flock_room_all(runtime.repo_client(), ws, mf_room).await else {
+        return Vec::new();
+    };
+    let rows = map_to_flock_rows(&scan.rows);
+    let mut best: Option<(f64, Vec<Value>)> = None;
+    for row in rows {
+        if row.key.first().and_then(Value::as_str) != Some("acpCapability") {
+            continue;
+        }
+        let Some(cap) = row.value.as_ref() else {
+            continue;
+        };
+        if !capability_matches_filter(cap, p) {
+            continue;
+        }
+        let Some(cmds) = cap.get("availableCommands").and_then(Value::as_array) else {
+            continue;
+        };
+        let fetched_at = cap.get("fetchedAt").and_then(Value::as_f64).unwrap_or(0.0);
+        if best
+            .as_ref()
+            .is_none_or(|(prev_at, _)| fetched_at >= *prev_at)
+        {
+            best = Some((fetched_at, cmds.clone()));
+        }
+    }
+    best.map(|(_, cmds)| cmds).unwrap_or_default()
 }
 
 pub(super) async fn handle_parent_conversation_candidates(
@@ -211,7 +306,8 @@ pub(super) async fn handle_mention_catalog(
                 }),
             )
             .await?;
-            let items = list["entries"]
+            let mut seen_insert_texts = BTreeSet::new();
+            let mut items: Vec<Value> = list["entries"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -232,15 +328,49 @@ pub(super) async fn handle_mention_catalog(
                                 .or_else(|| scope["project"]["repository"].as_str())
                                 .is_some_and(|id| Some(id) == p.project_id.as_deref()))
                 })
-                .map(|entry| {
-                    json!({
-                        "kind":"cmd","path":entry["id"],"name":entry["name"],
-                        "subtitle":entry["description"].as_str().unwrap_or_default(),
-                        "insertText":format!("/{}",entry["slug"].as_str().unwrap_or_default()),
-                        "emoji":entry["emoji"],"revision":entry["revision"]
-                    })
+                .filter_map(|entry| {
+                    let slug = entry["slug"].as_str().map(str::trim).unwrap_or_default();
+                    if slug.is_empty() {
+                        return None;
+                    }
+                    let insert_text = format!("/shortcut:{slug}");
+                    seen_insert_texts.insert(insert_text.clone());
+                    Some(json!({
+                        "kind": "cmd",
+                        "path": entry["id"],
+                        "name": entry["name"],
+                        "subtitle": entry["description"].as_str().unwrap_or_default(),
+                        "insertText": insert_text,
+                        "emoji": entry["emoji"],
+                        "revision": entry["revision"],
+                    }))
                 })
-                .collect::<Vec<_>>();
+                .collect();
+
+            for cmd in resolve_available_commands(runtime, &ws, &p).await {
+                let Some(raw_name) = cmd.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let clean_name = raw_name.trim().trim_start_matches('/');
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let insert_text = format!("/{clean_name}");
+                if !seen_insert_texts.insert(insert_text.clone()) {
+                    continue;
+                }
+                let subtitle = cmd
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                items.push(json!({
+                    "kind": "cmd",
+                    "path": insert_text,
+                    "name": clean_name,
+                    "subtitle": subtitle,
+                    "insertText": insert_text,
+                }));
+            }
             Ok(json!({"items":items,"incomplete":false,"truncated":false}))
         }
         MentionCatalogCategory::File | MentionCatalogCategory::Skill => {

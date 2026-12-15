@@ -667,6 +667,7 @@ impl WorkspaceSessionCoordinator {
     ) -> PortResult<()> {
         let _gate = self.refresh_gate.lock().await;
         let remote = self.remote_configured.load(Ordering::Acquire);
+        let mut remote_sync_err: Option<PortError> = None;
         if pull_once && remote {
             match self
                 .ns
@@ -697,35 +698,108 @@ impl WorkspaceSessionCoordinator {
                 Ok(_) => {}
                 Err(raw_err) => {
                     let err = map_client_err(raw_err);
-                    self.record_refresh_failure(session_id, &err, immediate);
-                    return Err(err);
+                    if matches!(
+                        err.kind,
+                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
+                    ) {
+                        self.record_refresh_failure(session_id, &err, immediate);
+                        return Err(err);
+                    }
+                    // Non-security transport failure: record reason and fall back to local reads.
+                    remote_sync_err = Some(err);
                 }
             }
         }
 
-        let read_mode = if pull_once && remote {
+        let initial_read_mode = if pull_once && remote && remote_sync_err.is_none() {
             ReadMode::PullOnce
         } else {
             ReadMode::LocalOnly
         };
 
-        let doc_opt = match self.read_doc_snapshot(session_id, read_mode).await {
+        let doc_opt = match self.read_doc_snapshot(session_id, initial_read_mode).await {
             Ok(doc) => doc,
+            Err(err)
+                if initial_read_mode == ReadMode::PullOnce
+                    && !matches!(
+                        err.kind,
+                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
+                    ) =>
+            {
+                remote_sync_err.get_or_insert(err);
+                match self
+                    .read_doc_snapshot(session_id, ReadMode::LocalOnly)
+                    .await
+                {
+                    Ok(doc) => doc,
+                    Err(local_err) => {
+                        self.record_refresh_failure(session_id, &local_err, immediate);
+                        return Err(local_err);
+                    }
+                }
+            }
             Err(err) => {
                 self.record_refresh_failure(session_id, &err, immediate);
                 return Err(err);
             }
         };
+
+        let roost_read_mode = if remote_sync_err.is_some() {
+            ReadMode::LocalOnly
+        } else {
+            initial_read_mode
+        };
         let (latest_roost, latest_has_more, oldest_in_head, roost_non_empty) = match self
-            .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, read_mode)
+            .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, roost_read_mode)
             .await
         {
             Ok(page) => page,
+            Err(err)
+                if roost_read_mode == ReadMode::PullOnce
+                    && !matches!(
+                        err.kind,
+                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
+                    ) =>
+            {
+                remote_sync_err.get_or_insert(err);
+                match self
+                    .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, ReadMode::LocalOnly)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(local_err) => {
+                        self.record_refresh_failure(session_id, &local_err, immediate);
+                        return Err(local_err);
+                    }
+                }
+            }
             Err(err) => {
                 self.record_refresh_failure(session_id, &err, immediate);
                 return Err(err);
             }
         };
+
+        let has_local_data = {
+            let store = self.store.lock();
+            let in_mem = store.sessions.get(session_id).is_some_and(|st| {
+                st.synced
+                    || st
+                        .doc_value
+                        .as_ref()
+                        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                    || !st.roost_turns.is_empty()
+            });
+            in_mem
+                || doc_opt
+                    .as_ref()
+                    .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                || (roost_non_empty && !latest_roost.is_empty())
+        };
+        if !has_local_data && let Some(err) = remote_sync_err {
+            self.record_refresh_failure(session_id, &err, immediate);
+            return Err(err);
+        }
+
         let ephem = self
             .ns
             .ephemeral(session_presence_room(session_id), "presence")
@@ -754,7 +828,7 @@ impl WorkspaceSessionCoordinator {
             st.presence_entries = ephem;
             st.synced = true;
             st.status = "live".to_string();
-            st.reason = None;
+            st.reason = remote_sync_err.map(|e| e.message);
         }
 
         self.schedule_session_emit(session_id, immediate);
@@ -1179,34 +1253,45 @@ impl WorkspaceSessionCoordinator {
             if Some(id.as_str()) == current_ref || reserved_set.contains(id.as_str()) {
                 continue;
             }
-            self.open_session(
-                OpenSessionParams {
-                    session_id: id.clone(),
-                    history_start: None,
-                    history_anchor_id: None,
-                },
-                false,
-            )
-            .await?;
+            if let Err(err) = self
+                .open_session(
+                    OpenSessionParams {
+                        session_id: id.clone(),
+                        history_start: None,
+                        history_anchor_id: None,
+                    },
+                    false,
+                )
+                .await
+            {
+                // Single-session sync failure must not abort restoring remaining sessions.
+                drop(err);
+            }
         }
 
         for id in &params.reserved {
             if Some(id.as_str()) == current_ref {
                 continue;
             }
-            self.ensure_session(id.clone()).await?;
+            if let Err(err) = self.ensure_session(id.clone()).await {
+                drop(err);
+            }
         }
 
         if let Some(cur) = params.current {
-            self.open_session(
-                OpenSessionParams {
-                    session_id: cur,
-                    history_start: params.history_start,
-                    history_anchor_id: params.history_anchor_id,
-                },
-                true,
-            )
-            .await?;
+            if let Err(err) = self
+                .open_session(
+                    OpenSessionParams {
+                        session_id: cur,
+                        history_start: params.history_start,
+                        history_anchor_id: params.history_anchor_id,
+                    },
+                    true,
+                )
+                .await
+            {
+                drop(err);
+            }
         } else {
             self.close_session(None);
         }
@@ -1702,6 +1787,180 @@ mod tests {
             doc_after,
             Some(cached_doc),
             "cached doc must not be overwritten on sync error"
+        );
+
+        coord.abort_all();
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_session_reads_local_history_on_transport_error_and_restore_continues() {
+        use lody_ports::VirtualClock;
+        use loro_repo_client::loro_repo_types::{
+            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, decode_json_body,
+            encode_length_prefixed,
+        };
+        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (client_io, server_io) = duplex(256 * 1024);
+        let (outbound_tx, mut outbound_rx) =
+            tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
+        let srv_task = tokio::spawn(async move {
+            let (mut reader, mut writer) = tokio::io::split(server_io);
+            let writer_task = tokio::spawn(async move {
+                while let Some(msg) = outbound_rx.recv().await {
+                    if let Ok(frame) = encode_length_prefixed(&msg)
+                        && (writer.write_all(&frame).await.is_err()
+                            || writer.flush().await.is_err())
+                    {
+                        break;
+                    }
+                }
+            });
+
+            let mut tx_seq = 1u64;
+            let mut len_buf = [0u8; 4];
+            while reader.read_exact(&mut len_buf).await.is_ok() {
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                    continue;
+                };
+                let req_id = env.req_id;
+                let reply = match env.request {
+                    ClientRequest::SyncRooms { .. } => ServerMessage::Err {
+                        req_id,
+                        error: RepoError::Storage("remote_transport_offline".into()),
+                    },
+                    ClientRequest::DocRead { room, .. } => {
+                        if room.id == "session-s-local-ok" {
+                            tx_seq += 1;
+                            let doc = serde_json::json!({
+                                "history": [{
+                                    "id": "u-local-1",
+                                    "role": "user",
+                                    "status": "complete",
+                                    "finished": true,
+                                    "items": [{ "type": "text", "text": "Offline cached prompt" }]
+                                }]
+                            });
+                            ServerMessage::Ok {
+                                req_id,
+                                data: RpcResult::DocSnapshot {
+                                    tx_id: TxId(tx_seq),
+                                    room_tx_id: TxId(tx_seq),
+                                    value: serde_json::from_value(doc).expect("wire val"),
+                                },
+                            }
+                        } else {
+                            ServerMessage::Err {
+                                req_id,
+                                error: RepoError::RoomNotFound(room),
+                            }
+                        }
+                    }
+                    ClientRequest::RoostRead { room, .. } => ServerMessage::Err {
+                        req_id,
+                        error: RepoError::RoomNotFound(room),
+                    },
+                    _ => {
+                        tx_seq += 1;
+                        ServerMessage::Ok {
+                            req_id,
+                            data: RpcResult::Ack {
+                                tx_id: TxId(tx_seq),
+                                room_tx_id: TxId(tx_seq),
+                            },
+                        }
+                    }
+                };
+                if outbound_tx.send(reply).is_err() {
+                    break;
+                }
+            }
+            writer_task.abort();
+        });
+
+        let repo_client = RepoClient::new(
+            Box::new(FramedStreamTransport::new(client_io)),
+            ClientOptions::default(),
+        );
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let bus = Arc::new(ClientEventBus::new(
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            64,
+        ));
+        let mut rx = bus.subscribe();
+        let ns = repo_client.namespace("ws-r23-offline", NamespaceConfig::default());
+        let coord = WorkspaceSessionCoordinator::new(
+            WorkspaceId("ws-r23-offline".to_string()),
+            ns,
+            clock,
+            bus,
+            Arc::new(Mutex::new(1)),
+            None,
+            true,
+        );
+
+        // `s-empty-fail` has no local data + transport error -> fails closed (`error`, `sendReady=false`).
+        // `s-local-ok` has local history -> `restore_sessions` must continue past `s-empty-fail`
+        // and serve `s-local-ok` as `live` + `sendReady=true` with recorded transport `reason`.
+        coord
+            .restore_sessions(RestoreSessionSubscriptionsParams {
+                ids: vec!["s-empty-fail".to_string(), "s-local-ok".to_string()],
+                reserved: Vec::new(),
+                current: Some("s-local-ok".to_string()),
+                history_start: None,
+                history_anchor_id: None,
+            })
+            .await
+            .expect("restore_sessions must not abort on single session failure");
+
+        let (empty_synced, _, _) = coord
+            .session_doc_and_roost_snapshot(&SessionId("s-empty-fail".to_string()))
+            .expect("empty failing session tracked");
+        assert!(!empty_synced);
+
+        let (ok_synced, ok_doc, _) = coord
+            .session_doc_and_roost_snapshot(&SessionId("s-local-ok".to_string()))
+            .expect("local session tracked");
+        assert!(ok_synced, "local history session must become synced");
+        assert!(
+            ok_doc
+                .as_ref()
+                .and_then(|d| d["history"].as_array())
+                .is_some_and(|a| !a.is_empty()),
+            "local doc history must be loaded via ReadMode::LocalOnly"
+        );
+
+        let mut saw_local_live = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let ClientEventKind::Runtime { event_json } = ev.kind
+                && let Ok(val) = serde_json::from_str::<Value>(&event_json)
+                && val["method"] == "session"
+                && val["payload"]["sessionId"] == "s-local-ok"
+            {
+                let sess: Value =
+                    serde_json::from_str(val["payload"]["session"].as_str().expect("session json"))
+                        .expect("parse inner session");
+                if sess["status"] == "live" && sess["sendReady"] == Value::Bool(true) {
+                    assert!(
+                        sess["reason"]
+                            .as_str()
+                            .is_some_and(|r| r.contains("remote_transport_offline")),
+                        "expected transport error reason preserved, got {sess:?}"
+                    );
+                    saw_local_live = true;
+                }
+            }
+        }
+        assert!(
+            saw_local_live,
+            "expected s-local-ok to emit live + sendReady=true from local read"
         );
 
         coord.abort_all();

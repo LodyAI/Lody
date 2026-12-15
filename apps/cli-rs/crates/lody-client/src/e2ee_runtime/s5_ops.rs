@@ -383,13 +383,23 @@ impl LoroE2eeRuntimeEngine {
     }
 
     pub(super) fn account_user_id_bytes(account_id: &str) -> UserId {
+        if let Some(encoded) = super::encode_account_id_bytes(account_id) {
+            return encoded;
+        }
         if account_id.len() == 64
             && account_id.bytes().all(|b| b.is_ascii_hexdigit())
             && let Ok(raw) = decode_hex_32(account_id, "accountId")
         {
             return raw;
         }
-        Sha256::digest(account_id.as_bytes()).into()
+        // Deterministic non-Crockford fallback for synthetic non-Convex test IDs;
+        // leading byte 0xff is outside canonical 1..=49 Crockford lengths.
+        let mut out = [0u8; 32];
+        out[0] = 0xff;
+        for (idx, byte) in account_id.as_bytes().iter().enumerate() {
+            out[1 + (idx % 31)] ^= *byte;
+        }
+        out
     }
 
     pub(super) async fn unseal_active_device_material(
@@ -1851,6 +1861,64 @@ fn normalize_pairing_code(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn parse_hex_16(raw: &str) -> Option<[u8; 16]> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 32 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    hex::decode(trimmed)
+        .ok()
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok())
+}
+
+fn member_id_from_members_list(item: &Value, account_id: Option<&str>) -> Option<[u8; 16]> {
+    let acct = account_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let members = item.get("members")?.as_array()?;
+    for member in members {
+        let matches_user = member.get("userId").and_then(Value::as_str) == Some(acct)
+            || member
+                .get("user")
+                .and_then(|u| u.get("id"))
+                .and_then(Value::as_str)
+                == Some(acct);
+        if !matches_user {
+            continue;
+        }
+        if let Some(mid) = member
+            .get("membershipId")
+            .and_then(Value::as_str)
+            .or_else(|| member.get("id").and_then(Value::as_str))
+            .and_then(parse_hex_16)
+        {
+            return Some(mid);
+        }
+    }
+    None
+}
+
+async fn resolve_member_id_from_ledger(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    workspace_id: &str,
+    gid: GroupId,
+    account_id: Option<&str>,
+) -> Option<[u8; 16]> {
+    let (_recs, view) =
+        super::s5_recovery::fetch_and_verify_ledger_from_cloud(engine, cloud, workspace_id, gid)
+            .await
+            .ok()?;
+    let snap = view.inspect_state();
+    let acct = account_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let expected_uid = LoroE2eeRuntimeEngine::account_user_id_bytes(acct);
+    snap.members
+        .iter()
+        .find(|(_mid, m)| {
+            super::account_id_from_ledger_user_id(&m.user_id).as_deref() == Some(acct)
+                || m.user_id == expected_uid
+        })
+        .map(|(mid, _)| *mid)
+}
+
 async fn resolve_requester_pairing_context(
     engine: &LoroE2eeRuntimeEngine,
     requested_ws: Option<&str>,
@@ -1865,6 +1933,7 @@ async fn resolve_requester_pairing_context(
         }
     }
 
+    let account_id = engine.current_account_id().await.ok();
     let cloud = engine.require_cloud_rpc()?;
     if let Ok(list_val) = cloud
         .call_convex("query", "e2eeMembers:workspaces", None, json!({}))
@@ -1891,10 +1960,21 @@ async fn resolve_requester_pairing_context(
                 continue;
             };
             if let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash") {
-                let member_id = item["membershipId"]
-                    .as_str()
-                    .and_then(|raw| hex::decode(raw).ok())
-                    .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok());
+                let member_id = match member_id_from_members_list(item, account_id.as_deref())
+                    .or_else(|| item["membershipId"].as_str().and_then(parse_hex_16))
+                {
+                    Some(mid) => Some(mid),
+                    None => {
+                        resolve_member_id_from_ledger(
+                            engine,
+                            &cloud,
+                            ws_id,
+                            gid,
+                            account_id.as_deref(),
+                        )
+                        .await
+                    }
+                };
                 return Ok((WorkspaceId(ws_id.to_string()), gid, member_id));
             }
         }
@@ -1913,10 +1993,15 @@ async fn resolve_requester_pairing_context(
             && let Some(genesis_hex) = desc["genesisHash"].as_str()
             && let Ok(gid) = decode_hex_32(genesis_hex, "genesisHash")
         {
-            let member_id = desc["membershipId"]
-                .as_str()
-                .and_then(|raw| hex::decode(raw).ok())
-                .and_then(|bytes| <[u8; 16]>::try_from(bytes.as_slice()).ok());
+            let member_id = match member_id_from_members_list(&desc, account_id.as_deref())
+                .or_else(|| desc["membershipId"].as_str().and_then(parse_hex_16))
+            {
+                Some(mid) => Some(mid),
+                None => {
+                    resolve_member_id_from_ledger(engine, &cloud, ws_id, gid, account_id.as_deref())
+                        .await
+                }
+            };
             return Ok((ws, gid, member_id));
         }
     }

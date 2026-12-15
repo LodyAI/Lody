@@ -33,6 +33,19 @@ const VAULT_STATE_AAD: &[u8] = b"lody-e2ee/custody-state/recovery-vault/v1";
 
 static STATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+mod zeroizing_string_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(val: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(val.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(d).map(Zeroizing::new)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SealedStateEnvelope {
@@ -44,15 +57,26 @@ struct SealedStateEnvelope {
     ciphertext_b64: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PersistedLinkSecret {
     pub(super) workspace_id: String,
     pub(super) genesis_hash: String,
-    pub(super) link_secret: String,
+    #[serde(with = "zeroizing_string_serde")]
+    pub(super) link_secret: Zeroizing<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for PersistedLinkSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedLinkSecret")
+            .field("workspace_id", &self.workspace_id)
+            .field("genesis_hash", &self.genesis_hash)
+            .field("link_secret", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PersistedPendingJoin {
     pub(super) workspace_id: String,
@@ -64,14 +88,36 @@ pub(super) struct PersistedPendingJoin {
     pub(super) request_id_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) server_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) request_mac: Option<String>,
     pub(super) account_id: String,
     pub(super) device_id_hex: String,
-    pub(super) signature_seed_b64: String,
-    pub(super) encryption_seed_b64: String,
-    pub(super) transport_seed_b64: String,
-    pub(super) credential_b64: String,
+    #[serde(with = "zeroizing_string_serde")]
+    pub(super) signature_seed_b64: Zeroizing<String>,
+    #[serde(with = "zeroizing_string_serde")]
+    pub(super) encryption_seed_b64: Zeroizing<String>,
+    #[serde(with = "zeroizing_string_serde")]
+    pub(super) transport_seed_b64: Zeroizing<String>,
+    #[serde(with = "zeroizing_string_serde")]
+    pub(super) credential_b64: Zeroizing<String>,
     pub(super) key_package_json: String,
     pub(super) safety_number: String,
+}
+
+impl std::fmt::Debug for PersistedPendingJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedPendingJoin")
+            .field("workspace_id", &self.workspace_id)
+            .field("genesis_hash", &self.genesis_hash)
+            .field("request_id_hex", &self.request_id_hex)
+            .field("server_request_id", &self.server_request_id)
+            .field("device_id_hex", &self.device_id_hex)
+            .field("signature_seed_b64", &"[REDACTED]")
+            .field("encryption_seed_b64", &"[REDACTED]")
+            .field("transport_seed_b64", &"[REDACTED]")
+            .field("credential_b64", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
