@@ -40,6 +40,7 @@ impl ArtifactRegistryPort for NoArtifacts {
             env: config.env.clone(),
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 }

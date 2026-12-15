@@ -588,6 +588,7 @@ impl ArtifactRegistryPort for Inv2Artifacts {
             cwd: cwd.to_path_buf(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         })
     }
 

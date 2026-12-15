@@ -1588,6 +1588,7 @@ mod tests {
                 env: cfg.env.clone(),
                 mcp_mounts,
                 resume_session_id: None,
+                session_config: None,
             })
         }
     }

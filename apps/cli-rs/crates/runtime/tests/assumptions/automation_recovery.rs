@@ -1365,6 +1365,7 @@ impl ArtifactRegistryPort for LoroLaunchArtifacts {
             cwd: cwd.to_path_buf(),
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 }

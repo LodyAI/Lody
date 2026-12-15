@@ -1290,12 +1290,14 @@ pub(crate) fn map_idle_acp_event_to_kernel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
+    session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink_for_spawn: Arc<dyn AcpEventSink>,
     strict_resume: bool,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
@@ -1303,12 +1305,10 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
         let mut spec = deps
             .artifacts
             .resolve_acp_launch_spec(&cfg_owned, &cwd_owned, mcp_mounts)?;
-        let mut merged_env = (deps.agent_env_builder)(&spec.command);
-        for (k, v) in spec.env {
-            merged_env.insert(k, v);
-        }
-        spec.env = merged_env;
+        let host_env = (deps.agent_env_builder)(&spec.command);
+        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg_owned, host_env, spec.env);
         spec.resume_session_id = resume_owned;
+        spec.session_config = session_config;
         if strict_resume {
             deps.acp.launch_session_strict_resume(&spec, sink_for_spawn)
         } else {
@@ -1482,6 +1482,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub external_mcp_mounts: &'a [McpServerMount],
     pub mcp_selection_digest: &'a str,
     pub resume_session_id: Option<&'a str>,
+    pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
     pub slot: &'a Arc<Mutex<SessionSlot>>,
 }

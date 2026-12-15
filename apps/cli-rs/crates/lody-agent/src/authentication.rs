@@ -433,7 +433,10 @@ fn extract_auth_url_from_line(agent: &str, line: &str) -> Option<String> {
                 domain("accounts.x.ai")
                     && (path.starts_with("/oauth2/device") || path.starts_with("/device"))
             }
-            "kimi" => domain("kimi.com") && path.starts_with("/code/authorize_device"),
+            "kimi" => {
+                (domain("kimi.com") || domain("kimi.ai"))
+                    && path.starts_with("/code/authorize_device")
+            }
             _ => false,
         };
         if ok {
@@ -1803,5 +1806,33 @@ rl.on("line", (line) => {
                 .iter()
                 .all(|e| e.status != "input-required")
         );
+    }
+
+    #[test]
+    fn kimi_device_signin_accepts_both_kimi_com_and_kimi_ai_but_rejects_spoofed_domains() {
+        assert_eq!(
+            extract_auth_url_from_line(
+                "kimi",
+                "Visit https://www.kimi.com/code/authorize_device?user_code=KIMI-1234"
+            )
+            .as_deref(),
+            Some("https://www.kimi.com/code/authorize_device?user_code=KIMI-1234")
+        );
+        assert_eq!(
+            extract_auth_url_from_line(
+                "kimi",
+                "Visit https://kimi.ai/code/authorize_device?user_code=KIMI-5678"
+            )
+            .as_deref(),
+            Some("https://kimi.ai/code/authorize_device?user_code=KIMI-5678")
+        );
+        assert!(
+            extract_auth_url_from_line(
+                "kimi",
+                "https://kimi.com.example.org/code/authorize_device"
+            )
+            .is_none()
+        );
+        assert!(extract_auth_url_from_line("kimi", "https://www.kimi.com/docs").is_none());
     }
 }

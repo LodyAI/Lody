@@ -2596,6 +2596,7 @@ async fn d23_cold_start_bootstrap_reconciles_ts_submitting_without_session_creat
                 env: BTreeMap::new(),
                 mcp_mounts,
                 resume_session_id: None,
+                session_config: None,
             })
         }
         fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
