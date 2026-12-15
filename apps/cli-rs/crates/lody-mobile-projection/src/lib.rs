@@ -6,6 +6,39 @@
 //! Strictly free of IO, async runtimes, databases, HTTP clients, and daemon/agent
 //! dependencies; aligns camelCase wire shapes with `packages/cloud-runtime/src/contract/`.
 
+pub mod catalog;
+pub mod publication;
+pub mod s1;
+
+pub use catalog::{
+    AgentQuota, AgentUsage, AgentUsageConfig, Catalog, CatalogLabels, ContextWindowUsage, FlockRow,
+    MachinePresence, MachinePresenceState, MachineResources, PinSection, Project, ProjectRun,
+    ProjectRunMember, PullRequestLink, PullRequestReference, Session, SessionAutoDelivery,
+    SessionDiff, SessionLastModel, UsageWindow, github_project, keep_repos, merge_agent_quotas,
+    merge_workspace_catalog, pin_section_rows, project_agent_usage, project_machine_presence,
+    project_rows,
+};
+pub use publication::{
+    CatalogDeltaEmitter, CatalogDeltaEvent, CatalogDeltaTable, CatalogPublishBatch,
+    CatalogPublishError, CatalogRun, SyncErrorEvent, SyncErrorReason, SyncedEvent,
+    creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
+};
+pub use s1::{
+    AgentProvidersResult, AgentRoleAgent, AgentRoleItem, AgentRoleRunConfig, AgentRoleSnapshot,
+    AgentRoleTarget, ArchiveSessionParams, Capability, CapabilityChoice, ConfigOption,
+    CreationOptions, CreationOptionsAgent, CreationOptionsBuildError, CreationOptionsParams,
+    DeleteSessionParams, DeleteSessionResult, LocalProjectsMachineItem, LocalProjectsParams,
+    MarkSessionReadParams, MarkSessionUnreadParams, McpCatalogResult, McpServerItem,
+    PinSessionParams, ProjectGroupItem, ProjectGroupMemberItem, ProjectGroupsParams,
+    ProjectGroupsResult, ProviderCatalogItem, ProviderItem, ProviderMachineItem, ProviderSetup,
+    RenameSessionParams, RestoreSessionsParams, S1_SUPPORTED_METHODS, build_agent_providers_list,
+    build_agent_role_snapshot, build_creation_options, build_local_projects_machines,
+    build_mcp_catalog, build_project_groups, doc_fields_from_meta, is_sensitive_config_option_key,
+    is_supported_method, lifecycle_session_ids, machine_name_for, manages_machine,
+    sensitive_role_option_key, session_deletion_blocked, session_deletion_targets, session_present,
+    supported_methods,
+};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

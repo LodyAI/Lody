@@ -6,6 +6,7 @@
 //! boundary, and `loro-repo-client` projections.
 
 pub mod auth;
+mod catalog_sync;
 mod commands;
 pub mod doc_bridge;
 pub mod e2ee;
@@ -18,6 +19,7 @@ pub mod port;
 pub mod projection;
 mod rooms;
 pub mod runtime;
+mod runtime_s1;
 pub mod today;
 
 pub use auth::LodyAuthTokenProvider;
@@ -38,7 +40,8 @@ pub use lody_mobile_projection::{
     RUNTIME_ERROR_CODE_UNSUPPORTED_METHOD, RUNTIME_PROTOCOL_VERSION, RuntimeCapabilitiesResult,
     RuntimeErrorCode, RuntimeErrorPayload, RuntimeEventEnvelope, RuntimeEventTopic,
     RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, S0_SUPPORTED_METHODS,
-    is_s0_supported_method, s0_supported_methods,
+    S1_SUPPORTED_METHODS, is_s0_supported_method, is_supported_method, s0_supported_methods,
+    supported_methods,
 };
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,

@@ -452,7 +452,7 @@ fn client_event_kind_to_v2(
 
 fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileClientError {
     if err.code == lody_ports::ErrorCode::CapabilityUnavailable
-        && !lody_mobile_projection::is_s0_supported_method(method)
+        && !lody_mobile_projection::is_supported_method(method)
     {
         return MobileClientError::unsupported_method(err.message);
     }
