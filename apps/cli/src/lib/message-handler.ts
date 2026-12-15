@@ -505,12 +505,10 @@ import {
 } from '@/lib/code-collab/code-collab-v2-diff-store';
 import {
   mergePendingDiffStoreEvents,
-  pendingEventFromAgentEditEvidence,
+  pendingEventsFromAgentEditEvidenceBatch,
   pendingEventFromStandardDiffEvidence,
   pendingEventFromWriteTextFileEvidence,
-  readUtf8TextIfExists,
   resolveCodeCollabV2EvidencePath,
-  type AgentEditLatestText,
   type CodeCollabV2PendingDiffStoreEvent,
   type CodeCollabV2WriteTextFileEvidence,
 } from '@/lib/code-collab/code-collab-v2-diff-evidence';
@@ -7417,10 +7415,9 @@ export class MessageHandler {
   }
 
   // Gap-fill edit-tool changes (apply_patch et al) that produced no fs/write_text_file or
-  // standard ACP diff evidence: new text is the file's current on-disk content, old text is
-  // chained from the prior recorded state for the path (see pendingEventFromAgentEditEvidence).
-  // `getLatestText` is read before recordTurnDiffs, so it reflects the pre-turn state. Paths
-  // already covered by strong ACP evidence this turn are skipped (that evidence is exact).
+  // standard ACP diff evidence by reverse-applying unified git patches / verified replacements
+  // against the final on-disk files, falling back to `getLatestText` chaining only when needed.
+  // Paths already covered by strong ACP evidence this turn are skipped (that evidence is exact).
   private async buildCodeCollabEditGapEvents(
     workspaceRoot: string,
     ownerSessionId: SessionId,
@@ -7439,80 +7436,28 @@ export class MessageHandler {
         coveredRelativePaths.add(resolved.relativePath);
       }
     }
-    // Dedup edits per canonical workspace path; the converter reads the file's final
-    // on-disk state, so the last edit to a path in the turn subsumes earlier ones.
-    const latestEditByRelativePath = new Map<
-      string,
-      {
-        readonly edit: AcpAgentEditEvidence;
-        readonly resolved: { readonly absolutePath: string; readonly relativePath: string };
-      }
-    >();
-    for (const edit of editEvidence) {
-      const resolved = resolveCodeCollabV2EvidencePath(workspaceRoot, edit.path, fileRoots);
-      if (!resolved || coveredRelativePaths.has(resolved.relativePath)) {
-        continue;
-      }
-      latestEditByRelativePath.set(resolved.relativePath, { edit, resolved });
-    }
-    const gapEvents: CodeCollabV2PendingDiffStoreEvent[] = [];
-    for (const { edit, resolved } of latestEditByRelativePath.values()) {
-      signal?.throwIfAborted();
-      const normalizedEdit = {
-        path: edit.path,
-        changeType: edit.changeType,
-        contentOldText: edit.contentOldText,
-        oldString: edit.oldString,
-        newString: edit.newString,
-      };
-      let cachedDiskRead: Promise<string | null> | undefined;
-      const readCurrentTextOnce = (absolutePath: string): Promise<string | null> =>
-        (cachedDiskRead ??= readUtf8TextIfExists(absolutePath));
-      const hasDirectOldEvidence =
-        typeof edit.contentOldText === 'string' ||
-        (edit.oldString !== undefined && edit.newString !== undefined);
-      let latestText: AgentEditLatestText = { status: 'untracked' };
-      let event = hasDirectOldEvidence
-        ? await pendingEventFromAgentEditEvidence({
-            workspaceRoot,
-            fileRoots,
-            edit: normalizedEdit,
-            latestText,
-            readCurrentText: readCurrentTextOnce,
-          })
-        : null;
-      if (!event) {
-        latestText = await this.codeCollabV2DiffStore.getLatestText({
+    const result = await pendingEventsFromAgentEditEvidenceBatch({
+      workspaceRoot,
+      fileRoots,
+      coveredRelativePaths,
+      edits: editEvidence,
+      getLatestText: (relativePath) =>
+        this.codeCollabV2DiffStore.getLatestText({
           ownerSessionId,
-          path: resolved.relativePath,
+          path: relativePath,
           maxRawBytes: CODE_COLLAB_V2_TEXT_LIMITS.maxRawTextBytes,
-        });
-        signal?.throwIfAborted();
-        event = await pendingEventFromAgentEditEvidence({
-          workspaceRoot,
-          fileRoots,
-          edit: normalizedEdit,
-          latestText,
-          readCurrentText: readCurrentTextOnce,
-        });
-      }
-      signal?.throwIfAborted();
-      if (!event) {
-        const message = `Code Collab v2 edit evidence for ${edit.path} (${edit.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
-        this.logger.error(
-          `[${ownerSessionId}] ${message} latestText=${latestText.status} workspaceRoot=${workspaceRoot}`
-        );
-        throw new Error(message);
-      }
-      gapEvents.push(event);
+        }),
+      signal,
+    });
+    if (!result.ok) {
+      const { failure } = result;
+      const message = `Code Collab v2 edit evidence for ${failure.path} (${failure.changeType}) could not be converted into a turn diff event; missing pre-image or unreadable current file`;
+      this.logger.error(
+        `[${ownerSessionId}] ${message} latestText=${failure.latestTextStatus} workspaceRoot=${workspaceRoot}`
+      );
+      throw new Error(message);
     }
-    return gapEvents;
-  }
-
-  private mergeCodeCollabTurnDiffEvents(
-    events: readonly CodeCollabV2PendingDiffStoreEvent[]
-  ): CodeCollabV2DiffStoreEvent[] {
-    return mergePendingDiffStoreEvents(events);
+    return [...result.events];
   }
 
   private async persistCodeCollabTurnDiffsOnce(
@@ -7552,7 +7497,7 @@ export class MessageHandler {
         signal
       );
       signal?.throwIfAborted();
-      const mergedEvents = this.mergeCodeCollabTurnDiffEvents([...acpEvents, ...gapEvents]);
+      const mergedEvents = mergePendingDiffStoreEvents([...acpEvents, ...gapEvents]);
       if (mergedEvents.length === 0) {
         return false;
       }

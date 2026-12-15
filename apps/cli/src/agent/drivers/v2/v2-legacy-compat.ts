@@ -11,6 +11,7 @@
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AcpSessionNotification } from '@lody/shared';
 import type {
+  CanonicalDiff,
   DomainAuthMethod,
   DomainConfigOption,
   DomainContentBlock,
@@ -27,6 +28,9 @@ import type {
 } from 'acp-extension-core';
 import { isPlainRecord, mapWireAuthMethod } from '../shared/wire-codecs';
 import { asKnownV2, mapV2ToolContentBlock } from './v2-event-mapper';
+
+/** Internal transitional `_meta` carrier for unprojected ACP v2 canonical diffs. */
+export const V2_LEGACY_DIFFS_META_KEY = 'ai.lody/v2_diffs';
 
 /** Convert V2 `AuthMethod[]` into legacy V1 `AuthMethod[]` records (shared by `AgentClient` & auth manager). */
 export const toLegacyAuthMethods = (
@@ -71,7 +75,7 @@ export const toLegacyRequestPermission = (
             .map(mapV2ToolContentBlock)
             .filter((block): block is DomainToolCallContentBlock => block !== null),
           exactFileDiffTextFromToolResult(tc.rawOutput)
-        )
+        ).content
       : undefined;
     const mappedLocations = Array.isArray(tc.locations)
       ? tc.locations.map((loc) => ({
@@ -325,12 +329,19 @@ const legacyDiffBlock = (diff: ExactFileDiffText): Record<string, unknown> => ({
 const domainToolContentToLegacy = (
   blocks: readonly DomainToolCallContentBlock[] | undefined,
   exactDiff?: ExactFileDiffText
-): Array<Record<string, unknown>> | undefined => {
-  if (blocks === undefined && exactDiff === undefined) return undefined;
-  if (blocks !== undefined && blocks.length === 0) return [];
+): {
+  readonly content: Array<Record<string, unknown>> | undefined;
+  readonly unprojectedDiffs: readonly CanonicalDiff[];
+} => {
+  if (blocks === undefined && exactDiff === undefined) {
+    return { content: undefined, unprojectedDiffs: [] };
+  }
+  if (blocks !== undefined && blocks.length === 0) {
+    return { content: [], unprojectedDiffs: [] };
+  }
   const out: Array<Record<string, unknown>> = [];
+  const unprojectedDiffs: CanonicalDiff[] = [];
   let emittedExactDiff = false;
-  let skippedUnrepresentableDiff = false;
   for (const item of blocks ?? []) {
     if (item.type === 'content') {
       const inner = domainContentBlockToLegacy(item.content);
@@ -340,7 +351,7 @@ const domainToolContentToLegacy = (
         out.push(legacyDiffBlock(exactDiff));
         emittedExactDiff = true;
       } else {
-        skippedUnrepresentableDiff = true;
+        unprojectedDiffs.push(item.diff);
       }
     } else if (item.type === 'terminal') {
       out.push({ type: 'terminal', terminalId: item.terminalId });
@@ -349,8 +360,9 @@ const domainToolContentToLegacy = (
   if (exactDiff !== undefined && !emittedExactDiff) {
     out.push(legacyDiffBlock(exactDiff));
   }
-  if (out.length === 0) return blocks === undefined || skippedUnrepresentableDiff ? undefined : [];
-  return out;
+  const content =
+    out.length === 0 ? (blocks === undefined || unprojectedDiffs.length > 0 ? undefined : []) : out;
+  return { content, unprojectedDiffs };
 };
 
 const domainToolMetaToLegacy = (
@@ -449,7 +461,10 @@ const buildLegacyToolCallUpdatePayload = (
   isChild: boolean
 ): Record<string, unknown> => {
   const exactDiff = exactFileDiffTextFromToolResult(entity.rawOutput);
-  const legacyContent = domainToolContentToLegacy(entity.content, exactDiff);
+  const { content: legacyContent, unprojectedDiffs } = domainToolContentToLegacy(
+    entity.content,
+    exactDiff
+  );
   const contentWithTerminal =
     !isChild &&
     linkedTerminal &&
@@ -478,7 +493,14 @@ const buildLegacyToolCallUpdatePayload = (
             : {}),
         }
       : entity.rawOutput;
-  const metaObj = domainToolMetaToLegacy(entity.meta);
+  const baseMetaObj = domainToolMetaToLegacy(entity.meta);
+  const metaObj =
+    unprojectedDiffs.length > 0
+      ? {
+          ...(baseMetaObj ?? {}),
+          [V2_LEGACY_DIFFS_META_KEY]: unprojectedDiffs,
+        }
+      : baseMetaObj;
   const toolName =
     typeof entity.meta?.['ai.lody/tool_name'] === 'string'
       ? (entity.meta['ai.lody/tool_name'] as string)

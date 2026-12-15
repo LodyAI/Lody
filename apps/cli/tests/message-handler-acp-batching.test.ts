@@ -3433,8 +3433,7 @@ describe('MessageHandler ACP batching', () => {
     const editEvidence = {
       path: '/tmp/a.txt',
       changeType: 'update',
-      contentOldText: 'old',
-      contentNewText: 'new',
+      contentDiff: { oldText: 'old', newText: 'new' },
     };
     const internals = handler as unknown as {
       codeCollabV2TurnDiffs: Map<string, unknown[]>;
