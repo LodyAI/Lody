@@ -432,7 +432,8 @@ describe('PreviewService Quick Tunnel lifecycle', () => {
     ).toBe(true);
     expect(state().connection?.status).toBe('closed');
     expect(stopTargetProcess).toHaveBeenCalledWith(
-      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port })
+      expect.objectContaining({ protocol: 'http', host: '127.0.0.1', port }),
+      sessionId
     );
     await expect(fetch(local.endpoint?.viewerUrl ?? '')).rejects.toThrow();
   });

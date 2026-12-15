@@ -674,6 +674,10 @@ pub trait AcpSessionPort: Send + Sync {
         Err(PortError::capability_unavailable("subagentCancel"))
     }
     fn terminate(&self) -> PortResult<()>;
+    /// Returns the OS PID of the underlying ACP child process when still managed by this port.
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
     /// Most recent adapter turn id (`_meta.lody.turnId`) observed on a `session/update`,
     /// used as the exact `forkAtTurn` boundary when the turn was not persisted as `acpTurnId`.
     fn last_adapter_turn_id(&self) -> Option<String> {
@@ -1240,6 +1244,10 @@ pub trait TerminalEventSink: Send + Sync {
 
 pub trait PtyPort: Send + Sync {
     fn list_session_terminals(&self, session_id: &SessionId) -> Vec<TerminalSnapshot>;
+    /// Returns live OS PIDs of interactive terminals owned by `session_id`.
+    fn list_session_terminal_pids(&self, _session_id: &SessionId) -> Vec<u32> {
+        Vec::new()
+    }
     fn open_terminal(&self, spec: TerminalOpenSpec) -> PortResult<TerminalOpenOutcome>;
     fn attach_terminal(
         &self,

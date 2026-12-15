@@ -90,6 +90,9 @@ pub enum ControlCommand {
     InspectActiveInvocation {
         reply: oneshot::Sender<Option<lody_ports::ActiveInvocationContext>>,
     },
+    InspectLiveAgentPid {
+        reply: oneshot::Sender<Option<u32>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -285,6 +288,16 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.control_tx
             .send(ControlCommand::InspectActiveInvocation { reply: tx })
+            .await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
+        rx.await
+            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor dropped reply"))
+    }
+
+    pub async fn inspect_live_agent_pid(&self) -> PortResult<Option<u32>> {
+        let (tx, rx) = oneshot::channel();
+        self.control_tx
+            .send(ControlCommand::InspectLiveAgentPid { reply: tx })
             .await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "session actor closed"))?;
         rx.await
@@ -1587,6 +1600,17 @@ impl SessionActor {
                 reply
                     .send(ctx)
                     .log_trace_opaque("actor.inspect_active_invocation_send");
+                false
+            }
+            ControlCommand::InspectLiveAgentPid { reply } => {
+                let pid = self
+                    .live_agent
+                    .as_ref()
+                    .filter(|s| !s.exited.load(Ordering::SeqCst))
+                    .and_then(|s| s.port.process_id());
+                reply
+                    .send(pid)
+                    .log_trace_opaque("actor.inspect_live_agent_pid_send");
                 false
             }
             ControlCommand::Shutdown { reply } => {

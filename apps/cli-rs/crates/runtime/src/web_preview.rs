@@ -1,44 +1,349 @@
 use crate::DaemonRuntime;
 use lody_ports::{
-    DataPlaneRoom, ManagedArtifactSource, PortError, PortErrorKind, PortResult, SessionId,
-    VerifiedPrincipal, WorkspaceId,
+    BackendPort, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId,
+    MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    io::{BufRead, BufReader, Write},
-    process::{ChildStdin, Command, Stdio},
+    io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
+    process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
 
-type Pending = Arc<Mutex<BTreeMap<u64, mpsc::Sender<PortResult<Value>>>>>;
+const STDERR_TAIL_MAX_BYTES: usize = 4096;
+const CREATE_CALL_TIMEOUT: Duration = Duration::from_secs(500);
+const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum WorkerCallOutcome {
+    Ok(Value),
+    Err(PortError),
+    WorkerIdleExited,
+}
+
+type Pending = Arc<Mutex<BTreeMap<u64, mpsc::Sender<WorkerCallOutcome>>>>;
+
 #[derive(Default)]
 pub(super) struct Supervisor {
     worker: Mutex<Option<Worker>>,
     serial: AtomicU64,
+    shutting_down: AtomicBool,
+    script_override: Mutex<Option<(PathBuf, PathBuf)>>,
 }
+
 struct Worker {
-    input: ChildStdin,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Pending,
+    idle_exited: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     reader: std::thread::JoinHandle<()>,
+    stderr_thread: std::thread::JoinHandle<()>,
 }
-fn unavailable() -> PortError {
-    PortError::new(PortErrorKind::Unavailable, "Web preview worker unavailable")
+
+fn unavailable(msg: impl Into<String>) -> PortError {
+    PortError::new(PortErrorKind::Unavailable, msg)
 }
-impl Supervisor {
-    pub(super) fn shutdown(&self) {
-        self.worker.lock().take();
+
+fn map_worker_error(err_val: &Value) -> PortError {
+    let kind = match err_val["kind"].as_str() {
+        Some("invalid_input") => PortErrorKind::InvalidInput,
+        Some("forbidden") => PortErrorKind::Forbidden,
+        Some("not_found") => PortErrorKind::NotFound,
+        Some("timeout") => PortErrorKind::Timeout,
+        Some("unavailable") => PortErrorKind::Unavailable,
+        Some("capability_unavailable") => PortErrorKind::CapabilityUnavailable,
+        _ => PortErrorKind::Internal,
+    };
+    let message = err_val["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Web preview worker request failed")
+        .to_owned();
+    PortError::new(kind, message)
+}
+
+fn append_stderr_tail(tail: &Mutex<String>, chunk: &str) {
+    let mut guard = tail.lock();
+    guard.push_str(chunk);
+    if guard.len() > STDERR_TAIL_MAX_BYTES {
+        let mut cut = guard.len() - STDERR_TAIL_MAX_BYTES;
+        while cut < guard.len() && !guard.is_char_boundary(cut) {
+            cut += 1;
+        }
+        guard.drain(..cut);
     }
-    fn launch(rt: &DaemonRuntime) -> PortResult<Worker> {
-        let host = lody_env::HostEnv::from_process().map_err(|_| unavailable())?;
-        let (node, script) = if lody_agent::node_runtime::EMBEDDED {
+}
+
+fn format_exit_status(status: Option<ExitStatus>) -> String {
+    match status {
+        Some(st) => match st.code() {
+            Some(code) => format!("exit code {code}"),
+            None => "terminated by signal".to_string(),
+        },
+        None => "unknown exit status".to_string(),
+    }
+}
+
+fn persist_preview_state(
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    live_sessions: &Arc<Mutex<BTreeMap<(String, String), Value>>>,
+    ws: &str,
+    sid: &str,
+    state: &Value,
+    summary: &serde_json::Map<String, Value>,
+) -> PortResult<()> {
+    let id = WorkspaceId(ws.to_owned());
+    dp.session_preview(&id, sid, Some(state))?;
+    dp.update_loro_session_meta_fields(&id, sid, &summary.clone().into_iter().collect())?;
+    let status = state.pointer("/connection/status").and_then(Value::as_str);
+    let key = (ws.to_owned(), sid.to_owned());
+    if matches!(status, Some("active" | "creating")) {
+        live_sessions.lock().insert(key, state.clone());
+    } else {
+        live_sessions.lock().remove(&key);
+    }
+    if let Some(s) = sink.read().clone() {
+        s.notify_room_updated(
+            ws,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+        );
+        s.notify_room_updated(ws, DataPlaneRoom::Meta);
+    }
+    Ok(())
+}
+
+fn mark_runtime_lost_sessions(
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    clock: &Arc<dyn ClockPort>,
+    live_sessions: &Arc<Mutex<BTreeMap<(String, String), Value>>>,
+) {
+    let lost = std::mem::take(&mut *live_sessions.lock());
+    if lost.is_empty() {
+        return;
+    }
+    let now_ms = clock.now_epoch_ms().as_u64();
+    for ((ws, sid), mut state) in lost {
+        let Some(conn_obj) = state.get_mut("connection").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        conn_obj.insert("status".to_string(), json!("closed"));
+        conn_obj.remove("publicUrl");
+        conn_obj.remove("error");
+        conn_obj.insert("closedReason".to_string(), json!("runtime_lost"));
+        conn_obj.insert("updatedAt".to_string(), json!(now_ms));
+
+        let mut summary = serde_json::Map::new();
+        summary.insert(
+            "previewConnection".to_string(),
+            json!({ "status": "closed", "updatedAt": now_ms }),
+        );
+        let id = WorkspaceId(ws.clone());
+        if let Err(err) = dp.session_preview(&id, &sid, Some(&state)) {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws,
+                session_id = %sid,
+                error = %err,
+                "failed to persist runtime_lost preview state"
+            );
+            continue;
+        }
+        if let Err(err) =
+            dp.update_loro_session_meta_fields(&id, &sid, &summary.into_iter().collect())
+        {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %ws,
+                session_id = %sid,
+                error = %err,
+                "failed to persist runtime_lost preview summary"
+            );
+        }
+        if let Some(s) = sink.read().clone() {
+            s.notify_room_updated(
+                &ws,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{sid}"),
+                },
+            );
+            s.notify_room_updated(&ws, DataPlaneRoom::Meta);
+        }
+    }
+}
+
+fn write_host_rpc_response(
+    stdin: &Arc<Mutex<Option<ChildStdin>>>,
+    id: &str,
+    result: Result<Value, String>,
+) {
+    let frame = match result {
+        Ok(res) => json!({ "type": "host-rpc-response", "id": id, "result": res }),
+        Err(err) => json!({ "type": "host-rpc-response", "id": id, "error": err }),
+    };
+    let mut guard = stdin.lock();
+    if let Some(pipe) = guard.as_mut()
+        && let Err(err) = writeln!(pipe, "{frame}")
+    {
+        lody_telemetry::tracing::debug!(error = %err, "preview host-rpc response write failed");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_host_rpc(
+    id: String,
+    method: String,
+    params: Value,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    dp: Arc<dyn DataPlaneSyncPort>,
+    sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    live_sessions: Arc<Mutex<BTreeMap<(String, String), Value>>>,
+    backend: Option<Arc<dyn BackendPort>>,
+    machine_id: MachineId,
+) {
+    let outcome: Result<Value, String> = match method.as_str() {
+        "upsert-preview-state" => {
+            let (Some(ws), Some(sid), Some(state), Some(summary)) = (
+                params["workspaceId"].as_str(),
+                params["sessionId"].as_str(),
+                params.get("preview"),
+                params["summary"].as_object(),
+            ) else {
+                write_host_rpc_response(&stdin, &id, Err("Invalid preview state payload".into()));
+                return;
+            };
+            persist_preview_state(&dp, &sink, &live_sessions, ws, sid, state, summary)
+                .map(|()| json!({ "ok": true }))
+                .map_err(|e| e.message)
+        }
+        "verify-control" => match backend {
+            Some(ref b) => b
+                .control_plane()
+                .verify_session_preview_control(&params)
+                .map_err(|e| e.message),
+            None => Err("Remote preview authorization is unavailable.".to_string()),
+        },
+        "verify-session-access" => {
+            let ws = params["workspaceId"].as_str().unwrap_or("").trim();
+            let uid = params["requesterUserId"].as_str().unwrap_or("").trim();
+            if ws.is_empty() || uid.is_empty() {
+                Ok(json!({
+                    "allowed": false,
+                    "message": "Missing workspace or requester identity for preview access.",
+                }))
+            } else if let Some(ref b) = backend {
+                let local_project_id = params["localProjectId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| LocalProjectId(s.to_owned()));
+                match b
+                    .control_plane()
+                    .verify_machine_access(&MachineAccessCheck {
+                        workspace_id: WorkspaceId(ws.to_owned()),
+                        requester_user_id: UserId(uid.to_owned()),
+                        machine_id: Some(machine_id),
+                        local_project_id,
+                    }) {
+                    Ok(MachineAccessDecision::Allowed) => Ok(json!({ "allowed": true })),
+                    Ok(MachineAccessDecision::Denied { reason }) => {
+                        Ok(json!({ "allowed": false, "message": reason }))
+                    }
+                    Err(_) => Ok(json!({
+                        "allowed": false,
+                        "message": "Unable to verify session access for preview.",
+                    })),
+                }
+            } else {
+                Ok(json!({
+                    "allowed": false,
+                    "message": "Authorization control plane is unavailable.",
+                }))
+            }
+        }
+        other => Err(format!("Unknown preview host-rpc method: {other}")),
+    };
+    write_host_rpc_response(&stdin, &id, outcome);
+}
+
+fn resolve_worker_host_env(rt: &DaemonRuntime) -> PortResult<lody_env::HostEnv> {
+    match lody_env::HostEnv::from_process() {
+        Ok(env) => Ok(env),
+        Err(err) => {
+            let Some(dir) = rt.project_catalog_data_dir.clone() else {
+                return Err(unavailable(format!(
+                    "Web preview host environment unavailable: {err}"
+                )));
+            };
+            let dir_str = dir.to_string_lossy().into_owned();
+            lody_env::HostEnv::from_lookup(|k| match k {
+                lody_env::keys::LODY_DATA_DIR | lody_env::keys::HOME => Some(dir_str.clone()),
+                lody_env::keys::USER => Some("lody".to_string()),
+                _ => None,
+            })
+            .map_err(|e| unavailable(format!("Web preview host environment unavailable: {e}")))
+        }
+    }
+}
+
+impl Supervisor {
+    pub(super) fn has_worker_override(&self) -> bool {
+        self.script_override.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_worker_override(&self, node: PathBuf, script: PathBuf) {
+        *self.script_override.lock() = Some((node, script));
+    }
+
+    pub(super) fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let Some(w) = self.worker.lock().take() else {
+            return;
+        };
+        *w.stdin.lock() = None;
+        {
+            let (lock, cvar) = &*w.done;
+            let mut finished = lock.lock();
+            if !*finished
+                && cvar
+                    .wait_for(&mut finished, SHUTDOWN_DRAIN_TIMEOUT)
+                    .timed_out()
+            {
+                lody_telemetry::tracing::warn!(
+                    "preview worker did not drain within shutdown budget"
+                );
+            }
+        }
+        if !w.reader.is_finished()
+            && let Some(mut child) = w.child.lock().take()
+        {
+            child
+                .kill()
+                .log_warn_if_err("preview worker kill during shutdown");
+        }
+        drop(w.reader.join());
+        drop(w.stderr_thread.join());
+    }
+
+    fn launch(&self, rt: &DaemonRuntime) -> PortResult<Worker> {
+        let host = resolve_worker_host_env(rt)?;
+        let (node, script) = if let Some(pair) = self.script_override.lock().clone() {
+            pair
+        } else if lody_agent::node_runtime::EMBEDDED {
             let root = host.data_dir.join("agent-binaries");
             (
                 lody_agent::node_runtime::ensure(
@@ -52,7 +357,7 @@ impl Supervisor {
             (
                 "node".into(),
                 std::env::current_exe()
-                    .map_err(|_| unavailable())?
+                    .map_err(|e| unavailable(format!("Web preview executable lookup failed: {e}")))?
                     .with_file_name("lody-preview-worker.mjs"),
             )
         };
@@ -62,10 +367,10 @@ impl Supervisor {
             .read()
             .clone()
             .or_else(|| rt.data_plane.clone())
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| unavailable("Web preview data plane unavailable"))?;
         let sink = rt.push_sink_slot.clone();
-        let mut child = Command::new(node)
-            .arg(script)
+        let mut child = Command::new(&node)
+            .arg(&script)
             .env_clear()
             .envs(env.into_iter().filter(|(k, _)| {
                 matches!(
@@ -74,11 +379,21 @@ impl Supervisor {
                         | "HOME"
                         | "USERPROFILE"
                         | "SystemRoot"
+                        | "WINDIR"
                         | "TMP"
                         | "TEMP"
                         | "TMPDIR"
                         | "LANG"
                         | "SSL_CERT_FILE"
+                        | "SSL_CERT_DIR"
+                        | "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "ALL_PROXY"
+                        | "NO_PROXY"
+                        | "http_proxy"
+                        | "https_proxy"
+                        | "all_proxy"
+                        | "no_proxy"
                 )
             }))
             .env(
@@ -87,26 +402,110 @@ impl Supervisor {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|_| unavailable())?;
-        let input = child.stdin.take().ok_or_else(unavailable)?;
-        let output = child.stdout.take().ok_or_else(unavailable)?;
+            .map_err(|e| unavailable(format!("Web preview worker failed to start: {e}")))?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or_else(|| unavailable("Web preview worker stdin unavailable"))?;
+        let output = child
+            .stdout
+            .take()
+            .ok_or_else(|| unavailable("Web preview worker stdout unavailable"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| unavailable("Web preview worker stderr unavailable"))?;
+
+        let stdin_slot = Arc::new(Mutex::new(Some(input)));
+        let child_slot = Arc::new(Mutex::new(Some(child)));
         let pending: Pending = Arc::default();
-        let waiters = pending.clone();
+        let idle_exited = Arc::new(AtomicBool::new(false));
+        let live_sessions: Arc<Mutex<BTreeMap<(String, String), Value>>> = Arc::default();
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let stderr_tail_reader = Arc::clone(&stderr_tail);
+        let stderr_thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut buf = [0u8; 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let text = String::from_utf8_lossy(&buf[..n]);
+                        append_stderr_tail(&stderr_tail_reader, &text);
+                        for line in text.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                lody_telemetry::tracing::warn!(
+                                    line = trimmed,
+                                    "preview worker stderr"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let waiters = Arc::clone(&pending);
+        let stdin_for_reader = Arc::clone(&stdin_slot);
+        let child_for_reader = Arc::clone(&child_slot);
+        let idle_for_reader = Arc::clone(&idle_exited);
+        let live_for_reader = Arc::clone(&live_sessions);
+        let stderr_for_reader = Arc::clone(&stderr_tail);
+        let done_for_reader = Arc::clone(&done);
+        let backend = rt.deps.backend.clone();
+        let machine_id = rt.deps.machine_id.clone();
+        let clock = Arc::clone(&rt.deps.clock);
+
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 let Ok(mut frame) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                if frame["type"] == "worker-idle-exit" {
+                    idle_for_reader.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                if frame["type"] == "host-rpc" {
+                    let (Some(req_id), Some(method)) =
+                        (frame["id"].as_str(), frame["method"].as_str())
+                    else {
+                        continue;
+                    };
+                    let req_id = req_id.to_owned();
+                    let method = method.to_owned();
+                    let params = frame["params"].take();
+                    let stdin_cb = Arc::clone(&stdin_for_reader);
+                    let dp_cb = Arc::clone(&dp);
+                    let sink_cb = Arc::clone(&sink);
+                    let live_cb = Arc::clone(&live_for_reader);
+                    let backend_cb = backend.clone();
+                    let mid_cb = machine_id.clone();
+                    std::thread::spawn(move || {
+                        handle_host_rpc(
+                            req_id, method, params, stdin_cb, dp_cb, sink_cb, live_cb, backend_cb,
+                            mid_cb,
+                        );
+                    });
+                    continue;
+                }
                 if let Some(id) = frame["id"].as_u64() {
                     if let Some(sender) = waiters.lock().remove(&id) {
+                        let outcome = if frame["result"].is_object() {
+                            WorkerCallOutcome::Ok(frame["result"].take())
+                        } else if frame["error"].is_object() {
+                            WorkerCallOutcome::Err(map_worker_error(&frame["error"]))
+                        } else {
+                            WorkerCallOutcome::Err(unavailable(
+                                "Malformed response from web preview worker",
+                            ))
+                        };
                         sender
-                            .send(if frame["result"].is_object() {
-                                Ok(frame["result"].take())
-                            } else {
-                                Err(unavailable())
-                            })
+                            .send(outcome)
                             .log_debug_if_err("preview response receiver closed");
                     }
                     continue;
@@ -119,64 +518,210 @@ impl Supervisor {
                 ) else {
                     continue;
                 };
-                let id = WorkspaceId(ws.to_owned());
-                if dp.session_preview(&id, sid, Some(state)).is_err() {
-                    lody_telemetry::tracing::warn!("preview document update failed");
-                    continue;
-                }
-                if dp
-                    .update_loro_session_meta_fields(
-                        &id,
-                        sid,
-                        &summary.clone().into_iter().collect(),
-                    )
-                    .is_err()
+                if let Err(err) =
+                    persist_preview_state(&dp, &sink, &live_for_reader, ws, sid, state, summary)
                 {
-                    lody_telemetry::tracing::warn!("preview summary update failed");
-                }
-                if let Some(s) = sink.read().clone() {
-                    s.notify_room_updated(
-                        ws,
-                        DataPlaneRoom::Doc {
-                            doc_id: format!("session-{sid}"),
-                        },
-                    );
-                    s.notify_room_updated(ws, DataPlaneRoom::Meta);
+                    lody_telemetry::tracing::warn!(error = %err, "preview document update failed");
                 }
             }
-            waiters.lock().clear();
-            child.wait().log_warn_if_err("preview process wait failed");
+
+            let exit_status = child_for_reader
+                .lock()
+                .take()
+                .and_then(|mut c| c.wait().ok());
+            *stdin_for_reader.lock() = None;
+
+            let was_idle = idle_for_reader.load(Ordering::SeqCst);
+            let exit_msg = {
+                let tail = stderr_for_reader.lock().trim().to_owned();
+                let status_str = format_exit_status(exit_status);
+                if tail.is_empty() {
+                    format!("Web preview worker exited unexpectedly ({status_str})")
+                } else {
+                    format!("Web preview worker exited unexpectedly ({status_str}): {tail}")
+                }
+            };
+            let drained = std::mem::take(&mut *waiters.lock());
+            for (_, sender) in drained {
+                let outcome = if was_idle {
+                    WorkerCallOutcome::WorkerIdleExited
+                } else {
+                    WorkerCallOutcome::Err(unavailable(exit_msg.clone()))
+                };
+                drop(sender.send(outcome));
+            }
+            if !was_idle {
+                mark_runtime_lost_sessions(&dp, &sink, &clock, &live_for_reader);
+            }
+            let (lock, cvar) = &*done_for_reader;
+            *lock.lock() = true;
+            cvar.notify_all();
         });
+
         Ok(Worker {
-            input,
+            stdin: stdin_slot,
             pending,
+            idle_exited,
+            child: child_slot,
+            done,
             reader,
+            stderr_thread,
         })
     }
-    fn call(&self, rt: &DaemonRuntime, mut frame: Value) -> PortResult<Value> {
-        let id = self.serial.fetch_add(1, Ordering::Relaxed);
-        frame["id"] = json!(id);
-        let (tx, rx) = mpsc::channel();
-        let pending = {
-            let mut slot = self.worker.lock();
-            if slot.as_ref().is_none_or(|w| w.reader.is_finished()) {
-                *slot = Some(Self::launch(rt)?);
-            }
-            let w = slot.as_mut().ok_or_else(unavailable)?;
-            w.pending.lock().insert(id, tx);
-            if writeln!(w.input, "{frame}").is_err() {
-                slot.take();
-                return Err(unavailable());
-            }
-            w.pending.clone()
+
+    fn call(&self, rt: &DaemonRuntime, method: &str, mut frame: Value) -> PortResult<Value> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(unavailable("Web preview worker is shutting down"));
+        }
+        let timeout = if method == "session/preview-create" {
+            CREATE_CALL_TIMEOUT
+        } else {
+            DEFAULT_CALL_TIMEOUT
         };
-        let result = rx.recv_timeout(Duration::from_secs(100));
-        pending.lock().remove(&id);
-        result.map_err(|_| unavailable())?
+        for attempt in 0..2 {
+            let id = self.serial.fetch_add(1, Ordering::Relaxed);
+            frame["id"] = json!(id);
+            let (tx, rx) = mpsc::channel();
+            let (pending, stdin_ref) = {
+                let mut slot = self.worker.lock();
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err(unavailable("Web preview worker is shutting down"));
+                }
+                if slot
+                    .as_ref()
+                    .is_none_or(|w| w.reader.is_finished() || w.idle_exited.load(Ordering::SeqCst))
+                {
+                    *slot = Some(self.launch(rt)?);
+                }
+                let w = slot
+                    .as_ref()
+                    .ok_or_else(|| unavailable("Web preview worker unavailable"))?;
+                w.pending.lock().insert(id, tx);
+                let write_ok = {
+                    let mut stdin_guard = w.stdin.lock();
+                    stdin_guard
+                        .as_mut()
+                        .is_some_and(|pipe| writeln!(pipe, "{frame}").is_ok())
+                };
+                if !write_ok {
+                    w.pending.lock().remove(&id);
+                    *slot = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(unavailable("Failed to write request to web preview worker"));
+                }
+                (Arc::clone(&w.pending), Arc::clone(&w.stdin))
+            };
+            let recv_res = rx.recv_timeout(timeout);
+            pending.lock().remove(&id);
+            match recv_res {
+                Ok(WorkerCallOutcome::Ok(val)) => return Ok(val),
+                Ok(WorkerCallOutcome::Err(err)) => return Err(err),
+                Ok(WorkerCallOutcome::WorkerIdleExited) => {
+                    let mut slot = self.worker.lock();
+                    if slot
+                        .as_ref()
+                        .is_some_and(|w| Arc::ptr_eq(&w.stdin, &stdin_ref))
+                    {
+                        *slot = None;
+                    }
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(unavailable("Web preview worker exited while idle"));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let was_idle = {
+                        let mut slot = self.worker.lock();
+                        let idle = slot.as_ref().is_some_and(|w| {
+                            Arc::ptr_eq(&w.stdin, &stdin_ref)
+                                && w.idle_exited.load(Ordering::SeqCst)
+                        });
+                        if slot
+                            .as_ref()
+                            .is_some_and(|w| Arc::ptr_eq(&w.stdin, &stdin_ref))
+                        {
+                            *slot = None;
+                        }
+                        idle
+                    };
+                    if was_idle && attempt == 0 {
+                        continue;
+                    }
+                    return Err(unavailable("Web preview worker exited before replying"));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(PortError::new(
+                        PortErrorKind::Timeout,
+                        format!("Web preview request '{method}' timed out"),
+                    ));
+                }
+            }
+        }
+        Err(unavailable("Web preview worker unavailable"))
+    }
+
+    pub(super) fn close_session_if_running(
+        &self,
+        rt: &DaemonRuntime,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        reason: &str,
+    ) {
+        let is_running = self
+            .worker
+            .lock()
+            .as_ref()
+            .is_some_and(|w| !w.reader.is_finished() && !w.idle_exited.load(Ordering::SeqCst));
+        if !is_running {
+            return;
+        }
+        let owner = rt
+            .data_plane_slot
+            .read()
+            .clone()
+            .or_else(|| rt.data_plane.clone())
+            .and_then(|dp| dp.read_session_meta_entry(ws, &sid.0).ok().flatten())
+            .and_then(|m| m.owner_user_id)
+            .unwrap_or_default();
+        let frame = json!({
+            "owner": owner,
+            "runtimeBaseUrl": Value::Null,
+            "method": "session/preview-cleanup",
+            "params": {
+                "machineId": rt.deps.machine_id.0,
+                "workspaceId": ws.0,
+                "sessionId": sid.0,
+                "reason": reason,
+            }
+        });
+        self.call(rt, "session/preview-cleanup", frame)
+            .log_debug_if_err("preview session cleanup failed");
     }
 }
 
 impl DaemonRuntime {
+    fn collect_session_owned_root_pids(&self, ws: &WorkspaceId, sid: &SessionId) -> Vec<u32> {
+        let mut pids = self.deps.pty.list_session_terminal_pids(sid);
+        if let Some(runner) = &self.loro_runner
+            && let Some(port) = runner.live_warm_acp_port(ws, &sid.0)
+            && let Some(pid) = port.process_id()
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        if let Some(handle) = self.session_handle(ws, sid)
+            && let Ok(Some(pid)) = crate::invocation_context::block_on_runtime(self, async move {
+                handle.inspect_live_agent_pid().await
+            })
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+        pids
+    }
+
     pub(crate) fn request_preview(
         &self,
         caller: &VerifiedPrincipal,
@@ -184,14 +729,35 @@ impl DaemonRuntime {
         method: &str,
         mut params: Value,
     ) -> PortResult<Value> {
+        let denied = || PortError::new(PortErrorKind::Forbidden, "preview session access denied");
+        let ordinary = matches!(
+            crate::invocation_context::effective_workspace_security_mode(self, ws),
+            lody_ports::WorkspaceSecurityMode::Plaintext
+        );
+        if method == "machine/preview-control" {
+            if matches!(
+                caller,
+                VerifiedPrincipal::AgentSession { .. } | VerifiedPrincipal::EncryptedMember { .. }
+            ) || (caller.is_remote() && !ordinary)
+            {
+                return Err(denied());
+            }
+            let frame = json!({
+                "method": "machine/preview-control",
+                "machineId": self.deps.machine_id.0,
+                "params": params,
+            });
+            return self.preview_worker.call(self, method, frame);
+        }
+
         let sid = SessionId(
             params["sessionId"]
                 .as_str()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing sessionId"))?
                 .to_owned(),
         );
-        let denied = || PortError::new(PortErrorKind::Forbidden, "preview session access denied");
         let machine = &self.deps.machine_id;
         if let VerifiedPrincipal::AgentSession {
             session_id,
@@ -211,37 +777,96 @@ impl DaemonRuntime {
             .read()
             .clone()
             .or_else(|| self.data_plane.clone())
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| unavailable("Web preview data plane unavailable"))?;
         let Some(meta) = dp.read_session_meta_entry(ws, &sid.0)? else {
-            return Ok(
-                json!({"type":format!("{method}_response"),"sessionId":sid.0,"success":false,"error":"session_not_found"}),
-            );
+            return Ok(json!({
+                "type": format!("{method}_response"),
+                "sessionId": sid.0,
+                "success": false,
+                "error": "session_not_found",
+                "message": format!("Session not found: {}", sid.0),
+            }));
         };
-        let owner = meta.owner_user_id.as_deref().ok_or_else(denied)?;
-        let ordinary = matches!(
-            crate::invocation_context::effective_workspace_security_mode(self, ws),
-            lody_ports::WorkspaceSecurityMode::Plaintext
-        );
-        if meta.machine_id != machine.0
-            || meta.is_archived
-            || meta.is_deleted
-            || (caller.is_remote() && !ordinary)
-            || params["requestedByUserId"]
-                .as_str()
-                .is_some_and(|u| u != owner)
-            || caller.effective_user_id().is_some_and(|u| u.0 != owner)
-        {
+        if caller.is_remote() && !ordinary {
             return Err(denied());
         }
-        if params["stopProcess"] == true {
-            return Ok(
-                json!({"type":"session/preview-revoke_response","sessionId":sid.0,"success":false,"error":"stop_process_unsupported"}),
-            );
+        if meta.is_deleted {
+            return Ok(json!({
+                "type": format!("{method}_response"),
+                "sessionId": sid.0,
+                "success": false,
+                "error": "session_not_found",
+                "message": format!("Session not found: {}", sid.0),
+            }));
         }
+        if meta.machine_id != machine.0 {
+            return Ok(json!({
+                "type": format!("{method}_response"),
+                "sessionId": sid.0,
+                "success": false,
+                "error": "session_mismatch",
+                "message": "Preview request does not match this CLI machine or workspace.",
+            }));
+        }
+        if meta.is_archived {
+            return Ok(json!({
+                "type": format!("{method}_response"),
+                "sessionId": sid.0,
+                "success": false,
+                "error": "session_archived",
+                "message": "Archived sessions cannot manage remote previews.",
+            }));
+        }
+        let owner = meta.owner_user_id.as_deref().ok_or_else(denied)?;
+        match caller {
+            VerifiedPrincipal::LocalHost { .. } => {
+                if params["requestedByUserId"]
+                    .as_str()
+                    .is_some_and(|u| u != owner)
+                    || caller.effective_user_id().is_some_and(|u| u.0 != owner)
+                {
+                    return Err(denied());
+                }
+                if params
+                    .get("requestedByUserId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    params["requestedByUserId"] = json!(owner);
+                }
+            }
+            VerifiedPrincipal::ConnectedMember { user_id, .. } => {
+                let req_uid = params["requestedByUserId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing requestedByUserId")
+                    })?;
+                if req_uid != user_id.0 {
+                    return Err(denied());
+                }
+                if method == "session/preview-revoke"
+                    && params["stopProcess"] == true
+                    && !params.get("proof").is_some_and(Value::is_object)
+                {
+                    return Ok(json!({
+                        "type": "session/preview-revoke_response",
+                        "sessionId": sid.0,
+                        "success": false,
+                        "error": "grant_denied",
+                        "message": "Stopping the preview process requires preview control authorization.",
+                    }));
+                }
+            }
+            VerifiedPrincipal::AgentSession { .. } => {}
+            VerifiedPrincipal::EncryptedMember { .. } => return Err(denied()),
+        }
+
         let active = if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
             crate::invocation_context::resolve_active_invocation_context(self, caller, ws, &sid)?
                 .map(|c| c.requester_user_id)
-                .filter(|u| u == owner)
         } else {
             None
         };
@@ -254,16 +879,811 @@ impl DaemonRuntime {
             }
             _ => None,
         };
+        let owned_root_pids = if method == "session/preview-revoke" && params["stopProcess"] == true
+        {
+            self.collect_session_owned_root_pids(ws, &sid)
+        } else {
+            Vec::new()
+        };
         params["workspaceId"] = json!(ws.0);
         params["machineId"] = json!(machine.0);
-        params["requestedByUserId"] = json!(owner);
         let preview = dp.session_preview(ws, &sid.0, None)?;
         self.preview_worker.call(
             self,
+            method,
             json!({
-               "owner":owner, "activeUser":active, "runtimeBaseUrl":base,
-               "method":method, "params":params, "preview":preview
+                "owner": owner,
+                "activeUser": active,
+                "runtimeBaseUrl": base,
+                "localProjectId": meta.local_project_id,
+                "isArchived": meta.is_archived,
+                "deleted": meta.is_deleted,
+                "requireProofForStopProcess": matches!(caller, VerifiedPrincipal::ConnectedMember { .. }),
+                "ownedRootPids": owned_root_pids,
+                "method": method,
+                "params": params,
+                "preview": preview,
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DaemonDependencies;
+    use lody_engine::{
+        EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
+    };
+    use lody_ports::{
+        AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmissionVerdict,
+        AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
+        BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlanePushSink,
+        DataPlaneRoom, DataPlaneSyncPort, InboxStorePort, InstalledArtifact, MachineAccessCheck,
+        MachineAccessDecision, MachineId, ManagedArtifactSource, PortError, PortResult, ProfileId,
+        PtyPort, SequentialIdGenerator, SessionId, StaticMachineIdentity, StorageLeaseMode,
+        StreamsSyncToken, SubmissionStage, TerminalOpenSpec, TurnId, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailableScheduleLedger, UserId, VerifiedPrincipal, VirtualClock,
+        WellKnownDiscoveryDocument, WorkspaceId,
+    };
+    use lody_worktree::{GitWorktreeManager, LocalTurnDiffStore};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    struct DisabledAgentAndInbox {
+        source: ManagedArtifactSource,
+    }
+
+    impl InboxStorePort for DisabledAgentAndInbox {
+        fn store_name(&self) -> &'static str {
+            "disabled"
+        }
+        fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+            Err(PortError::capability_unavailable("inbox"))
+        }
+        fn claim_next_runnable(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<AdmittedTurnInput>> {
+            Ok(None)
+        }
+        fn update_submission_stage(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &TurnId,
+            _: SubmissionStage,
+        ) -> PortResult<()> {
+            Err(PortError::capability_unavailable("inbox"))
+        }
+        fn set_inbox_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
+            Err(PortError::capability_unavailable("inbox"))
+        }
+    }
+
+    impl ArtifactRegistryPort for DisabledAgentAndInbox {
+        fn source(&self) -> &ManagedArtifactSource {
+            &self.source
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::capability_unavailable("artifacts"))
+        }
+    }
+
+    impl AcpLauncherPort for DisabledAgentAndInbox {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Err(PortError::capability_unavailable("acp"))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPushSink {
+        rooms: Mutex<Vec<(String, DataPlaneRoom)>>,
+    }
+
+    impl DataPlanePushSink for RecordingPushSink {
+        fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
+            self.rooms.lock().push((workspace_id.to_owned(), room));
+        }
+
+        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
+    }
+
+    struct MockPreviewControlPlane {
+        accept_proof: AtomicBool,
+        access_checks: Mutex<Vec<MachineAccessCheck>>,
+        verify_calls: Mutex<Vec<Value>>,
+    }
+
+    impl ControlPlanePort for MockPreviewControlPlane {
+        fn verify_machine_access(
+            &self,
+            check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            self.access_checks.lock().push(check.clone());
+            if check.requester_user_id.0 == "teammate-ok" {
+                Ok(MachineAccessDecision::Allowed)
+            } else {
+                Ok(MachineAccessDecision::Denied {
+                    reason: "project_not_shared".to_string(),
+                })
+            }
+        }
+
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("streams"))
+        }
+
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+
+        fn verify_session_preview_control(&self, input: &Value) -> PortResult<Value> {
+            self.verify_calls.lock().push(input.clone());
+            if !self.accept_proof.load(AtomicOrdering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Control proof rejected by mock cloud",
+                ));
+            }
+            let requester = input
+                .pointer("/intent/requesterUserId")
+                .and_then(Value::as_str)
+                .unwrap_or("alice");
+            Ok(json!({
+                "requesterUserId": requester,
+                "expiresAt": 1_900_000_000_000u64,
+            }))
+        }
+
+        fn has_authenticated_session(&self) -> Option<bool> {
+            Some(true)
+        }
+
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId("alice".to_string())))
+        }
+    }
+
+    struct MockPreviewBackend {
+        profile: BackendProfile,
+        control: MockPreviewControlPlane,
+    }
+
+    impl BackendPort for MockPreviewBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.control
+        }
+    }
+
+    fn resolve_node_binary() -> PathBuf {
+        let out = std::process::Command::new("which")
+            .arg("node")
+            .output()
+            .expect("which node");
+        assert!(
+            out.status.success(),
+            "node binary must be in PATH for web_preview tests"
+        );
+        PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+    }
+
+    fn write_test_worker_script(dir: &Path, log_path: &Path, idle_once_flag: &Path) -> PathBuf {
+        let script_path = dir.join("mock-preview-worker.mjs");
+        let log_json = serde_json::to_string(&log_path.to_string_lossy().into_owned()).unwrap();
+        let idle_flag_json =
+            serde_json::to_string(&idle_once_flag.to_string_lossy().into_owned()).unwrap();
+        let script = format!(
+            r#"import {{ appendFileSync, existsSync, writeFileSync }} from 'node:fs';
+import {{ randomUUID }} from 'node:crypto';
+import {{ createInterface }} from 'node:readline';
+
+const logPath = {log_json};
+const idleOnceFlag = {idle_flag_json};
+const pending = new Map();
+const rl = createInterface({{ input: process.stdin }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+const callHost = (method, params) => new Promise((resolve, reject) => {{
+  const id = randomUUID();
+  pending.set(id, {{ resolve, reject }});
+  send({{ type: 'host-rpc', id, method, params }});
+}});
+
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.type === 'host-rpc-response') {{
+    const p = pending.get(msg.id);
+    if (!p) return;
+    pending.delete(msg.id);
+    if (msg.error) p.reject(new Error(msg.error));
+    else p.resolve(msg.result);
+    return;
+  }}
+  void (async () => {{
+    appendFileSync(logPath, JSON.stringify({{
+      method: msg.method,
+      owner: msg.owner,
+      localProjectId: msg.localProjectId ?? null,
+      requireProofForStopProcess: msg.requireProofForStopProcess ?? false,
+      ownedRootPids: msg.ownedRootPids ?? [],
+      runtimeBaseUrl: msg.runtimeBaseUrl ?? null,
+      params: msg.params,
+    }}) + '\n');
+    const {{ method, params }} = msg;
+    if (method === 'machine/preview-control') {{
+      send({{ id: msg.id, result: {{ type: 'machine/preview-control_response', machineId: msg.machineId, success: true, runtimeNonce: 'nonce-test-1' }} }});
+      return;
+    }}
+    if (method === 'session/preview-create') {{
+      if (params.requestedByUserId && params.requestedByUserId !== msg.owner) {{
+        const access = await callHost('verify-session-access', {{
+          workspaceId: params.workspaceId,
+          sessionId: params.sessionId,
+          requesterUserId: params.requestedByUserId,
+          localProjectId: msg.localProjectId,
+        }});
+        if (!access.allowed) {{
+          send({{ id: msg.id, result: {{ type: 'session/preview-create_response', sessionId: params.sessionId, success: false, error: 'grant_denied', message: access.message ?? 'denied' }} }});
+          return;
+        }}
+      }}
+      const activePreview = {{
+        connection: {{
+          status: 'active',
+          endpointId: 'ep-test-1',
+          publicUrl: 'https://sim-preview.example.test/?session=' + params.sessionId,
+          target: params.target,
+          updatedAt: 1797292801000,
+        }},
+      }};
+      await callHost('upsert-preview-state', {{
+        workspaceId: params.workspaceId,
+        sessionId: params.sessionId,
+        preview: activePreview,
+        summary: {{ previewConnection: {{ status: 'active', updatedAt: 1797292801000 }} }},
+      }});
+      send({{ id: msg.id, result: {{ type: 'session/preview-create_response', sessionId: params.sessionId, success: true, connection: activePreview.connection }} }});
+      return;
+    }}
+    if (method === 'session/preview-status') {{
+      if (params.mode === 'crash') {{
+        process.stderr.write('simulated worker stderr crash line\n');
+        process.exit(42);
+      }}
+      if (params.mode === 'idle-exit' && !existsSync(idleOnceFlag)) {{
+        writeFileSync(idleOnceFlag, 'done');
+        send({{ type: 'worker-idle-exit' }});
+        process.exit(0);
+      }}
+      if (params.proof) {{
+        try {{
+          await callHost('verify-control', {{
+            intent: {{
+              workspaceId: params.workspaceId,
+              machineId: params.machineId,
+              sessionId: params.sessionId,
+              requesterUserId: params.requestedByUserId,
+              operation: {{ action: 'status' }},
+            }},
+            requestToken: params.proof.requestToken,
+            localProjectId: msg.localProjectId,
+          }});
+        }} catch (err) {{
+          send({{ id: msg.id, result: {{ type: 'session/preview-status_response', sessionId: params.sessionId, success: false, error: 'grant_denied', message: err.message }} }});
+          return;
+        }}
+      }}
+      send({{ id: msg.id, result: {{ type: 'session/preview-status_response', sessionId: params.sessionId, success: true, connection: msg.preview?.connection ?? null }} }});
+      return;
+    }}
+    if (method === 'session/preview-revoke') {{
+      if (params.proof) {{
+        try {{
+          await callHost('verify-control', {{
+            intent: {{
+              workspaceId: params.workspaceId,
+              machineId: params.machineId,
+              sessionId: params.sessionId,
+              requesterUserId: params.requestedByUserId,
+              operation: {{ action: 'revoke', stopProcess: params.stopProcess === true }},
+            }},
+            requestToken: params.proof.requestToken,
+            localProjectId: msg.localProjectId,
+          }});
+        }} catch (err) {{
+          send({{ id: msg.id, result: {{ type: 'session/preview-revoke_response', sessionId: params.sessionId, success: false, error: 'grant_denied', message: err.message }} }});
+          return;
+        }}
+      }}
+      const closed = {{
+        connection: {{
+          status: 'closed',
+          closedReason: 'revoked',
+          updatedAt: 1797292802000,
+        }},
+      }};
+      await callHost('upsert-preview-state', {{
+        workspaceId: params.workspaceId,
+        sessionId: params.sessionId,
+        preview: closed,
+        summary: {{ previewConnection: {{ status: 'closed', updatedAt: 1797292802000 }} }},
+      }});
+      send({{ id: msg.id, result: {{ type: 'session/preview-revoke_response', sessionId: params.sessionId, success: true, connection: closed.connection }} }});
+      return;
+    }}
+    if (method === 'session/preview-cleanup') {{
+      await callHost('upsert-preview-state', {{
+        workspaceId: params.workspaceId,
+        sessionId: params.sessionId,
+        preview: {{ connection: {{ status: 'closed', closedReason: params.reason ?? 'session_ended', updatedAt: 1797292803000 }} }},
+        summary: {{ previewConnection: {{ status: 'closed', updatedAt: 1797292803000 }} }},
+      }});
+      send({{ id: msg.id, result: {{ type: 'session/preview-cleanup_response', sessionId: params.sessionId, success: true }} }});
+      return;
+    }}
+    send({{ id: msg.id, error: {{ kind: 'invalid_input', message: 'Unhandled test method: ' + method }} }});
+  }})().catch((err) => {{
+    send({{ id: msg.id, error: {{ kind: 'internal', message: err.message }} }});
+  }});
+}});
+"#
+        );
+        std::fs::write(&script_path, script).unwrap();
+        script_path
+    }
+
+    fn seed_session(
+        hub: &Arc<LoroEngineHub>,
+        ws: &WorkspaceId,
+        sid: &str,
+        machine: &MachineId,
+        owner: &str,
+        local_project_id: Option<&str>,
+    ) {
+        let meta_entry = format!("session-{sid}");
+        hub.flock_put_batch(
+            ws,
+            &DataPlaneRoom::Meta,
+            &[(&["e", &meta_entry], &json!(true))],
+        )
+        .unwrap();
+        let mut fields = BTreeMap::from([
+            ("userId".to_string(), json!(owner)),
+            ("machineId".to_string(), json!(machine.0)),
+        ]);
+        if let Some(pid) = local_project_id {
+            fields.insert(
+                "project".to_string(),
+                json!({ "kind": "local", "localProjectId": pid }),
+            );
+        }
+        hub.update_loro_session_meta_fields(ws, sid, &fields)
+            .unwrap();
+    }
+
+    fn build_runtime(
+        dir: &Path,
+        backend: Arc<MockPreviewBackend>,
+        pty: Arc<crate::pty::PortablePtyManager>,
+        push_sink: Arc<RecordingPushSink>,
+    ) -> (DaemonRuntime, Arc<LoroEngineHub>, WorkspaceId, MachineId) {
+        let machine = MachineId("m-preview-test".to_string());
+        let ws = WorkspaceId("ws-preview-test".to_string());
+        let hub = LoroEngineHub::in_memory(machine.clone());
+        let clock = Arc::new(VirtualClock::new(1_797_292_800_000));
+        let runtime = DaemonRuntime::new(DaemonDependencies {
+            machine_id: machine.clone(),
+            identity: Arc::new(StaticMachineIdentity(machine.clone())),
+            default_cwd: dir.to_path_buf(),
+            shell_command: ("/bin/sh".into(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
+            inbox: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::PublicDefault {
+                    base_url: "https://runtime.example.test".to_string(),
+                },
+            }),
+            projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws.clone())),
+            schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(LocalTurnDiffStore::new(dir)),
+            artifacts: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::PublicDefault {
+                    base_url: "https://runtime.example.test".to_string(),
+                },
+            }),
+            acp: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::PublicDefault {
+                    base_url: "https://runtime.example.test".to_string(),
+                },
+            }),
+            pty,
+            worktree: Arc::new(GitWorktreeManager::new(dir)),
+            backend: Some(backend),
+            clock,
+            ids: Arc::new(SequentialIdGenerator::default()),
+        })
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+        .with_data_dir(dir.join("lody-data"));
+        runtime.attach_data_plane_push_sink(push_sink);
+        (runtime, hub, ws, machine)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_handles_auth_writeback_owned_pids_crash_recovery_idle_retry_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("worker-calls.jsonl");
+        let idle_flag = dir.path().join("idle-once.flag");
+        let script = write_test_worker_script(dir.path(), &log_path, &idle_flag);
+        let backend = Arc::new(MockPreviewBackend {
+            profile: BackendProfile {
+                profile_id: ProfileId("cloud-preview".to_string()),
+                server_origin: "https://lody.example.test".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-preview".to_string(),
+                    control_api_url: "https://lody.example.test/api".to_string(),
+                    auth_issuer_url: "https://auth.example.test".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            control: MockPreviewControlPlane {
+                accept_proof: AtomicBool::new(false),
+                access_checks: Mutex::new(Vec::new()),
+                verify_calls: Mutex::new(Vec::new()),
+            },
+        });
+        let pty = Arc::new(crate::pty::PortablePtyManager::new());
+        let push_sink = Arc::new(RecordingPushSink::default());
+        let (runtime, hub, ws, machine) = build_runtime(
+            dir.path(),
+            Arc::clone(&backend),
+            Arc::clone(&pty),
+            Arc::clone(&push_sink),
+        );
+        runtime
+            .preview_worker
+            .set_worker_override(resolve_node_binary(), script);
+
+        let sid = SessionId("sess-wp-1".to_string());
+        seed_session(&hub, &ws, &sid.0, &machine, "alice", Some("proj-shared-1"));
+
+        // 1. `machine/preview-control` returns shared nonce and rejects AgentSession callers.
+        let machine_ctrl = runtime
+            .request_preview(
+                &VerifiedPrincipal::ConnectedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    user_id: UserId("teammate-ok".to_string()),
+                },
+                &ws,
+                "machine/preview-control",
+                json!({ "machineId": machine.0 }),
+            )
+            .unwrap();
+        assert_eq!(machine_ctrl["runtimeNonce"], "nonce-test-1");
+        let agent_denied = runtime
+            .request_preview(
+                &VerifiedPrincipal::AgentSession {
+                    session_id: sid.clone(),
+                    workspace_id: ws.clone(),
+                    machine_id: machine.clone(),
+                    account_id: None,
+                },
+                &ws,
+                "session/preview-create",
+                json!({ "sessionId": sid.0 }),
+            )
+            .unwrap_err();
+        assert_eq!(agent_denied.kind, PortErrorKind::Forbidden);
+        let encrypted_denied = runtime
+            .request_preview(
+                &VerifiedPrincipal::EncryptedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    account_id: UserId("teammate-ok".to_string()),
+                    execution_user_id: UserId("teammate-ok".to_string()),
+                    device_pubkey_hex: "00".repeat(32),
+                },
+                &ws,
+                "machine/preview-control",
+                json!({ "machineId": machine.0 }),
+            )
+            .unwrap_err();
+        assert_eq!(encrypted_denied.kind, PortErrorKind::Forbidden);
+
+        // 2. Denied teammate fails `verify-session-access`; allowed teammate succeeds and persists Loro + Meta.
+        let target = json!({ "protocol": "http", "host": "127.0.0.1", "port": 3100 });
+        let denied_create = runtime
+            .request_preview(
+                &VerifiedPrincipal::ConnectedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    user_id: UserId("teammate-denied".to_string()),
+                },
+                &ws,
+                "session/preview-create",
+                json!({
+                    "sessionId": sid.0,
+                    "requestedByUserId": "teammate-denied",
+                    "target": target,
+                }),
+            )
+            .unwrap();
+        assert_eq!(denied_create["error"], "grant_denied");
+
+        let ok_create = runtime
+            .request_preview(
+                &VerifiedPrincipal::ConnectedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    user_id: UserId("teammate-ok".to_string()),
+                },
+                &ws,
+                "session/preview-create",
+                json!({
+                    "sessionId": sid.0,
+                    "requestedByUserId": "teammate-ok",
+                    "target": target,
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok_create["success"], true);
+        assert_eq!(ok_create["connection"]["status"], "active");
+
+        // Confirm `verify-session-access` received `localProjectId` and Loro doc + push sink updated.
+        assert!(
+            backend.control.access_checks.lock().iter().all(|c| c
+                .local_project_id
+                .as_ref()
+                .map(|p| p.0.as_str())
+                == Some("proj-shared-1"))
+        );
+        let stored_preview = hub.session_preview(&ws, &sid.0, None).unwrap();
+        assert_eq!(stored_preview["connection"]["status"], "active");
+        assert!(
+            push_sink
+                .rooms
+                .lock()
+                .iter()
+                .any(|(w, r)| w == &ws.0 && *r == DataPlaneRoom::Meta)
+        );
+
+        // 3. `ConnectedMember` stopProcess requires proof, validates proof via backend, and forwards `ownedRootPids` from session PTY.
+        let term = pty
+            .open_terminal(TerminalOpenSpec {
+                session_id: sid.clone(),
+                cwd: dir.path().to_path_buf(),
+                shell_program: "/bin/sh".to_string(),
+                shell_args: vec!["-c".to_string(), "sleep 30".to_string()],
+                env: BTreeMap::new(),
+                cols: 80,
+                rows: 24,
+            })
+            .unwrap();
+        let expected_pty_pids = pty.list_session_terminal_pids(&sid);
+        assert!(!expected_pty_pids.is_empty());
+
+        let stop_no_proof = runtime
+            .request_preview(
+                &VerifiedPrincipal::ConnectedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    user_id: UserId("teammate-ok".to_string()),
+                },
+                &ws,
+                "session/preview-revoke",
+                json!({
+                    "sessionId": sid.0,
+                    "requestedByUserId": "teammate-ok",
+                    "stopProcess": true,
+                }),
+            )
+            .unwrap();
+        assert_eq!(stop_no_proof["error"], "grant_denied");
+
+        let stop_bad_proof = runtime
+            .request_preview(
+                &VerifiedPrincipal::ConnectedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    user_id: UserId("teammate-ok".to_string()),
+                },
+                &ws,
+                "session/preview-revoke",
+                json!({
+                    "sessionId": sid.0,
+                    "requestedByUserId": "teammate-ok",
+                    "stopProcess": true,
+                    "proof": {
+                        "runtimeNonce": "nonce-test-1",
+                        "requestId": "req-bad",
+                        "requestToken": "bad-tok",
+                    },
+                }),
+            )
+            .unwrap();
+        assert_eq!(stop_bad_proof["error"], "grant_denied");
+        assert_eq!(backend.control.verify_calls.lock().len(), 1);
+
+        // Crash test setup: re-create active preview, then crash the worker mid-call.
+        backend
+            .control
+            .accept_proof
+            .store(true, AtomicOrdering::SeqCst);
+        let crash_err = runtime
+            .request_preview(
+                &VerifiedPrincipal::LocalHost {
+                    caller_pid: None,
+                    account_id: Some(UserId("alice".to_string())),
+                },
+                &ws,
+                "session/preview-status",
+                json!({
+                    "sessionId": sid.0,
+                    "mode": "crash",
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            crash_err
+                .message
+                .contains("simulated worker stderr crash line"),
+            "expected stderr tail in diagnostic error, got: {}",
+            crash_err.message
+        );
+
+        // Wait briefly for reader teardown to persist `runtime_lost` state.
+        let mut recovered_lost = false;
+        for _ in 0..40 {
+            let p = hub.session_preview(&ws, &sid.0, None).unwrap();
+            if p["connection"]["closedReason"] == "runtime_lost" {
+                recovered_lost = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            recovered_lost,
+            "worker crash should mark active session runtime_lost"
+        );
+
+        // Auto-relaunch works on the next call after crash!
+        let relaunched = runtime
+            .request_preview(
+                &VerifiedPrincipal::LocalHost {
+                    caller_pid: None,
+                    account_id: Some(UserId("alice".to_string())),
+                },
+                &ws,
+                "session/preview-create",
+                json!({
+                    "sessionId": sid.0,
+                    "requestedByUserId": "alice",
+                    "target": target,
+                }),
+            )
+            .unwrap();
+        assert_eq!(relaunched["success"], true);
+
+        // Clean `worker-idle-exit` auto-retries on the subsequent request.
+        let after_idle = runtime
+            .request_preview(
+                &VerifiedPrincipal::LocalHost {
+                    caller_pid: None,
+                    account_id: Some(UserId("alice".to_string())),
+                },
+                &ws,
+                "session/preview-status",
+                json!({
+                    "sessionId": sid.0,
+                    "mode": "idle-exit",
+                }),
+            )
+            .unwrap();
+        assert_eq!(after_idle["success"], true);
+
+        // Valid `stopProcess` proof sends `ownedRootPids` containing the session PTY PID.
+        let stop_valid = runtime
+            .request_preview(
+                &VerifiedPrincipal::ConnectedMember {
+                    profile_id: ProfileId("cloud-preview".to_string()),
+                    user_id: UserId("teammate-ok".to_string()),
+                },
+                &ws,
+                "session/preview-revoke",
+                json!({
+                    "sessionId": sid.0,
+                    "requestedByUserId": "teammate-ok",
+                    "stopProcess": true,
+                    "proof": {
+                        "runtimeNonce": "nonce-test-1",
+                        "requestId": "req-good",
+                        "requestToken": "good-tok",
+                    },
+                }),
+            )
+            .unwrap();
+        assert_eq!(stop_valid["success"], true);
+        let calls_raw = std::fs::read_to_string(&log_path).unwrap();
+        let last_revoke: Value = calls_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .rfind(|v| {
+                v["method"] == "session/preview-revoke" && v["params"]["stopProcess"] == true
+            })
+            .expect("logged revoke frame");
+        let sent_pids: Vec<u32> = last_revoke["ownedRootPids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_u64().map(|n| n as u32))
+            .collect();
+        for pid in &expected_pty_pids {
+            assert!(
+                sent_pids.contains(pid),
+                "missing PTY root pid {pid} in {sent_pids:?}"
+            );
+        }
+
+        // Re-activate then archive session -> sends `session/preview-cleanup` and closes state.
+        drop(
+            runtime
+                .request_preview(
+                    &VerifiedPrincipal::LocalHost {
+                        caller_pid: None,
+                        account_id: Some(UserId("alice".to_string())),
+                    },
+                    &ws,
+                    "session/preview-create",
+                    json!({
+                        "sessionId": sid.0,
+                        "requestedByUserId": "alice",
+                        "target": target,
+                    }),
+                )
+                .unwrap(),
+        );
+        runtime.archive_single_session(&ws, &sid).await.unwrap();
+        let after_archive = hub.session_preview(&ws, &sid.0, None).unwrap();
+        assert_eq!(after_archive["connection"]["status"], "closed");
+        assert_eq!(after_archive["connection"]["closedReason"], "session_ended");
+
+        drop(pty.close_terminal(&term.terminal_id));
+        runtime.preview_worker.shutdown();
     }
 }

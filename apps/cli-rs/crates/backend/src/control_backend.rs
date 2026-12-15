@@ -376,6 +376,42 @@ impl ConvexControlBackend {
             )
         })
     }
+
+    pub async fn verify_session_preview_control(&self, input: &Value) -> PortResult<Value> {
+        let auth_base = self.convex.config().auth_base_url.trim();
+        if auth_base.is_empty() {
+            return Err(PortError::capability_unavailable("remotePreview"));
+        }
+        let parsed: Value = self
+            .post_service_json(
+                auth_base,
+                "/api/session-preview/verify",
+                input,
+                "Preview authorization",
+            )
+            .await?;
+        let obj = parsed.as_object().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "Preview authorization decode error: expected JSON object",
+            )
+        })?;
+        let valid_keys = obj
+            .keys()
+            .all(|k| k == "requesterUserId" || k == "expiresAt");
+        let valid_user = obj
+            .get("requesterUserId")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.len() <= 200);
+        let valid_exp = obj.get("expiresAt").and_then(Value::as_u64).is_some();
+        if !valid_keys || !valid_user || !valid_exp {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "Preview authorization response schema invalid",
+            ));
+        }
+        Ok(parsed)
+    }
 }
 
 #[async_trait]
@@ -1055,6 +1091,7 @@ impl LodyControlBackend for ConvexControlBackend {
 pub struct ControlBackendPortAdapter {
     control: Arc<dyn LodyControlBackend>,
     github: Option<Arc<ConvexControlBackend>>,
+    convex_backend: Option<Arc<ConvexControlBackend>>,
     port_profile: BackendProfile,
     cloud_attachments: Option<Arc<dyn lody_ports::CloudAttachmentUploadPort>>,
 }
@@ -1067,6 +1104,7 @@ impl From<Arc<dyn LodyControlBackend>> for ControlBackendPortAdapter {
             port_profile,
             cloud_attachments: None,
             github: None,
+            convex_backend: None,
         }
     }
 }
@@ -1077,11 +1115,17 @@ impl<T: LodyControlBackend + 'static> From<Arc<T>> for ControlBackendPortAdapter
     fn from(control: Arc<T>) -> Self {
         let concrete: Arc<dyn std::any::Any + Send + Sync> = control.clone();
         let mut adapter = Self::from(control as Arc<dyn LodyControlBackend>);
-        if let Ok(github) = concrete.downcast::<ConvexControlBackend>()
-            && (github.profile.supports(PlatformCapability::ScmIntegration)
-                || github.profile.supports(PlatformCapability::CloudSync))
-        {
-            adapter.github = Some(github);
+        if let Ok(convex_backend) = concrete.downcast::<ConvexControlBackend>() {
+            if convex_backend
+                .profile
+                .supports(PlatformCapability::ScmIntegration)
+                || convex_backend
+                    .profile
+                    .supports(PlatformCapability::CloudSync)
+            {
+                adapter.github = Some(Arc::clone(&convex_backend));
+            }
+            adapter.convex_backend = Some(convex_backend);
         }
         adapter
     }
@@ -1207,6 +1251,13 @@ impl ControlPlanePort for ControlBackendPortAdapter {
             return Ok(None);
         }
         Self::run_sync(self.control.auth_and_access().current_user_id())
+    }
+
+    fn verify_session_preview_control(&self, input: &Value) -> PortResult<Value> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Err(PortError::capability_unavailable("remotePreview"));
+        };
+        Self::run_sync(convex_backend.verify_session_preview_control(input))
     }
 }
 
@@ -1504,6 +1555,40 @@ mod tests {
         Ok(Json(json!({ "userId": "preview_user_1" })))
     }
 
+    async fn mock_session_preview_verify(
+        State(st): State<Arc<MockConvexState>>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != format!("Bearer {}", st.expected_token) {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized CLI token" })),
+            ));
+        }
+        match body.get("requestToken").and_then(Value::as_str) {
+            Some("valid-proof") => {
+                let requester = body
+                    .pointer("/intent/requesterUserId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user_convex_1");
+                Ok(Json(json!({
+                    "requesterUserId": requester,
+                    "expiresAt": 1_800_000_120_000u64,
+                })))
+            }
+            Some("malformed-response") => Ok(Json(json!({ "requesterUserId": "user_convex_1" }))),
+            _ => Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "Preview proof rejected by control plane" })),
+            )),
+        }
+    }
+
     async fn mock_preview_ice(
         State(st): State<Arc<MockConvexState>>,
         headers: HeaderMap,
@@ -1538,6 +1623,10 @@ mod tests {
             .route("/api/loro-streams/token", post(mock_streams_token))
             .route("/v1/blobs/negotiate-upload", post(mock_negotiate_blob))
             .route("/v1/preview/verify-control", post(mock_preview_verify))
+            .route(
+                "/api/session-preview/verify",
+                post(mock_session_preview_verify),
+            )
             .route("/v1/preview/ice-servers", post(mock_preview_ice))
             .with_state(state);
 
@@ -1861,6 +1950,76 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verify_session_preview_control_calls_auth_endpoint_and_validates_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let state = Arc::new(MockConvexState {
+            origin: origin.clone(),
+            expected_token: "cli_tok_valid".to_string(),
+        });
+        let app = Router::new()
+            .route("/.well-known/lody-configuration", get(mock_well_known))
+            .route(
+                "/api/session-preview/verify",
+                post(mock_session_preview_verify),
+            )
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+            .await
+            .expect("discover profile");
+        let convex = Arc::new(
+            ConvexControlBackend::from_profile(profile, Some("cli_tok_valid".to_string()), clock)
+                .expect("construct backend"),
+        );
+
+        let valid = convex
+            .verify_session_preview_control(&json!({
+                "intent": {
+                    "workspaceId": "ws_1",
+                    "machineId": "m_1",
+                    "sessionId": "sess_1",
+                    "requesterUserId": "user_teammate",
+                    "operation": { "action": "revoke", "stopProcess": true },
+                    "runtimeNonce": "nonce-1",
+                    "requestId": "req-1"
+                },
+                "requestToken": "valid-proof",
+                "localProjectId": "proj_1"
+            }))
+            .await
+            .expect("valid verify response");
+        assert_eq!(valid["requesterUserId"], "user_teammate");
+        assert_eq!(valid["expiresAt"], 1_800_000_120_000u64);
+
+        let rejected = convex
+            .verify_session_preview_control(&json!({
+                "intent": { "requesterUserId": "user_teammate" },
+                "requestToken": "bad-proof"
+            }))
+            .await
+            .expect_err("403 rejected");
+        assert_eq!(rejected.kind, PortErrorKind::Forbidden);
+        assert!(rejected.message.contains("Preview proof rejected"));
+
+        let malformed = convex
+            .verify_session_preview_control(&json!({
+                "intent": { "requesterUserId": "user_teammate" },
+                "requestToken": "malformed-response"
+            }))
+            .await
+            .expect_err("malformed payload rejected");
+        assert_eq!(malformed.kind, PortErrorKind::Internal);
 
         server.abort();
     }

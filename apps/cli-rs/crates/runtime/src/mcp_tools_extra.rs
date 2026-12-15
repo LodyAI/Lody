@@ -109,6 +109,12 @@ impl DaemonRuntime {
         session_id: &SessionId,
     ) -> PortResult<()> {
         self.deps.pty.close_session_terminals(session_id);
+        self.preview_worker.close_session_if_running(
+            self,
+            workspace_id,
+            session_id,
+            "session_ended",
+        );
         self.record_archive_tombstone(workspace_id, session_id)
             .await;
         let removed = self

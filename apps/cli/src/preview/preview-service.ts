@@ -34,7 +34,8 @@ type Deps = {
     localProjectId?: string;
   }) => Promise<{ allowed: boolean; message?: string }>;
   now?: () => number;
-  stopTargetProcess?: (t: S.PreviewTarget) => Promise<unknown>;
+  runtimeNonce?: string;
+  stopTargetProcess?: (t: S.PreviewTarget, sessionId?: S.SessionId) => Promise<unknown>;
 };
 type Fail = { code: S.PreviewErrorCode; message: string; retryable: boolean };
 type AccessOpts = {
@@ -185,8 +186,9 @@ export class PreviewService {
   private readonly attempts: number[] = [];
   private readonly localProxy: LocalPreviewProxyManager;
   /** Remote-only admission nonce; restart invalidates retained RPCs. */
-  readonly controlAuthority = { runtimeNonce: randomUUID() } as const;
+  readonly controlAuthority: { readonly runtimeNonce: string };
   constructor(private readonly deps: Deps) {
+    this.controlAuthority = { runtimeNonce: deps.runtimeNonce ?? randomUUID() };
     this.localProxy = new LocalPreviewProxyManager({ logger: deps.logger, now: deps.now });
   }
   async reportCandidate(
@@ -510,7 +512,7 @@ export class PreviewService {
         else if (norm) {
           const stop = this.deps.stopTargetProcess;
           const p = stop
-            ? stop(norm)
+            ? stop(norm, sid)
             : stopPreviewTargetProcess(norm, { logger: this.deps.logger });
           await p.catch((e) => (stopErr = formatErrorMessage(e)));
         }

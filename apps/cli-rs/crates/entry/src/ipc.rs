@@ -2357,17 +2357,24 @@ async fn serve_local_daemon_inner(
                 let ctx = RemoteSyncContext {
                     preview_control: if service.has_web_preview() {
                         Some(Arc::new(move |ws, method, params| {
-                            if params["requestedByUserId"] != preview_owner
-                                || params["stopProcess"] == true
-                            {
-                                return Err(PortError::new(
-                                    PortErrorKind::Forbidden,
-                                    "preview owner mismatch or unsupported action",
-                                ));
-                            }
+                            let caller_user_id = if method == "machine/preview-control" {
+                                preview_owner.clone()
+                            } else {
+                                params["requestedByUserId"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .ok_or_else(|| {
+                                        PortError::new(
+                                            PortErrorKind::InvalidInput,
+                                            "missing requestedByUserId",
+                                        )
+                                    })?
+                                    .to_owned()
+                            };
                             let caller = VerifiedPrincipal::ConnectedMember {
                                 profile_id: lody_app::ProfileId("cloud".into()),
-                                user_id: UserId(preview_owner.clone()),
+                                user_id: UserId(caller_user_id),
                             };
                             preview_service
                                 .upgrade()

@@ -230,6 +230,17 @@ impl PtyPort for PortablePtyManager {
             .collect()
     }
 
+    fn list_session_terminal_pids(&self, session_id: &SessionId) -> Vec<u32> {
+        let guard = self.shared.lock();
+        let Some(ids) = guard.session_index.get(&session_id.0) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|tid| guard.records.get(tid).and_then(|rec| rec.pid))
+            .filter(|&pid| pid > 1)
+            .collect()
+    }
+
     fn open_terminal(&self, spec: TerminalOpenSpec) -> PortResult<TerminalOpenOutcome> {
         if !spec.cwd.is_dir() {
             return Err(PortError::new(

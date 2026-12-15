@@ -389,7 +389,8 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn has_web_preview(&self) -> bool {
-        lody_agent::node_runtime::EMBEDDED
+        self.preview_worker.has_worker_override()
+            || lody_agent::node_runtime::EMBEDDED
             || std::env::current_exe()
                 .is_ok_and(|p| p.with_file_name("lody-preview-worker.mjs").is_file())
     }

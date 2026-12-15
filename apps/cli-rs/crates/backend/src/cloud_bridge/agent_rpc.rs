@@ -25,6 +25,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     if !matches!(
         req["method"].as_str()?,
         METHOD
+            | "machine/preview-control"
             | "session/preview-create"
             | "session/preview-status"
             | "session/preview-revoke"
@@ -72,19 +73,56 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     Some(reply)
 }
 
+#[cfg(test)]
 pub(super) fn published_agent_capabilities_for_setup(
     has_setup_worker: bool,
 ) -> &'static [&'static str] {
-    if has_setup_worker {
-        &[
+    published_agent_capabilities_for(has_setup_worker, false)
+}
+
+pub(super) fn published_agent_capabilities_for(
+    has_setup_worker: bool,
+    has_preview_control: bool,
+) -> &'static [&'static str] {
+    match (has_setup_worker, has_preview_control) {
+        (true, true) => &[
             "machineAgentConfig",
             "machineDiskStatus",
             "rpcSecretV2",
             "providerSetup",
-        ]
-    } else {
-        &["machineAgentConfig", "machineDiskStatus", "rpcSecretV2"]
+            "previewControl",
+            "previewStopProcess",
+        ],
+        (true, false) => &[
+            "machineAgentConfig",
+            "machineDiskStatus",
+            "rpcSecretV2",
+            "providerSetup",
+        ],
+        (false, true) => &[
+            "machineAgentConfig",
+            "machineDiskStatus",
+            "rpcSecretV2",
+            "previewControl",
+            "previewStopProcess",
+        ],
+        (false, false) => &["machineAgentConfig", "machineDiskStatus", "rpcSecretV2"],
     }
+}
+
+fn preview_error_json(err: &lody_ports::PortError) -> Value {
+    let code = match err.kind {
+        lody_ports::PortErrorKind::Forbidden => "forbidden",
+        lody_ports::PortErrorKind::InvalidInput => "invalid_input",
+        lody_ports::PortErrorKind::NotFound => "not_found",
+        lody_ports::PortErrorKind::Timeout => "timeout",
+        lody_ports::PortErrorKind::CapabilityUnavailable => "method_unavailable",
+        _ => "request_failed",
+    };
+    json!({
+        "code": code,
+        "message": err.message,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,16 +135,10 @@ enum AgentPollOutcome {
 
 impl CloudCoordinator {
     pub(super) fn published_agent_capabilities(&self) -> &'static [&'static str] {
-        if self.ctx.preview_control.is_some() && self.ctx.provider_check.is_some() {
-            return &[
-                "machineAgentConfig",
-                "machineDiskStatus",
-                "rpcSecretV2",
-                "providerSetup",
-                "previewControl",
-            ];
-        }
-        published_agent_capabilities_for_setup(self.ctx.provider_check.is_some())
+        published_agent_capabilities_for(
+            self.ctx.provider_check.is_some(),
+            self.ctx.preview_control.is_some(),
+        )
     }
 
     pub(super) async fn setup_control(
@@ -515,7 +547,10 @@ impl CloudCoordinator {
                     }
                     result
                 }
-                "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
+                "machine/preview-control"
+                | "session/preview-create"
+                | "session/preview-status"
+                | "session/preview-revoke" => {
                     if let Some(handler) = self.ctx.preview_control.clone()
                         && let Ok(permit) = probes.clone().try_acquire_owned()
                     {
@@ -525,19 +560,43 @@ impl CloudCoordinator {
                         let args = req["params"].clone();
                         let target = reply.to_owned();
                         let workspace = WorkspaceId(ws.clone());
-                        link.spawn(async move{
-                       let _slot=permit;
-                       if scope.auth.is_revoked()||scope.cancel.is_cancelled(){return}
-                       match tokio::task::spawn_blocking(move||handler(&workspace,&method,args)).await {
-                         Ok(Ok(result))=>response["result"]=result,
-                         _=>response["error"]=json!({"code":"request_failed","message":"Preview request failed."}),
-                       }
-                       owner.send_provider_result(&scope,&target,&response).await;
-                    });
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            match tokio::task::spawn_blocking(move || {
+                                handler(&workspace, &method, args)
+                            })
+                            .await
+                            {
+                                Ok(Ok(result)) => response["result"] = result,
+                                Ok(Err(err)) => {
+                                    response["error"] = preview_error_json(&err);
+                                }
+                                Err(err) => {
+                                    response["error"] = json!({
+                                        "code": "request_failed",
+                                        "message": format!("Preview request failed: {err}"),
+                                    });
+                                }
+                            }
+                            owner.send_provider_result(&scope, &target, &response).await;
+                        });
                         continue;
                     }
-                    response["error"] =
-                        json!({"code":"request_failed","message":"Preview unavailable or busy."});
+                    response["error"] = json!({
+                        "code": if self.ctx.preview_control.is_none() {
+                            "method_unavailable"
+                        } else {
+                            "request_failed"
+                        },
+                        "message": if self.ctx.preview_control.is_none() {
+                            "Preview control is unavailable on this machine."
+                        } else {
+                            "Preview worker busy; retry."
+                        }
+                    });
                     None
                 }
                 "machine/status" => {
@@ -614,7 +673,12 @@ impl CloudCoordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::published_agent_capabilities_for_setup;
+    use super::{
+        preview_error_json, published_agent_capabilities_for,
+        published_agent_capabilities_for_setup, response_target,
+    };
+    use lody_ports::{PortError, PortErrorKind};
+    use serde_json::json;
 
     #[test]
     fn provider_setup_capability_tracks_setup_worker_presence() {
@@ -629,5 +693,68 @@ mod tests {
         assert!(without_setup.contains(&"machineDiskStatus"));
         assert!(without_setup.contains(&"rpcSecretV2"));
         assert!(!without_setup.contains(&"providerSetup"));
+    }
+
+    #[test]
+    fn preview_capabilities_and_response_target_accept_preview_methods() {
+        for has_setup in [false, true] {
+            let caps = published_agent_capabilities_for(has_setup, true);
+            assert!(caps.contains(&"previewControl"));
+            assert!(caps.contains(&"previewStopProcess"));
+        }
+
+        let now = 1_760_000_000_000u64;
+        for method in [
+            "machine/preview-control",
+            "session/preview-create",
+            "session/preview-status",
+            "session/preview-revoke",
+        ] {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "rpcVersion": "1",
+                "id": "req-1",
+                "method": method,
+                "machineId": "m_1",
+                "workspaceId": "ws_1",
+                "expiresAt": now + 60_000,
+                "replyTo": "ws_1:rpc:res:client-a",
+            });
+            assert_eq!(
+                response_target(&req, "ws_1", "m_1", now),
+                Some("ws_1:rpc:res:client-a"),
+                "method {method} should be accepted"
+            );
+        }
+
+        let disallowed_cleanup = json!({
+            "jsonrpc": "2.0",
+            "rpcVersion": "1",
+            "id": "req-2",
+            "method": "session/preview-cleanup",
+            "machineId": "m_1",
+            "workspaceId": "ws_1",
+            "expiresAt": now + 60_000,
+            "replyTo": "ws_1:rpc:res:client-a",
+        });
+        assert_eq!(
+            response_target(&disallowed_cleanup, "ws_1", "m_1", now),
+            None
+        );
+
+        assert_eq!(
+            preview_error_json(&PortError::new(
+                PortErrorKind::Forbidden,
+                "Member access denied"
+            )),
+            json!({ "code": "forbidden", "message": "Member access denied" })
+        );
+        assert_eq!(
+            preview_error_json(&PortError::new(
+                PortErrorKind::Timeout,
+                "Worker host RPC timed out"
+            )),
+            json!({ "code": "timeout", "message": "Worker host RPC timed out" })
+        );
     }
 }
