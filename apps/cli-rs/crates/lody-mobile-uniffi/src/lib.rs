@@ -452,7 +452,7 @@ fn client_event_kind_to_v2(
 
 fn map_runtime_call_error(method: &str, err: lody_ports::PortError) -> MobileClientError {
     if err.code == lody_ports::ErrorCode::CapabilityUnavailable
-        && !lody_mobile_projection::is_s0_supported_method(method)
+        && !lody_mobile_projection::is_supported_method(method)
     {
         return MobileClientError::unsupported_method(err.message);
     }
@@ -2987,8 +2987,8 @@ mod tests {
         assert_eq!(caps["workspaceId"], json!("ws-ev-1"));
 
         let err = client
-            .runtime_call("sendTurn".to_string(), "{}".to_string())
-            .expect_err("sendTurn must fail closed");
+            .runtime_call("listDir".to_string(), "{}".to_string())
+            .expect_err("listDir must fail closed");
         assert!(matches!(
             err,
             MobileClientError::Failed { ref code, .. } if code == "unsupported_method"

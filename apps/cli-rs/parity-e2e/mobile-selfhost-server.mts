@@ -977,6 +977,7 @@ export async function startMobileSelfhostServer(
       cliToken,
       durableStreamsUpstreamUrl: riverrun.baseUrl,
       enableStreamsWebSocket: true,
+      proxyPresenceToRiverrun: true,
       resolveGatewayBaseUrl: (req) => resolvePublicOriginForReq(req),
       extraConvex: async (path, wire, req) => {
         const input = (wire && typeof wire === 'object' ? wire : {}) as Record<string, unknown>;
@@ -1914,6 +1915,10 @@ export async function startMobileSelfhostServer(
       forward.on('error', () => socket.destroy());
       forward.on('response', (response) => {
         response.resume();
+        if (response.statusCode === 401) {
+          socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          return;
+        }
         socket.destroy();
       });
       forward.on('upgrade', (response, remote, initial) => {

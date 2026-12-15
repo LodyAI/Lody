@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -17,6 +17,8 @@ import {
 } from '../../cli/node_modules/@loro-dev/streams-client/dist/index.js';
 import { assertProcessGone } from './e2ee-e2e-lib.mts';
 import {
+  EphemeralStore,
+  presenceShared,
   Flock,
   LoroDoc,
   REPO_ROOT,
@@ -426,6 +428,65 @@ test(
       assert.equal(streamsTok.gatewayBaseUrl, server.httpsOrigin);
 
       const remoteAuth = async () => streamsTok.token;
+
+      const connectNative = (token: string) =>
+        new WebSocket(`${server.wsOrigin}/ds/ws`, DS_WS_SUBPROTOCOL_V1_1, {
+          ca: caPem,
+          headers: { authorization: `Bearer ${token}` },
+        });
+      const invalid = connectNative('invalid-streams-credential');
+      try {
+        await assert.rejects(once(invalid, 'open', { signal: AbortSignal.timeout(5000) }), /401/);
+      } finally {
+        invalid.terminate();
+      }
+      const native = connectNative(streamsTok.token);
+      try {
+        const frames = on(native, 'message', { signal: AbortSignal.timeout(20000) });
+        const nextFrame = async () => {
+          const { value } = await frames.next();
+          assert.ok(value);
+          return decodeServerFrame(new Uint8Array(value[0]), true);
+        };
+        const ack = await nextFrame();
+        assert.equal(ack.type, 'auth_ok');
+        assert.equal(ack.reqId, 0);
+        const joined = nextFrame();
+        native.send(
+          encodeClientFrame(
+            {
+              type: 'eph_join',
+              alias: 1,
+              stream: `lody/${server.readyInfo.workspaceId}:meta`,
+              channel: 'presence',
+              noEcho: true,
+            },
+            true
+          )
+        );
+        assert.equal((await joined).type, 'eph_join_ok');
+        const presence = new EphemeralStore(presenceShared.LODY_PRESENCE_TTL_MS);
+        try {
+          for (;;) {
+            const frame = await nextFrame();
+            assert.equal(frame.type, 'eph_data');
+            if (!frame.payload.length) continue;
+            presence.apply(frame.payload);
+            const states = presenceShared.parseLodyPresenceStates(presence.getAllStates());
+            if (
+              presenceShared
+                .collectOnlineMachineIdsFromPresence(states, Date.now())
+                .has(server.readyInfo.machineId)
+            )
+              break;
+          }
+        } finally {
+          presence.destroy();
+          await frames.return?.();
+        }
+      } finally {
+        native.terminate();
+      }
 
       const wsTest = new WebSocket(`${server.wsOrigin}/ds/ws`, DS_WS_SUBPROTOCOL_V1_1, {
         ca: caPem,

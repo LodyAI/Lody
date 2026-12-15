@@ -599,7 +599,7 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
     assert_eq!(hello["workspaceId"], json!("ws-s0-bus"));
     assert_eq!(
         hello["supportedMethods"],
-        json!(["hello", "ping", "capabilities"])
+        json!(lody_mobile_projection::supported_methods())
     );
 
     let ping_json = client
@@ -617,7 +617,10 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
     assert_eq!(caps["engine"], json!("rust"));
     assert_eq!(caps["e2ee"], json!(true));
     assert_eq!(caps["todayNative"], json!(true));
-    assert_eq!(caps["methods"], json!(["hello", "ping", "capabilities"]));
+    assert_eq!(
+        caps["methods"],
+        json!(lody_mobile_projection::supported_methods())
+    );
 
     // 2. execute_json(Extended { namespace: "runtime", action: "ping" }) converges on same path!
     let ext_ping_json = client
@@ -637,7 +640,7 @@ fn runtime_call_bus_and_better_auth_convex_jwt_exchange_over_loopback_http() {
     );
 
     // 3. Unimplemented methods fail closed with explicit `unsupported_method` code on both surfaces.
-    for method in ["listCatalog", "sendTurn"] {
+    for method in ["listCatalog", "listDir"] {
         let err = client
             .runtime_call(method.to_string(), "{}".to_string())
             .expect_err("unimplemented runtime_call must fail closed");

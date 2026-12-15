@@ -6,6 +6,71 @@
 //! Strictly free of IO, async runtimes, databases, HTTP clients, and daemon/agent
 //! dependencies; aligns camelCase wire shapes with `packages/cloud-runtime/src/contract/`.
 
+pub mod catalog;
+pub mod publication;
+pub mod roost_history;
+pub mod s1;
+pub mod s3_s4;
+pub mod session;
+pub mod session_items;
+
+pub use s3_s4::*;
+
+pub use catalog::{
+    AgentQuota, AgentUsage, AgentUsageConfig, Catalog, CatalogLabels, ContextWindowUsage, FlockRow,
+    MachinePresence, MachinePresenceState, MachineResources, PinSection, Project, ProjectRun,
+    ProjectRunMember, PullRequestLink, PullRequestReference, Session, SessionAutoDelivery,
+    SessionDiff, SessionLastModel, UsageWindow, github_project, keep_repos, merge_agent_quotas,
+    merge_workspace_catalog, pin_section_rows, project_agent_usage, project_machine_presence,
+    project_rows,
+};
+pub use publication::{
+    CatalogDeltaEmitter, CatalogDeltaEvent, CatalogDeltaTable, CatalogPublishBatch,
+    CatalogPublishError, CatalogRun, SyncErrorEvent, SyncErrorReason, SyncedEvent,
+    creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
+};
+pub use roost_history::{
+    RawRoostTurn, merge_loro_and_roost_entries, normalize_history_entry_records,
+    reconstruct_roost_entries,
+};
+pub use s1::{
+    AgentProvidersResult, AgentRoleAgent, AgentRoleItem, AgentRoleRunConfig, AgentRoleSnapshot,
+    AgentRoleTarget, ArchiveSessionParams, Capability, CapabilityChoice, ConfigOption,
+    CreationOptions, CreationOptionsAgent, CreationOptionsBuildError, CreationOptionsParams,
+    DeleteSessionParams, DeleteSessionResult, LocalProjectsMachineItem, LocalProjectsParams,
+    MarkSessionReadParams, MarkSessionUnreadParams, McpCatalogResult, McpServerItem,
+    PinSessionParams, ProjectGroupItem, ProjectGroupMemberItem, ProjectGroupsParams,
+    ProjectGroupsResult, ProviderCatalogItem, ProviderItem, ProviderMachineItem, ProviderSetup,
+    RenameSessionParams, RestoreSessionsParams, S1_SUPPORTED_METHODS, build_agent_providers_list,
+    build_agent_role_snapshot, build_creation_options, build_local_projects_machines,
+    build_mcp_catalog, build_project_groups, doc_fields_from_meta, is_sensitive_config_option_key,
+    is_supported_method, lifecycle_session_ids, machine_name_for, manages_machine,
+    sensitive_role_option_key, session_deletion_blocked, session_deletion_targets, session_present,
+    supported_methods,
+};
+pub use session::{
+    CloseSessionParams, DEFAULT_ROOST_WINDOW, DetailValue, EnsureSessionParams, HISTORY_PAGE_TURNS,
+    ITEM_DETAIL_BYTE_LIMIT, ItemDetailOption, ItemDetailParams, ItemDetailResult,
+    LoadOlderSessionParams, OpenSessionParams, ReleaseReserveParams,
+    RestoreSessionSubscriptionsParams, RoostHistorySyncState, S2_NEW_METHODS,
+    SESSION_PRESENCE_TTL_MS, SessionBackgroundWork, SessionBackgroundWorkState,
+    SessionCacheEventPayload, SessionEventPayload, SessionLiveDetail, SessionLiveReason,
+    SessionLiveSource, SessionLiveState, SessionLiveStatusBanner, SessionLiveStatusParams,
+    SessionLiveStatusResult, SessionProjectionEnvelope, SessionProjectionInput,
+    SessionProjectionOutput, SessionSubscriptionsEventPayload,
+    UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS, build_item_detail,
+    has_fresh_pending_user_turn_activation, has_pending_user_turn_activation,
+    inspect_session_live_status, is_s2_supported_method, next_older_window_start, page_start,
+    parse_live_session_status, project_session_snapshot, resolve_session_presence_detail,
+    s2_supported_methods, session_cache_event_envelope, session_event_envelope, session_is_working,
+    session_subscriptions_envelope,
+};
+pub use session_items::{
+    ContextWindowUsageSummary, MessageQuote, MessageReference, SessionComposerProjection,
+    SessionProjectionTracker, SessionUsage, SteerReceipt, present_message_text,
+    resolve_session_composer_state, split_message_quotes,
+};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -184,6 +249,9 @@ impl RuntimeErrorPayload {
 pub enum RuntimeEventTopic {
     CatalogDelta,
     Session,
+    SessionCache,
+    SessionSubscriptions,
+    SessionTrace,
     SyncState,
     Diagnostic,
 }
@@ -194,6 +262,9 @@ impl RuntimeEventTopic {
         match self {
             Self::CatalogDelta => "catalogDelta",
             Self::Session => "session",
+            Self::SessionCache => "sessionCache",
+            Self::SessionSubscriptions => "sessionSubscriptions",
+            Self::SessionTrace => "sessionTrace",
             Self::SyncState => "syncState",
             Self::Diagnostic => "diagnostic",
         }

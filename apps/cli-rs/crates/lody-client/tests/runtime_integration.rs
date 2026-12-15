@@ -2932,7 +2932,7 @@ async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed
     assert_eq!(hello["workspaceId"], json!("ws-runtime-bus"));
     assert_eq!(
         hello["supportedMethods"],
-        json!(["hello", "ping", "capabilities"])
+        json!(lody_mobile_projection::supported_methods())
     );
 
     // Direct runtime_call("ping", "{}") vs ClientCommand::Extended { namespace: "runtime", action: "ping" }
@@ -2970,7 +2970,10 @@ async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed
     assert_eq!(caps["engine"], json!("rust"));
     assert_eq!(caps["e2ee"], json!(false));
     assert_eq!(caps["todayNative"], json!(true));
-    assert_eq!(caps["methods"], json!(["hello", "ping", "capabilities"]));
+    assert_eq!(
+        caps["methods"],
+        json!(lody_mobile_projection::supported_methods())
+    );
 
     // Invalid params rejected cleanly.
     let bad_proto = runtime
@@ -2985,8 +2988,8 @@ async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed
         .expect_err("array params must fail");
     assert_eq!(non_obj.kind, PortErrorKind::InvalidInput);
 
-    // Unimplemented S1-S5 methods fail closed with CapabilityUnavailable + unsupported_method.
-    for unimplemented in ["listCatalog", "sendTurn", "openSession"] {
+    // Unimplemented S5 methods fail closed with CapabilityUnavailable + unsupported_method.
+    for unimplemented in ["listCatalog", "listDir", "readFile"] {
         let err = runtime
             .runtime_call(None, unimplemented, json!({}))
             .await
