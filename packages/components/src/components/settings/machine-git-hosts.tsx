@@ -1564,7 +1564,7 @@ function MachineGitHostsSection({
                 onClick={() => void wakeCloudMachine()}
               >
                 {waking ? <Spinner size="small" /> : null}
-                {t('cloudMachines.wake', 'Wake machine')}
+                {t('cloudMachines.compute.wakeAction', 'Wake')}
               </Button>
             ) : null}
           </div>

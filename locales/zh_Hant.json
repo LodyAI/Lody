@@ -8410,6 +8410,8 @@
   "settings.gitHosts.caFileLabel": "自訂 CA 憑證檔案路徑（PEM）",
   "settings.gitHosts.choose": "選擇專案",
   "settings.gitHosts.clearToken": "清除已存權杖",
+  "settings.gitHosts.cloudAdminOnlyHint": "僅工作區擁有者與管理員可在雲端機器上設定 GitLab 執行個體與儲存庫。",
+  "settings.gitHosts.cloudProjectHint": "啟用專案後，工作區成員即可在這台雲端機器上使用這些儲存庫。",
   "settings.gitHosts.configure": "設定",
   "settings.gitHosts.connect": "連線",
   "settings.gitHosts.customCa": "自訂 CA",

@@ -8406,6 +8406,8 @@
   "settings.gitHosts.caFileLabel": "自定义 CA 证书路径（PEM）",
   "settings.gitHosts.choose": "选择项目",
   "settings.gitHosts.clearToken": "清除已存令牌",
+  "settings.gitHosts.cloudAdminOnlyHint": "仅工作区所有者和管理员可在云机器上配置 GitLab 实例与仓库。",
+  "settings.gitHosts.cloudProjectHint": "启用项目后，工作区成员即可在这台云机器上使用这些仓库。",
   "settings.gitHosts.configure": "配置",
   "settings.gitHosts.connect": "连接",
   "settings.gitHosts.customCa": "自定义 CA",

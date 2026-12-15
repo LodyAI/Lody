@@ -8410,6 +8410,8 @@
   "settings.gitHosts.caFileLabel": "Custom CA certificate file (PEM)",
   "settings.gitHosts.choose": "프로젝트 선택",
   "settings.gitHosts.clearToken": "Clear stored token",
+  "settings.gitHosts.cloudAdminOnlyHint": "워크스페이스 소유자와 관리자만 클라우드 머신에서 GitLab 인스턴스와 저장소를 구성할 수 있습니다.",
+  "settings.gitHosts.cloudProjectHint": "프로젝트를 활성화하면 이 클라우드 머신에서 워크스페이스 멤버가 사용할 수 있습니다.",
   "settings.gitHosts.configure": "설정",
   "settings.gitHosts.connect": "연결",
   "settings.gitHosts.customCa": "Custom CA",
