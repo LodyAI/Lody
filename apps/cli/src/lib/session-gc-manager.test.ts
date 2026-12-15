@@ -364,7 +364,7 @@ describe('SessionGCManager', () => {
   });
 
   describe('evictForMemoryPressure', () => {
-    it('may evict a session waiting on background tasks, never a running one', async () => {
+    it('may evict a session waiting on background tasks once pressure refuses turns, never a running one', async () => {
       const manager = createManager();
       const now = Date.now();
       const running = 'session-running' as SessionId;
@@ -890,6 +890,115 @@ describe('SessionGCManager', () => {
       expect(result.hadMemoryPressure).toBe(true);
       expect(result.stillUnderPressure).toBe(false);
       expect(result.pressureReason).toBe('darwin_pressure_warning');
+    });
+
+    const darwinLevel = (memoryPressureLevel: number) => ({
+      availableMemoryBytes: 100 * 1024 * 1024,
+      effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
+      memoryPressureLevel,
+    });
+
+    it('spares a session waiting on background tasks at WARNING, even one that just ended its turn', async () => {
+      const manager = createManager({}, 'darwin');
+      const now = Date.now();
+      const plain = 'session-plain' as SessionId;
+      const background = 'session-background' as SessionId;
+      const justEnded = 'session-just-ended' as SessionId;
+      sessionActivities.set(background, now - 10 * 60_000);
+      sessionActivities.set(plain, now - 60_000);
+      // The reported incident: evicted 0.35s after its turn ended, mid-download.
+      sessionActivities.set(justEnded, now - 350);
+      nativeWork.set(background, 'background');
+      nativeWork.set(justEnded, 'background');
+      mockedGetMemoryPressureSnapshot.mockResolvedValue(darwinLevel(2));
+
+      const result = await manager.evictForMemoryPressure();
+
+      expect(result.evictedSessionIds).toEqual([plain]);
+      expect(result.stillUnderPressure).toBe(false);
+    });
+
+    it('evicts sessions waiting on background tasks at CRITICAL, after every other candidate', async () => {
+      const manager = createManager({}, 'darwin');
+      const now = Date.now();
+      const plain = 'session-plain' as SessionId;
+      const background = 'session-background' as SessionId;
+      sessionActivities.set(background, now - 10 * 60_000);
+      sessionActivities.set(plain, now - 60_000);
+      nativeWork.set(background, 'background');
+      mockedGetMemoryPressureSnapshot.mockResolvedValue(darwinLevel(4));
+
+      const result = await manager.evictForMemoryPressure();
+
+      expect(result.evictedSessionIds).toEqual([plain, background]);
+    });
+
+    it('stops before sessions waiting on background tasks once evicting others drops pressure below CRITICAL', async () => {
+      const manager = createManager({}, 'darwin');
+      const now = Date.now();
+      const plain = 'session-plain' as SessionId;
+      const background = 'session-background' as SessionId;
+      sessionActivities.set(background, now - 10 * 60_000);
+      sessionActivities.set(plain, now - 60_000);
+      nativeWork.set(background, 'background');
+      mockedGetMemoryPressureSnapshot
+        .mockResolvedValueOnce(darwinLevel(4)) // cached sample
+        .mockResolvedValueOnce(darwinLevel(4)) // forced refresh
+        .mockResolvedValue(darwinLevel(2)); // after evicting `plain`
+
+      const result = await manager.evictForMemoryPressure();
+
+      expect(result.evictedSessionIds).toEqual([plain]);
+      expect(result.stillUnderPressure).toBe(false);
+    });
+
+    it('spends the per-call budget on other sessions before any waiting on background tasks', async () => {
+      const manager = createManager({ maxEvictionsPerCall: 3 }, 'darwin');
+      const now = Date.now();
+      const background = 'session-background' as SessionId;
+      sessionActivities.set(background, now - 10 * 60_000);
+      nativeWork.set(background, 'background');
+      for (let i = 0; i < 3; i++)
+        sessionActivities.set(`session-${i}` as SessionId, now - (i + 1) * 60_000);
+      mockedGetMemoryPressureSnapshot.mockResolvedValue(darwinLevel(4));
+
+      const result = await manager.evictForMemoryPressure();
+
+      expect(result.evictedSessionIds).toEqual(['session-2', 'session-1', 'session-0']);
+    });
+
+    it('retains a session that starts background work during the WARNING eligibility read', async () => {
+      const sessionId = 'session-background-race' as SessionId;
+      let reads = 0;
+      const manager = createManager({}, 'darwin', {
+        // Idle at candidate selection, background by the final re-read.
+        getNativeWork: () => (++reads >= 3 ? 'background' : null),
+      });
+      sessionActivities.set(sessionId, Date.now() - 60_000);
+      mockedGetMemoryPressureSnapshot.mockResolvedValue(darwinLevel(2));
+
+      const result = await manager.evictForMemoryPressure();
+
+      expect(reads).toBeGreaterThanOrEqual(3);
+      expect(result.evictedSessionIds).toEqual([]);
+    });
+
+    it('retains only the session whose native work is unreadable', async () => {
+      const broken = 'session-broken' as SessionId;
+      const healthy = 'session-healthy' as SessionId;
+      const manager = createManager({}, 'darwin', {
+        getNativeWork: (id) => {
+          if (id === broken) throw new Error('agent client gone');
+          return null;
+        },
+      });
+      sessionActivities.set(broken, Date.now() - 10 * 60_000);
+      sessionActivities.set(healthy, Date.now() - 60_000);
+      mockedGetMemoryPressureSnapshot.mockResolvedValue(darwinLevel(2));
+
+      const result = await manager.evictForMemoryPressure();
+
+      expect(result.evictedSessionIds).toEqual([healthy]);
     });
 
     it('fails the turn at CRITICAL', async () => {
