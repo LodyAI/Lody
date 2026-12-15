@@ -446,7 +446,11 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
         let coord = &self.coordinator;
         self.rt.block_on(async {
             let link = coord.wait_for_workspace_link(ws).await?;
-            let url = coord.today_doc_url(&link.auth.current()?.gateway_base_url, ws, doc_id)?;
+            let snap = link
+                .auth
+                .current_or_proactive_refresh(coord.as_ref())
+                .await?;
+            let url = coord.today_doc_url(&snap.gateway_base_url, ws, doc_id)?;
             let room = DataPlaneRoom::Doc {
                 doc_id: doc_id.to_owned(),
             };
@@ -464,8 +468,11 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
         self.rt.block_on(async {
             tokio::time::timeout(REMOTE_DISPATCH_FLUSH_WAIT, async {
                 let link = coord.wait_for_workspace_link(ws).await?;
-                let url =
-                    coord.today_doc_url(&link.auth.current()?.gateway_base_url, ws, doc_id)?;
+                let snap = link
+                    .auth
+                    .current_or_proactive_refresh(coord.as_ref())
+                    .await?;
+                let url = coord.today_doc_url(&snap.gateway_base_url, ws, doc_id)?;
                 let doc = DataPlaneRoom::Doc {
                     doc_id: doc_id.to_owned(),
                 };

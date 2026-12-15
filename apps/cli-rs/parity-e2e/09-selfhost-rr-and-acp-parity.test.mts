@@ -9,6 +9,7 @@ import {
   LoroDoc,
   REPO_ROOT,
   appendSessionUserTurn,
+  cliReq,
   createGitFixtureRepo,
   getFreePort,
   getParityTarget,
@@ -1009,5 +1010,355 @@ test('09.2 fake-cloud supports direction=backward framed reads and immediate lon
     void streamUrlRawColon;
   } finally {
     await fakeCloud.close();
+  }
+});
+
+test('09.3 Rust MCP Today/Page full edit & sync roundtrip with independent TS peer over fake-cloud', async (t) => {
+  if ((process.env.LODY_PARITY_TARGET ?? 'rust') !== 'rust') {
+    t.skip('Rust-only MCP Today/Page sync E2E');
+    return;
+  }
+
+  const wsId = `ws-today-sync-${crypto.randomUUID().slice(0, 8)}`;
+  const userId = 'u-today-owner';
+  const machineId = crypto.randomUUID();
+  const cliToken = 'lody_cli_today_tok';
+  let blockTodayWrites = false;
+
+  const fakeCloud = await startFakeCloudServer({
+    workspaceId: wsId,
+    userId,
+    cliToken,
+    onAuthorizeDsRequest: ({ method, url }) => {
+      if (
+        blockTodayWrites &&
+        method === 'POST' &&
+        url.includes(encodeURIComponent(`${wsId}:td:`))
+      ) {
+        return 'unavailable';
+      }
+      return 'allow';
+    },
+  });
+
+  let daemon: DaemonHandle | null = null;
+  let remoteMetaCrdt: any = null;
+  let tsSeedPeer: any = null;
+  let rustPagePeer: any = null;
+
+  try {
+    daemon = await startDaemon({
+      target: 'rust',
+      platform: 'cloud',
+      startupTimeoutMs: 40_000,
+      extraEnv: {
+        LODY_AUTH_URL: fakeCloud.baseUrl,
+        LODY_AUTH_SITE_URL: fakeCloud.baseUrl,
+        LODY_SERVER_URL: fakeCloud.baseUrl,
+        LODY_LORO_STREAMS_WS_ENABLED: 'false',
+      },
+      beforeStart: ({ dataDir }) => {
+        fs.writeFileSync(path.join(dataDir, 'machine-id'), `${machineId}\n`, 'utf8');
+        fs.writeFileSync(
+          path.join(dataDir, 'credentials.json'),
+          JSON.stringify({
+            version: 3,
+            token: cliToken,
+            user: { id: userId, email: 'today@lody.test', name: 'Today Owner' },
+            machine: { machineId, machineName: 'today-rust-host' },
+            createdAt: new Date().toISOString(),
+          }),
+          'utf8'
+        );
+      },
+    });
+
+    const remoteAuth = () => 'parity-cloud-streams-token';
+    const metaUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:meta`)}`;
+    const remoteMetaFlock = new Flock('ts-today-peer');
+    remoteMetaCrdt = new FlockStreamsCrdt({
+      streamUrl: metaUrl,
+      adapter: createFlockAdapter(remoteMetaFlock),
+      auth: remoteAuth,
+    });
+    await remoteMetaCrdt.join();
+
+    // Seed a session in Meta so MCP session scope is valid.
+    const sid = crypto.randomUUID();
+    const room = `session-${sid}`;
+    remoteMetaFlock.set(['e', room], true);
+    remoteMetaFlock.set(['m', room, 'id'], sid);
+    remoteMetaFlock.set(['m', room, 'machineId'], machineId);
+    remoteMetaFlock.set(['m', room, 'userId'], userId);
+    remoteMetaFlock.set(['m', room, 'isArchived'], false);
+    remoteMetaFlock.set(['m', room, 'createdAt'], new Date().toISOString());
+    remoteMetaFlock.set(['m', room, 'status'], { type: 'running' });
+    await remoteMetaCrdt.syncBarrier?.();
+
+    const callTodayRaw = async (
+      tool: 'lody_today' | 'lody_today_edit',
+      action: string,
+      args: Record<string, unknown>
+    ) => {
+      const response = await daemon!.requestUds(
+        daemon!.runInfo.controlSocketPath,
+        'POST',
+        '/mcp-control',
+        {
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: tool, arguments: { action, arguments: args } },
+        },
+        {
+          'x-lody-local-token': daemon!.runInfo.token,
+          'x-lody-local-control': '1',
+          'x-lody-mcp-session-id': sid,
+          'x-lody-mcp-workspace-id': wsId,
+          'x-lody-mcp-machine-id': machineId,
+          'x-lody-mcp-workdir-b64': Buffer.from(daemon!.tmpRoot).toString('base64url'),
+        },
+        { timeoutMs: 15_000 }
+      );
+      assert.equal(response.status, 200, JSON.stringify(response));
+      return JSON.parse(response.json.result.content[0].text);
+    };
+
+    const callToday = async (
+      tool: 'lody_today' | 'lody_today_edit',
+      action: string,
+      args: Record<string, unknown>
+    ) => {
+      const result = await callTodayRaw(tool, action, args);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      return result;
+    };
+
+    // 1. Independent TS peer creates a Today page first (2026-12-14) -> Rust list/read/search reads it back.
+    const tsDate = '2026-12-14';
+    const tsDocId = `today-${encodeURIComponent(userId)}-${tsDate}`;
+    const tsStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${tsDate}`)}`;
+    const { LoroText } = cliReq('loro-crdt');
+    const tsDoc = new LoroDoc();
+    const tsTree = tsDoc.getTree('outline');
+    tsTree.enableFractionalIndex(4);
+    const tsNode = tsTree.createNode();
+    const tsText = tsNode.data.setContainer('text', new LoroText());
+    tsText.insert(0, 'Seed from TS peer');
+    tsNode.data.set('todo', 'todo');
+    tsDoc.commit();
+    tsSeedPeer = new LoroStreamsCrdt({
+      streamUrl: tsStreamUrl,
+      adapter: createLoroDocAdapter(tsDoc),
+      auth: remoteAuth,
+    });
+    await tsSeedPeer.join();
+    await tsSeedPeer.syncBarrier?.();
+    remoteMetaFlock.set(['e', tsDocId], true);
+    remoteMetaFlock.set(['m', tsDocId, 'userId'], userId);
+    remoteMetaFlock.set(['m', tsDocId, 'date'], tsDate);
+    await remoteMetaCrdt.syncBarrier?.();
+
+    const listed = await callToday('lody_today', 'list', {
+      from: '2026-12-14',
+      to: '2026-12-15',
+      nonEmpty: true,
+    });
+    assert.ok(
+      listed.entries.some((e: any) => e.docId === tsDocId),
+      `expected TS page in list: ${JSON.stringify(listed)}`
+    );
+    const readTs = await callToday('lody_today', 'read', { date: tsDate });
+    assert.equal(readTs.exists, true);
+    assert.equal(readTs.nodes.length, 1);
+    assert.equal(readTs.nodes[0].text, 'Seed from TS peer');
+    assert.equal(readTs.nodes[0].todo, 'open');
+
+    const searched = await callToday('lody_today', 'search', {
+      date: tsDate,
+      query: 'Seed from TS',
+      todo: 'open',
+    });
+    assert.equal(searched.hits.length, 1);
+    assert.equal(searched.hits[0].text, 'Seed from TS peer');
+
+    // 2. Rust creates a nested outline page (2026-12-15) -> independent TS peer reads back exact tree.
+    const rustDate = '2026-12-15';
+    const rustDocId = `today-${encodeURIComponent(userId)}-${rustDate}`;
+    const rustStreamUrl = `${fakeCloud.baseUrl}/ds/lody/${encodeURIComponent(`${wsId}:td:${encodeURIComponent(userId)}:${rustDate}`)}`;
+    const outlineAdd = await callToday('lody_today_edit', 'add', {
+      date: rustDate,
+      outline: true,
+      text: '- [ ] Plan\n  - [ ] Step 1\n  - [x] Step 2\n- [ ] Ship',
+    });
+    assert.equal(outlineAdd.docId, rustDocId);
+    assert.equal(outlineAdd.sync, 'synced');
+    assert.equal(outlineAdd.createdIds.length, 4);
+    const [planId, step1Id, step2Id, shipId] = outlineAdd.createdIds as string[];
+
+    const peerDoc = new LoroDoc();
+    rustPagePeer = new LoroStreamsCrdt({
+      streamUrl: rustStreamUrl,
+      adapter: createLoroDocAdapter(peerDoc),
+      auth: remoteAuth,
+    });
+    await rustPagePeer.join();
+
+    const readPeerTree = () => {
+      const tree = peerDoc.getTree('outline');
+      return tree.roots().map((r: any) => ({
+        id: String(r.id),
+        text: String(r.data.get('text')?.toString() ?? ''),
+        todo: r.data.get('todo'),
+        children: (r.children() ?? []).map((c: any) => ({
+          id: String(c.id),
+          text: String(c.data.get('text')?.toString() ?? ''),
+          todo: c.data.get('todo'),
+        })),
+      }));
+    };
+
+    await waitUntil(
+      () => readPeerTree().length === 2,
+      'Independent TS peer received nested outline from Rust',
+      10_000
+    );
+    const initialTree = readPeerTree();
+    assert.equal(initialTree[0].text, 'Plan');
+    assert.equal(initialTree[0].todo, 'todo');
+    assert.deepEqual(
+      initialTree[0].children.map((c: any) => [c.text, c.todo]),
+      [
+        ['Step 1', 'todo'],
+        ['Step 2', 'done'],
+      ]
+    );
+    assert.equal(initialTree[1].text, 'Ship');
+    assert.equal(initialTree[1].todo, 'todo');
+
+    // 3. edit with expectText conflict fails, valid edit succeeds and syncs to TS peer.
+    const conflictEdit = await callTodayRaw('lody_today_edit', 'edit', {
+      date: rustDate,
+      ref: shipId,
+      text: 'Wrong',
+      expectText: 'Not Ship',
+    });
+    assert.equal(conflictEdit.ok, false);
+
+    const validEdit = await callToday('lody_today_edit', 'edit', {
+      date: rustDate,
+      ref: shipId,
+      text: 'Ship v1',
+      expectText: 'Ship',
+    });
+    assert.equal(validEdit.sync, 'synced');
+    await waitUntil(
+      () => readPeerTree().some((r: any) => r.text === 'Ship v1'),
+      'TS peer observed edited node text',
+      10_000
+    );
+
+    // 4. todo mutations (done, clear) sync to TS peer.
+    await callToday('lody_today_edit', 'todo', {
+      date: rustDate,
+      refs: [step1Id],
+      mode: 'done',
+    });
+    await callToday('lody_today_edit', 'todo', {
+      date: rustDate,
+      refs: [step2Id],
+      mode: 'clear',
+    });
+    await waitUntil(
+      () => {
+        const kids = readPeerTree()[0]?.children ?? [];
+        return kids[0]?.todo === 'done' && kids[1]?.todo === undefined;
+      },
+      'TS peer observed todo done/clear mutations',
+      10_000
+    );
+
+    // 5. move: reorder Ship v1 before Plan, then move Plan after Ship v1 (same-parent move).
+    await callToday('lody_today_edit', 'move', {
+      date: rustDate,
+      refs: [shipId],
+      before: planId,
+    });
+    await waitUntil(
+      () =>
+        readPeerTree()
+          .map((r: any) => r.text)
+          .join(',') === 'Ship v1,Plan',
+      'TS peer observed move before',
+      10_000
+    );
+
+    await callToday('lody_today_edit', 'move', {
+      date: rustDate,
+      refs: [shipId],
+      after: planId,
+    });
+    await waitUntil(
+      () =>
+        readPeerTree()
+          .map((r: any) => r.text)
+          .join(',') === 'Plan,Ship v1',
+      'TS peer observed move after',
+      10_000
+    );
+
+    // 6. rm: non-recursive rejected on parent with children; recursive deletes subtree and syncs to TS peer.
+    const rmBlocked = await callTodayRaw('lody_today_edit', 'rm', {
+      date: rustDate,
+      refs: [planId],
+    });
+    assert.equal(rmBlocked.ok, false);
+
+    const rmOk = await callToday('lody_today_edit', 'rm', {
+      date: rustDate,
+      refs: [planId],
+      recursive: true,
+    });
+    assert.equal(rmOk.sync, 'synced');
+    await waitUntil(
+      () =>
+        readPeerTree()
+          .map((r: any) => r.text)
+          .join(',') === 'Ship v1',
+      'TS peer observed recursive subtree deletion',
+      10_000
+    );
+
+    // 7. Outage -> pending -> recovery -> synced
+    blockTodayWrites = true;
+    const pendingEdit = await callToday('lody_today_edit', 'edit', {
+      date: rustDate,
+      ref: shipId,
+      text: 'Ship pending',
+      expectText: 'Ship v1',
+    });
+    assert.equal(pendingEdit.sync, 'pending');
+
+    blockTodayWrites = false;
+    const recoveredEdit = await callToday('lody_today_edit', 'edit', {
+      date: rustDate,
+      ref: shipId,
+      text: 'Ship synced',
+      expectText: 'Ship pending',
+    });
+    assert.equal(recoveredEdit.sync, 'synced');
+    await waitUntil(
+      () => readPeerTree()[0]?.text === 'Ship synced',
+      'TS peer observed recovered edit after outage',
+      10_000
+    );
+  } finally {
+    await rustPagePeer?.close().catch(() => {});
+    await tsSeedPeer?.close().catch(() => {});
+    await remoteMetaCrdt?.close().catch(() => {});
+    if (daemon) {
+      await daemon.stop().catch(() => {});
+    }
+    await fakeCloud.close().catch(() => {});
   }
 });
