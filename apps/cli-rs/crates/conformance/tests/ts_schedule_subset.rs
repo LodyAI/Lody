@@ -1499,14 +1499,15 @@ async fn ts_subset_negative_gates_never_dispatch() {
         DestOwnSession,
         ProjectPresent,
         ScheduledMessagePresent,
-        AgentModeOption,
-        AgentModelOption,
-        AgentConfigOptionsPresent,
-        ElevatedPermissionsTrue,
-        McpServerIdsNonEmpty,
+        AgentSensitiveConfigOption,
+        AgentElevatedMissingFlag,
+        ElevatedPermissionsMismatch,
+        McpServerIdsInvalidEntry,
+        GithubProjectInvalidRepo,
+        GithubProjectBadBranch,
     }
 
-    let cases: [(&str, GateMutation); 27] = [
+    let cases: [(&str, GateMutation); 28] = [
         ("backend_present", GateMutation::WithBackend),
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
@@ -1535,17 +1536,30 @@ async fn ts_subset_negative_gates_never_dispatch() {
         ("dest_own_session", GateMutation::DestOwnSession),
         ("project_present", GateMutation::ProjectPresent),
         ("message_present", GateMutation::ScheduledMessagePresent),
-        ("agent_mode_option", GateMutation::AgentModeOption),
-        ("agent_model_option", GateMutation::AgentModelOption),
         (
-            "agent_config_options",
-            GateMutation::AgentConfigOptionsPresent,
+            "agent_sensitive_config_option",
+            GateMutation::AgentSensitiveConfigOption,
         ),
         (
-            "elevated_permissions",
-            GateMutation::ElevatedPermissionsTrue,
+            "agent_elevated_missing_flag",
+            GateMutation::AgentElevatedMissingFlag,
         ),
-        ("mcp_non_empty", GateMutation::McpServerIdsNonEmpty),
+        (
+            "elevated_permissions_mismatch",
+            GateMutation::ElevatedPermissionsMismatch,
+        ),
+        (
+            "mcp_server_ids_invalid_entry",
+            GateMutation::McpServerIdsInvalidEntry,
+        ),
+        (
+            "github_project_invalid_repo",
+            GateMutation::GithubProjectInvalidRepo,
+        ),
+        (
+            "github_project_bad_branch",
+            GateMutation::GithubProjectBadBranch,
+        ),
     ];
 
     for (label, mutation) in cases {
@@ -1688,32 +1702,38 @@ async fn ts_subset_negative_gates_never_dispatch() {
                     json!({ "version": 1, "parts": [{ "type": "text", "text": "hi" }] }),
                 );
             }
-            GateMutation::AgentModeOption => {
-                obj.insert(
-                    "agent".into(),
-                    json!({ "agentConfigId": "cfg-ts-local-1", "modeId": "code" }),
-                );
-            }
-            GateMutation::AgentModelOption => {
-                obj.insert(
-                    "agent".into(),
-                    json!({ "agentConfigId": "cfg-ts-local-1", "modelId": "sonnet" }),
-                );
-            }
-            GateMutation::AgentConfigOptionsPresent => {
+            GateMutation::AgentSensitiveConfigOption => {
                 obj.insert(
                     "agent".into(),
                     json!({
                         "agentConfigId": "cfg-ts-local-1",
-                        "configOptionValues": { "thinking": "high" }
+                        "configOptionValues": { "api_key": "secret-val" }
                     }),
                 );
             }
-            GateMutation::ElevatedPermissionsTrue => {
+            GateMutation::AgentElevatedMissingFlag => {
+                obj.insert(
+                    "agent".into(),
+                    json!({ "agentConfigId": "cfg-ts-local-1", "modeId": "agent-full-access" }),
+                );
+            }
+            GateMutation::ElevatedPermissionsMismatch => {
                 elevated = true;
             }
-            GateMutation::McpServerIdsNonEmpty => {
-                obj.insert("mcpServerIds".into(), json!(["srv-1"]));
+            GateMutation::McpServerIdsInvalidEntry => {
+                obj.insert("mcpServerIds".into(), json!(["srv-1", "   "]));
+            }
+            GateMutation::GithubProjectInvalidRepo => {
+                obj.insert(
+                    "project".into(),
+                    json!({ "kind": "github", "repoFullName": "../evil", "branch": "main" }),
+                );
+            }
+            GateMutation::GithubProjectBadBranch => {
+                obj.insert(
+                    "project".into(),
+                    json!({ "kind": "github", "repoFullName": "org/repo", "branch": "--detach" }),
+                );
             }
             _ => {}
         }
@@ -2773,15 +2793,22 @@ async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with
             PortErrorKind::Forbidden
         );
 
-        let mut mode_draft = draft;
-        mode_draft["agent"] =
-            json!({ "agentConfigId": "cfg-ts-local-1", "modeId": "agent-full-access" });
-        let c_md = c_cmd(&env.ws, "sched-mode-new", "req-mode-create", mode_draft);
+        let mut unsupported_draft = draft;
+        unsupported_draft["agent"] = json!({
+            "agentConfigId": "cfg-ts-local-1",
+            "memory": { "providerId": "mem-provider", "memoryId": "mem-1" }
+        });
+        let c_md = c_cmd(
+            &env.ws,
+            "sched-memory-new",
+            "req-memory-create",
+            unsupported_draft,
+        );
         assert_eq!(
             exec_err_kind(&rt, &human, c_md).await,
             PortErrorKind::Unavailable
         );
-        assert_eq!(sched_enabled(&repo, &env.ws, "sched-mode-new"), None);
+        assert_eq!(sched_enabled(&repo, &env.ws, "sched-memory-new"), None);
         assert_eq!(acp.launches().len(), 0);
         rt.shutdown().await;
     }

@@ -1147,65 +1147,42 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         .unwrap()
         .expect("expected seeded executable registry row");
 
-    // 1) Peer-owned and invalid gates (non-empty mcpServerIds, github project, extra agent fields,
-    //    malformed own_session without epoch, or message on non-once trigger) must reject with
-    //    Unavailable and zero writes while keeping the executable interval schedule intact.
-    let mut github_project_edit = executable_draft.clone();
-    github_project_edit["project"] = json!({
-        "kind": "github",
-        "repoFullName": "lodyai/lody",
-        "branch": "main"
+    // 1) Unsupported fields (agent.memory) must reject with Unavailable and zero writes while
+    //    keeping the executable interval schedule intact.
+    let mut agent_memory_edit = executable_draft.clone();
+    agent_memory_edit["agent"] = json!({
+        "agentConfigId": "agent_codex",
+        "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
     });
 
-    let mut agent_extra_edit = executable_draft.clone();
-    agent_extra_edit["agent"] =
-        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
-
-    let mut non_empty_mcp_edit = executable_draft.clone();
-    non_empty_mcp_edit["mcpServerIds"] = json!(["mcp_exec_1"]);
-
-    let mut bad_own_sess_edit = executable_draft.clone();
-    bad_own_sess_edit["destination"] = json!({ "kind": "own_session" });
-
-    let mut bad_proj_edit = executable_draft.clone();
-    bad_proj_edit["project"] = json!({
-        "kind": "github",
-        "repoFullName": "lodyai/lody",
-        "branch": "main"
-    });
-    for (req_id, bad_draft) in [
-        ("req_edit_github_proj", bad_proj_edit),
-        ("req_edit_agent", agent_extra_edit),
-        ("req_edit_non_empty_mcp", non_empty_mcp_edit),
-    ] {
-        assert_eq!(
-            repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
-                .unwrap_err()
-                .kind,
-            PortErrorKind::Unavailable,
-            "ineligible edit {req_id} must fail closed"
-        );
-        let Ok(RpcResult::DocSnapshot {
-            value: doc_after_wire,
-            ..
-        }) = hub.engine().execute(ClientRequest::DocRead {
-            namespace: ws.0.clone(),
-            room: RoomKey::doc("schedule-sched_exec_1"),
-            path: WirePath(Default::default()),
-        })
-        else {
-            panic!("expected doc to remain readable after {req_id}");
-        };
-        assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
-        let row_after = hub
-            .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
-            .unwrap()
-            .expect("expected registry row to remain readable");
-        assert_eq!(row_after, row_before);
-        let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
-        assert_eq!(still_exec.len(), 1);
-        assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
-    }
+    let (req_id, bad_draft) = ("req_edit_agent_memory", agent_memory_edit.clone());
+    assert_eq!(
+        repo.edit_schedule(&ws, &owner, "sched_exec_1", req_id, &bad_draft)
+            .unwrap_err()
+            .kind,
+        PortErrorKind::Unavailable,
+        "ineligible edit {req_id} must fail closed"
+    );
+    let Ok(RpcResult::DocSnapshot {
+        value: doc_after_wire,
+        ..
+    }) = hub.engine().execute(ClientRequest::DocRead {
+        namespace: ws.0.clone(),
+        room: RoomKey::doc("schedule-sched_exec_1"),
+        path: WirePath(Default::default()),
+    })
+    else {
+        panic!("expected doc to remain readable after {req_id}");
+    };
+    assert_eq!(serde_json::to_value(&doc_after_wire).unwrap(), doc_before);
+    let row_after = hub
+        .flock_get_optional(&ws, &sr_room, &["schedule", "sched_exec_1"])
+        .unwrap()
+        .expect("expected registry row to remain readable");
+    assert_eq!(row_after, row_before);
+    let still_exec = repo.list_ts_executable_schedules(&ws, 10, 0).unwrap();
+    assert_eq!(still_exec.len(), 1);
+    assert_eq!(still_exec[0].record.activation_id, "act_exec_1");
 
     // 2) Title-only edit preserves execution eligibility: succeeds and stays in list_ts_executable_schedules.
     let mut title_only_edit = executable_draft.clone();
@@ -1242,10 +1219,7 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
     );
     assert_eq!(exec_after_title[0].record.activation_id, "req_edit_title");
 
-    // 3) Paused schedule can still be edited into non-executable forms (modeId, etc.) and stays paused.
-    let mut paused_non_exec_edit = executable_draft.clone();
-    paused_non_exec_edit["agent"] =
-        json!({ "agentConfigId": "agent_codex", "modeId": "agent-default" });
+    // 3) Paused schedule can still be edited into non-executable forms (agent.memory) and stays paused.
     clock.advance_ms(1_000);
     assert!(
         repo.pause_schedule(&ws, None, &owner, "sched_exec_1", "req_pause_exec")
@@ -1256,12 +1230,12 @@ fn ts_schedule_edit_enforces_post_edit_execution_eligibility_on_enabled_same_mac
         &ws,
         &owner,
         "sched_exec_1",
-        "req_paused_mode",
-        &paused_non_exec_edit,
+        "req_paused_memory",
+        &agent_memory_edit,
     )
     .unwrap();
-    let paused_mode = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
-    assert!(!paused_mode.enabled);
+    let paused_memory = repo.get_schedule(&ws, "sched_exec_1").unwrap().unwrap();
+    assert!(!paused_memory.enabled);
     assert!(
         repo.list_ts_executable_schedules(&ws, 10, 0)
             .unwrap()
@@ -1477,32 +1451,15 @@ fn ts_schedule_subset_create_pause_resume_lifecycle_and_fail_closed_gates() {
         assert_eq!(exec.len(), 1);
         assert_eq!(exec[0].record.activation_id, "req_resume_b2");
 
-        // 4) Negative gates: unsupported fields (non-empty mcpServerIds, modeId, github project,
-        //    malformed own_session) / cloud / e2ee / unregistered owner fail closed with zero
-        //    partial writes on both create and paused resume.
-        let mut non_empty_mcp_draft = executable_draft.clone();
-        non_empty_mcp_draft["mcpServerIds"] = json!(["mcp_a"]);
-        let mut mode_draft = executable_draft.clone();
-        mode_draft["agent"] =
-            json!({ "agentConfigId": "agent_codex", "modeId": "agent-full-access" });
-        let mut model_draft = executable_draft.clone();
-        model_draft["agent"] = json!({ "agentConfigId": "agent_codex", "modelId": "gpt-5" });
-        let mut github_proj_draft = executable_draft.clone();
-        github_proj_draft["project"] = json!({
-            "kind": "github",
-            "repoFullName": "lodyai/lody",
-            "branch": "main"
+        // 4) Negative gates: unsupported fields (agent.memory) / cloud / e2ee / unregistered owner
+        //    fail closed with zero partial writes on both create and paused resume.
+        let mut memory_draft = executable_draft.clone();
+        memory_draft["agent"] = json!({
+            "agentConfigId": "agent_codex",
+            "memory": { "providerId": "mem-p", "memoryId": "mem-1" }
         });
 
-        for (idx, bad_draft) in [
-            non_empty_mcp_draft,
-            mode_draft,
-            model_draft,
-            github_proj_draft,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (idx, bad_draft) in [memory_draft].into_iter().enumerate() {
             let sid = format!("sched_bad_sub_{idx}");
             assert_eq!(
                 repo.create_schedule(&ws, &owner, &sid, &format!("r_bad_{idx}"), &bad_draft)

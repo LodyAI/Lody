@@ -12,6 +12,8 @@ use lody_ports::{
 mod ts_schedule_exec;
 #[path = "ts_schedule_messages.rs"]
 pub(crate) mod ts_schedule_messages;
+#[path = "ts_schedule_validation.rs"]
+mod ts_schedule_validation;
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, PathSeg};
 use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, RpcResult};
 use loro_repo_types::{FlockOp, TxId, WirePatch, WirePath, WritePrecondition};
