@@ -3373,4 +3373,151 @@ fn sqlite_automation_fast_exit_failure_outcome_inflight_cancel_and_read_invalida
     let woken = store.actionable_receipts(&scope, 6_500, 10).unwrap();
     assert_eq!(woken.len(), 1);
     assert_eq!(woken[0].id, b_rcpt.id);
+
+    // 6) Atomic update_receipt_if_state CAS: rejects stale expected_state and preserves Cancelling.
+    let cas_miss = store
+        .update_receipt_if_state(
+            &scope,
+            &b_rcpt.id,
+            AutomationReceiptState::Accepted,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Superseded,
+                reason: Some("stale".to_string()),
+                turn_id: None,
+                attempts: 1,
+                retry_at: None,
+                now_ms: 6_600,
+            },
+        )
+        .unwrap();
+    assert!(!cas_miss);
+    assert_eq!(
+        store
+            .get_receipt(&scope, &b_rcpt.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        AutomationReceiptState::Blocked
+    );
+    let cas_hit = store
+        .update_receipt_if_state(
+            &scope,
+            &b_rcpt.id,
+            AutomationReceiptState::Blocked,
+            &AutomationReceiptPatch {
+                state: AutomationReceiptState::Resolved,
+                reason: None,
+                turn_id: None,
+                attempts: 1,
+                retry_at: Some(6_600),
+                now_ms: 6_600,
+            },
+        )
+        .unwrap();
+    assert!(cas_hit);
+
+    // 7) wants_read_sessions retains demand across Matched wait with non-terminal receipt,
+    //    and releases demand once receipt settles terminal.
+    let matched_wait = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => true".to_string(),
+                key: Some("matched-demand".to_string()),
+                reason: Some("ci".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            7_000,
+        )
+        .unwrap();
+    store.claim_wait(&scope, &matched_wait.id, 7_000).unwrap();
+    let matched_rcpt = store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: matched_wait.id.clone(),
+                reads: vec!["github.pullRequests".to_string()],
+                evidence: Vec::new(),
+                now_ms: 7_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "matched pr".to_string(),
+                payload: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .wants_read_sessions(&scope, "github.pullRequests")
+            .unwrap()
+            .contains(&sid)
+    );
+    assert!(
+        store
+            .update_receipt_if_state(
+                &scope,
+                &matched_rcpt.id,
+                AutomationReceiptState::Accepted,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Cancelled,
+                    reason: Some("done".to_string()),
+                    turn_id: None,
+                    attempts: 0,
+                    retry_at: None,
+                    now_ms: 7_100,
+                },
+            )
+            .unwrap()
+    );
+    assert!(
+        !store
+            .wants_read_sessions(&scope, "github.pullRequests")
+            .unwrap()
+            .contains(&sid)
+    );
+
+    // 8) Slot supersession of Queued receipt marks Cancelling with retry_at = Some(now_ms)
+    //    and supersedes non-inflight receipts with retry_at = None.
+    assert!(
+        store
+            .update_receipt_if_state(
+                &scope,
+                &b_rcpt.id,
+                AutomationReceiptState::Resolved,
+                &AutomationReceiptPatch {
+                    state: AutomationReceiptState::Queued,
+                    reason: None,
+                    turn_id: Some(TurnId("t_slot_sup".to_string())),
+                    attempts: 1,
+                    retry_at: Some(99_000),
+                    now_ms: 7_200,
+                },
+            )
+            .unwrap()
+    );
+    let _replacement = store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "async () => false".to_string(),
+                key: Some("wake-blocked".to_string()),
+                reason: Some("new slot".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            7_500,
+        )
+        .unwrap();
+    let sup_rcpt = store.get_receipt(&scope, &b_rcpt.id).unwrap().unwrap();
+    assert_eq!(sup_rcpt.state, AutomationReceiptState::Cancelling);
+    assert_eq!(sup_rcpt.reason.as_deref(), Some("guard:slot_superseded"));
+    assert_eq!(sup_rcpt.retry_at, Some(7_500));
+    let actionable_sup = store.actionable_receipts(&scope, 7_500, 10).unwrap();
+    assert!(actionable_sup.iter().any(|r| r.id == b_rcpt.id));
 }

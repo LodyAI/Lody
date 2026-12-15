@@ -1758,6 +1758,7 @@ impl DaemonRuntime {
         );
         dp.update_loro_session_meta_fields(workspace_id, owner_sid, &patch)?;
         if link {
+            self.wake_workspace_supervisor(workspace_id);
             Ok(ok_json(json!({
                 "linked": true,
                 "sessionId": owner_sid,

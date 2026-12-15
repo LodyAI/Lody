@@ -62,6 +62,8 @@ pub mod keys {
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
+    pub const GH_TOKEN: &str = "GH_TOKEN";
+    pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
@@ -211,6 +213,16 @@ pub fn xdg_runtime_dir() -> Option<PathBuf> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// Reads `HOME` or `USERPROFILE` from the process environment.
+/// Reads `GH_TOKEN` or `GITHUB_TOKEN` from the process environment for host GitHub polling.
+pub fn github_env_token() -> Option<String> {
+    std::env::var(keys::GH_TOKEN)
+        .or_else(|_| std::env::var(keys::GITHUB_TOKEN))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Reads the user home directory (`HOME` or `USERPROFILE`) from the process environment.
