@@ -415,4 +415,40 @@ describe('readProcessStartIdentity', () => {
       expect(yield* unknownTree.hasRunningMembers!).toBe(true);
     })
   );
+
+  it.effect(
+    'completes runCommand immediately when completeWhenStdout matches and terminates lingering descendants',
+    () =>
+      Effect.gen(function* () {
+        const table = new FakeProcessTable();
+        table.queueSpawn({ ignores: ['SIGTERM'] });
+        let rootPid = -1;
+        let descendantPid = -1;
+        const layer = processLayer({
+          nodeProcess: {
+            ...table.api,
+            spawn: (command, args, options) => {
+              const child = table.api.spawn(command, args, options);
+              rootPid = child.pid!;
+              descendantPid = table.addDescendant(rootPid, { ignores: ['SIGTERM'] });
+              table.childOf(rootPid)!.stdout.write('prefix__DONE__');
+              return child;
+            },
+          },
+        });
+
+        const output = yield* runCommand({
+          command: '/bin/sh',
+          args: ['-c', 'noop'],
+          timeout: 5_000,
+          abandonPolicy: { graceMs: 0, killWaitMs: 1_000 },
+          completeWhenStdout: (stdout) => stdout.includes('__DONE__'),
+        }).pipe(Effect.provide(layer));
+
+        expect(output.code).toBe(0);
+        expect(output.stdout.toString('utf8')).toBe('prefix__DONE__');
+        expect(table.isAlive(rootPid)).toBe(false);
+        expect(table.isAlive(descendantPid)).toBe(false);
+      })
+  );
 });
