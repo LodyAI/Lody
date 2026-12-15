@@ -32,7 +32,9 @@ use crate::loro_session_lifecycle::{
     execute_running_loro_action, notify_supervisor_wake, promote_first_queued_loro,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
-use crate::mcp_mounts::{external_mcp_digest, resolve_external_mcp};
+use crate::mcp_mounts::{
+    McpTurnContext, McpWorkspaceTrust, external_mcp_digest, resolve_external_mcp_for_turn,
+};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionOwner, PermissionPromptInput, RoostMutatedCallback, SessionHistorySink,
@@ -88,6 +90,7 @@ pub(crate) struct LoroSessionRunner {
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
+    pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
     data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
@@ -134,6 +137,7 @@ impl LoroSessionRunner {
             supervisor_wake: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
+            mcp_workspace_trust: None,
             data_dir: None,
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
@@ -1525,22 +1529,19 @@ impl LoroSessionRunner {
             }
         };
 
-        let external_mcp_mounts = if workspace_encrypted && !turn.mcp_server_ids.is_empty() {
-            // The synced turn projection does not carry a verified intent binding these IDs.
-            lody_telemetry::tracing::warn!(
-                session_id,
-                "skipping external MCP selection without a verified encrypted turn intent"
-            );
-            Vec::new()
-        } else {
-            resolve_external_mcp(
-                Some(Arc::clone(&self.data_plane)),
-                workspace_id,
-                &SessionId(session_id.to_owned()),
-                turn.mcp_server_ids.clone(),
-            )
-            .await
-        };
+        // A synced turn row contains neither a verified requester nor a proof for its MCP IDs.
+        let external_mcp_mounts = resolve_external_mcp_for_turn(
+            Some(Arc::clone(&self.data_plane)),
+            workspace_id,
+            &SessionId(session_id.to_owned()),
+            turn.mcp_server_ids.clone(),
+            McpTurnContext::for_synced_turn(
+                Arc::clone(&self.deps.engine),
+                workspace_encrypted,
+                self.mcp_workspace_trust.clone(),
+            ),
+        )
+        .await;
         let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
 
         let invocation = FrozenTurnInvocation {

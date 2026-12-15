@@ -1,0 +1,297 @@
+use super::{Connection, local_auth_failure};
+use lody_ports::{ControlPlanePort, MachineId, UserId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use zeroize::Zeroizing;
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const SERVICE: &str = "Lody MCP Authentication";
+
+/// Read-only access to the OS vault used by the TypeScript MCP authentication service.
+pub(crate) trait LocalMcpCredentialResolver: Send + Sync {
+    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure>;
+}
+
+pub(super) struct SystemMcpCredentialResolver<'a> {
+    pub(super) account: &'a UserId,
+    pub(super) backend: &'a dyn ControlPlanePort,
+    pub(super) verified: OnceLock<bool>,
+}
+
+impl LocalMcpCredentialResolver for SystemMcpCredentialResolver<'_> {
+    fn read(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, CredentialFailure> {
+        if !self.verified.get_or_init(|| {
+            matches!(self.backend.authenticated_user_id(), Ok(Some(owner)) if &owner == self.account)
+        }) {
+            return Err(CredentialFailure::AccountUnverified);
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::process::Stdio;
+            use std::time::Duration;
+
+            #[cfg(target_os = "macos")]
+            let (program, args) = (
+                "/usr/bin/security",
+                &["find-generic-password", "-s", SERVICE, "-a", key, "-w"][..],
+            );
+            #[cfg(target_os = "linux")]
+            let (program, args) = (
+                "/usr/bin/secret-tool",
+                &["lookup", "service", SERVICE, "username", key][..],
+            );
+
+            // The catalog reader calls this on a blocking thread with a Tokio handle.
+            let runtime = tokio::runtime::Handle::try_current()
+                .map_err(|_| CredentialFailure::Unavailable)?;
+            let output = runtime.block_on(async {
+                let mut command = tokio::process::Command::new(program);
+                command
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true);
+                tokio::time::timeout(Duration::from_secs(30), command.output()).await
+            });
+            let output = output
+                .map_err(|_| CredentialFailure::Unavailable)?
+                .map_err(|_| CredentialFailure::Unavailable)?;
+            let raw = Zeroizing::new(output.stdout);
+            if output.status.success() {
+                return Ok(Some(raw));
+            }
+            #[cfg(target_os = "macos")]
+            let missing = output.status.code() == Some(44);
+            #[cfg(target_os = "linux")]
+            let missing = output.status.code() == Some(1) && output.stderr.is_empty();
+            if missing {
+                Ok(None)
+            } else {
+                Err(CredentialFailure::Unavailable)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _key = key;
+            Err(CredentialFailure::Unavailable)
+        }
+    }
+}
+
+pub(crate) struct LocalAuth<'a> {
+    pub(crate) machine: &'a MachineId,
+    pub(crate) workspace: &'a WorkspaceId,
+    pub(crate) account: &'a UserId,
+    pub(crate) now_ms: &'a dyn Fn() -> u64,
+    pub(crate) resolver: &'a dyn LocalMcpCredentialResolver,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialFailure {
+    Missing,
+    Expired,
+    Unavailable,
+    Invalid,
+    AccountUnverified,
+}
+
+impl CredentialFailure {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Missing => "local MCP credentials are missing or no longer match this connection",
+            Self::Expired => "local MCP credentials have expired",
+            Self::Unavailable => "the local MCP credential store is unavailable",
+            Self::Invalid => "the local MCP credential record is invalid",
+            Self::AccountUnverified => "local MCP credentials require the verified machine account",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredCredential {
+    target: String,
+    settings: Settings,
+    tokens: Option<OAuthToken>,
+    expires_at: Option<f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    mode: AuthMode,
+    bearer_token: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuthMode {
+    Manual,
+    OAuth,
+}
+
+#[derive(Deserialize)]
+struct OAuthToken {
+    access_token: String,
+    token_type: String,
+}
+
+pub(super) enum Credential {
+    Stdio(BTreeMap<String, String>),
+    Remote {
+        headers: BTreeMap<String, String>,
+        bearer_token: Option<String>,
+    },
+}
+
+impl LocalAuth<'_> {
+    pub(super) fn resolve(
+        &self,
+        server_id: &str,
+        target: &serde_json::Value,
+        transport: &str,
+    ) -> Result<Credential, super::MountFailure> {
+        self.read_credential(server_id, target, transport)
+            .map_err(local_auth_failure)
+    }
+
+    fn read_credential(
+        &self,
+        server_id: &str,
+        target: &serde_json::Value,
+        transport: &str,
+    ) -> Result<Credential, CredentialFailure> {
+        // TS hashes JSON.stringify([JSON.stringify([machine, workspace, user]), entry]).
+        let namespace =
+            serde_json::to_string(&[&self.machine.0, &self.workspace.0, &self.account.0])
+                .map_err(|_| CredentialFailure::Invalid)?;
+        let slot = serde_json::to_vec(&[namespace.as_str(), server_id])
+            .map_err(|_| CredentialFailure::Invalid)?;
+        let key = hex::encode(Sha256::digest(slot));
+        let raw = self
+            .resolver
+            .read(&key)?
+            .ok_or(CredentialFailure::Missing)?;
+        let record: StoredCredential =
+            serde_json::from_slice(&raw).map_err(|_| CredentialFailure::Invalid)?;
+        let stored_target: serde_json::Value =
+            serde_json::from_str(&record.target).map_err(|_| CredentialFailure::Invalid)?;
+        if &stored_target != target {
+            return Err(CredentialFailure::Missing);
+        }
+        let settings = record.settings;
+        if transport == "stdio" {
+            return match settings.mode {
+                AuthMode::Manual if !settings.env.is_empty() => Ok(Credential::Stdio(settings.env)),
+                _ => Err(CredentialFailure::Missing),
+            };
+        }
+        let bearer_token = match settings.mode {
+            AuthMode::Manual => settings.bearer_token,
+            AuthMode::OAuth => {
+                if record
+                    .expires_at
+                    .is_some_and(|expiry| expiry <= (self.now_ms)() as f64)
+                {
+                    return Err(CredentialFailure::Expired);
+                }
+                let token = record.tokens.ok_or(CredentialFailure::Missing)?;
+                if !token.token_type.eq_ignore_ascii_case("bearer") {
+                    return Err(CredentialFailure::Invalid);
+                }
+                Some(token.access_token)
+            }
+        };
+        if bearer_token.is_none() && settings.headers.is_empty() {
+            return Err(CredentialFailure::Missing);
+        }
+        Ok(Credential::Remote {
+            headers: settings.headers,
+            bearer_token,
+        })
+    }
+}
+
+// Match the public fields in TS splitMcpAuthentication and connectionTarget.
+// The destination/command is expanded, while shared credential references stay unexpanded.
+#[derive(Serialize)]
+#[serde(
+    tag = "transport",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+enum Target<'a> {
+    Stdio {
+        command: &'a str,
+        args: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        env_passthrough: Option<&'a [String]>,
+        authentication: &'static str,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<&'a str, &'a str>,
+    },
+    Http {
+        url: &'a str,
+        authentication: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bearer_token: Option<&'a str>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<&'a str, &'a str>,
+    },
+}
+
+fn shared_reference(value: &str) -> bool {
+    value
+        .strip_prefix("${")
+        .and_then(|key| key.strip_suffix('}'))
+        .is_some_and(lody_app::is_valid_env_var_name)
+}
+
+fn shared_refs(values: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    values
+        .iter()
+        .filter(|(_, value)| shared_reference(value))
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect()
+}
+
+pub(super) fn stdio_target(
+    connection: &Connection,
+    command: &str,
+    args: &[String],
+) -> Result<serde_json::Value, CredentialFailure> {
+    serde_json::to_value(&Target::Stdio {
+        command,
+        args,
+        env_passthrough: connection.env_passthrough.as_deref(),
+        authentication: "local",
+        env: shared_refs(&connection.env),
+    })
+    .map_err(|_| CredentialFailure::Invalid)
+}
+
+pub(super) fn http_target(
+    connection: &Connection,
+    url: &str,
+) -> Result<serde_json::Value, CredentialFailure> {
+    if connection.transport != "http" {
+        return Err(CredentialFailure::Invalid);
+    }
+    serde_json::to_value(&Target::Http {
+        url,
+        authentication: "local",
+        bearer_token: connection
+            .bearer_token
+            .as_deref()
+            .filter(|token| shared_reference(token)),
+        headers: shared_refs(&connection.headers),
+    })
+    .map_err(|_| CredentialFailure::Invalid)
+}

@@ -382,19 +382,19 @@ pub trait ArtifactRegistryPort: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpHttpHeader {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpEnvVar {
     pub name: String,
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum McpServerTransport {
     Http {
@@ -425,7 +425,7 @@ pub struct CustomCommandSpec {
     pub args: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpSpawnSpec {
     pub adapter_id: String,
     pub command: PathBuf,
@@ -435,6 +435,63 @@ pub struct AcpSpawnSpec {
     pub mcp_mounts: Vec<McpServerMount>,
     #[serde(default)]
     pub resume_session_id: Option<String>,
+}
+
+impl std::fmt::Debug for McpHttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpHttpHeader")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for McpEnvVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpEnvVar")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for McpServerTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Catalog interpolation can place credential values in destinations and arguments too.
+        match self {
+            Self::Http { bearer_token, .. } => f
+                .debug_struct("Http")
+                .field("url", &"[REDACTED]")
+                .field("bearer_token", &bearer_token.as_ref().map(|_| "[REDACTED]"))
+                .field("headers", &"[REDACTED]")
+                .finish(),
+            Self::Sse { .. } => f
+                .debug_struct("Sse")
+                .field("url", &"[REDACTED]")
+                .field("headers", &"[REDACTED]")
+                .finish(),
+            Self::Stdio { .. } => f
+                .debug_struct("Stdio")
+                .field("command", &"[REDACTED]")
+                .field("args", &"[REDACTED]")
+                .field("env", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AcpSpawnSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcpSpawnSpec")
+            .field("adapter_id", &self.adapter_id)
+            .field("command", &self.command)
+            .field("args", &"[REDACTED]")
+            .field("cwd", &self.cwd)
+            .field("env", &"[REDACTED]")
+            .field("mcp_mounts", &self.mcp_mounts)
+            .field("resume_session_id", &self.resume_session_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
