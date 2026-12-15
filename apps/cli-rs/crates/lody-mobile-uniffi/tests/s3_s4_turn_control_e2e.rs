@@ -126,6 +126,13 @@ fn seed_workspace_and_machine_meta(
             ops: vec![
                 flock_put(&[json!("e"), json!(doc_id)], json!(true)),
                 flock_put(
+                    &[json!("agentConfig"), json!("cfg-scripted")],
+                    json!({
+                        "id": "cfg-scripted", "machineId": machine_id, "name": "Scripted",
+                        "cliType": "custom", "agentType": "scripted-acp"
+                    }),
+                ),
+                flock_put(
                     &[json!("m"), json!(doc_id), json!("agentConfigs")],
                     json!([
                         {
@@ -914,7 +921,6 @@ async fn s3_s4_full_roundtrip_on_real_disk_repo_engine_is_daemon_compatible() {
                             "items": [
                                 {
                                     "type": "tool_call",
-                                    "itemId": "tc-perm",
                                     "toolCallId": "tc-perm",
                                     "kind": "execute",
                                     "title": "Run cargo test?",
@@ -982,6 +988,21 @@ async fn s3_s4_full_roundtrip_on_real_disk_repo_engine_is_daemon_compatible() {
     );
 
     // `respondPermission` -> Accepted -> verified readable by LoroEngineHub + idempotency + Conflict + Stale
+    let wrong_item: RespondPermissionResult = serde_json::from_value(
+        runtime
+            .runtime_call(
+                Some(&ws),
+                "respondPermission",
+                json!({
+                    "sessionId": sid_root, "entryId": "asst-live", "itemId": "unrelated",
+                    "requestId": "perm-req-1", "optionId": "allow_once",
+                }),
+            )
+            .await
+            .expect("respondPermission different tool"),
+    )
+    .expect("decode stale");
+    assert_eq!(wrong_item.state, RespondPermissionResultState::Stale);
     let perm_ok: RespondPermissionResult = serde_json::from_value(
         runtime
             .runtime_call(
@@ -1492,14 +1513,18 @@ fn uniffi_production_client_s3_s4_runtime_calls_and_events_end_to_end() {
             "workspaceId": ws_id,
             "sessionId": sid,
             "machineId": machine_id,
-            "agentConfigId": "cfg-codex",
+            "agentConfigId": "cfg-scripted",
             "title": "UniFFI Real Disk Session",
             "prompt": "Hello via UniFFI",
             "billingEntitlement": null,
         }),
     ))
     .expect("decode created");
-    assert!(matches!(created, CreateSessionResult::Created { .. }));
+    let CreateSessionResult::Created { session } = created else {
+        panic!("creation failed: {created:?}");
+    };
+    assert_eq!(session.cli_type.as_deref(), Some("custom"));
+    assert_eq!(session.agent_type.as_deref(), Some("scripted-acp"));
 
     let send_q: SendTurnResult = serde_json::from_value(call(
         "sendTurn",

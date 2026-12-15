@@ -1133,6 +1133,22 @@ pub trait AutomationStorePort: Send + Sync {
         receipt_id: &str,
         patch: &AutomationReceiptPatch,
     ) -> PortResult<()>;
+    fn update_receipt_if_state(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        receipt_id: &str,
+        expected_state: AutomationReceiptState,
+        patch: &AutomationReceiptPatch,
+    ) -> PortResult<bool> {
+        let Some(existing) = self.get_receipt(scope, receipt_id)? else {
+            return Ok(false);
+        };
+        if existing.state != expected_state {
+            return Ok(false);
+        }
+        self.update_receipt(scope, receipt_id, patch)?;
+        Ok(true)
+    }
     fn read_session_settings(
         &self,
         scope: &AutomationWorkspaceScope,

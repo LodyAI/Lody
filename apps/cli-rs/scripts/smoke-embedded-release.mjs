@@ -1,12 +1,15 @@
-#!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -25,12 +28,40 @@ const DEFAULT_BINARY = path.join(
   'apps/cli-rs/target/release',
   process.platform === 'win32' ? 'lody.exe' : 'lody'
 );
+const DEFAULT_NODE_CACHE_DIR = path.join(tmpdir(), 'lody-smoke-node-cache');
 
-const NODE_ARCHIVE_SHA256 = {
-  'linux-arm64': '439e9c438acdf6a6ffe47418da709153d66c4bed812e30a473faacb107dd2791',
-  'linux-x64': '5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455',
-  'darwin-arm64': 'd38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6',
-  'darwin-x64': '525c9b29bb0263d687de60a4cec0e2a6db876a8eb032369e5795eca71e7c358e',
+const NODE_VERSION = '26.13.0';
+const NODE_DISTRIBUTIONS = {
+  'linux-arm64': {
+    archive: `node-v${NODE_VERSION}-linux-arm64.tar.gz`,
+    sha256: '439e9c438acdf6a6ffe47418da709153d66c4bed812e30a473faacb107dd2791',
+    nodeRel: ['bin', 'node'],
+  },
+  'linux-x64': {
+    archive: `node-v${NODE_VERSION}-linux-x64.tar.gz`,
+    sha256: '5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455',
+    nodeRel: ['bin', 'node'],
+  },
+  'darwin-arm64': {
+    archive: `node-v${NODE_VERSION}-darwin-arm64.tar.gz`,
+    sha256: 'd38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6',
+    nodeRel: ['bin', 'node'],
+  },
+  'darwin-x64': {
+    archive: `node-v${NODE_VERSION}-darwin-x64.tar.gz`,
+    sha256: '525c9b29bb0263d687de60a4cec0e2a6db876a8eb032369e5795eca71e7c358e',
+    nodeRel: ['bin', 'node'],
+  },
+  'win32-arm64': {
+    archive: `node-v${NODE_VERSION}-win-arm64.zip`,
+    sha256: 'a9427139595156ef484e1fb08957676e09d4232368dd1743a2a9f93f3d241b14',
+    nodeRel: ['node.exe'],
+  },
+  'win32-x64': {
+    archive: `node-v${NODE_VERSION}-win-x64.zip`,
+    sha256: 'dcc60d59a0746999f99064a01c020445d54d84228c691cdbf25b49ac3b59150a',
+    nodeRel: ['node.exe'],
+  },
 };
 
 const EXPECTED_EMBEDDED_FILES = [
@@ -52,22 +83,137 @@ const EXPECTED_EMBEDDED_FILES = [
 
 function parseArgs(argv) {
   let binary = DEFAULT_BINARY;
+  let nodeArchive = null;
+  let nodeCacheDir = DEFAULT_NODE_CACHE_DIR;
   for (let i = 2; i < argv.length; i += 1) {
     if (argv[i] === '--binary') {
       binary = argv[++i];
       if (!binary) throw new Error('--binary requires a path');
+    } else if (argv[i] === '--node-archive') {
+      nodeArchive = argv[++i];
+      if (!nodeArchive) throw new Error('--node-archive requires a path');
+    } else if (argv[i] === '--node-cache-dir') {
+      nodeCacheDir = argv[++i];
+      if (!nodeCacheDir) throw new Error('--node-cache-dir requires a path');
     } else {
       throw new Error(`Unknown argument: ${argv[i]}`);
     }
   }
-  return { binary: path.resolve(binary) };
+  return {
+    binary: path.resolve(binary),
+    nodeArchive: nodeArchive ? path.resolve(nodeArchive) : null,
+    nodeCacheDir: path.resolve(nodeCacheDir),
+  };
 }
 
-function shellQuote(value) {
-  return `'${String(value).replaceAll("'", "'\\''")}'`;
+function currentDistSpec() {
+  const key = `${process.platform}-${process.arch}`;
+  const spec = NODE_DISTRIBUTIONS[key];
+  if (!spec) {
+    throw new Error(`Unsupported embedded-release smoke platform: ${key}`);
+  }
+  return { key, ...spec };
+}
+
+function sha256Hex(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function verifyArchiveBytes(buffer, expectedSha256, label) {
+  const actual = sha256Hex(buffer);
+  if (actual !== expectedSha256) {
+    throw new Error(`SHA-256 mismatch for ${label}: expected ${expectedSha256}, got ${actual}`);
+  }
+}
+
+async function acquireVerifiedNodeArchive(spec, { nodeArchive, nodeCacheDir }) {
+  if (nodeArchive) {
+    if (!existsSync(nodeArchive)) {
+      throw new Error(`--node-archive does not exist: ${nodeArchive}`);
+    }
+    const bytes = readFileSync(nodeArchive);
+    verifyArchiveBytes(bytes, spec.sha256, nodeArchive);
+    return bytes;
+  }
+
+  mkdirSync(nodeCacheDir, { recursive: true });
+  const cachedPath = path.join(nodeCacheDir, spec.archive);
+  if (existsSync(cachedPath)) {
+    const cachedBytes = readFileSync(cachedPath);
+    if (sha256Hex(cachedBytes) === spec.sha256) {
+      return cachedBytes;
+    }
+    rmSync(cachedPath, { force: true });
+  }
+
+  const urls = [`https://nodejs.org/dist/v${NODE_VERSION}/${spec.archive}`];
+  const failures = [];
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+      if (!response.ok) {
+        failures.push(`${url} -> HTTP ${response.status}`);
+        continue;
+      }
+      const bytes = Buffer.from(await response.arrayBuffer());
+      verifyArchiveBytes(bytes, spec.sha256, url);
+      const tmpPath = `${cachedPath}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmpPath, bytes);
+      renameSync(tmpPath, cachedPath);
+      return bytes;
+    } catch (error) {
+      failures.push(`${url} -> ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  throw new Error(
+    `Failed to acquire genuine Node ${NODE_VERSION} archive (${spec.archive}):\n${failures.join('\n')}`
+  );
+}
+
+function hasForbiddenNodeTool(dir) {
+  const names =
+    process.platform === 'win32'
+      ? [
+          'node.exe',
+          'node.cmd',
+          'node.bat',
+          'npm',
+          'npm.cmd',
+          'npm.bat',
+          'npx',
+          'npx.cmd',
+          'npx.bat',
+        ]
+      : ['node', 'npm', 'npx'];
+  return names.some((name) => existsSync(path.join(dir, name)));
 }
 
 function buildNoNodePath(binDir) {
+  if (process.platform === 'win32') {
+    const rawPath = process.env.PATH ?? process.env.Path ?? '';
+    const kept = [];
+    for (const dir of rawPath.split(path.delimiter).filter(Boolean)) {
+      if (existsSync(dir) && !hasForbiddenNodeTool(dir)) {
+        kept.push(dir);
+      }
+    }
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    for (const required of [
+      path.join(sysRoot, 'System32'),
+      sysRoot,
+      path.join(sysRoot, 'System32', 'Wbem'),
+    ]) {
+      if (
+        existsSync(required) &&
+        !hasForbiddenNodeTool(required) &&
+        !kept.some((entry) => entry.toLowerCase() === required.toLowerCase())
+      ) {
+        kept.push(required);
+      }
+    }
+    return kept.join(path.delimiter);
+  }
+
   mkdirSync(binDir, { recursive: true });
   const tools = [
     'sh',
@@ -94,28 +240,69 @@ function buildNoNodePath(binDir) {
   ];
   const searchDirs = ['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin'];
   for (const tool of tools) {
-    for (const dir of searchDirs) {
-      const candidate = path.join(dir, tool);
-      if (existsSync(candidate)) {
-        const dest = path.join(binDir, tool);
-        if (!existsSync(dest)) symlinkSync(candidate, dest);
-        break;
-      }
+    const target = searchDirs
+      .map((dir) => path.join(dir, tool))
+      .find((candidate) => existsSync(candidate));
+    if (target) {
+      symlinkSync(target, path.join(binDir, tool));
     }
   }
-  for (const forbidden of ['node', 'npx', 'npm']) {
-    const probe = spawnSync(forbidden, ['--version'], {
-      env: { PATH: binDir },
-      encoding: 'utf8',
-    });
-    if (probe.error?.code !== 'ENOENT') {
-      throw new Error(`Expected ${forbidden} to be absent from isolated PATH ${binDir}`);
+  return binDir;
+}
+
+function buildIsolatedEnv({ noNodePath, homeDir, dataDir, locksDir, tempDir, runtimeBaseUrl }) {
+  const env = {};
+  if (process.platform === 'win32') {
+    for (const key of [
+      'SystemRoot',
+      'WINDIR',
+      'ComSpec',
+      'PATHEXT',
+      'OS',
+      'NUMBER_OF_PROCESSORS',
+      'PROCESSOR_ARCHITECTURE',
+      'SystemDrive',
+    ]) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+    const appData = path.join(homeDir, 'AppData', 'Roaming');
+    const localAppData = path.join(homeDir, 'AppData', 'Local');
+    mkdirSync(appData, { recursive: true });
+    mkdirSync(localAppData, { recursive: true });
+    env.USERPROFILE = homeDir;
+    env.APPDATA = appData;
+    env.LOCALAPPDATA = localAppData;
+    env.TEMP = tempDir;
+    env.TMP = tempDir;
+    env.Path = noNodePath;
+  } else {
+    if (process.env.LANG) env.LANG = process.env.LANG;
+    if (process.env.LC_ALL) env.LC_ALL = process.env.LC_ALL;
+    env.TMPDIR = tempDir;
+  }
+  env.PATH = noNodePath;
+  env.HOME = homeDir;
+  env.LODY_DATA_DIR = dataDir;
+  env.LODY_LOCKS_DIR = locksDir;
+  env.LODY_RUNTIME_BASE_URL = runtimeBaseUrl;
+
+  const forbidden =
+    process.platform === 'win32'
+      ? ['node', 'node.exe', 'npm', 'npm.cmd', 'npx', 'npx.cmd']
+      : ['node', 'npm', 'npx'];
+  for (const tool of forbidden) {
+    const probe = spawnSync(tool, ['--version'], { env, encoding: 'utf8' });
+    if (!probe.error || probe.error.code !== 'ENOENT') {
+      throw new Error(
+        `No-Node smoke PATH leaked ${tool} (status=${probe.status}, error=${probe.error?.code})`
+      );
     }
   }
+  return env;
 }
 
 function runLody(binary, args, env) {
-  const res = spawnSync(binary, args, { env, encoding: 'utf8', timeout: 30_000 });
+  const res = spawnSync(binary, args, { env, encoding: 'utf8', timeout: 60_000 });
   if (res.error) throw res.error;
   if (res.status !== 0) {
     throw new Error(
@@ -125,34 +312,37 @@ function runLody(binary, args, env) {
   return res.stdout.trim();
 }
 
-function unixHttpPost(socketPath, reqPath, token, body) {
+function daemonIpcRequest(socketPath, method, reqPath, token, body) {
   return new Promise((resolve, reject) => {
-    const payload = JSON.stringify(body);
+    const payload = body === undefined ? null : JSON.stringify(body);
+    const headers = {};
+    if (token) headers['x-lody-local-token'] = token;
+    if (payload !== null) {
+      headers['content-type'] = 'application/json';
+      headers['content-length'] = Buffer.byteLength(payload);
+    }
     const req = http.request(
       {
         socketPath,
         path: reqPath,
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(payload),
-          ...(token ? { 'x-lody-local-token': token } : {}),
-        },
+        method,
+        headers,
+        timeout: 60_000,
       },
       (res) => {
-        let chunks = '';
-        res.setEncoding('utf8');
-        res.on('data', (d) => {
-          chunks += d;
-        });
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
         res.on('end', () => {
-          resolve({ status: res.statusCode ?? 0, body: chunks });
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          });
         });
       }
     );
     req.on('error', reject);
-    req.setTimeout(30_000, () => req.destroy(new Error(`Unix HTTP timeout for ${reqPath}`)));
-    req.write(payload);
+    req.on('timeout', () => req.destroy(new Error(`Daemon IPC timeout for ${method} ${reqPath}`)));
+    if (payload !== null) req.write(payload);
     req.end();
   });
 }
@@ -165,42 +355,153 @@ function parseControlEnvelope(raw) {
   return [parsed];
 }
 
-function seedManagedNodeWrapper(dataDir) {
-  const key = `${process.platform}-${process.arch}`;
-  const sha = NODE_ARCHIVE_SHA256[key];
-  if (!sha) throw new Error(`Unsupported smoke host platform: ${key}`);
-  const runtimeDir = path.join(dataDir, 'runtimes', 'node', sha);
-  const nodeBin = path.join(runtimeDir, 'bin', 'node');
-  const npxScript = path.join(runtimeDir, 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js');
-  mkdirSync(path.dirname(nodeBin), { recursive: true });
-  mkdirSync(path.dirname(npxScript), { recursive: true });
-  writeFileSync(nodeBin, `#!/bin/sh\nexec ${shellQuote(process.execPath)} "$@"\n`);
-  chmodSync(nodeBin, 0o755);
-  writeFileSync(npxScript, "console.log('npx-smoke');\n");
-  writeFileSync(path.join(runtimeDir, '.lody-ready'), `${sha}\n`);
-  return { sha, nodeBin };
+function listenServer(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        reject(new Error('Expected TCP address'));
+        return;
+      }
+      resolve(addr.port);
+    });
+  });
 }
 
-function writeStubAcpScript(scriptPath) {
-  const script = `#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s\\n' "$line" | sed -n 's/.*"id":\\([0-9][0-9]*\\).*/\\1/p')
-  method=$(printf '%s\\n' "$line" | sed -n 's/.*"method":"\\([^"]*\\)".*/\\1/p')
-  case "$method" in
-    initialize)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}\\n' "$id"
-      ;;
-    session/new)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"smoke-acp-1"}}\\n' "$id"
-      ;;
-    session/prompt)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n' "$id"
-      ;;
-  esac
-done
+function closeServer(server) {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+async function allocateClosedPort() {
+  const probe = http.createServer();
+  const port = await listenServer(probe);
+  await closeServer(probe);
+  return port;
+}
+
+function verifyGenuineManagedNode(dataDir, spec) {
+  const runtimeDir = path.join(dataDir, 'runtimes', 'node', spec.sha256);
+  const nodeBin = path.join(runtimeDir, ...spec.nodeRel);
+  const readyMarker = path.join(runtimeDir, '.lody-ready');
+  if (!existsSync(nodeBin)) {
+    throw new Error(`Managed Node executable missing after cold start: ${nodeBin}`);
+  }
+  if (!existsSync(readyMarker)) {
+    throw new Error(`Managed Node .lody-ready marker missing: ${readyMarker}`);
+  }
+  const st = lstatSync(nodeBin);
+  if (st.isSymbolicLink()) {
+    throw new Error(`Managed Node must be a real extracted binary, not a symlink: ${nodeBin}`);
+  }
+  if (st.size < 1_000_000) {
+    throw new Error(
+      `Managed Node size (${st.size} bytes) is implausibly small; wrapper scripts are disallowed: ${nodeBin}`
+    );
+  }
+  const header = readFileSync(nodeBin).subarray(0, 4);
+  if (header[0] === 0x23 && header[1] === 0x21) {
+    throw new Error(
+      `Managed Node starts with '#!' shebang, indicating a wrapper script: ${nodeBin}`
+    );
+  }
+  if (process.platform === 'win32' && (header[0] !== 0x4d || header[1] !== 0x5a)) {
+    throw new Error(`Expected PE executable header ('MZ') for ${nodeBin}`);
+  }
+  if (
+    process.platform === 'linux' &&
+    !(header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46)
+  ) {
+    throw new Error(`Expected ELF executable header for ${nodeBin}`);
+  }
+  const ver = spawnSync(nodeBin, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  if (ver.error || ver.status !== 0) {
+    throw new Error(
+      `Managed Node failed to execute --version: ${ver.error?.message ?? ver.stderr}`
+    );
+  }
+  const trimmed = ver.stdout.trim();
+  if (trimmed !== `v${NODE_VERSION}`) {
+    throw new Error(`Expected managed Node v${NODE_VERSION}, got '${trimmed}' at ${nodeBin}`);
+  }
+  return nodeBin;
+}
+
+function writeMockMinimaxRuntimeScript(scriptPath, tracePath) {
+  // Pure JS runtime launched directly by embedded `minimax-acp.js` via `process.execPath`
+  // (managed Node v26.13.0), avoiding any shell/cmd wrapper or host Node dependency.
+  const script = `import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+
+const TRACE_PATH = ${JSON.stringify(tracePath)};
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + '\\n');
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: false },
+        authMethods: [],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { sessionId: 'mcode-smoke-acp-1' },
+    });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const record = {
+      pid: process.pid,
+      execPath: process.execPath,
+      version: process.version,
+      argv: process.argv.slice(1),
+      sessionId: msg.params?.sessionId ?? null,
+    };
+    appendFileSync(TRACE_PATH, JSON.stringify(record) + '\\n');
+    const sessionId = msg.params?.sessionId ?? 'mcode-smoke-acp-1';
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: \`MINIMAX_AGENT_OK version=\${process.version} exec=\${process.execPath}\`,
+          },
+        },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { stopReason: 'end_turn' },
+    });
+    return;
+  }
+  if (msg.id !== undefined && msg.id !== null) {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
 `;
   writeFileSync(scriptPath, script);
-  chmodSync(scriptPath, 0o755);
 }
 
 function verifyEmbeddedJsBundle(dataDir) {
@@ -222,10 +523,108 @@ function verifyEmbeddedJsBundle(dataDir) {
   return bundleDir;
 }
 
-export async function runSmoke({ binary = DEFAULT_BINARY } = {}) {
+async function waitForHandledAssistantText(
+  socketPath,
+  token,
+  workspaceId,
+  sessionId,
+  timeoutMs = 45_000
+) {
+  const deadline = Date.now() + timeoutMs;
+  let lastBody = '';
+  while (Date.now() < deadline) {
+    const res = await daemonIpcRequest(socketPath, 'POST', '/session-control', token, {
+      type: 'session/history',
+      workspaceId,
+      sessionId,
+    });
+    lastBody = res.body;
+    if (res.status === 200) {
+      const frames = parseControlEnvelope(res.body);
+      const history = frames.find((frame) => Array.isArray(frame?.items));
+      const items = history?.items ?? [];
+      const userTurnFailed = items.find((item) => item.role === 'user' && item.status === 'failed');
+      if (userTurnFailed) {
+        throw new Error(`Session ${sessionId} turn failed: ${res.body}`);
+      }
+      const assistant = items.find((item) => item.role === 'assistant');
+      const handledUser = items.find((item) => item.role === 'user' && item.status === 'handled');
+      const text = (assistant?.items ?? [])
+        .filter((block) => block.type === 'text' && typeof block.text === 'string')
+        .map((block) => block.text)
+        .join('\n');
+      if (handledUser && text.includes('MINIMAX_AGENT_OK')) {
+        return text;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(
+    `Timed out waiting for handled MiniMax ACP response on ${sessionId}. Last history: ${lastBody}`
+  );
+}
+
+async function exercisePreviewOnSession(
+  controlSocketPath,
+  token,
+  workspaceId,
+  sessionId,
+  previewPort,
+  previewServerState
+) {
+  const statusRes = await daemonIpcRequest(controlSocketPath, 'POST', '/session-control', token, {
+    type: 'session/preview-status',
+    workspaceId,
+    sessionId,
+  });
+  if (statusRes.status !== 200) {
+    throw new Error(`session/preview-status failed (${statusRes.status}): ${statusRes.body}`);
+  }
+  const statusFrames = parseControlEnvelope(statusRes.body);
+  if (!statusFrames.some((f) => f.type === 'session/preview-status_response' && f.success)) {
+    throw new Error(`Unexpected preview-status response: ${statusRes.body}`);
+  }
+
+  const hitsBefore = previewServerState.hits;
+  const reportRes = await daemonIpcRequest(controlSocketPath, 'POST', '/session-control', token, {
+    type: 'session/preview-candidate-report',
+    workspaceId,
+    sessionId,
+    target: { protocol: 'http', host: '127.0.0.1', port: previewPort, path: '/' },
+  });
+  if (reportRes.status !== 200) {
+    throw new Error(
+      `session/preview-candidate-report failed (${reportRes.status}): ${reportRes.body}`
+    );
+  }
+  const reportFrames = parseControlEnvelope(reportRes.body);
+  const candidateResp = reportFrames.find(
+    (f) => f.type === 'session/preview-candidate-report_response'
+  );
+  if (!candidateResp?.success || candidateResp?.candidate?.status !== 'available') {
+    throw new Error(`Expected available preview candidate response, got: ${reportRes.body}`);
+  }
+  if (previewServerState.hits <= hitsBefore) {
+    throw new Error(
+      `Preview worker reported candidate available without hitting local HTTP server (${previewServerState.hits} <= ${hitsBefore})`
+    );
+  }
+}
+
+export async function runSmoke({
+  binary = DEFAULT_BINARY,
+  nodeArchive = null,
+  nodeCacheDir = DEFAULT_NODE_CACHE_DIR,
+} = {}) {
   if (!existsSync(binary)) {
     throw new Error(`Release binary not found: ${binary}`);
   }
+  const distSpec = currentDistSpec();
+  const nodeArchiveBytes = await acquireVerifiedNodeArchive(distSpec, {
+    nodeArchive,
+    nodeCacheDir,
+  });
+
   const workDir = mkdtempSync(path.join(tmpdir(), 'lody-smoke-'));
   const standaloneDir = path.join(workDir, 'standalone');
   const standaloneBin = path.join(standaloneDir, path.basename(binary));
@@ -233,46 +632,88 @@ export async function runSmoke({ binary = DEFAULT_BINARY } = {}) {
   const homeDir = path.join(workDir, 'home');
   const dataDir = path.join(workDir, 'data');
   const locksDir = path.join(workDir, 'locks');
+  const tempDir = path.join(workDir, 'tmp');
   const projectDir = path.join(workDir, 'project');
-  const stubAcpPath = path.join(workDir, 'stub-acp.sh');
+  const mockMcodePath = path.join(workDir, 'mock-mcode.mjs');
+  const mcodeTracePath = path.join(workDir, 'mock-mcode-trace.ndjson');
 
-  mkdirSync(standaloneDir, { recursive: true });
-  mkdirSync(homeDir, { recursive: true });
-  mkdirSync(dataDir, { recursive: true });
-  mkdirSync(locksDir, { recursive: true });
-  mkdirSync(projectDir, { recursive: true });
+  for (const dir of [standaloneDir, homeDir, dataDir, locksDir, tempDir, projectDir]) {
+    mkdirSync(dir, { recursive: true });
+  }
   copyFileSync(binary, standaloneBin);
-  chmodSync(standaloneBin, 0o755);
+  if (process.platform !== 'win32') {
+    chmodSync(standaloneBin, 0o755);
+  }
   if (readdirSync(standaloneDir).length !== 1) {
     throw new Error(`Standalone directory must contain only the single binary: ${standaloneDir}`);
   }
 
-  buildNoNodePath(noNodeBinDir);
-  writeStubAcpScript(stubAcpPath);
-  writeFileSync(path.join(projectDir, 'README.md'), 'smoke\n');
+  const noNodePath = buildNoNodePath(noNodeBinDir);
+  writeMockMinimaxRuntimeScript(mockMcodePath, mcodeTracePath);
 
-  const smokeEnv = {
-    PATH: noNodeBinDir,
-    HOME: homeDir,
-    USER: 'lody-smoke',
-    LODY_DATA_DIR: dataDir,
-    LODY_LOCKS_DIR: locksDir,
-    NO_PROXY: '127.0.0.1,localhost,::1',
-    no_proxy: '127.0.0.1,localhost,::1',
-  };
+  const expectedMirrorPath = `/api/runtimes/node/${NODE_VERSION}/${distSpec.archive}`;
+  let mirrorHits = 0;
+  let mirrorActive = true;
+  const mirrorServer = http.createServer((req, res) => {
+    if (!mirrorActive || req.url !== expectedMirrorPath || req.method !== 'GET') {
+      res.writeHead(404);
+      res.end('not found');
+      return;
+    }
+    mirrorHits += 1;
+    res.writeHead(200, {
+      'content-type': 'application/octet-stream',
+      'content-length': nodeArchiveBytes.length,
+    });
+    res.end(nodeArchiveBytes);
+  });
+  const mirrorPort = await listenServer(mirrorServer);
+  const mirrorBaseUrl = `http://127.0.0.1:${mirrorPort}`;
+
+  const previewServerState = { hits: 0 };
+  const previewServer = http.createServer((req, res) => {
+    previewServerState.hits += 1;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body>Lody Preview Smoke OK</body></html>');
+  });
+  const previewPort = await listenServer(previewServer);
+
+  const smokeEnv = buildIsolatedEnv({
+    noNodePath,
+    homeDir,
+    dataDir,
+    locksDir,
+    tempDir,
+    runtimeBaseUrl: mirrorBaseUrl,
+  });
 
   try {
     runLody(standaloneBin, ['--version'], smokeEnv);
     runLody(standaloneBin, ['--help'], smokeEnv);
 
+    // Phase 1: Cold start (no system Node, clean LODY_DATA_DIR, real Node tarball/zip via local mirror).
     runLody(standaloneBin, ['daemon', 'start'], smokeEnv);
     const daemonMeta = JSON.parse(readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8'));
-    if (!daemonMeta?.controlSocketPath || !daemonMeta?.pid) {
-      throw new Error('daemon.json missing controlSocketPath or pid');
+    if (!daemonMeta?.controlSocketPath || !daemonMeta?.socketPath || !daemonMeta?.pid) {
+      throw new Error(`daemon.json missing expected sockets or pid: ${JSON.stringify(daemonMeta)}`);
     }
     const statusJson = JSON.parse(runLody(standaloneBin, ['daemon', 'status', '--json'], smokeEnv));
     if (statusJson.pid !== daemonMeta.pid) {
       throw new Error(`Unexpected daemon status pid: ${JSON.stringify(statusJson)}`);
+    }
+
+    const stateRes = await daemonIpcRequest(
+      daemonMeta.socketPath,
+      'GET',
+      '/state',
+      daemonMeta.token
+    );
+    if (stateRes.status !== 200) {
+      throw new Error(`GET /state failed (${stateRes.status}): ${stateRes.body}`);
+    }
+    const machineId = JSON.parse(stateRes.body)?.machineId;
+    if (!machineId) {
+      throw new Error(`GET /state missing machineId: ${stateRes.body}`);
     }
 
     runLody(standaloneBin, ['project', 'add', projectDir, '--json'], smokeEnv);
@@ -283,84 +724,209 @@ export async function runSmoke({ binary = DEFAULT_BINARY } = {}) {
       throw new Error(`Missing workspaceId in session list: ${JSON.stringify(sessionList)}`);
     }
 
-    seedManagedNodeWrapper(dataDir);
+    if (existsSync(path.join(dataDir, 'runtimes', 'node'))) {
+      throw new Error('Managed Node runtime directory must not be pre-seeded before cold start');
+    }
 
-    const sessionId = 'smoke-preview-1';
-    const createRes = await unixHttpPost(
+    const saveAgentRes = await daemonIpcRequest(
       daemonMeta.controlSocketPath,
+      'POST',
+      '/machine-rpc',
+      daemonMeta.token,
+      {
+        method: 'machine/agent-config',
+        machineId,
+        workspaceId,
+        params: {
+          action: 'save',
+          operationId: '00000000-0000-4000-8000-000000000201',
+          expectedRevision: null,
+          config: {
+            id: 'cfg-minimax-smoke',
+            machineId,
+            name: 'Smoke MiniMax',
+            cliType: 'builtin',
+            agentType: 'minimax',
+            env: {
+              MINIMAX_CODE_PATH: mockMcodePath,
+            },
+          },
+        },
+      }
+    );
+    if (saveAgentRes.status !== 200 || !JSON.parse(saveAgentRes.body)?.result?.outcome?.ok) {
+      throw new Error(
+        `Failed to save builtin minimax agent config (${saveAgentRes.status}): ${saveAgentRes.body}`
+      );
+    }
+
+    const coldSessionId = 'smoke-minimax-cold-1';
+    const createColdRes = await daemonIpcRequest(
+      daemonMeta.controlSocketPath,
+      'POST',
       '/session-control',
       daemonMeta.token,
       {
         type: 'session/create',
         workspaceId,
-        sessionId,
-        userTurnId: 'turn-smoke-1',
+        sessionId: coldSessionId,
+        userTurnId: 'turn-smoke-cold-1',
         acpSessionConfig: {
-          cliType: 'custom',
-          agentType: 'custom-acp',
-          customAcp: { command: stubAcpPath, args: [] },
-          prompt: 'smoke',
+          cliType: 'builtin',
+          agentType: 'minimax',
+          agentConfigId: 'cfg-minimax-smoke',
+          prompt: 'Verify genuine managed Node cold start',
         },
       }
     );
-    if (createRes.status !== 200) {
-      throw new Error(`session/create failed (${createRes.status}): ${createRes.body}`);
+    if (createColdRes.status !== 200) {
+      throw new Error(
+        `Cold session/create failed (${createColdRes.status}): ${createColdRes.body}`
+      );
     }
 
-    const previewRes = await unixHttpPost(
+    const coldAgentText = await waitForHandledAssistantText(
       daemonMeta.controlSocketPath,
-      '/session-control',
       daemonMeta.token,
-      {
-        type: 'session/preview-status',
-        workspaceId,
-        sessionId,
-      }
+      workspaceId,
+      coldSessionId
     );
-    if (previewRes.status !== 200) {
-      throw new Error(`session/preview-status failed (${previewRes.status}): ${previewRes.body}`);
+    await exercisePreviewOnSession(
+      daemonMeta.controlSocketPath,
+      daemonMeta.token,
+      workspaceId,
+      coldSessionId,
+      previewPort,
+      previewServerState
+    );
+
+    const managedNodePath = verifyGenuineManagedNode(dataDir, distSpec);
+    const managedNodeRealPath = realpathSync(managedNodePath);
+    if (
+      !coldAgentText.includes(`version=v${NODE_VERSION}`) ||
+      (!coldAgentText.includes(managedNodePath) && !coldAgentText.includes(managedNodeRealPath))
+    ) {
+      throw new Error(
+        `MiniMax agent did not execute on expected managed Node (${managedNodeRealPath}): ${coldAgentText}`
+      );
     }
-    const previewFrames = parseControlEnvelope(previewRes.body);
-    if (!previewFrames.some((f) => f.type === 'session/preview-status_response' && f.success)) {
-      throw new Error(`Unexpected preview-status response: ${previewRes.body}`);
+    if (mirrorHits !== 1) {
+      throw new Error(`Expected exactly 1 cold Node archive download, got ${mirrorHits}`);
     }
     const bundleDir = verifyEmbeddedJsBundle(dataDir);
 
+    // Phase 2: Offline reuse + bundle corruption recovery (mirror stopped, unreachable closed port).
+    const coldNodeStat = statSync(managedNodePath);
     runLody(standaloneBin, ['daemon', 'stop'], smokeEnv);
+    mirrorActive = false;
+    await closeServer(mirrorServer);
+    const offlinePort = await allocateClosedPort();
+    const offlineEnv = {
+      ...smokeEnv,
+      LODY_RUNTIME_BASE_URL: `http://127.0.0.1:${offlinePort}`,
+      HTTPS_PROXY: `http://127.0.0.1:${offlinePort}`,
+      HTTP_PROXY: `http://127.0.0.1:${offlinePort}`,
+      NO_PROXY: '127.0.0.1,localhost',
+    };
 
     writeFileSync(path.join(bundleDir, 'lody-preview-worker.mjs'), '');
+    writeFileSync(path.join(bundleDir, 'minimax-acp.js'), '');
     rmSync(path.join(bundleDir, '.lody-ready'), { force: true });
 
-    runLody(standaloneBin, ['daemon', 'start'], smokeEnv);
-    const restartedMeta = JSON.parse(
-      readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8')
-    );
-    const recoveredRes = await unixHttpPost(
-      restartedMeta.controlSocketPath,
+    runLody(standaloneBin, ['daemon', 'start'], offlineEnv);
+    const offlineMeta = JSON.parse(readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8'));
+
+    const offlineSessionId = 'smoke-minimax-offline-2';
+    const createOfflineRes = await daemonIpcRequest(
+      offlineMeta.controlSocketPath,
+      'POST',
       '/session-control',
-      restartedMeta.token,
+      offlineMeta.token,
       {
-        type: 'session/preview-status',
+        type: 'session/create',
         workspaceId,
-        sessionId,
+        sessionId: offlineSessionId,
+        userTurnId: 'turn-smoke-offline-2',
+        acpSessionConfig: {
+          cliType: 'builtin',
+          agentType: 'minimax',
+          agentConfigId: 'cfg-minimax-smoke',
+          prompt: 'Verify offline managed Node reuse and JS bundle recovery',
+        },
       }
     );
-    if (recoveredRes.status !== 200) {
+    if (createOfflineRes.status !== 200) {
       throw new Error(
-        `Recovered session/preview-status failed (${recoveredRes.status}): ${recoveredRes.body}`
+        `Offline session/create failed (${createOfflineRes.status}): ${createOfflineRes.body}`
       );
     }
-    const recoveredFrames = parseControlEnvelope(recoveredRes.body);
-    if (!recoveredFrames.some((f) => f.type === 'session/preview-status_response' && f.success)) {
-      throw new Error(`Unexpected recovered preview-status response: ${recoveredRes.body}`);
-    }
-    verifyEmbeddedJsBundle(dataDir);
 
-    runLody(standaloneBin, ['daemon', 'stop'], smokeEnv);
+    const offlineAgentText = await waitForHandledAssistantText(
+      offlineMeta.controlSocketPath,
+      offlineMeta.token,
+      workspaceId,
+      offlineSessionId
+    );
+    await exercisePreviewOnSession(
+      offlineMeta.controlSocketPath,
+      offlineMeta.token,
+      workspaceId,
+      offlineSessionId,
+      previewPort,
+      previewServerState
+    );
+
+    verifyEmbeddedJsBundle(dataDir);
+    if (
+      !offlineAgentText.includes(`version=v${NODE_VERSION}`) ||
+      (!offlineAgentText.includes(managedNodePath) &&
+        !offlineAgentText.includes(managedNodeRealPath))
+    ) {
+      throw new Error(
+        `Offline MiniMax agent did not reuse managed Node (${managedNodeRealPath}): ${offlineAgentText}`
+      );
+    }
+    const traces = readFileSync(mcodeTracePath, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    if (traces.length < 2) {
+      throw new Error(
+        `Expected >= 2 MiniMax ACP runtime traces (cold + offline), got ${traces.length}`
+      );
+    }
+    for (const trace of traces) {
+      if (
+        trace.version !== `v${NODE_VERSION}` ||
+        realpathSync(trace.execPath) !== managedNodeRealPath
+      ) {
+        throw new Error(
+          `Unexpected MiniMax runtime Node execution trace: ${JSON.stringify(trace)}`
+        );
+      }
+    }
+    if (mirrorHits !== 1) {
+      throw new Error(
+        `Offline phase must reuse cached Node without hitting mirror (hits=${mirrorHits})`
+      );
+    }
+    const offlineNodeStat = statSync(managedNodePath);
+    if (
+      offlineNodeStat.ino !== coldNodeStat.ino ||
+      offlineNodeStat.mtimeMs !== coldNodeStat.mtimeMs
+    ) {
+      throw new Error(
+        `Managed Node binary changed during offline phase (cold mtime=${coldNodeStat.mtimeMs}, offline mtime=${offlineNodeStat.mtimeMs})`
+      );
+    }
+
+    runLody(standaloneBin, ['daemon', 'stop'], offlineEnv);
     console.log(
-      `Smoke verification passed for ${binary} (embedded JS unpacked to ${bundleDir} without system Node)`
+      `Smoke verification passed for ${binary} (${distSpec.key}, managed Node v${NODE_VERSION} at ${managedNodePath}, preview + minimax offline reuse verified)`
     );
   } finally {
+    await Promise.all([closeServer(mirrorServer), closeServer(previewServer)]);
     try {
       const daemonPath = path.join(dataDir, 'run', 'daemon.json');
       if (existsSync(daemonPath)) {
@@ -376,6 +942,5 @@ export async function runSmoke({ binary = DEFAULT_BINARY } = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { binary } = parseArgs(process.argv);
-  await runSmoke({ binary });
+  await runSmoke(parseArgs(process.argv));
 }

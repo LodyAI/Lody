@@ -220,6 +220,11 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
     let status = if online { "online" } else { "offline" };
     let workspaces = summarize_workspaces(data_dir, probe.snapshot.as_ref(), online, &logs);
     let e2ee = summarize_e2ee(data_dir, probe.snapshot.as_ref());
+    let cloud = probe
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.pointer("/state/cloud"))
+        .cloned();
 
     json!({
         "status": status,
@@ -246,6 +251,7 @@ fn collect_doctor_report(data_dir: &Path, app_env: &AppServerEnv, clock: &dyn Cl
         "snapshotHint": probe.snapshot_hint,
         "snapshot": probe.snapshot,
         "workspaces": workspaces,
+        "cloud": cloud,
         "e2ee": e2ee,
         "logs": logs,
         "syncLogs": sync_logs,
@@ -317,6 +323,76 @@ fn summarize_workspaces(
                 "message": "The daemon is online, but the state snapshot does not report how many workspaces are mounted.",
             })),
             Some(_) => {}
+        }
+    }
+
+    if let Some(cloud) = snapshot.and_then(|s| s.pointer("/state/cloud")) {
+        let reachable = cloud
+            .get("backendReachable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Some(ws_list) = cloud.get("workspaces").and_then(Value::as_array) {
+            for ws in ws_list {
+                let ws_id = ws.get("workspaceId").and_then(Value::as_str).unwrap_or("-");
+                match ws.get("state").and_then(Value::as_str) {
+                    Some("not_registered") => {
+                        let detail = ws
+                            .get("lastError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("machine_not_registered");
+                        warnings.push(json!({
+                            "code": "machine_not_registered",
+                            "workspaceId": ws_id,
+                            "message": format!("Workspace {ws_id}: machine is NOT registered (not online): {detail}"),
+                        }));
+                    }
+                    Some("network_unreachable") => {
+                        let detail = ws
+                            .get("lastError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("network_unreachable");
+                        warnings.push(json!({
+                            "code": "backend_network_unreachable",
+                            "workspaceId": ws_id,
+                            "message": format!("Workspace {ws_id}: backend/network unreachable: {detail}"),
+                        }));
+                    }
+                    Some("auth_rejected") => {
+                        let detail = ws
+                            .get("lastError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("cloud_auth_rejected");
+                        warnings.push(json!({
+                            "code": "cloud_auth_rejected",
+                            "workspaceId": ws_id,
+                            "message": format!("Workspace {ws_id}: authorization rejected or forbidden: {detail}"),
+                        }));
+                    }
+                    Some("registered") => {
+                        let ws_online = ws.get("online").and_then(Value::as_bool).unwrap_or(false);
+                        if !ws_online {
+                            let code = ws
+                                .get("errorCode")
+                                .and_then(Value::as_str)
+                                .unwrap_or("presence_publish_pending");
+                            let detail =
+                                ws.get("lastError").and_then(Value::as_str).unwrap_or(code);
+                            warnings.push(json!({
+                                "code": code,
+                                "workspaceId": ws_id,
+                                "message": format!("Workspace {ws_id}: machine is registered, but cloud presence is NOT online: {detail}"),
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !reachable && let Some(cat_err) = cloud.get("catalogError").and_then(Value::as_str) {
+            warnings.push(json!({
+                "code": "backend_network_unreachable",
+                "message": format!("Backend unreachable: {cat_err}"),
+            }));
         }
     }
 
@@ -411,6 +487,7 @@ fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointProbe {
     #[cfg(unix)]
     {
@@ -428,7 +505,6 @@ fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointP
     }
     #[cfg(not(unix))]
     {
-        drop(app_env);
         EndpointProbe {
             reachable: false,
             transport: if looks_like_windows_pipe(endpoint) {
@@ -1144,6 +1220,34 @@ fn print_human_report(report: &Value) {
         println!(
             "Runtime: version={version}, pid={pid}, uptimeMs={uptime_ms}, activeHostEpoch={epoch}, agentSubsystemEnabled={agent_enabled}, activeAgentTurns={turns}"
         );
+        if let Some(cloud) = report.get("cloud").filter(|v| !v.is_null()) {
+            let conn_state = cloud
+                .get("connectionState")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let reachable = cloud
+                .get("backendReachable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ws_count = cloud
+                .get("workspaces")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            println!(
+                "Cloud: state={conn_state}, backendReachable={reachable}, workspaces={ws_count}"
+            );
+            if let Some(ws_list) = cloud.get("workspaces").and_then(Value::as_array) {
+                for ws in ws_list {
+                    let ws_id = ws.get("workspaceId").and_then(Value::as_str).unwrap_or("-");
+                    let ws_state = ws.get("state").and_then(Value::as_str).unwrap_or("-");
+                    let ws_online = ws.get("online").and_then(Value::as_bool).unwrap_or(false);
+                    if ws_state != "registered" || !ws_online {
+                        let code = ws.get("errorCode").and_then(Value::as_str).unwrap_or("-");
+                        println!("  - {ws_id}: state={ws_state} online={ws_online} code={code}");
+                    }
+                }
+            }
+        }
         if let Some(e2ee) = report.get("e2ee") {
             let enabled = e2ee
                 .get("enabled")

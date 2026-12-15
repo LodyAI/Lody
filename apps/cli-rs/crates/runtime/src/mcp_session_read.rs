@@ -1836,6 +1836,24 @@ impl DaemonRuntime {
                 }),
             );
             val_obj.insert("actions".to_string(), actions);
+            let resolved_config_options = meta.config_options.clone().or_else(|| {
+                self.data_plane
+                    .as_ref()
+                    .and_then(|dp| {
+                        dp.read_session_meta_fields_map(&workspace_id, &resolved_sid)
+                            .ok()
+                            .flatten()
+                    })
+                    .and_then(|fields| {
+                        fields
+                            .get("configOptions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                    })
+            });
+            if let Some(opts) = resolved_config_options {
+                val_obj.insert("configOptions".to_string(), Value::Array(opts));
+            }
 
             items.push(McpSessionStatusItem {
                 session_id: resolved_sid,

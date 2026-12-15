@@ -1,6 +1,6 @@
 use super::{
     ArchiveTombstoneMap, DaemonDependencies, LocalProjectDeleteCoordinator, LoroSessionRunner,
-    RoostMutatedCallback,
+    PreviewCleanupCallback, RoostMutatedCallback,
 };
 use crate::kernel_action_exec::{
     LoroActionStep, SessionSlot, execute_or_classify_loro_action, forward_loro_permission_reply,
@@ -387,6 +387,23 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_supervisor_wake_callback(&self, cb: SupervisorWakeCallback) {
         *self.supervisor_wake.write() = Some(cb);
+    }
+
+    pub(crate) fn set_preview_cleanup_callback(&self, cb: PreviewCleanupCallback) {
+        *self.preview_cleanup.write() = Some(cb);
+    }
+
+    pub(crate) fn close_session_preview(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        let Some(cb) = self.preview_cleanup.read().clone() else {
+            return;
+        };
+        cb(
+            workspace_id,
+            session_id,
+            "session_ended",
+            self.data_dir.clone(),
+            self.current_tonbo_hold(),
+        );
     }
 
     #[cfg(test)]

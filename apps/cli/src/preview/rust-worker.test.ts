@@ -764,4 +764,89 @@ describe('createRustPreviewWorker', () => {
     expect((rev.result as S.SessionPreviewRevokeResponse).success).toBe(true);
     expect(dlSignal?.aborted).toBe(true);
   });
+
+  it('cleans up tunnels and endpoints across mismatched runtimeBaseUrl/empty owner and on stopProcess revoke', async () => {
+    let exitedCode: number | undefined;
+    let tunnelStopped = false;
+    vi.mocked(startCloudflaredProcess).mockImplementationOnce(async (options) => {
+      proxyOrigin = options.proxyOrigin;
+      const exited = Promise.withResolvers<CloudflaredError | null>();
+      return {
+        origin: 'https://synthetic-cleanup-preview.trycloudflare.com',
+        registered: Promise.resolve(),
+        closed: exited.promise,
+        stop: async () => {
+          tunnelStopped = true;
+          exited.resolve(null);
+        },
+      };
+    });
+    const upserts: Array<Record<string, unknown>> = [];
+    const h = startWorkerHarness({
+      idleTimeoutMs: 25,
+      idleCheckIntervalMs: 15,
+      onExit: (code) => {
+        exitedCode = code;
+      },
+      hostHandler: (method, params) => {
+        if (method === 'upsert-preview-state') {
+          upserts.push(params);
+          return { ok: true };
+        }
+        throw new Error(`Unexpected host method: ${method}`);
+      },
+    });
+    harnesses.push(h);
+
+    await h.call({
+      method: 'session/preview-create',
+      owner: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-create',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: ownerId,
+        target: target(),
+        approval: approvalFor(ownerId),
+      },
+    });
+    await h.call({
+      method: 'session/preview-endpoint-acquire',
+      owner: ownerId,
+      runtimeBaseUrl: 'https://runtime.example.test',
+      params: {
+        type: 'session/preview-endpoint-acquire',
+        machineId,
+        workspaceId,
+        sessionId,
+        requestedByUserId: ownerId,
+        target: target(),
+      },
+    });
+
+    // Simulate cleanup sent with empty owner and null runtimeBaseUrl (e.g., deleted session meta).
+    const cleanup = await h.call({
+      method: 'session/preview-cleanup',
+      owner: '',
+      runtimeBaseUrl: null,
+      params: {
+        machineId,
+        workspaceId,
+        sessionId,
+        reason: 'session_ended',
+      },
+    });
+    expect(cleanup.result).toMatchObject({ success: true });
+    expect(tunnelStopped).toBe(true);
+    expect((upserts.at(-1)?.preview as S.SessionPreviewDocState)?.connection?.status).toBe(
+      'closed'
+    );
+
+    // Worker becomes idle once cleanup clears both tunnel and endpoints.
+    await vi.waitFor(() => {
+      expect(exitedCode).toBe(0);
+    });
+  });
 });

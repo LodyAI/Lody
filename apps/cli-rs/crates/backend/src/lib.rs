@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cloud_attachments;
+pub mod cloud_auth;
 pub mod cloud_bridge;
 pub mod cloud_config;
 pub mod cloud_link;
@@ -21,6 +22,13 @@ pub mod sync_fsm;
 pub use cloud_attachments::{
     CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_allowed_image_mime,
     resolve_file_mime_type,
+};
+pub use cloud_auth::{
+    CloudAuthEndpoints, DaemonStartAuthPreflight, MACHINE_PAIRING_TOKEN_PREFIX,
+    StandaloneAuthOutcome, ValidateCliTokenOutcome, ValidatedUser,
+    check_daemon_start_auth_preflight, exchange_machine_pairing_token_blocking,
+    is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
+    validate_cli_token_blocking, write_credentials_v3,
 };
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;

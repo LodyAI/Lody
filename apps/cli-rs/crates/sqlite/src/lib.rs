@@ -197,6 +197,7 @@ pub struct SqliteStore {
     conn: Mutex<Connection>,
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 pub(crate) fn restrict_private_db_files(db_path: &Path) {
     #[cfg(unix)]
     {
@@ -218,10 +219,6 @@ pub(crate) fn restrict_private_db_files(db_path: &Path) {
                     .log_debug_if_err("sqlite_db.chmod_sidecar");
             }
         }
-    }
-    #[cfg(not(unix))]
-    {
-        drop(db_path);
     }
 }
 

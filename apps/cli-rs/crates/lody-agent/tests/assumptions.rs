@@ -86,6 +86,7 @@ fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces
         env: BTreeMap::new(),
         mcp_mounts: Vec::new(),
         resume_session_id: None,
+        session_config: None,
     };
     let session1 = launcher
         .launch_session(&spec, Arc::new(ChannelSink(tx1)))
@@ -198,6 +199,7 @@ fn acknowledged_steer_enforces_three_state_verdict_boundary() {
         env: BTreeMap::new(),
         mcp_mounts: Vec::new(),
         resume_session_id: None,
+        session_config: None,
     };
     let session = launcher
         .launch_session(&spec, Arc::new(ChannelSink(tx)))
@@ -509,6 +511,7 @@ rl.on('line', (line) => {
                     },
                 }],
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChannelSink(ev_tx)),
         )
@@ -835,6 +838,7 @@ rl.on('line', (line) => {
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChanSink(tx)),
         )
@@ -1024,6 +1028,7 @@ rl.on("line", (line) => {
                     },
                 }],
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChanSink(tx)),
         )
@@ -1148,6 +1153,7 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             env: BTreeMap::new(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         };
         let (tx1, _rx1) = mpsc::channel();
         let s1 = launcher
@@ -1180,6 +1186,7 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             env: BTreeMap::new(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         };
         let (tx, _rx) = mpsc::channel();
         let started = Instant::now();
@@ -1229,6 +1236,7 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
                 },
             }],
             resume_session_id: None,
+            session_config: None,
         };
         let (tx, rx) = mpsc::channel();
         let session = launcher
@@ -1271,6 +1279,7 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             env: BTreeMap::new(),
             mcp_mounts: Vec::new(),
             resume_session_id: Some("prev-load-sess".to_string()),
+            session_config: None,
         };
         let (tx, _rx) = mpsc::channel();
         let session = launcher
@@ -1307,6 +1316,7 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             env: BTreeMap::new(),
             mcp_mounts: Vec::new(),
             resume_session_id: Some("auth-sess-1".to_string()),
+            session_config: None,
         };
         let (tx, _rx) = mpsc::channel();
         let err = match launcher.launch_session(&spec, Arc::new(ChannelSink(tx))) {
@@ -1343,6 +1353,7 @@ fn scripted_acp_behave_adversarial_matrix_without_sleeps() {
             env: BTreeMap::new(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         };
         let (tx, rx) = mpsc::channel();
         let session = launcher
@@ -1557,6 +1568,7 @@ rl.on("line", (line) => {
                         },
                     ],
                     resume_session_id: None,
+                    session_config: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -1588,6 +1600,7 @@ rl.on("line", (line) => {
                     env,
                     mcp_mounts: Vec::new(),
                     resume_session_id: Some("v2-res-1".to_string()),
+                    session_config: None,
                 },
                 Arc::new(ChannelSink(tx_r)),
             )
@@ -1611,6 +1624,7 @@ rl.on("line", (line) => {
                     env,
                     mcp_mounts: Vec::new(),
                     resume_session_id: Some("kimi-res-1".to_string()),
+                    session_config: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -1634,6 +1648,7 @@ rl.on("line", (line) => {
                     env,
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
+                    session_config: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -1832,6 +1847,7 @@ rl.on('line', (line) => {{
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChannelSink(tx)),
         )
@@ -1964,6 +1980,7 @@ rl.on('line', (line) => {{
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(NoopSink(v2_tx)),
         )
@@ -2054,6 +2071,7 @@ rl.on('line', (line) => {{
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(NoopSink(v1_tx)),
         )
@@ -2235,6 +2253,7 @@ rl.on('line', async (line) => {
                     ]),
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
+                    session_config: None,
                 },
                 Arc::new(ChannelSink(tx)),
             )
@@ -2449,6 +2468,7 @@ rl.on('line', async (line) => {
             ]),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         },
         Arc::new(ChannelSink(tx)),
         Duration::from_secs(10),
@@ -2493,6 +2513,7 @@ rl.on('line', async (line) => {
             ]),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         },
         Arc::new(ChannelSink(tx2)),
         Duration::from_secs(10),
@@ -2537,6 +2558,7 @@ rl.on('line', async (line) => {
             ]),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         },
         Arc::new(ChannelSink(tx3)),
         Duration::from_secs(10),
@@ -2652,6 +2674,7 @@ rl.on('line', async (line) => {
                 ]),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             "arch-1",
             true,
@@ -2833,6 +2856,7 @@ rl.on('line', async (line) => {
             ]),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         },
         Arc::new(ChannelSink(tx)),
         Duration::from_secs(10),

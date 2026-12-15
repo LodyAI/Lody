@@ -38,6 +38,7 @@ impl ArtifactRegistryPort for TestWorkdirArtifacts {
             env: config.env.clone(),
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 }
@@ -1138,6 +1139,7 @@ async fn loro_worktree_stdio_acp_sends_worktree_in_session_new_cwd_and_subproces
                 env: config.env.clone(),
                 mcp_mounts,
                 resume_session_id: None,
+                session_config: None,
             })
         }
     }

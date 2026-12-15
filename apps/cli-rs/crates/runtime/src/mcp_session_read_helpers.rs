@@ -38,6 +38,7 @@ pub(super) struct NormalizedSessionMeta {
     pub(super) execution_context: Value,
     pub(super) branch: Option<String>,
     pub(super) pull_requests: Vec<NormalizedPr>,
+    pub(super) config_options: Option<Vec<Value>>,
     pub(super) history_backend: Option<String>,
     pub(super) latest_user_msg_id: Option<String>,
     pub(super) last_handled_user_msg_id: Option<String>,
@@ -74,6 +75,7 @@ impl NormalizedSessionMeta {
             execution_context: json!({ "kind": "chat" }),
             branch: None,
             pull_requests: Vec::new(),
+            config_options: None,
             history_backend: None,
             latest_user_msg_id: None,
             last_handled_user_msg_id: None,
@@ -348,6 +350,10 @@ pub(super) fn normalize_meta_from_fields(
             .or_else(|| non_empty_str(fields, "baseBranch"))
             .map(ToOwned::to_owned),
         pull_requests: parse_pull_requests(fields),
+        config_options: fields
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .cloned(),
         history_backend: non_empty_str(fields, "historyBackend").map(ToOwned::to_owned),
         latest_user_msg_id: non_empty_str(fields, "latestUserMsgId").map(ToOwned::to_owned),
         last_handled_user_msg_id: non_empty_str(fields, "lastHandledUserMsgId")

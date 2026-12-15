@@ -38,6 +38,35 @@ impl DaemonRuntime {
             }
         });
         runner.set_supervisor_wake_callback(Arc::clone(&wake));
+        let preview_worker = Arc::downgrade(&self.preview_worker);
+        let preview_ctx = crate::web_preview::LaunchContext::from_runtime(self);
+        let preview_engine = Arc::clone(&self.deps.engine);
+        let preview_connected = self.is_connected_composition();
+        let preview_artifacts = self.deps.artifacts.source().clone();
+        runner.set_preview_cleanup_callback(Arc::new(move |ws, sid, reason, data_dir, hold| {
+            let Some(worker) = preview_worker.upgrade() else {
+                return;
+            };
+            let mut ctx = preview_ctx.clone();
+            if data_dir.is_some() {
+                ctx.project_catalog_data_dir = data_dir;
+            }
+            ctx.tonbo_hold = hold;
+            let ordinary = matches!(
+                preview_engine.read_workspace_security_mode(ws),
+                Ok(lody_ports::WorkspaceSecurityMode::Plaintext)
+            );
+            let runtime_base_url = match &preview_artifacts {
+                lody_ports::ManagedArtifactSource::PublicDefault { base_url }
+                | lody_ports::ManagedArtifactSource::Mirror { base_url }
+                    if ordinary && preview_connected =>
+                {
+                    Some(base_url.clone())
+                }
+                _ => None,
+            };
+            worker.close_session_with_ctx(&ctx, ws, sid, reason, runtime_base_url);
+        }));
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,

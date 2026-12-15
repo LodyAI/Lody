@@ -291,16 +291,24 @@ pub(super) async fn upsert_meta_fields_cas(
     ))
 }
 
+pub(super) async fn read_machine_rows(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    machine_id: &str,
+) -> Option<Vec<lody_mobile_projection::FlockRow>> {
+    let mf_room = RoomKey::flock(machine_flock_id(ws, &MachineId(machine_id.to_string())));
+    let scan = scan_flock_room_all(runtime.repo_client(), ws, mf_room)
+        .await
+        .ok()?;
+    Some(map_to_flock_rows(&scan.rows))
+}
+
 pub(super) async fn read_machine_doc_fields(
     runtime: &LodyClientRuntime,
     ws: &WorkspaceId,
     machine_id: &str,
 ) -> Option<BTreeMap<String, Value>> {
-    let mf_room = RoomKey::flock(machine_flock_id(ws, &MachineId(machine_id.to_string())));
-    let scan = scan_flock_room_all(runtime.repo_client(), ws, mf_room)
-        .await
-        .ok()?;
-    let rows = map_to_flock_rows(&scan.rows);
+    let rows = read_machine_rows(runtime, ws, machine_id).await?;
     let doc_id = format!("machine-{machine_id}");
     let fields: BTreeMap<String, Value> =
         doc_fields_from_meta(&rows, &doc_id).into_iter().collect();

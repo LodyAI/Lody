@@ -149,6 +149,7 @@ impl ArtifactRegistryPort for ScriptedArtifacts {
             env,
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 
@@ -1130,6 +1131,7 @@ impl ArtifactRegistryPort for DummyArtifacts {
             env: cfg.env.clone(),
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
     fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {

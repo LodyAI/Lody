@@ -8,7 +8,6 @@ use lody_ports::{
     AutomationWaitCompletion, AutomationWaitRecord, AutomationWaitState, AutomationWorkspaceScope,
     PortError, PortErrorKind, PortResult, SessionId, TurnId, UserId,
 };
-use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
@@ -173,6 +172,7 @@ fn ensure_private_dir(dir: &Path) -> PortResult<()> {
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .log_debug_if_err("automation_db.chmod_dir");
@@ -180,9 +180,11 @@ fn ensure_private_dir(dir: &Path) -> PortResult<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn restrict_private_file(path: &Path) {
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .log_debug_if_err("automation_db.chmod_file");
@@ -1223,8 +1225,10 @@ impl AutomationStorePort for SqliteAutomationStore {
                         | AutomationReceiptState::Running
                         | AutomationReceiptState::Unknown
                 ) {
+                    rcpt.retry_at = Some(now_ms);
                     AutomationReceiptState::Cancelling
                 } else {
+                    rcpt.retry_at = None;
                     AutomationReceiptState::Superseded
                 };
                 rcpt.reason = Some("guard:slot_superseded".to_string());
@@ -1974,6 +1978,50 @@ impl AutomationStorePort for SqliteAutomationStore {
         Ok(())
     }
 
+    fn update_receipt_if_state(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        receipt_id: &str,
+        expected_state: AutomationReceiptState,
+        patch: &AutomationReceiptPatch,
+    ) -> PortResult<bool> {
+        let conn_arc = self.connection_for(scope)?;
+        let mut conn = conn_arc.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM receipts WHERE id = ?1",
+                params![receipt_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let Some(raw) = raw else {
+            return Ok(false);
+        };
+        let mut receipt: AutomationReceiptRecord = serde_json::from_str(&raw)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        if receipt.state != expected_state {
+            return Ok(false);
+        }
+        receipt.state = patch.state;
+        receipt.reason = patch.reason.clone();
+        if patch.turn_id.is_some() {
+            receipt.turn_id = patch.turn_id.clone();
+        }
+        receipt.attempts = patch.attempts;
+        receipt.retry_at = patch.retry_at;
+        receipt.updated_at = patch.now_ms;
+        write_receipt_tx(&tx, &receipt)?;
+        if receipt.state.is_terminal() {
+            disable_condition_rule_tx(&tx, &receipt, patch.now_ms)?;
+        }
+        tx.commit().map_err(map_sql_err)?;
+        Ok(true)
+    }
+
     fn read_session_settings(
         &self,
         scope: &AutomationWorkspaceScope,
@@ -2292,7 +2340,17 @@ impl AutomationStorePort for SqliteAutomationStore {
                  FROM waits w
                  JOIN wait_reads r ON r.wait_id = w.id
                  WHERE r.resource = ?1
-                   AND w.state IN ('waiting', 'checking')",
+                   AND (
+                     w.state IN ('waiting', 'checking')
+                     OR (
+                       w.state = 'matched'
+                       AND EXISTS (
+                         SELECT 1 FROM receipts rcpt
+                         WHERE rcpt.id = w.invocation_id
+                           AND rcpt.state IN ('accepted','waiting','resolved','submitting','queued','running','blocked','unknown','cancelling')
+                       )
+                     )
+                   )",
             )
             .map_err(map_sql_err)?;
         let rows = stmt

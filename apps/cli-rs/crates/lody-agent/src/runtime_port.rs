@@ -428,6 +428,7 @@ mod tests {
             env: BTreeMap::new(),
             mcp_mounts: Vec::new(),
             resume_session_id: None,
+            session_config: None,
         };
         let err = match runtime.launch_session(&spec, Arc::new(NoopSink)) {
             Ok(_) => panic!("expected unavailable error"),

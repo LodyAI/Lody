@@ -498,6 +498,12 @@ impl SignedRequestReplayCache {
 }
 
 /// Unified daemon-side E2EE remote RPC authorization & `rpc-secret v2` gateway.
+struct ResolvedEncryptedPreviewDevice {
+    trust: Arc<dyn E2eeWorkspaceTrustPort>,
+    trust_state: E2eeWorkspaceTrustState,
+    device: E2eeLedgerDeviceRecord,
+}
+
 pub struct E2eeRemoteRpcGateway {
     machine_id: MachineId,
     clock: Arc<dyn ClockPort>,
@@ -859,6 +865,148 @@ impl E2eeRemoteRpcGateway {
         self.machine_sharing.lock().stop();
     }
 
+    pub(crate) fn workspace_security_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        self.engine.read_workspace_security_mode(workspace_id)
+    }
+
+    fn resolve_encrypted_preview_device(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_pubkey_hex: &str,
+        requester_account_id: &UserId,
+    ) -> PortResult<Option<ResolvedEncryptedPreviewDevice>> {
+        let Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }) =
+            self.engine.read_workspace_security_mode(workspace_id)
+        else {
+            return Ok(None);
+        };
+        let trust = Arc::clone(&self.trust.read());
+        let Some(trust_state) = trust.workspace_trust(workspace_id)? else {
+            return Ok(None);
+        };
+        if hex::encode(trust_state.genesis) != genesis_hash {
+            return Ok(None);
+        }
+        let Ok(device_id) = decode_hex_32(device_pubkey_hex, "devicePubkeyHex") else {
+            return Ok(None);
+        };
+        let Some(device) = trust.resolve_device(workspace_id, &device_id)? else {
+            return Ok(None);
+        };
+        if device.is_recovery || device.revoked || &device.user_id != requester_account_id {
+            return Ok(None);
+        }
+        Ok(Some(ResolvedEncryptedPreviewDevice {
+            trust,
+            trust_state,
+            device,
+        }))
+    }
+
+    /// Evaluates verified ledger and cached `MachineSharingV4` authority for encrypted preview access.
+    pub(crate) fn verify_encrypted_session_preview_access_cached(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_pubkey_hex: &str,
+        requester_account_id: &UserId,
+        session_id: &SessionId,
+        local_project_id_override: Option<&LocalProjectId>,
+    ) -> PortResult<Option<bool>> {
+        let Some(ResolvedEncryptedPreviewDevice {
+            trust,
+            trust_state,
+            device,
+        }) = self.resolve_encrypted_preview_device(
+            workspace_id,
+            device_pubkey_hex,
+            requester_account_id,
+        )?
+        else {
+            return Ok(Some(false));
+        };
+        let ms_scope = MachineSharingScope {
+            workspace_id: workspace_id.clone(),
+            genesis_hash: hex::encode(trust_state.genesis),
+            machine_id: self.machine_id.clone(),
+            owner_membership_id: trust_state.owner_membership_id.clone(),
+            generation: trust_state.generation.clone(),
+        };
+        let local_project_id = local_project_id_override.cloned().or_else(|| {
+            self.engine
+                .read_session_meta(workspace_id, session_id)
+                .ok()
+                .flatten()
+                .and_then(|meta| meta.local_project_id)
+        });
+        let effective_clock = EffectiveGatewayClock {
+            inner: self.clock.as_ref(),
+            server_ms: trust.authenticated_wall_clock_ms(),
+        };
+        let decision = self.machine_sharing.lock().authorize_from_cache(
+            &effective_clock,
+            &ms_scope,
+            &device.membership_id,
+            local_project_id.as_ref(),
+            None,
+        )?;
+        Ok(match decision {
+            MachineExecutionDecision::Allowed { .. } => Some(true),
+            MachineExecutionDecision::Denied {
+                reason: MachineExecutionDenialReason::PolicyUnavailable,
+            } => None,
+            MachineExecutionDecision::Denied { .. } => Some(false),
+        })
+    }
+
+    /// Evaluates full ledger and `MachineSharingV4` authority for encrypted preview access.
+    pub(crate) async fn verify_encrypted_session_preview_access_async(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_pubkey_hex: &str,
+        requester_account_id: &UserId,
+        session_id: &SessionId,
+        local_project_id_override: Option<&LocalProjectId>,
+    ) -> PortResult<bool> {
+        let Some(ResolvedEncryptedPreviewDevice {
+            trust,
+            trust_state,
+            device,
+        }) = self.resolve_encrypted_preview_device(
+            workspace_id,
+            device_pubkey_hex,
+            requester_account_id,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(policy) = e2ee_rpc_policy("session/preview-create") else {
+            return Ok(false);
+        };
+        let target = E2eeFeatureTarget::Session {
+            session_id: session_id.0.clone(),
+        };
+        match self
+            .evaluate_machine_sharing(
+                &trust,
+                &trust_state,
+                &device,
+                policy,
+                &target,
+                workspace_id,
+                local_project_id_override,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind == PortErrorKind::Forbidden => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_machine_sharing(
         &self,
         trust: &Arc<dyn E2eeWorkspaceTrustPort>,
@@ -867,6 +1015,7 @@ impl E2eeRemoteRpcGateway {
         policy: E2eeRpcPolicy,
         target: &E2eeFeatureTarget,
         workspace_id: &WorkspaceId,
+        local_project_id_override: Option<&LocalProjectId>,
     ) -> PortResult<MachineExecutionAllowReason> {
         let ms_scope = MachineSharingScope {
             workspace_id: workspace_id.clone(),
@@ -881,12 +1030,15 @@ impl E2eeRemoteRpcGateway {
                 Some(LocalProjectId(local_project_id.clone()))
             }
             E2eeFeatureTarget::Session { session_id }
-            | E2eeFeatureTarget::SessionRead { session_id } => self
-                .engine
-                .read_session_meta(workspace_id, &SessionId(session_id.clone()))
-                .ok()
-                .flatten()
-                .and_then(|meta| meta.local_project_id),
+            | E2eeFeatureTarget::SessionRead { session_id } => {
+                local_project_id_override.cloned().or_else(|| {
+                    self.engine
+                        .read_session_meta(workspace_id, &SessionId(session_id.clone()))
+                        .ok()
+                        .flatten()
+                        .and_then(|meta| meta.local_project_id)
+                })
+            }
             E2eeFeatureTarget::Machine => None,
         };
 
@@ -1119,6 +1271,7 @@ impl E2eeRemoteRpcGateway {
                 policy,
                 &target,
                 &request.workspace_id,
+                None,
             )
             .await?;
 

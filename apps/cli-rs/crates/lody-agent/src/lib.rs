@@ -38,7 +38,6 @@ use lody_ports::{
     IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError,
     PortErrorKind, PortResult,
 };
-use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use session::ConnState;
@@ -105,10 +104,8 @@ impl ManagedArtifactInstaller {
         base
     }
 
-    /// Resolution prepares directories and locates executables before the
-    /// runtime merges the command-specific environment into the spawn spec.
-    pub fn with_launch_paths(mut self, mut host: BTreeMap<String, String>) -> Self {
-        host.retain(|k, _| matches!(k.as_str(), "HOME" | "USERPROFILE" | "PATH" | "SystemRoot"));
+    /// Stores host environment defaults for builtin/registry launch, probe, and auth resolution.
+    pub fn with_launch_paths(mut self, host: BTreeMap<String, String>) -> Self {
         self.launch_paths = host;
         self
     }
@@ -140,16 +137,14 @@ impl ManagedArtifactInstaller {
         Ok(sha256_bytes_hex(&bytes).eq_ignore_ascii_case(expected_sha256))
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn mark_executable(path: &Path) {
         #[cfg(unix)]
         {
+            use lody_telemetry::ResultObserveExt as _;
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))
                 .log_debug_if_err("acp.chmod_runtime");
-        }
-        #[cfg(not(unix))]
-        {
-            drop(path);
         }
     }
 
@@ -371,15 +366,17 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
         mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         let noop = |_p: AcpBinaryProgress| {};
-        let launch_req = launch::LaunchRequest::new(
+        let launch_paths = self.merged_launch_paths(config);
+        let mut launch_req = launch::LaunchRequest::new(
             &self.in_flight,
             &self.source,
             &self.install_root,
             self.proxy_url.as_deref(),
             config,
-            &self.launch_paths,
+            &launch_paths,
             &noop,
         );
+        launch_req.cwd = Some(cwd);
         let launch = launch::resolve(&launch_req).map_err(PortError::from)?;
         Ok(AcpSpawnSpec {
             adapter_id: format!("{}:{}", config.cli_type, config.agent_type),
@@ -389,6 +386,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             env: launch.env,
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 }
@@ -792,6 +790,7 @@ rl.on("line", line => {
                     },
                 ],
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(NoopAcpEventSink),
             Duration::from_secs(5),
@@ -878,6 +877,7 @@ rl.on("line", (line) => {
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(NoopAcpEventSink),
             Duration::from_secs(10),
@@ -937,6 +937,7 @@ rl.on("line", (line) => {
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(NoopAcpEventSink),
             Duration::from_secs(10),
@@ -1052,6 +1053,7 @@ rl.on("line", (line) => {
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1145,6 +1147,7 @@ rl.on("line", (line) => {{
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1261,6 +1264,7 @@ rl.on("line", (line) => {{
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: None,
+                session_config: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1376,6 +1380,7 @@ rl.on("line", (line) => {{
                 env: BTreeMap::new(),
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("orig-native-sid".to_string()),
+                session_config: None,
             },
             Arc::new(ChannelEventSink(tx)),
             Duration::from_secs(10),
@@ -1407,6 +1412,7 @@ rl.on("line", (line) => {{
                 env: BTreeMap::from([("LOAD_ERR_MODE".to_string(), "not_found".to_string())]),
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("missing-sid".to_string()),
+                session_config: None,
             },
             Arc::new(ChannelEventSink(tx2)),
             Duration::from_secs(10),
@@ -1430,6 +1436,7 @@ rl.on("line", (line) => {{
                 env: BTreeMap::from([("LOAD_ERR_MODE".to_string(), "not_found".to_string())]),
                 mcp_mounts: Vec::new(),
                 resume_session_id: Some("missing-sid".to_string()),
+                session_config: None,
             },
             Arc::new(ChannelEventSink(tx3)),
         ) {
@@ -1512,6 +1519,7 @@ rl.on("line", (line) => {{
                     env: BTreeMap::new(),
                     mcp_mounts: Vec::new(),
                     resume_session_id: None,
+                    session_config: None,
                 },
                 Arc::new(ChannelEventSink(tx)),
                 Duration::from_secs(10),

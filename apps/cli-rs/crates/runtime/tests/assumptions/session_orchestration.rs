@@ -898,6 +898,7 @@ impl lody_ports::ArtifactRegistryPort for StubArtifacts {
             cwd: cwd.to_path_buf(),
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 

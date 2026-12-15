@@ -13,7 +13,7 @@ use loro_e2ee::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -607,7 +607,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> PortResult<()> {
     Ok(())
 }
 
-pub(super) fn atomic_write_private_file(target: &Path, content: &[u8]) -> PortResult<()> {
+pub(crate) fn atomic_write_private_file(target: &Path, content: &[u8]) -> PortResult<()> {
     let dir = target
         .parent()
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing parent dir"))?;
@@ -657,7 +657,7 @@ pub(super) fn atomic_write_private_file(target: &Path, content: &[u8]) -> PortRe
     }
     #[cfg(unix)]
     {
-        if let Ok(d) = File::open(dir) {
+        if let Ok(d) = fs::File::open(dir) {
             d.sync_all()
                 .log_trace_if_err("e2ee_machine_controller.sync_parent_dir");
         }

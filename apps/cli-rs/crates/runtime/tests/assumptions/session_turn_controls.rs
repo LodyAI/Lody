@@ -709,6 +709,7 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
                 cwd: cwd.to_path_buf(),
                 mcp_mounts,
                 resume_session_id: None,
+                session_config: None,
             })
         }
         fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
@@ -2579,6 +2580,7 @@ mod wave_b_controls {
                 cwd: cwd.to_path_buf(),
                 mcp_mounts,
                 resume_session_id: None,
+                session_config: None,
             })
         }
         fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {

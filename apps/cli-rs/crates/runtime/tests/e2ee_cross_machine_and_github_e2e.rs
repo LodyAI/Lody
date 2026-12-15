@@ -93,6 +93,7 @@ impl ArtifactRegistryPort for StubArtifacts {
             env: BTreeMap::new(),
             mcp_mounts,
             resume_session_id: None,
+            session_config: None,
         })
     }
 }

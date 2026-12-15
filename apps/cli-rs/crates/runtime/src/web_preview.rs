@@ -1,4 +1,5 @@
 use crate::DaemonRuntime;
+use crate::tonbo_hold::TonboHoldManager;
 use lody_ports::{
     BackendPort, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId,
     MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
@@ -9,7 +10,7 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read, Write},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -53,19 +54,22 @@ struct PendingCandidateState {
 }
 
 #[derive(Clone)]
-struct LaunchContext {
-    project_catalog_data_dir: Option<PathBuf>,
+pub(super) struct LaunchContext {
+    pub(super) project_catalog_data_dir: Option<PathBuf>,
     artifact_source: ManagedArtifactSource,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     backend: Option<Arc<dyn BackendPort>>,
+    e2ee_gateway: Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
+    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     machine_id: MachineId,
     clock: Arc<dyn ClockPort>,
+    pub(super) tonbo_hold: Arc<TonboHoldManager>,
 }
 
 impl LaunchContext {
-    fn from_runtime(rt: &DaemonRuntime) -> Self {
+    pub(super) fn from_runtime(rt: &DaemonRuntime) -> Self {
         Self {
             project_catalog_data_dir: rt.project_catalog_data_dir.clone(),
             artifact_source: rt.deps.artifacts.source().clone(),
@@ -73,8 +77,11 @@ impl LaunchContext {
             data_plane: rt.data_plane.clone(),
             push_sink_slot: Arc::clone(&rt.push_sink_slot),
             backend: rt.deps.backend.clone(),
+            e2ee_gateway: Arc::clone(&rt.e2ee_gateway),
+            owned_tokio: rt.owned_tokio.clone(),
             machine_id: rt.deps.machine_id.clone(),
             clock: Arc::clone(&rt.deps.clock),
+            tonbo_hold: Arc::clone(&rt.tonbo_hold),
         }
     }
 
@@ -88,19 +95,145 @@ impl LaunchContext {
 }
 
 #[derive(Default)]
+struct WorkerHoldState {
+    closed: bool,
+    live_sessions: BTreeMap<(String, String), Value>,
+    live_endpoints: BTreeMap<(String, String), BTreeSet<String>>,
+}
+
+struct WorkerHoldTracker {
+    tonbo_hold: Arc<TonboHoldManager>,
+    state: Mutex<WorkerHoldState>,
+}
+
+impl WorkerHoldTracker {
+    fn new(tonbo_hold: Arc<TonboHoldManager>) -> Self {
+        Self {
+            tonbo_hold,
+            state: Mutex::new(WorkerHoldState::default()),
+        }
+    }
+
+    fn tunnel_hold_id(ws: &str, sid: &str) -> String {
+        format!("preview:tunnel:{ws}:{sid}")
+    }
+
+    fn endpoint_hold_id(ws: &str, sid: &str, eid: &str) -> String {
+        format!("preview:endpoint:{ws}:{sid}:{eid}")
+    }
+
+    fn set_tunnel_active(&self, ws: &str, sid: &str, state: &Value) {
+        let mut guard = self.state.lock();
+        if guard.closed {
+            return;
+        }
+        guard
+            .live_sessions
+            .insert((ws.to_owned(), sid.to_owned()), state.clone());
+        self.tonbo_hold.begin_work(Self::tunnel_hold_id(ws, sid));
+    }
+
+    fn clear_tunnel(&self, ws: &str, sid: &str) {
+        let mut guard = self.state.lock();
+        guard.live_sessions.remove(&(ws.to_owned(), sid.to_owned()));
+        self.tonbo_hold.end_work(&Self::tunnel_hold_id(ws, sid));
+    }
+
+    fn add_endpoint(&self, ws: &str, sid: &str, eid: &str) {
+        let mut guard = self.state.lock();
+        if guard.closed {
+            return;
+        }
+        guard
+            .live_endpoints
+            .entry((ws.to_owned(), sid.to_owned()))
+            .or_default()
+            .insert(eid.to_owned());
+        self.tonbo_hold
+            .begin_work(Self::endpoint_hold_id(ws, sid, eid));
+    }
+
+    fn remove_endpoint(&self, ws: &str, sid: &str, eid: &str) {
+        let mut guard = self.state.lock();
+        let key = (ws.to_owned(), sid.to_owned());
+        if let Some(eids) = guard.live_endpoints.get_mut(&key) {
+            eids.remove(eid);
+            if eids.is_empty() {
+                guard.live_endpoints.remove(&key);
+            }
+        }
+        self.tonbo_hold
+            .end_work(&Self::endpoint_hold_id(ws, sid, eid));
+    }
+
+    fn clear_session_endpoints(&self, ws: &str, sid: &str) {
+        let mut guard = self.state.lock();
+        if let Some(eids) = guard
+            .live_endpoints
+            .remove(&(ws.to_owned(), sid.to_owned()))
+        {
+            for eid in eids {
+                self.tonbo_hold
+                    .end_work(&Self::endpoint_hold_id(ws, sid, &eid));
+            }
+        }
+    }
+
+    fn take_all_for_exit(&self) -> BTreeMap<(String, String), Value> {
+        let mut guard = self.state.lock();
+        guard.closed = true;
+        let lost = std::mem::take(&mut guard.live_sessions);
+        for (ws, sid) in lost.keys() {
+            self.tonbo_hold.end_work(&Self::tunnel_hold_id(ws, sid));
+        }
+        let endpoints = std::mem::take(&mut guard.live_endpoints);
+        for ((ws, sid), eids) in endpoints {
+            for eid in eids {
+                self.tonbo_hold
+                    .end_work(&Self::endpoint_hold_id(&ws, &sid, &eid));
+            }
+        }
+        lost
+    }
+}
+
+type ActiveE2eeDevices = Arc<Mutex<BTreeMap<(String, String, String), (String, usize)>>>;
+
+struct ActiveE2eeDeviceGuard {
+    map: ActiveE2eeDevices,
+    key: (String, String, String),
+}
+
+impl Drop for ActiveE2eeDeviceGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock();
+        if let Some((_hex, count)) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Supervisor {
     worker: Mutex<Option<Worker>>,
     serial: AtomicU64,
     shutting_down: AtomicBool,
     script_override: Mutex<Option<(PathBuf, PathBuf)>>,
+    extra_worker_env: Mutex<BTreeMap<String, String>>,
     before_launch: Mutex<Option<BeforeLaunchHook>>,
     pending_candidates: Mutex<BTreeMap<(String, String), PendingCandidateState>>,
+    active_e2ee_devices: ActiveE2eeDevices,
 }
 
 struct Worker {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Pending,
     idle_exited: Arc<AtomicBool>,
+    holds: Arc<WorkerHoldTracker>,
     child: Arc<Mutex<Option<Child>>>,
     done: Arc<(Mutex<bool>, Condvar)>,
     reader: std::thread::JoinHandle<()>,
@@ -178,20 +311,20 @@ fn persist_loro_and_notify(
 fn persist_preview_state(
     dp: &Arc<dyn DataPlaneSyncPort>,
     sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
-    live_sessions: &Arc<Mutex<BTreeMap<(String, String), Value>>>,
+    holds: &WorkerHoldTracker,
     ws: &str,
     sid: &str,
     state: &Value,
     summary: &serde_json::Map<String, Value>,
 ) -> PortResult<()> {
-    persist_loro_and_notify(dp, sink, ws, sid, state, summary)?;
     let status = state.pointer("/connection/status").and_then(Value::as_str);
-    let key = (ws.to_owned(), sid.to_owned());
-    if matches!(status, Some("active" | "creating")) {
-        live_sessions.lock().insert(key, state.clone());
-    } else {
-        live_sessions.lock().remove(&key);
+    if !matches!(status, Some("active" | "creating")) {
+        // Clear tracking and Tonbo hold unconditionally even if Loro writeback fails.
+        holds.clear_tunnel(ws, sid);
+        return persist_loro_and_notify(dp, sink, ws, sid, state, summary);
     }
+    persist_loro_and_notify(dp, sink, ws, sid, state, summary)?;
+    holds.set_tunnel_active(ws, sid, state);
     Ok(())
 }
 
@@ -199,10 +332,11 @@ fn mark_runtime_lost_sessions(
     dp: &Arc<dyn DataPlaneSyncPort>,
     sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     clock: &Arc<dyn ClockPort>,
-    live_sessions: &Arc<Mutex<BTreeMap<(String, String), Value>>>,
+    holds: &WorkerHoldTracker,
+    persist_lost_state: bool,
 ) {
-    let lost = std::mem::take(&mut *live_sessions.lock());
-    if lost.is_empty() {
+    let lost = holds.take_all_for_exit();
+    if !persist_lost_state || lost.is_empty() {
         return;
     }
     let now_ms = clock.now_epoch_ms().as_u64();
@@ -270,6 +404,72 @@ fn write_host_rpc_response(
     }
 }
 
+fn workspace_is_ordinary(
+    e2ee_gateway: &crate::e2ee_gateway::E2eeRemoteRpcGateway,
+    ws: &str,
+) -> bool {
+    let trimmed = ws.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        e2ee_gateway.workspace_security_mode(&WorkspaceId(trimmed.to_owned())),
+        Ok(lody_ports::WorkspaceSecurityMode::Plaintext)
+    )
+}
+
+fn verify_e2ee_preview_access_blocking(
+    e2ee_gateway: &crate::e2ee_gateway::E2eeRemoteRpcGateway,
+    owned_tokio: Option<&Arc<tokio::runtime::Runtime>>,
+    ws: &WorkspaceId,
+    device_pubkey_hex: &str,
+    account_id: &UserId,
+    sid: &SessionId,
+    local_project_id: Option<&LocalProjectId>,
+) -> PortResult<bool> {
+    if let Some(cached) = e2ee_gateway.verify_encrypted_session_preview_access_cached(
+        ws,
+        device_pubkey_hex,
+        account_id,
+        sid,
+        local_project_id,
+    )? {
+        return Ok(cached);
+    }
+    let fut = e2ee_gateway.verify_encrypted_session_preview_access_async(
+        ws,
+        device_pubkey_hex,
+        account_id,
+        sid,
+        local_project_id,
+    );
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(|| handle.block_on(fut));
+    }
+    if let Some(rt) = owned_tokio {
+        return rt.block_on(fut);
+    }
+    std::thread::scope(|scope| {
+        let joined = scope.spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    PortError::from_source(PortErrorKind::Internal, "preview tokio runtime", err)
+                })?;
+            rt.block_on(fut)
+        });
+        joined.join().unwrap_or_else(|_| {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "preview thread panicked",
+            ))
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_host_rpc(
     id: String,
@@ -278,8 +478,11 @@ fn handle_host_rpc(
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     dp: Arc<dyn DataPlaneSyncPort>,
     sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
-    live_sessions: Arc<Mutex<BTreeMap<(String, String), Value>>>,
+    holds: Arc<WorkerHoldTracker>,
     backend: Option<Arc<dyn BackendPort>>,
+    e2ee_gateway: Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
+    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    active_e2ee_devices: ActiveE2eeDevices,
     machine_id: MachineId,
 ) {
     let outcome: Result<Value, String> = match method.as_str() {
@@ -293,17 +496,24 @@ fn handle_host_rpc(
                 write_host_rpc_response(&stdin, &id, Err("Invalid preview state payload".into()));
                 return;
             };
-            persist_preview_state(&dp, &sink, &live_sessions, ws, sid, state, summary)
+            persist_preview_state(&dp, &sink, &holds, ws, sid, state, summary)
                 .map(|()| json!({ "ok": true }))
                 .map_err(|e| e.message)
         }
-        "verify-control" => match backend {
-            Some(ref b) => b
-                .control_plane()
-                .verify_session_preview_control(&params)
-                .map_err(|e| e.message),
-            None => Err("Remote preview authorization is unavailable.".to_string()),
-        },
+        "verify-control" => {
+            let ws = params["intent"]["workspaceId"].as_str().unwrap_or("");
+            if !workspace_is_ordinary(&e2ee_gateway, ws) {
+                Err("Remote preview authorization is unavailable.".to_string())
+            } else {
+                match backend {
+                    Some(ref b) => b
+                        .control_plane()
+                        .verify_session_preview_control(&params)
+                        .map_err(|e| e.message),
+                    None => Err("Remote preview authorization is unavailable.".to_string()),
+                }
+            }
+        }
         "verify-session-access" => {
             let ws = params["workspaceId"].as_str().unwrap_or("").trim();
             let uid = params["requesterUserId"].as_str().unwrap_or("").trim();
@@ -312,6 +522,44 @@ fn handle_host_rpc(
                     "allowed": false,
                     "message": "Missing workspace or requester identity for preview access.",
                 }))
+            } else if !workspace_is_ordinary(&e2ee_gateway, ws) {
+                let sid = params["sessionId"].as_str().unwrap_or("").trim();
+                let ws_id = WorkspaceId(ws.to_owned());
+                let meta_project_id = (!sid.is_empty())
+                    .then(|| dp.read_session_meta_entry(&ws_id, sid).ok().flatten())
+                    .flatten()
+                    .and_then(|meta| meta.local_project_id.map(LocalProjectId));
+                let fallback_project_id = params["localProjectId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| LocalProjectId(s.to_owned()));
+                let local_project_id = meta_project_id.or(fallback_project_id);
+                let device_hex = active_e2ee_devices
+                    .lock()
+                    .get(&(ws.to_owned(), sid.to_owned(), uid.to_owned()))
+                    .map(|(hex, _)| hex.clone());
+                match device_hex {
+                    Some(hex) if !sid.is_empty() => match verify_e2ee_preview_access_blocking(
+                        &e2ee_gateway,
+                        owned_tokio.as_ref(),
+                        &ws_id,
+                        &hex,
+                        &UserId(uid.to_owned()),
+                        &SessionId(sid.to_owned()),
+                        local_project_id.as_ref(),
+                    ) {
+                        Ok(true) => Ok(json!({ "allowed": true })),
+                        Ok(false) | Err(_) => Ok(json!({
+                            "allowed": false,
+                            "message": "You do not have access to this machine or project preview.",
+                        })),
+                    },
+                    _ => Ok(json!({
+                        "allowed": false,
+                        "message": "Only an authorized member can manage this preview.",
+                    })),
+                }
             } else if let Some(ref b) = backend {
                 let local_project_id = params["localProjectId"]
                     .as_str()
@@ -390,8 +638,8 @@ fn has_ready_cached_node(data_dir: &Path) -> bool {
 }
 
 fn resolve_worker_host_env(data_dir: Option<&Path>) -> PortResult<lody_env::HostEnv> {
-    match lody_env::HostEnv::from_process() {
-        Ok(env) => Ok(env),
+    let mut env = match lody_env::HostEnv::from_process() {
+        Ok(env) => env,
         Err(err) => {
             let Some(dir) = data_dir else {
                 return Err(unavailable(format!(
@@ -404,9 +652,13 @@ fn resolve_worker_host_env(data_dir: Option<&Path>) -> PortResult<lody_env::Host
                 lody_env::keys::USER => Some("lody".to_string()),
                 _ => None,
             })
-            .map_err(|e| unavailable(format!("Web preview host environment unavailable: {e}")))
+            .map_err(|e| unavailable(format!("Web preview host environment unavailable: {e}")))?
         }
+    };
+    if let Some(dir) = data_dir {
+        env.data_dir = dir.to_path_buf();
     }
+    Ok(env)
 }
 
 impl Supervisor {
@@ -417,6 +669,11 @@ impl Supervisor {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_worker_override(&self, node: PathBuf, script: PathBuf) {
         *self.script_override.lock() = Some((node, script));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn set_worker_extra_env(&self, env: BTreeMap<String, String>) {
+        *self.extra_worker_env.lock() = env;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -483,6 +740,7 @@ impl Supervisor {
         }
         drop(w.reader.join());
         drop(w.stderr_thread.join());
+        drop(w.holds.take_all_for_exit());
     }
 
     fn launch_with_ctx(&self, ctx: &LaunchContext) -> PortResult<Worker> {
@@ -530,6 +788,7 @@ impl Supervisor {
                         | "LANG"
                         | "SSL_CERT_FILE"
                         | "SSL_CERT_DIR"
+                        | "NODE_EXTRA_CA_CERTS"
                         | "HTTP_PROXY"
                         | "HTTPS_PROXY"
                         | "ALL_PROXY"
@@ -544,6 +803,7 @@ impl Supervisor {
                 lody_env::keys::LODY_DATA_DIR,
                 host.data_dir.join("preview-runtime"),
             )
+            .envs(self.extra_worker_env.lock().clone())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -566,7 +826,7 @@ impl Supervisor {
         let child_slot = Arc::new(Mutex::new(Some(child)));
         let pending: Pending = Arc::default();
         let idle_exited = Arc::new(AtomicBool::new(false));
-        let live_sessions: Arc<Mutex<BTreeMap<(String, String), Value>>> = Arc::default();
+        let holds = Arc::new(WorkerHoldTracker::new(Arc::clone(&ctx.tonbo_hold)));
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -598,10 +858,13 @@ impl Supervisor {
         let stdin_for_reader = Arc::clone(&stdin_slot);
         let child_for_reader = Arc::clone(&child_slot);
         let idle_for_reader = Arc::clone(&idle_exited);
-        let live_for_reader = Arc::clone(&live_sessions);
+        let holds_for_reader = Arc::clone(&holds);
         let stderr_for_reader = Arc::clone(&stderr_tail);
         let done_for_reader = Arc::clone(&done);
         let backend = ctx.backend.clone();
+        let e2ee_gateway = Arc::clone(&ctx.e2ee_gateway);
+        let owned_tokio = ctx.owned_tokio.clone();
+        let active_e2ee_devices = Arc::clone(&self.active_e2ee_devices);
         let machine_id = ctx.machine_id.clone();
         let clock = Arc::clone(&ctx.clock);
 
@@ -626,13 +889,16 @@ impl Supervisor {
                     let stdin_cb = Arc::clone(&stdin_for_reader);
                     let dp_cb = Arc::clone(&dp);
                     let sink_cb = Arc::clone(&sink);
-                    let live_cb = Arc::clone(&live_for_reader);
+                    let holds_cb = Arc::clone(&holds_for_reader);
                     let backend_cb = backend.clone();
+                    let e2ee_cb = Arc::clone(&e2ee_gateway);
+                    let ot_cb = owned_tokio.clone();
+                    let devices_cb = Arc::clone(&active_e2ee_devices);
                     let mid_cb = machine_id.clone();
                     std::thread::spawn(move || {
                         handle_host_rpc(
-                            req_id, method, params, stdin_cb, dp_cb, sink_cb, live_cb, backend_cb,
-                            mid_cb,
+                            req_id, method, params, stdin_cb, dp_cb, sink_cb, holds_cb, backend_cb,
+                            e2ee_cb, ot_cb, devices_cb, mid_cb,
                         );
                     });
                     continue;
@@ -663,7 +929,7 @@ impl Supervisor {
                     continue;
                 };
                 if let Err(err) =
-                    persist_preview_state(&dp, &sink, &live_for_reader, ws, sid, state, summary)
+                    persist_preview_state(&dp, &sink, &holds_for_reader, ws, sid, state, summary)
                 {
                     lody_telemetry::tracing::warn!(error = %err, "preview document update failed");
                 }
@@ -694,9 +960,7 @@ impl Supervisor {
                 };
                 drop(sender.send(outcome));
             }
-            if !was_idle {
-                mark_runtime_lost_sessions(&dp, &sink, &clock, &live_for_reader);
-            }
+            mark_runtime_lost_sessions(&dp, &sink, &clock, &holds_for_reader, !was_idle);
             let (lock, cvar) = &*done_for_reader;
             *lock.lock() = true;
             cvar.notify_all();
@@ -706,6 +970,7 @@ impl Supervisor {
             stdin: stdin_slot,
             pending,
             idle_exited,
+            holds,
             child: child_slot,
             done,
             reader,
@@ -735,7 +1000,7 @@ impl Supervisor {
             let id = self.serial.fetch_add(1, Ordering::Relaxed);
             frame["id"] = json!(id);
             let (tx, rx) = mpsc::channel();
-            let (pending, stdin_ref) = {
+            let (pending, stdin_ref, holds) = {
                 let mut slot = self.worker.lock();
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return Err(unavailable("Web preview worker is shutting down"));
@@ -764,12 +1029,19 @@ impl Supervisor {
                     }
                     return Err(unavailable("Failed to write request to web preview worker"));
                 }
-                (Arc::clone(&w.pending), Arc::clone(&w.stdin))
+                (
+                    Arc::clone(&w.pending),
+                    Arc::clone(&w.stdin),
+                    Arc::clone(&w.holds),
+                )
             };
             let recv_res = rx.recv_timeout(timeout);
             pending.lock().remove(&id);
             match recv_res {
-                Ok(WorkerCallOutcome::Ok(val)) => return Ok(val),
+                Ok(WorkerCallOutcome::Ok(val)) => {
+                    sync_worker_holds_on_response(&holds, method, &frame, &val);
+                    return Ok(val);
+                }
                 Ok(WorkerCallOutcome::Err(err)) => return Err(err),
                 Ok(WorkerCallOutcome::WorkerIdleExited) => {
                     let mut slot = self.worker.lock();
@@ -822,6 +1094,24 @@ impl Supervisor {
         sid: &SessionId,
         reason: &str,
     ) {
+        let runtime_base_url = rt.resolve_preview_runtime_base_url(ws);
+        self.close_session_with_ctx(
+            &LaunchContext::from_runtime(rt),
+            ws,
+            &sid.0,
+            reason,
+            runtime_base_url,
+        );
+    }
+
+    pub(super) fn close_session_with_ctx(
+        &self,
+        ctx: &LaunchContext,
+        ws: &WorkspaceId,
+        sid: &str,
+        reason: &str,
+        runtime_base_url: Option<String>,
+    ) {
         let is_running = self
             .worker
             .lock()
@@ -830,27 +1120,80 @@ impl Supervisor {
         if !is_running {
             return;
         }
-        let owner = rt
-            .data_plane_slot
-            .read()
-            .clone()
-            .or_else(|| rt.data_plane.clone())
-            .and_then(|dp| dp.read_session_meta_entry(ws, &sid.0).ok().flatten())
+        let owner = ctx
+            .resolve_data_plane()
+            .ok()
+            .and_then(|dp| dp.read_session_meta_entry(ws, sid).ok().flatten())
             .and_then(|m| m.owner_user_id)
             .unwrap_or_default();
         let frame = json!({
             "owner": owner,
-            "runtimeBaseUrl": Value::Null,
+            "runtimeBaseUrl": runtime_base_url,
             "method": "session/preview-cleanup",
             "params": {
-                "machineId": rt.deps.machine_id.0,
+                "machineId": ctx.machine_id.0,
                 "workspaceId": ws.0,
-                "sessionId": sid.0,
+                "sessionId": sid,
                 "reason": reason,
             }
         });
-        self.call(rt, "session/preview-cleanup", frame)
+        self.call_with_ctx(ctx, "session/preview-cleanup", frame)
             .log_debug_if_err("preview session cleanup failed");
+    }
+}
+
+fn sync_worker_holds_on_response(
+    holds: &WorkerHoldTracker,
+    method: &str,
+    frame: &Value,
+    val: &Value,
+) {
+    let ws = frame["params"]["workspaceId"].as_str().unwrap_or("");
+    let sid = frame["params"]["sessionId"].as_str().unwrap_or("");
+    if ws.is_empty() || sid.is_empty() {
+        return;
+    }
+    match method {
+        "session/preview-endpoint-acquire" => {
+            if val["success"] == true
+                && let Some(eid) = val
+                    .pointer("/endpoint/endpointId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            {
+                holds.add_endpoint(ws, sid, eid);
+            }
+        }
+        "session/preview-endpoint-release" => {
+            if let Some(eid) = frame["params"]["endpointId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                holds.remove_endpoint(ws, sid, eid);
+            }
+        }
+        "session/preview-cleanup" => {
+            holds.clear_tunnel(ws, sid);
+            holds.clear_session_endpoints(ws, sid);
+        }
+        "session/preview-revoke" => {
+            let conn_status = val.pointer("/connection/status").and_then(Value::as_str);
+            if frame["params"]["stopProcess"] == true && conn_status == Some("closed") {
+                holds.clear_session_endpoints(ws, sid);
+            }
+            if conn_status.is_some_and(|s| !matches!(s, "active" | "creating")) {
+                holds.clear_tunnel(ws, sid);
+            }
+        }
+        "session/preview-create" | "session/preview-status"
+            if val
+                .pointer("/connection/status")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !matches!(s, "active" | "creating")) =>
+        {
+            holds.clear_tunnel(ws, sid);
+        }
+        _ => {}
     }
 }
 
@@ -1110,6 +1453,9 @@ fn drain_pending_candidates(
     ctx: LaunchContext,
     key: (String, String),
 ) {
+    let _bg_hold = ctx
+        .tonbo_hold
+        .enter_work(format!("preview:candidate-bg:{}:{}", key.0, key.1));
     loop {
         let job = {
             let mut pending = supervisor.pending_candidates.lock();
@@ -1239,8 +1585,25 @@ impl DaemonRuntime {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_web_preview_extra_env_for_test(&self, env: BTreeMap<String, String>) {
+        self.preview_worker.set_worker_extra_env(env);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_web_preview_before_launch_for_test(&self, hook: BeforeLaunchHook) {
         self.preview_worker.set_before_launch_hook(hook);
+    }
+
+    pub(super) fn resolve_preview_runtime_base_url(&self, _ws: &WorkspaceId) -> Option<String> {
+        match self.deps.artifacts.source() {
+            ManagedArtifactSource::PublicDefault { base_url }
+            | ManagedArtifactSource::Mirror { base_url }
+                if self.is_connected_composition() =>
+            {
+                Some(base_url.clone())
+            }
+            _ => None,
+        }
     }
 
     fn collect_session_owned_root_pids(&self, ws: &WorkspaceId, sid: &SessionId) -> Vec<u32> {
@@ -1271,10 +1634,8 @@ impl DaemonRuntime {
         mut params: Value,
     ) -> PortResult<PreparePreviewOutcome> {
         let denied = || PortError::new(PortErrorKind::Forbidden, "preview session access denied");
-        let ordinary = matches!(
-            crate::invocation_context::effective_workspace_security_mode(self, ws),
-            lody_ports::WorkspaceSecurityMode::Plaintext
-        );
+        let security_mode = crate::invocation_context::effective_workspace_security_mode(self, ws);
+        let ordinary = matches!(security_mode, lody_ports::WorkspaceSecurityMode::Plaintext);
         let sid = SessionId(
             params["sessionId"]
                 .as_str()
@@ -1303,6 +1664,28 @@ impl DaemonRuntime {
             .clone()
             .or_else(|| self.data_plane.clone())
             .ok_or_else(|| unavailable("Web preview data plane unavailable"))?;
+        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. }) && !ordinary {
+            return Err(denied());
+        }
+        if matches!(caller, VerifiedPrincipal::EncryptedMember { .. })
+            && !matches!(
+                method,
+                "session/preview-create" | "session/preview-revoke" | "session/preview-status"
+            )
+        {
+            return Err(denied());
+        }
+        let scope_mismatch = params["workspaceId"].as_str().is_some_and(|w| w != ws.0)
+            || params["machineId"].as_str().is_some_and(|m| m != machine.0);
+        if scope_mismatch {
+            return Ok(PreparePreviewOutcome::EarlyResponse(json!({
+                "type": format!("{method}_response"),
+                "sessionId": sid.0,
+                "success": false,
+                "error": "session_mismatch",
+                "message": "Preview request does not match this CLI machine or workspace.",
+            })));
+        }
         let Some(meta) = dp.read_session_meta_entry(ws, &sid.0)? else {
             return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
@@ -1312,9 +1695,6 @@ impl DaemonRuntime {
                 "message": format!("Session not found: {}", sid.0),
             })));
         };
-        if caller.is_remote() && !ordinary {
-            return Err(denied());
-        }
         if meta.is_deleted {
             return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
@@ -1386,7 +1766,54 @@ impl DaemonRuntime {
                 }
             }
             VerifiedPrincipal::AgentSession { .. } => {}
-            VerifiedPrincipal::EncryptedMember { .. } => return Err(denied()),
+            VerifiedPrincipal::EncryptedMember {
+                account_id,
+                device_pubkey_hex,
+                ..
+            } => {
+                let lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash } = &security_mode
+                else {
+                    return Err(denied());
+                };
+                if !crate::invocation_context::caller_authorized_for_encrypted_workspace(
+                    self,
+                    caller,
+                    ws,
+                    &sid,
+                    genesis_hash,
+                ) {
+                    return Err(denied());
+                }
+                let req_uid = params["requestedByUserId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing requestedByUserId")
+                    })?;
+                if req_uid != account_id.0 {
+                    return Err(denied());
+                }
+                let lp = meta
+                    .local_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| LocalProjectId(s.to_owned()));
+                if !verify_e2ee_preview_access_blocking(
+                    &self.e2ee_gateway,
+                    self.owned_tokio.as_ref(),
+                    ws,
+                    device_pubkey_hex,
+                    account_id,
+                    &sid,
+                    lp.as_ref(),
+                )
+                .unwrap_or(false)
+                {
+                    return Err(denied());
+                }
+            }
         }
 
         let active = if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
@@ -1395,14 +1822,10 @@ impl DaemonRuntime {
         } else {
             None
         };
-        let base = match self.deps.artifacts.source() {
-            ManagedArtifactSource::PublicDefault { base_url }
-            | ManagedArtifactSource::Mirror { base_url }
-                if ordinary && self.is_connected_composition() =>
-            {
-                Some(base_url)
-            }
-            _ => None,
+        let base = if method == "session/preview-candidate-report" && !ordinary {
+            None
+        } else {
+            self.resolve_preview_runtime_base_url(ws)
         };
         let owned_root_pids = if method == "session/preview-revoke" && params["stopProcess"] == true
         {
@@ -1418,7 +1841,7 @@ impl DaemonRuntime {
                 sid,
                 owner,
                 active_user: active,
-                runtime_base_url: base.cloned(),
+                runtime_base_url: base,
                 local_project_id: meta.local_project_id,
                 is_archived: meta.is_archived,
                 deleted: meta.is_deleted,
@@ -1466,6 +1889,30 @@ impl DaemonRuntime {
         match self.prepare_session_preview_context(caller, ws, method, params)? {
             PreparePreviewOutcome::EarlyResponse(val) => Ok(val),
             PreparePreviewOutcome::Ready(ctx) => {
+                let _e2ee_guard = if let VerifiedPrincipal::EncryptedMember {
+                    account_id,
+                    device_pubkey_hex,
+                    ..
+                } = caller
+                {
+                    let key = (ws.0.clone(), ctx.sid.0.clone(), account_id.0.clone());
+                    let mut map = self.preview_worker.active_e2ee_devices.lock();
+                    match map.get_mut(&key) {
+                        Some((existing_hex, count)) => {
+                            *existing_hex = device_pubkey_hex.clone();
+                            *count += 1;
+                        }
+                        None => {
+                            map.insert(key.clone(), (device_pubkey_hex.clone(), 1));
+                        }
+                    }
+                    Some(ActiveE2eeDeviceGuard {
+                        map: Arc::clone(&self.preview_worker.active_e2ee_devices),
+                        key,
+                    })
+                } else {
+                    None
+                };
                 self.preview_worker
                     .call(self, method, ctx.into_frame(method))
             }
@@ -2498,3 +2945,7 @@ rl.on('line', (line) => {{
         );
     }
 }
+
+#[cfg(test)]
+#[path = "web_preview_real_worker_tests.rs"]
+mod real_worker_tests;

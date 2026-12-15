@@ -217,10 +217,23 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
         },
       },
     });
-    return { service, states, rooms, roomToSession, revokeOwnedRootPids, runtimeBaseUrl };
+    return {
+      workspaceId,
+      service,
+      states,
+      rooms,
+      roomToSession,
+      revokeOwnedRootPids,
+      runtimeBaseUrl,
+    };
   }
 
   const workspaces = new Map<string, ReturnType<typeof workspace>>();
+  const deleteSessionEndpoints = (workspaceId: string, sessionId: string) => {
+    for (const [eid, scope] of endpoints) {
+      if (scope.workspaceId === workspaceId && scope.sessionId === sessionId) endpoints.delete(eid);
+    }
+  };
 
   async function run(frame: Frame) {
     if (frame.method === 'machine/preview-control') {
@@ -233,6 +246,44 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
     }
 
     const req = frame.params;
+    if (frame.method === 'session/preview-cleanup') {
+      deleteSessionEndpoints(req.workspaceId, req.sessionId);
+      live.delete(JSON.stringify([req.workspaceId, req.sessionId]));
+      const matching = [...workspaces.values()].filter((w) => w.workspaceId === req.workspaceId);
+      if (matching.length > 0) {
+        for (const w of matching) {
+          const room = S.getSessionRoomId(req.sessionId);
+          w.roomToSession.set(room, req.sessionId);
+          if (!w.rooms.has(room)) {
+            w.rooms.set(room, {
+              machineId: req.machineId,
+              userId: frame.owner || w.rooms.get(room)?.userId || '',
+              ...(frame.localProjectId ? { localProjectId: frame.localProjectId } : {}),
+              ...(frame.isArchived !== undefined ? { isArchived: frame.isArchived } : {}),
+              ...(frame.deleted !== undefined ? { deleted: frame.deleted } : {}),
+            });
+          }
+          if (!w.states.has(req.sessionId) && frame.preview)
+            w.states.set(req.sessionId, frame.preview);
+          await w.service.closeSessionPreviewForCleanup(
+            req.sessionId,
+            req.reason ?? 'session_ended'
+          );
+        }
+        return {
+          type: 'session/preview-cleanup_response',
+          sessionId: req.sessionId,
+          success: true,
+        };
+      }
+      if (!frame.owner) {
+        return {
+          type: 'session/preview-cleanup_response',
+          sessionId: req.sessionId,
+          success: true,
+        };
+      }
+    }
     const key = JSON.stringify([req.workspaceId, frame.owner, frame.runtimeBaseUrl ?? '']);
     const ws = workspaces.get(key) ?? workspace(frame);
     workspaces.set(key, ws);
@@ -359,16 +410,18 @@ export function createRustPreviewWorker(options: RustPreviewWorkerOptions = {}) 
           ws.revokeOwnedRootPids.set(req.sessionId, frame.ownedRootPids ?? []);
         }
         try {
-          return await s.revokePreview({ ...req, type: 'session/preview-revoke' });
+          const result = await s.revokePreview({ ...req, type: 'session/preview-revoke' });
+          if (req.stopProcess && result.connection?.status === 'closed') {
+            deleteSessionEndpoints(req.workspaceId, req.sessionId);
+          }
+          return result;
         } finally {
           ws.revokeOwnedRootPids.delete(req.sessionId);
         }
       }
       case 'session/preview-cleanup': {
-        for (const [eid, scope] of endpoints) {
-          if (scope.workspaceId === req.workspaceId && scope.sessionId === req.sessionId)
-            endpoints.delete(eid);
-        }
+        deleteSessionEndpoints(req.workspaceId, req.sessionId);
+        live.delete(JSON.stringify([req.workspaceId, req.sessionId]));
         await s.closeSessionPreviewForCleanup(req.sessionId, req.reason ?? 'session_ended');
         return {
           type: 'session/preview-cleanup_response',

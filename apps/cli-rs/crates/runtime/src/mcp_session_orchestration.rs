@@ -493,6 +493,32 @@ pub(super) fn last_user_input_defaults(
     (mode_id, model_id, config_option_values, mcp_server_ids)
 }
 
+/// Inherits `last_cov` only when this turn did not supply explicit `configOptionValues`.
+/// Strips stale inherited effort keys when `explicit_model_id` embeds a legacy `[effort]`
+/// selector so an inherited Turn-1 effort cannot overwrite a Turn-2 `model[effort]` switch.
+pub(super) fn merge_chat_turn_config_option_values(
+    resolved_cov: Option<Value>,
+    last_cov: Option<Value>,
+    explicit_model_id: Option<&str>,
+) -> Option<Value> {
+    if resolved_cov.is_some() {
+        return resolved_cov;
+    }
+    let mut inherited = last_cov?;
+    let has_bracketed_effort = explicit_model_id
+        .and_then(lody_agent::extensions::parse_legacy_codex_bracketed_model_id)
+        .is_some();
+    if has_bracketed_effort && let Some(obj) = inherited.as_object_mut() {
+        obj.remove("reasoning_effort");
+        obj.remove("effort");
+        obj.remove("thought_level");
+        if obj.is_empty() {
+            return None;
+        }
+    }
+    Some(inherited)
+}
+
 pub(super) fn build_delegated_author(
     invoking_sid: &str,
     invoking_meta: Option<&NormalizedSessionMeta>,
@@ -2074,3 +2100,38 @@ impl DaemonRuntime {
 #[cfg(test)]
 #[path = "mcp_session_orchestration_cancel_tests.rs"]
 mod cancel_race_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_chat_turn_config_option_values_strips_inherited_effort_for_bracketed_model() {
+        let last_cov = Some(json!({
+            "agent_preset": "minimal",
+            "reasoning_effort": "medium",
+            "effort": "high",
+            "thought_level": "high"
+        }));
+        let merged = merge_chat_turn_config_option_values(None, last_cov, Some("gpt-6.2-sol[low]"));
+        assert_eq!(merged, Some(json!({ "agent_preset": "minimal" })));
+
+        // Non-bracketed follow-up keeps inherited reasoning_effort intact.
+        let preserved = merge_chat_turn_config_option_values(
+            None,
+            Some(json!({ "reasoning_effort": "medium" })),
+            Some("gpt-6.2-sol"),
+        );
+        assert_eq!(preserved, Some(json!({ "reasoning_effort": "medium" })));
+
+        // Stripping only-effort inherited map yields None rather than an empty object.
+        assert_eq!(
+            merge_chat_turn_config_option_values(
+                None,
+                Some(json!({ "reasoning_effort": "medium" })),
+                Some("gpt-6.2-sol[low]")
+            ),
+            None
+        );
+    }
+}
