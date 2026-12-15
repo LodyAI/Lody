@@ -183,7 +183,7 @@ impl RecordingRemoteRpc {
 impl RemoteMachineRpcPort for RecordingRemoteRpc {
     async fn send_feature_rpc(
         &self,
-        _workspace_id: &WorkspaceId,
+        workspace_id: &WorkspaceId,
         machine_id: &MachineId,
         _request_id: &str,
         method: &str,
@@ -197,11 +197,24 @@ impl RemoteMachineRpcPort for RecordingRemoteRpc {
         ));
 
         let result = match method {
-            "session/dispatch-turn" | "session/steer" | "session/cancel" | "session/edit-turn" => {
+            "session/dispatch-turn" | "session/steer" | "session/cancel" => {
                 json!({ "accepted": true })
             }
+            "session/edit-and-resend" => {
+                json!({
+                    "type": "session/edit-and-resend_response",
+                    "sessionId": params["sessionId"],
+                    "replacementUserTurnId": params["replacementUserTurnId"],
+                    "success": true,
+                })
+            }
             "session/fork" => {
-                json!({ "ok": true, "sessionId": params["targetSessionId"] })
+                json!({
+                    "success": true,
+                    "sourceSessionId": params["sourceSessionId"],
+                    "targetSessionId": params["targetSessionId"],
+                    "sessionId": params["targetSessionId"],
+                })
             }
             "session/generate-title" => {
                 json!({
@@ -211,7 +224,13 @@ impl RemoteMachineRpcPort for RecordingRemoteRpc {
                     "title": "Generated Concise Title\nWith Cleanup",
                 })
             }
-            "local-project/inspect-git" => json!({ "git": true }),
+            "local-project/git-state" => json!({
+                "success": true,
+                "state": { "git": true },
+                "localProjectId": params["localProjectId"],
+                "machineId": machine_id.0,
+                "workspaceId": workspace_id.0,
+            }),
             other => {
                 return Err(PortError::new(
                     PortErrorKind::CapabilityUnavailable,

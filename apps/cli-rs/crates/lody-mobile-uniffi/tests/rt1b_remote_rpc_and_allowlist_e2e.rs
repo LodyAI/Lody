@@ -12,8 +12,10 @@ use lody_client::{
 };
 use lody_core::ServerProfile;
 use lody_mobile_uniffi::{
-    MobileAuthBridge, MobileClientError,
+    MobileAuthBridge, MobileClientError, MobileClientEventV2, MobileEventListenerV2,
+    MobileExternalDocUpdate, MobileProductionConfig,
     callbacks::{MobileHostBridgeAdapter, MobileRpcHttp},
+    open_mobile_lody_client_production,
 };
 use lody_ports::{MachineId, PortErrorKind, VirtualClock, WorkspaceId, WorkspaceSecurityMode};
 use loro_e2ee::MemE2eeStore;
@@ -247,5 +249,81 @@ async fn attached_mobile_port_roundtrips_and_rejects_unknown_or_untrusted_routes
         "ccv2:4843ba6747f3a3cdac91a326"
     );
     assert!(!frames[3].to_string().contains("private.txt"));
+    task.abort();
+}
+
+#[test]
+fn production_factory_wires_streams_remote_machine_rpc_and_roundtrips() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let gateway = Gateway::default();
+    let (origin, task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let base = origin.clone();
+        let gw = gateway.clone();
+        let app = Router::new()
+            .route(
+                "/api/loro-streams/token",
+                post(move |h: HeaderMap, Json(v): Json<Value>| async move {
+                    assert_eq!(h["authorization"], "Bearer host");
+                    assert_eq!(v, json!({ "workspaceId": "ws" }));
+                    Json(json!({ "token": "scoped", "gatewayBaseUrl": base, "expiresIn": 60 }))
+                }),
+            )
+            .route("/ds/lody/{stream}", put(create).post(append).get(read))
+            .with_state(gw);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (origin, task)
+    });
+
+    struct NoopListener;
+    impl MobileEventListenerV2 for NoopListener {
+        fn on_client_event_v2(&self, _: MobileClientEventV2) {}
+        fn on_external_doc_update(&self, _: MobileExternalDocUpdate) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let client = open_mobile_lody_client_production(MobileProductionConfig {
+        server_id: "srv-rt2a".into(),
+        base_data_dir: dir.path().to_string_lossy().into_owned(),
+        initial_workspace_id: None,
+        read_only_offline: false,
+        instance_id: "inst-rt2a".into(),
+        control_api_url: origin.clone(),
+        auth_issuer_url: origin.clone(),
+        streams_sync_url: Some(origin),
+        user_id: Some("u-rt2a".into()),
+    })
+    .unwrap();
+    client
+        .start_v2(Box::new(Auth), None, None, Box::new(NoopListener))
+        .unwrap();
+
+    let host_bridge = client
+        .host_bridge_adapter()
+        .unwrap()
+        .expect("host_bridge attached");
+    let rpc = host_bridge
+        .remote_machine_rpc()
+        .expect("open_mobile_lody_client_production must wire StreamsRemoteMachineRpc");
+
+    client.verify_plaintext_workspace("ws".into()).unwrap();
+    let reply = rt
+        .block_on(rpc.send_feature_rpc(
+            &WorkspaceId("ws".into()),
+            &MachineId("machine".into()),
+            "prod-ping",
+            "machine/ping",
+            json!({ "requestId": "prod-ping" }),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(reply.result, json!({ "requestId": "prod-ping" }));
+    assert_eq!(gateway.0.lock().unwrap()["ws:rpc:req:machine"].len(), 1);
+
+    client.stop().unwrap();
     task.abort();
 }
