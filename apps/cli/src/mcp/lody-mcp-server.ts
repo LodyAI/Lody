@@ -35,6 +35,7 @@ import {
   normalizeBotProactiveCard,
   readSessionBotContextKind,
   readSessionBotId,
+  resolveGitHubTriggerRepos,
   validateScheduleTrigger,
   verifyWorkspaceBotOwnership,
   type BotActionSpec,
@@ -720,6 +721,19 @@ const BotTriggerToolInputSchema = z
       .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
       .optional()
       .describe('Shorthand for GitHub connector: repository "owner/repo" to monitor.'),
+    repoFullNames: z
+      .array(
+        z
+          .string()
+          .trim()
+          .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+      )
+      .min(1)
+      .max(16)
+      .optional()
+      .describe(
+        'Shorthand for GitHub connector: multiple repositories ["owner/repo", ...] to monitor in one trigger.'
+      ),
     events: z
       .array(GitHubTriggerEventKindSchema)
       .min(1)
@@ -7605,10 +7619,15 @@ export function buildSessionToolServer(
             let config: ConnectorTriggerConfig;
             if (args.config) {
               config = args.config;
-            } else if (args.repoFullName && args.events?.length) {
+            } else if ((args.repoFullName || args.repoFullNames?.length) && args.events?.length) {
+              const repos = resolveGitHubTriggerRepos({
+                repoFullName: args.repoFullName ?? args.repoFullNames![0]!,
+                ...(args.repoFullNames ? { repoFullNames: args.repoFullNames } : {}),
+              }).slice(0, 16);
               config = {
                 pluginId: 'github',
-                repoFullName: args.repoFullName,
+                repoFullName: repos[0]!,
+                ...(repos.length > 1 ? { repoFullNames: repos } : {}),
                 events: args.events,
                 ...(args.labels?.length ? { labels: args.labels } : {}),
                 excludeBots: args.excludeBots ?? true,

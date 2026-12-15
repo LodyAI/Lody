@@ -3,6 +3,7 @@ import { LoroRepo } from 'loro-repo';
 import {
   WORKSPACE_BOT_VERSION,
   derivePrimaryBotId,
+  formatConnectorTriggerSummary,
   getSessionRoomId,
   getWorkspaceFlockDocId,
   isBotBackgroundContextSession,
@@ -15,6 +16,7 @@ import {
   readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
+  resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
   SessionStatusFactory,
   writeWorkspaceBotToFlock,
@@ -31,6 +33,7 @@ import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
 import { composeTestSessionDoc } from '../../../tests/session-doc-fixture';
+import { githubConnectorPlugin, type GitHubConnectorCursor } from './github';
 import { ConnectorPluginRegistry, createDefaultConnectorRegistry } from './registry';
 import { InMemoryConnectorSecretStore } from './secret-store';
 import { BotTriggerService } from './service';
@@ -3732,5 +3735,197 @@ describe('BotTriggerService & pluggable connectors', () => {
     expect(sentMessages).toHaveLength(2);
 
     service.dispose();
+  });
+
+  it('monitors multiple GitHub repositories in a single trigger with isolated contexts, ETags, error containment, and clean new-repo watermarks', async () => {
+    const h = createTriggerHarness();
+    const seededAt = h.now();
+    const seenIfNoneMatch = new Map<string, string | null>();
+
+    h.responses.set('/repos/acme/frontend/issues', (req) => {
+      const inm = req.headers.get('if-none-match');
+      seenIfNoneMatch.set('acme/frontend', inm);
+      if (inm === '"etag-fe-1"') {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            number: 42,
+            title: 'Safari crash',
+            body: 'Frontend login fails',
+            created_at: new Date(seededAt + 2_000).toISOString(),
+            html_url: 'https://github.com/acme/frontend/issues/42',
+            user: { login: 'alice', type: 'User' },
+            labels: [],
+          },
+        ]),
+        { status: 200, headers: { etag: '"etag-fe-1"' } }
+      );
+    });
+
+    h.responses.set('/repos/acme/backend/issues', (req) => {
+      const inm = req.headers.get('if-none-match');
+      seenIfNoneMatch.set('acme/backend', inm);
+      if (inm === '"etag-be-1"') {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            number: 42,
+            title: 'DB pool exhausted',
+            body: 'Timeout under peak traffic',
+            created_at: new Date(seededAt + 3_000).toISOString(),
+            html_url: 'https://github.com/acme/backend/issues/42',
+            user: { login: 'bob', type: 'User' },
+            labels: [],
+          },
+        ]),
+        { status: 200, headers: { etag: '"etag-be-1"' } }
+      );
+    });
+
+    const multiConfig = {
+      pluginId: 'github' as const,
+      repoFullName: 'acme/frontend',
+      repoFullNames: ['acme/frontend', 'acme/backend'],
+      events: ['issue.opened' as const],
+      excludeBots: true,
+      pollIntervalSec: 60,
+    };
+
+    expect(
+      resolveGitHubTriggerRepos({
+        repoFullName: 'acme/frontend',
+        repoFullNames: ['acme/frontend', 'ACME/Frontend', 'acme/backend'],
+      })
+    ).toEqual(['acme/frontend', 'acme/backend']);
+    expect(formatConnectorTriggerSummary(multiConfig)).toBe(
+      'acme/frontend, acme/backend · issue.opened'
+    );
+    expect(
+      formatConnectorTriggerSummary({
+        ...multiConfig,
+        repoFullNames: ['acme/frontend', 'acme/backend', 'acme/mobile'],
+      })
+    ).toBe('acme/frontend +2 · issue.opened');
+
+    const upsert = await h.service.handleAction(h.coordinatorId, {
+      kind: 'upsert',
+      payload: {
+        triggerId: 'trg_multi_repo',
+        title: 'GitHub · acme/frontend, acme/backend',
+        enabled: true,
+        config: multiConfig,
+        instruction: 'Summarize new issues across frontend and backend.',
+        policy: { mode: 'summarize_and_notify', maxChildrenPerRun: 2 },
+      },
+    });
+    expect(upsert.ok).toBe(true);
+
+    // First poll + coalesce flush -> both Issue #42s produce distinct repo-scoped background contexts.
+    h.advanceBy(61_000);
+    await h.service.runPass();
+    h.advanceBy(11_000);
+    await h.service.runPass();
+
+    const bgContexts = [...h.metaMap.values()].filter((m) => isBotBackgroundContextSession(m));
+    const contextKeys = bgContexts.map((m) => m.bot?.contextKey).sort();
+    expect(contextKeys).toEqual([
+      'trigger:trg_multi_repo:gh:acme/backend#42',
+      'trigger:trg_multi_repo:gh:acme/frontend#42',
+    ]);
+
+    const feCtx = bgContexts.find(
+      (m) => m.bot?.contextKey === 'trigger:trg_multi_repo:gh:acme/frontend#42'
+    )!;
+    const beCtx = bgContexts.find(
+      (m) => m.bot?.contextKey === 'trigger:trg_multi_repo:gh:acme/backend#42'
+    )!;
+    const fePrompt = parseBotTriggerWakePrompt(
+      (await (await h.manager.getOrCreateSessionDoc(feCtx.id)).getDocState()).mq[0]!
+        .acpSessionConfig.prompt
+    );
+    const bePrompt = parseBotTriggerWakePrompt(
+      (await (await h.manager.getOrCreateSessionDoc(beCtx.id)).getDocState()).mq[0]!
+        .acpSessionConfig.prompt
+    );
+    expect(fePrompt?.events[0]?.title).toBe('[acme/frontend Issue #42] Safari crash');
+    expect(bePrompt?.events[0]?.title).toBe('[acme/backend Issue #42] DB pool exhausted');
+
+    // Second poll sends each repo's independent ETag and gets 304 without creating new wakes.
+    h.advanceBy(61_000);
+    await h.service.runPass();
+    expect(seenIfNoneMatch.get('acme/frontend')).toBe('"etag-fe-1"');
+    expect(seenIfNoneMatch.get('acme/backend')).toBe('"etag-be-1"');
+
+    // Fault isolation & clean watermark when adding a new repo to an existing cursor:
+    const t0 = Date.parse('2026-12-01T10:00:00.000Z');
+    const t1 = t0 + 60_000;
+    const prevCursor: GitHubConnectorCursor = {
+      seededAt: t0,
+      streamSince: { 'issue.opened': t0 },
+      repoStreamSince: { 'acme/healthy:issue.opened': t0 },
+      etags: {},
+      seenKeys: [],
+    };
+    const delta = await githubConnectorPlugin.pollDelta!(
+      {
+        resolveCredential: async () => ({ source: 'managed', token: 'ghs_test' }),
+        invalidateCredential: () => {},
+        fetchImpl: async (input) => {
+          const path = new URL(String(input)).pathname;
+          if (path === '/repos/acme/broken/issues') {
+            return new Response('Internal Server Error', { status: 500 });
+          }
+          if (path === '/repos/acme/healthy/issues') {
+            return new Response(
+              JSON.stringify([
+                {
+                  number: 9,
+                  title: 'Healthy repo issue',
+                  created_at: new Date(t0 + 10_000).toISOString(),
+                  html_url: 'https://github.com/acme/healthy/issues/9',
+                  user: { login: 'carol', type: 'User' },
+                  labels: [],
+                },
+              ]),
+              { status: 200 }
+            );
+          }
+          if (path === '/repos/acme/newrepo/issues') {
+            return new Response(
+              JSON.stringify([
+                {
+                  number: 1,
+                  title: 'Historical issue before repo was added',
+                  created_at: new Date(t0 + 5_000).toISOString(),
+                  html_url: 'https://github.com/acme/newrepo/issues/1',
+                  user: { login: 'dave', type: 'User' },
+                  labels: [],
+                },
+              ]),
+              { status: 200 }
+            );
+          }
+          return new Response(JSON.stringify([]), { status: 200 });
+        },
+      },
+      {
+        pluginId: 'github',
+        repoFullName: 'acme/healthy',
+        repoFullNames: ['acme/broken', 'acme/healthy', 'acme/newrepo'],
+        events: ['issue.opened'],
+        excludeBots: true,
+        pollIntervalSec: 60,
+      },
+      prevCursor,
+      t1
+    );
+    expect(delta.events.map((e) => e.dedupKey)).toEqual(['github:acme/healthy:issue.opened:9']);
+    expect(delta.nextCursor.repoStreamSince?.['acme/newrepo:issue.opened']).toBe(t1);
+
+    h.service.dispose();
   });
 });

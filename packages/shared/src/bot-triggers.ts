@@ -130,15 +130,18 @@ export const GITHUB_TRIGGER_EVENT_KINDS = [
 export const GitHubTriggerEventKindSchema = z.enum(GITHUB_TRIGGER_EVENT_KINDS);
 export type GitHubTriggerEventKind = z.infer<typeof GitHubTriggerEventKindSchema>;
 
+export const GitHubRepoFullNameSchema = z
+  .string()
+  .trim()
+  .min(3)
+  .max(200)
+  .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Expected owner/repo');
+
 export const GitHubTriggerConfigSchema = z
   .object({
     pluginId: z.literal('github'),
-    repoFullName: z
-      .string()
-      .trim()
-      .min(3)
-      .max(200)
-      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Expected owner/repo'),
+    repoFullName: GitHubRepoFullNameSchema,
+    repoFullNames: z.array(GitHubRepoFullNameSchema).min(1).max(16).optional(),
     events: z.array(GitHubTriggerEventKindSchema).min(1).max(GITHUB_TRIGGER_EVENT_KINDS.length),
     labels: z.array(z.string().trim().min(1).max(64)).max(12).optional(),
     excludeBots: z.boolean().default(true),
@@ -147,6 +150,27 @@ export const GitHubTriggerConfigSchema = z
   .strict();
 
 export type GitHubTriggerConfig = z.infer<typeof GitHubTriggerConfigSchema>;
+
+/** Resolves the deduplicated repository list monitored by a GitHub trigger (single or multi-repo). */
+export function resolveGitHubTriggerRepos(
+  config: Pick<GitHubTriggerConfig, 'repoFullName' | 'repoFullNames'>
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const candidates =
+    config.repoFullNames && config.repoFullNames.length > 0
+      ? [...config.repoFullNames, config.repoFullName]
+      : [config.repoFullName];
+  for (const raw of candidates) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
 
 export const WebhookTriggerConfigSchema = z
   .object({
@@ -258,9 +282,11 @@ export function formatConnectorTriggerSummary(config: ConnectorTriggerConfig): s
     case 'schedule':
       return formatScheduleTriggerCompact(config.trigger);
     case 'github': {
+      const repos = resolveGitHubTriggerRepos(config);
+      const repoSummary = repos.length <= 2 ? repos.join(', ') : `${repos[0]} +${repos.length - 1}`;
       const labelsSuffix =
         config.labels && config.labels.length > 0 ? ` [${config.labels.join(', ')}]` : '';
-      return `${config.repoFullName} · ${config.events.join(', ')}${labelsSuffix}`;
+      return `${repoSummary} · ${config.events.join(', ')}${labelsSuffix}`;
     }
     case 'webhook': {
       const source = config.sourceLabel?.trim() || 'Webhook';

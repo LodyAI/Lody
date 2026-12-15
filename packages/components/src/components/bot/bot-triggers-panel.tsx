@@ -11,6 +11,7 @@ import {
   maskExternalId,
   normalizeBotTriggersMap,
   parseConnectorTriggerConfig,
+  resolveGitHubTriggerRepos,
   schedulePolicyTriggerId,
   triggerToRecurrence,
   withScheduleRecurrenceTimeZone,
@@ -1027,9 +1028,14 @@ function GitHubConnectorForm({
   const suggestedRepos = pluginStatus?.hints?.suggestedRepos ?? [];
 
   const [title, setTitle] = useState(() => editDoc?.title ?? '');
-  const [repo, setRepo] = useState(() =>
-    parsed?.pluginId === 'github' ? parsed.repoFullName : (suggestedRepos[0] ?? '')
+  const [selectedRepos, setSelectedRepos] = useState<string[]>(() =>
+    parsed?.pluginId === 'github'
+      ? resolveGitHubTriggerRepos(parsed)
+      : suggestedRepos[0]
+        ? [suggestedRepos[0]]
+        : []
   );
+  const [repoInput, setRepoInput] = useState('');
   const [events, setEvents] = useState<GitHubTriggerEventKind[]>(() =>
     parsed?.pluginId === 'github' ? [...parsed.events] : ['issue.opened']
   );
@@ -1076,9 +1082,65 @@ function GitHubConnectorForm({
     );
   };
 
+  const isValidRepoFullName = (value: string) =>
+    /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value.trim());
+
+  const parseRepoTokens = (raw: string) =>
+    raw
+      .split(/[\s,]+/)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+
+  const toggleRepo = (candidate: string) => {
+    const lower = candidate.toLowerCase();
+    setSelectedRepos((prev) => {
+      if (prev.some((entry) => entry.toLowerCase() === lower)) {
+        return prev.filter((entry) => entry.toLowerCase() !== lower);
+      }
+      if (prev.length >= 16) return prev;
+      return [...prev, candidate];
+    });
+  };
+
+  const handleAddReposFromInput = () => {
+    const tokens = parseRepoTokens(repoInput);
+    if (tokens.length === 0) return;
+    const invalid = tokens.find((token) => !isValidRepoFullName(token));
+    if (invalid) {
+      toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
+      return;
+    }
+    setSelectedRepos((prev) => {
+      const seen = new Set(prev.map((entry) => entry.toLowerCase()));
+      const next = [...prev];
+      for (const token of tokens) {
+        const key = token.toLowerCase();
+        if (seen.has(key) || next.length >= 16) continue;
+        seen.add(key);
+        next.push(token);
+      }
+      return next;
+    });
+    setRepoInput('');
+  };
+
   const handleSave = async () => {
-    const cleanRepo = repo.trim();
-    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanRepo)) {
+    const pendingTokens = parseRepoTokens(repoInput);
+    const invalidPending = pendingTokens.find((token) => !isValidRepoFullName(token));
+    if (invalidPending) {
+      toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
+      return;
+    }
+    const seen = new Set<string>();
+    const resolvedRepos: string[] = [];
+    for (const candidate of [...selectedRepos, ...pendingTokens]) {
+      const clean = candidate.trim();
+      const key = clean.toLowerCase();
+      if (!clean || seen.has(key) || resolvedRepos.length >= 16) continue;
+      seen.add(key);
+      resolvedRepos.push(clean);
+    }
+    if (resolvedRepos.length === 0) {
       toast.error(t('bot.triggers.github.invalidRepo', 'Enter a repository in owner/repo format.'));
       return;
     }
@@ -1090,8 +1152,12 @@ function GitHubConnectorForm({
       .split(',')
       .map((entry) => entry.trim())
       .filter(Boolean);
+    const repoTitleSummary =
+      resolvedRepos.length <= 2
+        ? resolvedRepos.join(', ')
+        : `${resolvedRepos[0]} +${resolvedRepos.length - 1}`;
     const resolvedTitle =
-      title.trim() || `${t('bot.triggers.plugins.github.title', 'GitHub')} · ${cleanRepo}`;
+      title.trim() || `${t('bot.triggers.plugins.github.title', 'GitHub')} · ${repoTitleSummary}`;
 
     onSavingChange(true);
     try {
@@ -1103,7 +1169,8 @@ function GitHubConnectorForm({
           enabled: editDoc ? editDoc.enabled : true,
           config: {
             pluginId: 'github',
-            repoFullName: cleanRepo,
+            repoFullName: resolvedRepos[0]!,
+            ...(resolvedRepos.length > 1 ? { repoFullNames: resolvedRepos } : {}),
             events,
             ...(labels.length > 0 ? { labels } : {}),
             excludeBots,
@@ -1131,36 +1198,88 @@ function GitHubConnectorForm({
     }
   };
 
+  const suggestedRepoKeys = useMemo(
+    () => new Set(suggestedRepos.map((candidate) => candidate.toLowerCase())),
+    [suggestedRepos]
+  );
+  const customSelectedRepos = useMemo(
+    () => selectedRepos.filter((entry) => !suggestedRepoKeys.has(entry.toLowerCase())),
+    [selectedRepos, suggestedRepoKeys]
+  );
+
   return (
     <>
       <div {...stylex.props(styles.bodyScroll)}>
         <div {...stylex.props(styles.formStack)}>
           <div {...stylex.props(styles.fieldBlock)}>
             <span {...stylex.props(styles.fieldLabel)}>
-              {t('bot.triggers.github.repoLabel', 'GitHub Repository')}
+              {t('bot.triggers.github.reposLabel', 'GitHub Repositories')}
             </span>
-            <Input
-              value={repo}
-              onChange={(event) => setRepo(event.target.value)}
-              placeholder="owner/repo"
-            />
-            {suggestedRepos.length > 0 ? (
+            <span {...stylex.props(styles.fieldHint)}>
+              {t(
+                'bot.triggers.github.reposHint',
+                'Select one or more repositories to watch with the same instruction and forwarding targets.'
+              )}
+            </span>
+            {suggestedRepos.length > 0 || customSelectedRepos.length > 0 ? (
               <div {...stylex.props(styles.chipRow)}>
-                {suggestedRepos.map((candidate) => (
+                {suggestedRepos.map((candidate) => {
+                  const active = selectedRepos.some(
+                    (entry) => entry.toLowerCase() === candidate.toLowerCase()
+                  );
+                  return (
+                    <button
+                      key={candidate}
+                      type="button"
+                      onClick={() => toggleRepo(candidate)}
+                      {...stylex.props(styles.selectChip, active && styles.selectChipActive)}
+                    >
+                      {active ? <Check size={12} /> : null}
+                      {candidate}
+                    </button>
+                  );
+                })}
+                {customSelectedRepos.map((candidate) => (
                   <button
-                    key={candidate}
+                    key={`custom:${candidate}`}
                     type="button"
-                    onClick={() => setRepo(candidate)}
-                    {...stylex.props(
-                      styles.selectChip,
-                      repo.trim() === candidate && styles.selectChipActive
-                    )}
+                    onClick={() => toggleRepo(candidate)}
+                    {...stylex.props(styles.selectChip, styles.selectChipActive)}
                   >
+                    <Check size={12} />
                     {candidate}
                   </button>
                 ))}
               </div>
             ) : null}
+            <div {...stylex.props(styles.manualTargetRow)}>
+              <div {...stylex.props(styles.manualTargetInput)}>
+                <Input
+                  value={repoInput}
+                  onChange={(event) => setRepoInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      handleAddReposFromInput();
+                    }
+                  }}
+                  placeholder={t(
+                    'bot.triggers.github.reposPlaceholder',
+                    'owner/repo (press Enter to add multiple)'
+                  )}
+                />
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={!repoInput.trim()}
+                onClick={handleAddReposFromInput}
+              >
+                <Plus size={13} />
+                {t('bot.triggers.delivery.add', 'Add')}
+              </Button>
+            </div>
           </div>
 
           <div {...stylex.props(styles.fieldBlock)}>
@@ -1192,7 +1311,13 @@ function GitHubConnectorForm({
             <Input
               value={title}
               onChange={(event) => setTitle(event.target.value)}
-              placeholder={repo.trim() ? `GitHub · ${repo.trim()}` : 'GitHub Issue Monitor'}
+              placeholder={
+                selectedRepos.length === 1
+                  ? `GitHub · ${selectedRepos[0]}`
+                  : selectedRepos.length > 1
+                    ? `GitHub · ${selectedRepos[0]} +${selectedRepos.length - 1}`
+                    : 'GitHub Issue Monitor'
+              }
             />
           </div>
 
