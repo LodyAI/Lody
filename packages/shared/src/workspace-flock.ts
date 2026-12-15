@@ -16,6 +16,7 @@ import {
   type BotWorkItemDoc,
 } from './bot-work-items';
 import { normalizeBotTriggerDoc, type BotTriggerDoc } from './bot-triggers';
+import { normalizeBotConnectionDoc, type BotConnectionDoc } from './bot-connectors';
 import {
   normalizeBotCollabRequestDoc,
   normalizeBotCollabRequestId,
@@ -51,6 +52,7 @@ export type WorkspaceFlockGitIdentityKey = ['gitId', string];
 export type WorkspaceFlockBotKey = ['bot', BotId];
 export type WorkspaceFlockBotWorkItemKey = ['botWorkItem', BotId, string];
 export type WorkspaceFlockBotTriggerKey = ['botTrigger', BotId, string];
+export type WorkspaceFlockBotConnectionKey = ['botConnection', BotId, string];
 export type WorkspaceFlockBotRequestKey = ['botRequest', BotId, string];
 export type WorkspaceFlockKey =
   | WorkspaceFlockPinSectionKey
@@ -62,6 +64,7 @@ export type WorkspaceFlockKey =
   | WorkspaceFlockBotKey
   | WorkspaceFlockBotWorkItemKey
   | WorkspaceFlockBotTriggerKey
+  | WorkspaceFlockBotConnectionKey
   | WorkspaceFlockBotRequestKey;
 
 /**
@@ -83,6 +86,7 @@ export const WORKSPACE_FLOCK_ROW_FAMILIES = [
   'bot',
   'botWorkItem',
   'botTrigger',
+  'botConnection',
   'botRequest',
 ] as const;
 
@@ -106,6 +110,11 @@ export const workspaceFlockKeys = {
     'botTrigger',
     botId,
     triggerId,
+  ],
+  botConnection: (botId: BotId, connectionId: string): WorkspaceFlockBotConnectionKey => [
+    'botConnection',
+    botId,
+    connectionId,
   ],
   botRequest: (botId: BotId, requestId: string): WorkspaceFlockBotRequestKey => [
     'botRequest',
@@ -151,6 +160,12 @@ export type ParsedWorkspaceFlockKey =
       triggerId: string;
     }
   | {
+      kind: 'botConnection';
+      key: WorkspaceFlockBotConnectionKey;
+      botId: BotId;
+      connectionId: string;
+    }
+  | {
       kind: 'botRequest';
       key: WorkspaceFlockBotRequestKey;
       botId: BotId;
@@ -181,6 +196,14 @@ export const parseWorkspaceFlockKey = (
         key: workspaceFlockKeys.botTrigger(botId, itemIdRaw),
         botId,
         triggerId: itemIdRaw,
+      };
+    }
+    if (key[0] === 'botConnection') {
+      return {
+        kind: 'botConnection',
+        key: workspaceFlockKeys.botConnection(botId, itemIdRaw),
+        botId,
+        connectionId: itemIdRaw,
       };
     }
     if (key[0] === 'botRequest') {
@@ -264,6 +287,10 @@ export type WorkspaceFlockBotTriggerRow = {
   key: WorkspaceFlockBotTriggerKey;
   value: BotTriggerDoc;
 };
+export type WorkspaceFlockBotConnectionRow = {
+  key: WorkspaceFlockBotConnectionKey;
+  value: BotConnectionDoc;
+};
 export type WorkspaceFlockBotRequestRow = {
   key: WorkspaceFlockBotRequestKey;
   value: BotCollabRequestDoc;
@@ -278,6 +305,7 @@ export type WorkspaceFlockRow =
   | WorkspaceFlockBotRow
   | WorkspaceFlockBotWorkItemRow
   | WorkspaceFlockBotTriggerRow
+  | WorkspaceFlockBotConnectionRow
   | WorkspaceFlockBotRequestRow;
 export type WorkspaceFlockRowId = string & { __brand: 'WorkspaceFlockRowId' };
 export type WorkspaceFlockRowMap = Record<WorkspaceFlockRowId, WorkspaceFlockRow>;
@@ -344,6 +372,12 @@ export const parseWorkspaceFlockRow = (
     const trigger = normalizeBotTriggerDoc(value, parsedKey.triggerId);
     return trigger?.id === parsedKey.triggerId ? { key: parsedKey.key, value: trigger } : undefined;
   }
+  if (parsedKey.kind === 'botConnection') {
+    const connection = normalizeBotConnectionDoc(value, parsedKey.connectionId);
+    return connection?.id === parsedKey.connectionId
+      ? { key: parsedKey.key, value: connection }
+      : undefined;
+  }
   if (parsedKey.kind === 'botRequest') {
     const request = normalizeBotCollabRequestDoc(value, parsedKey.requestId);
     return request && request.id === parsedKey.requestId && request.toBotId === parsedKey.botId
@@ -376,6 +410,9 @@ const isBotWorkItemRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotWorkI
 
 const isBotTriggerRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotTriggerRow =>
   row.key[0] === 'botTrigger';
+
+const isBotConnectionRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotConnectionRow =>
+  row.key[0] === 'botConnection';
 
 const isBotRequestRow = (row: WorkspaceFlockRow): row is WorkspaceFlockBotRequestRow =>
   row.key[0] === 'botRequest';
@@ -769,6 +806,61 @@ export const deleteWorkspaceBotTriggerFromFlock = (
   botId: BotId,
   triggerId: string
 ): boolean => deleteWorkspaceFlockRow(flock, workspaceFlockKeys.botTrigger(botId, triggerId));
+
+/** All Bot connector connection projections grouped by owning `botId`. */
+export const getAllWorkspaceBotConnections = (
+  rows: WorkspaceFlockRowMap
+): Record<string, Record<string, BotConnectionDoc>> => {
+  const byBot: Record<string, Record<string, BotConnectionDoc>> = {};
+  for (const row of Object.values(rows)) {
+    if (!isBotConnectionRow(row)) continue;
+    const botId = row.key[1];
+    (byBot[botId] ??= {})[row.value.id] = row.value;
+  }
+  return byBot;
+};
+
+/** Connector connection projections owned by a specific `botId`. */
+export const getWorkspaceBotConnections = (
+  rows: WorkspaceFlockRowMap,
+  botId: BotId
+): Record<string, BotConnectionDoc> => {
+  const out: Record<string, BotConnectionDoc> = {};
+  for (const row of Object.values(rows)) {
+    if (isBotConnectionRow(row) && row.key[1] === botId) {
+      out[row.value.id] = row.value;
+    }
+  }
+  return out;
+};
+
+/** Prefix-scans a single Bot's connection projections directly from a readable Flock. */
+export const readWorkspaceBotConnectionsFromFlock = (
+  flock: WorkspaceFlockReadableFlock,
+  botId: BotId
+): Record<string, BotConnectionDoc> => {
+  const out: Record<string, BotConnectionDoc> = {};
+  for (const candidate of flock.scan({ prefix: ['botConnection', botId] })) {
+    const row = parseWorkspaceFlockRow(candidate.key, candidate.value);
+    if (row && isBotConnectionRow(row) && row.key[1] === botId) {
+      out[row.value.id] = row.value;
+    }
+  }
+  return out;
+};
+
+export const writeWorkspaceBotConnectionToFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  botId: BotId,
+  connection: BotConnectionDoc
+): boolean =>
+  writeWorkspaceFlockRow(flock, workspaceFlockKeys.botConnection(botId, connection.id), connection);
+
+export const deleteWorkspaceBotConnectionFromFlock = (
+  flock: WorkspaceFlockWritableFlock,
+  botId: BotId,
+  connectionId: string
+): boolean => deleteWorkspaceFlockRow(flock, workspaceFlockKeys.botConnection(botId, connectionId));
 
 /** All Bot collaboration requests grouped by target `botId`. */
 export const getAllWorkspaceBotRequests = (

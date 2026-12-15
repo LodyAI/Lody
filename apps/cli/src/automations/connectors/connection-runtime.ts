@@ -1,0 +1,1745 @@
+import { randomInt, randomUUID } from 'node:crypto';
+import {
+  BotConnectionConfigSchema,
+  SessionStatusFactory,
+  createSessionBotMarker,
+  formatBotChannelMessagePrompt,
+  getSessionRoomId,
+  isLoroRepoDocDeleted,
+  maskExternalId,
+  normalizeSessionTurnInputConfig,
+  type BotChannelContextSummary,
+  type BotConnectionConfig,
+  type BotConnectionDoc,
+  type BotConnectionIdentityBinding,
+  type BotConnectionPendingPairing,
+  type BotConnectionRuntimeStatus,
+  type BotId,
+  type BotProactiveCardSpec,
+  type BotWorkItemDoc,
+  type ConnectorPluginId,
+  type ExternalConversationMessage,
+  type MachineId,
+  type SessionBotTriggersResponse,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceId,
+} from '@lody/shared';
+import {
+  deleteBotConnectionInRepo,
+  readWorkspaceBotByIdFromRepo,
+  upsertBotWorkItemInRepo,
+  writeBotConnectionInRepo,
+} from '@/bot/bot-catalog';
+import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
+import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import type { OrchestrationConnection } from '@/orchestration/platform/database';
+import { createSessionBackend } from '@/session/session-backend';
+import type { Logger } from '@/utils/logger';
+import type { ConnectorPluginRegistry } from './registry';
+import type { ConnectorSecretStore } from './secret-store';
+import type { ConnectorConnectionHandle, ConnectorHostContext, ConnectorInput } from './types';
+
+const PAIRING_TTL_MS = 10 * 60_000;
+const PAIRING_MAX_ATTEMPTS = 5;
+const SEEN_EVENTS_RETENTION_PER_CONNECTION = 2_000;
+
+type StoredConnectionRow = {
+  id: string;
+  bot_id: string | null;
+  bot_session_id: string;
+  owner_user_id: string;
+  plugin_id: string;
+  title: string;
+  enabled: number;
+  config_json: string;
+  remote_bot_name: string | null;
+  remote_bot_id: string | null;
+  last_connected_at: number | null;
+  last_error: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type StoredIdentityRow = {
+  connection_id: string;
+  tenant_key: string;
+  external_user_id: string;
+  plugin_id: string;
+  lody_user_id: string;
+  display_name: string | null;
+  bound_at: number;
+};
+
+type StoredPairingRow = {
+  pairing_id: string;
+  connection_id: string;
+  plugin_id: string;
+  tenant_key: string;
+  external_user_id: string;
+  chat_id: string;
+  code: string;
+  attempts: number;
+  expires_at: number;
+  created_at: number;
+};
+
+type StoredChannelContextRow = {
+  connection_id: string;
+  conversation_key: string;
+  context_session_id: string;
+  bot_id: string | null;
+  primary_session_id: string;
+  plugin_id: string;
+  tenant_key: string;
+  chat_id: string;
+  chat_type: 'p2p' | 'group';
+  external_user_id: string;
+  title: string;
+  last_inbound_message_id: string | null;
+  last_inbound_user_turn_id: string | null;
+  work_item_id: string | null;
+  turn_count: number;
+  created_at: number;
+  last_used_at: number;
+};
+
+export interface ChannelTurnOutcomeInput {
+  readonly sessionId: SessionId;
+  readonly turnId: string;
+  readonly assistantTurnId?: string;
+  readonly originTurnIds?: readonly string[];
+  readonly outcomeKind: 'succeeded' | 'failed' | 'cancelled' | 'unknown';
+  readonly errorMessage?: string;
+}
+
+export interface ExtractedAssistantReply {
+  readonly body: string;
+  readonly card?: BotProactiveCardSpec;
+  readonly hasStandaloneActions: boolean;
+}
+
+export interface BotConnectionRuntimeDeps {
+  readonly workspaceId: WorkspaceId;
+  readonly machineId: MachineId;
+  readonly userId: string;
+  readonly manager: LoroDocumentManager;
+  readonly logger: Logger;
+  readonly connection: OrchestrationConnection;
+  readonly registry: ConnectorPluginRegistry;
+  readonly secretStore: ConnectorSecretStore;
+  readonly now: () => number;
+  readonly hostContext: (anchorSessionId?: SessionId) => ConnectorHostContext;
+  readonly resolveBotIdForSession: (sessionId: SessionId) => Promise<BotId | null>;
+  readonly extractAssistantOutcome: (
+    contextSessionId: SessionId,
+    assistantTurnId: string
+  ) => Promise<ExtractedAssistantReply>;
+  readonly signalQueue: (doc: SessionDocument, meta: SessionMeta) => Promise<void>;
+  readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
+  readonly onConnectionTriggerEvents?: (
+    connectionId: string,
+    pluginId: ConnectorPluginId,
+    input: Extract<ConnectorInput, { kind: 'event' }>
+  ) => Promise<void>;
+}
+
+function summarizeLine(raw: string, maxChars = 180): string {
+  const firstLine =
+    raw
+      .split('\n')
+      .map((line) =>
+        line
+          .replace(/^#+\s*/u, '')
+          .replace(/[*_`]/gu, '')
+          .trim()
+      )
+      .find(Boolean) ?? '';
+  if (firstLine.length <= maxChars) return firstLine;
+  return `${firstLine.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function formatOutboundReplyText(
+  extracted: ExtractedAssistantReply,
+  outcomeKind: ChannelTurnOutcomeInput['outcomeKind'],
+  errorMessage?: string
+): string {
+  const isFailure = outcomeKind === 'failed' || outcomeKind === 'unknown';
+  if (isFailure) {
+    const detail = errorMessage?.trim() || extracted.body.trim();
+    return detail ? `处理消息时遇到错误：${detail}` : '处理消息时遇到错误，请在 Lody 中查看详情。';
+  }
+  const parts: string[] = [];
+  if (extracted.body.trim()) {
+    parts.push(extracted.body.trim());
+  }
+  if (extracted.card) {
+    const cardLines: string[] = [];
+    if (extracted.card.title?.trim() && !extracted.body.includes(extracted.card.title.trim())) {
+      cardLines.push(extracted.card.title.trim());
+    }
+    if (extracted.card.summary?.trim() && !extracted.body.includes(extracted.card.summary.trim())) {
+      cardLines.push(extracted.card.summary.trim());
+    }
+    if (cardLines.length > 0) {
+      parts.push(cardLines.join('\n'));
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
+/**
+ * Manages first-class persistent Connector Connections (bidirectional IM channels and
+ * shared external transports), owner identity pairing, deduplicated inbound routing into
+ * dedicated `contextKind: 'channel'` Bot sessions, WorkItem projection, and idempotent
+ * outbound delivery back to the origin IM channel on every settled turn (including
+ * asynchronous Worker completion turns).
+ */
+export class BotConnectionRuntime {
+  private readonly activeHandles = new Map<string, ConnectorConnectionHandle>();
+  private readonly liveStatuses = new Map<string, BotConnectionRuntimeStatus>();
+  private started = false;
+  private disposed = false;
+
+  constructor(private readonly deps: BotConnectionRuntimeDeps) {
+    this.deps.connection.raw.exec(`
+      CREATE TABLE IF NOT EXISTS bot_connections (
+        id TEXT PRIMARY KEY,
+        bot_id TEXT,
+        bot_session_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        plugin_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        config_json TEXT NOT NULL,
+        remote_bot_name TEXT,
+        remote_bot_id TEXT,
+        last_connected_at INTEGER,
+        last_error TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS bot_connections_bot
+        ON bot_connections(bot_id);
+      CREATE INDEX IF NOT EXISTS bot_connections_session
+        ON bot_connections(bot_session_id);
+
+      CREATE TABLE IF NOT EXISTS bot_connector_identities (
+        connection_id TEXT NOT NULL,
+        tenant_key TEXT NOT NULL DEFAULT '',
+        external_user_id TEXT NOT NULL,
+        plugin_id TEXT NOT NULL,
+        lody_user_id TEXT NOT NULL,
+        display_name TEXT,
+        bound_at INTEGER NOT NULL,
+        PRIMARY KEY (connection_id, tenant_key, external_user_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS bot_connector_pairings (
+        pairing_id TEXT PRIMARY KEY,
+        connection_id TEXT NOT NULL,
+        plugin_id TEXT NOT NULL,
+        tenant_key TEXT NOT NULL DEFAULT '',
+        external_user_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        code TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS bot_connector_pairings_conn
+        ON bot_connector_pairings(connection_id, expires_at);
+
+      CREATE TABLE IF NOT EXISTS bot_connector_seen_events (
+        connection_id TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (connection_id, event_key)
+      );
+      CREATE INDEX IF NOT EXISTS bot_connector_seen_events_at
+        ON bot_connector_seen_events(connection_id, seen_at);
+
+      CREATE TABLE IF NOT EXISTS bot_channel_contexts (
+        connection_id TEXT NOT NULL,
+        conversation_key TEXT NOT NULL,
+        context_session_id TEXT NOT NULL UNIQUE,
+        bot_id TEXT,
+        primary_session_id TEXT NOT NULL,
+        plugin_id TEXT NOT NULL,
+        tenant_key TEXT NOT NULL DEFAULT '',
+        chat_id TEXT NOT NULL,
+        chat_type TEXT NOT NULL DEFAULT 'p2p',
+        external_user_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        last_inbound_message_id TEXT,
+        last_inbound_user_turn_id TEXT,
+        work_item_id TEXT,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER NOT NULL,
+        PRIMARY KEY (connection_id, conversation_key)
+      );
+      CREATE INDEX IF NOT EXISTS bot_channel_contexts_session
+        ON bot_channel_contexts(context_session_id);
+      CREATE INDEX IF NOT EXISTS bot_channel_contexts_bot
+        ON bot_channel_contexts(bot_id);
+
+      CREATE TABLE IF NOT EXISTS bot_channel_deliveries (
+        context_session_id TEXT NOT NULL,
+        assistant_turn_id TEXT NOT NULL,
+        connection_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        remote_message_id TEXT,
+        status TEXT NOT NULL,
+        error TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (context_session_id, assistant_turn_id)
+      );
+    `);
+  }
+
+  start(): void {
+    if (this.disposed) return;
+    this.started = true;
+    void this.syncAllConnections();
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.started = false;
+    for (const [id, handle] of this.activeHandles) {
+      this.activeHandles.delete(id);
+      try {
+        void Promise.resolve(handle.dispose()).catch(() => {});
+      } catch {
+        // Best-effort connection teardown.
+      }
+    }
+    this.liveStatuses.clear();
+  }
+
+  private getRow(connectionId: string): StoredConnectionRow | undefined {
+    return this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_connections WHERE id = ?`)
+      .get(connectionId) as StoredConnectionRow | undefined;
+  }
+
+  private rowBelongsToBot(
+    row: StoredConnectionRow,
+    botSessionId: string,
+    botId: BotId | null
+  ): boolean {
+    if (botId && row.bot_id) return row.bot_id === botId;
+    return row.bot_session_id === botSessionId;
+  }
+
+  private listRowsForBot(botSessionId: string, botId: BotId | null): StoredConnectionRow[] {
+    if (botId) {
+      return this.deps.connection.raw
+        .prepare(
+          `SELECT * FROM bot_connections
+           WHERE bot_id = ? OR (bot_id IS NULL AND bot_session_id = ?)
+           ORDER BY created_at ASC`
+        )
+        .all(botId, botSessionId) as StoredConnectionRow[];
+    }
+    return this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_connections WHERE bot_session_id = ? ORDER BY created_at ASC`)
+      .all(botSessionId) as StoredConnectionRow[];
+  }
+
+  private listIdentities(connectionId: string): BotConnectionIdentityBinding[] {
+    const rows = this.deps.connection.raw
+      .prepare(
+        `SELECT * FROM bot_connector_identities WHERE connection_id = ? ORDER BY bound_at ASC`
+      )
+      .all(connectionId) as StoredIdentityRow[];
+    return rows.map((row) => ({
+      externalUserId: row.external_user_id,
+      tenantKey: row.tenant_key,
+      lodyUserId: row.lody_user_id,
+      ...(row.display_name ? { displayName: row.display_name } : {}),
+      boundAt: row.bound_at,
+    }));
+  }
+
+  private pluginDisplayName(pluginId: ConnectorPluginId | string): string {
+    return this.deps.registry.get(pluginId as ConnectorPluginId)?.displayName || pluginId;
+  }
+
+  private toConnectionDoc(row: StoredConnectionRow): BotConnectionDoc | null {
+    const parsed = BotConnectionConfigSchema.safeParse(JSON.parse(row.config_json));
+    if (!parsed.success) return null;
+    const plugin = this.deps.registry.get(parsed.data.pluginId);
+    const accountLabel = plugin?.formatConnectionSummary?.(parsed.data);
+    return {
+      id: row.id,
+      pluginId: row.plugin_id as ConnectorPluginId,
+      title: row.title,
+      enabled: row.enabled !== 0,
+      machineId: this.deps.machineId,
+      config: parsed.data,
+      ...(accountLabel ? { accountLabel } : {}),
+      ...(row.remote_bot_name ? { remoteBotName: row.remote_bot_name } : {}),
+      ...(row.remote_bot_id ? { remoteBotId: row.remote_bot_id } : {}),
+      boundIdentities: this.listIdentities(row.id),
+      ...(row.last_connected_at !== null ? { lastConnectedAt: row.last_connected_at } : {}),
+      ...(row.last_error ? { lastError: row.last_error } : {}),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private async syncConnectionDoc(row: StoredConnectionRow): Promise<void> {
+    if (!row.bot_id) return;
+    const doc = this.toConnectionDoc(row);
+    if (!doc) return;
+    try {
+      await writeBotConnectionInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        row.bot_id as BotId,
+        doc
+      );
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-connections] Failed to project connection ${row.id}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  private async removeConnectionDoc(botId: BotId | null, connectionId: string): Promise<void> {
+    if (!botId) return;
+    try {
+      await deleteBotConnectionInRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        botId,
+        connectionId
+      );
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+
+  private async stopConnectionHandle(connectionId: string): Promise<void> {
+    const handle = this.activeHandles.get(connectionId);
+    if (handle) {
+      this.activeHandles.delete(connectionId);
+      try {
+        await handle.dispose();
+      } catch (error) {
+        this.deps.logger.debug(
+          `[bot-connections] Failed to stop connection ${connectionId}: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    }
+  }
+
+  private async syncConnectionHandle(row: StoredConnectionRow | undefined): Promise<void> {
+    if (!row || !row.enabled || this.disposed || !this.started) {
+      if (row) {
+        await this.stopConnectionHandle(row.id);
+        this.liveStatuses.set(row.id, {
+          connectionId: row.id,
+          state: row.enabled ? 'disconnected' : 'paused',
+          ...(row.last_connected_at !== null ? { lastConnectedAt: row.last_connected_at } : {}),
+          ...(row.last_error ? { lastError: row.last_error } : {}),
+        });
+      }
+      return;
+    }
+
+    const configParsed = BotConnectionConfigSchema.safeParse(JSON.parse(row.config_json));
+    if (!configParsed.success) return;
+    const plugin = this.deps.registry.get(configParsed.data.pluginId);
+    if (!plugin?.startConnection) return;
+
+    await this.stopConnectionHandle(row.id);
+    if (this.disposed || !this.started) return;
+
+    const secrets = await this.deps.secretStore.get(row.id);
+    if (!secrets) {
+      const errMsg = 'Credentials missing from local vault — reconnect to restore';
+      this.liveStatuses.set(row.id, {
+        connectionId: row.id,
+        state: 'error',
+        lastError: errMsg,
+      });
+      this.recordConnectionError(row.id, errMsg);
+      return;
+    }
+
+    try {
+      const handle = await plugin.startConnection({
+        connectionId: row.id,
+        config: configParsed.data,
+        secrets,
+        ctx: this.deps.hostContext(row.bot_session_id as SessionId),
+        onInput: async (input) => {
+          await this.handleIncomingInput(row.id, configParsed.data.pluginId, input);
+        },
+        onStatusChange: (status) => {
+          this.liveStatuses.set(row.id, status);
+          this.handleRuntimeStatusChange(row.id, status);
+        },
+      });
+      if (this.disposed || !this.started) {
+        await handle.dispose();
+        return;
+      }
+      this.activeHandles.set(row.id, handle);
+      const status = handle.getRuntimeStatus();
+      this.liveStatuses.set(row.id, status);
+      if (
+        (handle.remoteBotName && handle.remoteBotName !== row.remote_bot_name) ||
+        (handle.remoteBotId && handle.remoteBotId !== row.remote_bot_id)
+      ) {
+        const now = this.deps.now();
+        this.deps.connection.withImmediate(() => {
+          this.deps.connection.raw
+            .prepare(
+              `UPDATE bot_connections
+               SET remote_bot_name = COALESCE(?, remote_bot_name),
+                   remote_bot_id = COALESCE(?, remote_bot_id),
+                   updated_at = ?
+               WHERE id = ?`
+            )
+            .run(handle.remoteBotName ?? null, handle.remoteBotId ?? null, now, row.id);
+        });
+        const refreshed = this.getRow(row.id);
+        if (refreshed) void this.syncConnectionDoc(refreshed);
+      }
+      this.handleRuntimeStatusChange(row.id, status);
+    } catch (error) {
+      const errMsg = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+      this.liveStatuses.set(row.id, {
+        connectionId: row.id,
+        state: 'error',
+        lastError: errMsg,
+      });
+      this.recordConnectionError(row.id, errMsg);
+    }
+  }
+
+  private recordConnectionError(connectionId: string, errMsg: string): void {
+    const existing = this.getRow(connectionId);
+    if (!existing || existing.last_error === errMsg) return;
+    const now = this.deps.now();
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(`UPDATE bot_connections SET last_error = ?, updated_at = ? WHERE id = ?`)
+        .run(errMsg, now, connectionId);
+    });
+    const refreshed = this.getRow(connectionId);
+    if (refreshed) void this.syncConnectionDoc(refreshed);
+  }
+
+  private handleRuntimeStatusChange(
+    connectionId: string,
+    status: BotConnectionRuntimeStatus
+  ): void {
+    const existing = this.getRow(connectionId);
+    if (!existing) return;
+    const now = this.deps.now();
+    if (status.state === 'connected') {
+      const shouldProject = existing.last_connected_at === null || Boolean(existing.last_error);
+      this.deps.connection.withImmediate(() => {
+        this.deps.connection.raw
+          .prepare(
+            `UPDATE bot_connections
+             SET last_connected_at = ?, last_error = NULL, updated_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            status.lastConnectedAt ?? now,
+            shouldProject ? now : existing.updated_at,
+            connectionId
+          );
+      });
+      if (shouldProject) {
+        const refreshed = this.getRow(connectionId);
+        if (refreshed) void this.syncConnectionDoc(refreshed);
+      }
+    } else if (status.state === 'error' && status.lastError) {
+      this.recordConnectionError(connectionId, status.lastError.slice(0, 500));
+    }
+  }
+
+  private async syncAllConnections(): Promise<void> {
+    if (this.disposed || !this.started) return;
+    const rows = this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_connections WHERE enabled = 1`)
+      .all() as StoredConnectionRow[];
+    for (const row of rows) {
+      if (this.disposed) return;
+      await this.syncConnectionHandle(row);
+    }
+  }
+
+  readStatusSnapshot(
+    botSessionId: string,
+    botId: BotId | null
+  ): {
+    connectionRuntimeById: Record<string, BotConnectionRuntimeStatus>;
+    pendingPairings: BotConnectionPendingPairing[];
+    channelContexts: BotChannelContextSummary[];
+    connectedPlugins: Set<ConnectorPluginId>;
+  } {
+    const now = this.deps.now();
+    const rows = this.listRowsForBot(botSessionId, botId);
+    const connectionRuntimeById: Record<string, BotConnectionRuntimeStatus> = {};
+    const connectedPlugins = new Set<ConnectorPluginId>();
+    const connectionIds: string[] = [];
+
+    for (const row of rows) {
+      connectionIds.push(row.id);
+      const handle = this.activeHandles.get(row.id);
+      const live = handle?.getRuntimeStatus() ?? this.liveStatuses.get(row.id);
+      const status: BotConnectionRuntimeStatus = live ?? {
+        connectionId: row.id,
+        state: row.enabled ? (row.last_error ? 'error' : 'disconnected') : 'paused',
+        ...(row.last_connected_at !== null ? { lastConnectedAt: row.last_connected_at } : {}),
+        ...(row.last_error ? { lastError: row.last_error } : {}),
+      };
+      connectionRuntimeById[row.id] = status;
+      if (row.enabled && status.state === 'connected') {
+        connectedPlugins.add(row.plugin_id as ConnectorPluginId);
+      }
+    }
+
+    const pendingPairings: BotConnectionPendingPairing[] = [];
+    const channelContexts: BotChannelContextSummary[] = [];
+
+    if (connectionIds.length > 0) {
+      const placeholders = connectionIds.map(() => '?').join(', ');
+      const pairingRows = this.deps.connection.raw
+        .prepare(
+          `SELECT * FROM bot_connector_pairings
+           WHERE connection_id IN (${placeholders}) AND expires_at > ?
+           ORDER BY created_at DESC`
+        )
+        .all(...connectionIds, now) as StoredPairingRow[];
+      for (const p of pairingRows) {
+        pendingPairings.push({
+          pairingId: p.pairing_id,
+          connectionId: p.connection_id,
+          pluginId: p.plugin_id as ConnectorPluginId,
+          externalUserIdMasked: maskExternalId(p.external_user_id),
+          createdAt: p.created_at,
+          expiresAt: p.expires_at,
+        });
+      }
+
+      const contextRows = this.deps.connection.raw
+        .prepare(
+          `SELECT * FROM bot_channel_contexts
+           WHERE connection_id IN (${placeholders})
+           ORDER BY last_used_at DESC
+           LIMIT 24`
+        )
+        .all(...connectionIds) as StoredChannelContextRow[];
+      for (const ctx of contextRows) {
+        channelContexts.push({
+          connectionId: ctx.connection_id,
+          conversationKey: ctx.conversation_key,
+          contextSessionId: ctx.context_session_id as SessionId,
+          pluginId: ctx.plugin_id as ConnectorPluginId,
+          chatType: ctx.chat_type,
+          title: ctx.title,
+          ...(ctx.work_item_id ? { workItemId: ctx.work_item_id } : {}),
+          turnCount: ctx.turn_count,
+          lastUsedAt: ctx.last_used_at,
+        });
+      }
+    }
+
+    return {
+      connectionRuntimeById,
+      pendingPairings,
+      channelContexts,
+      connectedPlugins,
+    };
+  }
+
+  async handleTestConnection(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    args: {
+      connectionId?: string;
+      config: BotConnectionConfig;
+      secrets?: Readonly<Record<string, string>>;
+    }
+  ): Promise<SessionBotTriggersResponse> {
+    const plugin = this.deps.registry.get(args.config.pluginId);
+    if (!plugin?.testConnection) {
+      throw new Error(`Connector plugin "${args.config.pluginId}" does not support connections`);
+    }
+    plugin.validateConnectionConfig?.(args.config);
+
+    let effectiveSecrets: Record<string, string> = {};
+    if (args.connectionId) {
+      const existing = this.getRow(args.connectionId);
+      if (existing && !this.rowBelongsToBot(existing, botSessionId, botId)) {
+        throw new Error('Connection belongs to another Bot');
+      }
+      const stored = await this.deps.secretStore.get(args.connectionId);
+      if (stored) effectiveSecrets = { ...stored };
+    }
+    if (args.secrets) {
+      for (const [key, value] of Object.entries(args.secrets)) {
+        if (value.trim()) effectiveSecrets[key] = value.trim();
+      }
+    }
+
+    const result = await plugin.testConnection(
+      this.deps.hostContext(botSessionId),
+      args.config,
+      effectiveSecrets
+    );
+    if (!result.ok) {
+      return {
+        type: 'session/bot-triggers_response',
+        sessionId: botSessionId,
+        ok: false,
+        ...(args.connectionId ? { connectionId: args.connectionId } : {}),
+        error: result.error || 'Connection test failed',
+      };
+    }
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      ...(args.connectionId ? { connectionId: args.connectionId } : {}),
+      ...(result.remoteBotName ? { remoteBotName: result.remoteBotName } : {}),
+      ...(result.remoteBotId ? { remoteBotId: result.remoteBotId } : {}),
+    };
+  }
+
+  async handleUpsertConnection(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    payload: {
+      connectionId?: string;
+      title?: string;
+      enabled: boolean;
+      config: BotConnectionConfig;
+      secrets?: Readonly<Record<string, string>>;
+    }
+  ): Promise<SessionBotTriggersResponse> {
+    const plugin = this.deps.registry.get(payload.config.pluginId);
+    if (!plugin?.startConnection) {
+      throw new Error(`Connector plugin "${payload.config.pluginId}" does not support connections`);
+    }
+    plugin.validateConnectionConfig?.(payload.config);
+
+    const now = this.deps.now();
+    const connectionId = payload.connectionId ?? `conn_${randomUUID().slice(0, 12)}`;
+    const existing = this.getRow(connectionId);
+    if (existing && !this.rowBelongsToBot(existing, botSessionId, botId)) {
+      throw new Error('Connection belongs to another Bot');
+    }
+
+    const effectiveSecrets: Record<string, string> = {
+      ...((existing ? await this.deps.secretStore.get(connectionId) : null) ?? {}),
+    };
+    let hasNewSecret = false;
+    if (payload.secrets) {
+      for (const [key, value] of Object.entries(payload.secrets)) {
+        if (value.trim()) {
+          effectiveSecrets[key] = value.trim();
+          hasNewSecret = true;
+        }
+      }
+    }
+    for (const requiredKey of plugin.requiredSecretKeys ?? []) {
+      if (!effectiveSecrets[requiredKey]) {
+        throw new Error(`Missing required credential field: ${requiredKey}`);
+      }
+    }
+
+    let remoteBotName = existing?.remote_bot_name ?? null;
+    let remoteBotId = existing?.remote_bot_id ?? null;
+
+    // Validate credentials synchronously on initial setup or credential rotation.
+    const shouldVerify =
+      !existing || hasNewSecret || existing.config_json !== JSON.stringify(payload.config);
+    if (shouldVerify && plugin.testConnection) {
+      const test = await plugin.testConnection(
+        this.deps.hostContext(botSessionId),
+        payload.config,
+        effectiveSecrets
+      );
+      if (!test.ok) {
+        throw new Error(test.error || 'Failed to verify connector credentials');
+      }
+      if (test.remoteBotName) remoteBotName = test.remoteBotName;
+      if (test.remoteBotId) remoteBotId = test.remoteBotId;
+    }
+
+    if ((hasNewSecret || !existing) && Object.keys(effectiveSecrets).length > 0) {
+      await this.deps.secretStore.set(connectionId, effectiveSecrets);
+    }
+
+    const providerLabel = this.pluginDisplayName(payload.config.pluginId);
+    const resolvedTitle =
+      payload.title?.trim() ||
+      existing?.title ||
+      (remoteBotName ? `${providerLabel} · ${remoteBotName}` : providerLabel);
+
+    const row: StoredConnectionRow = {
+      id: connectionId,
+      bot_id: botId ?? existing?.bot_id ?? null,
+      bot_session_id: botSessionId,
+      owner_user_id: this.deps.userId,
+      plugin_id: payload.config.pluginId,
+      title: resolvedTitle,
+      enabled: payload.enabled ? 1 : 0,
+      config_json: JSON.stringify(payload.config),
+      remote_bot_name: remoteBotName,
+      remote_bot_id: remoteBotId,
+      last_connected_at: existing?.last_connected_at ?? null,
+      last_error: null,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `INSERT INTO bot_connections (
+            id, bot_id, bot_session_id, owner_user_id, plugin_id, title,
+            enabled, config_json, remote_bot_name, remote_bot_id,
+            last_connected_at, last_error, created_at, updated_at
+          ) VALUES (
+            @id, @bot_id, @bot_session_id, @owner_user_id, @plugin_id, @title,
+            @enabled, @config_json, @remote_bot_name, @remote_bot_id,
+            @last_connected_at, @last_error, @created_at, @updated_at
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            bot_id = COALESCE(excluded.bot_id, bot_connections.bot_id),
+            bot_session_id = excluded.bot_session_id,
+            title = excluded.title,
+            enabled = excluded.enabled,
+            config_json = excluded.config_json,
+            remote_bot_name = COALESCE(excluded.remote_bot_name, bot_connections.remote_bot_name),
+            remote_bot_id = COALESCE(excluded.remote_bot_id, bot_connections.remote_bot_id),
+            last_error = NULL,
+            updated_at = excluded.updated_at`
+        )
+        .run(row);
+    });
+
+    const saved = this.getRow(connectionId)!;
+    await this.syncConnectionDoc(saved);
+    await this.syncConnectionHandle(saved);
+
+    const snapshot = this.readStatusSnapshot(botSessionId, botId);
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      connectionId,
+      ...(remoteBotName ? { remoteBotName } : {}),
+      ...(remoteBotId ? { remoteBotId } : {}),
+      connectionRuntimeById: snapshot.connectionRuntimeById,
+      pendingPairings: snapshot.pendingPairings,
+      channelContexts: snapshot.channelContexts,
+    };
+  }
+
+  async handleToggleConnection(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    connectionId: string,
+    enabled: boolean
+  ): Promise<SessionBotTriggersResponse> {
+    const existing = this.getRow(connectionId);
+    if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
+      throw new Error('Connection not found');
+    }
+    const now = this.deps.now();
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `UPDATE bot_connections
+           SET bot_id = COALESCE(?, bot_id), enabled = ?, last_error = NULL, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(botId, enabled ? 1 : 0, now, connectionId);
+    });
+    const updated = this.getRow(connectionId)!;
+    await this.syncConnectionDoc(updated);
+    await this.syncConnectionHandle(updated);
+
+    const snapshot = this.readStatusSnapshot(botSessionId, botId);
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      connectionId,
+      connectionRuntimeById: snapshot.connectionRuntimeById,
+      pendingPairings: snapshot.pendingPairings,
+      channelContexts: snapshot.channelContexts,
+    };
+  }
+
+  async handleDeleteConnection(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    connectionId: string
+  ): Promise<SessionBotTriggersResponse> {
+    const existing = this.getRow(connectionId);
+    if (existing && !this.rowBelongsToBot(existing, botSessionId, botId)) {
+      throw new Error('Connection belongs to another Bot');
+    }
+    await this.stopConnectionHandle(connectionId);
+    this.liveStatuses.delete(connectionId);
+    await this.deps.secretStore.delete(connectionId);
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connector_pairings WHERE connection_id = ?`)
+        .run(connectionId);
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connector_identities WHERE connection_id = ?`)
+        .run(connectionId);
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connector_seen_events WHERE connection_id = ?`)
+        .run(connectionId);
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_channel_contexts WHERE connection_id = ?`)
+        .run(connectionId);
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connections WHERE id = ?`)
+        .run(connectionId);
+    });
+
+    await this.removeConnectionDoc((existing?.bot_id as BotId | null) ?? botId, connectionId);
+    const snapshot = this.readStatusSnapshot(botSessionId, botId);
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      connectionId,
+      connectionRuntimeById: snapshot.connectionRuntimeById,
+      pendingPairings: snapshot.pendingPairings,
+      channelContexts: snapshot.channelContexts,
+    };
+  }
+
+  async handleConfirmPairing(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    connectionId: string,
+    code: string,
+    displayName?: string
+  ): Promise<SessionBotTriggersResponse> {
+    const existing = this.getRow(connectionId);
+    if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
+      throw new Error('Connection not found');
+    }
+
+    const now = this.deps.now();
+    const matched = this.deps.connection.withImmediate(() => {
+      // Expire stale pairings first.
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connector_pairings WHERE connection_id = ? AND expires_at <= ?`)
+        .run(connectionId, now);
+
+      const candidate = this.deps.connection.raw
+        .prepare(
+          `SELECT * FROM bot_connector_pairings
+           WHERE connection_id = ? AND code = ? AND expires_at > ? AND attempts < ?
+           LIMIT 1`
+        )
+        .get(connectionId, code, now, PAIRING_MAX_ATTEMPTS) as StoredPairingRow | undefined;
+
+      if (!candidate) {
+        this.deps.connection.raw
+          .prepare(
+            `UPDATE bot_connector_pairings SET attempts = attempts + 1 WHERE connection_id = ?`
+          )
+          .run(connectionId);
+        this.deps.connection.raw
+          .prepare(`DELETE FROM bot_connector_pairings WHERE connection_id = ? AND attempts >= ?`)
+          .run(connectionId, PAIRING_MAX_ATTEMPTS);
+        return null;
+      }
+
+      this.deps.connection.raw
+        .prepare(`DELETE FROM bot_connector_pairings WHERE pairing_id = ?`)
+        .run(candidate.pairing_id);
+
+      this.deps.connection.raw
+        .prepare(
+          `INSERT OR REPLACE INTO bot_connector_identities (
+            connection_id, tenant_key, external_user_id, plugin_id, lody_user_id, display_name, bound_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          connectionId,
+          candidate.tenant_key,
+          candidate.external_user_id,
+          candidate.plugin_id,
+          this.deps.userId,
+          displayName?.trim() || null,
+          now
+        );
+
+      this.deps.connection.raw
+        .prepare(`UPDATE bot_connections SET updated_at = ? WHERE id = ?`)
+        .run(now, connectionId);
+
+      return candidate;
+    });
+
+    if (!matched) {
+      throw new Error(
+        `Invalid or expired pairing code. Send a new message in ${this.pluginDisplayName(existing.plugin_id)} to get a fresh code.`
+      );
+    }
+
+    const refreshed = this.getRow(connectionId);
+    if (refreshed) await this.syncConnectionDoc(refreshed);
+
+    // Notify the user directly in the origin channel so they know they can start chatting immediately.
+    const handle = this.activeHandles.get(connectionId);
+    if (handle?.messenger && matched.chat_id) {
+      await handle.messenger
+        .sendMessage({
+          chatId: matched.chat_id,
+          text: '✅ 已完成 Lody 身份绑定！现在可以直接在这里向我发消息了。',
+          idempotencyKey: `pair-ok:${matched.pairing_id}`,
+        })
+        .catch(() => {});
+    }
+
+    const snapshot = this.readStatusSnapshot(botSessionId, botId);
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      connectionId,
+      connectionRuntimeById: snapshot.connectionRuntimeById,
+      pendingPairings: snapshot.pendingPairings,
+      channelContexts: snapshot.channelContexts,
+    };
+  }
+
+  async handleUnbindIdentity(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    connectionId: string,
+    externalUserId: string
+  ): Promise<SessionBotTriggersResponse> {
+    const existing = this.getRow(connectionId);
+    if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
+      throw new Error('Connection not found');
+    }
+    const now = this.deps.now();
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `DELETE FROM bot_connector_identities WHERE connection_id = ? AND external_user_id = ?`
+        )
+        .run(connectionId, externalUserId);
+      this.deps.connection.raw
+        .prepare(`UPDATE bot_connections SET updated_at = ? WHERE id = ?`)
+        .run(now, connectionId);
+    });
+    const refreshed = this.getRow(connectionId);
+    if (refreshed) await this.syncConnectionDoc(refreshed);
+
+    const snapshot = this.readStatusSnapshot(botSessionId, botId);
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      connectionId,
+      connectionRuntimeById: snapshot.connectionRuntimeById,
+      pendingPairings: snapshot.pendingPairings,
+      channelContexts: snapshot.channelContexts,
+    };
+  }
+
+  async handleResetChannelContext(
+    botSessionId: SessionId,
+    botId: BotId | null,
+    connectionId: string,
+    conversationKey: string
+  ): Promise<SessionBotTriggersResponse> {
+    const existing = this.getRow(connectionId);
+    if (!existing || !this.rowBelongsToBot(existing, botSessionId, botId)) {
+      throw new Error('Connection not found');
+    }
+    const ctxRow = this.deps.connection.raw
+      .prepare(
+        `SELECT * FROM bot_channel_contexts WHERE connection_id = ? AND conversation_key = ?`
+      )
+      .get(connectionId, conversationKey) as StoredChannelContextRow | undefined;
+    if (ctxRow) {
+      this.deps.connection.withImmediate(() => {
+        this.deps.connection.raw
+          .prepare(
+            `DELETE FROM bot_channel_contexts WHERE connection_id = ? AND conversation_key = ?`
+          )
+          .run(connectionId, conversationKey);
+      });
+      await this.archiveSessionBestEffort(ctxRow.context_session_id as SessionId);
+    }
+    const snapshot = this.readStatusSnapshot(botSessionId, botId);
+    return {
+      type: 'session/bot-triggers_response',
+      sessionId: botSessionId,
+      ok: true,
+      connectionId,
+      connectionRuntimeById: snapshot.connectionRuntimeById,
+      pendingPairings: snapshot.pendingPairings,
+      channelContexts: snapshot.channelContexts,
+    };
+  }
+
+  private async archiveSessionBestEffort(sessionId: SessionId): Promise<void> {
+    try {
+      const record = await this.deps.manager.repo
+        .getDocMeta(getSessionRoomId(sessionId))
+        .catch(() => undefined);
+      const meta = record?.meta as SessionMeta | undefined;
+      if (!record || !meta || isLoroRepoDocDeleted(record) || meta.isArchived) return;
+      await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(sessionId), {
+        isArchived: true,
+      });
+    } catch {
+      // Best-effort archival.
+    }
+  }
+
+  private claimInboundEventDedup(connectionId: string, eventKeys: readonly string[]): boolean {
+    const uniqueKeys = [...new Set(eventKeys.map((k) => k.trim()).filter(Boolean))];
+    if (uniqueKeys.length === 0) return true;
+    const now = this.deps.now();
+    return this.deps.connection.withImmediate(() => {
+      const checkStmt = this.deps.connection.raw.prepare(
+        `SELECT 1 FROM bot_connector_seen_events WHERE connection_id = ? AND event_key = ?`
+      );
+      for (const key of uniqueKeys) {
+        if (checkStmt.get(connectionId, key)) {
+          return false;
+        }
+      }
+      const insertStmt = this.deps.connection.raw.prepare(
+        `INSERT OR IGNORE INTO bot_connector_seen_events (connection_id, event_key, seen_at)
+         VALUES (?, ?, ?)`
+      );
+      for (const key of uniqueKeys) {
+        insertStmt.run(connectionId, key, now);
+      }
+      // Keep dedup table bounded per connection.
+      const countRow = this.deps.connection.raw
+        .prepare(`SELECT COUNT(*) AS cnt FROM bot_connector_seen_events WHERE connection_id = ?`)
+        .get(connectionId) as { cnt: number };
+      if (countRow.cnt > SEEN_EVENTS_RETENTION_PER_CONNECTION + 200) {
+        this.deps.connection.raw
+          .prepare(
+            `DELETE FROM bot_connector_seen_events
+             WHERE connection_id = ? AND event_key NOT IN (
+               SELECT event_key FROM bot_connector_seen_events
+               WHERE connection_id = ?
+               ORDER BY seen_at DESC
+               LIMIT ?
+             )`
+          )
+          .run(connectionId, connectionId, SEEN_EVENTS_RETENTION_PER_CONNECTION);
+      }
+      return true;
+    });
+  }
+
+  private async handleIncomingInput(
+    connectionId: string,
+    pluginId: ConnectorPluginId,
+    input: ConnectorInput
+  ): Promise<void> {
+    if (this.disposed) return;
+    if (input.kind === 'event') {
+      await this.deps.onConnectionTriggerEvents?.(connectionId, pluginId, input);
+      return;
+    }
+    await this.handleConversationMessage(connectionId, input.message);
+  }
+
+  /**
+   * Inbound bidirectional IM conversation intake.
+   *
+   * Security invariant: fails closed BEFORE waking any model or creating any session.
+   * Unbound external users receive a time-limited 6-digit pairing code directly via
+   * `ConnectorMessenger`; unauthorized users receive a polite denial; only verified
+   * Bot owners can drive execution in the Bot's isolated `contextKind: 'channel'` session.
+   */
+  async handleConversationMessage(
+    connectionId: string,
+    message: ExternalConversationMessage
+  ): Promise<void> {
+    if (this.disposed) return;
+    const row = this.getRow(connectionId);
+    if (!row || !row.enabled) return;
+
+    const configParsed = BotConnectionConfigSchema.safeParse(JSON.parse(row.config_json));
+    if (!configParsed.success) return;
+    const config = configParsed.data;
+
+    const { ref } = message;
+    const dedupKeys = [
+      `msg:${ref.messageId}`,
+      ...(message.eventId ? [`evt:${message.eventId}`] : []),
+    ];
+    if (!this.claimInboundEventDedup(connectionId, dedupKeys)) {
+      return;
+    }
+
+    const handle = this.activeHandles.get(connectionId);
+    const providerLabel = this.pluginDisplayName(ref.pluginId);
+    const sendDirectReply = async (text: string, idempotencySuffix: string) => {
+      if (!handle?.messenger) return;
+      const idempotencyKey = `${connectionId}:${ref.messageId}:${idempotencySuffix}`;
+      try {
+        if (config.channel.replyToMessage && ref.messageId) {
+          await handle.messenger.replyMessage({
+            messageId: ref.messageId,
+            text,
+            idempotencyKey,
+          });
+          return;
+        }
+        await handle.messenger.sendMessage({
+          chatId: ref.chatId,
+          text,
+          idempotencyKey,
+        });
+      } catch (error) {
+        this.deps.logger.debug(
+          `[bot-connections] Failed to send direct reply on ${connectionId}: ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    };
+
+    const identity = this.deps.connection.raw
+      .prepare(
+        `SELECT * FROM bot_connector_identities
+         WHERE connection_id = ? AND external_user_id = ? AND (tenant_key = ? OR tenant_key = '')
+         ORDER BY bound_at DESC
+         LIMIT 1`
+      )
+      .get(connectionId, ref.senderId, ref.tenantKey) as StoredIdentityRow | undefined;
+
+    // 1. Unbound external user -> issue or reuse 6-digit owner pairing code, NEVER wake model.
+    if (!identity) {
+      const now = this.deps.now();
+      const pairing = this.deps.connection.withImmediate(() => {
+        this.deps.connection.raw
+          .prepare(`DELETE FROM bot_connector_pairings WHERE connection_id = ? AND expires_at <= ?`)
+          .run(connectionId, now);
+
+        const existingPairing = this.deps.connection.raw
+          .prepare(
+            `SELECT * FROM bot_connector_pairings
+             WHERE connection_id = ? AND external_user_id = ? AND expires_at > ?
+             ORDER BY created_at DESC
+             LIMIT 1`
+          )
+          .get(connectionId, ref.senderId, now) as StoredPairingRow | undefined;
+
+        if (existingPairing) {
+          this.deps.connection.raw
+            .prepare(`UPDATE bot_connector_pairings SET chat_id = ? WHERE pairing_id = ?`)
+            .run(ref.chatId, existingPairing.pairing_id);
+          return existingPairing;
+        }
+
+        const code = String(randomInt(100_000, 1_000_000));
+        const pairingRow: StoredPairingRow = {
+          pairing_id: `pair_${randomUUID().slice(0, 12)}`,
+          connection_id: connectionId,
+          plugin_id: ref.pluginId,
+          tenant_key: ref.tenantKey,
+          external_user_id: ref.senderId,
+          chat_id: ref.chatId,
+          code,
+          attempts: 0,
+          expires_at: now + PAIRING_TTL_MS,
+          created_at: now,
+        };
+        this.deps.connection.raw
+          .prepare(
+            `INSERT INTO bot_connector_pairings (
+              pairing_id, connection_id, plugin_id, tenant_key, external_user_id,
+              chat_id, code, attempts, expires_at, created_at
+            ) VALUES (
+              @pairing_id, @connection_id, @plugin_id, @tenant_key, @external_user_id,
+              @chat_id, @code, @attempts, @expires_at, @created_at
+            )`
+          )
+          .run(pairingRow);
+        return pairingRow;
+      });
+
+      await sendDirectReply(
+        [
+          '请先在 Lody 中完成身份绑定才能使用此 Bot。',
+          `配对码：${pairing.code}（10 分钟内有效）`,
+          `路径：打开 Lody → 当前 Bot → 右侧「连接器」→ ${providerLabel} → 输入配对码确认。`,
+        ].join('\n'),
+        'pair'
+      );
+      return;
+    }
+
+    // 2. Resolve Bot & enforce owner-only access policy for POC.
+    let primarySessionId = row.bot_session_id as SessionId;
+    const botId = (row.bot_id as BotId | null) ?? null;
+    let ownerUserId = row.owner_user_id;
+    let botName = row.remote_bot_name || 'Bot';
+    if (botId) {
+      const bot = await readWorkspaceBotByIdFromRepo(
+        this.deps.manager.repo,
+        this.deps.workspaceId,
+        botId
+      );
+      if (!bot || bot.isArchived) {
+        await sendDirectReply('当前 Bot 已归档或不可用，请在 Lody 中检查状态。', 'archived');
+        return;
+      }
+      primarySessionId = bot.activeSessionId;
+      ownerUserId = bot.ownerUserId;
+      botName = bot.name || botName;
+    }
+
+    const isOwner =
+      identity.lody_user_id === ownerUserId && identity.lody_user_id === this.deps.userId;
+    if (config.channel.accessPolicy === 'owner_only' && !isOwner) {
+      await sendDirectReply(
+        `当前 ${providerLabel} 连接仅限 Bot 主人使用，未向其他成员开放执行权限。`,
+        'denied'
+      );
+      return;
+    }
+
+    // 3. Validate supported message type (POC text only).
+    if (message.messageType !== 'text' || !message.text.trim()) {
+      await sendDirectReply('当前渠道暂仅支持文字消息，请直接发送文字内容。', 'unsupported');
+      return;
+    }
+
+    // 4. Verify primary Bot session runtime configuration.
+    const primaryRecord = await this.deps.manager.repo
+      .getDocMeta(getSessionRoomId(primarySessionId))
+      .catch(() => undefined);
+    const primaryMeta = primaryRecord?.meta as SessionMeta | undefined;
+    if (
+      !primaryRecord ||
+      !primaryMeta ||
+      isLoroRepoDocDeleted(primaryRecord) ||
+      primaryMeta.isArchived
+    ) {
+      await sendDirectReply('当前 Bot 主对话已归档，请先在 Lody 中开启对话。', 'no-primary');
+      return;
+    }
+    if (primaryMeta.collaborationStopped) {
+      await sendDirectReply('当前 Bot 已暂停执行，请在 Lody 中恢复后再试。', 'stopped');
+      return;
+    }
+    const cliType = primaryMeta.cliType;
+    const agentType = primaryMeta.agentType;
+    if (!cliType || !agentType) {
+      await sendDirectReply(
+        'Bot 尚未配置可用的 Agent 运行时，请先在 Lody 中完成配置。',
+        'no-agent'
+      );
+      return;
+    }
+
+    const effectiveBotId = botId ?? (await this.deps.resolveBotIdForSession(primarySessionId));
+    const { ctxRow, contextMeta } = await this.ensureChannelContextSession({
+      connectionRow: row,
+      primaryMeta,
+      botId: effectiveBotId,
+      botName,
+      identity,
+      message,
+    });
+
+    const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
+    const primaryBackend = await createSessionBackend(primaryDoc, primaryMeta);
+    const historyCount = await primaryBackend.readHistoryCount();
+    const recentRows = await primaryBackend.readHistoryDirectory(
+      Math.max(0, historyCount - 12),
+      historyCount
+    );
+    const defaults = resolveTurnDispatchDefaultsFromHistory(
+      recentRows.flatMap((entry) =>
+        entry.scalars?.role === 'user'
+          ? [
+              {
+                role: 'user' as const,
+                inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+              },
+            ]
+          : []
+      ),
+      primaryMeta
+    );
+
+    const prompt = formatBotChannelMessagePrompt({
+      message,
+      verifiedOwner: isOwner,
+    });
+    const now = this.deps.now();
+    const userTurnId = randomUUID();
+    const contextSessionId = ctxRow.context_session_id as SessionId;
+    const workItemId =
+      ctxRow.work_item_id || `ch_${connectionId.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
+
+    const acpSessionConfig = {
+      ...normalizeSessionTurnInputConfig(defaults),
+      prompt,
+      inputBlocks: [{ type: 'text' as const, text: prompt }],
+      cliType,
+      agentType,
+      ...(contextMeta.acpSessionId ? { resume: contextMeta.acpSessionId } : {}),
+    };
+
+    const e2eeIntent = this.deps.manager.isEncryptedWorkspace()
+      ? await this.deps.manager.signMachineInput({
+          sessionId: contextSessionId,
+          targetMachineId: this.deps.machineId,
+          userTurnId,
+          inputConfig: acpSessionConfig,
+        })
+      : undefined;
+
+    await this.upsertChannelWorkItem({
+      botId: effectiveBotId,
+      primarySessionId,
+      workItemId,
+      updater: (existing) => ({
+        id: workItemId,
+        ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+        title: ctxRow.title,
+        stage: 'working',
+        origin: 'channel',
+        pluginId: ref.pluginId,
+        contextSessionId,
+        summary: summarizeLine(message.text, 240),
+        progressNote: `Processing ${providerLabel} message…`,
+        mode: existing?.mode ?? 'delegated',
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      }),
+    });
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `UPDATE bot_channel_contexts
+           SET primary_session_id = ?,
+               last_inbound_message_id = ?,
+               last_inbound_user_turn_id = ?,
+               work_item_id = ?,
+               turn_count = turn_count + 1,
+               last_used_at = ?
+           WHERE connection_id = ? AND conversation_key = ?`
+        )
+        .run(
+          primarySessionId,
+          ref.messageId,
+          userTurnId,
+          workItemId,
+          now,
+          connectionId,
+          ref.conversationKey
+        );
+    });
+
+    const contextDoc = await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
+    await contextDoc.pushMessageQueue({
+      task: prompt,
+      userId: ownerUserId,
+      userTurnId,
+      operationId: `channel:${connectionId}:${ref.messageId}`,
+      timestamp: new Date(now).toISOString(),
+      isEditing: false,
+      editingStartedAt: undefined,
+      project: contextMeta.project,
+      acpSessionConfig,
+      e2eeIntent,
+    });
+    await this.deps.signalQueue(contextDoc, contextMeta);
+    this.deps.enqueueSessionCheck?.(contextSessionId);
+  }
+
+  private async ensureChannelContextSession(args: {
+    connectionRow: StoredConnectionRow;
+    primaryMeta: SessionMeta;
+    botId: BotId | null;
+    botName: string;
+    identity: StoredIdentityRow;
+    message: ExternalConversationMessage;
+  }): Promise<{ ctxRow: StoredChannelContextRow; contextMeta: SessionMeta }> {
+    const { connectionRow, primaryMeta, botId, botName, identity, message } = args;
+    const { ref } = message;
+    const now = this.deps.now();
+
+    const existing = this.deps.connection.raw
+      .prepare(
+        `SELECT * FROM bot_channel_contexts WHERE connection_id = ? AND conversation_key = ?`
+      )
+      .get(connectionRow.id, ref.conversationKey) as StoredChannelContextRow | undefined;
+
+    if (existing) {
+      const record = await this.deps.manager.repo
+        .getDocMeta(getSessionRoomId(existing.context_session_id as SessionId))
+        .catch(() => undefined);
+      const meta = record?.meta as SessionMeta | undefined;
+      if (record && meta && !isLoroRepoDocDeleted(record) && !meta.isArchived) {
+        return { ctxRow: existing, contextMeta: meta };
+      }
+    }
+
+    const contextSessionId = randomUUID() as SessionId;
+    const senderLabel = identity.display_name?.trim() || maskExternalId(ref.senderId);
+    const providerLabel = this.pluginDisplayName(ref.pluginId);
+    const channelTitle =
+      ref.chatType === 'p2p'
+        ? `${providerLabel} DM · ${senderLabel}`.slice(0, 140)
+        : `${providerLabel} Group · ${botName}`.slice(0, 140);
+    const workItemId = `ch_${connectionRow.id.slice(0, 16)}_${contextSessionId.slice(0, 8)}`;
+
+    const contextMeta: SessionMeta = {
+      id: contextSessionId,
+      machineId: this.deps.machineId,
+      createdAt: new Date(now).toISOString(),
+      userId: connectionRow.owner_user_id || primaryMeta.userId,
+      status: SessionStatusFactory.idle(),
+      isArchived: false,
+      title: channelTitle,
+      titleSource: 'user',
+      cliType: primaryMeta.cliType,
+      agentType: primaryMeta.agentType,
+      ...(primaryMeta.agentConfigId ? { agentConfigId: primaryMeta.agentConfigId } : {}),
+      ...(primaryMeta.historyBackend ? { historyBackend: primaryMeta.historyBackend } : {}),
+      ...(primaryMeta.project ? { project: primaryMeta.project } : {}),
+      ...(primaryMeta.repoFullName ? { repoFullName: primaryMeta.repoFullName } : {}),
+      ...(primaryMeta.baseBranch ? { baseBranch: primaryMeta.baseBranch } : {}),
+      unreadMessageAt: null,
+      bot: createSessionBotMarker({
+        ...(botId ? { botId } : {}),
+        contextKind: 'channel',
+        contextKey: `channel:${connectionRow.id}:${ref.conversationKey}`,
+      }),
+    };
+
+    await this.deps.manager.repo.upsertDocMeta(getSessionRoomId(contextSessionId), contextMeta);
+    await this.deps.manager.getOrCreateSessionDoc(contextSessionId);
+
+    const ctxRow: StoredChannelContextRow = {
+      connection_id: connectionRow.id,
+      conversation_key: ref.conversationKey,
+      context_session_id: contextSessionId,
+      bot_id: botId,
+      primary_session_id: primaryMeta.id,
+      plugin_id: ref.pluginId,
+      tenant_key: ref.tenantKey,
+      chat_id: ref.chatId,
+      chat_type: ref.chatType,
+      external_user_id: ref.senderId,
+      title: channelTitle,
+      last_inbound_message_id: ref.messageId,
+      last_inbound_user_turn_id: null,
+      work_item_id: workItemId,
+      turn_count: 0,
+      created_at: now,
+      last_used_at: now,
+    };
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `INSERT OR REPLACE INTO bot_channel_contexts (
+            connection_id, conversation_key, context_session_id, bot_id, primary_session_id,
+            plugin_id, tenant_key, chat_id, chat_type, external_user_id, title,
+            last_inbound_message_id, last_inbound_user_turn_id, work_item_id,
+            turn_count, created_at, last_used_at
+          ) VALUES (
+            @connection_id, @conversation_key, @context_session_id, @bot_id, @primary_session_id,
+            @plugin_id, @tenant_key, @chat_id, @chat_type, @external_user_id, @title,
+            @last_inbound_message_id, @last_inbound_user_turn_id, @work_item_id,
+            @turn_count, @created_at, @last_used_at
+          )`
+        )
+        .run(ctxRow);
+    });
+
+    return { ctxRow, contextMeta };
+  }
+
+  private async upsertChannelWorkItem(args: {
+    botId: BotId | null;
+    primarySessionId: SessionId;
+    workItemId: string;
+    updater: (existing: BotWorkItemDoc | undefined) => BotWorkItemDoc;
+  }): Promise<void> {
+    try {
+      if (args.botId) {
+        await upsertBotWorkItemInRepo(
+          this.deps.manager.repo,
+          this.deps.workspaceId,
+          args.botId,
+          args.workItemId,
+          args.updater
+        );
+        return;
+      }
+      const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(args.primarySessionId);
+      primaryDoc.upsertBotWorkItem(args.workItemId, args.updater);
+    } catch (error) {
+      this.deps.logger.debug(
+        `[bot-connections] Failed to upsert channel WorkItem ${args.workItemId}: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  /**
+   * Delivers EVERY settled assistant turn from a bound `contextKind: 'channel'` session
+   * back to its originating IM conversation (both immediate replies AND asynchronous
+   * child Worker completion turns!), deduplicated per `(context_session_id, assistant_turn_id)`.
+   */
+  async handleTurnOutcome(input: ChannelTurnOutcomeInput): Promise<boolean> {
+    if (this.disposed) return false;
+    const ctxRow = this.deps.connection.raw
+      .prepare(`SELECT * FROM bot_channel_contexts WHERE context_session_id = ?`)
+      .get(input.sessionId) as StoredChannelContextRow | undefined;
+    if (!ctxRow) return false;
+
+    const assistantTurnId = input.assistantTurnId ?? `assistant:${input.turnId}`;
+    const now = this.deps.now();
+
+    const claimed = this.deps.connection.withImmediate(() => {
+      const res = this.deps.connection.raw
+        .prepare(
+          `INSERT OR IGNORE INTO bot_channel_deliveries (
+            context_session_id, assistant_turn_id, connection_id, chat_id, status, created_at
+          ) VALUES (?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(input.sessionId, assistantTurnId, ctxRow.connection_id, ctxRow.chat_id, now);
+      return res.changes > 0;
+    });
+    if (!claimed) return false;
+
+    const extracted = await this.deps.extractAssistantOutcome(input.sessionId, assistantTurnId);
+    const replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
+    const isFailure = input.outcomeKind === 'failed' || input.outcomeKind === 'unknown';
+
+    const connectionRow = this.getRow(ctxRow.connection_id);
+    const configParsed = connectionRow
+      ? BotConnectionConfigSchema.safeParse(JSON.parse(connectionRow.config_json))
+      : null;
+    const replyToMessage = configParsed?.success ? configParsed.data.channel.replyToMessage : true;
+    const providerLabel = this.pluginDisplayName(ctxRow.plugin_id);
+
+    let remoteMessageId: string | undefined;
+    let deliveryError: string | undefined;
+
+    if (replyText) {
+      const handle = this.activeHandles.get(ctxRow.connection_id);
+      if (!handle?.messenger) {
+        deliveryError = 'Connection messenger unavailable';
+      } else {
+        const candidateTurnIds = new Set([input.turnId, ...(input.originTurnIds ?? [])]);
+        const isDirectReplyToInbound = Boolean(
+          ctxRow.last_inbound_message_id &&
+          ctxRow.last_inbound_user_turn_id &&
+          candidateTurnIds.has(ctxRow.last_inbound_user_turn_id)
+        );
+        const idempotencyKey = `out:${ctxRow.connection_id}:${assistantTurnId}`;
+        try {
+          if (isDirectReplyToInbound && replyToMessage && ctxRow.last_inbound_message_id) {
+            try {
+              const sent = await handle.messenger.replyMessage({
+                messageId: ctxRow.last_inbound_message_id,
+                text: replyText,
+                idempotencyKey,
+              });
+              remoteMessageId = sent.messageId;
+            } catch {
+              const sent = await handle.messenger.sendMessage({
+                chatId: ctxRow.chat_id,
+                text: replyText,
+                idempotencyKey,
+              });
+              remoteMessageId = sent.messageId;
+            }
+          } else {
+            const sent = await handle.messenger.sendMessage({
+              chatId: ctxRow.chat_id,
+              text: replyText,
+              idempotencyKey,
+            });
+            remoteMessageId = sent.messageId;
+          }
+        } catch (error) {
+          deliveryError = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+          this.deps.logger.warn(
+            `[bot-connections] Outbound delivery failed on ${ctxRow.connection_id}: ${deliveryError}`
+          );
+        }
+      }
+    }
+
+    this.deps.connection.withImmediate(() => {
+      this.deps.connection.raw
+        .prepare(
+          `UPDATE bot_channel_deliveries
+           SET remote_message_id = ?, status = ?, error = ?
+           WHERE context_session_id = ? AND assistant_turn_id = ?`
+        )
+        .run(
+          remoteMessageId ?? null,
+          !replyText ? 'skipped' : deliveryError ? 'failed' : 'sent',
+          deliveryError ?? null,
+          input.sessionId,
+          assistantTurnId
+        );
+    });
+
+    if (ctxRow.work_item_id) {
+      const botId = (ctxRow.bot_id as BotId | null) ?? null;
+      await this.upsertChannelWorkItem({
+        botId,
+        primarySessionId: ctxRow.primary_session_id as SessionId,
+        workItemId: ctxRow.work_item_id,
+        updater: (existing) => ({
+          id: ctxRow.work_item_id!,
+          ...(existing?.taskNumber !== undefined ? { taskNumber: existing.taskNumber } : {}),
+          title: existing?.title || ctxRow.title,
+          stage: isFailure || deliveryError ? 'blocked' : 'review',
+          origin: 'channel',
+          pluginId: ctxRow.plugin_id as ConnectorPluginId,
+          contextSessionId: input.sessionId,
+          summary: replyText ? summarizeLine(replyText, 240) : existing?.summary,
+          progressNote: deliveryError
+            ? `Failed to deliver reply to ${providerLabel}: ${deliveryError}`.slice(0, 260)
+            : isFailure
+              ? 'Channel turn failed'
+              : `Replied in ${providerLabel}`,
+          ...(deliveryError ? { pendingAction: `Check ${providerLabel} connection` } : {}),
+          mode: existing?.mode ?? 'delegated',
+          createdAt: existing?.createdAt ?? ctxRow.created_at,
+          updatedAt: now,
+        }),
+      });
+    }
+
+    return true;
+  }
+}

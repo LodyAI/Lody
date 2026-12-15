@@ -8,6 +8,7 @@ import {
 import botSystemPrompt from './bot-system-prompt.md?raw';
 import botTriggerSystemPrompt from './bot-trigger-system-prompt.md?raw';
 import botCollabRequestSystemPrompt from './bot-collab-request-system-prompt.md?raw';
+import botChannelSystemPrompt from './bot-channel-system-prompt.md?raw';
 
 /** Internal operational protocol for a Bot conversation (`SessionMeta.bot` v1). */
 export const BOT_SYSTEM_PROMPT = botSystemPrompt.trimEnd();
@@ -17,6 +18,9 @@ export const BOT_TRIGGER_SYSTEM_PROMPT = botTriggerSystemPrompt.trimEnd();
 
 /** Isolated one-shot protocol for owner-approved cross-member collaboration requests (`contextKind: 'collab_request'`). */
 export const BOT_COLLAB_REQUEST_SYSTEM_PROMPT = botCollabRequestSystemPrompt.trimEnd();
+
+/** Persistent bidirectional protocol for external IM channel conversations (`contextKind: 'channel'`). */
+export const BOT_CHANNEL_SYSTEM_PROMPT = botChannelSystemPrompt.trimEnd();
 
 /**
  * Builds the ACP client system prompt for a Bot conversation, or returns
@@ -40,6 +44,7 @@ export function resolveBotSystemPrompt(
     case 'v1': {
       const isTriggerContext = options?.contextKind === 'trigger';
       const isCollabRequestContext = options?.contextKind === 'collab_request';
+      const isChannelContext = options?.contextKind === 'channel';
       const isBackgroundContext = isTriggerContext || isCollabRequestContext;
       const name = profile?.name.trim() || DEFAULT_BOT_NAME;
       const description = profile?.description?.trim() || '';
@@ -78,7 +83,9 @@ export function resolveBotSystemPrompt(
           ? BOT_TRIGGER_SYSTEM_PROMPT
           : isCollabRequestContext
             ? BOT_COLLAB_REQUEST_SYSTEM_PROMPT
-            : BOT_SYSTEM_PROMPT
+            : isChannelContext
+              ? BOT_CHANNEL_SYSTEM_PROMPT
+              : BOT_SYSTEM_PROMPT
       );
       if (!isBackgroundContext) {
         sections.push(

@@ -1,5 +1,6 @@
 import {
   applyWorkspaceFlockRowEvents,
+  getAllWorkspaceBotConnections,
   getAllWorkspaceBotRequests,
   getAllWorkspaceBotTriggers,
   getAllWorkspaceBotWorkItems,
@@ -14,6 +15,7 @@ import {
   readWorkspaceFlockRowsFromFlock,
   type AgentRole,
   type BotCollabRequestDoc,
+  type BotConnectionDoc,
   type BotTriggerDoc,
   type BotWorkItemDoc,
   type MemberGitIdentityPreference,
@@ -44,6 +46,8 @@ export type WorkspaceCatalogSnapshot = {
   botWorkItemsByBotId: Readonly<Record<string, Readonly<Record<string, BotWorkItemDoc>>>>;
   /** Bot-owned trigger projections keyed by `botId -> triggerId`. */
   botTriggersByBotId: Readonly<Record<string, Readonly<Record<string, BotTriggerDoc>>>>;
+  /** Bot-owned persistent connector connection projections keyed by `botId -> connectionId`. */
+  botConnectionsByBotId: Readonly<Record<string, Readonly<Record<string, BotConnectionDoc>>>>;
   /** Cross-member Bot collaboration requests keyed by `toBotId -> requestId`. */
   botRequestsByBotId: Readonly<Record<string, Readonly<Record<string, BotCollabRequestDoc>>>>;
   /** Multi-repository Project groups, sorted by name. */
@@ -75,6 +79,7 @@ export const EMPTY_WORKSPACE_CATALOG: WorkspaceCatalogSnapshot = Object.freeze({
   bots: Object.freeze([]) as unknown as WorkspaceBot[],
   botWorkItemsByBotId: Object.freeze({}),
   botTriggersByBotId: Object.freeze({}),
+  botConnectionsByBotId: Object.freeze({}),
   botRequestsByBotId: Object.freeze({}),
   projects: Object.freeze([]) as unknown as WorkspaceProject[],
   pinSections: Object.freeze([]) as unknown as PinSection[],
@@ -183,6 +188,10 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     previous.botTriggersByBotId,
     getAllWorkspaceBotTriggers(rows)
   );
+  const botConnectionsByBotId = reuseUnchangedNestedRecord(
+    previous.botConnectionsByBotId,
+    getAllWorkspaceBotConnections(rows)
+  );
   const botRequestsByBotId = reuseUnchangedNestedRecord(
     previous.botRequestsByBotId,
     getAllWorkspaceBotRequests(rows)
@@ -203,6 +212,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     bots === previous.bots &&
     botWorkItemsByBotId === previous.botWorkItemsByBotId &&
     botTriggersByBotId === previous.botTriggersByBotId &&
+    botConnectionsByBotId === previous.botConnectionsByBotId &&
     botRequestsByBotId === previous.botRequestsByBotId &&
     projects === previous.projects &&
     pinSections === previous.pinSections &&
@@ -219,6 +229,7 @@ function publish(room: SharedCatalogRoom, rows: WorkspaceFlockRowMap, synced: bo
     bots,
     botWorkItemsByBotId,
     botTriggersByBotId,
+    botConnectionsByBotId,
     botRequestsByBotId,
     projects,
     pinSections,

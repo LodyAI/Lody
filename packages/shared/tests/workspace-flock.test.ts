@@ -12,16 +12,19 @@ import type {
 } from '../src/ids';
 import {
   applyWorkspaceFlockRowEvents,
+  deleteWorkspaceBotConnectionFromFlock,
   deleteWorkspaceBotFromFlock,
   deleteWorkspaceBotRequestFromFlock,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
   deleteWorkspaceMemberGitIdentityFromFlock,
+  getAllWorkspaceBotConnections,
   getAllWorkspaceBotRequests,
   getAllWorkspaceBotTriggers,
   getAllWorkspaceBotWorkItems,
   getProjectMcpDefaults,
   getWorkspaceBot,
+  getWorkspaceBotConnections,
   getWorkspaceBotRequests,
   getWorkspaceBotTriggers,
   getWorkspaceBotWorkItems,
@@ -29,12 +32,14 @@ import {
   listWorkspaceAgentRoles,
   listWorkspaceBots,
   listWorkspacePinSections,
+  readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotFromFlock,
   readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
   readWorkspaceMemberGitIdentityFromFlock,
   writeWorkspaceAgentRoleToFlock,
+  writeWorkspaceBotConnectionToFlock,
   writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotToFlock,
   writeWorkspaceBotTriggerToFlock,
@@ -52,6 +57,11 @@ import {
   resolveBotWorkItemNumbers,
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
+import {
+  formatBotChannelMessagePrompt,
+  parseBotChannelMessagePrompt,
+  type BotConnectionDoc,
+} from '../src/bot-connectors';
 import {
   ConnectorTriggerConfigSchema,
   NormalizedTriggerEventSchema,
@@ -975,5 +985,77 @@ describe('WorkspaceBot first-class catalog rows', () => {
       subjectKey: 'gh:101',
     });
     expect(normalized.subjectKey).toBe('gh:101');
+  });
+
+  it('stores non-sensitive botConnection rows in Workspace Flock and round-trips channel message prompts', () => {
+    const flock = new FakeWorkspaceFlock();
+    const botId = derivePrimaryBotId('ws-1' as WorkspaceId, 'user-alice');
+    const conn: BotConnectionDoc = {
+      id: 'conn_feishu_1',
+      pluginId: 'feishu',
+      title: 'Feishu · Chief',
+      enabled: true,
+      machineId: 'machine-1' as MachineId,
+      config: {
+        pluginId: 'feishu',
+        settings: {
+          domain: 'feishu',
+          appId: 'cli_a1b2c3d4e5f60001',
+        },
+        channel: {
+          enableDm: true,
+          enableGroupAt: false,
+          replyToMessage: true,
+          accessPolicy: 'owner_only',
+        },
+      },
+      accountLabel: 'cli_a1b2c3d4e5f60001',
+      remoteBotName: 'Chief',
+      remoteBotId: 'ou_bot_1',
+      boundIdentities: [
+        {
+          externalUserId: 'ou_owner_1',
+          tenantKey: 'tenant_1',
+          lodyUserId: 'user-alice',
+          boundAt: 1_700_000_000_000,
+        },
+      ],
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+
+    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(true);
+    expect(writeWorkspaceBotConnectionToFlock(flock, botId, conn)).toBe(false);
+    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)['conn_feishu_1']).toEqual(conn);
+
+    const rows = readWorkspaceFlockRowsFromFlock(flock);
+    expect(getWorkspaceBotConnections(rows, botId)['conn_feishu_1']?.remoteBotName).toBe('Chief');
+    expect(Object.keys(getAllWorkspaceBotConnections(rows))).toEqual([botId]);
+
+    expect(deleteWorkspaceBotConnectionFromFlock(flock, botId, 'conn_feishu_1')).toBe(true);
+    expect(readWorkspaceBotConnectionsFromFlock(flock, botId)).toEqual({});
+
+    const formatted = formatBotChannelMessagePrompt({
+      verifiedOwner: true,
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_feishu_1',
+          conversationKey: 'p2p:tenant_1:ou_owner_1',
+          tenantKey: 'tenant_1',
+          chatId: 'oc_1',
+          chatType: 'p2p',
+          senderId: 'ou_owner_1',
+          messageId: 'om_1',
+        },
+        occurredAt: 1_700_000_000_000,
+        text: '帮我处理第二个 PR 的 CI 问题',
+        messageType: 'text',
+      },
+    });
+    const parsed = parseBotChannelMessagePrompt(formatted);
+    expect(parsed?.header.verifiedOwner).toBe(true);
+    expect(parsed?.header.connectionId).toBe('conn_feishu_1');
+    expect(parsed?.body).toBe('帮我处理第二个 PR 的 CI 问题');
   });
 });

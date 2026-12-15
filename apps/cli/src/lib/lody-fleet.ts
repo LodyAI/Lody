@@ -1749,6 +1749,7 @@ export class LodyFleet {
             userId: this.userId,
             manager: startedLody.documentManager,
             logger: workspaceLogger,
+            enqueueSessionCheck: (sessionId) => startedLody.enqueueSessionCheck?.(sessionId),
             credentialProviders: [
               {
                 authKind: 'github',

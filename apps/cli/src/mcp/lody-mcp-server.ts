@@ -6975,14 +6975,16 @@ export function buildSessionToolServer(
     }
   );
 
-  const botToolsMode: 'full' | 'member' | 'trigger' | null =
+  const botToolsMode: 'full' | 'member' | 'trigger' | 'channel' | null =
     options?.botTools === 'trigger'
       ? 'trigger'
-      : options?.botTools === 'member'
-        ? 'member'
-        : options?.botTools === true
-          ? 'full'
-          : null;
+      : options?.botTools === 'channel'
+        ? 'channel'
+        : options?.botTools === 'member'
+          ? 'member'
+          : options?.botTools === true
+            ? 'full'
+            : null;
   if (botToolsMode !== null) {
     const applyBotTurnOutput = async (
       output:

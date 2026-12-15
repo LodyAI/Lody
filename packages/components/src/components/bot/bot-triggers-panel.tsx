@@ -13,6 +13,10 @@ import {
   schedulePolicyTriggerId,
   triggerToRecurrence,
   withScheduleRecurrenceTimeZone,
+  type BotChannelContextSummary,
+  type BotConnectionDoc,
+  type BotConnectionPendingPairing,
+  type BotConnectionRuntimeStatus,
   type BotId,
   type ConnectorPluginId,
   type ConnectorPluginManifest,
@@ -45,11 +49,14 @@ import {
   CalendarClock,
   Check,
   ChevronRight,
+  KeyRound,
+  MessageSquare,
   Pencil,
   Play,
   Plug,
   Plus,
   RefreshCw,
+  Settings2,
   Sparkles,
   Trash2,
 } from 'lucide-react';
@@ -77,7 +84,12 @@ import { useSchedules } from '@/hooks/use-schedules';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useWorkspaceAgentRoles } from '@/hooks/use-workspace-agent-roles';
-import { useWorkspaceBotById, useWorkspaceBotTriggers } from '@/hooks/use-workspace-bots-catalog';
+import {
+  useWorkspaceBotById,
+  useWorkspaceBotConnections,
+  useWorkspaceBotTriggers,
+} from '@/hooks/use-workspace-bots-catalog';
+import { feishuConnectionUiPlugin, type ConnectionPluginUiDefinition } from './feishu-connector-ui';
 import { sendLocalSessionControl } from '@/lib/electron-ipc-client';
 import { formatLocalizedRelativeTime } from '@/lib/format-relative-time';
 import { toast } from '@/lib/toast';
@@ -678,6 +690,23 @@ export function ConnectorBrandLogo({
           <path d="M21 7.2V18a1.8 1.8 0 0 1-1.8 1.8H17V10.6l4-3v-.4Z" fill="#34A853" />
         </svg>
       );
+    case 'feishu':
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M4.2 5.4c2.7 1.3 6.2 3.4 9.5 6.3l-4.2 3.2c-2.6-2.4-4.4-5.4-5.3-9.5Z"
+            fill="#00D6B9"
+          />
+          <path
+            d="M19.8 6.8c-2.8 1.5-5.9 3.6-8.7 6.4l3.5 3.6c2.6-2.8 4.4-6.1 5.2-10Z"
+            fill="#3370FF"
+          />
+          <path
+            d="M9.5 14.9 14.6 16.8c-1.8 1.5-4.3 2.5-7.4 2.8 1-1.6 1.8-3.1 2.3-4.7Z"
+            fill="#1456F0"
+          />
+        </svg>
+      );
     case 'webhook':
       return (
         <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -698,7 +727,13 @@ export function ConnectorBrandLogo({
 type PanelView =
   | { kind: 'list' }
   | { kind: 'catalog' }
-  | { kind: 'plugin'; pluginId: ConnectorPluginId; editDoc?: BotTriggerDoc };
+  | { kind: 'plugin'; pluginId: ConnectorPluginId; editDoc?: BotTriggerDoc }
+  | {
+      kind: 'connection_connect';
+      pluginId: ConnectorPluginId;
+      existingConnection?: BotConnectionDoc;
+    }
+  | { kind: 'connection_detail'; connectionId: string };
 
 type ConnectorItemStatusTone = 'success' | 'accent' | 'warning' | 'danger' | 'muted';
 
@@ -1443,6 +1478,16 @@ const CONNECTOR_PLUGIN_UI_REGISTRY: Partial<
   },
 };
 
+/**
+ * Pluggable UI registry for persistent bidirectional Connection connectors
+ * (Feishu, Slack, Telegram, Discord, etc.), keyed by `ConnectorPluginId`.
+ */
+const CONNECTION_PLUGIN_UI_REGISTRY: Partial<
+  Record<ConnectorPluginId, ConnectionPluginUiDefinition>
+> = {
+  feishu: feishuConnectionUiPlugin,
+};
+
 type UnifiedMountedItem =
   | {
       kind: 'connector';
@@ -1475,11 +1520,13 @@ export function BotConnectorsPanel({
   botId,
   machineId,
   active = true,
+  onOpenSession,
 }: {
   coordinatorSessionId: SessionId;
   botId?: BotId;
   machineId?: string;
   active?: boolean;
+  onOpenSession?: (sessionId: SessionId) => void;
 }) {
   const { t, i18n } = useTranslation();
   const stableNow = useStableNow();
@@ -1489,6 +1536,7 @@ export function BotConnectorsPanel({
   const resolvedBot = useWorkspaceBotById(botId ?? coordinatorSessionId);
   const effectiveBotId = botId ?? resolvedBot?.id;
   const flockTriggers = useWorkspaceBotTriggers(effectiveBotId);
+  const flockConnections = useWorkspaceBotConnections(effectiveBotId);
   const coordinatorSession = useAtomValue(
     sessionMetaAtomFamily(getSessionRoomId(coordinatorSessionId))
   ) as SessionMeta | undefined;
@@ -1500,16 +1548,33 @@ export function BotConnectorsPanel({
   const [view, setView] = useState<PanelView>({ kind: 'list' });
   const [connectorsStatus, setConnectorsStatus] = useState<BotConnectorStatusSummary | null>(null);
   const [lastCheckAtByTriggerId, setLastCheckAtByTriggerId] = useState<Record<string, number>>({});
+  const [connectionRuntimeById, setConnectionRuntimeById] = useState<
+    Record<string, BotConnectionRuntimeStatus>
+  >({});
+  const [pendingPairings, setPendingPairings] = useState<BotConnectionPendingPairing[]>([]);
+  const [channelContexts, setChannelContexts] = useState<BotChannelContextSummary[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const effectiveMachineId = (machineId ?? coordinatorSession?.machineId) as MachineId | undefined;
   const targetMachine = effectiveMachineId ? machines.get(effectiveMachineId) : undefined;
   const machineTimeZone = targetMachine?.timeZone ?? getDeviceTimeZone();
+  const machineDisplayName = targetMachine?.name?.trim() || effectiveMachineId || 'Local';
+
+  const mountedConnections = useMemo(
+    () =>
+      Object.values(flockConnections).sort(
+        (a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id)
+      ),
+    [flockConnections]
+  );
 
   useEffect(() => {
     setView({ kind: 'list' });
     setLastCheckAtByTriggerId({});
+    setConnectionRuntimeById({});
+    setPendingPairings([]);
+    setChannelContexts([]);
   }, [coordinatorSessionId]);
 
   const mountedItems = useMemo<UnifiedMountedItem[]>(() => {
@@ -1620,40 +1685,85 @@ export function BotConnectorsPanel({
       if (reply.lastCheckAtByTriggerId) {
         setLastCheckAtByTriggerId((prev) => ({ ...prev, ...reply.lastCheckAtByTriggerId }));
       }
+      if (reply.connectionRuntimeById) {
+        setConnectionRuntimeById(reply.connectionRuntimeById);
+      }
+      if (reply.pendingPairings) {
+        setPendingPairings(reply.pendingPairings);
+      }
+      if (reply.channelContexts) {
+        setChannelContexts(reply.channelContexts);
+      }
       return reply;
     },
     [coordinatorSessionId, effectiveMachineId, t, workspaceId]
   );
 
+  const refreshStatus = useCallback(async () => {
+    if (!workspaceId || !effectiveMachineId) return;
+    try {
+      const res = await sendLocalSessionControl({
+        type: 'session/bot-triggers',
+        machineId: effectiveMachineId,
+        workspaceId: workspaceId as WorkspaceId,
+        sessionId: coordinatorSessionId,
+        action: { kind: 'status' },
+      });
+      if (!res.ok || !Array.isArray(res.responses)) return;
+      const reply = res.responses.find(
+        (item): item is SessionBotTriggersResponse => item.type === 'session/bot-triggers_response'
+      );
+      if (reply?.connectors) setConnectorsStatus(reply.connectors);
+      if (reply?.lastCheckAtByTriggerId) setLastCheckAtByTriggerId(reply.lastCheckAtByTriggerId);
+      if (reply?.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
+      if (reply?.pendingPairings) setPendingPairings(reply.pendingPairings);
+      if (reply?.channelContexts) setChannelContexts(reply.channelContexts);
+    } catch {
+      // Ignore transient daemon status poll failures.
+    }
+  }, [coordinatorSessionId, effectiveMachineId, workspaceId]);
+
   useEffect(() => {
     if (!active || !workspaceId || !effectiveMachineId) return;
-    let cancelled = false;
-    void sendLocalSessionControl({
-      type: 'session/bot-triggers',
-      machineId: effectiveMachineId,
-      workspaceId: workspaceId as WorkspaceId,
-      sessionId: coordinatorSessionId,
-      action: { kind: 'status' },
-    })
-      .then((res) => {
-        if (cancelled || !res.ok || !Array.isArray(res.responses)) return;
-        const reply = res.responses.find(
-          (item): item is SessionBotTriggersResponse =>
-            item.type === 'session/bot-triggers_response'
-        );
-        if (reply?.connectors) setConnectorsStatus(reply.connectors);
-        if (reply?.lastCheckAtByTriggerId) {
-          setLastCheckAtByTriggerId(reply.lastCheckAtByTriggerId);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [active, coordinatorSessionId, effectiveMachineId, workspaceId]);
+    void refreshStatus();
+  }, [active, effectiveMachineId, refreshStatus, workspaceId]);
+
+  // While the user is on the Feishu detail screen waiting for WS connect or owner pairing,
+  // refresh status every 4s so incoming pairing notices and live WS state appear automatically.
+  const viewedConnection =
+    view.kind === 'connection_detail'
+      ? mountedConnections.find((c) => c.id === view.connectionId)
+      : undefined;
+  const viewedConnectionState = viewedConnection
+    ? connectionRuntimeById[viewedConnection.id]?.state
+    : undefined;
+  const shouldPollConnectionDetail =
+    active &&
+    view.kind === 'connection_detail' &&
+    Boolean(viewedConnection) &&
+    (viewedConnection!.boundIdentities.length === 0 ||
+      viewedConnectionState === 'connecting' ||
+      viewedConnectionState === 'reconnecting');
+
+  useEffect(() => {
+    if (!shouldPollConnectionDetail) return;
+    const timer = setInterval(() => {
+      void refreshStatus();
+    }, 4_000);
+    return () => clearInterval(timer);
+  }, [refreshStatus, shouldPollConnectionDetail]);
 
   const handleSelectPlugin = (plugin: ConnectorPluginManifest) => {
     if (plugin.status !== 'available') return;
+    if (CONNECTION_PLUGIN_UI_REGISTRY[plugin.id]) {
+      const existingConnection = mountedConnections.find((c) => c.pluginId === plugin.id);
+      if (existingConnection) {
+        setView({ kind: 'connection_detail', connectionId: existingConnection.id });
+      } else {
+        setView({ kind: 'connection_connect', pluginId: plugin.id });
+      }
+      return;
+    }
     if (!CONNECTOR_PLUGIN_UI_REGISTRY[plugin.id]) return;
     setView({ kind: 'plugin', pluginId: plugin.id });
   };
@@ -1905,6 +2015,32 @@ export function BotConnectorsPanel({
       );
     }
     const status = connectorsStatus?.plugins[plugin.id];
+    if (CONNECTION_PLUGIN_UI_REGISTRY[plugin.id]) {
+      const existingConn = mountedConnections.find((c) => c.pluginId === plugin.id);
+      if (existingConn) {
+        const liveState = connectionRuntimeById[existingConn.id]?.state;
+        const isLive = existingConn.enabled && liveState === 'connected';
+        return (
+          <span
+            {...stylex.props(
+              styles.statusPill,
+              isLive ? styles.statusPillSuccess : styles.statusPillWarn
+            )}
+          >
+            {isLive
+              ? t('bot.triggers.status.connected', 'Connected')
+              : existingConn.enabled
+                ? t('bot.triggers.feishu.stateConnecting', 'Connecting…')
+                : t('bot.triggers.status.paused', 'Paused')}
+          </span>
+        );
+      }
+      return (
+        <span {...stylex.props(styles.statusPill, styles.statusPillAccent)}>
+          {t('bot.triggers.feishu.channelBadge', 'IM Channel')}
+        </span>
+      );
+    }
     if (status?.status === 'builtin' || (!status && plugin.authKind === 'none')) {
       return (
         <span {...stylex.props(styles.statusPill, styles.statusPillSuccess)}>
@@ -1948,12 +2084,61 @@ export function BotConnectorsPanel({
     );
   };
 
+  const resolveConnectionStatus = (conn: BotConnectionDoc): ConnectorItemStatus => {
+    if (!conn.enabled) {
+      return { label: t('bot.triggers.status.paused', 'Paused'), tone: 'muted' };
+    }
+    const rt = connectionRuntimeById[conn.id];
+    const effectiveError = rt?.lastError ?? conn.lastError;
+    if (rt?.state === 'connected') {
+      return { label: t('bot.triggers.status.connected', 'Connected'), tone: 'success' };
+    }
+    if (rt?.state === 'connecting') {
+      return { label: t('bot.triggers.feishu.stateConnecting', 'Connecting…'), tone: 'warning' };
+    }
+    if (rt?.state === 'reconnecting') {
+      return {
+        label: t('bot.triggers.feishu.stateReconnecting', 'Reconnecting…'),
+        tone: 'warning',
+        ...(effectiveError ? { detail: effectiveError } : {}),
+      };
+    }
+    if (rt?.state === 'error' || effectiveError) {
+      return {
+        label: t('bot.triggers.status.error', 'Error'),
+        tone: 'danger',
+        ...(effectiveError ? { detail: effectiveError } : {}),
+      };
+    }
+    return {
+      label: t('bot.triggers.feishu.stateDisconnected', 'Disconnected'),
+      tone: 'muted',
+    };
+  };
+
   const activePluginUi =
     view.kind === 'plugin' ? CONNECTOR_PLUGIN_UI_REGISTRY[view.pluginId] : undefined;
+  const activeConnectionConnectUi =
+    view.kind === 'connection_connect' ? CONNECTION_PLUGIN_UI_REGISTRY[view.pluginId] : undefined;
+  const viewedConnectionUi = viewedConnection
+    ? CONNECTION_PLUGIN_UI_REGISTRY[viewedConnection.pluginId]
+    : undefined;
+  const viewedConnectionManifest = viewedConnection
+    ? CONNECTOR_MANIFEST_BY_ID.get(viewedConnection.pluginId)
+    : undefined;
+  const totalMountedCount = mountedConnections.length + mountedItems.length;
 
   const handleBack = () => {
     if (view.kind === 'plugin' && !view.editDoc) {
       setView({ kind: 'catalog' });
+      return;
+    }
+    if (view.kind === 'connection_connect') {
+      if (view.existingConnection) {
+        setView({ kind: 'connection_detail', connectionId: view.existingConnection.id });
+      } else {
+        setView({ kind: 'catalog' });
+      }
       return;
     }
     setView({ kind: 'list' });
@@ -1968,7 +2153,9 @@ export function BotConnectorsPanel({
               type="button"
               onClick={handleBack}
               aria-label={
-                view.kind === 'catalog' || (view.kind === 'plugin' && view.editDoc)
+                view.kind === 'catalog' ||
+                view.kind === 'connection_detail' ||
+                (view.kind === 'plugin' && view.editDoc)
                   ? t('bot.triggers.backToList', 'Back to connectors')
                   : t('bot.triggers.backToHub', 'Back to connector catalog')
               }
@@ -1980,29 +2167,57 @@ export function BotConnectorsPanel({
 
           {view.kind === 'list' ? (
             <span {...stylex.props(styles.summaryCount)}>
-              {t('bot.triggers.mountedSection', 'Added Connectors')} ({mountedItems.length})
+              {t('bot.triggers.mountedSection', 'Added Connectors')} ({totalMountedCount})
             </span>
           ) : (
             <div {...stylex.props(styles.titleStack)}>
               <span {...stylex.props(styles.titleMain)}>
                 {view.kind === 'catalog'
                   ? t('bot.triggers.addConnector', 'Add Connector')
-                  : activePluginUi
-                    ? view.editDoc && activePluginUi.editTitleKey
-                      ? t(activePluginUi.editTitleKey, activePluginUi.defaultEditTitle ?? '')
-                      : t(activePluginUi.newTitleKey, activePluginUi.defaultNewTitle)
-                    : t('bot.triggers.addConnector', 'Add Connector')}
+                  : view.kind === 'connection_connect' && activeConnectionConnectUi
+                    ? view.existingConnection
+                      ? t(
+                          activeConnectionConnectUi.editTitleKey,
+                          activeConnectionConnectUi.defaultEditTitle
+                        )
+                      : t(
+                          activeConnectionConnectUi.connectTitleKey,
+                          activeConnectionConnectUi.defaultConnectTitle
+                        )
+                    : view.kind === 'connection_detail'
+                      ? viewedConnection?.title ||
+                        (viewedConnectionManifest
+                          ? t(
+                              viewedConnectionManifest.titleKey,
+                              viewedConnectionManifest.defaultTitle
+                            )
+                          : t('bot.triggers.addConnector', 'Add Connector'))
+                      : view.kind === 'plugin' && activePluginUi
+                        ? view.editDoc && activePluginUi.editTitleKey
+                          ? t(activePluginUi.editTitleKey, activePluginUi.defaultEditTitle ?? '')
+                          : t(activePluginUi.newTitleKey, activePluginUi.defaultNewTitle)
+                        : t('bot.triggers.addConnector', 'Add Connector')}
               </span>
               <span {...stylex.props(styles.titleSub)}>
                 {view.kind === 'catalog'
                   ? t(
                       'bot.triggers.hubSubtitle',
-                      'Connect schedules and external event sources to wake your assistant.'
+                      'Connect IM channels, schedules, and external event sources to your Bot.'
                     )
-                  : t(
-                      'bot.triggers.formSubtitle',
-                      'Configure connector rules, assistant instructions, and child-session delegation policy.'
-                    )}
+                  : view.kind === 'connection_connect' && activeConnectionConnectUi
+                    ? t(
+                        activeConnectionConnectUi.connectSubtitleKey,
+                        activeConnectionConnectUi.defaultConnectSubtitle
+                      )
+                    : view.kind === 'connection_detail' && viewedConnectionUi
+                      ? t(
+                          viewedConnectionUi.detailSubtitleKey,
+                          viewedConnectionUi.defaultDetailSubtitle
+                        )
+                      : t(
+                          'bot.triggers.formSubtitle',
+                          'Configure connector rules, assistant instructions, and child-session delegation policy.'
+                        )}
               </span>
             </div>
           )}
@@ -2021,7 +2236,44 @@ export function BotConnectorsPanel({
         ) : null}
       </div>
 
-      {view.kind === 'plugin' && activePluginUi ? (
+      {view.kind === 'connection_connect' && activeConnectionConnectUi ? (
+        <activeConnectionConnectUi.ConnectForm
+          botName={resolvedBot?.name || 'Bot'}
+          existingConnection={view.existingConnection}
+          saving={saving}
+          onSavingChange={setSaving}
+          onDispatchAction={dispatchTriggerAction}
+          onConnected={(connectionId) => setView({ kind: 'connection_detail', connectionId })}
+          onCancel={handleBack}
+        />
+      ) : view.kind === 'connection_detail' && viewedConnection && viewedConnectionUi ? (
+        <viewedConnectionUi.DetailView
+          connection={viewedConnection}
+          providerLabel={
+            viewedConnectionManifest
+              ? t(viewedConnectionManifest.titleKey, viewedConnectionManifest.defaultTitle)
+              : viewedConnection.pluginId
+          }
+          runtimeStatus={connectionRuntimeById[viewedConnection.id]}
+          machineName={machineDisplayName}
+          pendingPairings={pendingPairings.filter((p) => p.connectionId === viewedConnection.id)}
+          channelContexts={channelContexts.filter((c) => c.connectionId === viewedConnection.id)}
+          stableNow={stableNow}
+          saving={saving}
+          onSavingChange={setSaving}
+          onDispatchAction={dispatchTriggerAction}
+          onRefreshStatus={refreshStatus}
+          onEditCredentials={() =>
+            setView({
+              kind: 'connection_connect',
+              pluginId: viewedConnection.pluginId,
+              existingConnection: viewedConnection,
+            })
+          }
+          onOpenSession={onOpenSession}
+          onDeleted={() => setView({ kind: 'list' })}
+        />
+      ) : view.kind === 'plugin' && activePluginUi ? (
         <activePluginUi.Form
           key={`${view.pluginId}:${view.editDoc?.id ?? 'new'}`}
           editDoc={view.editDoc}
@@ -2038,7 +2290,7 @@ export function BotConnectorsPanel({
       ) : (
         <div {...stylex.props(styles.bodyScroll)}>
           {view.kind === 'list' ? (
-            mountedItems.length === 0 ? (
+            totalMountedCount === 0 ? (
               <div {...stylex.props(styles.emptyBox)}>
                 <span {...stylex.props(styles.emptyIconTile)}>
                   <Plug size={18} />
@@ -2046,7 +2298,7 @@ export function BotConnectorsPanel({
                 <p {...stylex.props(styles.emptyText)}>
                   {t(
                     'bot.triggers.emptyMounted',
-                    'No connectors added yet. Click "Add Connector" to connect schedules, GitHub, or other sources.'
+                    'No connectors added yet. Click "Add Connector" to connect Feishu, schedules, GitHub, or other sources.'
                   )}
                 </p>
                 <Button
@@ -2060,6 +2312,146 @@ export function BotConnectorsPanel({
               </div>
             ) : (
               <div {...stylex.props(styles.mountedList)}>
+                {mountedConnections.map((conn) => {
+                  const isBusy = busyId === conn.id;
+                  const status = resolveConnectionStatus(conn);
+                  const connPending = pendingPairings.filter((p) => p.connectionId === conn.id);
+                  const connContexts = channelContexts.filter((c) => c.connectionId === conn.id);
+                  const isPaired = conn.boundIdentities.length > 0;
+                  return (
+                    <div
+                      key={conn.id}
+                      data-testid={`mounted-connection-${conn.id}`}
+                      {...stylex.props(
+                        styles.connectorCard,
+                        !conn.enabled && styles.connectorCardPaused
+                      )}
+                    >
+                      <div {...stylex.props(styles.connectorTopRow)}>
+                        <div {...stylex.props(styles.connectorIdentity)}>
+                          <span {...stylex.props(styles.logoTile, styles.logoTileSmall)}>
+                            <ConnectorBrandLogo pluginId={conn.pluginId} size={17} />
+                          </span>
+                          <div {...stylex.props(styles.connectorText)}>
+                            <div {...stylex.props(styles.connectorTitleRow)}>
+                              <span {...stylex.props(styles.connectorTitle)}>{conn.title}</span>
+                              {renderStatusPill(status)}
+                            </div>
+                            <span {...stylex.props(styles.connectorSummary)}>
+                              {[conn.remoteBotName, conn.accountLabel]
+                                .filter(Boolean)
+                                .join(' · ') || conn.pluginId}
+                            </span>
+                            <div {...stylex.props(styles.connectorMetaRow)}>
+                              <span>
+                                {isPaired
+                                  ? t(
+                                      'bot.triggers.feishu.pairedSummary',
+                                      'Owner bound ({{count}})',
+                                      {
+                                        count: conn.boundIdentities.length,
+                                      }
+                                    )
+                                  : connPending.length > 0
+                                    ? t(
+                                        'bot.triggers.feishu.pendingPairingSummary',
+                                        'Pairing code waiting confirmation'
+                                      )
+                                    : t(
+                                        'bot.triggers.feishu.unpairedSummary',
+                                        'Not paired yet — click to bind owner'
+                                      )}
+                                {connContexts.length > 0
+                                  ? ` · ${t('bot.triggers.feishu.chatCount', '{{count}} chat(s)', {
+                                      count: connContexts.length,
+                                    })}`
+                                  : ''}
+                              </span>
+                            </div>
+                            {status.detail ? (
+                              <span {...stylex.props(styles.connectorError)}>
+                                <AlertCircle size={11} />
+                                {status.detail}
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        <Switch
+                          checked={conn.enabled}
+                          disabled={isBusy}
+                          onCheckedChange={async (checked) => {
+                            setBusyId(conn.id);
+                            try {
+                              await dispatchTriggerAction({
+                                kind: 'connection_toggle',
+                                connectionId: conn.id,
+                                enabled: checked,
+                              });
+                            } finally {
+                              setBusyId(null);
+                            }
+                          }}
+                          aria-label={conn.title}
+                        />
+                      </div>
+
+                      <div {...stylex.props(styles.connectorFooter)}>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setView({ kind: 'connection_detail', connectionId: conn.id })
+                          }
+                          data-testid={`manage-connection-${conn.id}`}
+                          {...stylex.props(
+                            styles.policyChip,
+                            isPaired && styles.policyChipDelegate
+                          )}
+                        >
+                          {isPaired ? <MessageSquare size={11} /> : <KeyRound size={11} />}
+                          {isPaired
+                            ? t('bot.triggers.feishu.manageChannel', 'Channel & Pairing')
+                            : t('bot.triggers.feishu.pairNow', 'Bind Owner')}
+                        </button>
+
+                        <div {...stylex.props(styles.connectorActions)}>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() =>
+                              setView({ kind: 'connection_detail', connectionId: conn.id })
+                            }
+                            title={t('bot.triggers.feishu.manageChannel', 'Channel & Pairing')}
+                            {...stylex.props(styles.iconActionBtn)}
+                          >
+                            <Settings2 size={13} />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={async () => {
+                              setBusyId(conn.id);
+                              try {
+                                await dispatchTriggerAction({
+                                  kind: 'connection_delete',
+                                  connectionId: conn.id,
+                                });
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                            title={t('bot.triggers.feishu.disconnect', 'Disconnect')}
+                            {...stylex.props(styles.iconActionBtn, styles.iconActionDanger)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
                 {mountedItems.map((item) => {
                   const isBusy = busyId === item.id;
                   const isDelegate = item.policyMode === 'auto_delegate';
@@ -2206,7 +2598,11 @@ export function BotConnectorsPanel({
             <div {...stylex.props(styles.catalogList)} data-testid="connector-plugin-grid">
               {CONNECTOR_PLUGIN_CATALOG.map((plugin) => {
                 const available =
-                  plugin.status === 'available' && Boolean(CONNECTOR_PLUGIN_UI_REGISTRY[plugin.id]);
+                  plugin.status === 'available' &&
+                  Boolean(
+                    CONNECTION_PLUGIN_UI_REGISTRY[plugin.id] ||
+                    CONNECTOR_PLUGIN_UI_REGISTRY[plugin.id]
+                  );
                 return (
                   <button
                     key={plugin.id}

@@ -2735,6 +2735,23 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
         await memberServer.close();
       }
 
+      // External IM channel contexts expose message + work_item + delegation tools, omitting owner-config trigger tool.
+      const channelServer = buildLodyMcpServer({ botTools: 'channel' });
+      const channelClient = new Client({ name: 'channel-mcp-test', version: '1' });
+      const [channelClientTransport, channelServerTransport] = InMemoryTransport.createLinkedPair();
+      try {
+        await channelServer.connect(channelServerTransport);
+        await channelClient.connect(channelClientTransport);
+        const channelToolNames = (await channelClient.listTools()).tools.map((tool) => tool.name);
+        expect(channelToolNames).toContain('lody_bot_send_message');
+        expect(channelToolNames).toContain('lody_bot_work_item');
+        expect(channelToolNames).toContain('lody_session_create');
+        expect(channelToolNames).not.toContain('lody_bot_trigger');
+      } finally {
+        await channelClient.close();
+        await channelServer.close();
+      }
+
       // Isolated cross-member collaboration contexts are strictly read-only: no delegation,
       // no mutations, no schedules/triggers, and no chained lody_bot_request forwarding.
       const collabServer = buildLodyMcpServer({ botTools: 'collab_request' });

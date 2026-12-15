@@ -7,6 +7,7 @@ import {
   readSessionBotId,
   toBotProfile,
   type BotCollabRequestDoc,
+  type BotConnectionDoc,
   type BotId,
   type BotProfile,
   type BotTriggerDoc,
@@ -122,6 +123,7 @@ export function useWorkspaceBotActions(): {
 
 const EMPTY_BOT_WORK_ITEMS: Readonly<Record<string, BotWorkItemDoc>> = Object.freeze({});
 const EMPTY_BOT_TRIGGERS: Readonly<Record<string, BotTriggerDoc>> = Object.freeze({});
+const EMPTY_BOT_CONNECTIONS: Readonly<Record<string, BotConnectionDoc>> = Object.freeze({});
 const EMPTY_BOT_REQUESTS: Readonly<Record<string, BotCollabRequestDoc>> = Object.freeze({});
 
 /** Reactive WorkItems owned by `botId` in Workspace Flock (`['botWorkItem', botId, workItemId]`). */
@@ -138,6 +140,14 @@ export function useWorkspaceBotTriggers(
 ): Readonly<Record<string, BotTriggerDoc>> {
   const { botTriggersByBotId } = useWorkspaceCatalog();
   return (botId ? botTriggersByBotId[botId] : undefined) ?? EMPTY_BOT_TRIGGERS;
+}
+
+/** Reactive persistent connection projections owned by `botId` in Workspace Flock (`['botConnection', botId, connectionId]`). */
+export function useWorkspaceBotConnections(
+  botId: BotId | string | null | undefined
+): Readonly<Record<string, BotConnectionDoc>> {
+  const { botConnectionsByBotId } = useWorkspaceCatalog();
+  return (botId ? botConnectionsByBotId[botId] : undefined) ?? EMPTY_BOT_CONNECTIONS;
 }
 
 /** Reactive collaboration requests targeting `botId` in Workspace Flock (`['botRequest', botId, requestId]`). */

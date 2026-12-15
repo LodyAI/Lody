@@ -1156,6 +1156,7 @@ export function BotDetail({ botId }: BotDetailProps) {
             botId={bot?.id}
             machineId={activeSession.machineId}
             active={visible && activePanelTabId === BOT_CONNECTORS_PANEL_TAB_ID}
+            onOpenSession={handleOpenPanelSession}
           />
         </div>
       ) : null}

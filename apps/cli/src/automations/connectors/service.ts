@@ -56,6 +56,12 @@ import {
   type AnyConnectorPluginRuntime,
   type ConnectorPluginRegistry,
 } from './registry';
+import { BotConnectionRuntime } from './connection-runtime';
+import {
+  InMemoryConnectorSecretStore,
+  SystemConnectorSecretStore,
+  type ConnectorSecretStore,
+} from './secret-store';
 import type {
   ConnectorAuthKind,
   ConnectorCredentialProvider,
@@ -240,8 +246,10 @@ export interface BotTriggerServiceDeps {
   location?: DatabaseLocation;
   nowMs?: () => number;
   fetchImpl?: typeof fetch;
-  /** Extensible connector plugin registry (defaults to GitHub + Webhook). */
+  /** Extensible connector plugin registry (defaults to Feishu + Schedule + GitHub + Webhook). */
   registry?: ConnectorPluginRegistry;
+  /** Machine-local secret vault for persistent Connector Connections. */
+  secretStore?: ConnectorSecretStore;
   /** Auth-kind-keyed credential providers consumed generically by connector plugins. */
   credentialProviders?: readonly ConnectorCredentialProvider[];
   /** Optional local runtime wake hook to immediately process freshly queued background turns. */
@@ -262,6 +270,8 @@ export class BotTriggerService {
   private readonly connection: OrchestrationConnection;
   private readonly now: () => number;
   private readonly registry: ConnectorPluginRegistry;
+  private readonly secretStore: ConnectorSecretStore;
+  private readonly connectionRuntime: BotConnectionRuntime;
   private readonly credentialProviders = new Map<ConnectorAuthKind, ConnectorCredentialProvider>();
   private readonly activePushHandles = new Map<string, ConnectorPushHandle>();
   private readonly triggerContextMaxTurns: number;
@@ -398,6 +408,47 @@ export class BotTriggerService {
       CREATE INDEX IF NOT EXISTS bot_trigger_turns_active
         ON bot_trigger_turns(trigger_id, settled_at);
     `);
+
+    this.secretStore =
+      deps.secretStore ??
+      (location.kind === 'memory'
+        ? new InMemoryConnectorSecretStore()
+        : new SystemConnectorSecretStore({
+            machineId: deps.machineId,
+            workspaceId: deps.workspaceId,
+          }));
+
+    this.connectionRuntime = new BotConnectionRuntime({
+      workspaceId: deps.workspaceId,
+      machineId: deps.machineId,
+      userId: deps.userId,
+      manager: deps.manager,
+      logger: deps.logger,
+      connection: this.connection,
+      registry: this.registry,
+      secretStore: this.secretStore,
+      now: this.now,
+      hostContext: (anchorSessionId) => this.hostContext(anchorSessionId),
+      resolveBotIdForSession: (sessionId) => this.resolveBotIdForSession(sessionId),
+      extractAssistantOutcome: (contextSessionId, assistantTurnId) =>
+        this.extractAssistantOutcome(contextSessionId, assistantTurnId),
+      signalQueue: (doc, meta) => this.signalQueue(doc, meta),
+      ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
+      onConnectionTriggerEvents: async (_connectionId, pluginId, input) => {
+        const enabledTriggers = this.connection.raw
+          .prepare(`SELECT id FROM bot_triggers WHERE enabled = 1 AND plugin_id = ?`)
+          .all(pluginId) as Array<{ id: string }>;
+        for (const trig of enabledTriggers) {
+          await this.ingestEvents(trig.id, input.events, {
+            ...(input.immediateFlush !== undefined ? { immediateFlush: input.immediateFlush } : {}),
+          });
+        }
+      },
+    });
+  }
+
+  getConnectionRuntime(): BotConnectionRuntime {
+    return this.connectionRuntime;
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -413,6 +464,7 @@ export class BotTriggerService {
     if (this.disposed) return;
     this.started = true;
     void this.syncAllPushSubscriptions();
+    this.connectionRuntime.start();
     this.scheduleNextTick(1_000);
   }
 
@@ -423,6 +475,7 @@ export class BotTriggerService {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    this.connectionRuntime.dispose();
     for (const [id, handle] of this.activePushHandles) {
       this.activePushHandles.delete(id);
       try {
@@ -777,12 +830,19 @@ export class BotTriggerService {
       switch (action.kind) {
         case 'status': {
           const connectors = await this.readConnectorStatuses(botSessionId);
+          const connSnapshot = this.connectionRuntime.readStatusSnapshot(botSessionId, botId);
+          for (const pluginId of connSnapshot.connectedPlugins) {
+            connectors.plugins[pluginId] = { status: 'connected', source: pluginId };
+          }
           return {
             type: 'session/bot-triggers_response',
             sessionId: botSessionId,
             ok: true,
             connectors,
             lastCheckAtByTriggerId: this.readLastCheckAtByTriggerId(botSessionId, botId),
+            connectionRuntimeById: connSnapshot.connectionRuntimeById,
+            pendingPairings: connSnapshot.pendingPairings,
+            channelContexts: connSnapshot.channelContexts,
           };
         }
 
@@ -804,7 +864,7 @@ export class BotTriggerService {
           const cursor =
             existing && !configChanged && existing.cursor_json
               ? JSON.parse(existing.cursor_json)
-              : runtime.seedCursor(payload.config, now);
+              : (runtime.seedCursor?.(payload.config, now) ?? {});
           const nextPollAt = payload.enabled
             ? this.computeNextPollAt(runtime, payload.config, cursor, now)
             : 0;
@@ -898,7 +958,7 @@ export class BotTriggerService {
               // so pausing never fires stale slots from while disabled.
               const cursor =
                 !cursorJson || typeof runtime.getNextPollAt === 'function'
-                  ? runtime.seedCursor(parsed.data, now)
+                  ? (runtime.seedCursor?.(parsed.data, now) ?? {})
                   : JSON.parse(cursorJson);
               cursorJson = JSON.stringify(cursor);
               nextPollAt =
@@ -1097,6 +1157,60 @@ export class BotTriggerService {
             matchedCount,
           };
         }
+
+        case 'connection_test':
+          return await this.connectionRuntime.handleTestConnection(botSessionId, botId, {
+            ...(action.connectionId ? { connectionId: action.connectionId } : {}),
+            config: action.config,
+            ...(action.secrets ? { secrets: action.secrets } : {}),
+          });
+
+        case 'connection_upsert':
+          return await this.connectionRuntime.handleUpsertConnection(
+            botSessionId,
+            botId,
+            action.payload
+          );
+
+        case 'connection_toggle':
+          return await this.connectionRuntime.handleToggleConnection(
+            botSessionId,
+            botId,
+            action.connectionId,
+            action.enabled
+          );
+
+        case 'connection_delete':
+          return await this.connectionRuntime.handleDeleteConnection(
+            botSessionId,
+            botId,
+            action.connectionId
+          );
+
+        case 'connection_pair_confirm':
+          return await this.connectionRuntime.handleConfirmPairing(
+            botSessionId,
+            botId,
+            action.connectionId,
+            action.code,
+            action.displayName
+          );
+
+        case 'connection_unbind_identity':
+          return await this.connectionRuntime.handleUnbindIdentity(
+            botSessionId,
+            botId,
+            action.connectionId,
+            action.externalUserId
+          );
+
+        case 'connection_reset_context':
+          return await this.connectionRuntime.handleResetChannelContext(
+            botSessionId,
+            botId,
+            action.connectionId,
+            action.conversationKey
+          );
       }
     } catch (error) {
       return {
@@ -1873,10 +1987,11 @@ export class BotTriggerService {
    */
   async handleTurnOutcome(input: BotTriggerTurnOutcomeInput): Promise<boolean> {
     if (this.disposed) return false;
+    const settledChannel = await this.connectionRuntime.handleTurnOutcome(input);
     const candidateTurnIds = [
       ...new Set([input.turnId, ...(input.originTurnIds ?? [])].filter(Boolean)),
     ];
-    if (candidateTurnIds.length === 0) return false;
+    if (candidateTurnIds.length === 0) return settledChannel;
 
     const placeholders = candidateTurnIds.map(() => '?').join(', ');
     const matchedRows = this.connection.raw
@@ -1888,10 +2003,10 @@ export class BotTriggerService {
       )
       .all(...candidateTurnIds) as StoredTurnPolicyRow[];
 
-    if (matchedRows.length === 0) return false;
+    if (matchedRows.length === 0) return settledChannel;
 
     const now = this.now();
-    let settledAny = false;
+    let settledAny = settledChannel;
 
     for (const turnRow of matchedRows) {
       const claim = this.connection.withImmediate(() =>

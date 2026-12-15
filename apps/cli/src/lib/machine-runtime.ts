@@ -538,6 +538,10 @@ export class MachineRuntime {
     this.handler?.setBotCollabRequests(service);
   }
 
+  enqueueSessionCheck(sessionId: SessionId): void {
+    this.handler?.enqueueSessionCheck(sessionId);
+  }
+
   readBotStoreDiagnostics(sessionId: SessionId) {
     const handler = this.handler;
     if (!handler) return { cursors: [], operations: [] };

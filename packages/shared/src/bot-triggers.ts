@@ -1,17 +1,16 @@
 import { z } from 'zod';
+import {
+  BotConnectionConfigSchema,
+  BotConnectionSecretInputSchema,
+  BotConnectionUpsertPayloadSchema,
+  CONNECTOR_PLUGIN_IDS,
+  ConnectorPluginIdSchema,
+  type ConnectorCapability,
+  type ConnectorPluginId,
+} from './bot-connectors';
 import { ScheduleTriggerSchema, type ScheduleTrigger } from './schedule-trigger-schema';
 
-export const CONNECTOR_PLUGIN_IDS = [
-  'schedule',
-  'github',
-  'linear',
-  'slack',
-  'gmail',
-  'webhook',
-] as const;
-
-export const ConnectorPluginIdSchema = z.enum(CONNECTOR_PLUGIN_IDS);
-export type ConnectorPluginId = z.infer<typeof ConnectorPluginIdSchema>;
+export { CONNECTOR_PLUGIN_IDS, ConnectorPluginIdSchema, type ConnectorPluginId };
 
 export type ConnectorPluginCategory = 'builtin' | 'code' | 'project' | 'communication' | 'mail';
 export type ConnectorAuthStatus = 'builtin' | 'connected' | 'local_cli' | 'needs_auth';
@@ -21,6 +20,7 @@ export interface ConnectorPluginManifest {
   readonly id: ConnectorPluginId;
   readonly category: ConnectorPluginCategory;
   readonly deliveryMode: ConnectorDeliveryMode;
+  readonly capabilities: readonly ConnectorCapability[];
   readonly status: 'available' | 'coming_soon';
   readonly authKind: 'none' | 'github' | 'oauth' | 'secret';
   readonly titleKey: string;
@@ -31,9 +31,23 @@ export interface ConnectorPluginManifest {
 
 export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
   {
+    id: 'feishu',
+    category: 'communication',
+    deliveryMode: 'push',
+    capabilities: ['channel', 'trigger'],
+    status: 'available',
+    authKind: 'secret',
+    titleKey: 'bot.triggers.plugins.feishu.title',
+    defaultTitle: 'Feishu / Lark',
+    descriptionKey: 'bot.triggers.plugins.feishu.description',
+    defaultDescription:
+      'Chat with your Bot directly in Feishu DMs over a local WebSocket long-connection.',
+  },
+  {
     id: 'schedule',
     category: 'builtin',
     deliveryMode: 'poll',
+    capabilities: ['trigger'],
     status: 'available',
     authKind: 'none',
     titleKey: 'bot.triggers.plugins.schedule.title',
@@ -45,6 +59,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     id: 'github',
     category: 'code',
     deliveryMode: 'poll',
+    capabilities: ['trigger'],
     status: 'available',
     authKind: 'github',
     titleKey: 'bot.triggers.plugins.github.title',
@@ -56,6 +71,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     id: 'webhook',
     category: 'builtin',
     deliveryMode: 'push',
+    capabilities: ['trigger'],
     status: 'available',
     authKind: 'none',
     titleKey: 'bot.triggers.plugins.webhook.title',
@@ -68,6 +84,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     id: 'linear',
     category: 'project',
     deliveryMode: 'hybrid',
+    capabilities: ['trigger'],
     status: 'coming_soon',
     authKind: 'oauth',
     titleKey: 'bot.triggers.plugins.linear.title',
@@ -79,6 +96,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     id: 'slack',
     category: 'communication',
     deliveryMode: 'hybrid',
+    capabilities: ['channel', 'trigger'],
     status: 'coming_soon',
     authKind: 'oauth',
     titleKey: 'bot.triggers.plugins.slack.title',
@@ -90,6 +108,7 @@ export const CONNECTOR_PLUGIN_CATALOG: readonly ConnectorPluginManifest[] = [
     id: 'gmail',
     category: 'mail',
     deliveryMode: 'poll',
+    capabilities: ['trigger'],
     status: 'coming_soon',
     authKind: 'oauth',
     titleKey: 'bot.triggers.plugins.gmail.title',
@@ -521,6 +540,58 @@ export const BotTriggerActionSchema = z.discriminatedUnion('kind', [
       triggerId: z.string().trim().min(1).max(128),
       events: z.array(NormalizedTriggerEventSchema).min(1).max(25),
       immediateFlush: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_test'),
+      connectionId: z.string().trim().min(1).max(128).optional(),
+      config: BotConnectionConfigSchema,
+      secrets: BotConnectionSecretInputSchema.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_upsert'),
+      payload: BotConnectionUpsertPayloadSchema,
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_toggle'),
+      connectionId: z.string().trim().min(1).max(128),
+      enabled: z.boolean(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_delete'),
+      connectionId: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_pair_confirm'),
+      connectionId: z.string().trim().min(1).max(128),
+      code: z
+        .string()
+        .trim()
+        .regex(/^\d{6}$/, 'Expected 6-digit pairing code'),
+      displayName: z.string().trim().max(120).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_unbind_identity'),
+      connectionId: z.string().trim().min(1).max(128),
+      externalUserId: z.string().trim().min(1).max(160),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('connection_reset_context'),
+      connectionId: z.string().trim().min(1).max(128),
+      conversationKey: z.string().trim().min(1).max(200),
     })
     .strict(),
 ]);

@@ -574,7 +574,7 @@ export type SessionHistoryBackendKind = 'loro' | 'roost';
  * underlying conversation session to its first-class `WorkspaceBot` entity in
  * Workspace Flock (`['bot', botId]`).
  */
-export type SessionBotContextKind = 'chat' | 'trigger' | 'collab_request';
+export type SessionBotContextKind = 'chat' | 'trigger' | 'collab_request' | 'channel';
 
 export type SessionBotMarker = {
   version: 1;
@@ -585,6 +585,7 @@ export type SessionBotMarker = {
    * - `'chat'` (or omitted): interactive primary conversation (`bot.activeSessionId`).
    * - `'trigger'`: isolated background context driven by a Trigger / Connector.
    * - `'collab_request'`: one-shot isolated context answering an owner-approved cross-member request.
+   * - `'channel'`: persistent bidirectional conversation bound to an external IM channel (e.g. Feishu DM).
    */
   contextKind?: SessionBotContextKind;
   /** Stable routing key for reusable background contexts (e.g. `trigger:<triggerId>`). */

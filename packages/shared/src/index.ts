@@ -116,6 +116,7 @@ export * from './streams-transport-diagnostics';
 export * from './machine-monitor';
 export * from './machine-protocol-capabilities';
 export * from './bot-session';
+export * from './bot-connectors';
 export * from './bot-triggers';
 export * from './bot-requests';
 export * from './bot-watchdog';

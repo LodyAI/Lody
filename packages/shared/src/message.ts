@@ -1082,10 +1082,19 @@ export type SessionBotTriggersResponse = {
   ok: boolean;
   error?: string;
   triggerId?: string;
+  connectionId?: string;
   matchedCount?: number;
+  remoteBotName?: string;
+  remoteBotId?: string;
   connectors?: import('./bot-triggers').BotConnectorStatusSummary;
   /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
   lastCheckAtByTriggerId?: Record<string, number>;
+  /** Live local runtime state for each persistent Connection (e.g. Feishu WebSocket state). */
+  connectionRuntimeById?: Record<string, import('./bot-connectors').BotConnectionRuntimeStatus>;
+  /** Pending owner pairing requests (codes withheld; owner enters code received in external IM). */
+  pendingPairings?: import('./bot-connectors').BotConnectionPendingPairing[];
+  /** Active persistent Channel conversations managed by this Bot. */
+  channelContexts?: import('./bot-connectors').BotChannelContextSummary[];
 };
 
 export type SessionBotDiagnosticsRequest = {

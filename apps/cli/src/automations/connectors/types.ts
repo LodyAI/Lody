@@ -1,9 +1,13 @@
 import type {
+  BotConnectionConfig,
+  BotConnectionRuntimeStatus,
+  ConnectorCapability,
   ConnectorDeliveryMode,
   ConnectorPluginId,
   ConnectorPluginManifest,
   ConnectorPluginStatus,
   ConnectorTriggerConfig,
+  ExternalConversationMessage,
   NormalizedTriggerEvent,
 } from '@lody/shared';
 
@@ -43,6 +47,69 @@ export interface ConnectorHostContext {
   readonly fetchImpl?: typeof fetch;
 }
 
+/**
+ * Discriminated input contract separating untrusted event triggers from
+ * sender-identified interactive channel conversations.
+ *
+ * - `'event'`: routed through the Trigger pipeline (`<untrusted_external_events>`).
+ * - `'conversation'`: routed through the Channel pipeline (identity verification /
+ *   pairing gate -> persistent `contextKind: 'channel'` Bot context -> outbound reply).
+ */
+export type ConnectorInput =
+  | {
+      readonly kind: 'event';
+      readonly events: readonly NormalizedTriggerEvent[];
+      readonly immediateFlush?: boolean;
+    }
+  | {
+      readonly kind: 'conversation';
+      readonly message: ExternalConversationMessage;
+    };
+
+/**
+ * Reusable outbound reply transport exposed by bidirectional IM Connector Connections
+ * (Feishu, Slack, Telegram, Discord, etc.).
+ */
+export interface ConnectorMessenger {
+  sendMessage(args: {
+    chatId: string;
+    text: string;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }>;
+  replyMessage(args: {
+    messageId: string;
+    text: string;
+    replyInThread?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }>;
+}
+
+export interface ConnectorConnectionTestResult {
+  readonly ok: boolean;
+  readonly remoteBotName?: string;
+  readonly remoteBotId?: string;
+  readonly error?: string;
+}
+
+export interface ConnectorConnectionHandle {
+  readonly messenger?: ConnectorMessenger;
+  readonly remoteBotName?: string;
+  readonly remoteBotId?: string;
+  getRuntimeStatus(): BotConnectionRuntimeStatus;
+  dispose(): void | Promise<void>;
+}
+
+export interface ConnectorConnectionStartArgs<
+  TConnConfig extends BotConnectionConfig = BotConnectionConfig,
+> {
+  readonly connectionId: string;
+  readonly config: TConnConfig;
+  readonly secrets: Readonly<Record<string, string>>;
+  readonly ctx: ConnectorHostContext;
+  readonly onInput: (input: ConnectorInput) => Promise<void>;
+  readonly onStatusChange?: (status: BotConnectionRuntimeStatus) => void;
+}
+
 export interface ConnectorPollResult<TCursor = Record<string, unknown>> {
   readonly events: NormalizedTriggerEvent[];
   readonly nextCursor: TCursor;
@@ -65,9 +132,15 @@ export interface ConnectorPushStartArgs<TConfig extends ConnectorTriggerConfig> 
 export interface ConnectorPluginRuntime<
   TConfig extends ConnectorTriggerConfig = ConnectorTriggerConfig,
   TCursor = Record<string, unknown>,
+  TConnConfig extends BotConnectionConfig = BotConnectionConfig,
 > {
   readonly pluginId: ConnectorPluginId;
+  /** Human-readable provider name used in generic runtime messages and WorkItem labels. */
+  readonly displayName?: string;
   readonly deliveryMode: ConnectorDeliveryMode;
+  readonly capabilities?: readonly ConnectorCapability[];
+  /** Secret keys required in the local credential vault for persistent connections (e.g. `['appSecret']`). */
+  readonly requiredSecretKeys?: readonly string[];
   /**
    * When true, each triggered run uses a fresh one-shot hidden background context
    * that is archived immediately upon turn settlement (e.g. recurring schedules).
@@ -75,6 +148,10 @@ export interface ConnectorPluginRuntime<
   readonly ephemeralContext?: boolean;
   /** Optional plugin-specific semantic validation run when saving a trigger config. */
   validateConfig?(config: TConfig): void;
+  /** Optional plugin-specific validation run when saving a connection config. */
+  validateConnectionConfig?(config: TConnConfig): void;
+  /** Optional non-sensitive single-line account/app label derived from connection config. */
+  formatConnectionSummary?(config: TConnConfig): string | undefined;
   /** Polling cadence for fixed-interval poll/hybrid plugins. */
   getPollIntervalMs?(config: TConfig): number;
   /**
@@ -88,7 +165,7 @@ export interface ConnectorPluginRuntime<
     hints?: ConnectorWorkspaceHints
   ): Promise<ConnectorPluginStatus>;
   seedCursor(config: TConfig, now: number): TCursor;
-  /** Pull-based delta fetch for poll/hybrid plugins. */
+  /** Pull-based delta fetch for poll/hybrid trigger plugins. */
   pollDelta?(
     ctx: ConnectorHostContext,
     config: TConfig,
@@ -103,8 +180,21 @@ export interface ConnectorPluginRuntime<
     cursor: TCursor | null,
     now: number
   ): ConnectorPollResult<TCursor>;
-  /** Optional persistent subscription hook (e.g. Socket Mode / SSE / local listener) for live push plugins. */
+  /** Optional per-trigger push subscription hook for connectionless push triggers. */
   startPush?(
     args: ConnectorPushStartArgs<TConfig>
   ): Promise<ConnectorPushHandle> | ConnectorPushHandle;
+  /** Validates credentials and resolves remote app/bot identity for persistent Connections. */
+  testConnection?(
+    ctx: ConnectorHostContext,
+    config: TConnConfig,
+    secrets: Readonly<Record<string, string>>
+  ): Promise<ConnectorConnectionTestResult>;
+  /**
+   * Starts a single persistent Connection (e.g. Feishu WebSocket long-connection) shared
+   * across bidirectional Channel conversations and Triggers for one Bot.
+   */
+  startConnection?(
+    args: ConnectorConnectionStartArgs<TConnConfig>
+  ): Promise<ConnectorConnectionHandle> | ConnectorConnectionHandle;
 }

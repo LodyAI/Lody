@@ -971,7 +971,8 @@ export function isLocalSessionControlResponse(
       typeof value.sessionId === 'string' &&
       typeof value.ok === 'boolean' &&
       isOptionalString(value.error) &&
-      isOptionalString(value.triggerId)
+      isOptionalString(value.triggerId) &&
+      isOptionalString(value.connectionId)
     );
   }
 

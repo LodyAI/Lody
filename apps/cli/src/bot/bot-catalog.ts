@@ -2,6 +2,7 @@ import {
   BOT_COLLAB_REQUEST_RETENTION_LIMIT,
   BOT_TRIGGER_WORK_ITEMS_RETENTION_LIMIT,
   canAccessBotSessionForUser,
+  deleteWorkspaceBotConnectionFromFlock,
   deleteWorkspaceBotRequestFromFlock,
   deleteWorkspaceBotTriggerFromFlock,
   deleteWorkspaceBotWorkItemFromFlock,
@@ -13,6 +14,7 @@ import {
   readSessionBotContextKind,
   readSessionBotId,
   readSessionBotKind,
+  readWorkspaceBotConnectionsFromFlock,
   readWorkspaceBotRequestsFromFlock,
   readWorkspaceBotTriggersFromFlock,
   readWorkspaceBotWorkItemsFromFlock,
@@ -20,10 +22,12 @@ import {
   selectPrunableCollabRequestIds,
   selectPrunableTriggerWorkItemIds,
   toBotProfile,
+  writeWorkspaceBotConnectionToFlock,
   writeWorkspaceBotRequestToFlock,
   writeWorkspaceBotTriggerToFlock,
   writeWorkspaceBotWorkItemToFlock,
   type BotCollabRequestDoc,
+  type BotConnectionDoc,
   type BotId,
   type BotProfile,
   type BotTriggerDoc,
@@ -294,6 +298,49 @@ export async function deleteBotTriggerInRepo(
   }
 }
 
+/** Reads all Bot-owned persistent connection projections from Workspace Flock (`['botConnection', botId, connectionId]`). */
+export async function readBotConnectionsFromRepo(
+  repo: WorkspaceFlockRepoLike | null | undefined,
+  workspaceId: WorkspaceId | null | undefined,
+  botId: BotId | null | undefined
+): Promise<Record<string, BotConnectionDoc>> {
+  if (!workspaceId || !botId || typeof repo?.openFlockDoc !== 'function') return {};
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    return readWorkspaceBotConnectionsFromFlock(handle.flock, botId);
+  } catch {
+    return {};
+  }
+}
+
+/** Projects one non-sensitive Bot connection summary into Workspace Flock (`['botConnection', botId, connectionId]`). */
+export async function writeBotConnectionInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  connection: BotConnectionDoc
+): Promise<boolean> {
+  if (typeof repo?.openFlockDoc !== 'function') return false;
+  const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+  return writeWorkspaceBotConnectionToFlock(handle.flock, botId, connection);
+}
+
+/** Removes one Bot connection projection from Workspace Flock. */
+export async function deleteBotConnectionInRepo(
+  repo: WorkspaceFlockWritableRepoLike | null | undefined,
+  workspaceId: WorkspaceId,
+  botId: BotId,
+  connectionId: string
+): Promise<boolean> {
+  if (typeof repo?.openFlockDoc !== 'function') return false;
+  try {
+    const handle = await repo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    return deleteWorkspaceBotConnectionFromFlock(handle.flock, botId, connectionId);
+  } catch {
+    return false;
+  }
+}
+
 /** Reads all collaboration requests targeting `botId` from Workspace Flock (`['botRequest', botId, requestId]`). */
 export async function readBotCollabRequestsFromRepo(
   repo: WorkspaceFlockRepoLike | null | undefined,
@@ -390,9 +437,11 @@ export async function resolveBotSessionBootstrap(
         ? 'collab_request'
         : contextKind === 'trigger'
           ? 'trigger'
-          : isSharedMemberChat
-            ? 'member'
-            : true,
+          : contextKind === 'channel'
+            ? 'channel'
+            : isSharedMemberChat
+              ? 'member'
+              : true,
     // Isolated cross-member requests never auto-mount arbitrary owner write MCP servers.
     defaultMcpServerIds:
       contextKind === 'collab_request'

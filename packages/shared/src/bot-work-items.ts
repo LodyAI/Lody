@@ -26,7 +26,7 @@ export type BotCollaborationMode = z.infer<typeof BotCollaborationModeSchema>;
 export const BotWorkItemStageSchema = z.enum(['proposed', 'working', 'blocked', 'review', 'done']);
 export type BotWorkItemStage = z.infer<typeof BotWorkItemStageSchema>;
 
-export const BotWorkItemOriginSchema = z.enum(['chat', 'trigger']);
+export const BotWorkItemOriginSchema = z.enum(['chat', 'trigger', 'channel']);
 export type BotWorkItemOrigin = z.infer<typeof BotWorkItemOriginSchema>;
 
 export const BotExternalRefSchema = z

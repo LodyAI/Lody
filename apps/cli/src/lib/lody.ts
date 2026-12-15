@@ -1006,6 +1006,10 @@ export class Lody {
     this.runtime.setBotCollabRequests(service);
   }
 
+  enqueueSessionCheck(sessionId: SessionId): void {
+    this.runtime.enqueueSessionCheck(sessionId);
+  }
+
   readBotStoreDiagnostics(sessionId: SessionId) {
     return this.runtime.readBotStoreDiagnostics(sessionId);
   }

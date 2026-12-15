@@ -34,6 +34,7 @@ export const createSessionBotMarker = (options?: {
   const contextKind =
     options?.contextKind === 'trigger' ||
     options?.contextKind === 'collab_request' ||
+    options?.contextKind === 'channel' ||
     options?.contextKind === 'chat'
       ? options.contextKind
       : undefined;
@@ -57,13 +58,13 @@ export const createSessionBotMarker = (options?: {
   };
 };
 
-/** Returns the Bot execution context role (`'chat'`, `'trigger'`, or `'collab_request'`). */
+/** Returns the Bot execution context role (`'chat'`, `'trigger'`, `'collab_request'`, or `'channel'`). */
 export const readSessionBotContextKind = (
   meta: Pick<SessionMeta, 'bot'> | null | undefined
 ): SessionBotContextKind => {
   if (readSessionBotKind(meta) !== 'v1') return 'chat';
   const kind = meta?.bot?.contextKind;
-  if (kind === 'trigger' || kind === 'collab_request') return kind;
+  if (kind === 'trigger' || kind === 'collab_request' || kind === 'channel') return kind;
   return 'chat';
 };
 

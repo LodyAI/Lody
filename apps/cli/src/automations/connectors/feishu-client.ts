@@ -1,0 +1,822 @@
+import { createHash } from 'node:crypto';
+import WebSocket from 'ws';
+import type { BotConnectionRuntimeStatus, BotConnectionState } from '@lody/shared';
+import { resolveProxyAgentCore } from '@/utils/proxy-core';
+import {
+  decodePbbp2Frame,
+  encodePbbp2Frame,
+  FeishuFragmentCache,
+  Pbbp2FrameType,
+  Pbbp2HeaderKey,
+  Pbbp2MessageType,
+  type Pbbp2Frame,
+} from './feishu-proto';
+
+export type FeishuDomain = 'feishu' | 'lark';
+
+export function resolveFeishuApiBaseUrl(domain: FeishuDomain): string {
+  return domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
+}
+
+const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
+const FEISHU_MAX_TEXT_CHUNK_CHARS = 3_500;
+const FEISHU_UUID_MAX_CHARS = 48;
+const DEFAULT_PING_INTERVAL_MS = 120_000;
+const DEFAULT_RECONNECT_INTERVAL_MS = 15_000;
+const DEFAULT_RECONNECT_NONCE_MS = 5_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_PING_TIMEOUT_MS = 30_000;
+
+const TOKEN_EXPIRED_ERROR_CODES = new Set([99991661, 99991663, 99991664]);
+const WS_RETRYABLE_ERROR_CODES = new Set([1, 1000040343]);
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8');
+
+export interface FeishuBotInfo {
+  readonly appName: string;
+  readonly openId: string;
+  readonly avatarUrl?: string;
+  readonly activateStatus?: number;
+}
+
+export interface FeishuApiClientOptions {
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly domain?: FeishuDomain;
+  readonly fetchImpl?: typeof fetch;
+  readonly now?: () => number;
+}
+
+export function splitFeishuTextChunks(
+  text: string,
+  maxChars: number = FEISHU_MAX_TEXT_CHUNK_CHARS
+): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= maxChars) return [trimmed];
+  const chunks: string[] = [];
+  let remaining = trimmed;
+  while (remaining.length > maxChars) {
+    let splitAt = remaining.lastIndexOf('\n', maxChars);
+    if (splitAt < Math.floor(maxChars * 0.4)) {
+      splitAt = remaining.lastIndexOf(' ', maxChars);
+    }
+    if (splitAt < Math.floor(maxChars * 0.4)) {
+      splitAt = maxChars;
+    }
+    chunks.push(remaining.slice(0, splitAt).trimEnd());
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+  if (remaining.length > 0) {
+    chunks.push(remaining);
+  }
+  return chunks;
+}
+
+function normalizeFeishuUuid(raw: string | undefined, chunkIndex: number): string | undefined {
+  if (!raw?.trim()) return undefined;
+  const keyed = chunkIndex === 0 ? raw.trim() : `${raw.trim()}:${chunkIndex}`;
+  if (keyed.length <= FEISHU_UUID_MAX_CHARS) return keyed;
+  return createHash('sha256').update(keyed).digest('hex').slice(0, FEISHU_UUID_MAX_CHARS);
+}
+
+/**
+ * Lightweight Feishu / Lark OpenAPI HTTP client backed by `fetch`.
+ * Handles `tenant_access_token` caching, expiry retry, bot discovery, and IM replies.
+ */
+export class FeishuApiClient {
+  readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly now: () => number;
+  private cachedToken: { token: string; expiresAt: number } | null = null;
+  private inflightTokenPromise: Promise<string> | null = null;
+
+  constructor(private readonly options: FeishuApiClientOptions) {
+    this.baseUrl = resolveFeishuApiBaseUrl(options.domain ?? 'feishu');
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.now = options.now ?? Date.now;
+  }
+
+  invalidateToken(): void {
+    this.cachedToken = null;
+  }
+
+  async getTenantAccessToken(forceRefresh = false): Promise<string> {
+    const now = this.now();
+    if (
+      !forceRefresh &&
+      this.cachedToken &&
+      this.cachedToken.expiresAt - TOKEN_REFRESH_MARGIN_MS > now
+    ) {
+      return this.cachedToken.token;
+    }
+    if (!forceRefresh && this.inflightTokenPromise) {
+      return await this.inflightTokenPromise;
+    }
+
+    const promise = (async () => {
+      const response = await this.fetchImpl(
+        `${this.baseUrl}/open-apis/auth/v3/tenant_access_token/internal`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            app_id: this.options.appId,
+            app_secret: this.options.appSecret,
+          }),
+        }
+      );
+      if (!response.ok) {
+        throw new Error(`Feishu auth HTTP ${response.status}`);
+      }
+      const data = (await response.json()) as {
+        code?: number;
+        msg?: string;
+        tenant_access_token?: string;
+        expire?: number;
+      };
+      if (data.code !== 0 || !data.tenant_access_token) {
+        throw new Error(
+          `Feishu auth failed (code=${data.code ?? 'unknown'}): ${data.msg ?? 'invalid credentials'}`
+        );
+      }
+      const ttlMs = Math.max(60, Number(data.expire ?? 7200)) * 1000;
+      this.cachedToken = {
+        token: data.tenant_access_token,
+        expiresAt: this.now() + ttlMs,
+      };
+      return data.tenant_access_token;
+    })();
+
+    this.inflightTokenPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (this.inflightTokenPromise === promise) {
+        this.inflightTokenPromise = null;
+      }
+    }
+  }
+
+  private async requestJson<T>(
+    path: string,
+    init: { method: 'GET' | 'POST'; body?: Record<string, unknown> },
+    attempt = 1
+  ): Promise<T> {
+    const token = await this.getTenantAccessToken(attempt > 1);
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: init.method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(init.body ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
+      },
+      ...(init.body ? { body: JSON.stringify(init.body) } : {}),
+    });
+
+    let payload: Record<string, unknown> | null = null;
+    try {
+      payload = (await response.json()) as Record<string, unknown>;
+    } catch {
+      payload = null;
+    }
+
+    const code = typeof payload?.code === 'number' ? payload.code : undefined;
+    if (
+      attempt === 1 &&
+      ((code !== undefined && TOKEN_EXPIRED_ERROR_CODES.has(code)) || response.status === 401)
+    ) {
+      this.invalidateToken();
+      return await this.requestJson<T>(path, init, 2);
+    }
+
+    if (!response.ok || (code !== undefined && code !== 0)) {
+      const msg = typeof payload?.msg === 'string' ? payload.msg : `HTTP ${response.status}`;
+      throw new Error(`Feishu API ${path} failed (code=${code ?? response.status}): ${msg}`);
+    }
+    return payload as T;
+  }
+
+  async getBotInfo(): Promise<FeishuBotInfo> {
+    const res = await this.requestJson<{
+      code: number;
+      bot?: {
+        app_name?: string;
+        open_id?: string;
+        avatar_url?: string;
+        activate_status?: number;
+      };
+    }>('/open-apis/bot/v3/info', { method: 'GET' });
+    const bot = res.bot;
+    if (!bot?.open_id) {
+      throw new Error(
+        'Feishu bot capability is not enabled for this app. Enable Bot capability in Feishu Open Platform and publish a version.'
+      );
+    }
+    return {
+      appName: bot.app_name?.trim() || 'Feishu Bot',
+      openId: bot.open_id,
+      ...(bot.avatar_url ? { avatarUrl: bot.avatar_url } : {}),
+      ...(typeof bot.activate_status === 'number' ? { activateStatus: bot.activate_status } : {}),
+    };
+  }
+
+  async sendMessage(args: {
+    chatId: string;
+    text: string;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }> {
+    const chunks = splitFeishuTextChunks(args.text);
+    let lastMessageId: string | undefined;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const uuid = normalizeFeishuUuid(args.idempotencyKey, i);
+      const res = await this.requestJson<{ data?: { message_id?: string } }>(
+        '/open-apis/im/v1/messages?receive_id_type=chat_id',
+        {
+          method: 'POST',
+          body: {
+            receive_id: args.chatId,
+            msg_type: 'text',
+            content: JSON.stringify({ text: chunks[i]! }),
+            ...(uuid ? { uuid } : {}),
+          },
+        }
+      );
+      if (res.data?.message_id) {
+        lastMessageId = res.data.message_id;
+      }
+    }
+    return { ...(lastMessageId ? { messageId: lastMessageId } : {}) };
+  }
+
+  async replyMessage(args: {
+    messageId: string;
+    text: string;
+    replyInThread?: boolean;
+    idempotencyKey?: string;
+  }): Promise<{ messageId?: string }> {
+    const chunks = splitFeishuTextChunks(args.text);
+    let lastMessageId: string | undefined;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const uuid = normalizeFeishuUuid(args.idempotencyKey, i);
+      const res = await this.requestJson<{ data?: { message_id?: string } }>(
+        `/open-apis/im/v1/messages/${encodeURIComponent(args.messageId)}/reply`,
+        {
+          method: 'POST',
+          body: {
+            msg_type: 'text',
+            content: JSON.stringify({ text: chunks[i]! }),
+            ...(args.replyInThread ? { reply_in_thread: true } : {}),
+            ...(uuid ? { uuid } : {}),
+          },
+        }
+      );
+      if (res.data?.message_id) {
+        lastMessageId = res.data.message_id;
+      }
+    }
+    return { ...(lastMessageId ? { messageId: lastMessageId } : {}) };
+  }
+}
+
+export interface FeishuWsSocketLike {
+  readonly readyState: number;
+  send(data: Uint8Array, cb?: (err?: Error) => void): void;
+  close(): void;
+  terminate(): void;
+  on(event: 'open', listener: () => void): this;
+  on(
+    event: 'message',
+    listener: (data: Buffer | ArrayBuffer | Buffer[] | Uint8Array) => void
+  ): this;
+  on(event: 'error', listener: (err: Error) => void): this;
+  on(event: 'close', listener: (code: number, reason: Buffer) => void): this;
+  removeAllListeners(): this;
+}
+
+export type FeishuWsFactory = (url: string, options: WebSocket.ClientOptions) => FeishuWsSocketLike;
+
+export interface FeishuWsClientOptions {
+  readonly connectionId: string;
+  readonly appId: string;
+  readonly appSecret: string;
+  readonly domain?: FeishuDomain;
+  readonly fetchImpl?: typeof fetch;
+  readonly createWebSocket?: FeishuWsFactory;
+  readonly now?: () => number;
+  readonly handshakeTimeoutMs?: number;
+  readonly pingTimeoutMs?: number;
+  readonly onEvent: (event: Record<string, unknown>) => Promise<void> | void;
+  readonly onStatusChange?: (status: BotConnectionRuntimeStatus) => void;
+}
+
+function toUint8Array(raw: Buffer | ArrayBuffer | Buffer[] | Uint8Array): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (Array.isArray(raw)) return Buffer.concat(raw);
+  return new Uint8Array(raw);
+}
+
+/**
+ * Persistent Feishu / Lark WebSocket long-connection client speaking `pbbp2` binary frames.
+ *
+ * Negotiates the dynamic gateway URL via `POST /callback/ws/endpoint`, maintains ping/pong
+ * keepalive & liveness watchdog, reassembles chunked event frames, ACKs events immediately
+ * (<3s Feishu deadline), and cleans up sockets/timers deterministically on `close()`.
+ */
+export class FeishuWsClient {
+  private readonly baseUrl: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly createWebSocket: FeishuWsFactory;
+  private readonly now: () => number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly pingTimeoutMs: number;
+  private readonly fragments: FeishuFragmentCache;
+
+  private socket: FeishuWsSocketLike | null = null;
+  private pingTimer: ReturnType<typeof setTimeout> | null = null;
+  private livenessTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private pingIntervalMs = DEFAULT_PING_INTERVAL_MS;
+  private reconnectCount = -1;
+  private reconnectIntervalMs = DEFAULT_RECONNECT_INTERVAL_MS;
+  private reconnectNonceMs = DEFAULT_RECONNECT_NONCE_MS;
+  private serviceId = 0;
+
+  private closed = false;
+  private hasEverConnected = false;
+  private reconnectGeneration = 0;
+  private reconnectAttempts = 0;
+  private state: BotConnectionState = 'disconnected';
+  private lastConnectedAt: number | undefined;
+  private lastError: string | undefined;
+
+  constructor(private readonly options: FeishuWsClientOptions) {
+    this.baseUrl = resolveFeishuApiBaseUrl(options.domain ?? 'feishu');
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.createWebSocket =
+      options.createWebSocket ?? ((url, opts) => new WebSocket(url, opts) as FeishuWsSocketLike);
+    this.now = options.now ?? Date.now;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.pingTimeoutMs = options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS;
+    this.fragments = new FeishuFragmentCache({ now: this.now });
+  }
+
+  getRuntimeStatus(): BotConnectionRuntimeStatus {
+    return {
+      connectionId: this.options.connectionId,
+      state: this.state,
+      ...(this.lastConnectedAt !== undefined ? { lastConnectedAt: this.lastConnectedAt } : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(this.reconnectAttempts > 0 ? { reconnectAttempts: this.reconnectAttempts } : {}),
+    };
+  }
+
+  private setState(next: BotConnectionState, error?: string): void {
+    const changed = this.state !== next || this.lastError !== error;
+    this.state = next;
+    this.lastError = error;
+    if (next === 'connected') {
+      this.lastConnectedAt = this.now();
+      this.reconnectAttempts = 0;
+      this.hasEverConnected = true;
+    }
+    if (changed) {
+      try {
+        this.options.onStatusChange?.(this.getRuntimeStatus());
+      } catch {
+        // Ignore observer callback failures.
+      }
+    }
+  }
+
+  async start(): Promise<void> {
+    this.closed = false;
+    this.reconnectAttempts = 0;
+    this.fragments.start();
+    const generation = ++this.reconnectGeneration;
+    this.setState('connecting');
+
+    const result = await this.connectOnce(generation);
+    if (this.closed || generation !== this.reconnectGeneration) {
+      this.discardSocket();
+      return;
+    }
+    if (result.ok) {
+      this.setState('connected');
+      return;
+    }
+    if (!result.retryable) {
+      this.setState('error', result.error);
+      return;
+    }
+    this.scheduleReconnect(generation, result.error);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.reconnectGeneration += 1;
+    this.clearTimers();
+    this.fragments.destroy();
+    this.discardSocket();
+    this.setState('disconnected');
+  }
+
+  private clearTimers(): void {
+    if (this.pingTimer) {
+      clearTimeout(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.livenessTimer) {
+      clearTimeout(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private clearLiveness(): void {
+    if (this.livenessTimer) {
+      clearTimeout(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+  }
+
+  private armLiveness(): void {
+    this.clearLiveness();
+    if (this.pingTimeoutMs <= 0) return;
+    this.livenessTimer = setTimeout(() => {
+      this.livenessTimer = null;
+      if (this.closed) return;
+      try {
+        this.socket?.terminate();
+      } catch {
+        // Best effort socket teardown to trigger reconnect.
+      }
+    }, this.pingTimeoutMs);
+    if (typeof this.livenessTimer.unref === 'function') {
+      this.livenessTimer.unref();
+    }
+  }
+
+  private detachSocket(socket: FeishuWsSocketLike): void {
+    socket.removeAllListeners();
+    // Retain a permanent error sink so delayed ws abort errors cannot crash the daemon.
+    socket.on('error', () => {});
+  }
+
+  private discardSocket(): void {
+    const existing = this.socket;
+    this.socket = null;
+    if (!existing) return;
+    this.detachSocket(existing);
+    try {
+      existing.terminate();
+    } catch {
+      // Best-effort close.
+    }
+  }
+
+  private async pullEndpoint(): Promise<
+    { ok: true; url: string } | { ok: false; retryable: boolean; error: string }
+  > {
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/callback/ws/endpoint`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          locale: 'zh',
+        },
+        body: JSON.stringify({
+          AppID: this.options.appId,
+          AppSecret: this.options.appSecret,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          retryable: response.status >= 500 || response.status === 429,
+          error: `Feishu WS endpoint HTTP ${response.status}`,
+        };
+      }
+      const payload = (await response.json()) as {
+        code?: number;
+        msg?: string;
+        data?: {
+          URL?: string;
+          ClientConfig?: {
+            PingInterval?: number;
+            ReconnectCount?: number;
+            ReconnectInterval?: number;
+            ReconnectNonce?: number;
+          };
+        };
+      };
+      if (payload.code !== 0 || !payload.data?.URL) {
+        const code = payload.code ?? -1;
+        return {
+          ok: false,
+          retryable: WS_RETRYABLE_ERROR_CODES.has(code),
+          error: `Feishu WS endpoint failed (code=${code}): ${payload.msg ?? 'unable to negotiate long-connection'}`,
+        };
+      }
+
+      const wsUrl = payload.data.URL;
+      const cfg = payload.data.ClientConfig;
+      if (cfg) {
+        if (typeof cfg.PingInterval === 'number' && cfg.PingInterval > 0) {
+          this.pingIntervalMs = cfg.PingInterval * 1000;
+        }
+        if (typeof cfg.ReconnectCount === 'number') {
+          this.reconnectCount = cfg.ReconnectCount;
+        }
+        if (typeof cfg.ReconnectInterval === 'number' && cfg.ReconnectInterval > 0) {
+          this.reconnectIntervalMs = cfg.ReconnectInterval * 1000;
+        }
+        if (typeof cfg.ReconnectNonce === 'number' && cfg.ReconnectNonce >= 0) {
+          this.reconnectNonceMs = cfg.ReconnectNonce * 1000;
+        }
+      }
+      try {
+        const parsed = new URL(wsUrl);
+        const rawServiceId = parsed.searchParams.get('service_id');
+        this.serviceId = rawServiceId ? Number(rawServiceId) || 0 : 0;
+      } catch {
+        this.serviceId = 0;
+      }
+
+      return { ok: true, url: wsUrl };
+    } catch (error) {
+      return {
+        ok: false,
+        retryable: true,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  private async connectOnce(
+    generation: number
+  ): Promise<{ ok: true } | { ok: false; retryable: boolean; error: string }> {
+    const endpoint = await this.pullEndpoint();
+    if (!endpoint.ok) return endpoint;
+    if (this.closed || generation !== this.reconnectGeneration) {
+      return { ok: false, retryable: false, error: 'Connection closed' };
+    }
+
+    const proxy = resolveProxyAgentCore(endpoint.url);
+    const wsOptions: WebSocket.ClientOptions = proxy.agent ? { agent: proxy.agent } : {};
+    let socket: FeishuWsSocketLike;
+    try {
+      socket = this.createWebSocket(endpoint.url, wsOptions);
+    } catch (error) {
+      return {
+        ok: false,
+        retryable: true,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+
+    return await new Promise((resolve) => {
+      let settled = false;
+      let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+      const finish = (result: { ok: true } | { ok: false; retryable: boolean; error: string }) => {
+        if (settled) return;
+        settled = true;
+        if (handshakeTimer) {
+          clearTimeout(handshakeTimer);
+          handshakeTimer = null;
+        }
+        resolve(result);
+      };
+
+      if (this.handshakeTimeoutMs > 0) {
+        handshakeTimer = setTimeout(() => {
+          this.detachSocket(socket);
+          try {
+            socket.terminate();
+          } catch {
+            // Best-effort abort.
+          }
+          finish({ ok: false, retryable: true, error: 'Feishu WS handshake timed out' });
+        }, this.handshakeTimeoutMs);
+      }
+
+      socket.on('open', () => {
+        if (this.closed || generation !== this.reconnectGeneration) {
+          this.detachSocket(socket);
+          try {
+            socket.terminate();
+          } catch {
+            // Best-effort abort.
+          }
+          finish({ ok: false, retryable: false, error: 'Connection closed' });
+          return;
+        }
+        this.discardSocket();
+        this.socket = socket;
+        this.attachRuntimeListeners(socket, generation);
+        this.schedulePing(generation);
+        finish({ ok: true });
+      });
+
+      socket.on('error', (err) => {
+        if (!settled) {
+          this.detachSocket(socket);
+          finish({
+            ok: false,
+            retryable: true,
+            error: err?.message || 'Feishu WebSocket connection failed',
+          });
+        }
+      });
+    });
+  }
+
+  private attachRuntimeListeners(socket: FeishuWsSocketLike, generation: number): void {
+    socket.on('message', (raw) => {
+      if (this.closed || generation !== this.reconnectGeneration) return;
+      this.clearLiveness();
+      void this.handleBinaryFrame(toUint8Array(raw));
+    });
+
+    socket.on('error', (err) => {
+      if (this.closed || generation !== this.reconnectGeneration) return;
+      this.lastError = err?.message || 'Feishu WebSocket error';
+    });
+
+    socket.on('close', () => {
+      if (this.closed || generation !== this.reconnectGeneration) return;
+      this.clearTimers();
+      this.socket = null;
+      this.scheduleReconnect(generation, this.lastError ?? 'Connection closed by server');
+    });
+  }
+
+  private schedulePing(generation: number): void {
+    if (this.pingTimer) {
+      clearTimeout(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.closed || generation !== this.reconnectGeneration) return;
+
+    const sendPing = () => {
+      if (this.closed || generation !== this.reconnectGeneration) return;
+      if (this.socket?.readyState === WebSocket.OPEN) {
+        this.sendFrame({
+          seqId: 0n,
+          logId: 0n,
+          service: this.serviceId,
+          method: Pbbp2FrameType.control,
+          headers: [{ key: Pbbp2HeaderKey.type, value: Pbbp2MessageType.ping }],
+        });
+        this.armLiveness();
+      }
+      this.schedulePing(generation);
+    };
+
+    this.pingTimer = setTimeout(sendPing, Math.max(5_000, this.pingIntervalMs));
+    if (typeof this.pingTimer.unref === 'function') {
+      this.pingTimer.unref();
+    }
+  }
+
+  private scheduleReconnect(generation: number, error?: string): void {
+    if (this.closed || generation !== this.reconnectGeneration) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+
+    this.reconnectAttempts += 1;
+    if (this.reconnectCount >= 0 && this.reconnectAttempts > this.reconnectCount) {
+      this.setState(
+        'error',
+        error || `Feishu WebSocket reconnect exhausted after ${this.reconnectAttempts - 1} attempts`
+      );
+      return;
+    }
+
+    this.setState(this.hasEverConnected ? 'reconnecting' : 'connecting', error);
+    const delayMs =
+      this.reconnectAttempts === 1
+        ? Math.min(5_000, Math.round(Math.random() * this.reconnectNonceMs) + 1_000)
+        : Math.max(2_000, this.reconnectIntervalMs);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void (async () => {
+        if (this.closed || generation !== this.reconnectGeneration) return;
+        const result = await this.connectOnce(generation);
+        if (this.closed || generation !== this.reconnectGeneration) {
+          this.discardSocket();
+          return;
+        }
+        if (result.ok) {
+          this.setState('connected');
+          return;
+        }
+        if (!result.retryable) {
+          this.setState('error', result.error);
+          return;
+        }
+        this.scheduleReconnect(generation, result.error);
+      })();
+    }, delayMs);
+    if (typeof this.reconnectTimer.unref === 'function') {
+      this.reconnectTimer.unref();
+    }
+  }
+
+  private sendFrame(frame: Pbbp2Frame): void {
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    const encoded = encodePbbp2Frame(frame);
+    this.socket.send(encoded, () => {});
+  }
+
+  private async handleBinaryFrame(bytes: Uint8Array): Promise<void> {
+    let frame: Pbbp2Frame;
+    try {
+      frame = decodePbbp2Frame(bytes);
+    } catch {
+      return;
+    }
+
+    const headerMap = new Map<string, string>();
+    for (const h of frame.headers) {
+      headerMap.set(h.key, h.value);
+    }
+    const type = headerMap.get(Pbbp2HeaderKey.type);
+
+    if (frame.method === Pbbp2FrameType.control) {
+      if (type === Pbbp2MessageType.pong && frame.payload && frame.payload.byteLength > 0) {
+        try {
+          const pong = JSON.parse(textDecoder.decode(frame.payload)) as {
+            PingInterval?: number;
+            ReconnectCount?: number;
+            ReconnectInterval?: number;
+            ReconnectNonce?: number;
+          };
+          if (typeof pong.PingInterval === 'number' && pong.PingInterval > 0) {
+            this.pingIntervalMs = pong.PingInterval * 1000;
+          }
+          if (typeof pong.ReconnectCount === 'number') {
+            this.reconnectCount = pong.ReconnectCount;
+          }
+          if (typeof pong.ReconnectInterval === 'number' && pong.ReconnectInterval > 0) {
+            this.reconnectIntervalMs = pong.ReconnectInterval * 1000;
+          }
+          if (typeof pong.ReconnectNonce === 'number' && pong.ReconnectNonce >= 0) {
+            this.reconnectNonceMs = pong.ReconnectNonce * 1000;
+          }
+        } catch {
+          // Ignore malformed pong config payload.
+        }
+      }
+      return;
+    }
+
+    if (frame.method !== Pbbp2FrameType.data || type !== Pbbp2MessageType.event) {
+      return;
+    }
+
+    const messageId = headerMap.get(Pbbp2HeaderKey.message_id) ?? '';
+    const sum = Number(headerMap.get(Pbbp2HeaderKey.sum) ?? '1');
+    const seq = Number(headerMap.get(Pbbp2HeaderKey.seq) ?? '0');
+    const payloadBytes = frame.payload ?? new Uint8Array(0);
+
+    let merged: Uint8Array | null;
+    try {
+      merged = this.fragments.merge({ messageId, sum, seq, data: payloadBytes });
+    } catch {
+      return;
+    }
+    if (!merged) return;
+
+    let parsedEvent: Record<string, unknown>;
+    try {
+      parsedEvent = JSON.parse(textDecoder.decode(merged)) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    const startMs = this.now();
+    let statusCode = 200;
+    try {
+      await this.options.onEvent(parsedEvent);
+    } catch {
+      statusCode = 500;
+    }
+    const elapsedMs = Math.max(0, this.now() - startMs);
+
+    this.sendFrame({
+      ...frame,
+      headers: [...frame.headers, { key: Pbbp2HeaderKey.biz_rt, value: String(elapsedMs) }],
+      payload: textEncoder.encode(JSON.stringify({ code: statusCode })),
+    });
+  }
+}

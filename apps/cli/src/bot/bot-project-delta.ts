@@ -296,7 +296,10 @@ export async function resolveBotProjectFactsDelta(args: {
   const priorCursors = args.cursorStore.readBotCursors(args.coordinatorSessionId);
   const sessionBackedWorkItemIds = new Set(managedMetas.map((m) => resolveEffectiveWorkItemId(m)));
   const standaloneWorkItems = Object.values(workItems).filter(
-    (doc) => doc.origin === 'trigger' && !sessionBackedWorkItemIds.has(doc.id) && !doc.archivedAt
+    (doc) =>
+      (doc.origin === 'trigger' || doc.origin === 'channel') &&
+      !sessionBackedWorkItemIds.has(doc.id) &&
+      !doc.archivedAt
   );
   const aliveIds = new Set<string>([
     ...managedMetas.map((m) => m.id),

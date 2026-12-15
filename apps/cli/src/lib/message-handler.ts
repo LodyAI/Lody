@@ -2993,6 +2993,11 @@ export class MessageHandler {
     this.botRuntime.setCollabRequests(service);
   }
 
+  enqueueSessionCheck(sessionId: SessionId): void {
+    if (this.cleanedUp) return;
+    void this.sessionDispatchWatcher.enqueueSessionCheck(sessionId);
+  }
+
   readBotStoreDiagnostics(sessionId: SessionId) {
     return this.botRuntime.readDiagnostics(sessionId);
   }

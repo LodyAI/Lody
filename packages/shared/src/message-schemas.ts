@@ -22,6 +22,11 @@ import {
   normalizeBotProactiveCard,
 } from './bot-actions';
 import {
+  BotChannelContextSummarySchema,
+  BotConnectionPendingPairingSchema,
+  BotConnectionRuntimeStatusSchema,
+} from './bot-connectors';
+import {
   BotConnectorStatusSummarySchema,
   BotTriggerActionSchema,
   ConnectorPluginIdSchema,
@@ -2753,9 +2758,15 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       ok: z.boolean(),
       error: z.string().optional(),
       triggerId: z.string().optional(),
+      connectionId: z.string().optional(),
       matchedCount: z.number().optional(),
+      remoteBotName: z.string().optional(),
+      remoteBotId: z.string().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+      connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
+      pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
+      channelContexts: z.array(BotChannelContextSummarySchema).optional(),
     })
     .strict(),
   z
