@@ -1,9 +1,10 @@
 use lody_ports::{MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
 use loro_repo_client::loro_repo_types::{
-    DocNodeKind, DocRootContainerKind, DocSchema, FlockEntry, FlockKey, FlockOp, RepoError,
-    RoomKey, RoomKind, RouteTail, StreamRouteRule, WirePatch, WirePath, WirePatternSeg, WireValue,
+    DocNodeKind, DocRootContainerKind, DocSchema, EphemeralEntryWire, EphemeralOrigin, FlockEntry,
+    FlockKey, FlockOp, RepoError, RoomKey, RoomKind, RouteTail, StreamRouteRule, WirePatch,
+    WirePath, WirePatternSeg, WireValue,
 };
-use loro_repo_client::{ClientError, DocHandle, Namespace};
+use loro_repo_client::{ClientError, DocHandle, Namespace, Observed};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -377,5 +378,74 @@ mod tests {
                 && r.strip_prefix.as_deref() == Some("ws-42:sh:")
                 && r.stream_id == "ws-42:sh:{rest}"
         }));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PresenceRows(BTreeMap<(EphemeralOrigin, String), Value>);
+
+impl PresenceRows {
+    pub(crate) fn apply(
+        &mut self,
+        event: Observed<Vec<EphemeralEntryWire>, Vec<EphemeralEntryWire>>,
+    ) -> Option<Vec<(String, Value)>> {
+        let entries = match event {
+            Observed::Snapshot(entries) => {
+                self.0.clear();
+                entries
+            }
+            Observed::Delta(entries) => entries,
+            Observed::Invalidated => return None,
+        };
+        for entry in entries {
+            let key = (entry.origin, entry.key);
+            if let Some(value) = entry.value.and_then(|wire| json_from_wire_value(wire).ok()) {
+                self.0.insert(key, value);
+            } else {
+                self.0.remove(&key);
+            }
+        }
+        Some(
+            self.0
+                .iter()
+                .map(|((_, key), value)| (key.clone(), value.clone()))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn presence_patches_preserve_other_keys_and_origins_until_replaced() {
+        let mut rows = PresenceRows::default();
+        let machine = EphemeralEntryWire {
+            key: "machine".into(),
+            origin: EphemeralOrigin::Remote {
+                remote_id: "peer".into(),
+            },
+            value: Some(wire_value_from_json(&json!("online")).unwrap()),
+        };
+        let local = EphemeralEntryWire {
+            origin: EphemeralOrigin::Local,
+            ..machine.clone()
+        };
+        rows.apply(Observed::Snapshot(vec![machine, local.clone()]))
+            .unwrap();
+        let remove = EphemeralEntryWire {
+            value: None,
+            ..local.clone()
+        };
+        let other = EphemeralEntryWire {
+            key: "session".into(),
+            ..local
+        };
+        let current = rows.apply(Observed::Delta(vec![remove, other])).unwrap();
+        assert_eq!(current.len(), 2);
+        assert!(current.contains(&("machine".into(), json!("online"))));
+        assert!(rows.apply(Observed::Snapshot(vec![])).unwrap().is_empty());
     }
 }
