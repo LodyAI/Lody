@@ -6,21 +6,34 @@ use lody_telemetry::{
     serde_json::{self, Map, Value, json},
 };
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::process::ExitCode;
-use std::time::{Duration, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
+#[cfg(unix)]
 const PROTOCOL_VERSION: u64 = 1;
+#[cfg(unix)]
 const WIRE_HEADER_LEN: usize = 18;
+#[cfg(unix)]
 const WIRE_KIND_RPC_JSON: u8 = 1;
+#[cfg(unix)]
 const WIRE_KIND_PING: u8 = 7;
+#[cfg(unix)]
 const WIRE_KIND_PONG: u8 = 8;
+#[cfg(unix)]
 const WIRE_KIND_CLOSE: u8 = 9;
+#[cfg(unix)]
 const WIRE_FLAG_FIN: u8 = 0x01;
+#[cfg(unix)]
 const WIRE_FLAG_CONTINUATION: u8 = 0x02;
+#[cfg(unix)]
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOG_TAIL_READ_BYTES: usize = 512 * 1024;
 const MAX_RECENT_LOG_EXCERPTS: usize = 10;
@@ -645,6 +658,7 @@ fn probe_uds_endpoint(endpoint: &str, app_env: &AppServerEnv) -> EndpointProbe {
     }
 }
 
+#[cfg(unix)]
 fn query_snapshot_over_stream<S: Read + Write>(
     stream: &mut S,
     role: &str,
@@ -698,6 +712,7 @@ fn query_snapshot_over_stream<S: Read + Write>(
         .ok_or_else(|| "daemon/debug-snapshot response missing result".to_string())
 }
 
+#[cfg(unix)]
 fn send_rpc_json_frame<W: Write>(
     stream: &mut W,
     seq_id: &mut u32,
@@ -714,6 +729,7 @@ fn send_rpc_json_frame<W: Write>(
         .map_err(|e| format!("flush frame failed: {e}"))
 }
 
+#[cfg(unix)]
 fn send_close_frame<W: Write>(stream: &mut W) {
     if let Ok(frame) = encode_wire_frame(WIRE_KIND_CLOSE, WIRE_FLAG_FIN, 0, 0, &[]) {
         drop(stream.write_all(&frame));
@@ -721,6 +737,7 @@ fn send_close_frame<W: Write>(stream: &mut W) {
     }
 }
 
+#[cfg(unix)]
 fn encode_wire_frame(
     kind: u8,
     flags: u8,
@@ -742,6 +759,7 @@ fn encode_wire_frame(
     Ok(out)
 }
 
+#[cfg(unix)]
 fn read_rpc_response_for_id<S: Read + Write>(
     stream: &mut S,
     target_id: &Value,
