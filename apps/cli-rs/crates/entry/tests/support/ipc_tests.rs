@@ -1881,6 +1881,7 @@ mod moved_tests {
                 )),
                 service: svc,
                 data_plane: None,
+                supervisor: None,
                 machine_id: "m-local".to_string(),
                 local_user_id: "u-local".to_string(),
                 data_dir: dir.path().to_path_buf(),

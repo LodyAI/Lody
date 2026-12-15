@@ -1161,39 +1161,51 @@ pub(super) fn compact_history_author(author: &Value, session_id: &str) -> Value 
     let Some(obj) = author.as_object() else {
         return author.clone();
     };
+    let non_empty_field = |key| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
     let mut out = serde_json::Map::new();
     if let Some(kind) = obj.get("kind") {
         out.insert("kind".to_string(), kind.clone());
     }
-    if let Some(name) = obj.get("name").and_then(Value::as_str) {
+    if let Some(name) = non_empty_field("name") {
         out.insert("name".to_string(), json!(name));
     }
     if let Some(role) = obj
         .get("role")
         .and_then(|r| r.get("name"))
         .and_then(Value::as_str)
+        .filter(|role| !role.is_empty())
     {
         out.insert("role".to_string(), json!(role));
     }
     if let Some(model) = obj
         .get("model")
-        .and_then(|m| m.get("name").or_else(|| m.get("id")))
-        .and_then(Value::as_str)
+        .and_then(Value::as_object)
+        .and_then(|model| {
+            model
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| model.get("id").and_then(Value::as_str))
+        })
+        .filter(|model| !model.is_empty())
     {
         out.insert("model".to_string(), json!(model));
     }
     if obj.get("kind").and_then(Value::as_str) == Some("external") {
         for key in ["source", "label", "artifact"] {
-            if let Some(v) = obj.get(key).and_then(Value::as_str) {
+            if let Some(v) = non_empty_field(key) {
                 out.insert(key.to_string(), json!(v));
             }
         }
     }
-    if let Some(source) = obj.get("sessionId").and_then(Value::as_str)
+    if let Some(source) = non_empty_field("sessionId")
         && source != session_id
     {
         out.insert("sessionId".to_string(), json!(source));
-        if let Some(tid) = obj.get("turnId").and_then(Value::as_str) {
+        if let Some(tid) = non_empty_field("turnId") {
             out.insert("turnId".to_string(), json!(tid));
         }
     }

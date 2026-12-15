@@ -21,34 +21,18 @@ fn wire_response<T: Serialize>(headers: &HeaderMap, item: &T) -> Response {
     session_control_ok(headers, &[val])
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    if lower == "localhost" {
-        return true;
+fn parse_loopback_host(host: &str) -> Option<IpAddr> {
+    if host.eq_ignore_ascii_case("localhost") {
+        return Some(IpAddr::from([127, 0, 0, 1]));
     }
-    let stripped = lower
+    let literal = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&lower);
-    stripped
-        .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
+        .unwrap_or(host);
+    literal.parse::<IpAddr>().ok().filter(IpAddr::is_loopback)
 }
 
-fn probe_loopback_tcp(host: &str, port: u16) -> bool {
-    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
-        IpAddr::from([127, 0, 0, 1])
-    } else {
-        let stripped = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        match stripped.parse::<IpAddr>() {
-            Ok(parsed) => parsed,
-            Err(_) => return false,
-        }
-    };
+fn probe_loopback_tcp(ip: IpAddr, port: u16) -> bool {
     let addr = SocketAddr::new(ip, port);
     TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
 }
@@ -95,9 +79,9 @@ pub(crate) async fn handle_preview_candidate_report(
         .unwrap_or("")
         .trim()
         .to_string();
-    if host.is_empty() || !is_loopback_host(&host) {
+    let Some(loopback_ip) = parse_loopback_host(&host) else {
         return preview_report_err(headers, session_id_str, "host_not_loopback");
-    }
+    };
     let Some(port) = target
         .get("port")
         .and_then(Value::as_u64)
@@ -131,8 +115,7 @@ pub(crate) async fn handle_preview_candidate_report(
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok());
 
-    let host_probe = host.clone();
-    let reachable = tokio::task::spawn_blocking(move || probe_loopback_tcp(&host_probe, port))
+    let reachable = tokio::task::spawn_blocking(move || probe_loopback_tcp(loopback_ip, port))
         .await
         .unwrap_or(false);
     let status_str = if reachable { "ready" } else { "unreachable" };

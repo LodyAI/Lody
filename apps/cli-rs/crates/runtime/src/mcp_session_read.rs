@@ -12,6 +12,7 @@ use lody_app::{
     TurnId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_kernel::SessionPhase;
+use lody_ports::RemoteMachinePresence;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1473,6 +1474,7 @@ impl DaemonRuntime {
             Vec::new()
         };
 
+        let remote_sync = self.remote_sync_handle_cloned();
         let mut items = Vec::with_capacity(session_ids.len());
         let mut synced_remote_sids = BTreeSet::new();
         for raw_sid in session_ids {
@@ -1527,12 +1529,20 @@ impl DaemonRuntime {
                 active_turn_id.as_deref(),
                 queued_count,
             );
-            let machine_state =
-                if meta.machine_id.is_empty() || meta.machine_id == self.deps.machine_id.0 {
-                    "online"
-                } else {
-                    "unknown"
-                };
+            let machine_state = if meta.machine_id == self.deps.machine_id.0 {
+                "online"
+            } else if meta.machine_id.is_empty() {
+                "unknown"
+            } else {
+                match remote_sync
+                    .as_ref()
+                    .map(|sync| sync.machine_presence(&workspace_id.0, &meta.machine_id))
+                {
+                    Some(RemoteMachinePresence::Online) => "online",
+                    Some(RemoteMachinePresence::Offline) => "offline",
+                    Some(RemoteMachinePresence::Unknown) | None => "unknown",
+                }
+            };
             let quality = if live.fresh {
                 "fresh"
             } else if machine_state == "online" {
@@ -1588,6 +1598,15 @@ impl DaemonRuntime {
                         "code": "SESSION_ARCHIVED",
                         "message": "Session is archived.",
                         "retryable": false,
+                    }
+                })
+            } else if machine_state == "offline" {
+                json!({
+                    "chat": "temporarily_blocked",
+                    "reason": {
+                        "code": "MACHINE_OFFLINE",
+                        "message": "Session Machine is offline.",
+                        "retryable": true,
                     }
                 })
             } else {
