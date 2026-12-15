@@ -746,6 +746,21 @@ async function exercisePreviewOnSession(
   }
 }
 
+async function waitForPidExit(pid, timeoutMs = 5_000) {
+  if (typeof pid !== 'number' || pid <= 0) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err && typeof err === 'object' && err.code === 'ESRCH') return true;
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return false;
+}
+
 export async function runSmoke({
   binary = DEFAULT_BINARY,
   nodeArchive = null,
@@ -821,6 +836,7 @@ export async function runSmoke({
     tempDir,
     runtimeBaseUrl: mirrorBaseUrl,
   });
+  const trackedDaemonPids = new Set();
 
   try {
     await runLody(standaloneBin, ['--version'], smokeEnv);
@@ -832,6 +848,7 @@ export async function runSmoke({
     if (!daemonMeta?.controlSocketPath || !daemonMeta?.socketPath || !daemonMeta?.pid) {
       throw new Error(`daemon.json missing expected sockets or pid: ${JSON.stringify(daemonMeta)}`);
     }
+    trackedDaemonPids.add(daemonMeta.pid);
     const statusJson = JSON.parse(
       await runLody(standaloneBin, ['daemon', 'status', '--json'], smokeEnv)
     );
@@ -957,6 +974,7 @@ export async function runSmoke({
     // Phase 2: Offline reuse + bundle corruption recovery (mirror stopped, unreachable closed port).
     const coldNodeStat = statSync(managedNodePath);
     await runLody(standaloneBin, ['daemon', 'stop'], smokeEnv);
+    await waitForPidExit(daemonMeta.pid);
     mirrorActive = false;
     await closeServer(mirrorServer);
     const offlinePort = await allocateClosedPort();
@@ -974,6 +992,7 @@ export async function runSmoke({
 
     await runLody(standaloneBin, ['daemon', 'start'], offlineEnv);
     const offlineMeta = JSON.parse(readFileSync(path.join(dataDir, 'run', 'daemon.json'), 'utf8'));
+    if (typeof offlineMeta?.pid === 'number') trackedDaemonPids.add(offlineMeta.pid);
 
     const offlineSessionId = 'smoke-minimax-offline-2';
     const createOfflineRes = await daemonIpcRequest(
@@ -1061,6 +1080,7 @@ export async function runSmoke({
     }
 
     await runLody(standaloneBin, ['daemon', 'stop'], offlineEnv);
+    await waitForPidExit(offlineMeta.pid);
     console.log(
       `Smoke verification passed for ${binary} (${distSpec.key}, managed Node v${NODE_VERSION} at ${managedNodePath}, preview + minimax offline reuse verified)`
     );
@@ -1069,14 +1089,27 @@ export async function runSmoke({
     try {
       const daemonPath = path.join(dataDir, 'run', 'daemon.json');
       if (existsSync(daemonPath)) {
-        spawnSync(standaloneBin, ['daemon', 'stop'], { env: smokeEnv, timeout: 10_000 });
         try {
           const meta = JSON.parse(readFileSync(daemonPath, 'utf8'));
-          if (typeof meta?.pid === 'number') process.kill(meta.pid, 'SIGKILL');
+          if (typeof meta?.pid === 'number') trackedDaemonPids.add(meta.pid);
         } catch {}
+        spawnSync(standaloneBin, ['daemon', 'stop'], {
+          env: smokeEnv,
+          timeout: 10_000,
+          windowsHide: true,
+        });
+      }
+      for (const pid of trackedDaemonPids) {
+        const exited = await waitForPidExit(pid, 3_000);
+        if (!exited) {
+          try {
+            process.kill(pid, 'SIGKILL');
+          } catch {}
+          await waitForPidExit(pid, 1_000);
+        }
       }
     } catch {}
-    rmSync(workDir, { recursive: true, force: true });
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 150 });
   }
 }
 
