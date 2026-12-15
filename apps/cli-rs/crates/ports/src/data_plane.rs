@@ -2010,8 +2010,57 @@ pub enum RemoteMachinePresence {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRegistrationState {
+    Pending,
+    Registered,
+    NotRegistered,
+    NetworkUnreachable,
+    AuthRejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteWorkspaceDiagnostic {
+    pub workspace_id: String,
+    pub state: RemoteRegistrationState,
+    pub online: bool,
+    pub recoverable: bool,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteCloudDiagnostics {
+    pub connection_state: String,
+    pub backend_reachable: bool,
+    pub auth_revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_error: Option<String>,
+    pub workspaces: Vec<RemoteWorkspaceDiagnostic>,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
+
+    fn cloud_diagnostics(&self) -> Option<RemoteCloudDiagnostics> {
+        None
+    }
+
+    fn trigger_cloud_recheck(&self) -> bool {
+        false
+    }
 
     /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
     fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {

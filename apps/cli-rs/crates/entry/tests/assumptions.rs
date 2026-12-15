@@ -654,8 +654,42 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         ])
         .unwrap(),
         DispatchPlan::Login {
-            server: "https://cloud.example.com".to_string(),
+            server: Some("https://cloud.example.com".to_string()),
+            auth: None,
+            machine_name: None,
             json: true,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            "login".to_string(),
+            "--auth".to_string(),
+            "lody_pair_test".to_string(),
+            "--machine-name".to_string(),
+            "dev-box".to_string(),
+        ])
+        .unwrap(),
+        DispatchPlan::Login {
+            server: None,
+            auth: Some("lody_pair_test".to_string()),
+            machine_name: Some("dev-box".to_string()),
+            json: false,
+        }
+    );
+    assert_eq!(
+        parse_cli_args(&[
+            "daemon".to_string(),
+            "start".to_string(),
+            "--auth".to_string(),
+            "lody_key_test".to_string(),
+            "--machine-name".to_string(),
+            "box-2".to_string(),
+        ])
+        .unwrap(),
+        DispatchPlan::StartDaemonBackground {
+            skip_auth_check: false,
+            auth: Some("lody_key_test".to_string()),
+            machine_name: Some("box-2".to_string()),
         }
     );
     assert_eq!(

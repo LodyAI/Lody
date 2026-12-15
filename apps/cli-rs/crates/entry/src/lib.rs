@@ -3,6 +3,7 @@
 
 mod acp_ipc;
 mod attachments_ipc;
+mod cloud_diagnostics_ipc;
 mod code_collab_ipc;
 mod controls_ipc;
 mod daemon_lifecycle;
@@ -50,9 +51,9 @@ pub use host::{
 };
 pub use ipc::{
     DEFAULT_DAEMON_SHUTDOWN_BUDGET, DaemonRunMetadata, LocalDaemonOptions, format_history_json,
-    probe_live_daemon, query_live_daemon_machine_id, send_unix_http, send_unix_http_with_headers,
-    serve_local_daemon, serve_local_daemon_with_data_plane, serve_local_daemon_with_options,
-    serve_local_daemon_with_remote_sync,
+    probe_live_daemon, query_live_daemon_machine_id, resolve_local_machine_name, send_unix_http,
+    send_unix_http_with_headers, serve_local_daemon, serve_local_daemon_with_data_plane,
+    serve_local_daemon_with_options, serve_local_daemon_with_remote_sync,
 };
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, ErrorCode,
@@ -107,11 +108,19 @@ enum CliCommand {
         /// Trigger graceful daemon shutdown when stdin reaches EOF (managed supervisor mode only).
         #[arg(long = "exit-on-stdin-eof")]
         exit_on_stdin_eof: bool,
+        #[arg(long)]
+        auth: Option<String>,
+        #[arg(long = "machine-name")]
+        machine_name: Option<String>,
     },
     McpStdio,
     Login {
         #[arg(long)]
-        server: String,
+        server: Option<String>,
+        #[arg(long)]
+        auth: Option<String>,
+        #[arg(long = "machine-name")]
+        machine_name: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -143,6 +152,10 @@ enum DaemonSubcommand {
     Start {
         #[arg(long = "skip-auth-check")]
         skip_auth_check: bool,
+        #[arg(long)]
+        auth: Option<String>,
+        #[arg(long = "machine-name")]
+        machine_name: Option<String>,
     },
     Run {
         #[arg(long = "exit-on-stdin-eof")]
@@ -225,12 +238,27 @@ enum SessionSubcommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchPlan {
     PrintVersion,
-    StartDaemonBackground,
-    RunDaemonForeground { exit_on_stdin_eof: bool },
+    StartDaemonBackground {
+        skip_auth_check: bool,
+        auth: Option<String>,
+        machine_name: Option<String>,
+    },
+    RunDaemonForeground {
+        exit_on_stdin_eof: bool,
+        auth: Option<String>,
+        machine_name: Option<String>,
+    },
     RunDaemonRunner,
     StopDaemon,
-    Login { server: String, json: bool },
-    Logout { json: bool },
+    Login {
+        server: Option<String>,
+        auth: Option<String>,
+        machine_name: Option<String>,
+        json: bool,
+    },
+    Logout {
+        json: bool,
+    },
     OneShot(OneShotAction),
 }
 
@@ -351,18 +379,47 @@ fn parse_cli_args_with_offer_env(
             OneShotAction::Status
         })),
         Some(CliCommand::Start {
-            exit_on_stdin_eof, ..
-        }) => Ok(DispatchPlan::RunDaemonForeground { exit_on_stdin_eof }),
+            exit_on_stdin_eof,
+            auth,
+            machine_name,
+            ..
+        }) => Ok(DispatchPlan::RunDaemonForeground {
+            exit_on_stdin_eof,
+            auth,
+            machine_name,
+        }),
         Some(CliCommand::Version) => Ok(DispatchPlan::PrintVersion),
         Some(CliCommand::McpStdio) => Ok(DispatchPlan::OneShot(OneShotAction::McpStdio)),
-        Some(CliCommand::Login { server, json }) => Ok(DispatchPlan::Login { server, json }),
+        Some(CliCommand::Login {
+            server,
+            auth,
+            machine_name,
+            json,
+        }) => Ok(DispatchPlan::Login {
+            server,
+            auth,
+            machine_name,
+            json,
+        }),
         Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
         Some(CliCommand::Daemon { action }) => match action {
-            Some(DaemonSubcommand::Start { .. }) => Ok(DispatchPlan::StartDaemonBackground),
+            Some(DaemonSubcommand::Start {
+                skip_auth_check,
+                auth,
+                machine_name,
+            }) => Ok(DispatchPlan::StartDaemonBackground {
+                skip_auth_check,
+                auth,
+                machine_name,
+            }),
             Some(
                 DaemonSubcommand::Run { exit_on_stdin_eof }
                 | DaemonSubcommand::StartForeground { exit_on_stdin_eof },
-            ) => Ok(DispatchPlan::RunDaemonForeground { exit_on_stdin_eof }),
+            ) => Ok(DispatchPlan::RunDaemonForeground {
+                exit_on_stdin_eof,
+                auth: None,
+                machine_name: None,
+            }),
             Some(DaemonSubcommand::Runner) => Ok(DispatchPlan::RunDaemonRunner),
             Some(DaemonSubcommand::Stop) => Ok(DispatchPlan::StopDaemon),
             Some(DaemonSubcommand::Status { json }) => Ok(DispatchPlan::OneShot(if json {
@@ -533,6 +590,20 @@ pub fn format_restore_machine_id_error(message: &str, json_mode: bool) -> String
     } else {
         message.to_string()
     }
+}
+
+pub fn notify_live_daemon_cloud_recheck(data_dir: &Path) -> bool {
+    let Some(meta) = probe_live_daemon(data_dir) else {
+        return false;
+    };
+    unix_http_status_checked(send_unix_http(
+        Path::new(&meta.control_socket_path),
+        "POST",
+        "/cloud/recheck",
+        meta.token.as_deref(),
+        Some(&json!({})),
+    ))
+    .is_ok()
 }
 
 pub fn start_daemon_detached(data_dir: &Path, clock: &dyn ClockPort) -> Result<(), String> {
@@ -827,6 +898,7 @@ fn format_live_status_json(meta: &ipc::DaemonRunMetadata) -> PortResult<String> 
             "userId",
             "mountedWorkspaces",
             "issues",
+            "cloud",
         ] {
             if let Some(val) = state_val.get(key) {
                 obj.insert(key.to_string(), val.clone());

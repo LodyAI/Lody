@@ -136,6 +136,8 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
     let streams = StreamsHttpClient::new(&cfg.network).unwrap();
     let clock = Arc::new(VirtualClock::new(1_000));
     let root_cancel = CancellationToken::new();
+    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
     let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
     let roost = Arc::new(
         crate::roost_transport::RoostTransportCoordinator::new(
@@ -204,6 +206,11 @@ async fn wait_for_workspace_link_preserves_preupdate_concurrent_rebuild_and_shut
         known_cloud_workspaces: Mutex::new(BTreeMap::new()),
         active_session_presence: Mutex::new(BTreeMap::new()),
         presence_states: Mutex::new(BTreeMap::new()),
+        registration: super::super::registration::CloudRegistrationTracker::default(),
+        registration_wakeup_tx,
+        _registration_wakeup_rx,
+        catalog_wakeup_tx,
+        _catalog_wakeup_rx,
         link_ready_tx,
         _link_ready_rx,
     });
