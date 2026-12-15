@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import 'monaco-editor/min/vs/editor/editor.main.css';
 import './session-monaco-text-viewer.css';
 

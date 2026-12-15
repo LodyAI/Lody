@@ -23,13 +23,13 @@ import {
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
 import { useLocalSessionContinuation } from './use-local-session-continuation';
+import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
 import { SessionContinuationTweaks } from './session-continuation-tweaks';
 import { AutoDeliveryDialog, SessionAutoDeliveryNote } from './session-auto-delivery';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { DocumentSelection } from '@/lib/document-selection';
 import { createLoroSyncErrorTools } from '@lody/shared/loro-sync-errors';
-import { workspaceSupports } from '@lody/shared/workspace-streams-content';
 import { getAutomationProofIssuer } from '@/lib/cloud-http-port';
 import { useSessionPendingMessages } from '@/components/chat/session-pending-messages';
 import {
@@ -121,6 +121,7 @@ import {
   resolveSessionPresenceLastOutputAtMs,
   resolveSessionPullRequests,
   statusViewTier,
+  type MachineId,
 } from '@lody/shared';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { useOrganization } from '@/hooks/useOrganization';
@@ -141,10 +142,18 @@ import { mergeDropZoneHandlers, useDropZone } from '@/hooks/use-drop-zone';
 import { useSessionMentionDropZone } from '@/hooks/use-session-mention-drag';
 import {
   SessionChatInputArea,
+  checkPendingSendRestoreCapacity,
   finishQueuedMessageEditDraft,
+  restorePendingSendDraftToSessionCaches,
   type SessionChatInputAreaHandle,
   type SessionTurnAgentRoleSelection,
 } from './session-chat-input-area';
+import {
+  extractPendingSendComposerDraft,
+  revokeRestoredDraftPreviews,
+} from '@/lib/pending-send-draft-restore';
+import type { PendingSessionSend } from '@/lib/session-pending-sends';
+import { getComposerInlineAttachmentsPolicy } from '../../plugins/composer-contributions';
 import { queueTask } from './message-queue/queue-task';
 import { useSessionMcpSelection } from '@/hooks/use-session-mcp-selection';
 import {
@@ -153,7 +162,7 @@ import {
   type ScheduledQueueItem,
   useHasPendingQueueRecords,
 } from './message-queue';
-import type { HistorySendDelivery } from '@/lib/session-send-delivery';
+import { prepareUserTurnWrite, type HistorySendDelivery } from '@/lib/session-send-delivery';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
@@ -206,6 +215,8 @@ import {
   formatPullRequestUrl,
   parsePullRequestUrl,
   DEFAULT_GITLAB_BASE_URL,
+  SESSION_FILE_MAX_COUNT,
+  SESSION_IMAGE_MAX_COUNT,
   normalizeSessionInputBlocks,
   normalizeSessionTurnInputConfig,
   resolveSessionAcpRuntimeConfig,
@@ -253,8 +264,10 @@ import {
   docMetaCacheReadyAtom,
   openedSessionsAtomFamily,
   sessionMetaAtomFamily,
+  setDocMetaByRoomIdAtom,
 } from '@/atoms/doc-meta';
 import { useMachineOnlineStatus, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useObserveWakeTurn } from '@/hooks/use-cloud-wake-milestones';
 import { useWorkspaceCloudMachines } from '@/hooks/use-workspace-cloud-machines';
 import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
 import {
@@ -266,6 +279,7 @@ import {
   canMachineRunScheduledMessages,
   canUserRunScheduleOnMachine,
   isHostedCloudMachineTarget,
+  mapCloudMachineOperationError,
 } from '@/lib/cloud-machines';
 import { useDelayedFlag } from '@/hooks/use-delayed-flag';
 import { resolveSessionStatusStripState } from './session-status-strip';
@@ -292,6 +306,12 @@ import SessionChatStream, {
   type UserMessageEditSubmission,
 } from '../ai-gui';
 import { GenuiCapabilitiesContext } from '../ai-gui/genui/genui-capabilities-context';
+import {
+  appendGenuiDiagnosticsNote,
+  createGenuiDiagnosticsQueue,
+  createStoredGenuiFingerprintStore,
+} from '../ai-gui/genui/genui-diagnostics';
+import { GenuiDiagnosticsContext } from '../ai-gui/genui/genui-diagnostics-context';
 import { MessageSendStatusContext } from '../ai-gui/message-send-status-context';
 import { format, formatDistanceToNow } from 'date-fns';
 import type { Locale } from 'date-fns';
@@ -496,7 +516,11 @@ import {
   SessionConversationPage,
   SessionConversationPageHeader,
 } from './session-conversation-page';
-import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
+import {
+  lastKnownLocalMachineIdAtom,
+  localHomeDirAtom,
+  localMachineIdAtom,
+} from '@/atoms/local-probe';
 import { sessionLivePresenceAtomFamily } from '@/atoms/presence';
 import {
   resolveUnstartedTrailingDispatchAtMs,
@@ -1037,7 +1061,7 @@ import { isNativeAppShell } from '@/lib/native-platform';
 import { shouldShowCodexProposedPlanDecision } from '@/lib/codex-plan-decision';
 import { buildExecutionTurnConfigOverrides } from '@/lib/execution-turn-config';
 import { canShowSubscriptionRateLimits } from '@/lib/session-usage';
-import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 
 type ActionId = 'copy-path';
 
@@ -1631,6 +1655,7 @@ export function SessionHeaderMenu({
   pullRequest?: SessionInfoPullRequest;
   t: SessionSharingTranslator;
 }) {
+  const { copyTextToClipboard } = useWindowClipboard();
   const rpcReason = useMachineRpcFeatureReason(session.machineId);
   const onFork = rpcReason ? undefined : requestedFork;
   const exportReason = useWorkspaceFeatureReason('export');
@@ -1803,7 +1828,7 @@ export function SessionHeaderMenu({
         .then(() => toast.success(successMessage))
         .catch(() => toast.error(t('sessions.copyFailed', 'Unable to copy')));
     },
-    [t]
+    [copyTextToClipboard, t]
   );
 
   return (
@@ -2657,7 +2682,11 @@ export interface SessionChatInterfaceProps {
   /** Called when the context strip's diffstat is clicked. */
   onOpenAllChanges?: () => void;
   /** Native ACP fork action for the latest completed assistant turn. */
-  onForkLastAssistant?: (turnId: string, destination?: SessionForkDestination) => void;
+  onForkLastAssistant?: (
+    turnId: string,
+    destination?: SessionForkDestination,
+    draft?: string
+  ) => void;
   forkWorktreeAvailability?: SessionForkWorktreeAvailability;
   onForkWorktreeMenuOpen?: () => void;
   forkingAssistantMessageId?: string | null;
@@ -2817,6 +2846,7 @@ export const SessionChatInterface = memo(
     },
     ref
   ) {
+    const { copyTextToClipboard } = useWindowClipboard();
     /* Mount/unmount into the crash-report render trace. The 0.89.x #185 crash
        ends in this component's mount layout effects — a LAYOUT effect (passive
        ones may never flush inside the crashing cascade) is what proves whether
@@ -2905,33 +2935,22 @@ export const SessionChatInterface = memo(
       session.id
     );
     const localMachineId = useAtomValue(localMachineIdAtom);
+    const lastKnownLocalMachineId = useAtomValue(lastKnownLocalMachineIdAtom);
     const localHomeDir = useAtomValue(localHomeDirAtom);
     const liveSessionPresence = useAtomValue(sessionLivePresenceAtomFamily(session.id));
     const liveSessionStatus = liveSessionPresence?.status ?? null;
     const isLocalSession = !!localMachineId && session.machineId === localMachineId;
-    const automationContent = {
-      mode: runtime?.contentMode === 'e2ee' ? 'protected' : 'plaintext',
-    } as const;
-    const automationSupported = !!runtime && workspaceSupports(automationContent, 'automations');
     const continuation = useLocalSessionContinuation(
-      automationSupported &&
-        workspaceId &&
-        session.machineId &&
-        (isLocalSession ||
-          // Remote control rides workspace Machine RPC; encrypted workspaces withhold it.
-          (!!localMachineId &&
-            !!getAutomationProofIssuer() &&
-            workspaceSupports(automationContent, 'rpc') &&
-            !!currentUser?.id))
-        ? {
-            workspaceId,
-            machineId: session.machineId,
-            sessionId: session.id,
-            ...(!isLocalSession && runtime && currentUser?.id
-              ? { remote: { runtime, requesterUserId: currentUser.id } }
-              : {}),
-          }
-        : null,
+      sessionContinuationTarget({
+        runtime,
+        workspaceId,
+        machineId: session.machineId,
+        sessionId: session.id,
+        localMachineId,
+        lastKnownLocalMachineId,
+        requesterUserId: currentUser?.id,
+        hasAutomationProofIssuer: !!getAutomationProofIssuer(),
+      }),
       isVisible
     );
     const continuationNow = useStableNow(10_000).getTime();
@@ -2962,6 +2981,17 @@ export const SessionChatInterface = memo(
       pendingRemoteHtmlFile?.sessionId === session.id ? pendingRemoteHtmlFile.fileName : null;
     // Set by the confirm action so the dialog's close does not also count as a deny.
     const remotePortAllowedRef = useRef(false);
+    // Settled `genui` render failures for this session, deduplicated and bounded.
+    // They ride the next turn's execution prompt; authored input blocks stay as typed.
+    const genuiDiagnostics = useMemo(
+      () =>
+        createGenuiDiagnosticsQueue({
+          fingerprintStore: createStoredGenuiFingerprintStore(
+            `lody:genui-diagnostics:v1:${session.id}`
+          ),
+        }),
+      [session.id]
+    );
     const optimisticFork = useOptimisticForkRecord(session.id);
     const isOptimisticForkRequesting = optimisticFork?.status.kind === 'requesting';
     const {
@@ -3266,6 +3296,22 @@ export const SessionChatInterface = memo(
     const isSessionCloudMachineSleeping =
       sessionCloudDisplay?.displayState === 'asleep' ||
       sessionCloudDisplay?.displayState === 'stopping';
+    const handleWakeSessionCloudMachine = useCallback(
+      async (machineId: MachineId) => {
+        try {
+          await ensureCloudMachineAwake(machineId, { reason: 'manual', force: true });
+        } catch (error) {
+          toast.error(
+            mapCloudMachineOperationError(
+              error,
+              t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
+              t
+            )
+          );
+        }
+      },
+      [ensureCloudMachineAwake, t]
+    );
 
     const browserOnline = useAtomValue(browserOnlineAtom);
     const externalHistorySyncLabel = isExternalHistoryRefreshing
@@ -3395,8 +3441,7 @@ export const SessionChatInterface = memo(
     const canOpenTargetInApp = useCallback(
       (target: PrLinkTarget) =>
         Boolean(
-          onOpenPrTab &&
-            canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+          onOpenPrTab && canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
         ),
       [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
     );
@@ -3838,6 +3883,7 @@ export const SessionChatInterface = memo(
     );
 
     const mcpSelection = useSessionMcpSelection(sessionConversationConfig.mcpServerIds, {
+      agent: composerTarget,
       existingSession: true,
       disabled: isArchivedSession,
       scopeKey: session.id,
@@ -4024,6 +4070,7 @@ export const SessionChatInterface = memo(
 
     /** The hydrated tail; every reader below that scans backwards for the latest turn uses it. */
     const sessionHistory = sessionTailHistory;
+    useObserveWakeTurn(session.id, sessionHistory);
     usePluginTurnEvents(
       workspaceId,
       session,
@@ -4610,6 +4657,10 @@ export const SessionChatInterface = memo(
           agentType: session.agentType,
         };
         const replacementUserTurnId = uuidv4();
+        void ensureCloudMachineAwake(session.machineId, {
+          reason: 'send',
+          telemetryTurn: { sessionId: session.id, userTurnId: replacementUserTurnId },
+        });
         try {
           const response = await runtime.requestSessionEditAndResend(
             session.machineId,
@@ -4645,6 +4696,7 @@ export const SessionChatInterface = memo(
         captureSessionEvent,
         currentUser?.id,
         editableLastUserMessageId,
+        ensureCloudMachineAwake,
         guardNewBillableTurn,
         runtime,
         session.agentType,
@@ -5047,6 +5099,7 @@ export const SessionChatInterface = memo(
         }
       },
       [
+        copyTextToClipboard,
         captureSessionEvent,
         conversationCopyParticipants,
         conversationCopySource,
@@ -5318,6 +5371,64 @@ export const SessionChatInterface = memo(
       userId: pendingSenderUserId,
       workspaceId,
     });
+    const setDocMetaByRoomId = useSetAtom(setDocMetaByRoomIdAtom);
+    const handleEditPendingSend = useCallback(
+      async (send: PendingSessionSend): Promise<boolean> => {
+        if (session.isArchived || !runtime?.pendingSends) return false;
+        if (queuedMessageEdit.edit) {
+          toast.info(
+            t(
+              'sessions.editPendingSendBlockedByQueueEdit',
+              'Finish or cancel your current queued message edit first.'
+            )
+          );
+          return false;
+        }
+        const restored = extractPendingSendComposerDraft(send, {
+          restoreInlineAttachments: Boolean(getComposerInlineAttachmentsPolicy(workspaceId)),
+        });
+        const capacity = checkPendingSendRestoreCapacity(session.id, restored);
+        if (!capacity.ok) {
+          revokeRestoredDraftPreviews(restored);
+          toast.error(
+            capacity.reason === 'images'
+              ? t('sessions.imageCountLimit', 'At most {{count}} images are allowed', {
+                  count: SESSION_IMAGE_MAX_COUNT,
+                })
+              : t('sessions.fileCountLimit', 'At most {{count}} files are allowed', {
+                  count: SESSION_FILE_MAX_COUNT,
+                })
+          );
+          return false;
+        }
+        try {
+          if (send.creation) {
+            await prepareUserTurnWrite(runtime, send);
+            setDocMetaByRoomId(getSessionRoomId(send.sessionId), send.creation);
+          }
+          await runtime.pendingSends.cancel(send.id);
+        } catch (error) {
+          revokeRestoredDraftPreviews(restored);
+          throw error;
+        }
+        const applied = inputAreaRef.current
+          ? inputAreaRef.current.restorePendingSendDraft(restored)
+          : false;
+        if (!applied) {
+          restorePendingSendDraftToSessionCaches(session.id, restored);
+        }
+        return true;
+      },
+      [
+        queuedMessageEdit.edit,
+        runtime,
+        session.id,
+        session.isArchived,
+        setDocMetaByRoomId,
+        t,
+        workspaceId,
+      ]
+    );
     const pendingMessages = useSessionPendingMessages({
       sessionId: session.id,
       history: conversationView,
@@ -5325,6 +5436,7 @@ export const SessionChatInterface = memo(
       showSenderIdentity: isMultiMember,
       conversationFontSize,
       onNavigateSession,
+      onEditPendingSend: session.isArchived ? undefined : handleEditPendingSend,
     });
     // Presence owns liveness; the same pending queue as the composer supplies
     // the kind of human input. Core metadata works for every ACP provider.
@@ -5463,6 +5575,7 @@ export const SessionChatInterface = memo(
           options?.modelIdOverride !== undefined ? options.modelIdOverride : selectedModelId;
         const turnConfigOptionValues = options?.configOptionValuesOverride ?? configOptionValues;
         const prompt = extractPromptPreviewFromInputBlocks(inputBlocks);
+        const executionPrompt = appendGenuiDiagnosticsNote(prompt, genuiDiagnostics.formatNote());
         const issuePRMentions = prompt
           ? extractIssuePRMentionsFromText(prompt, knownIssuePrItems, repoFullName)
           : undefined;
@@ -5470,6 +5583,7 @@ export const SessionChatInterface = memo(
         const mcpIds = [...(options?.mcpServerIds ?? mcpSelection.selectedIds)];
         const inputConfig = buildSessionTurnInputConfig({
           inputBlocks,
+          prompt: executionPrompt,
           ...(turnPlan.fields.agentConfigId
             ? { agentConfigId: turnPlan.fields.agentConfigId }
             : {}),
@@ -5492,13 +5606,13 @@ export const SessionChatInterface = memo(
         });
         const runConfigOnAccepted =
           turnPlan.kind === 'composer-turn' ? captureRunConfigForSend(inputConfig) : undefined;
-        const onAccepted =
-          turnPlan.kind === 'composer-turn'
-            ? () => {
-                runConfigOnAccepted?.();
-                turnPlan.onAccepted();
-              }
-            : undefined;
+        const onAccepted = () => {
+          if (turnPlan.kind === 'composer-turn') {
+            runConfigOnAccepted?.();
+            turnPlan.onAccepted();
+          }
+          genuiDiagnostics.clear();
+        };
         const queuedInputConfig: MessageQueueItemInput['acpSessionConfig'] = {
           prompt: inputConfig.prompt,
           inputBlocks,
@@ -5523,6 +5637,7 @@ export const SessionChatInterface = memo(
         agentSwitch.prepareTurnSend,
         captureRunConfigForSend,
         configOptionValues,
+        genuiDiagnostics,
         knownIssuePrItems,
         mcpSelection.selectedIds,
         repoFullName,
@@ -5537,6 +5652,7 @@ export const SessionChatInterface = memo(
         inputBlocks: SessionInputBlock[],
         options: {
           delivery: HistorySendDelivery;
+          userTurnId?: string;
           attachments?: SessionAttachmentDraft[];
           modeIdOverride?: string | null;
           modelIdOverride?: string | null;
@@ -5571,11 +5687,14 @@ export const SessionChatInterface = memo(
           if (!guardNewBillableTurn()) {
             return false;
           }
-          const { entry: historyEntry, accepted } = await addSessionHistory(pendingHistoryEntry, {
-            delivery,
-            attachments: options.attachments,
-            onAccepted,
-          });
+          const { entry: historyEntry, accepted } = await addSessionHistory(
+            { ...pendingHistoryEntry, id: options.userTurnId },
+            {
+              delivery,
+              attachments: options.attachments,
+              onAccepted,
+            }
+          );
           const userTurnId = historyEntry.id;
           touchSessionActivity(session.id).catch((err: unknown) => {
             console.warn('Failed to update session lastMessageAt/lastReadAt', err);
@@ -5796,8 +5915,16 @@ export const SessionChatInterface = memo(
           model_id: turnModelId ?? null,
           config_option_count: Object.keys(turnConfigOptionValues).length,
         });
-        void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+        const userTurnId =
+          submitRoute.type === 'direct_dispatch' || submitRoute.type === 'interrupt_and_queue'
+            ? uuidv4()
+            : undefined;
+        void ensureCloudMachineAwake(session.machineId, {
+          reason: 'send',
+          telemetryTurn: userTurnId ? { sessionId: session.id, userTurnId } : undefined,
+        });
         const sharedTurnOptions = {
+          userTurnId,
           modeIdOverride: turnModeId,
           modelIdOverride: turnModelId,
           configOptionValuesOverride: turnConfigOptionValues,
@@ -6625,12 +6752,7 @@ export const SessionChatInterface = memo(
           }
         } catch (error) {
           if (!latestPrIsGitLab && isGitHubOperationTokenConnectionLostError(error)) return;
-          notifyPrMergeError(
-            latestPrIsGitLab ? 'gitlab' : 'github',
-            targetPrNumber,
-            error,
-            t
-          );
+          notifyPrMergeError(latestPrIsGitLab ? 'gitlab' : 'github', targetPrNumber, error, t);
         }
       },
       [
@@ -7680,7 +7802,13 @@ export const SessionChatInterface = memo(
           void touchSessionActivity(session.id).catch((error: unknown) => {
             console.warn('Failed to update session activity for queued send', error);
           });
-          void ensureCloudMachineAwake(session.machineId, { reason: 'send' });
+          void ensureCloudMachineAwake(session.machineId, {
+            reason: 'send',
+            telemetryTurn:
+              delivery.kind === 'dispatch'
+                ? { sessionId: session.id, userTurnId: entry.id }
+                : undefined,
+          });
           if (delivery.kind === 'guide') {
             await guideHistoryEntry(entry.id, delivery.expectedTurnId);
           } else {
@@ -8125,7 +8253,7 @@ export const SessionChatInterface = memo(
         });
         toast.error(t('sessions.pathCopyFailed', 'Failed to copy path'));
       }
-    }, [captureSessionEvent, openInIdePathSource, resolveOpenInIdePath, t]);
+    }, [copyTextToClipboard, captureSessionEvent, openInIdePathSource, resolveOpenInIdePath, t]);
 
     const handleOpenPathLauncherSettings = useCallback(() => {
       captureSessionEvent('session/open_in_ide_manage_clicked');
@@ -8148,7 +8276,7 @@ export const SessionChatInterface = memo(
           toast.error(t('sessions.shareFailed', 'Unable to share link'));
         }
       },
-      [captureSessionEvent, t, session.id, workspaceId, workspaceSlug]
+      [copyTextToClipboard, captureSessionEvent, t, session.id, workspaceId, workspaceSlug]
     );
 
     const headerGitHubActions = headerActionsSlot !== undefined ? headerActionsSlot : prBadge;
@@ -8490,10 +8618,7 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider
-        onOpenPrTab={markdownPrLinkHandler}
-        canOpenPrTab={canOpenTargetInApp}
-      >
+      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {plaintextCopyConfirmation}
           {autoDeliveryDialogOpen ? (
@@ -8650,137 +8775,142 @@ export const SessionChatInterface = memo(
                               workspaceId={workspaceId}
                               isVisible={isVisible}
                             >
-                              <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
-                                <SessionChatStream
-                                  key={session.id}
-                                  ref={chatStreamRef}
-                                  sessionId={session?.id}
-                                  workspaceId={workspaceId}
-                                  showSenderIdentity={isMultiMember}
-                                  view={conversationView}
-                                  isVisible={isVisible}
-                                  unreadEntry={unreadEntry}
-                                  sessionCreatedAt={session?.createdAt}
-                                  dividerLabel={sessionDividerLabel}
-                                  {...stylex.props(styles.stream)}
-                                  leadingContent={openedByConversationStart}
-                                  emptyState={chatStreamEmptyState}
-                                  trailingContent={
-                                    unsentFirstMessage ? undefined : (
-                                      <>
-                                        {pendingMessages.trailingContent}
-                                        {autoDeliveryStatus || continuation.views.length > 0 ? (
-                                          // The stream's trailing row is full-bleed, so the
-                                          // automation notes mount one shared conversation column.
-                                          <ConversationColumn
-                                            {...stylex.props(styles.continuationNotesColumn)}
-                                          >
-                                            {autoDeliveryStatus ? (
-                                              <SessionAutoDeliveryNote
-                                                status={autoDeliveryStatus}
-                                                now={continuationNow}
-                                                compact={isMobile}
-                                                busy={continuation.busy}
-                                                options={continuation.autoDeliverOptions}
-                                                onOptionsChange={
-                                                  continuation.supported
-                                                    ? (next) =>
-                                                        void continuation.setAutoDeliver(next)
-                                                    : undefined
-                                                }
-                                                onTurnOff={
-                                                  continuation.supported
-                                                    ? () => void continuation.setAutoDeliver(false)
-                                                    : undefined
-                                                }
-                                                onDismiss={
-                                                  continuation.supported
-                                                    ? () => void continuation.setAutoDeliver(false)
-                                                    : undefined
-                                                }
-                                                onResume={() => {
-                                                  void setTreeCollaborationStopped(
-                                                    session.id,
-                                                    false
-                                                  )
-                                                    .then(continuation.refresh)
-                                                    .catch(() =>
-                                                      toast.error(
-                                                        t('sessions.relations.controlFailed')
-                                                      )
-                                                    );
-                                                }}
-                                              />
-                                            ) : null}
-                                            {continuation.views.map((view) => (
-                                              <SessionContinuationNote
-                                                key={view.id}
-                                                view={
-                                                  continuation.error
-                                                    ? { ...view, block: 'unavailable' }
-                                                    : view
-                                                }
-                                                now={continuationNow}
-                                                compact={isMobile}
-                                                statusUnavailable={continuation.error}
-                                                onCancel={continuation.cancel}
-                                                onResume={() => {
-                                                  void setTreeCollaborationStopped(
-                                                    session.id,
-                                                    false
-                                                  )
-                                                    .then(continuation.refresh)
-                                                    .catch(() =>
-                                                      toast.error(
-                                                        t('sessions.relations.controlFailed')
-                                                      )
-                                                    );
-                                                }}
-                                              />
-                                            ))}
-                                          </ConversationColumn>
-                                        ) : null}
-                                      </>
-                                    )
-                                  }
-                                  localUserMessages={pendingMessages.localUserMessages}
-                                  agentActivityLabel={agentActivityLabel}
-                                  agentActivityTone={agentActivityTone}
-                                  agentActivityShimmer={agentActivityShimmer}
-                                  liveTurnActivity={liveTurnActivity}
-                                  historyLive={historyLive}
-                                  presenceLastOutputAt={presenceLastOutputAt}
-                                  onFileDiffClick={onFileDiffClick}
-                                  onFilePathClick={
-                                    onFilePathClick ? handleFilePathClick : undefined
-                                  }
-                                  onOpenHtmlFile={handleOpenHtmlAttachment}
-                                  onOpenFileAttachment={onOpenFileAttachment}
-                                  onAnnotateImage={
-                                    isArchivedSession ? undefined : handleAnnotateImage
-                                  }
-                                  messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
-                                  assistantActions={assistantQuickActions}
-                                  assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
-                                  onCopyContext={(messageId) => {
-                                    void handleCopyConversationHistory(messageId);
-                                  }}
-                                  onForkLastAssistant={onForkLastAssistant}
-                                  forkWorktreeAvailability={forkWorktreeAvailability}
-                                  onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
-                                  onEditLastUser={
-                                    editableLastUserMessageId ? handleEditLastUser : undefined
-                                  }
-                                  editMentionContext={editMentionContext}
-                                  onResendUndelivered={handleResendUndelivered}
-                                  capacityRetry={capacityRetry ?? undefined}
-                                  forkingAssistantMessageId={forkingAssistantMessageId}
-                                  onNavigateSession={onNavigateSession}
-                                  conversationFontSize={conversationFontSize}
-                                  suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
-                                  outlineOverlayRoot={outlineOverlayRoot}
-                                />
-                              </GenuiCapabilitiesContext.Provider>
+                              <GenuiDiagnosticsContext.Provider value={genuiDiagnostics.record}>
+                                <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
+                                  <SessionChatStream
+                                    key={session.id}
+                                    ref={chatStreamRef}
+                                    sessionId={session?.id}
+                                    workspaceId={workspaceId}
+                                    showSenderIdentity={isMultiMember}
+                                    view={conversationView}
+                                    isVisible={isVisible}
+                                    unreadEntry={unreadEntry}
+                                    sessionCreatedAt={session?.createdAt}
+                                    dividerLabel={sessionDividerLabel}
+                                    {...stylex.props(styles.stream)}
+                                    leadingContent={openedByConversationStart}
+                                    emptyState={chatStreamEmptyState}
+                                    trailingContent={
+                                      unsentFirstMessage ? undefined : (
+                                        <>
+                                          {pendingMessages.trailingContent}
+                                          {autoDeliveryStatus || continuation.views.length > 0 ? (
+                                            // The stream's trailing row is full-bleed, so the
+                                            // automation notes mount one shared conversation column.
+                                            <ConversationColumn
+                                              {...stylex.props(styles.continuationNotesColumn)}
+                                            >
+                                              {autoDeliveryStatus ? (
+                                                <SessionAutoDeliveryNote
+                                                  status={autoDeliveryStatus}
+                                                  now={continuationNow}
+                                                  compact={isMobile}
+                                                  busy={continuation.busy}
+                                                  options={continuation.autoDeliverOptions}
+                                                  onOptionsChange={
+                                                    continuation.supported
+                                                      ? (next) =>
+                                                          void continuation.setAutoDeliver(next)
+                                                      : undefined
+                                                  }
+                                                  onTurnOff={
+                                                    continuation.supported
+                                                      ? () =>
+                                                          void continuation.setAutoDeliver(false)
+                                                      : undefined
+                                                  }
+                                                  onDismiss={
+                                                    continuation.supported
+                                                      ? () =>
+                                                          void continuation.setAutoDeliver(false)
+                                                      : undefined
+                                                  }
+                                                  onResume={() => {
+                                                    void setTreeCollaborationStopped(
+                                                      session.id,
+                                                      false
+                                                    )
+                                                      .then(continuation.refresh)
+                                                      .catch(() =>
+                                                        toast.error(
+                                                          t('sessions.relations.controlFailed')
+                                                        )
+                                                      );
+                                                  }}
+                                                />
+                                              ) : null}
+                                              {continuation.views.map((view) => (
+                                                <SessionContinuationNote
+                                                  key={view.id}
+                                                  view={
+                                                    continuation.error
+                                                      ? { ...view, block: 'unavailable' }
+                                                      : view
+                                                  }
+                                                  now={continuationNow}
+                                                  compact={isMobile}
+                                                  statusUnavailable={continuation.error}
+                                                  onCancel={continuation.cancel}
+                                                  onResume={() => {
+                                                    void setTreeCollaborationStopped(
+                                                      session.id,
+                                                      false
+                                                    )
+                                                      .then(continuation.refresh)
+                                                      .catch(() =>
+                                                        toast.error(
+                                                          t('sessions.relations.controlFailed')
+                                                        )
+                                                      );
+                                                  }}
+                                                />
+                                              ))}
+                                            </ConversationColumn>
+                                          ) : null}
+                                        </>
+                                      )
+                                    }
+                                    localUserMessages={pendingMessages.localUserMessages}
+                                    agentActivityLabel={agentActivityLabel}
+                                    agentActivityTone={agentActivityTone}
+                                    agentActivityShimmer={agentActivityShimmer}
+                                    liveTurnActivity={liveTurnActivity}
+                                    historyLive={historyLive}
+                                    presenceLastOutputAt={presenceLastOutputAt}
+                                    onFileDiffClick={onFileDiffClick}
+                                    onFilePathClick={
+                                      onFilePathClick ? handleFilePathClick : undefined
+                                    }
+                                    onOpenHtmlFile={handleOpenHtmlAttachment}
+                                    onOpenFileAttachment={onOpenFileAttachment}
+                                    onAnnotateImage={
+                                      isArchivedSession ? undefined : handleAnnotateImage
+                                    }
+                                    messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
+                                    assistantActions={assistantQuickActions}
+                                    assistantActionsMessageId={latestCompletedProposedPlan?.entryId}
+                                    onCopyContext={(messageId) => {
+                                      void handleCopyConversationHistory(messageId);
+                                    }}
+                                    onForkLastAssistant={onForkLastAssistant}
+                                    forkDraftUserId={currentUser?.id}
+                                    forkWorktreeAvailability={forkWorktreeAvailability}
+                                    onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
+                                    onEditLastUser={
+                                      editableLastUserMessageId ? handleEditLastUser : undefined
+                                    }
+                                    editMentionContext={editMentionContext}
+                                    onResendUndelivered={handleResendUndelivered}
+                                    capacityRetry={capacityRetry ?? undefined}
+                                    forkingAssistantMessageId={forkingAssistantMessageId}
+                                    onNavigateSession={onNavigateSession}
+                                    conversationFontSize={conversationFontSize}
+                                    suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
+                                    outlineOverlayRoot={outlineOverlayRoot}
+                                  />
+                                </GenuiCapabilitiesContext.Provider>
+                              </GenuiDiagnosticsContext.Provider>
                             </SessionAgentFileLinkMenuProvider>
                           </MessageSelectionContext.Provider>
                         </MessageSendStatusContext.Provider>
@@ -8884,6 +9014,9 @@ export const SessionChatInterface = memo(
                             : null
                         }
                         compactMachineInfo={isMobile}
+                        onWakeCloudMachine={
+                          sessionCloudMachine ? handleWakeSessionCloudMachine : undefined
+                        }
                         goal={latestGoal}
                         goalCommands={goalCommands}
                         goalPendingCommand={
@@ -9022,6 +9155,12 @@ export const SessionChatInterface = memo(
                               editingCid={queuedMessageEdit.edit?.cid ?? null}
                               onFocusEdit={focusQueuedEditComposer}
                               onPendingEditDiscarded={queuedMessageEdit.discardPendingSave}
+                              onEditPendingEdit={
+                                session.isArchived ? undefined : queuedMessageEdit.resumeFailedSave
+                              }
+                              onEditPendingSend={
+                                session.isArchived ? undefined : handleEditPendingSend
+                              }
                               renderSenderAvatar={renderQueueSenderAvatar}
                               describeRunConfig={describeQueuedRunConfig}
                               onSteer={handleSteerQueuedMessage}

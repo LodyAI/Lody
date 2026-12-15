@@ -18,7 +18,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { Spinner } from '@/ui/spinner';
 import type { LocalProjectBrowseDirectoryEntry } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';

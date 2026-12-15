@@ -11,6 +11,7 @@
 import type * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import type { AcpSessionNotification } from '@lody/shared';
 import type {
+  CanonicalDiff,
   DomainAuthMethod,
   DomainConfigOption,
   DomainContentBlock,
@@ -27,6 +28,9 @@ import type {
 } from 'acp-extension-core';
 import { isPlainRecord, mapWireAuthMethod } from '../shared/wire-codecs';
 import { asKnownV2, mapV2ToolContentBlock } from './v2-event-mapper';
+
+/** Internal transitional `_meta` carrier for unprojected ACP v2 canonical diffs. */
+export const V2_LEGACY_DIFFS_META_KEY = 'ai.lody/v2_diffs';
 
 /** Convert V2 `AuthMethod[]` into legacy V1 `AuthMethod[]` records (shared by `AgentClient` & auth manager). */
 export const toLegacyAuthMethods = (
@@ -69,8 +73,9 @@ export const toLegacyRequestPermission = (
       ? domainToolContentToLegacy(
           tc.content
             .map(mapV2ToolContentBlock)
-            .filter((block): block is DomainToolCallContentBlock => block !== null)
-        )
+            .filter((block): block is DomainToolCallContentBlock => block !== null),
+          exactFileDiffTextFromToolResult(tc.rawOutput)
+        ).content
       : undefined;
     const mappedLocations = Array.isArray(tc.locations)
       ? tc.locations.map((loc) => ({
@@ -105,6 +110,22 @@ export const toLegacyRequestPermission = (
     };
   }
 
+  const rawParamsMeta = isPlainRecord(params._meta) ? params._meta : undefined;
+  const description = typeof params.description === 'string' ? params.description.trim() : '';
+  const existingPermissionMeta = isPlainRecord(rawParamsMeta?.permission)
+    ? rawParamsMeta.permission
+    : undefined;
+  const mergedParamsMeta =
+    description.length > 0 && typeof existingPermissionMeta?.description !== 'string'
+      ? {
+          ...rawParamsMeta,
+          permission: {
+            ...existingPermissionMeta,
+            description,
+          },
+        }
+      : rawParamsMeta;
+
   return {
     sessionId: params.sessionId,
     toolCall,
@@ -114,7 +135,7 @@ export const toLegacyRequestPermission = (
       kind: opt.kind,
       ...(isPlainRecord(opt._meta) ? { _meta: opt._meta } : {}),
     })),
-    ...(isPlainRecord(params._meta) ? { _meta: params._meta } : {}),
+    ...(mergedParamsMeta ? { _meta: mergedParamsMeta } : {}),
   };
 };
 
@@ -270,55 +291,78 @@ const domainContentBlockToLegacy = (block: DomainContentBlock): Record<string, u
   }
 };
 
+interface ExactFileDiffText {
+  readonly path: string;
+  readonly oldText: string | null;
+  readonly newText: string;
+}
+
+/** V2 diffs carry a patch, not full file text; prefer exact `details.oldText/newText`. */
+const exactFileDiffTextFromToolResult = (rawOutput: unknown): ExactFileDiffText | undefined => {
+  if (!isPlainRecord(rawOutput)) return undefined;
+  const details = isPlainRecord(rawOutput.details) ? rawOutput.details : undefined;
+  if (details === undefined) return undefined;
+  const path =
+    typeof details.absolutePath === 'string' && details.absolutePath.length > 0
+      ? details.absolutePath
+      : typeof details.path === 'string' && details.path.length > 0
+        ? details.path
+        : undefined;
+  const newText = typeof details.newText === 'string' ? details.newText : undefined;
+  const oldText =
+    details.oldText === null
+      ? null
+      : typeof details.oldText === 'string'
+        ? details.oldText
+        : undefined;
+  if (path === undefined || newText === undefined || oldText === undefined) return undefined;
+  return { path, oldText, newText };
+};
+
+const legacyDiffBlock = (diff: ExactFileDiffText): Record<string, unknown> => ({
+  type: 'diff',
+  path: diff.path,
+  oldText: diff.oldText,
+  newText: diff.newText,
+});
+
 const domainToolContentToLegacy = (
-  blocks: readonly DomainToolCallContentBlock[] | undefined
-): Array<Record<string, unknown>> | undefined => {
-  if (blocks === undefined) return undefined;
+  blocks: readonly DomainToolCallContentBlock[] | undefined,
+  exactDiff?: ExactFileDiffText
+): {
+  readonly content: Array<Record<string, unknown>> | undefined;
+  readonly unprojectedDiffs: readonly CanonicalDiff[];
+} => {
+  if (blocks === undefined && exactDiff === undefined) {
+    return { content: undefined, unprojectedDiffs: [] };
+  }
+  if (blocks !== undefined && blocks.length === 0) {
+    return { content: [], unprojectedDiffs: [] };
+  }
   const out: Array<Record<string, unknown>> = [];
-  for (const item of blocks) {
+  const unprojectedDiffs: CanonicalDiff[] = [];
+  let emittedExactDiff = false;
+  for (const item of blocks ?? []) {
     if (item.type === 'content') {
       const inner = domainContentBlockToLegacy(item.content);
       if (inner) out.push({ type: 'content', content: inner });
     } else if (item.type === 'diff') {
-      const diff = item.diff;
-      if (diff.kind === 'git_patch') {
-        const changes = diff.changes ?? [];
-        if (changes.length === 0) {
-          if (diff.patch) {
-            out.push({ type: 'diff', path: 'patch', oldText: '', newText: diff.patch });
-          }
-        } else {
-          for (let idx = 0; idx < changes.length; idx += 1) {
-            const ch = changes[idx]!;
-            const changePath = ch.type === 'rename' ? ch.newPath : ch.path;
-            out.push({
-              type: 'diff',
-              path: changePath,
-              oldText: ch.type === 'create' ? null : '',
-              newText: idx === 0 ? diff.patch : '',
-            });
-          }
-        }
+      if (exactDiff !== undefined && !emittedExactDiff) {
+        out.push(legacyDiffBlock(exactDiff));
+        emittedExactDiff = true;
       } else {
-        for (const ch of diff.changes) {
-          if (ch.type === 'create') {
-            out.push({ type: 'diff', path: ch.path, oldText: null, newText: ch.newText });
-          } else if (ch.type === 'delete') {
-            out.push({ type: 'diff', path: ch.path, oldText: ch.oldText, newText: '' });
-          } else if (ch.type === 'modify') {
-            out.push({ type: 'diff', path: ch.path, oldText: ch.oldText, newText: ch.newText });
-          } else if (ch.type === 'rename') {
-            out.push({ type: 'diff', path: ch.newPath, oldText: '', newText: '' });
-          } else {
-            out.push({ type: 'diff', path: ch.path, oldText: '', newText: '' });
-          }
-        }
+        unprojectedDiffs.push(item.diff);
       }
     } else if (item.type === 'terminal') {
       out.push({ type: 'terminal', terminalId: item.terminalId });
     }
   }
-  return out;
+  if (exactDiff !== undefined && !emittedExactDiff) {
+    out.push(legacyDiffBlock(exactDiff));
+  }
+  const content =
+    out.length === 0 ? (blocks === undefined || unprojectedDiffs.length > 0 ? undefined : []) : out;
+  return { content, unprojectedDiffs };
 };
 
 const domainToolMetaToLegacy = (
@@ -416,7 +460,11 @@ const buildLegacyToolCallUpdatePayload = (
   linkedTerminal: StoredTerminalSnapshot | undefined,
   isChild: boolean
 ): Record<string, unknown> => {
-  const legacyContent = domainToolContentToLegacy(entity.content);
+  const exactDiff = exactFileDiffTextFromToolResult(entity.rawOutput);
+  const { content: legacyContent, unprojectedDiffs } = domainToolContentToLegacy(
+    entity.content,
+    exactDiff
+  );
   const contentWithTerminal =
     !isChild &&
     linkedTerminal &&
@@ -445,7 +493,14 @@ const buildLegacyToolCallUpdatePayload = (
             : {}),
         }
       : entity.rawOutput;
-  const metaObj = domainToolMetaToLegacy(entity.meta);
+  const baseMetaObj = domainToolMetaToLegacy(entity.meta);
+  const metaObj =
+    unprojectedDiffs.length > 0
+      ? {
+          ...(baseMetaObj ?? {}),
+          [V2_LEGACY_DIFFS_META_KEY]: unprojectedDiffs,
+        }
+      : baseMetaObj;
   const toolName =
     typeof entity.meta?.['ai.lody/tool_name'] === 'string'
       ? (entity.meta['ai.lody/tool_name'] as string)

@@ -1,5 +1,5 @@
 import { useGithubWorkspaceQuery, useGithubWorkspaceStatus } from '@/hooks/use-github-workspace';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useWorkspaceClientPlugins } from '../../plugins/client-host-provider';
 import { usePluginSessionSwitch } from '../../plugins/use-session-events';
 import { useMySessionScope } from '@/hooks/use-visible-session-metas';
@@ -632,7 +632,9 @@ const DetachedSidePanelItem = memo(function DetachedSidePanelItem({
       title={headerTitle}
       windowTitle={windowTitle}
       subtitle={headerSubtitle}
-      icon={<SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />}
+      icon={
+        <SidePanelTabIcon tab={{ kind: iconKind, filePath: iconFilePath, pending: iconPending }} />
+      }
       dirty={dirty}
       saving={saving}
       conflict={conflict}
@@ -1473,9 +1475,7 @@ const SessionDetail = ({
   const [activeViewerTabId, setActiveViewerTabId] = useState<string | null>(
     () => getInitialTabState().activeViewerTabId
   );
-  const activeSidebarTabKind = activeSidebarTab
-    ? parseSidePanelKindFromId(activeSidebarTab)
-    : null;
+  const activeSidebarTabKind = activeSidebarTab ? parseSidePanelKindFromId(activeSidebarTab) : null;
   const detachedCloseHandlerRef = useRef<(tabId: string, kind: SidePanelKind) => void>(() => {});
   const detachedPanels = useDetachedPanelWindows({
     resetKey: sessionId,
@@ -2518,8 +2518,7 @@ const SessionDetail = ({
     sessionMachine
   );
   const canOpenPrTabTarget = useCallback(
-    (target: PrLinkTarget) =>
-      canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
+    (target: PrLinkTarget) => canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc }),
     [canUseGitLabMrRpc, hasHostedGitHub]
   );
 
@@ -2678,7 +2677,11 @@ const SessionDetail = ({
             return prev;
           }
           if (nextPrNumber === undefined) {
-            if (prev.pr === undefined && prev.prRepo === undefined && prev.prBaseUrl === undefined) {
+            if (
+              prev.pr === undefined &&
+              prev.prRepo === undefined &&
+              prev.prBaseUrl === undefined
+            ) {
               return prev;
             }
             const next = { ...prev };
@@ -4540,7 +4543,13 @@ const SessionDetail = ({
         change_file_count: filePaths.length,
       });
     }
-  }, [activateSidebarTab, captureSessionDetailEvent, changeFilePaths, isMobile, nextFocusRequestSeq]);
+  }, [
+    activateSidebarTab,
+    captureSessionDetailEvent,
+    changeFilePaths,
+    isMobile,
+    nextFocusRequestSeq,
+  ]);
 
   const handleOpenPrTab = useCallback(
     (args: SelectedPrTab) => {
@@ -4692,7 +4701,13 @@ const SessionDetail = ({
             })
           : resolveDirectMarkdownFileOpenTarget(filePath);
       if (!target) {
-        void writeTextToClipboard(filePath).then((copied) => {
+        const ownerWindow =
+          destination.kind === 'detached'
+            ? detachedPanels.detachedWindows.find(
+                (entry) => entry.tabId === destination.windowTabId
+              )?.popup
+            : undefined;
+        void writeTextToClipboard(filePath, ownerWindow).then((copied) => {
           if (request !== fileLinkRequestSeqsRef.current.get(destinationKey)) return;
           if (copied) toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
           else toast.error(t('sessions.fileViewer.pathCopyFailed', 'Failed to copy file path'));
@@ -5026,11 +5041,17 @@ const SessionDetail = ({
   });
 
   const handleForkDestination = useCallback(
-    (source: SessionMeta, turnId: string, destination: SessionForkDestination = 'shared') => {
+    (
+      source: SessionMeta,
+      turnId: string,
+      destination: SessionForkDestination = 'shared',
+      draft?: string
+    ) => {
       void forkController.startFork(
         source,
         turnId,
-        destination === 'new-worktree' ? 'worktree' : 'tab'
+        destination === 'new-worktree' ? 'worktree' : 'tab',
+        { draft }
       );
     },
     [forkController.startFork]
@@ -5348,9 +5369,7 @@ const SessionDetail = ({
       const dynamicLabel = dynamicSidePanelLabels[instance.id];
       const baseLabel =
         dynamicLabel ??
-        ((countByKind.get(instance.kind) ?? 0) > 1
-          ? `${option.label} ${nextIndex}`
-          : option.label);
+        ((countByKind.get(instance.kind) ?? 0) > 1 ? `${option.label} ${nextIndex}` : option.label);
       return [
         {
           id: instance.id,
@@ -6628,7 +6647,11 @@ const SessionDetail = ({
     ]
   );
 
-  const { currentUserId: myAccountId, ownedMachineIds } = useMySessionScope();
+  const {
+    currentUserId: myAccountId,
+    ownedMachineIds,
+    openLocalProjectMachineIds,
+  } = useMySessionScope();
   const visibleMachineIds = useMemo(
     () => new Set(sharingMachineAccessById.keys()),
     [sharingMachineAccessById]
@@ -6656,6 +6679,7 @@ const SessionDetail = ({
       localProjectVisibilityLoading,
       currentUserId: myAccountId,
       ownedMachineIds,
+      openLocalProjectMachineIds,
       workspaceId: currentWorkspaceId,
     });
   }, [
@@ -6671,6 +6695,7 @@ const SessionDetail = ({
     visibleLocalProjectKeys,
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     myAccountId,
   ]);
 
@@ -7574,8 +7599,8 @@ const SessionDetail = ({
                     changesDiffStat={changesDiffStat}
                     onForkLastAssistant={
                       canForkSession(tabSession) && !isOptimisticTarget
-                        ? (turnId, destination) =>
-                            handleForkDestination(tabSession, turnId, destination)
+                        ? (turnId, destination, draft) =>
+                            handleForkDestination(tabSession, turnId, destination, draft)
                         : undefined
                     }
                     forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}
@@ -7860,23 +7885,23 @@ const SessionDetail = ({
                       repoFullName={activePrTab.repoFullName}
                       prNumber={activePrTab.prNumber}
                       headCommitSha={activePrTab.headCommitSha}
-                    className={stylex.props(detailStyles.rootFill).className}
-                    leadingSlot={
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        icon
-                        width="calc(var(--spacing) * 11)"
-                        height="calc(var(--spacing) * 11)"
-                        xstyle={detailStyles.touchBackButton}
-                        onClick={handleClosePrTab}
-                        aria-label={t('common.back', 'Back')}
-                      >
-                        <ArrowLeft {...stylex.props(detailStyles.icon16)} />
-                      </Button>
-                    }
-                  />
-                )}
+                      className={stylex.props(detailStyles.rootFill).className}
+                      leadingSlot={
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          icon
+                          width="calc(var(--spacing) * 11)"
+                          height="calc(var(--spacing) * 11)"
+                          xstyle={detailStyles.touchBackButton}
+                          onClick={handleClosePrTab}
+                          aria-label={t('common.back', 'Back')}
+                        >
+                          <ArrowLeft {...stylex.props(detailStyles.icon16)} />
+                        </Button>
+                      }
+                    />
+                  )}
               </VaulDrawerBody>
             </DrawerContent>
           </Drawer>
@@ -8435,8 +8460,8 @@ const SessionDetail = ({
                 changesDiffStat={changesDiffStat}
                 onForkLastAssistant={
                   canForkSession(tabSession) && !forkController.isOptimisticFork(tabSession.id)
-                    ? (turnId, destination) =>
-                        handleForkDestination(tabSession, turnId, destination)
+                    ? (turnId, destination, draft) =>
+                        handleForkDestination(tabSession, turnId, destination, draft)
                     : undefined
                 }
                 forkWorktreeAvailability={getForkWorktreeAvailability(tabSession)}

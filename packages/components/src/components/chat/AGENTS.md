@@ -9,12 +9,12 @@ Index and rationale: [README.md](README.md).
   selection (`ChatComposer mcp` → `AttachmentAddMenuMcp`) and Schedule send.
   MCP uses a desktop hover submenu or a touch panel on the same surface with a
   back row. Toggling keeps it open; an empty catalog hides the entry.
-- Desktop project pickers use DropdownMenu with local/GitHub projects by recency.
-  Pin no-project/add-local/connect-GitHub actions; mount at most 20 rows (most
+- Desktop project pickers use DropdownMenu with local/GitHub/GitLab projects by recency.
+  Pin no-project/add-local/connect-GitHub/add-GitLab actions; mount at most 20 rows (most
   recent if empty, first matches from all options if searching). Scope order:
   machine → project → worktree/branch. Direct local sessions neither render nor
-  pass a branch; local worktrees and GitHub sessions keep theirs. GitHub projects
-  are machine-independent. Machine changes filter local projects/configs and clear
+  pass a branch; local worktrees and GitHub/GitLab sessions keep theirs. GitHub projects
+  are machine-independent. Machine changes filter local projects/configs and GitLab projects and clear
   incompatible local projects without replacement. Keep mobile pickers independent.
 - Single-member workspaces pass no project-sharing state. Otherwise local project
   options and the selected desktop trigger show only effective `Private`; hide Team

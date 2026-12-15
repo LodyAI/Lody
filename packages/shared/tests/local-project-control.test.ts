@@ -46,6 +46,50 @@ describe.each(guards)('local project control %s guards', (_name, guard) => {
     ).toBe(true);
   });
 
+  it.each(['local-project/list-skills', 'local-project/list-global-skills'])(
+    'accepts optional display names and rejects malformed opt-ins and labels for %s',
+    (type) => {
+      const request = {
+        ...scope,
+        type,
+        ...(type === 'local-project/list-skills'
+          ? { localProjectId: 'lp-1', skillDirs: ['.agents/skills'] }
+          : {}),
+      };
+      const response = (displayName: unknown) => ({
+        ok: true,
+        type,
+        result: {
+          groups: [
+            {
+              scope: 'project',
+              dir: '.agents/skills',
+              truncated: false,
+              skills: [
+                {
+                  id: 'review',
+                  name: 'review',
+                  displayName,
+                  relativePath: '.agents/skills/review',
+                  isSymlink: false,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      expect(guard.isLocalProjectControlRequest({ ...request, includeDisplayNames: true })).toBe(
+        true
+      );
+      expect(guard.isLocalProjectControlRequest({ ...request, includeDisplayNames: 'true' })).toBe(
+        false
+      );
+      expect(guard.isLocalProjectControlResponse(response('代码审查'))).toBe(true);
+      expect(guard.isLocalProjectControlResponse(response(undefined))).toBe(true);
+      expect(guard.isLocalProjectControlResponse(response(3))).toBe(false);
+    }
+  );
+
   it('admits skill requests carrying a known fingerprint and unchanged answers', () => {
     expect(
       guard.isLocalProjectControlRequest({

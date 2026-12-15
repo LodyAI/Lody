@@ -15,7 +15,7 @@ import {
 } from '@lody/shared';
 import type { ComposerInlineAttachmentChipDetail } from '@lody/plugin-sdk/client';
 import { buildSessionLink } from '@lody/shared/session-link';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Dialog } from '@/ui/dialog';
 import { Drawer } from '@lody/ui/drawer';

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from 'react';
 import { useAtomValue, useStore } from 'jotai';
-import { useCloudAction, usePlatformCapability } from '@lody/platform/react';
+import { useCloudAction, useCloudMutation, usePlatformCapability } from '@lody/platform/react';
 import type {
   CloudMachineLifecycleState,
   CloudMachinePowerState,
@@ -16,6 +16,11 @@ import {
 import { realOnlineMachineIdsAtom } from '@/atoms/presence';
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { isCloudMachineWakeable } from '@/lib/cloud-machines';
+import {
+  observeCloudWake,
+  registerCloudWakeReporter,
+  type CloudWakeTurn,
+} from './use-cloud-wake-milestones';
 
 export const CLOUD_MACHINE_WAKE_COOLDOWN_MS = 5_000;
 export const CLOUD_MACHINE_WAKE_TIMEOUT_MS = 90_000;
@@ -286,6 +291,7 @@ export function createCloudMachineWakeCoordinator(options?: {
 const sharedWakeCoordinator = createCloudMachineWakeCoordinator();
 
 export type EnsureCloudMachineAwakeOptions = {
+  telemetryTurn?: CloudWakeTurn;
   reason?: CloudMachineWakeReason;
   force?: boolean;
   skipIfRealOnline?: boolean;
@@ -329,11 +335,33 @@ export function useEnsureCloudMachineAwake() {
         powerState: cloudMachine?.powerState,
         reason: options?.reason,
         force: options?.force,
-        requestEnsureAwake: () =>
-          ensureAwakeActionRef.current({
-            workspaceId,
-            lodyMachineId: typedMachineId,
-          }),
+        requestEnsureAwake: async () => {
+          let observation: ReturnType<typeof observeCloudWake>;
+          try {
+            observation = observeCloudWake({
+              store,
+              workspaceId,
+              machineId: typedMachineId,
+              turn: options?.telemetryTurn,
+            });
+          } catch {
+            // Telemetry must never prevent the actual wake request.
+          }
+          try {
+            const result = await ensureAwakeActionRef.current({
+              workspaceId,
+              lodyMachineId: typedMachineId,
+            });
+            try {
+              observation?.received(result?.wakeTelemetryReceipt);
+            } catch {
+              observation?.stop();
+            }
+          } catch (error) {
+            observation?.stop();
+            throw error;
+          }
+        },
         onMarkWaking: (id) => store.set(addWakingCloudMachineIdAtom, id),
         onClearWaking: (id) => store.set(removeWakingCloudMachineIdAtom, id),
       });
@@ -344,6 +372,11 @@ export function useEnsureCloudMachineAwake() {
 
 /** Workspace-level host hook that resets wake cooldowns on sleep transitions and flushes deferred send wakes once ready. */
 export function useFlushPendingCloudMachineSendWakes(): void {
+  const store = useStore();
+  const report = useCloudMutation(cloudOperations.cloudMachines.reportWakeClientMilestone);
+  const reportRef = useRef(report);
+  reportRef.current = report;
+  useEffect(() => registerCloudWakeReporter(store, (entry) => reportRef.current(entry)), [store]);
   const cloudAccountAvailable = usePlatformCapability('cloudAccount');
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
   const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);

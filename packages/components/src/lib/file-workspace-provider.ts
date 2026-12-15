@@ -64,6 +64,7 @@ export type FileWorkspaceOpenResult =
   | {
       readonly status: 'unavailable';
       readonly entry?: FileWorkspaceProviderEntry;
+      readonly paidPreviewLimitBytes?: number;
       readonly reason: CodeCollabContentUnavailableReason;
       readonly message?: string;
     };

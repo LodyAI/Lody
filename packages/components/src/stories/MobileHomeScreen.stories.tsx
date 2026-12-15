@@ -8,6 +8,7 @@ import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 
 import type { FilterPill } from '@/components/mobile/mobile-filter-pill-bar';
 import { StuckConnectionBanner } from '@/components/stuck-connection-banner';
+import { buildDaemonInstallCommands } from '@/lib/daemon-installation';
 import {
   MobileHomeScreen,
   type MobileConversationItem,
@@ -317,10 +318,10 @@ function MobileHomeScreenStory({
             onboarding: {
               title: 'Connect a machine to start',
               description: 'Agents run on a computer you own — this app is mission control.',
-              commandHeading: 'One command — on any machine',
-              command: 'npx lody daemon start',
+              commandHeading: 'One command — macOS / Linux',
+              command: buildDaemonInstallCommands().command,
               commandHint:
-                'Run it on a server, VM, or your own computer (Node.js 22.23.4+ (22.x), 24.22.1+ (24.x), or 26.12.1+ (26.x)). It signs the machine into your account — a machine without a browser prints a link you can open on this phone.',
+                'Run the installer on a macOS/Linux server, VM, or computer. Node.js is included. It prints a sign-in link you can open on this phone.',
               copyCommandLabel: 'Copy command',
               shareCommandLabel: 'Send to computer',
               desktopHeading: 'Or on your computer',

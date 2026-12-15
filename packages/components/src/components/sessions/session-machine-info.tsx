@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Cloud, Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -5,6 +6,7 @@ import type { LodyMachinePresenceResources, MachineId } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Popover } from '@lody/ui/popover';
 import { Separator } from '@lody/ui/separator';
+import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
@@ -18,6 +20,7 @@ import {
   formatCloudMachineShapeLabel,
   type CloudMachineDisplayInfo,
 } from '@/lib/cloud-machines';
+import { runCloudWakeAction } from './session-status-strip';
 
 export type SessionMachineInfo = {
   machineId: MachineId;
@@ -76,6 +79,12 @@ const styles = stylex.create({
     gap: space[3],
     marginTop: space[3],
   },
+  actionsSection: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    marginTop: space[3],
+  },
   resources: {
     rowGap: space[1.5],
   },
@@ -101,14 +110,20 @@ function LiveMachineResourcesSection({ machineId }: { machineId: MachineId }) {
 export function SessionMachineInfo({
   machine,
   compact = false,
+  onWake,
 }: {
   machine: SessionMachineInfo;
   compact?: boolean;
+  onWake?: (machineId: MachineId) => Promise<void> | void;
 }) {
   const { t } = useTranslation();
+  const [wakingPending, setWakingPending] = useState(false);
   const name = machine.name.trim();
   if (!name) return null;
   const offline = !machine.cloud && machine.onlineStatus === 'offline';
+  const canWakeCloud =
+    Boolean(onWake) &&
+    (machine.cloud?.displayState === 'asleep' || machine.cloud?.displayState === 'stopping');
   const canShowResources = machine.cloud
     ? machine.cloud.displayState === 'awake'
     : machine.onlineStatus === 'online';
@@ -194,6 +209,30 @@ export function SessionMachineInfo({
               <dd {...stylex.props(styles.value, offline && styles.offline)}>{status}</dd>
             </div>
           </dl>
+          {canWakeCloud && onWake ? (
+            <div {...stylex.props(styles.actionsSection)}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                disabled={wakingPending}
+                onClick={() => {
+                  if (wakingPending) return;
+                  runCloudWakeAction(
+                    onWake,
+                    machine.machineId,
+                    t('cloudMachines.compute.wakeFailed', 'Could not wake cloud machine.'),
+                    t,
+                    () => setWakingPending(true),
+                    () => setWakingPending(false)
+                  );
+                }}
+              >
+                {wakingPending ? <Spinner size="small" /> : null}
+                {t('cloudMachines.compute.wakeAction', 'Wake')}
+              </Button>
+            </div>
+          ) : null}
           {canShowResources ? (
             machine.resources !== undefined ? (
               machine.resources ? (

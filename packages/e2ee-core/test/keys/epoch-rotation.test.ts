@@ -2251,7 +2251,7 @@ describe('durable local epoch rotation', () => {
       db.close();
     }
     const reopened = await Effect.runPromise(Effect.scoped(Effect.exit(f.open('open'))));
-    failureCode(reopened, 'corrupt');
+    failureCode(reopened, 'incompatible');
   });
   it('rejects Recovery/machine and known rollback before random/signing or submission', async () => {
     for (const kind of [1, 2] as const) {

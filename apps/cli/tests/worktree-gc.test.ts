@@ -4,7 +4,7 @@ import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  STATUS_VIEW_SETTLE_INACTIVITY_MS,
+  STATUS_VIEW_IDLE_AFTER_MS,
   type RepoId,
   type SessionId,
   type SessionMeta,
@@ -702,10 +702,10 @@ describe('WorktreeGarbageCollector', () => {
           nowMs
         )
       ).toBeNull();
-      const inactiveAt = nowMs - STATUS_VIEW_SETTLE_INACTIVITY_MS - DAY_MS;
+      const inactiveAt = nowMs - STATUS_VIEW_IDLE_AFTER_MS - DAY_MS;
       expect(
         resolveSettledSinceMs(sessionMeta('s2' as SessionId, { lastMessageAt: inactiveAt }), nowMs)
-      ).toBe(inactiveAt + STATUS_VIEW_SETTLE_INACTIVITY_MS);
+      ).toBe(inactiveAt + STATUS_VIEW_IDLE_AFTER_MS);
       expect(
         resolveSettledSinceMs(
           sessionMeta('s2' as SessionId, {

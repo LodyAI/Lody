@@ -5,7 +5,7 @@ import { MAX_PROTECTED_EPOCH_BYTES } from '../../internal/keys/installed-keys';
 import { LocalStoreError } from '../../services/errors';
 import { InstalledKeyStore } from '../../services/stores';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
-import { openSqliteStore, type SqliteFileOptions } from './store';
+import { bindingFault, openSqliteStore, type SqliteFileOptions } from './store';
 
 const APPLICATION_ID = 0x4c45504b;
 const fail = (reason: LocalStoreError['reason']) =>
@@ -42,7 +42,8 @@ export const sqliteInstalledKeyStore = (options: SqliteFileOptions) =>
           const meta = connection
             .prepare('SELECT genesis,recipient FROM installed_key_meta WHERE id=1')
             .get() as { genesis?: unknown; recipient?: unknown } | undefined;
-          if (meta?.genesis !== genesis || meta?.recipient !== recipient) throw fail('corrupt');
+          if (meta?.genesis !== genesis || meta?.recipient !== recipient)
+            throw fail(bindingFault(meta, genesis));
         },
       });
       const sql = <A>(work: () => A) =>

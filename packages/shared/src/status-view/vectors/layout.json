@@ -133,6 +133,7 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": true,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -144,6 +145,7 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": true,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -155,6 +157,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -166,6 +169,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -177,6 +181,7 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -188,6 +193,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -199,8 +205,8 @@
       }
     },
     {
-      "name": "seven-day-auto-settle-and-restore",
-      "description": "Seven quiet days settle a row unless it is working or was restored to Focus since; an explicit settle holds until a newer message. nextChangeAt is the earliest coming auto-settle.",
+      "name": "seven-quiet-days-mark-idle-only-explicit-settle-settles",
+      "description": "Seven quiet days leave a row in Focus marked idle unless it is working or was restored to Focus since; only an explicit settle settles, holding until a newer message, newest settle first. nextChangeAt is the earliest coming idle mark.",
       "input": {
         "sessions": [
           {
@@ -356,6 +362,18 @@
         ],
         "focus": [
           {
+            "id": "quiet-7d",
+            "tier": "focus",
+            "children": [],
+            "activityAt": 1794614400000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": true,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
             "id": "quiet-almost",
             "tier": "focus",
             "children": [],
@@ -363,6 +381,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -374,6 +393,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -385,6 +405,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -396,23 +417,13 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
         ],
         "later": [],
         "settled": [
-          {
-            "id": "settled-explicit",
-            "tier": "settled",
-            "children": [],
-            "activityAt": 1795212000000,
-            "unread": false,
-            "snoozedUntil": null,
-            "woken": false,
-            "canManage": true,
-            "canPrefer": true
-          },
           {
             "id": "settled-tie-a",
             "tier": "settled",
@@ -421,6 +432,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -432,17 +444,19 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
           {
-            "id": "quiet-7d",
+            "id": "settled-explicit",
             "tier": "settled",
             "children": [],
-            "activityAt": 1794614400000,
+            "activityAt": 1795212000000,
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -548,6 +562,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -559,6 +574,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -570,6 +586,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -583,6 +600,7 @@
             "unread": false,
             "snoozedUntil": 1795230000000,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -689,6 +707,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -702,6 +721,7 @@
             "unread": false,
             "snoozedUntil": 1795221000000,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -713,6 +733,7 @@
             "unread": false,
             "snoozedUntil": 1795221000000,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -724,6 +745,7 @@
             "unread": false,
             "snoozedUntil": 1795305600000,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -919,6 +941,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               },
@@ -930,6 +953,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -938,6 +962,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -949,6 +974,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -962,6 +988,7 @@
             "unread": false,
             "snoozedUntil": 1795222800000,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -975,6 +1002,19 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
+            "canManage": true,
+            "canPrefer": true
+          },
+          {
+            "id": "settled-fresh",
+            "tier": "settled",
+            "children": [],
+            "activityAt": 1795208400000,
+            "unread": false,
+            "snoozedUntil": null,
+            "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -990,6 +1030,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -998,17 +1039,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
-            "canManage": true,
-            "canPrefer": true
-          },
-          {
-            "id": "settled-fresh",
-            "tier": "settled",
-            "children": [],
-            "activityAt": 1795208400000,
-            "unread": false,
-            "snoozedUntil": null,
-            "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -1194,6 +1225,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               },
@@ -1205,6 +1237,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               },
@@ -1216,6 +1249,7 @@
                 "unread": true,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               },
@@ -1227,6 +1261,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -1249,6 +1284,7 @@
                     "unread": false,
                     "snoozedUntil": null,
                     "woken": false,
+                    "idle": false,
                     "canManage": true,
                     "canPrefer": true
                   }
@@ -1257,6 +1293,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -1275,6 +1312,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -1291,6 +1329,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -1380,6 +1419,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -1453,6 +1493,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": false,
                 "canPrefer": true
               }
@@ -1470,6 +1511,7 @@
             "unread": false,
             "snoozedUntil": 1795222800000,
             "woken": false,
+            "idle": false,
             "canManage": false,
             "canPrefer": false
           }
@@ -1578,6 +1620,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -1600,6 +1643,7 @@
                     "unread": false,
                     "snoozedUntil": null,
                     "woken": false,
+                    "idle": false,
                     "canManage": true,
                     "canPrefer": true
                   },
@@ -1611,6 +1655,7 @@
                     "unread": false,
                     "snoozedUntil": null,
                     "woken": false,
+                    "idle": false,
                     "canManage": true,
                     "canPrefer": true
                   }
@@ -1619,6 +1664,7 @@
                 "unread": false,
                 "snoozedUntil": null,
                 "woken": false,
+                "idle": false,
                 "canManage": true,
                 "canPrefer": true
               }
@@ -1696,6 +1742,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -1707,6 +1754,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -1814,6 +1862,7 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": true,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -1825,6 +1874,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -1836,6 +1886,7 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -1847,6 +1898,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -1903,6 +1955,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }
@@ -1976,6 +2029,7 @@
             "unread": true,
             "snoozedUntil": null,
             "woken": true,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           },
@@ -1987,6 +2041,7 @@
             "unread": false,
             "snoozedUntil": null,
             "woken": false,
+            "idle": false,
             "canManage": true,
             "canPrefer": true
           }

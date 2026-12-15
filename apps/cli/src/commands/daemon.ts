@@ -26,6 +26,16 @@ import { getCliPlatformKind } from '@/lib/cli-platform';
 import { createHybridLogger, getLogger } from '@/utils/logger';
 import { ensureDaemonBackendAuth, type DaemonAuthPreflightOutcome } from './daemon-auth-preflight';
 import { buildDaemonStartPassthroughArgs, type DaemonStartOptions } from './daemon-start-options';
+import {
+  applyDaemonServiceMode,
+  applyDaemonServiceModeToPreviousArgs,
+  clearDaemonServiceMode,
+  pairedWorkspacesWaitingForKey,
+  readDaemonServiceMode,
+  recordPairedWorkspaceService,
+  withoutPairedWorkspace,
+  type DaemonServiceMode,
+} from './daemon-service-mode';
 import { formatDaemonBackendStatus, formatDaemonConnectivityStatus } from './daemon-status-format';
 import { readLatestLogTail } from '@/utils/log-files';
 
@@ -237,6 +247,35 @@ async function reportStartFailure(
   await exitDaemonCommand(1);
 }
 
+/** Reads the recorded service mode, reporting an unreadable record instead of guessing. */
+async function readServiceModeOrExit(): Promise<DaemonServiceMode | null | undefined> {
+  try {
+    return readDaemonServiceMode();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    await exitDaemonCommand(1);
+    return undefined;
+  }
+}
+
+/**
+ * An explicit mode becomes the service mode for later flag-less starts and
+ * login/boot launches: `--paired-workspace` records it, `--auth` clears it.
+ */
+async function persistExplicitServiceMode(options: DaemonStartOptions): Promise<boolean> {
+  try {
+    if (options.pairedWorkspace) recordPairedWorkspaceService(options.pairedWorkspace);
+    else if (options.auth !== undefined) clearDaemonServiceMode();
+    return true;
+  } catch (error) {
+    console.error(
+      `Could not record the daemon service mode: ${error instanceof Error ? error.message : String(error)}`
+    );
+    await exitDaemonCommand(1);
+    return false;
+  }
+}
+
 function addDaemonStartOptions(command: Command): Command {
   return command
     .option('--auth <credential>', 'Connect with a CLI API key or machine connection token')
@@ -298,20 +337,27 @@ export const daemonCommand = new Command('daemon')
         return;
       }
 
-      const passthroughArgs = buildDaemonStartPassthroughArgs(options, cmd.args);
+      const explicitArgs = buildDaemonStartPassthroughArgs(options, cmd.args);
+      let passthroughArgs = explicitArgs;
+      if (options.auth === undefined) {
+        const mode = await readServiceModeOrExit();
+        if (mode === undefined) return;
+        passthroughArgs = applyDaemonServiceMode(explicitArgs, mode);
+      }
       const platformKind = getCliPlatformKind();
       const machineName =
         options.machineName?.trim() || process.env.LODY_MACHINE_NAME?.trim() || undefined;
       if (
         !(await runDaemonAuthPreflight({
           options,
-          pairedWorkspace: Boolean(options.pairedWorkspace),
+          pairedWorkspace: hasCliFlag(passthroughArgs, '--paired-workspace'),
           machineName,
           platformKind,
         }))
       ) {
         return;
       }
+      if (!(await persistExplicitServiceMode(options))) return;
 
       captureDaemonEvent('daemon_start_requested');
       const result = await startDaemonProcess(passthroughArgs);
@@ -410,6 +456,13 @@ export const daemonCommand = new Command('daemon')
         if (runtimeBelongsToDaemon && runtimeState.connectedRoomCount !== undefined) {
           console.log(`  Rooms:        ${runtimeState.connectedRoomCount}`);
         }
+        if (runtimeBelongsToDaemon) {
+          for (const reference of pairedWorkspacesWaitingForKey()) {
+            console.log(
+              `  Encrypted:    ${reference} approved; waiting for the workspace key from the Lody app`
+            );
+          }
+        }
         if (runtimeBelongsToDaemon && runtimeState.issues.length > 0) {
           console.log(`  Issues:`);
           for (const issue of runtimeState.issues) {
@@ -495,9 +548,19 @@ export const daemonCommand = new Command('daemon')
         options.machineName !== undefined ||
         options.pairedWorkspace !== undefined ||
         cmd.args.length > 0;
-      const passthroughArgs = hasExplicitStartArgs
-        ? buildDaemonStartPassthroughArgs(options, cmd.args)
-        : buildDaemonStartPassthroughArgs({}, priorPidRecord?.startArgs ?? []);
+      const previousArgs = buildDaemonStartPassthroughArgs({}, priorPidRecord?.startArgs ?? []);
+      let passthroughArgs: string[];
+      if (options.auth !== undefined) {
+        passthroughArgs = hasExplicitStartArgs
+          ? buildDaemonStartPassthroughArgs(options, cmd.args)
+          : withoutPairedWorkspace(previousArgs);
+      } else {
+        const mode = await readServiceModeOrExit();
+        if (mode === undefined) return;
+        passthroughArgs = hasExplicitStartArgs
+          ? applyDaemonServiceMode(buildDaemonStartPassthroughArgs(options, cmd.args), mode)
+          : applyDaemonServiceModeToPreviousArgs(previousArgs, mode);
+      }
 
       const platformKind = getCliPlatformKind();
       const effectivePairedWorkspace = Boolean(
@@ -527,6 +590,7 @@ export const daemonCommand = new Command('daemon')
       ) {
         return;
       }
+      if (!blockedByForeignHost && !(await persistExplicitServiceMode(options))) return;
 
       captureDaemonEvent('daemon_restart_requested');
       const runningProbeHealth = await fetchLocalProbeHealth();

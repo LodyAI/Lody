@@ -2,7 +2,7 @@ import { Children, isValidElement, type ReactNode } from 'react';
 import { CircleDot, GitPullRequest } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { visuallyHidden } from './surface';
 import { themeFontWeight } from '../../style/theme-scale.stylex';
 

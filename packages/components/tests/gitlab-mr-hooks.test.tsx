@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
+import { createInstance } from 'i18next';
+import { I18nextProvider } from 'react-i18next';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   GitHostMrDetailsPayload,
   MachineGitHostControlOperation,
@@ -26,14 +28,30 @@ import {
   clearGitLabMachineReposCacheForTest,
   invalidateGitLabMachineCache,
   useGitLabRepoBranches,
+  useSelectedGitLabProjects,
 } from '../src/hooks/use-gitlab-machine-repos';
-import { useMachineGitHosts } from '../src/components/settings/machine-git-hosts';
+import {
+  GitLabIntegrationPanel,
+  useMachineGitHosts,
+} from '../src/components/settings/machine-git-hosts';
 import { useGitLabMrDiff } from '../src/hooks/use-gitlab-mr-diff';
 import type { UseGitHubPrDiffResult } from '../src/hooks/use-github-pr-diff';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
+
+vi.mock('../src/hooks/use-machine-online-status', () => ({
+  useMachineOnlineStatus: () => 'online',
+  useOnlineMachineIds: () => new Set(['m-1']),
+}));
+vi.mock('../src/hooks/use-visible-machine-metas', () => ({
+  useVisibleMachineMetas: () => ({
+    machines: new Map([
+      ['m-1', { id: 'm-1', name: 'Laptop', protocolCapabilities: { gitHostControl: 2 } }],
+    ]),
+  }),
+}));
 
 const activeMounts: Array<{ root: Root; container: HTMLDivElement }> = [];
 
@@ -445,6 +463,205 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     });
     expect(calls).toBe(2);
     expect(hookA.current.defaultBranch).toBe('develop');
+  });
+
+  it('shows each GitLab instance once, with the saved account and discovery details, and drops stale probe results after removal', async () => {
+    const builtin = {
+      id: 'gitlab.com',
+      kind: 'gitlab',
+      baseUrl: 'https://gitlab.com',
+      authMode: 'auto',
+      source: 'builtin',
+      hasToken: false,
+      status: 'unconfigured',
+    } as const;
+    const cli = {
+      ...builtin,
+      id: 'git.example',
+      baseUrl: 'https://git.example',
+      source: 'cli',
+      status: 'connected',
+      account: 'dev',
+    } as const;
+    const manual = {
+      ...cli,
+      id: 'git.example/team',
+      baseUrl: 'https://git.example/team',
+      source: 'manual',
+      hasToken: true,
+      account: 'owner',
+    } as const;
+    let removed = false;
+    const store = makeStore('ws-1' as WorkspaceId, async (_machineId, op) => {
+      if (op.action === 'remove') removed = true;
+      const hosts = removed ? [builtin, cli] : [builtin, cli, manual];
+      if (op.action === 'test')
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          hosts: [
+            builtin,
+            { ...cli, status: 'unreachable', account: undefined, lastError: 'Offline' },
+            manual,
+          ],
+        };
+      return {
+        type: 'machine/git-host-control',
+        ok: true,
+        hosts,
+        discovered: [builtin, cli, manual].map(({ id, baseUrl }) => ({
+          id,
+          baseUrl,
+          kind: 'gitlab',
+          sshHosts: [],
+          sources: ['local-project'],
+          projectNames: ['sample-project'],
+          hasCredential: true,
+          probeStatus:
+            id === builtin.id || (removed && id === manual.id)
+              ? 'gitlab-auth-required'
+              : 'gitlab-ready',
+          alreadyConfigured: id === manual.id && !removed,
+        })),
+      };
+    });
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    activeMounts.push({ root, container });
+    const i18n = createInstance();
+    await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <I18nextProvider i18n={i18n}>
+            <GitLabIntegrationPanel />
+          </I18nextProvider>
+        </Provider>
+      )
+    );
+    const rows = () => Array.from(container.querySelectorAll<HTMLElement>('[role="group"]'));
+    const button = (row: HTMLElement, label: string) =>
+      Array.from(row.querySelectorAll('button')).find(
+        (b) => b.textContent === label || b.getAttribute('aria-label') === label
+      )!;
+    expect(rows().map((r) => r.getAttribute('aria-label'))).toEqual([
+      'git.example',
+      'git.example/team',
+      'gitlab.com',
+    ]);
+    expect(rows()[0].textContent).toContain('@dev');
+    expect(rows()[1].textContent).toContain('@owner');
+    expect(rows()[2].textContent).toContain('Auth required');
+    expect(rows()[2].querySelector('button')?.getAttribute('aria-label')).toContain('Connect');
+    expect(container.textContent).not.toContain('sample-project');
+    expect(container.textContent).not.toContain('Test connection');
+    const select = (index: number) =>
+      rows()[index].querySelector<HTMLButtonElement>('button[aria-pressed]')!;
+    expect(select(0).getAttribute('aria-pressed')).toBe('true');
+    await act(async () => select(1).click());
+    expect(select(1).getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelectorAll('h3')[1]?.textContent).toContain('git.example/team');
+    await act(async () => button(rows()[0], 'Details').click());
+    await act(async () => button(document.body, 'Test connection').click());
+    expect(rows().find((r) => r.getAttribute('aria-label') === cli.id)?.textContent).toContain(
+      'Unreachable'
+    );
+    const team = rows().find((r) => r.getAttribute('aria-label') === manual.id)!;
+    await act(async () => button(team, 'Details').click());
+    expect(document.body.textContent).toContain('sample-project');
+    await act(async () => button(document.body, 'Remove').click());
+    expect(container.textContent).not.toContain('@owner');
+    expect(rows().find((r) => r.getAttribute('aria-label') === manual.id)?.textContent).toContain(
+      'Auth required'
+    );
+  });
+
+  it('enables GitLab projects across pages only for the selected machine and workspace', async () => {
+    const machineId = 'm-1' as MachineId;
+    const host = {
+      id: 'git.example',
+      kind: 'gitlab',
+      baseUrl: 'https://git.example',
+      authMode: 'cli',
+      source: 'cli',
+      hasToken: false,
+      status: 'connected',
+    } as const;
+    const store = makeStore('projects-ws' as WorkspaceId, async (_, op) => {
+      if (op.action !== 'list-repos')
+        return { type: 'machine/git-host-control', ok: true, hosts: [host] };
+      if (op.instanceId !== host.id)
+        return { type: 'machine/git-host-control', ok: false, error: 'Wrong instance' };
+      const name = op.page === 2 ? 'backend' : 'frontend';
+      return {
+        type: 'machine/git-host-control',
+        ok: true,
+        nextPage: op.page === 1 ? 2 : undefined,
+        repos: [
+          {
+            instanceId: host.id,
+            remoteRepo: {
+              provider: 'gitlab',
+              baseUrl: host.baseUrl,
+              repoPath: 'group/team/' + name,
+            },
+            name,
+            defaultBranch: 'trunk',
+          },
+        ],
+      };
+    });
+    const picker = await mountHook(store, useSelectedGitLabProjects, machineId);
+    const container = document.createElement('div');
+    document.body.append(container);
+    const root = createRoot(container);
+    activeMounts.push({ root, container });
+    const i18n = createInstance();
+    await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
+    await act(async () =>
+      root.render(
+        <Provider store={store}>
+          <I18nextProvider i18n={i18n}>
+            <GitLabIntegrationPanel />
+          </I18nextProvider>
+        </Provider>
+      )
+    );
+    const click = async (selector: string) =>
+      act(async () => container.querySelector<HTMLElement>(selector)!.click());
+    const page = async (label: string) =>
+      act(async () =>
+        Array.from(container.querySelectorAll('button'))
+          .find((b) => b.textContent === label)!
+          .click()
+      );
+    expect(picker.current).toEqual([]);
+    await page('Next page');
+    await click('[role="switch"][aria-label="group/team/backend"]');
+    expect(picker.current).toMatchObject([
+      {
+        instanceId: host.id,
+        remoteRepo: { baseUrl: host.baseUrl, repoPath: 'group/team/backend' },
+        defaultBranch: 'trunk',
+      },
+    ]);
+    await page('Previous page');
+    expect(
+      container.querySelector('[aria-label="group/team/backend"]')?.getAttribute('aria-checked')
+    ).toBe('true');
+    await picker.rerender('m-2' as MachineId);
+    expect(picker.current).toEqual([]);
+    await picker.rerender(machineId);
+    await act(async () => {
+      store.set(currentWorkspaceIdAtom, 'another-ws' as WorkspaceId);
+    });
+    expect(picker.current).toEqual([]);
+    await act(async () => {
+      store.set(currentWorkspaceIdAtom, 'projects-ws' as WorkspaceId);
+    });
+    await click('[role="switch"][aria-label="group/team/backend"]');
+    expect(picker.current).toEqual([]);
   });
 
   it('useMachineGitHosts clears loading when discover resolves before list', async () => {

@@ -126,6 +126,7 @@ export class DesktopE2eeRuntimeError extends Data.TaggedError('DesktopE2eeRuntim
     | 'restart-required'
     | 'local-history-recovery-required'
     | 'trusted-pin-unavailable'
+    | 'local-data-incompatible'
     | 'closed'
     | 'invalid-input'
     | 'corrupt'
@@ -247,6 +248,8 @@ const boundary = <A, E, R>(work: Effect.Effect<A, E, R>) =>
       const rateLimited = selfServiceRateLimit(error)
       if (rateLimited) return fail('self_service_rate_limited', rateLimited.retryAt)
       if (error instanceof MachineSharingError) return fail(error.code)
+      if (error instanceof LocalStoreError && error.reason === 'incompatible')
+        return fail('local-data-incompatible')
       if (error instanceof Error && error.message === 'e2ee_device_revoked')
         return fail('device_revoked')
       if (error instanceof Error && error.message === 'e2ee_member_removed')

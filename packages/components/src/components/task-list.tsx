@@ -1,4 +1,4 @@
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { text } from '@lody/ui/tokens/scales.stylex';
 import { sidebarSurface } from './sidebar-surface';
@@ -266,7 +266,6 @@ const taskStyles = stylex.create({
   activeGroupBorder: {
     borderColor: 'color-mix(in oklab, hsl(var(--sidebar-ring) / 1) 30%, transparent)',
   },
-  repoHeaderWeight: { fontWeight: 'var(--font-weight-medium)' },
   rowBox: { position: 'relative', width: '100%', textAlign: 'left' },
   pinGlyph: {
     width: 'calc(var(--spacing) * 3)',
@@ -820,7 +819,7 @@ const TaskGroupSection = memo(function TaskGroupSection({
   // shared group label.
   const isRepoHeader = group.kind === 'repo';
   const headerTypographyClass = isRepoHeader
-    ? cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(taskStyles.repoHeaderWeight).className)
+    ? cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(sidebarSurface.heading).className)
     : stylex.props(taskStyles.groupLabelType).className;
 
   return (

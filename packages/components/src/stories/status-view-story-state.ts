@@ -16,6 +16,7 @@ import type {
   SidebarPinnedSection,
 } from '@/components/sidebar-pinned-sections';
 import type { SidebarUpdatedItem } from '@/components/sidebar-updated-session-list';
+import { sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
 import {
   focusDropBeforeId,
   pinnedDropBeforeId,
@@ -213,6 +214,10 @@ export function useStatusViewStoryState<T extends StoryConversation>(
     setConversations,
     pinnedSections,
     updatedItems,
+    /** The layout's tiers, as the desktop sidebar passes them to every organize mode. */
+    statusTiers: layout,
+    /** The idle mark the desktop sidebar provides from the same layout. */
+    idleSessionIds: sidebarIdleSessionIds(layout, input.sessions, 'status', input.nowMs),
     pinSectionActions,
     onDropFocusItem,
     togglePin: (sessionId: string, pinned: boolean) =>

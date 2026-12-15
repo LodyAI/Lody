@@ -86,9 +86,9 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ]),
   },
   {
-    name: 'seven-day-auto-settle-and-restore',
+    name: 'seven-quiet-days-mark-idle-only-explicit-settle-settles',
     description:
-      'Seven quiet days settle a row unless it is working or was restored to Focus since; an explicit settle holds until a newer message. nextChangeAt is the earliest coming auto-settle.',
+      'Seven quiet days leave a row in Focus marked idle unless it is working or was restored to Focus since; only an explicit settle settles, holding until a newer message, newest settle first. nextChangeAt is the earliest coming idle mark.',
     input: layoutInput([
       session('quiet-7d', { lastMessageAt: NOW - 7 * DAY, lastReadAt: NOW - 7 * DAY }),
       session('quiet-almost', {

@@ -174,6 +174,7 @@ import {
   resolveTurnDispatchConfig,
   readSessionMcpIdsForAuthoring,
   sendSessionChatResult,
+  SESSION_CHAT_DELIVERY_MODES,
   type SessionChatDelivery,
   toSessionTranscriptEntry,
   validateSessionChatTarget,
@@ -853,10 +854,10 @@ const MAX_CHAT_QUOTES = 3;
 const MAX_QUOTE_CHARS = 2_000;
 
 const ChatDeliveryModeInputSchema = z
-  .enum(['queue', 'steer'])
+  .enum(SESSION_CHAT_DELIVERY_MODES)
   .optional()
   .describe(
-    'queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.'
+    'queue (default) waits. steer redirects a supported active turn. interrupt queues first and explicitly requests a stop of the observed turn.'
   );
 
 const SessionChatToolInputSchema = z
@@ -4739,7 +4740,9 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       const canonical = {
         sessionId,
         prompt: args.prompt,
-        ...(args.deliveryMode === 'steer' ? { deliveryMode: 'steer' as const } : {}),
+        ...(args.deliveryMode && args.deliveryMode !== 'queue'
+          ? { deliveryMode: args.deliveryMode }
+          : {}),
         ...(args.mcpServerIds !== undefined ? { mcpServerIds: args.mcpServerIds } : {}),
         ...(args.attachments?.length ? { attachments: args.attachments } : {}),
         ...(args.deadlineSeconds !== undefined ? { deadlineSeconds: args.deadlineSeconds } : {}),
@@ -6063,7 +6066,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
   'Environment: continues the target Session in its existing machine/directory, using compatible configuration from its previous turns. It does not copy the sender directory, permissions, worktree or transcript. Omitted mcpServerIds keeps the target selection; [] selects none. Supply enough task context. Single chat supports workspace-contained file attachments and up to three quoted messages; quotes preserve recorded authorship and unreadable quotes are marked unverified. Batch chat has neither attachments nor quotes.',
-  'Busy targets: deliveryMode defaults to "queue", which safely waits behind any running turn without interrupting it. Pass deliveryMode="steer" to immediately redirect an active turn when the target agent supports steering (agents without steering support still queue). delivery=steered means handed to the active turn, queued means waiting for a later turn, dispatched means the target was idle. These delivery states do not mean task completion. Delivery metadata is absent on retries or when uncertain; absence does not prove non-delivery.',
+  'Busy targets: deliveryMode="queue" (default) waits. "steer" redirects a supported turn, otherwise queues. Use "interrupt" only when authorized to stop a turn in another Session you own. It queues first, then asks to stop that exact turn if the machine confirms dispatch and can preserve the queue. delivery=interrupt_requested acknowledges a stop request, steered means handed to the active turn, queued means waiting (no confirmed stop), dispatched means idle. Receipts do not mean completion. Retries and uncertain outcomes may omit them.',
   'Lifecycle: the returned Operation snapshot acknowledges durable orchestration, not agent completion. Reuse operationId and identical input on retry. Do not resubmit accepted work under a new id. Results return automatically after a normal turn release or with a later user input; do not poll. Steered work completes with the running turn final reply. STEER_DELIVERY_UNKNOWN means the message may have been applied: inspect the target before deciding whether duplicate work is acceptable, rather than blindly retrying. Use lody_session_queue to inspect or withdraw your own not-yet-started input; withdrawal cannot undo a steer already applied. Use session_cancel for the target active turn or operation_cancel for one of your Operations.',
 ].join('\n\n');
 
@@ -6862,7 +6865,7 @@ export function buildSessionToolServer(handlers?: SessionToolHandlers): McpServe
     SESSION_CHAT_TOOL_NAME,
     {
       summary:
-        'Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode="steer".',
+        'Send work to an existing conversation. Queue by default, steer, or explicitly interrupt the active turn.',
       title: 'Send a prompt to a Lody session',
       description:
         'Send actionable work to another authorized Lody Session. Supply operationId; returns immediately.\n\n' +

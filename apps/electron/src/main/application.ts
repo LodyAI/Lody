@@ -81,6 +81,7 @@ import {
   installElectronMainErrorReporting
 } from './posthog-error-reporting'
 import { IPC_PUSH_CHANNELS, IPC_SEND_CHANNELS } from '@lody/shared/electron-ipc'
+import { BrowserCookieImportService } from './services/browser-cookie-import-service'
 import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
@@ -307,6 +308,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
     })
     const windowBadgeService = new WindowBadgeService()
     const publicBrowserService = new PublicBrowserService()
+    const browserCookieImportService = new BrowserCookieImportService()
     bindWindowBadgeToBrowserWindows(windowBadgeService)
 
     if (!isLocalPlatform() && !safeStorage.isEncryptionAvailable()) {
@@ -353,6 +355,7 @@ export function startApplication(executionHost?: DesktopExecutionHost): void {
       notificationService,
       terminalRelay,
       publicBrowserService,
+      browserCookieImportService,
       storageGuard,
       loroDataPlaneRelay,
       appServerRuntime,

@@ -81,6 +81,15 @@ their next time. The panel is read-only.
 
 ## Codex
 
+### Follow-up suggestions
+
+After a successful reply outside Plan mode, Codex can suggest your next message in the empty composer.
+Press **Tab** on desktop or tap **Apply** on mobile to edit the suggestion before sending it.
+
+Suggestions are on by default. Each prediction uses one extra call to the session model and may count
+toward your usage. To disable sampling, set `CODEX_ACP_PROMPT_SUGGESTIONS=false` in the Codex
+adapter's environment before starting it.
+
 ### Steer a Running Task
 
 You can also use **Steer** while Codex is working. Set **Queued message behavior** to **Guide**, or

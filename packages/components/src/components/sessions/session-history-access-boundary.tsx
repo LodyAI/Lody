@@ -79,6 +79,7 @@ export function SessionHistoryAccessBoundary({
   const {
     visibleMachineIds,
     ownedMachineIds,
+    openLocalProjectMachineIds,
     isLoading: machinesLoading,
   } = useVisibleMachineIdSet();
   const { visibleLocalProjectKeys, isLoading: projectsLoading } = useVisibleLocalProjectKeySet();
@@ -86,7 +87,12 @@ export function SessionHistoryAccessBoundary({
   const rootEditable =
     !!root &&
     (ownedMachineIds.has(root.machineId) ||
-      isSessionMachineAvailable(root, visibleMachineIds, visibleLocalProjectKeys));
+      isSessionMachineAvailable(
+        root,
+        visibleMachineIds,
+        visibleLocalProjectKeys,
+        openLocalProjectMachineIds
+      ));
   const missingSelectedTab = selectedId !== rootId && !selected && selectedSettled;
   const editable =
     rootEditable &&
@@ -95,7 +101,12 @@ export function SessionHistoryAccessBoundary({
       (validTab &&
         !!selected &&
         (ownedMachineIds.has(selected.machineId) ||
-          isSessionMachineAvailable(selected, visibleMachineIds, visibleLocalProjectKeys))));
+          isSessionMachineAvailable(
+            selected,
+            visibleMachineIds,
+            visibleLocalProjectKeys,
+            openLocalProjectMachineIds
+          ))));
   const [checked, setChecked] = useState<object | null>(null);
   // A check whose read failed: "not shared" would then be a guess, so the reader is told
   // the check failed and may retry, which starts a new check.

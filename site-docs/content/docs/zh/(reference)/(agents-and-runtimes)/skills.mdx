@@ -19,6 +19,8 @@ Lody 中的 Skills 为只读功能：可以发现、展示和引用 Skill，但�
 列表会按照来源路径分组，并展示名称、描述、版本、作者、作用域和软链接状态等元数据。打开某个 Skill
 可以阅读渲染后的 `SKILL.md` 正文。
 
+技能作者可以在 `SKILL.md` 文件头的顶层，和 `name: code-review` 并列写上 `display_name: 代码审查`。支持显示名称的机器会在列表中显示“代码审查”。在输入框里提及时仍用 `$code-review`。
+
 ## 项目 Skills 与全局 Skills
 
 - **项目 Skills**：来自本地项目中的已知 Skill 目录，或 GitHub 项目默认分支中的 Skill 目录。
@@ -32,7 +34,7 @@ Session 所选机器上兼容的全局 Skills。
 
 1. 为对话选择项目和 Agent Config。
 2. 在输入框中输入 `$`。
-3. 继续输入 Skill 名称进行筛选。
+3. 输入技能名称或展示名的一部分即可筛选。
 4. 使用方向键并按 `Enter`，或直接点击目标 Skill。
 
 输入框中会保留易读的 `$skill-name`。发送消息时，Lody 会将引用扩展为对应的 `SKILL.md` 路径，让

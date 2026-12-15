@@ -59,12 +59,7 @@ import {
   type MemoryProviderController,
 } from './memory-provider-model';
 import { SettingsLineTabs } from './settings-line-tabs';
-import {
-  SettingsPageActions,
-  SettingsPageLead,
-  useInSettingsPane,
-  useSettingsPane,
-} from './settings-page-header';
+import { SettingsPageActions, SettingsPageLead, useInSettingsPane } from './settings-page-header';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 import { settingsType as type } from './type.stylex';
 
@@ -876,7 +871,6 @@ function MachineMemories({
   uninstallSupported: boolean;
 }) {
   const { t } = useTranslation();
-  const settingsPane = useSettingsPane();
   const localId = useAtomValue(localMachineIdAtom);
   const associations = useMemoryAssociations(machineId);
   const { roles, synced } = useWorkspaceAgentRoles();
@@ -1001,7 +995,6 @@ function MachineMemories({
           save={async (entry, edit) => {
             await (edit ? associations.edit : associations.link)(entry);
           }}
-          centerOn={settingsPane}
         />
       ) : null}
     </>

@@ -1,4 +1,9 @@
-import type { PromoCheckoutOffer, ReferralCheckoutOffer, ReferralPolicy } from '@lody/cloud-api';
+import type {
+  MonthlyDiscount,
+  PromoCheckoutOffer,
+  ReferralCheckoutOffer,
+  ReferralPolicy,
+} from '@lody/cloud-api';
 import { control, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -293,6 +298,7 @@ export type BillingInterval = 'month' | 'year';
 export type BillingPendingAction = 'checkout' | 'portal' | 'billing_details' | null;
 
 export interface BillingOverviewData {
+  monthlyDiscount?: MonthlyDiscount;
   billingAccountId: string | null;
   /** Backend capability fence for rolling frontend/backend deployments. */
   giftStackingSupported: boolean;
@@ -435,6 +441,7 @@ export interface BillingSettingsViewProps {
   /** Undoes a scheduled cancel-at-period-end. */
   onResumeSubscription: () => void;
   onRedeemCode: (code: string) => void;
+  onExchangeCampaign?: () => void;
   onRetryInvoices: () => void;
   onViewInvoice?: (invoice: BillingInvoice) => void;
   onCancelExternalCheckout?: () => void;
@@ -604,6 +611,7 @@ export function BillingSettingsView({
   onCancelSubscription,
   onResumeSubscription,
   onRedeemCode,
+  onExchangeCampaign,
   onRetryInvoices,
   onViewInvoice,
   onCancelExternalCheckout,
@@ -687,6 +695,9 @@ export function BillingSettingsView({
     sessionLimit > 0 &&
     sessionCount / sessionLimit >= 0.8;
 
+  const monthly = overview.monthlyDiscount;
+  const exchangePercent =
+    interval === 'month' ? monthly?.exchangeOffer?.monthly : monthly?.exchangeOffer?.yearly;
   const monthlyPrice = formatUsd(overview.pricing.monthlyAmountCents);
   const yearlyPerMonthPrice = formatUsd(Math.round(overview.pricing.yearlyAmountCents / 12));
   const selectedOfferLabel =
@@ -710,7 +721,11 @@ export function BillingSettingsView({
     effectivePromoPercent > 0 &&
     (canScheduleAfterGift || !referralOffer || effectivePromoPercent > referralPercent);
   const showReferralOffer =
-    Boolean(referralOffer) && !selectedOfferKey && !canScheduleAfterGift && !showPromoOffer;
+    !monthly &&
+    Boolean(referralOffer) &&
+    !selectedOfferKey &&
+    !canScheduleAfterGift &&
+    !showPromoOffer;
   const activeFirstDiscountPercent = showPromoOffer
     ? effectivePromoPercent
     : showReferralOffer
@@ -739,6 +754,7 @@ export function BillingSettingsView({
       : overview.pricing.monthlyAmountCents) * Math.max(1, overview.seatCount);
   const creditCents = Math.min(referralCreditCents, firstPaymentCents);
   const showReferralCredit =
+    !monthly &&
     creditCents > 0 &&
     !showPromoOffer &&
     !showReferralOffer &&
@@ -1225,9 +1241,11 @@ export function BillingSettingsView({
                   <Tabs.List>
                     <Tabs.Tab value="year">
                       {t('billing.yearly')}
-                      <span {...stylex.props(styles.tabSaveTag)}>
-                        {t('billing.yearlySaveBadge')}
-                      </span>
+                      {!monthly && (
+                        <span {...stylex.props(styles.tabSaveTag)}>
+                          {t('billing.yearlySaveBadge')}
+                        </span>
+                      )}
                     </Tabs.Tab>
                     <Tabs.Tab value="month">{t('billing.monthly')}</Tabs.Tab>
                   </Tabs.List>
@@ -1431,6 +1449,36 @@ export function BillingSettingsView({
       overview.effectivePlanTier !== 'enterprise' &&
       (!isPaid || overview.giftStackingSupported) ? (
         <CompactSection>
+          {monthly && (
+            <CompactRow
+              label={t('billing.monthly70')}
+              info={
+                monthly.pending
+                  ? t('billing.monthlyProcessing')
+                  : t('billing.monthlyTerms', {
+                      price: monthlyPrice,
+                      date: formatDate(monthly.startsAt),
+                    })
+              }
+            >
+              {exchangePercent &&
+              onExchangeCampaign &&
+              !checkoutInProgress &&
+              monthly.exchangeOffer &&
+              monthly.exchangeOffer.endsAt > Date.now() ? (
+                <Button
+                  variant="ghost"
+                  size="small"
+                  disabled={redeemPending || pendingAction !== null}
+                  onClick={onExchangeCampaign}
+                >
+                  {t('billing.compareOffer', {
+                    interval: t(interval === 'month' ? 'billing.monthly' : 'billing.yearly'),
+                  })}
+                </Button>
+              ) : null}
+            </CompactRow>
+          )}
           <CompactRow label={t('billing.redeemTitle')} info={t('billing.redeemSubtitle')}>
             <label htmlFor="billing-redemption-code" {...stylex.props(styles.srOnly)}>
               {t('billing.redeemLabel')}

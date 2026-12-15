@@ -8,6 +8,8 @@ const psQuote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 export function buildDaemonInstallCommands(
   options: {
     auth?: string;
+    /** The encoded encrypted-workspace pairing command; excludes `auth`. */
+    e2eeOffer?: string;
     channel?: string;
     baseUrl?: string;
   } = {}
@@ -24,8 +26,21 @@ export function buildDaemonInstallCommands(
   const psUrl = new URL('/install.ps1', base).href;
   if (options.auth !== undefined && (!options.auth || /[\x00-\x1f\x7f]/.test(options.auth)))
     throw new Error('Invalid machine pairing credential');
-  const shellAuth = options.auth ? ` --auth ${shQuote(options.auth)}` : '';
-  const psAuth = options.auth ? ` -Auth ${psQuote(options.auth)}` : '';
+  if (
+    options.e2eeOffer !== undefined &&
+    (options.auth !== undefined || !/^[A-Za-z0-9_-]{1,32768}$/.test(options.e2eeOffer))
+  )
+    throw new Error('Invalid encrypted machine pairing command');
+  const shellAuth = options.auth
+    ? ` --auth ${shQuote(options.auth)}`
+    : options.e2eeOffer
+      ? ` --e2ee-offer ${shQuote(options.e2eeOffer)}`
+      : '';
+  const psAuth = options.auth
+    ? ` -Auth ${psQuote(options.auth)}`
+    : options.e2eeOffer
+      ? ` -E2eeOffer ${psQuote(options.e2eeOffer)}`
+      : '';
   return {
     command: `curl -fsSL ${shQuote(shellUrl)} | sh -s -- --channel ${shQuote(channel)}${shellAuth}`,
     windowsCommand: `& ([scriptblock]::Create((irm ${psQuote(psUrl)}))) -Channel ${psQuote(channel)}${psAuth}`,

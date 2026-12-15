@@ -24,7 +24,7 @@ import {
 import type { LocalProjectHistoryProvider, LocalProjectId } from '@lody/shared/project'
 import { formatUnknownError } from '../../utils'
 import { getIpcServiceDeps } from '../ipc-service-deps'
-import { sendLocalProjectControl } from '../local-project-dispatch'
+import { describeLocalAgentUnavailable, sendLocalProjectControl } from '../local-project-dispatch'
 
 const SESSION_FILE_SEND_LOCAL_MAX_COUNT = 8
 const SESSION_FILE_SEND_LOCAL_MAX_SIZE_BYTES = 100 * 1024 * 1024
@@ -294,9 +294,11 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
     if (result.canceled) return null
     const selectedPath = result.filePaths[0]
     if (!selectedPath) return null
-    const machineId = await getIpcServiceDeps().cliService.getLocalMachineId()
+    const { cliService } = getIpcServiceDeps()
+    const machineId = await cliService.getLocalMachineId()
     if (!machineId) {
-      return { error: 'Local CLI daemon is unavailable. Run `npx lody start`.' }
+      const { error, message } = describeLocalAgentUnavailable(cliService)
+      return { errorCode: error, message, rootPath: selectedPath }
     }
     return { rootPath: selectedPath, machineId }
   }
@@ -345,7 +347,9 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
       maxFiles: optionsArg?.maxFiles
     })
     if (!response.ok) {
-      if (response.error === 'daemon_unavailable') throw new Error('cli_not_running')
+      if (response.error === 'daemon_unavailable' || response.error === 'local_agent_disabled') {
+        throw new Error('cli_not_running')
+      }
       throw new Error(response.message ?? 'Failed to list project files')
     }
     if (response.type !== 'local-project/list-files') {
@@ -369,7 +373,9 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
       limit: optionsArg?.limit
     })
     if (!response.ok) {
-      if (response.error === 'daemon_unavailable') throw new Error('cli_not_running')
+      if (response.error === 'daemon_unavailable' || response.error === 'local_agent_disabled') {
+        throw new Error('cli_not_running')
+      }
       throw new Error(response.message ?? 'Failed to list project directory')
     }
     if (response.type !== 'local-project/list-dir') {
@@ -409,7 +415,9 @@ export class LocalProjectsIpc extends ProductWindowIpcService {
       maxFiles: optionsArg?.maxFiles
     })
     if (!response.ok) {
-      if (response.error === 'daemon_unavailable') throw new Error('cli_not_running')
+      if (response.error === 'daemon_unavailable' || response.error === 'local_agent_disabled') {
+        throw new Error('cli_not_running')
+      }
       throw new Error(response.message ?? 'Failed to list worktree files')
     }
     if (response.type !== 'worktree/list-files') {

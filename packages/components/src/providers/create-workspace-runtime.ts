@@ -176,6 +176,7 @@ import {
 } from '@/lib/conversation-view';
 import {
   WorkspaceTargetRouter,
+  type WorkspaceTargetPlane,
   type WorkspaceTransportRoom,
   type WorkspaceTransportRoute,
 } from './workspace-target-router';
@@ -1429,8 +1430,13 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     emitControlConnectionState();
   };
 
+  const docRoomReadinessRebinders = new Set<() => void>();
+
   notifyTargetRouteChange = () => {
     void repo.refreshTransportRoutes().catch(() => undefined);
+    for (const rebind of docRoomReadinessRebinders) {
+      rebind();
+    }
     targetMachineMonitor.refreshRoutes();
     promptSuggestions.refreshRoutes();
     notifyConnectionStateInputsChanged();
@@ -1455,10 +1461,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
   // Selection, not merging: readiness/health per room reads exactly one
   // plane's stable binding (local for dual-homed local rooms, cloud
-  // otherwise). If ownership resolves to local only AFTER a room joined
-  // (prepareSessionTarget failed), the tracker keeps the cloud binding until
-  // the next lease cycle re-selects — data flow is unaffected, both planes
-  // sync regardless of which one the tracker watches.
+  // otherwise). If ownership resolves to local AFTER a room joined (for
+  // example while local machine identity was still pending), active room
+  // trackers rebind on notifyTargetRouteChange() instead of staying pinned to
+  // the cloud binding.
   const readinessBindingForDocRoom = (sub: RepoRoomSubscription, roomId: string) =>
     sub.subscription(targetRouter.getReadinessTransportForRoom({ kind: 'doc', id: roomId }));
 
@@ -1723,6 +1729,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   const handleMachineAcpBinaryStatusResponse = (message: MachineAcpBinaryStatusResponse) => {
+    const update = message.status === 'not-installed' ? message.runtimeUpdate : undefined;
+    const active =
+      update && update.phase !== 'available' && update.phase !== 'failed'
+        ? update.phase
+        : undefined;
     handleMachineAcpBinaryProgress({
       type: 'machine/acp-binary-progress',
       machineId: message.machineId,
@@ -1732,10 +1743,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ? 'error'
           : message.status === 'not-applicable'
             ? 'installed'
-            : message.status,
+            : (active ?? message.status),
+      percent: active ? update?.percent : undefined,
       command: message.command,
       platformArch: message.platformArch,
-      version: message.version,
+      version: active ? update?.targetVersion : message.version,
       current: message.current,
       required: message.required,
       error: message.error,
@@ -3510,6 +3522,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       const client = await getMachineRpcClient(message.machineId);
       const response = await client.requestMachineAcpBinaryStatus({
         agentType: message.agentType,
+        includeRuntimeUpdate: message.includeRuntimeUpdate,
         timeoutMs: 30000,
       });
       handleMachineAcpBinaryStatusResponse(
@@ -6119,6 +6132,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const syncTracker = createTrackedRoomSyncTracker(roomId);
     // Track subscription for cleanup
     let roomSub: Awaited<ReturnType<typeof persistedDoc.joinRoom>> | null = null;
+    let attachedReadinessPlane: WorkspaceTargetPlane | null = null;
     let cloudRepairUnsubscribe: (() => void) | null = null;
     let disposed = false;
     let syncLeaseCount = 0;
@@ -6132,6 +6146,36 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     const firstSynced = new Promise<void>((resolve) => {
       resolveFirstSynced = resolve;
     });
+
+    const attachReadinessBinding = (sub: RepoRoomSubscription) => {
+      const nextPlane = targetRouter.getReadinessTransportForRoom({ kind: 'doc', id: roomId });
+      if (attachedReadinessPlane === nextPlane) {
+        return;
+      }
+      attachedReadinessPlane = nextPlane;
+      const nextBinding = sub.subscription(nextPlane);
+      syncTracker.attach(nextBinding);
+      void nextBinding.firstSyncedWithRemote
+        .then(() => {
+          if (disposed || roomSub !== sub || attachedReadinessPlane !== nextPlane) {
+            return;
+          }
+          syncTracker.markFirstSynced();
+          resolveFirstSynced?.();
+          resolveFirstSynced = null;
+        })
+        .catch(() => {
+          // Subscription status transitions drive error/reconnecting states.
+        });
+    };
+
+    const rebindReadinessBinding = () => {
+      if (disposed || !roomSub) {
+        return;
+      }
+      attachReadinessBinding(roomSub);
+    };
+    docRoomReadinessRebinders.add(rebindReadinessBinding);
 
     const clearSyncReleaseTimer = () => {
       if (syncReleaseTimer !== null) {
@@ -6159,7 +6203,10 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       if (roomSub) {
         const sub = roomSub;
         roomSub = null;
+        attachedReadinessPlane = null;
         sub.unsubscribe();
+      } else {
+        attachedReadinessPlane = null;
       }
       // unsubscribe() does not emit a status change, and aborting an in-flight
       // join may happen before or after attach(). Reset to idle so the room-sync
@@ -6211,7 +6258,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                   return;
                 }
                 roomSub = joinedSub;
-                syncTracker.attach(readinessBindingForDocRoom(joinedSub, roomId));
+                attachedReadinessPlane = null;
+                attachReadinessBinding(joinedSub);
                 cloudRepairUnsubscribe?.();
                 cloudRepairUnsubscribe = watchCloudBindingForRepair(joinedSub);
               },
@@ -6319,6 +6367,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       sessionData,
       dispose: () => {
         disposed = true;
+        docRoomReadinessRebinders.delete(rebindReadinessBinding);
         sharedWindowDocuments.delete(roomId);
         materializedSessionIds.delete(sessionId);
         stopSyncNow();
@@ -6425,9 +6474,38 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
 
     const syncTracker = createTrackedRoomSyncTracker(roomId);
     let roomSub: Awaited<ReturnType<typeof persistedDoc.joinRoom>> | null = null;
+    let attachedReadinessPlane: WorkspaceTargetPlane | null = null;
     let cloudRepairUnsubscribe: (() => void) | null = null;
     let disposed = false;
     const syncAbort = new AbortController();
+
+    const attachReadinessBinding = (sub: RepoRoomSubscription) => {
+      const nextPlane = targetRouter.getReadinessTransportForRoom({ kind: 'doc', id: roomId });
+      if (attachedReadinessPlane === nextPlane) {
+        return;
+      }
+      attachedReadinessPlane = nextPlane;
+      const nextBinding = sub.subscription(nextPlane);
+      syncTracker.attach(nextBinding);
+      void nextBinding.firstSyncedWithRemote
+        .then(() => {
+          if (disposed || roomSub !== sub || attachedReadinessPlane !== nextPlane) {
+            return;
+          }
+          syncTracker.markFirstSynced();
+        })
+        .catch(() => {
+          // Subscription status transitions drive error/reconnecting states.
+        });
+    };
+
+    const rebindReadinessBinding = () => {
+      if (disposed || !roomSub) {
+        return;
+      }
+      attachReadinessBinding(roomSub);
+    };
+    docRoomReadinessRebinders.add(rebindReadinessBinding);
 
     const firstSynced = waitForPromiseOrAbort(transportReady.promise, syncAbort.signal).then(
       async () => {
@@ -6451,7 +6529,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
                 return;
               }
               roomSub = joinedSub;
-              syncTracker.attach(readinessBindingForDocRoom(joinedSub, roomId));
+              attachedReadinessPlane = null;
+              attachReadinessBinding(joinedSub);
               cloudRepairUnsubscribe?.();
               cloudRepairUnsubscribe = watchCloudBindingForRepair(joinedSub);
             },
@@ -6490,6 +6569,8 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       subscribe: (listener) => mirror.subscribe(listener),
       dispose: () => {
         disposed = true;
+        docRoomReadinessRebinders.delete(rebindReadinessBinding);
+        attachedReadinessPlane = null;
         syncAbort.abort();
         cloudRepairUnsubscribe?.();
         cloudRepairUnsubscribe = null;

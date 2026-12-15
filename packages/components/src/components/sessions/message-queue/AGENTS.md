@@ -40,9 +40,9 @@ Prior intent:
 
 Queue-bound sends held in memory (`runtime.pendingSends`) while attachments
 prepare render here as local rows (`pending-queue-row.tsx`) after the real items,
-never in `mq` and never in the conversation stream. They are display-only (retry
-and cancel only; no drag, edit or steer) and are hidden by `userTurnId` once the
-real item exists. A failed local row shows its failure reason under its text, so
+never in `mq` and never in the conversation stream. They have no drag or steer
+and are hidden by `userTurnId` once the real item exists; failed local rows and
+failed held queue edits can retry, cancel, or return to the composer for editing. A failed local row shows its failure reason under its text, so
 the sender can see what failed and what to do before choosing Continue sending.
 Continue sending replaces the button with a loading status for at least a short
 interval, so a retry that fails again at once still visibly registers; a

@@ -34,9 +34,11 @@ export function createSpreadsheetClipboard(
 }
 
 export async function writeSpreadsheetClipboard(
-  data: SpreadsheetClipboard | Promise<SpreadsheetClipboard>
+  data: SpreadsheetClipboard | Promise<SpreadsheetClipboard>,
+  ownerWindow: Window & typeof globalThis = window
 ): Promise<void> {
   // Start the write during the gesture, before worker reads consume user activation in Safari.
+  const { navigator, ClipboardItem, Blob } = ownerWindow;
   if (typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function') {
     const result = Promise.resolve(data);
     const write = navigator.clipboard.write([
@@ -49,6 +51,6 @@ export async function writeSpreadsheetClipboard(
     // generic ClipboardItem rejection, while still observing clipboard denial.
     await Promise.all([result, write]);
   } else {
-    await copyTextToClipboard((await data).text);
+    await copyTextToClipboard((await data).text, ownerWindow);
   }
 }

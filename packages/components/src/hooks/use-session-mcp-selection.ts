@@ -2,9 +2,11 @@ import { createStore, createStaticStore, type MutableStore } from '@lody/platfor
 import { useStoreValue } from '@lody/platform/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
+import { useTranslation } from 'react-i18next';
 import {
   getEffectiveDefaultMcpIds,
   getProjectMcpKey,
+  type AgentConfigMeta,
   type MachineId,
   type McpServerId,
   type ProjectRef,
@@ -83,6 +85,7 @@ function recoveryStore(runtime: WorkspaceRuntime) {
 export function useSessionMcpSelection(
   persistedIds: readonly McpServerId[] | undefined,
   options: {
+    agent?: Pick<AgentConfigMeta, 'cliType' | 'agentType'>;
     existingSession?: boolean;
     disabled?: boolean;
     /** The draft/session the composer edits; a different one starts clean. */
@@ -90,7 +93,9 @@ export function useSessionMcpSelection(
     defaultsTarget?: SessionMcpDefaultsTarget;
   } = {}
 ): SessionMcpSelection {
-  const { existingSession, disabled, scopeKey, defaultsTarget } = options;
+  const { agent, existingSession, disabled, scopeKey, defaultsTarget } = options;
+  const { t } = useTranslation();
+  const isAntigravity = agent?.cliType === 'builtin' && agent.agentType === 'antigravity';
   const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
   const { openSettings } = useOpenSettings();
   const recoveryGeneration = useRef(0);
@@ -180,30 +185,44 @@ export function useSessionMcpSelection(
 
   /* MCP lives in the composer's "+" menu (second level), not the footer row: it
      is a per-turn attachment-shaped choice, not a run knob. */
-  const menu = useMemo<AttachmentAddMenuMcp | undefined>(
-    () =>
-      servers.length > 0
-        ? {
-            servers,
-            selectedIds,
-            onSelectedIdsChange: setSelectedIds,
-            existingSession: existingSession ?? false,
-            disabled: disabled ?? false,
-            onManageMcp: () => openMcpSettings(),
-            onOpenServer: openMcpSettings,
-          }
-        : undefined,
-    [
-      disabled,
-      existingSession,
-      menuMachineId,
-      openMcpSettings,
-      openSettings,
-      selectedIds,
+  const menu = useMemo<AttachmentAddMenuMcp | undefined>(() => {
+    if (!servers.length) return;
+    // A large combined catalog can hide Lody tools in Antigravity. Only an explicit
+    // choice clears the workspace list. The CLI mounts built-in Lody independently.
+    const disableAll = isAntigravity
+      ? {
+          active: selectedIds.length === 0,
+          label: t('session.mcp.noWorkspace', 'No workspace MCP servers'),
+          hint: selectedIds.length
+            ? t(
+                'session.mcp.antigravityHint',
+                'Missing Lody tools in Antigravity? Try this option to keep Lody enabled without workspace servers.'
+              )
+            : undefined,
+          onSelect: () => setSelectedIds([]),
+        }
+      : undefined;
+    return {
       servers,
-      setSelectedIds,
-    ]
-  );
+      selectedIds,
+      onSelectedIdsChange: setSelectedIds,
+      existingSession: existingSession ?? false,
+      disabled: disabled ?? false,
+      onManageMcp: () => openMcpSettings(),
+      onOpenServer: openMcpSettings,
+      disableAll,
+      menuLabel: disableAll?.active ? disableAll.label : undefined,
+    };
+  }, [
+    disabled,
+    existingSession,
+    isAntigravity,
+    openMcpSettings,
+    selectedIds,
+    servers,
+    setSelectedIds,
+    t,
+  ]);
 
   const retryDefaults = useCallback(() => {
     if (runtime && failed) retryWorkspaceCatalog(runtime);

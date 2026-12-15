@@ -1,5 +1,9 @@
-import { resolveSessionLogicalParentId, type SessionMeta } from '@lody/shared';
-import { normalizeSessionRowId } from '@lody/shared/status-view';
+import type { SessionMeta } from '@lody/shared';
+import {
+  normalizeSessionRowId,
+  resolveStatusViewParentRowId,
+  type StatusViewParentRecord,
+} from '@lody/shared/status-view';
 
 /**
  * The sidebar's "opened by" tree. The implementation lives in `@lody/shared`
@@ -23,29 +27,59 @@ export type SidebarRowRelationFields = {
   openedByRowSessionId?: string | null;
 };
 
+/** The relation fields a parent lookup reads; `isArchived` rows are passed over. */
+export type SidebarParentRecord = StatusViewParentRecord & { isArchived?: boolean };
+
 /**
- * Resolves the sidebar ROW id a Session nests under, composing directly on
- * `@lody/shared`'s `resolveSessionLogicalParentId`:
- * - `parentConversationId === null` → `null` (standalone, never nests).
- * - Non-empty `parentConversationId` → resolved to its root row.
- * - `parentConversationId === undefined` → uses `openedBySessionId` (and
- *   `openedByRootSessionId` only when `openedBySessionId` is present, never
- *   promoting route-only records into parented rows).
+ * Every known conversation by id, so a parent walk can map a Tab to its owner and
+ * pass over an archived ancestor. Pass the full active list (child Tabs included)
+ * and, where a surface has them, the archived metas.
+ */
+export type SidebarParentLookup = (sessionId: string) => SidebarParentRecord | undefined;
+
+export function buildSidebarParentLookup(
+  ...lists: ReadonlyArray<readonly SidebarParentRecord[] | null | undefined>
+): SidebarParentLookup {
+  const byId = new Map<string, SidebarParentRecord>();
+  for (const list of lists) {
+    for (const record of list ?? []) if (!byId.has(record.id)) byId.set(record.id, record);
+  }
+  return (sessionId) => byId.get(sessionId);
+}
+
+const NO_PARENT_RECORDS: SidebarParentLookup = () => undefined;
+const ACTIVE_RECORDS_ARE_ROWS = (record: SidebarParentRecord) => record.isArchived !== true;
+/** `isRow` for a list of archived conversations, whose rows are archived themselves. */
+export const ALL_PARENT_RECORDS_ARE_ROWS = (_record: SidebarParentRecord) => true;
+
+/**
+ * The sidebar ROW id a conversation nests under: the shared
+ * `resolveStatusViewParentRowId` rule every surface and the Status view write
+ * planner use. `parentConversationId === null` never nests; a set one wins;
+ * otherwise `openedBySessionId`, with `openedByRootSessionId` only while that
+ * opener is unknown. A Tab maps to its owner and an archived ancestor is passed
+ * over for its own parent (`isRow`; an archived list passes
+ * {@link ALL_PARENT_RECORDS_ARE_ROWS}). Without a lookup the logical parent id
+ * is returned as is.
  */
 export function resolveSidebarLogicalParentRowId(
   session: Pick<
     SessionMeta,
-    'parentConversationId' | 'openedByRootSessionId' | 'openedBySessionId'
+    'id' | 'parentConversationId' | 'openedByRootSessionId' | 'openedBySessionId'
   >,
-  resolveOpenerRowId?: (openerSessionId: string | null | undefined) => string | null
+  lookup: SidebarParentLookup = NO_PARENT_RECORDS,
+  isRow: (record: SidebarParentRecord) => boolean = ACTIVE_RECORDS_ARE_ROWS
 ): string | null {
-  const logicalParentId = resolveSessionLogicalParentId(session);
-  if (!logicalParentId) return null;
-  if (session.parentConversationId === undefined) {
-    const provenanceRoot = normalizeSessionRowId(session.openedByRootSessionId);
-    if (provenanceRoot) return provenanceRoot;
-  }
-  return resolveOpenerRowId?.(logicalParentId) ?? logicalParentId;
+  return resolveStatusViewParentRowId<SidebarParentRecord>(
+    {
+      id: session.id,
+      parentConversationId: session.parentConversationId,
+      openedBySessionId: session.openedBySessionId,
+      openedByRootSessionId: session.openedByRootSessionId,
+    },
+    lookup,
+    isRow
+  );
 }
 
 /**

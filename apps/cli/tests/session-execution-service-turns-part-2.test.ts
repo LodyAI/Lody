@@ -10,6 +10,7 @@ import {
   quotaReservationIdentity,
   SessionStatusFactory,
   type AcpCapabilityCacheEntry,
+  type AcpCommandSummary,
   type AcpConfigOptionSummary,
   type ACPSessionId,
   type AgentConfigId,
@@ -2988,6 +2989,85 @@ describe('Operation Inbox execution boundary', () => {
       await f.close();
     }
   });
+
+  it.each<{
+    atStart: boolean;
+    live?: AcpCommandSummary[];
+    later?: AcpCommandSummary[];
+    revoked?: boolean;
+    delivered: boolean;
+  }>([
+    { atStart: false, live: [{ name: 'compact' }], delivered: true },
+    { atStart: false, later: [{ name: '/compact' }], delivered: true },
+    { atStart: true, live: [], delivered: false },
+    { atStart: false, delivered: false },
+    {
+      atStart: true,
+      live: [{ name: 'compact' }, { name: 'compact', kind: 'skill' }],
+      delivered: false,
+    },
+    { atStart: true, live: [{ name: 'compact' }], revoked: true, delivered: false },
+  ])(
+    'idle compact rechecks native commands at submission (%o)',
+    async ({ atStart, live, later, revoked, delivered }) => {
+      const prompts: ContentBlock[][] = [];
+      const f = inboxExecutionFixture(async (blocks) => {
+        prompts.push(blocks);
+        return { stopReason: 'end_turn' };
+      });
+      let commands = live;
+      f.session.getAcpCapabilities = () => ({
+        modes: [],
+        models: [],
+        availableCommands: atStart ? [{ name: 'compact' }] : undefined,
+      });
+      Object.assign(f.client, {
+        getAvailableCommandsForSession: (id: string) => (id === 'acp-inbox' ? commands : undefined),
+        waitForAvailableCommands: async () => {
+          commands = later;
+          return commands;
+        },
+      });
+      f.service.setAutomationAdmission(
+        async () => true,
+        () => {
+          if (revoked) commands = [];
+          return true;
+        },
+        async () => true
+      );
+      try {
+        await f.service.continueSession({
+          ...f.message,
+          acpSessionConfig: {
+            ...f.message.acpSessionConfig,
+            prompt: '/compact',
+            inputBlocks: [{ type: 'text', text: '/compact' }],
+            _lodyAutomation: {
+              invocationId: 'compact',
+              ruleId: 'idle',
+              ruleRevision: 1,
+              eventRef: 'idle',
+              authorizationUserId: 'user-1',
+              nativeSessionId: 'acp-inbox',
+              maintenance: {
+                kind: 'compact',
+                idleTurnId: 'idle',
+                expiresAt: Number.MAX_SAFE_INTEGER,
+              },
+            },
+          },
+        });
+        const input = (await (await createSessionBackend(f.doc)).readHistory()).find(
+          (turn) => turn.id === f.message.userTurnId
+        );
+        expect(prompts).toEqual(delivered ? [[{ type: 'text', text: '/compact' }]] : []);
+        expect(input?.status).toBe(delivered ? 'handled' : 'failed');
+      } finally {
+        await f.close();
+      }
+    }
+  );
 
   it.each([true, false])(
     'checks the live private provider binding at final automation admission (match=%s)',

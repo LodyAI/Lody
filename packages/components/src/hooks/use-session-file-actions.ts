@@ -15,7 +15,7 @@ import { type CodeCollabContentUnavailableReason, type SessionMeta } from '@lody
 import { localHomeDirAtom, localMachineIdAtom } from '@/atoms/local-probe';
 import { useSessionWorkspacePath } from '@/hooks/use-session-workspace-path';
 import { usePostHog } from '@/lib/posthog-context';
-import { writeTextToClipboard } from '@/lib/clipboard';
+import { useWindowClipboard } from '@/lib/popup-window-context';
 import { capturePostHogEvent, getAnalyticsFileKind } from '@/lib/posthog-analytics';
 import { saveBytesAsFile } from '@/lib/download-file';
 import { isNativeAppShell } from '@/lib/native-platform';
@@ -69,7 +69,8 @@ export type SessionFileMenuItem = {
   readonly id: SessionFileMenuItemId;
   readonly label: string;
   readonly icon: ComponentType<SVGProps<SVGSVGElement> & { size?: string | number }>;
-  readonly run: (filePath: string) => void;
+  /** A detached menu can render actions created by the opener. */
+  readonly run: (filePath: string, writeText?: (text: string) => Promise<boolean>) => void;
   /**
    * Hides an action the given path cannot support instead of letting it fail.
    * Omitted means the action is always offered.
@@ -160,6 +161,7 @@ export function useSessionFileActions({
     downloadFile?(path: string, signal?: AbortSignal): Promise<Uint8Array | null>;
   } | null;
 }): SessionFileActions {
+  const { writeTextToClipboard } = useWindowClipboard();
   const { t } = useTranslation();
   const postHog = usePostHog();
   const nativeShell = isNativeAppShell();
@@ -304,14 +306,14 @@ export function useSessionFileActions({
         },
       });
     },
-    [localMachineId, session?.id, session?.machineId, t, workspacePath]
+    [writeTextToClipboard, localMachineId, session?.id, session?.machineId, t, workspacePath]
   );
 
   const writePathToClipboard = useCallback(
-    (target: string) => {
+    (target: string, writeText = writeTextToClipboard) => {
       if (!target) return;
       void (async () => {
-        const copied = await writeTextToClipboard(target);
+        const copied = await writeText(target);
         if (copied) {
           toast.success(t('sessions.fileViewer.pathCopied', 'File path copied'));
         } else {
@@ -319,7 +321,7 @@ export function useSessionFileActions({
         }
       })();
     },
-    [t]
+    [writeTextToClipboard, t]
   );
 
   /**
@@ -334,25 +336,6 @@ export function useSessionFileActions({
       return resolveHostPath(trimmed) ?? (isAbsoluteFilePath(trimmed) ? trimmed : null);
     },
     [resolveHostPath]
-  );
-
-  /**
-   * Copy the path as the viewer/tree holds it. Absolute external artifacts have
-   * no workspace-relative form, so the menu hides this item for them.
-   */
-  const copyRelativePath = useCallback(
-    (filePath: string) => {
-      writePathToClipboard(filePath.trim());
-    },
-    [writePathToClipboard]
-  );
-
-  const copyAbsolutePath = useCallback(
-    (filePath: string) => {
-      const target = resolveAbsoluteFilePath(filePath);
-      if (target) writePathToClipboard(target);
-    },
-    [resolveAbsoluteFilePath, writePathToClipboard]
   );
 
   const copyPath = useCallback(
@@ -786,9 +769,9 @@ export function useSessionFileActions({
         id: 'copy-relative-path',
         label: t('sessions.fileViewer.copyRelativePath', 'Copy relative path'),
         icon: Copy,
-        run: (filePath) => {
+        run: (filePath, writeText) => {
           trackFileAction('copy_path', 'file_menu', filePath);
-          copyRelativePath(filePath);
+          writePathToClipboard(filePath.trim(), writeText);
         },
         isAvailable: (filePath) => !isAbsoluteFilePath(filePath),
       },
@@ -796,9 +779,10 @@ export function useSessionFileActions({
         id: 'copy-absolute-path',
         label: t('sessions.fileViewer.copyAbsolutePath', 'Copy absolute path'),
         icon: Copy,
-        run: (filePath) => {
+        run: (filePath, writeText) => {
           trackFileAction('copy_path', 'file_menu', filePath);
-          copyAbsolutePath(filePath);
+          const target = resolveAbsoluteFilePath(filePath);
+          if (target) writePathToClipboard(target, writeText);
         },
         isAvailable: (filePath) => resolveAbsoluteFilePath(filePath) !== null,
       },
@@ -841,8 +825,7 @@ export function useSessionFileActions({
     }
     return items;
   }, [
-    copyAbsolutePath,
-    copyRelativePath,
+    writePathToClipboard,
     download,
     localHost,
     nativeShell,

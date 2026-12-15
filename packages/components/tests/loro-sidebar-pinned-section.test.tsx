@@ -498,6 +498,63 @@ describe('LoroSidebar pinned section', () => {
     ).toBeTruthy();
   });
 
+  it('ends Workspace mode with the Settled section after every group', () => {
+    const settledItem = {
+      id: 'settled-session',
+      kind: 'chat' as const,
+      title: 'Settled conversation',
+      sectionLabel: 'Chats',
+      subtitle: 'lody-app',
+      latestMessageAt: new Date('2026-07-10T09:00:00.000Z'),
+      settledAt: Date.parse('2026-07-11T09:00:00.000Z'),
+    };
+    const settledRow = {
+      id: 'settled-session',
+      tier: 'settled' as const,
+      children: [],
+      activityAt: Date.parse('2026-07-10T09:00:00.000Z'),
+      unread: false,
+      snoozedUntil: null,
+      woken: false,
+      idle: false,
+      canManage: true,
+      canPrefer: true,
+    };
+    renderSidebar({
+      organizeMode: 'workspace',
+      updatedItems: [settledItem],
+      statusTiers: { focus: [], later: [], settled: [settledRow] },
+      updatedBucketsCollapsed: { settled: false },
+      onToggleUpdatedBucket: vi.fn(),
+      sessionListProps: {
+        sessions: [
+          {
+            sessionId: 'regular-session',
+            title: 'Regular conversation',
+            repoFullName: 'loro-dev/lody',
+            branchName: '',
+            latestMessageAt: new Date('2026-07-14T09:00:00.000Z'),
+            addedLines: 0,
+            deletedLines: 0,
+            isWorking: false,
+            hasUnreadMessages: false,
+            isOffline: false,
+            isWaitingPermission: false,
+          },
+        ],
+        repos: [{ repoFullName: 'loro-dev/lody', collapsed: false }],
+      },
+    });
+    const regularRow = container?.querySelector('[data-sidebar-session-id="regular-session"]');
+    const row = container?.querySelector('[data-sidebar-updated-id="settled-session"]');
+    expect(row?.textContent).toContain('lody-app');
+    expect(
+      regularRow?.compareDocumentPosition(row as Node) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+    const headers = Array.from(container!.querySelectorAll('[data-sidebar-section-header]'));
+    expect(headers.at(-1)?.textContent).toBe('Settled1');
+  });
+
   it('keeps the filter reachable when the workspace scope hides every section', () => {
     const onChatScopeChange = vi.fn();
     renderSidebar({
@@ -1532,7 +1589,9 @@ describe('LoroSidebar pinned section', () => {
       };
 
       renderSidebar({ ...sharedProps, organizeMode: 'status', onSettleUpdatedItem: undefined });
-      expect(rowOf('custom-row').querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+      expect(
+        rowOf('custom-row').querySelector('button[aria-label="Archive session"]')
+      ).not.toBeNull();
       expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
 
       for (const organizeMode of ['updated', 'workspace'] as const) {
@@ -1546,7 +1605,9 @@ describe('LoroSidebar pinned section', () => {
             />
           );
         });
-        expect(rowOf('custom-row').querySelector('button[aria-label="Archive session"]')).not.toBeNull();
+        expect(
+          rowOf('custom-row').querySelector('button[aria-label="Archive session"]')
+        ).not.toBeNull();
         expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
         const menuItems = await openRowContextMenu('custom-row');
         expect(menuItems.map((entry) => entry.textContent)).not.toContain('Settle');

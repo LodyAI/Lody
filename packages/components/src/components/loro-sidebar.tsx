@@ -25,7 +25,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { useAtomValue, useStore } from 'jotai';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import {
   BOOT_SHELL_SIDEBAR_WIDTH,
   getNavigationSidebarDefaultWidth,
@@ -89,6 +89,7 @@ import {
 } from './session-list';
 import {
   SidebarUpdatedSessionList,
+  type SidebarStatusTiers,
   type SidebarUpdatedBucketKey,
   type SidebarUpdatedItem,
   type SidebarUpdatedSessionListLabels,
@@ -708,8 +709,16 @@ export interface LoroSidebarProps {
   chatScope?: LoroSidebarChatScope;
   /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
   chatScopeNarrowed?: boolean;
-  /** Items rendered when {@link organizeMode} is 'updated' or 'status'. */
+  /**
+   * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
+   * source of the Settled section every organize mode ends with.
+   */
   updatedItems?: SidebarUpdatedItem[];
+  /**
+   * The shared layout's Focus, Later and Settled rows: the Status view renders
+   * them as laid out, and the other organize modes end with its Settled section.
+   */
+  statusTiers?: SidebarStatusTiers;
   /** Pinned sessions rendered as a dedicated section above every organize mode. */
   pinnedItems?: SidebarUpdatedItem[];
   /** Whether the dedicated pinned section is collapsed. */
@@ -1334,6 +1343,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   chatScope = 'my',
   chatScopeNarrowed = false,
   updatedItems,
+  statusTiers,
   pinnedItems,
   pinnedSectionCollapsed = false,
   pinnedSections,
@@ -2210,6 +2220,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       isMobile={isMobile}
                       isLoading={updatedIsLoading}
                       grouping={organizeMode === 'status' ? 'status' : 'recency'}
+                      statusTiers={statusTiers}
                       showProjectContext={showUpdatedProjectNames}
                       selectedItemId={updatedSelectedItemId ?? null}
                       labels={mergedLabels.updated}
@@ -2269,6 +2280,36 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   ) : null}
                   {afterSessionListContent}
+                  {statusTiers?.settled.length ? (
+                    // Settled conversations leave their groups for one section at the end.
+                    <SidebarUpdatedSessionList
+                      items={updatedItems ?? []}
+                      now={now}
+                      isMobile={isMobile}
+                      grouping="settled"
+                      statusTiers={statusTiers}
+                      selectedItemId={updatedSelectedItemId ?? null}
+                      labels={mergedLabels.updated}
+                      collapsedBuckets={updatedBucketsCollapsed}
+                      revealedRowsByBucket={updatedRevealedRows}
+                      onSelectItem={onSelectUpdatedItem}
+                      onToggleBucket={onToggleUpdatedBucket}
+                      onShowMore={onShowMoreUpdatedRows}
+                      onShowLess={onShowLessUpdatedRows}
+                      onArchiveItem={onArchiveUpdatedItem}
+                      onMarkItemUnread={onMarkUpdatedItemUnread}
+                      onRenameItem={onRenameUpdatedItem}
+                      onSetItemParentConversation={onSetUpdatedItemParentConversation}
+                      onTogglePinItem={onToggleUpdatedItemPinned}
+                      onSnoozeItem={onSnoozeUpdatedItem}
+                      onSettleItem={onSettleUpdatedItem}
+                      onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                      onCopyItemUrl={onCopyUpdatedItemUrl}
+                      onShareItemWithTeam={onShareUpdatedItemWithTeam}
+                      onOpenPullRequest={onOpenUpdatedItemPullRequest}
+                      getItemHref={getUpdatedItemHref}
+                    />
+                  ) : null}
                 </>
               )}
               {organizeMode === 'workspace' && !topContent && !sessionListProps ? (

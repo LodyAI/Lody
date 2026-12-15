@@ -117,6 +117,38 @@ Reach for lowercase `<svg>` when drawing charts, gauges, geometric annotations, 
 - Keep `font-size` between `9` and `12` on a `320`–`480` wide `viewBox`; use `font-weight="600"` for primary labels and `400` for annotations.
 - Layer surfaces with `fill="currentColor"` and restrained `fill-opacity` steps (`.06`, `.12`, `.24`), reserving at most one semantic accent color for the focal datum.
 
+### Minimal Marks: Bars, Markers, and Rules
+
+Bars and markers need only `rect`, `circle`, and `line` — keep every coordinate on the same `viewBox` grid and paint with `currentColor` opacities:
+
+```genui
+<svg viewBox="0 0 240 80" role="img" aria-label="Queue depth">
+  <rect x="0" y="20" width="240" height="16" rx="4" fill="currentColor" fill-opacity="0.08" />
+  <rect x="0" y="20" width="156" height="16" rx="4" fill="currentColor" fill-opacity="0.28" />
+  <line x1="0" y1="48" x2="240" y2="48" stroke="currentColor" stroke-opacity="0.32" stroke-dasharray="3 2" />
+  <circle cx="12" cy="60" r="4" fill="currentColor" fill-opacity="0.5" />
+  <svg:text x="24" y="64" font-size="10">156 queued · 84 running</svg:text>
+</svg>
+```
+
+### Curves, Polygons, and Mixed-Weight Labels
+
+`polyline`, `polygon`, `ellipse`, and `path` cover trends and rings; group related marks in `g` so one `transform` moves them together, and nest `svg:tspan` inside `svg:text` for mixed type weights:
+
+```genui
+<svg viewBox="0 0 240 80" role="img" aria-label="Request trend">
+  <g transform="translate(0 6)">
+    <ellipse cx="120" cy="34" rx="108" ry="26" fill="currentColor" fill-opacity="0.06" />
+    <polyline points="16,58 64,38 112,46 160,20 224,28" fill="none" stroke="currentColor" stroke-width="2" />
+    <polygon points="16,66 36,56 56,64" fill="currentColor" fill-opacity="0.24" />
+    <path d="M16 20 Q 120 -8 224 20" fill="none" stroke="currentColor" stroke-opacity="0.4" stroke-dasharray="3 2" />
+  </g>
+  <svg:text x="12" y="74" font-size="10" font-weight="600">
+    p95 <svg:tspan font-weight="400" fill-opacity="0.6">· last 24 h</svg:tspan>
+  </svg:text>
+</svg>
+```
+
 ### Worked Exemplar: State-Driven Latency Budget Meter
 
 `<svg>` attributes accept `{expr}` values and `{list.map(...)}` children, allowing controls to drive vector geometry directly:

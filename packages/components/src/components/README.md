@@ -130,8 +130,9 @@ Status organize mode lists the same rows as Updated below the Pinned area, in th
 Focus, Later and Settled tiers of the [Status view Spec](../../../../specs/sidebar-status-view.md).
 The shared Status view in `packages/shared/src/status-view/` decides each row's tier,
 order and opened-by nesting and plans every Status and pin-section write;
-`buildSidebarUpdatedBuckets` adapts its tiers for both the renderer and keyboard
-navigation, and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
+`buildSidebarUpdatedBuckets` renders the layout's tiers in layout order for both the
+renderer and keyboard navigation (Workspace and Updated end with the layout's Settled
+tier as one collapsed section; `lib/sidebar-status-group.ts` picks the idle rows), and `hooks/use-session-actions.ts` performs the planned writes. Focus stays
 mounted while empty as a drop target, only Settled folds behind Show all, and tier
 collapse and Show all share Updated's persisted per-bucket maps. Members who cannot
 write shared state (an encrypted workspace's Guest, a read-only membership) are not
@@ -148,6 +149,12 @@ into the neighbor the planner takes, for the sidebar and the Storybook playgroun
   `localProjectCreateDirectory`. Creation enters the new directory; Add registers it
   separately. Errors preserve the name, and pending operations cannot be repeated.
   [Decision and verification](../../../../.agents/notes/implemented/feature/2026-10-14-remote-directory-creation.md).
+
+- [Startup assets](startup-assets.tsx) reports a required layout import failure
+  only when its fallback commits. Desktop signals readiness in the workspace
+  shell. Mobile waits for its layout and, on stack routes, the visible stack.
+  [Recovery ownership](../../../../.agents/notes/implemented/architecture/2026-12-14-workspace-startup-imports.md)
+  explains why the same layout import can be optional during warm-up.
 
 - Entry and workspace-gate redirects use `BootNavigate` to hint target geometry;
   `PreloadedMainLayout` owns the boot-shell Suspense fallback. Inside `RootOutlet`'s

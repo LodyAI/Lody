@@ -305,6 +305,71 @@ it('keeps the remote Keychain editor outside plugin event ancestry and returns o
   }
 });
 
+it('saves only the declared settings a reader changed, in the type the manifest declares', async () => {
+  const { settingsFields } = await import('../src/plugins/settings-fields');
+  const signal = new AbortController();
+  const writes: unknown[] = [];
+  const entry = {
+    workspaceId: 'ws',
+    pluginId: 'example',
+    dev: {
+      manifest: {
+        config: {
+          label: { type: 'string', label: 'Label', scope: 'machine' },
+          retries: { type: 'number', label: 'Retries', scope: 'machine' },
+        },
+      },
+    },
+  };
+  const machine = {
+    ...entry,
+    control: async (action: string, changes: unknown) => {
+      writes.push({ action, changes });
+    },
+  };
+  const { PluginConfigForm } = settingsFields(
+    entry as never,
+    signal.signal,
+    () => machine as never
+  );
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  try {
+    await act(async () =>
+      root.render(
+        <PluginConfigForm
+          scope="machine"
+          target={{ workspaceId: 'ws', machineId: 'remote' } as never}
+        />
+      )
+    );
+    const save = container.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    // A form nobody has edited has nothing to write.
+    expect(save.disabled).toBe(true);
+
+    // Each field is named by its row's label, never by a second copy of the text.
+    const label = container.querySelector<HTMLInputElement>(
+      'input[aria-labelledby="plugin-config-example-label"]'
+    )!;
+    expect(label).not.toBeNull();
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(label, 'synthetic');
+      label.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(save.disabled).toBe(false);
+
+    await act(async () => {
+      label.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(writes).toEqual([{ action: 'configure', changes: { label: 'synthetic' } }]);
+  } finally {
+    signal.abort();
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it('surfaces a built-in extension settings page on the workspace installation that contributes it', async () => {
   const { WorkspaceClientPlugins } = await import('../src/plugins/client-host-provider');
   const { builtinClientCatalog, setBuiltinClientPluginEnabled } =
@@ -520,6 +585,84 @@ it('surfaces unfinished work separately from failed cleanup and wires recovery a
   }
 });
 
+it('writes a setup field the plugin has not stored, then only the fields a reader edited', async () => {
+  await import('../src/i18n');
+  const { PluginInspector } = await import('../src/components/settings/plugin-inspector');
+  const { pluginManifestSchema } = await import('@lody/shared/plugins/manifest-schema');
+  const manifest = pluginManifestSchema.parse({
+    id: 'workflow-monitor',
+    sdk: '^1.0.0',
+    version: '1.0.0',
+    title: 'Workflow Monitor',
+    machine: 'internal',
+    config: {
+      endpoint: { type: 'string', label: 'Endpoint', scope: 'client' },
+      verbose: { type: 'boolean', label: 'Verbose', scope: 'client' },
+    },
+  });
+  const writes: Array<{ action: string; changes?: Record<string, unknown> }> = [];
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  const renderInspector = (overrides: {
+    configured?: string[];
+    preferences?: Record<string, string | boolean>;
+  }) =>
+    root.render(
+      <PluginInspector
+        canControl
+        perform={async (action, changes) => {
+          writes.push({ action, changes });
+        }}
+        inspection={{
+          manifest,
+          lifecycle: 'Stopped',
+          registrations: [],
+          diagnostics: [],
+          logs: [],
+          preferences: {},
+          configured: [],
+          ...overrides,
+        }}
+      />
+    );
+  const button = (text: string) =>
+    [...document.querySelectorAll('button')].find((node) => node.textContent?.trim() === text);
+  const submit = async () => {
+    const form = document.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+  };
+  try {
+    await act(async () => renderInspector({}));
+    await act(async () => button('Configure')?.click());
+    expect(document.body.textContent).toContain('Configuration');
+    // A field the machine never stored is stated, so its default reaches the plugin.
+    await submit();
+    expect(writes).toEqual([{ action: 'configure', changes: { verbose: false } }]);
+
+    writes.length = 0;
+    await act(async () =>
+      renderInspector({ configured: ['verbose'], preferences: { verbose: true } })
+    );
+    await act(async () => button('Configure')?.click());
+    const endpoint = document.querySelector<HTMLInputElement>('input[id="plugin-setup-endpoint"]')!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setValue.call(endpoint, 'https://example.test');
+      endpoint.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await submit();
+    // The stored switch keeps its value: only the edited field is written.
+    expect(writes).toEqual([
+      { action: 'configure', changes: { endpoint: 'https://example.test' } },
+    ]);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 it('renders plugin cards with author/stage badges, toggles host switch, and opens preferences dialog with secondary switch', async () => {
   await import('../src/i18n');
   const { Provider, createStore } = await import('jotai');
@@ -620,11 +763,8 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     await import('../src/plugins/builtins/pulse/model');
   const { clearPulseTurnSampleCache } =
     await import('../src/plugins/builtins/pulse/use-pulse-sampler');
-  const {
-    builtinClientCatalog,
-    isBuiltinClientPluginEnabled,
-    setBuiltinClientPluginEnabled,
-  } = await import('../src/plugins/builtins/catalog');
+  const { builtinClientCatalog, isBuiltinClientPluginEnabled, setBuiltinClientPluginEnabled } =
+    await import('../src/plugins/builtins/catalog');
   const { WorkspaceClientPlugins, WorkspaceClientPluginsContext } =
     await import('../src/plugins/client-host-provider');
   const { createWorkspacePluginRegistry } =
@@ -673,7 +813,9 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
       agentType: 'codex',
       lastModel: { modelId: 'gpt-6.1-sol', name: 'gpt-6.1-sol' },
       contextWindowUsage: { usedTokens: 184_000, maxTokens: 200_000 },
-      pullRequests: [{ url: 'https://github.com/LodyAI/Lody/pull/42', state: 'merged', draft: false }],
+      pullRequests: [
+        { url: 'https://github.com/LodyAI/Lody/pull/42', state: 'merged', draft: false },
+      ],
       unpublishedChanges: true,
     },
     {

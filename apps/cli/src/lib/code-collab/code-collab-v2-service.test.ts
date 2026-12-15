@@ -707,6 +707,37 @@ describe('CodeCollabV2Service text RPC boundary', () => {
     });
   });
 
+  it('publishes ordinary changes after a turn with an untracked embedded repository', async () => {
+    await withWorkspace(async (workspaceRoot) => {
+      await initGitRepoWithCommit(workspaceRoot);
+      await writeFile(path.join(workspaceRoot, 'base.txt'), 'base\n');
+      await gitCommitAll(workspaceRoot, 'outer');
+      const nested = path.join(workspaceRoot, 'nested');
+      await mkdir(nested);
+      await initGitRepoWithCommit(nested);
+      await writeFile(path.join(nested, 'inside.txt'), 'tracked only by the nested repository\n');
+      await gitCommitAll(nested, 'inner');
+      await writeFile(path.join(workspaceRoot, 'outside.txt'), 'new\n');
+      const published: CodeCollabV2FileIndexPublication[] = [];
+      const service = new CodeCollabV2Service({
+        resolveWorkspace: makeResolver(workspaceRoot),
+        publishFileIndex: async (state) => {
+          published.push(state);
+          return { changed: true };
+        },
+      });
+      try {
+        await service.refreshSharedStateAfterTurn({ sessionId: SESSION_ID });
+        const last = published.at(-1);
+        expect(last?.fileIndex['outside.txt']).toEqual({ kind: 'file', change: { diff: [1, 0] } });
+        expect(last?.fileIndex['nested/']).toBeUndefined();
+        expect(last?.allChangesDiffStats).toEqual({ files: 1, allChange: { add: 1, del: 0 } });
+      } finally {
+        service.dispose();
+      }
+    });
+  });
+
   it('invalidates only a changed file when its line counts stay equal', async () => {
     await withWorkspace(async (workspaceRoot) => {
       await initGitRepoWithCommit(workspaceRoot);

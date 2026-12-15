@@ -15,7 +15,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { AnimatePresence, motion } from 'framer-motion';
 import { Button } from '@lody/ui/button';
 import * as stylex from '@stylexjs/stylex';
-import { cn } from '@/lib/utils';
+import { cn } from '@lody/views/lib/cn';
 import { TourStill, type TourStillDebugOptions } from './tour/tour-still';
 import { DEFAULT_TOUR_IDENTITY, type TourIdentity } from './tour/tour-fixtures';
 import type { TourAppTracks, TourConfigurationState } from './tour/tour-app';
