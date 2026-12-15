@@ -192,7 +192,7 @@ impl CloudCoordinator {
                     });
                     let outcome = tokio::select! {
                         _=active.cancel.cancelled()=>return,
-                        v=tokio::time::timeout(Duration::from_secs(180),task)=>v.ok().and_then(Result::ok).and_then(Result::ok)
+                        v=tokio::time::timeout(Duration::from_secs(310),task)=>v.ok().and_then(Result::ok).and_then(Result::ok)
                     };
                     let failure_code = outcome.as_ref().and_then(|v| v["failureCode"].as_str());
                     let status = match outcome.as_ref() {

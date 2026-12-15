@@ -2445,3 +2445,56 @@ fn configure_workspace_remote_sets_canonical_lody_bucket_and_routes() {
         "default routes exclude RoostStream until A2 integrates lody_workspace_roost_route"
     );
 }
+
+#[test]
+fn write_acp_auth_methods_succeeds_for_pending_provider_setup_config() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort};
+    use serde_json::json;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = WorkspaceId("ws-setup-auth-methods".to_string());
+    let mid = MachineId("m-setup-auth".to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+
+    let saved = hub
+        .control_machine_agents(
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "11111111-1111-4111-8111-111111111111",
+                "expectedRevision": null,
+                "setup": true,
+                "_now": 1_000,
+                "config": {
+                    "id": "cfg-claude-setup",
+                    "machineId": "m-setup-auth",
+                    "name": "Claude",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {}
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["ok"], json!(true));
+
+    let methods = json!([{
+        "id": "claude-ai-login",
+        "name": "Claude subscription",
+        "type": "terminal",
+        "args": ["auth", "login", "--claudeai"]
+    }]);
+    hub.write_acp_auth_methods(&ws, &mid.0, "cfg-claude-setup", &methods)
+        .expect("write_acp_auth_methods must succeed for pending providerSetup");
+
+    let mf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+    let row = hub
+        .flock_get_value(&ws, &mf_room, &["acpCapability", "cfg-claude-setup"])
+        .unwrap()
+        .expect("acpCapability row written");
+    assert_eq!(row["cliType"], json!("builtin"));
+    assert_eq!(row["agentType"], json!("claude"));
+    assert_eq!(row["authMethods"], methods);
+}

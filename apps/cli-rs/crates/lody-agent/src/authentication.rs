@@ -49,6 +49,7 @@ struct ActiveAuthHandle {
     cancelled: AtomicBool,
     stdin: Mutex<Option<ChildStdin>>,
     accepts_code: AtomicBool,
+    code_submitted: AtomicBool,
     interaction: Mutex<Option<PendingInteraction>>,
     interaction_cv: Condvar,
 }
@@ -60,6 +61,7 @@ impl ActiveAuthHandle {
             cancelled: AtomicBool::new(false),
             stdin: Mutex::new(None),
             accepts_code: AtomicBool::new(false),
+            code_submitted: AtomicBool::new(false),
             interaction: Mutex::new(None),
             interaction_cv: Condvar::new(),
         })
@@ -79,25 +81,30 @@ impl ActiveAuthHandle {
     }
 
     fn submit_code(&self, code: &str) -> bool {
-        if let Some(stdin) = self.stdin.lock().expect("auth stdin lock").as_mut() {
-            if code.contains(['\r', '\n', '\0']) || !self.accepts_code.swap(false, Ordering::SeqCst)
-            {
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.contains(['\r', '\n', '\0']) {
+            return false;
+        }
+        let mut stdin_guard = self.stdin.lock().expect("auth stdin lock");
+        if stdin_guard.is_some() {
+            if !self.accepts_code.swap(false, Ordering::SeqCst) {
                 return false;
             }
-            let line = format!("{code}\n");
-            if stdin
-                .write_all(line.as_bytes())
-                .and_then(|()| stdin.flush())
-                .is_ok()
-            {
-                return true;
+            if let Some(mut stdin) = stdin_guard.take() {
+                self.code_submitted.store(true, Ordering::SeqCst);
+                let line = format!("{trimmed}\n");
+                return stdin
+                    .write_all(line.as_bytes())
+                    .and_then(|()| stdin.flush())
+                    .is_ok();
             }
         }
+        drop(stdin_guard);
         let mut slot = self.interaction.lock().expect("auth interaction lock");
         if let Some(pending) = slot.as_mut() {
             pending.reply = Some(InteractionReply::Accept {
                 method_id: None,
-                content: Some(json!({ "code": code })),
+                content: Some(json!({ "code": trimmed })),
             });
             self.interaction_cv.notify_all();
             return true;
@@ -143,12 +150,16 @@ impl ActiveAuthHandle {
         true
     }
 
-    fn begin_interaction(&self, interaction_id: &str) {
+    fn begin_interaction(&self, interaction_id: &str) -> bool {
         let mut slot = self.interaction.lock().expect("auth interaction lock");
+        if slot.is_some() {
+            return false;
+        }
         *slot = Some(PendingInteraction {
             id: interaction_id.to_string(),
             reply: None,
         });
+        true
     }
 
     fn wait_for_interaction(
@@ -218,16 +229,41 @@ fn schema_to_authentication_form(schema: &Value) -> Option<Value> {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let enum_vals: Vec<Value> = prop
-            .get("enum")
+        let titled_vals: Vec<Value> = prop
+            .get("oneOf")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(|v| json!({ "value": v, "label": v }))
+                    .filter_map(|opt| {
+                        let val = opt
+                            .get("const")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())?;
+                        let opt_label = opt
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(val);
+                        Some(json!({ "value": val, "label": opt_label }))
+                    })
                     .collect()
             })
             .unwrap_or_default();
+        let enum_vals: Vec<Value> = if !titled_vals.is_empty() {
+            titled_vals
+        } else {
+            prop.get("enum")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(|v| json!({ "value": v, "label": v }))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let meta = &prop["_meta"];
         let is_secret = meta["secret"] == true
             || meta["sensitive"] == true
@@ -445,8 +481,45 @@ fn extract_user_code_from_line(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn parse_expires_in_seconds(line: &str) -> Option<u64> {
+    let lower = line.to_ascii_lowercase();
+    let idx = lower.find("expires in ")?;
+    let rest = lower[idx + "expires in ".len()..].trim_start();
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let num = rest[..digits_len].parse::<u64>().ok()?;
+    let unit = rest[digits_len..].trim_start();
+    if unit.starts_with('s')
+        && unit
+            .as_bytes()
+            .get(1)
+            .is_none_or(|b| !b.is_ascii_alphanumeric())
+    {
+        return Some(num);
+    }
+    if unit.starts_with("minute") {
+        return num.checked_mul(60);
+    }
+    None
+}
+
 fn is_agent_auth_method(method: &AcpAuthMethodSummary) -> bool {
     matches!(method.method_type.as_deref(), None | Some("agent"))
+}
+
+struct ActiveAuthGuard<'a> {
+    active: &'a Mutex<BTreeMap<String, Arc<ActiveAuthHandle>>>,
+    request_id: String,
+}
+
+impl Drop for ActiveAuthGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active.lock() {
+            guard.remove(&self.request_id);
+        }
+    }
 }
 
 impl AcpAuthCoordinator {
@@ -459,6 +532,7 @@ impl AcpAuthCoordinator {
         install_root: &Path,
         proxy_url: Option<&str>,
         config: Option<&AgentConfigRecord>,
+        base_env: &BTreeMap<String, String>,
         request: &AcpAuthenticateRequest,
         on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<AcpAuthenticateOutcome> {
@@ -598,6 +672,10 @@ impl AcpAuthCoordinator {
                     }
                     active.insert(request.request_id.clone(), Arc::clone(&handle));
                 }
+                let _active_guard = ActiveAuthGuard {
+                    active: &self.active,
+                    request_id: request.request_id.clone(),
+                };
 
                 lody_telemetry::tracing::info!(
                     agent_type = %cfg.agent_type,
@@ -612,6 +690,7 @@ impl AcpAuthCoordinator {
                     install_root,
                     proxy_url,
                     cfg,
+                    base_env,
                     &request.request_id,
                     method_id.as_deref(),
                     &handle,
@@ -644,10 +723,6 @@ impl AcpAuthCoordinator {
                     }
                 }
 
-                self.active
-                    .lock()
-                    .expect("auth map lock")
-                    .remove(&request.request_id);
                 result.map_err(PortError::from)
             }
         }
@@ -662,6 +737,7 @@ impl AcpAuthCoordinator {
         install_root: &Path,
         proxy_url: Option<&str>,
         config: &AgentConfigRecord,
+        base_env: &BTreeMap<String, String>,
         request_id: &str,
         requested_method_id: Option<&str>,
         handle: &Arc<ActiveAuthHandle>,
@@ -691,6 +767,7 @@ impl AcpAuthCoordinator {
             install_root,
             proxy_url,
             config,
+            base_env,
             &bin_progress,
         )? {
             return run_builtin_cli_auth(
@@ -710,6 +787,7 @@ impl AcpAuthCoordinator {
             install_root,
             proxy_url,
             config,
+            base_env,
             request_id,
             requested_method_id,
             handle,
@@ -786,19 +864,27 @@ fn run_builtin_cli_auth(
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
 ) -> Result<AcpAuthenticateOutcome, AcpFailure> {
     let mut cmd = Command::new(&launch.command);
+    if launch.env.keys().any(|k| k.eq_ignore_ascii_case("PATH")) {
+        cmd.env_clear();
+    }
+    for (k, v) in &launch.env {
+        cmd.env(k, v);
+    }
     cmd.env("NO_COLOR", "1")
         .env_remove("FORCE_COLOR")
         .args(&launch.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(dir) = &launch.cwd
+        && dir.is_dir()
+    {
+        cmd.current_dir(dir);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
-    }
-    for (k, v) in &launch.env {
-        cmd.env(k, v);
     }
 
     let mut child = cmd.spawn().map_err(|e| AcpFailure::ProcessSpawn {
@@ -829,6 +915,8 @@ fn run_builtin_cli_auth(
 
     let mut last_url: Option<String> = None;
     let mut last_code: Option<String> = None;
+    let mut last_expires: Option<u64> = None;
+    let mut last_emitted: Option<(String, Option<String>, Option<u64>)> = None;
     let mut handle_line = |line: &str| {
         let line = plain_terminal_text(line);
         let accepts = matches!(agent_type, "claude" | "antigravity");
@@ -838,7 +926,8 @@ fn run_builtin_cli_auth(
         } else {
             extract_user_code_from_url_or_message(url.as_deref().unwrap_or_default(), Some(&line))
         };
-        if url.is_none() && code.is_none() {
+        let expires = parse_expires_in_seconds(&line);
+        if url.is_none() && code.is_none() && expires.is_none() {
             return;
         }
         if let Some(url) = url {
@@ -847,11 +936,22 @@ fn run_builtin_cli_auth(
         if let Some(code) = code {
             last_code = Some(code)
         }
+        if let Some(exp) = expires {
+            last_expires = Some(exp)
+        }
         if let Some(url) = &last_url {
+            let fingerprint = (url.clone(), last_code.clone(), last_expires);
+            if last_emitted.as_ref() == Some(&fingerprint) {
+                return;
+            }
+            last_emitted = Some(fingerprint);
             let mut ev = base_progress(request_id, agent_type, "authorization");
             ev.authorization_url = Some(url.clone());
             ev.user_code = last_code.clone();
-            handle.accepts_code.store(accepts, Ordering::SeqCst);
+            ev.expires_in_seconds = last_expires;
+            if accepts && !handle.code_submitted.load(Ordering::SeqCst) {
+                handle.accepts_code.store(true, Ordering::SeqCst);
+            }
             ev.accepts_authorization_code = accepts.then_some(true);
             on_progress(ev);
         }
@@ -987,6 +1087,7 @@ fn run_protocol_auth(
     install_root: &Path,
     proxy_url: Option<&str>,
     config: &AgentConfigRecord,
+    base_env: &BTreeMap<String, String>,
     request_id: &str,
     requested_method_id: Option<&str>,
     handle: &Arc<ActiveAuthHandle>,
@@ -995,22 +1096,31 @@ fn run_protocol_auth(
     bin_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
     on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
 ) -> Result<AcpAuthenticateOutcome, AcpFailure> {
-    let base_env = BTreeMap::new();
     let launch_req = LaunchRequest::new(
         registry,
         source,
         install_root,
         proxy_url,
         config,
-        &base_env,
+        base_env,
         bin_progress,
     );
-    let launch = resolve_acp_launch(&launch_req)?;
+    let mut launch = resolve_acp_launch(&launch_req)?;
+    // Process stdout is the ACP JSON-RPC channel; remove TERM so headless
+    // browser launchers cannot fall back to text browsers onto stdout.
+    launch.env.remove("TERM");
+    let auth_workdir = tempfile::Builder::new()
+        .prefix("lody-acp-auth-")
+        .tempdir()
+        .map_err(|e| AcpFailure::TransportIo {
+            operation: "auth_tempdir".to_string(),
+            detail: e.to_string(),
+        })?;
 
     let (supervisor, stdout) = ProcessSupervisor::spawn(
         &launch.command,
         &launch.args,
-        None,
+        Some(auth_workdir.path()),
         &launch.env,
         &launch.agent_identity_key,
     )?;
@@ -1045,7 +1155,16 @@ fn run_protocol_auth(
                         .log_warn_if_err("acp_auth.write_url_decline");
                     return;
                 }
-                handle_for_elicit.begin_interaction(&int_id);
+                if !handle_for_elicit.begin_interaction(&int_id) {
+                    rpc_chan
+                        .write_json(&json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": { "action": "decline" }
+                        }))
+                        .log_warn_if_err("acp_auth.write_overlapping_url_decline");
+                    return;
+                }
                 let message = params
                     .get("message")
                     .and_then(Value::as_str)
@@ -1073,7 +1192,36 @@ fn run_protocol_auth(
                 return;
             }
 
-            handle_for_elicit.begin_interaction(&int_id);
+            let Some(form) = params
+                .get("requestedSchema")
+                .and_then(schema_to_authentication_form)
+            else {
+                let mut ev = base_progress(&request_id_owned, &agent_type_owned, "error");
+                ev.error = Some(format!(
+                    "{agent_type_owned} requested an unsupported authentication form."
+                ));
+                progress_tx
+                    .send(ev)
+                    .log_trace_if_err("acp_auth.elicit_invalid_form_send");
+                rpc_chan
+                    .write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": { "action": "decline" }
+                    }))
+                    .log_warn_if_err("acp_auth.write_invalid_form_decline");
+                return;
+            };
+            if !handle_for_elicit.begin_interaction(&int_id) {
+                rpc_chan
+                    .write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": { "action": "decline" }
+                    }))
+                    .log_warn_if_err("acp_auth.write_overlapping_form_decline");
+                return;
+            }
             let mut ev = base_progress(&request_id_owned, &agent_type_owned, "input-required");
             ev.interaction_id = Some(int_id.clone());
             ev.message = Some(
@@ -1083,9 +1231,7 @@ fn run_protocol_auth(
                     .unwrap_or("Enter authentication credentials")
                     .to_string(),
             );
-            ev.form = params
-                .get("requestedSchema")
-                .and_then(schema_to_authentication_form);
+            ev.form = Some(form);
             progress_tx
                 .send(ev)
                 .log_trace_if_err("acp_auth.elicit_form_send");
@@ -1175,7 +1321,15 @@ fn run_protocol_auth(
         methods[0].id.clone()
     } else {
         let int_id = ids.next_prefixed("auth-int");
-        handle.begin_interaction(&int_id);
+        if !handle.begin_interaction(&int_id) {
+            rpc.shutdown();
+            return Err(AcpFailure::ProtocolNegotiation {
+                detail: format!(
+                    "{} requested overlapping authentication interactions",
+                    config.agent_type
+                ),
+            });
+        }
         let mut ev = base_progress(request_id, &config.agent_type, "auth-methods");
         ev.interaction_id = Some(int_id.clone());
         ev.auth_methods = Some(methods.clone());
@@ -1409,6 +1563,7 @@ process.exit(0);
             command: std::path::PathBuf::from("node"),
             args: vec![script.to_string_lossy().into_owned()],
             env: BTreeMap::new(),
+            cwd: None,
         };
         let handle = ActiveAuthHandle::new("claude".to_string());
         let clock = VirtualClock::default();
@@ -1451,5 +1606,202 @@ process.exit(0);
         );
         assert!(outcome.success);
         assert_eq!(outcome.disposition, "authenticated");
+    }
+
+    #[test]
+    fn schema_form_supports_one_of_and_parses_device_code_expiry() {
+        let form = schema_to_authentication_form(&json!({
+            "properties": {
+                "region": {
+                    "type": "string",
+                    "title": "Region",
+                    "oneOf": [
+                        { "const": "us", "title": "United States" },
+                        { "const": "cn", "title": "China" }
+                    ]
+                }
+            },
+            "required": ["region"]
+        }))
+        .expect("oneOf select form");
+        assert_eq!(form["fields"][0]["type"], "select");
+        assert_eq!(form["fields"][0]["options"][0]["value"], "us");
+        assert_eq!(form["fields"][0]["options"][0]["label"], "United States");
+
+        assert_eq!(
+            parse_expires_in_seconds("This code expires in 15 minutes."),
+            Some(900)
+        );
+        assert_eq!(parse_expires_in_seconds("Code expires in 45s"), Some(45));
+        assert_eq!(parse_expires_in_seconds("no expiry here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn builtin_auth_dedups_progress_parses_expiry_and_closes_stdin_on_code_submit() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-claude-auth.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write("Open https://claude.ai/oauth/authorize?client_id=test\n");
+process.stdout.write("Open https://claude.ai/oauth/authorize?client_id=test\n");
+process.stdout.write("This link expires in 10 minutes.\n");
+let received = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { received += chunk; });
+process.stdin.on("end", () => {
+  process.exit(received.trim() === "AUTH-CODE-OK" ? 0 : 2);
+});
+"#,
+        )
+        .unwrap();
+
+        let launch = ResolvedBuiltinAuthLaunch {
+            command: std::path::PathBuf::from("node"),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            cwd: Some(temp.path().to_path_buf()),
+        };
+        let handle = ActiveAuthHandle::new("claude".to_string());
+        let handle_for_cb = Arc::clone(&handle);
+        let clock = VirtualClock::default();
+        let events = Arc::new(Mutex::new(Vec::<AcpAuthenticationProgress>::new()));
+        let events_cb = Arc::clone(&events);
+        let submitted = Arc::new(AtomicBool::new(false));
+        let submitted_cb = Arc::clone(&submitted);
+
+        let outcome = run_builtin_cli_auth(
+            &launch,
+            "claude",
+            "req-auth-claude",
+            &handle,
+            &clock,
+            &move |ev| {
+                if ev.status == "authorization"
+                    && ev.accepts_authorization_code == Some(true)
+                    && !submitted_cb.swap(true, Ordering::SeqCst)
+                {
+                    assert!(handle_for_cb.submit_code("  AUTH-CODE-OK  "));
+                    assert!(
+                        !handle_for_cb.submit_code("SECOND-CODE"),
+                        "second submit must be rejected after stdin closes"
+                    );
+                }
+                events_cb.lock().expect("events lock").push(ev);
+            },
+        )
+        .expect("builtin auth outcome");
+
+        assert!(outcome.success);
+        assert_eq!(outcome.disposition, "authenticated");
+        let auth_events: Vec<_> = events
+            .lock()
+            .expect("events lock")
+            .iter()
+            .filter(|e| e.status == "authorization")
+            .cloned()
+            .collect();
+        // First emission on URL, second only when expires_in_seconds arrives (duplicate URL suppressed).
+        assert_eq!(auth_events.len(), 2);
+        assert_eq!(auth_events[1].expires_in_seconds, Some(600));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn protocol_auth_declines_unsupported_form_immediately_without_hanging() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-invalid-form-acp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let pendingAuthId = null;
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {},
+        authMethods: [{ id: "api-key", name: "API Key", type: "agent" }]
+      }
+    });
+  } else if (msg.method === "authenticate") {
+    pendingAuthId = msg.id;
+    send({
+      jsonrpc: "2.0",
+      id: "elicit-1",
+      method: "elicitation/create",
+      params: { mode: "form", message: "Bad schema", requestedSchema: { properties: {} } }
+    });
+  } else if (msg.id === "elicit-1" && pendingAuthId !== null) {
+    const action = msg.result?.action ?? "missing";
+    send({
+      jsonrpc: "2.0",
+      id: pendingAuthId,
+      error: { code: -32000, message: "elicitation=" + action }
+    });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let cfg = AgentConfigRecord {
+            id: "cfg-custom-invalid-form".to_string(),
+            name: "Invalid Form".to_string(),
+            cli_type: "custom".to_string(),
+            agent_type: "custom".to_string(),
+            env: BTreeMap::new(),
+            runtime_overrides: None,
+            custom_acp: Some(lody_ports::CustomCommandSpec {
+                command: std::path::PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+            }),
+        };
+        let coord = AcpAuthCoordinator::default();
+        let reg = InFlightRegistry::default();
+        let cache = ProtocolVersionCache::default();
+        let events = Arc::new(Mutex::new(Vec::<AcpAuthenticationProgress>::new()));
+        let events_cb = Arc::clone(&events);
+        let started = std::time::Instant::now();
+        let out = coord
+            .handle(
+                &reg,
+                &cache,
+                &ManagedArtifactSource::Disabled,
+                temp.path(),
+                None,
+                Some(&cfg),
+                &BTreeMap::new(),
+                &AcpAuthenticateRequest {
+                    workspace_id: lody_ports::WorkspaceId("ws-form".to_string()),
+                    request_id: "req-bad-form".to_string(),
+                    action: AcpAuthenticateAction::Start {
+                        config_id: cfg.id.clone(),
+                        method_id: Some("api-key".to_string()),
+                    },
+                },
+                &move |ev| events_cb.lock().expect("events").push(ev),
+            )
+            .expect("auth outcome");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!out.success);
+        assert_eq!(out.error.as_deref(), Some("elicitation=decline"));
+        assert!(
+            events
+                .lock()
+                .expect("events")
+                .iter()
+                .all(|e| e.status != "input-required")
+        );
     }
 }

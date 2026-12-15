@@ -95,6 +95,7 @@ pub struct ResolvedBuiltinAuthLaunch {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
 }
 
 pub fn trim_override(
@@ -608,12 +609,14 @@ pub fn resolve_builtin(
     resolve_builtin_raw(req, data_dir, home_dir, pi_extensions_supported())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_builtin_auth_launch(
     registry: &InFlightRegistry,
     source: &ManagedArtifactSource,
     install_root: &Path,
     proxy_url: Option<&str>,
     config: &AgentConfigRecord,
+    base_env: &BTreeMap<String, String>,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> Result<Option<ResolvedBuiltinAuthLaunch>, AcpFailure> {
     if config.cli_type != "builtin" {
@@ -630,24 +633,29 @@ pub(crate) fn resolve_builtin_auth_launch(
     };
 
     let overrides = config.runtime_overrides.as_ref();
-    let mut env = config.env.clone();
+    let home_dir = env_pipeline::infer_home_dir(base_env)
+        .or_else(|| env_pipeline::infer_home_dir(&config.env));
+    let data_dir = install_root
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| home_dir.as_ref().map(|h| h.join(".lody-oss")))
+        .unwrap_or_else(|| PathBuf::from(".lody-oss"));
+
+    let mut launch_env = BTreeMap::new();
     for (k, v) in &spec.static_env {
-        env.insert(k.clone(), v.clone());
+        launch_env.insert(k.clone(), v.clone());
     }
 
     let runtime_name = spec.runtime_name.as_deref().unwrap_or(&spec.agent_type);
     let override_path = spec
         .override_key
         .as_deref()
-        .and_then(|k| trim_override(overrides, k, None));
+        .and_then(|k| trim_override(overrides, k, home_dir.as_deref()));
 
-    if spec.kind == "managed-node-script" {
+    let (command, args, managed_node_bin) = if spec.kind == "managed-node-script" {
         match override_path {
-            Some(p) => Ok(Some(ResolvedBuiltinAuthLaunch {
-                command: PathBuf::from(p),
-                args: login_args.clone(),
-                env,
-            })),
+            Some(p) => (PathBuf::from(p), login_args.clone(), None),
             None => {
                 let (script_cmd, _) = ensure_managed_binary_for_launch(
                     registry,
@@ -661,17 +669,17 @@ pub(crate) fn resolve_builtin_auth_launch(
                 let mut args = Vec::with_capacity(1 + login_args.len());
                 args.push(script_cmd);
                 args.extend(login_args.iter().cloned());
-                let command = if crate::node_runtime::EMBEDDED {
-                    crate::node_runtime::ensure(install_root, source, proxy_url).map_err(|e| {
-                        AcpFailure::LaunchConfig {
+                if crate::node_runtime::EMBEDDED {
+                    let exe = crate::node_runtime::ensure(install_root, source, proxy_url)
+                        .map_err(|e| AcpFailure::LaunchConfig {
                             agent_type: config.agent_type.clone(),
                             detail: e.message,
-                        }
-                    })?
+                        })?;
+                    let bin_dir = exe.parent().map(Path::to_path_buf);
+                    (exe, args, bin_dir)
                 } else {
-                    PathBuf::from("node")
-                };
-                Ok(Some(ResolvedBuiltinAuthLaunch { command, args, env }))
+                    (PathBuf::from("node"), args, None)
+                }
             }
         }
     } else {
@@ -687,10 +695,45 @@ pub(crate) fn resolve_builtin_auth_launch(
                 on_progress,
             )?,
         };
-        Ok(Some(ResolvedBuiltinAuthLaunch {
-            command: PathBuf::from(cmd),
-            args: login_args.clone(),
-            env,
-        }))
+        (PathBuf::from(cmd), login_args.clone(), None)
+    };
+
+    let mut env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
+        cli_type: &config.cli_type,
+        agent_type: &config.agent_type,
+        command: &command,
+        cwd: home_dir.as_deref(),
+        data_dir: &data_dir,
+        host_env: base_env,
+        user_explicit_env: &config.env,
+        login_shell_env: None,
+        launch_env: &launch_env,
+        gh_shim_session_bin_root: None,
+        dsh_node_resolver: None,
+    })?;
+    if let Some(bin) = managed_node_bin {
+        let key = env
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .unwrap_or_else(|| "PATH".to_owned());
+        let value = env.entry(key).or_default();
+        #[cfg(unix)]
+        if value.is_empty() {
+            *value = "/usr/bin:/bin".into();
+        }
+        *value = format!(
+            "{}{}{}",
+            bin.display(),
+            env_pipeline::path_delimiter(),
+            value
+        );
     }
+
+    Ok(Some(ResolvedBuiltinAuthLaunch {
+        command,
+        args,
+        env,
+        cwd: home_dir,
+    }))
 }
