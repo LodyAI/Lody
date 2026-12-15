@@ -3103,6 +3103,8 @@
   "sessions.messageQueue.editMessage": "编辑排队消息",
   "sessions.messageQueue.guide": "用这条消息引导当前回复",
   "sessions.messageQueue.guideAction": "引导",
+  "sessions.messageQueue.interruptAndSend": "中断当前回复并发送此消息",
+  "sessions.messageQueue.interruptAndSendAction": "中断并发送",
   "sessions.messageQueue.sendAction": "发送",
   "sessions.messageQueue.attachmentOnly": "[附件]",
   "sessions.messageQueue.imageOnly": "[仅图片消息]",

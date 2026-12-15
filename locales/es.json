@@ -2980,6 +2980,8 @@
   "sessions.messageQueue.editMessage": "Editar mensaje en cola",
   "sessions.messageQueue.guide": "Dirige la respuesta activa con este mensaje",
   "sessions.messageQueue.guideAction": "Dirigir",
+  "sessions.messageQueue.interruptAndSend": "Interrumpe la respuesta activa y envía este mensaje",
+  "sessions.messageQueue.interruptAndSendAction": "Interrumpir y enviar",
   "sessions.messageQueue.sendAction": "Enviar",
   "sessions.messageQueue.attachmentOnly": "[Archivo adjunto]",
   "sessions.messageQueue.imageOnly": "[Mensaje con imagen]",

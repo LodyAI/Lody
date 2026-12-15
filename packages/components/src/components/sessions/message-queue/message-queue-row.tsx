@@ -29,7 +29,10 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
-import { shouldShowQueuedItemSteer } from './queued-message-steer';
+import {
+  resolveQueuedItemPrimaryAction,
+  shouldShowQueuedItemSteer,
+} from './queued-message-steer';
 import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
 import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
@@ -785,6 +788,26 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       nativeSteerAvailable || props.sendWhileIdle === true || item.paused === true,
   });
 
+  const primaryAction = resolveQueuedItemPrimaryAction({
+    sendWhileIdle: props.sendWhileIdle === true,
+    nativeSteerAvailable,
+  });
+  const primaryActionText =
+    primaryAction === 'send'
+      ? t('sessions.messageQueue.sendAction', 'Send')
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guideAction', 'Steer')
+        : t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send');
+  const primaryActionAriaLabel =
+    primaryAction === 'send'
+      ? primaryActionText
+      : primaryAction === 'steer'
+        ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
+        : t(
+            'sessions.messageQueue.interruptAndSend',
+            'Interrupt the active response and send this message'
+          );
+
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
   if (useMenu) {
@@ -801,9 +824,7 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           <Menu.Content align="end" width="compact">
             {steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
-                {props.sendWhileIdle
-                  ? t('sessions.messageQueue.sendAction', 'Send')
-                  : t('sessions.messageQueue.guideAction', 'Steer')}
+                {primaryActionText}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -849,19 +870,13 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
       {steer ? (
         <button
           type="button"
-          aria-label={
-            props.sendWhileIdle
-              ? t('sessions.messageQueue.sendAction', 'Send')
-              : t('sessions.messageQueue.guide', 'Steer the active response with this message')
-          }
+          aria-label={primaryActionAriaLabel}
           {...stylex.props(queueSurface.steer)}
           onClick={() => {
             void onSteer(item);
           }}
         >
-          {props.sendWhileIdle
-            ? t('sessions.messageQueue.sendAction', 'Send')
-            : t('sessions.messageQueue.guideAction', 'Steer')}
+          {primaryActionText}
         </button>
       ) : null}
       <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />
