@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type net from 'node:net';
 import { Readable } from 'node:stream';
@@ -106,6 +107,22 @@ export async function startFakeCloudServer(opts: {
   }) => 'allow' | 'unauthorized' | 'unavailable';
 }): Promise<FakeCloudServer> {
   const streams = new Map<string, StreamEntry>();
+  const uploadedImages = new Map<
+    string,
+    { bytes: Buffer; mimeType: string; fileName: string; sizeBytes: number }
+  >();
+  const uploadedFiles = new Map<
+    string,
+    {
+      bytes: Buffer;
+      mimeType: string;
+      fileName: string;
+      sizeBytes: number;
+      sha256: string;
+      textPreview: boolean;
+    }
+  >();
+  let uploadSeq = 0;
   const longPollWaiters = new Map<string, Set<() => void>>();
   const sseSubscribers = new Map<string, Set<SseSubscriber>>();
   const upstreamAbortControllers = new Set<AbortController>();
@@ -289,6 +306,169 @@ export async function startFakeCloudServer(opts: {
         }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ status: 'success', value }));
+        return;
+      }
+
+      const imgUploadMatch = url.pathname.match(
+        /^\/api\/workspaces\/([^/]+)\/session-images\/upload$/
+      );
+      if (imgUploadMatch && method === 'POST') {
+        requests.push({ method, url: req.url ?? '/' });
+        const ws = decodeURIComponent(imgUploadMatch[1]!);
+        if (req.headers.authorization !== `Bearer ${opts.cliToken}`) {
+          await readBody(req);
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const raw = await readBody(req);
+        const contentType = String(req.headers['content-type'] ?? '');
+        const form = await new Response(raw, {
+          headers: { 'content-type': contentType },
+        }).formData();
+        const sessionId = String(form.get('sessionId') ?? '').trim();
+        const filePart = form.get('file');
+        if (!sessionId || !(filePart instanceof Blob)) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'invalid_multipart' }));
+          return;
+        }
+        const bytes = Buffer.from(await filePart.arrayBuffer());
+        const fileName =
+          'name' in filePart &&
+          typeof (filePart as File).name === 'string' &&
+          (filePart as File).name
+            ? (filePart as File).name
+            : 'image.png';
+        const mimeType = filePart.type || 'image/png';
+        uploadSeq += 1;
+        const imageId = `img-fc-${uploadSeq}`;
+        uploadedImages.set(`${ws}/${sessionId}/${imageId}`, {
+          bytes,
+          mimeType,
+          fileName,
+          sizeBytes: bytes.length,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            image: {
+              type: 'image',
+              imageId,
+              mimeType,
+              fileName,
+              sizeBytes: bytes.length,
+              storageSessionId: sessionId,
+              transport: 'r2',
+            },
+          })
+        );
+        return;
+      }
+
+      const imgDownloadMatch = url.pathname.match(
+        /^\/api\/workspaces\/([^/]+)\/session-images\/([^/]+)\/([^/]+)$/
+      );
+      if (imgDownloadMatch && method === 'GET') {
+        requests.push({ method, url: req.url ?? '/' });
+        if (req.headers.authorization !== `Bearer ${opts.cliToken}`) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const ws = decodeURIComponent(imgDownloadMatch[1]!);
+        const sid = decodeURIComponent(imgDownloadMatch[2]!);
+        const imageId = decodeURIComponent(imgDownloadMatch[3]!);
+        const stored = uploadedImages.get(`${ws}/${sid}/${imageId}`);
+        if (!stored) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'image_not_found' }));
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': stored.mimeType,
+          'content-length': String(stored.bytes.length),
+        });
+        res.end(stored.bytes);
+        return;
+      }
+
+      const fileUploadMatch = url.pathname.match(
+        /^\/api\/workspaces\/([^/]+)\/session-files\/upload$/
+      );
+      if (fileUploadMatch && method === 'POST') {
+        requests.push({ method, url: req.url ?? '/' });
+        const ws = decodeURIComponent(fileUploadMatch[1]!);
+        if (req.headers.authorization !== `Bearer ${opts.cliToken}`) {
+          await readBody(req);
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const bytes = await readBody(req);
+        const sessionId = String(req.headers['x-session-id'] ?? '').trim();
+        const fileName = decodeURIComponent(String(req.headers['x-file-name'] ?? 'file.bin'));
+        const mimeType = String(req.headers['x-file-mime-type'] ?? 'application/octet-stream');
+        const sha256 =
+          String(req.headers['x-file-sha256'] ?? '').trim() ||
+          crypto.createHash('sha256').update(bytes).digest('hex');
+        const textPreview = String(req.headers['x-file-text-preview'] ?? 'false') === 'true';
+        uploadSeq += 1;
+        const fileId = `file-fc-${uploadSeq}`;
+        uploadedFiles.set(`${ws}/${sessionId}/${fileId}`, {
+          bytes,
+          mimeType,
+          fileName,
+          sizeBytes: bytes.length,
+          sha256,
+          textPreview,
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            success: true,
+            file: {
+              type: 'file',
+              fileId,
+              fileName,
+              mimeType,
+              sizeBytes: bytes.length,
+              sha256,
+              textPreview,
+              storageSessionId: sessionId,
+              transport: 'r2',
+              uploadedAt: Date.now(),
+            },
+          })
+        );
+        return;
+      }
+
+      const fileDownloadMatch = url.pathname.match(
+        /^\/api\/workspaces\/([^/]+)\/session-files\/([^/]+)\/([^/]+)$/
+      );
+      if (fileDownloadMatch && method === 'GET') {
+        requests.push({ method, url: req.url ?? '/' });
+        if (req.headers.authorization !== `Bearer ${opts.cliToken}`) {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'unauthorized' }));
+          return;
+        }
+        const ws = decodeURIComponent(fileDownloadMatch[1]!);
+        const sid = decodeURIComponent(fileDownloadMatch[2]!);
+        const fileId = decodeURIComponent(fileDownloadMatch[3]!);
+        const stored = uploadedFiles.get(`${ws}/${sid}/${fileId}`);
+        if (!stored) {
+          res.writeHead(404, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: 'file_not_found' }));
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': stored.mimeType,
+          'content-length': String(stored.bytes.length),
+        });
+        res.end(stored.bytes);
         return;
       }
 
@@ -500,12 +680,9 @@ export async function startFakeCloudServer(opts: {
           if (url.searchParams.get('direction') === 'backward') {
             const beforeParam = url.searchParams.get('before');
             const limitBytesParam = url.searchParams.get('limit_bytes');
-            const requestedLimit =
-              limitBytesParam !== null ? Number(limitBytesParam) : 131_072;
+            const requestedLimit = limitBytesParam !== null ? Number(limitBytesParam) : 131_072;
             const limitBytes =
-              Number.isSafeInteger(requestedLimit) && requestedLimit > 0
-                ? requestedLimit
-                : 131_072;
+              Number.isSafeInteger(requestedLimit) && requestedLimit > 0 ? requestedLimit : 131_072;
             const requestedBefore =
               beforeParam !== null
                 ? parseStreamOffset(beforeParam, entry.totalBytes)
@@ -560,13 +737,8 @@ export async function startFakeCloudServer(opts: {
             const atRetainedStart = collected.length === 0 ? true : atStart;
             const parts: Uint8Array[] = [Uint8Array.of(1)];
             for (const frame of collected) {
-              const flags =
-                (frame.continuesBefore ? 1 : 0) | (frame.continuesAfter ? 2 : 0);
-              parts.push(
-                Uint8Array.of(flags),
-                encodeUvarint(frame.data.byteLength),
-                frame.data
-              );
+              const flags = (frame.continuesBefore ? 1 : 0) | (frame.continuesAfter ? 2 : 0);
+              parts.push(Uint8Array.of(flags), encodeUvarint(frame.data.byteLength), frame.data);
             }
             const frameBody = Buffer.concat(parts.map((part) => Buffer.from(part)));
             res.writeHead(200, {

@@ -9,13 +9,13 @@ use lody_app::{AppResponse, McpStructuredError};
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalImageSource, OperationItemStatus, OperationState,
     PortError, PortErrorKind, PortResult, PrepareLocalImageRequest, SESSION_FILE_MAX_COUNT,
-    SESSION_FILE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
     SessionAttachmentPort, SessionId, StoredOperationRecord, UserId, WorkspaceId,
     WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -1033,13 +1033,13 @@ fn infer_mime_type_and_is_image(path: &Path) -> (&'static str, bool) {
         "jpg" | "jpeg" => ("image/jpeg", true),
         "gif" => ("image/gif", true),
         "webp" => ("image/webp", true),
-        "bmp" => ("image/bmp", true),
-        "svg" => ("image/svg+xml", true),
-        "ico" => ("image/x-icon", true),
-        "heic" => ("image/heic", true),
-        "heif" => ("image/heif", true),
-        "avif" => ("image/avif", true),
-        "tif" | "tiff" => ("image/tiff", true),
+        "bmp" => ("image/bmp", false),
+        "svg" => ("image/svg+xml", false),
+        "ico" => ("image/x-icon", false),
+        "heic" => ("image/heic", false),
+        "heif" => ("image/heif", false),
+        "avif" => ("image/avif", false),
+        "tif" | "tiff" => ("image/tiff", false),
         "txt" | "log" => ("text/plain", false),
         "md" | "markdown" => ("text/markdown", false),
         "json" => ("application/json", false),
@@ -1047,6 +1047,10 @@ fn infer_mime_type_and_is_image(path: &Path) -> (&'static str, bool) {
         "pdf" => ("application/pdf", false),
         _ => ("application/octet-stream", false),
     }
+}
+
+fn is_local_workspace(workspace_id: &str) -> bool {
+    workspace_id == "local" || workspace_id.starts_with("lw_")
 }
 
 pub(super) fn validate_and_resolve_attachments(
@@ -1071,7 +1075,6 @@ pub(super) fn validate_and_resolve_attachments(
         ));
     }
 
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
         let (path_str, override_name, override_mime, override_is_image) = match entry {
@@ -1110,13 +1113,20 @@ pub(super) fn validate_and_resolve_attachments(
         } else {
             base_dir.join(candidate)
         };
-        let meta = fs::metadata(&joined).map_err(|err| {
+        let meta = fs::symlink_metadata(&joined).map_err(|err| {
             err_struct(
                 "INVALID_INPUT",
                 format!("Attachment path '{path_str}' is unreadable: {err}"),
                 false,
             )
         })?;
+        if meta.file_type().is_symlink() {
+            return Err(err_struct(
+                "INVALID_INPUT",
+                format!("Attachment path '{path_str}' must not be a symlink"),
+                false,
+            ));
+        }
         if !meta.is_file() {
             return Err(err_struct(
                 "INVALID_INPUT",
@@ -1124,28 +1134,30 @@ pub(super) fn validate_and_resolve_attachments(
                 false,
             ));
         }
-        let canonical = fs::canonicalize(&joined).unwrap_or(joined);
-        if !seen.insert(canonical.clone()) {
-            continue;
+        if meta.len() == 0 {
+            return Err(err_struct(
+                "INVALID_INPUT",
+                format!("Attachment '{path_str}' must not be empty"),
+                false,
+            ));
         }
-        let (guessed_mime, guessed_img) = infer_mime_type_and_is_image(&canonical);
-        let is_image = override_is_image.unwrap_or(guessed_img);
-        let mime_type = override_mime.unwrap_or_else(|| guessed_mime.to_string());
-        let max_bytes = if is_image {
-            SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES
-        } else {
-            SESSION_FILE_MAX_SIZE_BYTES
-        };
-        if meta.len() > max_bytes {
+        if meta.len() > SESSION_FILE_MAX_SIZE_BYTES {
             return Err(err_struct(
                 "INVALID_INPUT",
                 format!(
                     "Attachment '{path_str}' exceeds size limit of {} bytes",
-                    max_bytes
+                    SESSION_FILE_MAX_SIZE_BYTES
                 ),
                 false,
             ));
         }
+        let canonical = fs::canonicalize(&joined).unwrap_or(joined);
+        let (guessed_mime, guessed_img) = infer_mime_type_and_is_image(&canonical);
+        // Supported images up to the relay image limit become image blocks; larger images
+        // (up to SESSION_FILE_MAX_SIZE_BYTES) fall back to file blocks per spec.
+        let is_image =
+            override_is_image.unwrap_or(guessed_img) && meta.len() <= SESSION_IMAGE_MAX_SIZE_BYTES;
+        let mime_type = override_mime.unwrap_or_else(|| guessed_mime.to_string());
         let file_name = override_name.unwrap_or_else(|| {
             canonical
                 .file_name()
@@ -1244,7 +1256,16 @@ impl DaemonRuntime {
             .await
             .map_err(|e| err_struct("INTERNAL_ERROR", e.to_string(), false))?;
         }
-        if is_remote {
+        let use_cloud_relay = is_remote
+            || (!is_local_workspace(&workspace_id.0)
+                && matches!(mode, WorkspaceSecurityMode::Plaintext)
+                && self
+                    .deps
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.cloud_attachment_upload())
+                    .is_some());
+        if use_cloud_relay {
             if !matches!(mode, WorkspaceSecurityMode::Plaintext) {
                 return Err(err_struct(
                     "UNSUPPORTED",
@@ -1626,4 +1647,46 @@ pub(super) fn append_quote_blocks_to_prompt(prompt: &str, quote_blocks: &[String
     }
     parts.extend(quote_blocks.iter().cloned());
     parts.join("\n\n")
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    #[test]
+    fn validate_attachments_rejects_empty_and_symlinks_and_falls_back_unsupported_images_to_files()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\n1234").unwrap();
+        let svg = dir.path().join("icon.svg");
+        fs::write(&svg, b"<svg/>").unwrap();
+        let empty = dir.path().join("empty.png");
+        fs::write(&empty, b"").unwrap();
+
+        let empty_err = validate_and_resolve_attachments(Some(&json!(["empty.png"])), dir.path())
+            .expect_err("empty file must be rejected");
+        assert_eq!(empty_err.code, "INVALID_INPUT");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.png");
+            std::os::unix::fs::symlink(&png, &link).unwrap();
+            let link_err = validate_and_resolve_attachments(Some(&json!(["link.png"])), dir.path())
+                .expect_err("symlink must be rejected");
+            assert_eq!(link_err.code, "INVALID_INPUT");
+        }
+
+        let validated = validate_and_resolve_attachments(
+            Some(&json!(["shot.png", "icon.svg", "shot.png"])),
+            dir.path(),
+        )
+        .expect("supported png + svg + duplicate entry");
+        assert_eq!(validated.len(), 3);
+        assert!(validated[0].is_image);
+        assert_eq!(validated[0].mime_type, "image/png");
+        assert!(!validated[1].is_image);
+        assert_eq!(validated[1].mime_type, "image/svg+xml");
+        assert!(validated[2].is_image);
+    }
 }
