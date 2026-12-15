@@ -1918,4 +1918,131 @@ mod cases {
             );
         }
     }
+
+    #[test]
+    fn withdraw_mq_message_removes_queued_entry_and_refuses_promoted_or_processing() {
+        for is_roost in [false, true] {
+            let backend = if is_roost { "roost" } else { "loro" };
+            let hub = LoroEngineHub::in_memory(MachineId(format!("m-withdraw-{backend}")));
+            let ws = WorkspaceId("ws-withdraw".to_string());
+            let sid = &format!("s-withdraw-{backend}");
+            hub.ensure_room(
+                &ws,
+                &RoomKey::doc(format!("session-{sid}")),
+                BTreeMap::from([
+                    ("history".to_string(), DocRootContainerKind::List),
+                    ("mq".to_string(), DocRootContainerKind::MovableList),
+                    ("meta".to_string(), DocRootContainerKind::Map),
+                ]),
+            )
+            .expect("ensure session doc");
+            let fields = BTreeMap::from([
+                (
+                    "machineId".to_string(),
+                    json!(format!("m-withdraw-{backend}")),
+                ),
+                ("historyBackend".to_string(), json!(backend)),
+            ]);
+            write_session_meta_entry(&hub, &ws, sid, true, &fields).expect("seed meta");
+
+            let res1 = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": "u-auto-1",
+                        "operationId": "rcpt-1",
+                        "task": "automation resume 1",
+                        "userId": "user-1",
+                    }),
+                },
+                None,
+            )
+            .expect("enqueue 1");
+            assert!(res1.is_some());
+
+            let res2 = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::EnqueueMqMessage {
+                    item: json!({
+                        "userTurnId": "u-auto-2",
+                        "operationId": "rcpt-2",
+                        "task": "automation resume 2",
+                        "userId": "user-1",
+                    }),
+                },
+                None,
+            )
+            .expect("enqueue 2");
+            assert!(res2.is_some());
+
+            // Withdraw unpromoted item 1 -> succeeds and leaves item 2 untouched.
+            let w1 = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::WithdrawMqMessage {
+                    operation_id: "rcpt-1".to_string(),
+                    turn_id: "u-auto-1".to_string(),
+                },
+                None,
+            )
+            .expect("withdraw unpromoted");
+            assert_eq!(w1.as_deref(), Some("withdrawn"));
+
+            // Withdrawing again is idempotent (None).
+            let w1_again = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::WithdrawMqMessage {
+                    operation_id: "rcpt-1".to_string(),
+                    turn_id: "u-auto-1".to_string(),
+                },
+                None,
+            )
+            .expect("withdraw second time");
+            assert_eq!(w1_again, None);
+
+            // Promote item 2; once promoted, WithdrawMqMessage must refuse (None).
+            let promoted = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::PromoteFirstQueuedMessage {
+                    new_turn_id: "fallback".to_string(),
+                    timestamp: "2026-12-15T00:00:01Z".to_string(),
+                    now_ms: Some(1_000),
+                },
+                None,
+            )
+            .expect("promote item 2");
+            assert_eq!(promoted.as_deref(), Some("u-auto-2"));
+
+            let w2 = mutate_loro_session_doc(
+                &hub,
+                &ws,
+                sid,
+                is_roost,
+                &LoroSessionDocMutation::WithdrawMqMessage {
+                    operation_id: "rcpt-2".to_string(),
+                    turn_id: "u-auto-2".to_string(),
+                },
+                None,
+            )
+            .expect("withdraw promoted");
+            assert_eq!(
+                w2, None,
+                "backend={backend}: promoted item must never be withdrawn"
+            );
+        }
+    }
 }

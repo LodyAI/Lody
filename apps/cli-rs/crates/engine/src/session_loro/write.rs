@@ -250,3 +250,86 @@ pub(crate) fn commit_mq_enqueue_only(
     commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
     Ok(res)
 }
+
+/// Remove a not-yet-promoted queued automation entry from `mq` under `session_doc_lock`.
+/// Returns `Ok(Some("withdrawn"))` if removed before promotion, or `Ok(None)` if already
+/// promoted/active/missing.
+pub(crate) fn commit_mq_withdraw_only(
+    hub: &LoroEngineHub,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    is_roost: bool,
+    operation_id: &str,
+    turn_id: &str,
+) -> PortResult<Option<String>> {
+    let target_turn_id = turn_id.trim();
+    let target_op_id = operation_id.trim();
+    if target_turn_id.is_empty() && target_op_id.is_empty() {
+        return Ok(None);
+    }
+    let doc_lock = hub.session_doc_lock(workspace_id, session_id);
+    let _doc_guard = doc_lock.lock();
+    if is_roost
+        && !target_turn_id.is_empty()
+        && roost_read_raw_entries(hub, workspace_id, session_id)?
+            .iter()
+            .any(|entry| {
+                entry.get("role").and_then(Value::as_str) == Some("user")
+                    && entry.get("id").and_then(Value::as_str) == Some(target_turn_id)
+            })
+    {
+        return Ok(None);
+    }
+    let (room, doc) = load_session_doc(hub, workspace_id, session_id)?;
+    let meta = loro_to_json(&doc.get_map("meta").get_deep_value());
+    if !target_turn_id.is_empty()
+        && meta.get("processingUserMsgId").and_then(Value::as_str) == Some(target_turn_id)
+    {
+        return Ok(None);
+    }
+    if !target_op_id.is_empty()
+        && meta
+            .get("queuePromotionLedger")
+            .and_then(|ledger| ledger.get(target_op_id))
+            .and_then(|entry| entry.get("state"))
+            .and_then(Value::as_str)
+            == Some("promoted")
+    {
+        return Ok(None);
+    }
+    if !is_roost
+        && !target_turn_id.is_empty()
+        && find_history_entry_map(&doc.get_list("history"), target_turn_id).is_some()
+    {
+        return Ok(None);
+    }
+
+    let before_vv = doc.oplog_vv();
+    let mq = doc.get_movable_list("mq");
+    let mut matching_indices = Vec::new();
+    for idx in 0..mq.len() {
+        let existing_val = match mq.get(idx) {
+            Some(ValueOrContainer::Container(c)) => match c.into_map() {
+                Ok(m) => loro_to_json(&m.get_deep_value()),
+                Err(_) => continue,
+            },
+            Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
+            None => continue,
+        };
+        let same_turn = !target_turn_id.is_empty()
+            && existing_val.get("userTurnId").and_then(Value::as_str) == Some(target_turn_id);
+        let same_op = !target_op_id.is_empty()
+            && existing_val.get("operationId").and_then(Value::as_str) == Some(target_op_id);
+        if same_turn || same_op {
+            matching_indices.push(idx);
+        }
+    }
+    if matching_indices.is_empty() {
+        return Ok(None);
+    }
+    for idx in matching_indices.into_iter().rev() {
+        mq.delete(idx, 1).map_err(map_loro_err)?;
+    }
+    commit_session_doc_delta(hub, workspace_id, &room, &doc, &before_vv)?;
+    Ok(Some("withdrawn".to_string()))
+}

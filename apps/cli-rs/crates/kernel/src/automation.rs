@@ -288,29 +288,26 @@ pub fn decide_continuation_gate(
             reason: "target_archived",
         },
         TargetSessionGate::PermissionUnconfirmed => {
-            retry_or_fail(prior_attempts, now_ms, "permission_unconfirmed")
+            retry_transient(prior_attempts, now_ms, "permission_unconfirmed")
         }
         TargetSessionGate::TemporarilyUnavailable => {
-            retry_or_fail(prior_attempts, now_ms, "session_unavailable")
+            retry_transient(prior_attempts, now_ms, "session_unavailable")
         }
     }
 }
 
-fn retry_or_fail(
+fn retry_transient(
     prior_attempts: u32,
     now_ms: i64,
     reason: &'static str,
 ) -> ContinuationGateDecision {
     let attempts = prior_attempts.saturating_add(1);
-    if attempts >= AUTOMATION_ACTION_MAX_ATTEMPTS {
-        ContinuationGateDecision::FailPermanent { attempts, reason }
-    } else {
-        let backoff = compute_automation_error_backoff_ms(5_000, attempts);
-        ContinuationGateDecision::RetryLater {
-            attempts,
-            retry_at_ms: now_ms.saturating_add(backoff),
-            reason,
-        }
+    let backoff =
+        compute_automation_error_backoff_ms(5_000, attempts).min(AUTOMATION_RECONCILE_CAP_MS);
+    ContinuationGateDecision::RetryLater {
+        attempts,
+        retry_at_ms: now_ms.saturating_add(backoff),
+        reason,
     }
 }
 

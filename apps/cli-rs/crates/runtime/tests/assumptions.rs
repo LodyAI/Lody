@@ -1955,6 +1955,8 @@ async fn wildcard_archive_and_turn_diff_resolve_real_non_local_workspace_and_rej
     runtime.shutdown().await;
 }
 
+#[path = "assumptions/automation_recovery.rs"]
+mod automation_recovery;
 #[path = "assumptions/e2ee_sorbet.rs"]
 mod e2ee_sorbet;
 #[path = "assumptions/inv_fix_2.rs"]

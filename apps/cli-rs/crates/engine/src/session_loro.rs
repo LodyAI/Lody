@@ -1141,9 +1141,10 @@ fn mutate_roost_session_entries_locked(
             Ok(None)
         }
         LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
-        | LoroSessionDocMutation::EnqueueMqMessage { .. } => {
+        | LoroSessionDocMutation::EnqueueMqMessage { .. }
+        | LoroSessionDocMutation::WithdrawMqMessage { .. } => {
             unreachable!(
-                "PromoteFirstQueuedMessage/EnqueueMqMessage handled before session_doc_lock"
+                "PromoteFirstQueuedMessage/EnqueueMqMessage/WithdrawMqMessage handled before session_doc_lock"
             )
         }
         LoroSessionDocMutation::AppendUserTurn {
@@ -1296,6 +1297,20 @@ pub(crate) fn mutate_loro_session_doc(
     }
     if let LoroSessionDocMutation::EnqueueMqMessage { item } = mutation {
         return write::commit_mq_enqueue_only(hub, workspace_id, session_id, is_roost, item);
+    }
+    if let LoroSessionDocMutation::WithdrawMqMessage {
+        operation_id,
+        turn_id,
+    } = mutation
+    {
+        return write::commit_mq_withdraw_only(
+            hub,
+            workspace_id,
+            session_id,
+            is_roost,
+            operation_id,
+            turn_id,
+        );
     }
     let doc_lock = hub.session_doc_lock(workspace_id, session_id);
     let _doc_guard = doc_lock.lock();
@@ -1629,8 +1644,11 @@ pub(crate) fn mutate_loro_session_doc(
             }
         }
         LoroSessionDocMutation::PromoteFirstQueuedMessage { .. }
-        | LoroSessionDocMutation::EnqueueMqMessage { .. } => {
-            unreachable!("PromoteFirstQueuedMessage/EnqueueMqMessage handled above")
+        | LoroSessionDocMutation::EnqueueMqMessage { .. }
+        | LoroSessionDocMutation::WithdrawMqMessage { .. } => {
+            unreachable!(
+                "PromoteFirstQueuedMessage/EnqueueMqMessage/WithdrawMqMessage handled above"
+            )
         }
         LoroSessionDocMutation::AppendUserTurn {
             turn_id,

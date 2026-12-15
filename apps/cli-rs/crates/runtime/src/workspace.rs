@@ -571,6 +571,22 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
+                let auto_scope = AutomationWorkspaceScope {
+                    machine_id: rt_clone.deps.machine_id.clone(),
+                    workspace_id: ws_clone.clone(),
+                };
+                let mut active_pr_sessions = rt_clone
+                    .deps
+                    .automation_store
+                    .wants_read_sessions(&auto_scope, "github.pullRequests")
+                    .unwrap_or_default();
+                if let Ok(wf_sessions) = rt_clone
+                    .deps
+                    .automation_store
+                    .wants_read_sessions(&auto_scope, "github.workflowRuns")
+                {
+                    active_pr_sessions.extend(wf_sessions);
+                }
                 let pr_targets: Vec<PrPollTargetSpec> = rt_clone
                     .deps
                     .engine
@@ -582,6 +598,11 @@ pub(crate) fn spawn_workspace_supervisor(
                         let ws_id = ws_clone.clone();
                         let sid = m.session_id.clone();
                         let scope_key = format!("{}:{}", ws_clone.0, m.owner_user_id.0);
+                        let interval_ms = if active_pr_sessions.contains(&sid) {
+                            15_000
+                        } else {
+                            60_000
+                        };
                         m.linked_pull_requests
                             .into_iter()
                             .filter(|pr| !pr.url.trim().is_empty())
@@ -590,7 +611,7 @@ pub(crate) fn spawn_workspace_supervisor(
                                 session_id: sid.clone(),
                                 pr_url: pr.url,
                                 scope_key: scope_key.clone(),
-                                interval_ms: 60_000,
+                                interval_ms,
                                 token: None,
                             })
                     })

@@ -1478,7 +1478,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
             mutation,
             None,
         )?;
-        if is_roost && !matches!(mutation, LoroSessionDocMutation::EnqueueMqMessage { .. }) {
+        if is_roost
+            && !matches!(
+                mutation,
+                LoroSessionDocMutation::EnqueueMqMessage { .. }
+                    | LoroSessionDocMutation::WithdrawMqMessage { .. }
+            )
+        {
             self.notify_push_sink(
                 &workspace_id.0,
                 DataPlaneRoom::RoostStream {
