@@ -275,15 +275,12 @@ fn unpack_archive(
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn mark_executable(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         drop(fs::set_permissions(path, fs::Permissions::from_mode(0o755)));
-    }
-    #[cfg(not(unix))]
-    {
-        drop(path);
     }
 }
 

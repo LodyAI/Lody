@@ -780,6 +780,7 @@ fn compute_percent(downloaded: u64, total: u64) -> Option<u8> {
     Some(u8::try_from(pct.min(100)).unwrap_or(100))
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn mark_executable(path: &Path) {
     #[cfg(unix)]
     {
@@ -788,12 +789,9 @@ fn mark_executable(path: &Path) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755))
             .log_debug_if_err("managed_runtime.chmod_executable");
     }
-    #[cfg(not(unix))]
-    {
-        drop(path);
-    }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn publish_bin_symlink(install_root: &Path, runtime_name: &str, cmd_path: &Path) {
     #[cfg(unix)]
     {
@@ -806,10 +804,6 @@ fn publish_bin_symlink(install_root: &Path, runtime_name: &str, cmd_path: &Path)
         fs::remove_file(&link).log_trace_if_err("managed_runtime.remove_old_symlink");
         std::os::unix::fs::symlink(cmd_path, &link)
             .log_warn_if_err("managed_runtime.create_bin_symlink");
-    }
-    #[cfg(not(unix))]
-    {
-        drop((install_root, runtime_name, cmd_path));
     }
 }
 

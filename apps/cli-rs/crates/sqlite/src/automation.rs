@@ -8,7 +8,6 @@ use lody_ports::{
     AutomationWaitCompletion, AutomationWaitRecord, AutomationWaitState, AutomationWorkspaceScope,
     PortError, PortErrorKind, PortResult, SessionId, TurnId, UserId,
 };
-use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
@@ -173,6 +172,7 @@ fn ensure_private_dir(dir: &Path) -> PortResult<()> {
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .log_debug_if_err("automation_db.chmod_dir");
@@ -180,9 +180,11 @@ fn ensure_private_dir(dir: &Path) -> PortResult<()> {
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn restrict_private_file(path: &Path) {
     #[cfg(unix)]
     {
+        use lody_telemetry::ResultObserveExt as _;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .log_debug_if_err("automation_db.chmod_file");

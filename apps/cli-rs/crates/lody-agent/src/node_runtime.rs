@@ -86,17 +86,15 @@ pub(crate) fn npx_script(node: &Path) -> PathBuf {
 }
 
 fn is_executable_file(meta: &fs::Metadata) -> bool {
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
+    let basic = meta.is_file() && meta.len() > 0;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        basic && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        basic
     }
 }
 

@@ -411,6 +411,7 @@ fn probe_local_daemon_http_endpoint(meta: &DaemonRunMetadata) -> EndpointProbe {
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointProbe {
     #[cfg(unix)]
     {
@@ -428,7 +429,6 @@ fn probe_and_fetch_snapshot(endpoint: &str, app_env: &AppServerEnv) -> EndpointP
     }
     #[cfg(not(unix))]
     {
-        drop(app_env);
         EndpointProbe {
             reachable: false,
             transport: if looks_like_windows_pipe(endpoint) {
