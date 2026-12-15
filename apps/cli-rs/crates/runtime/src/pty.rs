@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+#[cfg(unix)]
 use std::time::Duration;
 
 const SCROLLBACK_MAX_BYTES: usize = 512 * 1024;

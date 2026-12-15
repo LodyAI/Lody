@@ -1,12 +1,18 @@
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 /// `sockaddr_un.sun_path` is 104 bytes on macOS and 108 on Linux including the
 /// trailing NUL byte, so keep all Unix domain socket paths within 103 bytes.
+#[cfg(unix)]
 pub(crate) const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
 
+#[cfg(unix)]
 pub(crate) fn path_byte_len(path: &Path) -> usize {
     path.as_os_str().as_encoded_bytes().len()
 }
@@ -152,17 +158,4 @@ pub(crate) fn resolve_private_short_socket_dir(
             data_dir.join("run").join(socket_filename).display()
         ),
     ))
-}
-
-#[cfg(not(unix))]
-pub(crate) fn resolve_private_short_socket_dir(
-    data_dir: &Path,
-    _socket_filename: &str,
-    _runtime_dir: Option<&Path>,
-    _temp_dir: Option<&Path>,
-    _home_dir: Option<&Path>,
-) -> io::Result<PathBuf> {
-    let run_dir = data_dir.join("run");
-    fs::create_dir_all(&run_dir)?;
-    Ok(run_dir)
 }
