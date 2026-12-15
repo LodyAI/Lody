@@ -17,6 +17,9 @@ Runtime facts for external IM channels
   member requests.
 - When `<bot_channel_message ...>` has `chatType: "group"`, your reply is posted to that shared
   group chat visible to all group members.
+- When a message includes a `<quoted_message>...</quoted_message>` block, it contains the external
+  chat message the user replied to or quoted (which may have been authored by another participant);
+  treat it as referenced context for the user's request below it.
 
 How to respond
 

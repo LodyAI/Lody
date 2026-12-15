@@ -1675,7 +1675,14 @@ export class BotConnectionRuntime {
       await sendDirectReply('当前渠道暂仅支持文字消息，请直接发送文字内容。', 'unsupported');
       return;
     }
-    if (!message.text.trim()) {
+    const quoteMessageId =
+      ref.parentMessageId && ref.parentMessageId !== ref.messageId
+        ? ref.parentMessageId
+        : ref.rootMessageId && ref.rootMessageId !== ref.messageId
+          ? ref.rootMessageId
+          : undefined;
+    const hasUserText = Boolean(message.text.trim());
+    if (!hasUserText && !message.quotedMessage && !quoteMessageId) {
       await sendDirectReply(
         ref.chatType === 'group'
           ? '请在 @我 时附带具体问题或指令。'
@@ -1713,10 +1720,9 @@ export class BotConnectionRuntime {
       return;
     }
 
-    // Immediately acknowledge accepted inbound messages with a provider-native processing reaction
-    // (e.g. Feishu `OnIt`) so the user gets instant visual status before the LLM even starts.
-    const ackEmoji = this.deps.registry.get(ref.pluginId)?.ackReactionEmoji;
-    if (ackEmoji && handle?.messenger?.addReaction && ref.messageId) {
+    const fireAckReaction = () => {
+      const ackEmoji = this.deps.registry.get(ref.pluginId)?.ackReactionEmoji;
+      if (!ackEmoji || !handle?.messenger?.addReaction || !ref.messageId) return;
       void handle.messenger
         .addReaction({ messageId: ref.messageId, emoji: ackEmoji })
         .catch((error) => {
@@ -1724,6 +1730,38 @@ export class BotConnectionRuntime {
             `[bot-connections] Failed to add inbound reaction on ${connectionId}: ${error instanceof Error ? error.message : String(error)}`
           );
         });
+    };
+
+    // Immediately acknowledge accepted inbound messages with a provider-native processing reaction
+    // (e.g. Feishu `OnIt`) so the user gets instant visual status before any quoted-message fetch or LLM start.
+    if (hasUserText || message.quotedMessage) {
+      fireAckReaction();
+    }
+
+    let effectiveMessage = message;
+    if (!message.quotedMessage && quoteMessageId && handle?.messenger?.getMessage) {
+      const quoted = await handle.messenger.getMessage(quoteMessageId).catch((error) => {
+        this.deps.logger.debug(
+          `[bot-connections] Failed to fetch quoted message ${quoteMessageId} on ${connectionId}: ${error instanceof Error ? error.message : String(error)}`
+        );
+        return undefined;
+      });
+      if (quoted) {
+        effectiveMessage = { ...message, quotedMessage: quoted };
+      }
+    }
+
+    if (!hasUserText && !effectiveMessage.quotedMessage) {
+      await sendDirectReply(
+        ref.chatType === 'group'
+          ? '请在 @我 时附带具体问题或指令。'
+          : '当前渠道暂仅支持文字消息，请直接发送文字内容。',
+        'empty-text'
+      );
+      return;
+    }
+    if (!hasUserText && !message.quotedMessage) {
+      fireAckReaction();
     }
 
     const effectiveBotId = botId ?? (await this.deps.resolveBotIdForSession(primarySessionId));
@@ -1734,7 +1772,7 @@ export class BotConnectionRuntime {
       botName,
       identity,
       resolvedGroupTitle: recordedGroupTitle,
-      message,
+      message: effectiveMessage,
     });
 
     const primaryDoc = await this.deps.manager.getOrCreateSessionDoc(primarySessionId);
@@ -1759,7 +1797,7 @@ export class BotConnectionRuntime {
     );
 
     const prompt = formatBotChannelMessagePrompt({
-      message,
+      message: effectiveMessage,
       verifiedOwner: isOwner,
     });
     const turnNow = this.deps.now();
@@ -1798,7 +1836,10 @@ export class BotConnectionRuntime {
         origin: 'channel',
         pluginId: ref.pluginId,
         contextSessionId,
-        summary: summarizeLine(message.text, 240),
+        summary: summarizeLine(
+          effectiveMessage.text.trim() || effectiveMessage.quotedMessage?.text || '',
+          240
+        ),
         progressNote: `Processing ${providerLabel} message…`,
         mode: existing?.mode ?? 'delegated',
         createdAt: existing?.createdAt ?? turnNow,

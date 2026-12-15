@@ -1060,6 +1060,7 @@ export function FeishuConnectForm({
               )}{' '}
               <code {...stylex.props(styles.guideCode)}>im:message.p2p_msg:readonly</code>,{' '}
               <code {...stylex.props(styles.guideCode)}>im:message.group_at_msg:readonly</code>,{' '}
+              <code {...stylex.props(styles.guideCode)}>im:message:readonly</code>,{' '}
               <code {...stylex.props(styles.guideCode)}>im:message:send_as_bot</code>,{' '}
               <code {...stylex.props(styles.guideCode)}>im:message.reactions:write_only</code>.
             </span>

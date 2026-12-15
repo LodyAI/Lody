@@ -150,6 +150,7 @@ export function parseFeishuInboundMessage(args: {
 
   const threadId = message.thread_id?.trim() || undefined;
   const rootMessageId = message.root_id?.trim() || undefined;
+  const parentMessageId = message.parent_id?.trim() || undefined;
   const conversationKey =
     chatType === 'p2p' ? `p2p:${tenantKey}:${senderOpenId}` : `group:${tenantKey}:${chatId}`;
 
@@ -164,6 +165,7 @@ export function parseFeishuInboundMessage(args: {
       senderId: senderOpenId,
       ...(threadId ? { threadId } : {}),
       ...(rootMessageId ? { rootMessageId } : {}),
+      ...(parentMessageId ? { parentMessageId } : {}),
       messageId,
     },
     ...(payload.header?.event_id ? { eventId: payload.header.event_id } : {}),
@@ -281,6 +283,7 @@ export function createFeishuConnectorPlugin(options?: {
         sendMessage: async (msg) => await api.sendMessage(msg),
         replyMessage: async (msg) => await api.replyMessage(msg),
         getChatTitle: async (chatId) => await api.getChatName(chatId),
+        getMessage: async (messageId) => await api.getMessage(messageId),
         addReaction: async (msg) => await api.addReaction(msg),
       };
 

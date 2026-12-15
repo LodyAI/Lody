@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
+  extractFeishuReadableMessageText,
   FeishuApiClient,
   FeishuWsClient,
   splitFeishuTextChunks,
@@ -495,18 +496,22 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
     });
     expect(secondMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng');
 
-    // Topic message in the same group shares the group conversationKey while preserving threadId for replyInThread.
+    // Topic message in the same group shares the group conversationKey while preserving threadId & parentMessageId.
     const topicMsg = parseFeishuInboundMessage({
       connectionId: 'conn_1',
       config: groupConfig,
       remoteBotOpenId: 'ou_bot_self',
       envelope: baseEvent({
         message_id: 'om_grp_3',
+        parent_id: 'om_quoted_orig',
+        root_id: 'om_quoted_root',
         thread_id: 'omt_release_42',
       }),
     });
     expect(topicMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng');
     expect(topicMsg?.ref.threadId).toBe('omt_release_42');
+    expect(topicMsg?.ref.parentMessageId).toBe('om_quoted_orig');
+    expect(topicMsg?.ref.rootMessageId).toBe('om_quoted_root');
 
     // A different Feishu group gets its own distinct conversationKey.
     const otherGroupMsg = parseFeishuInboundMessage({
@@ -553,5 +558,129 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
         envelope: baseEvent({}),
       })
     ).toBeNull();
+  });
+
+  it('fetches and formats quoted Feishu messages across text, post, file, recalled, and missing-scope responses', async () => {
+    let now = 1_700_000_000_000;
+    const requestedUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.endsWith('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return new Response(
+          JSON.stringify({ code: 0, tenant_access_token: 'tok_quote', expire: 7200 }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/open-apis/im/v1/messages/om_quoted_text?user_id_type=open_id')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                {
+                  message_id: 'om_quoted_text',
+                  msg_type: 'text',
+                  create_time: '1700000000123',
+                  deleted: false,
+                  sender: { id: 'ou_alice', sender_type: 'user' },
+                  body: { content: JSON.stringify({ text: '@_user_1 线上报 502 了' }) },
+                  mentions: [{ key: '@_user_1', name: 'Bob' }],
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/open-apis/im/v1/messages/om_quoted_post?user_id_type=open_id')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              items: [
+                {
+                  message_id: 'om_quoted_post',
+                  msg_type: 'post',
+                  sender: { id: 'ou_pm', sender_type: 'user' },
+                  body: {
+                    content: JSON.stringify({
+                      zh_cn: {
+                        title: '发布清单',
+                        content: [
+                          [
+                            { tag: 'text', text: '文档见 ' },
+                            { tag: 'a', text: 'Spec', href: 'https://example.com/spec' },
+                          ],
+                          [
+                            { tag: 'at', user_name: 'Leon' },
+                            { tag: 'text', text: ' 确认一下' },
+                          ],
+                        ],
+                      },
+                    }),
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/open-apis/im/v1/messages/om_quoted_denied?user_id_type=open_id')) {
+        return new Response(
+          JSON.stringify({ code: 99991672, msg: 'Access denied: missing im:message:readonly' }),
+          { status: 403 }
+        );
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const api = new FeishuApiClient({
+      appId: 'cli_quote_test',
+      appSecret: 'secret',
+      fetchImpl,
+      now: () => now,
+    });
+
+    const quotedText = await api.getMessage('om_quoted_text');
+    expect(quotedText).toEqual({
+      messageId: 'om_quoted_text',
+      messageType: 'text',
+      text: '@Bob 线上报 502 了',
+      senderId: 'ou_alice',
+      senderType: 'user',
+      createdAt: 1700000000123,
+    });
+    // Cached hit within TTL does not fire a second HTTP request.
+    const cachedText = await api.getMessage('om_quoted_text');
+    expect(cachedText).toEqual(quotedText);
+    expect(requestedUrls.filter((u) => u.includes('om_quoted_text'))).toHaveLength(1);
+
+    const quotedPost = await api.getMessage('om_quoted_post');
+    expect(quotedPost?.text).toBe(
+      '发布清单\n文档见 Spec (https://example.com/spec)\n@Leon 确认一下'
+    );
+
+    // Missing scope degrades cleanly to undefined and is not cached as a hit.
+    expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
+    expect(await api.getMessage('om_quoted_denied')).toBeUndefined();
+    expect(requestedUrls.filter((u) => u.includes('om_quoted_denied'))).toHaveLength(2);
+
+    // Additional message types format cleanly.
+    expect(
+      extractFeishuReadableMessageText({
+        messageType: 'file',
+        rawContent: JSON.stringify({ file_name: 'incident.log' }),
+      })
+    ).toBe('[文件: incident.log]');
+    expect(
+      extractFeishuReadableMessageText({
+        messageType: 'text',
+        rawContent: JSON.stringify({ text: 'secret' }),
+        deleted: true,
+      })
+    ).toBe('[原消息已撤回]');
+    now += 10 * 60_000;
   });
 });

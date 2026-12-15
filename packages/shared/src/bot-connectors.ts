@@ -211,7 +211,19 @@ export interface ExternalConversationRef {
   readonly senderName?: string;
   readonly threadId?: string;
   readonly rootMessageId?: string;
+  readonly parentMessageId?: string;
   readonly messageId: string;
+}
+
+export interface ExternalQuotedMessage {
+  readonly messageId: string;
+  readonly messageType: string;
+  readonly text: string;
+  readonly senderId?: string;
+  readonly senderType?: string;
+  readonly senderName?: string;
+  readonly createdAt?: number;
+  readonly deleted?: boolean;
 }
 
 export interface ExternalConversationMessage {
@@ -221,6 +233,7 @@ export interface ExternalConversationMessage {
   readonly text: string;
   readonly messageType: string;
   readonly mentionedBot?: boolean;
+  readonly quotedMessage?: ExternalQuotedMessage;
 }
 
 export const BotConnectionUpsertPayloadSchema = z
@@ -309,6 +322,7 @@ export interface BotChannelMessageHeader {
   chatType: 'p2p' | 'group';
   chatId: string;
   messageId: string;
+  parentMessageId?: string;
   senderId: string;
   senderName?: string;
   verifiedOwner: boolean;
@@ -316,6 +330,32 @@ export interface BotChannelMessageHeader {
 
 const CHANNEL_MSG_OPEN = '<bot_channel_message>';
 const CHANNEL_MSG_CLOSE = '</bot_channel_message>';
+const QUOTED_MSG_OPEN = '<quoted_message>';
+const QUOTED_MSG_CLOSE = '</quoted_message>';
+const MAX_QUOTED_MESSAGE_CHARS = 2_000;
+
+function formatQuotedMessageBlock(quoted: ExternalQuotedMessage): string | null {
+  const rawText = quoted.deleted ? '[原消息已撤回]' : quoted.text.trim();
+  if (!rawText) return null;
+  const boundedText =
+    rawText.length > MAX_QUOTED_MESSAGE_CHARS
+      ? `${rawText.slice(0, MAX_QUOTED_MESSAGE_CHARS - 1).trimEnd()}…`
+      : rawText;
+  const safeText = boundedText
+    .replaceAll(CHANNEL_MSG_OPEN, '&lt;bot_channel_message&gt;')
+    .replaceAll(CHANNEL_MSG_CLOSE, '&lt;/bot_channel_message&gt;')
+    .replaceAll(QUOTED_MSG_OPEN, '&lt;quoted_message&gt;')
+    .replaceAll(QUOTED_MSG_CLOSE, '&lt;/quoted_message&gt;');
+  const meta: Record<string, unknown> = {
+    messageId: quoted.messageId,
+    messageType: quoted.messageType,
+    ...(quoted.senderType ? { senderType: quoted.senderType } : {}),
+    ...(quoted.senderName ? { senderName: quoted.senderName } : {}),
+    ...(quoted.senderId ? { senderId: quoted.senderId } : {}),
+    ...(quoted.deleted ? { deleted: true } : {}),
+  };
+  return [`${QUOTED_MSG_OPEN}${JSON.stringify(meta)}`, safeText, QUOTED_MSG_CLOSE].join('\n');
+}
 
 export function formatBotChannelMessagePrompt(args: {
   message: ExternalConversationMessage;
@@ -329,19 +369,30 @@ export function formatBotChannelMessagePrompt(args: {
     chatType: ref.chatType,
     chatId: ref.chatId,
     messageId: ref.messageId,
+    ...(ref.parentMessageId ? { parentMessageId: ref.parentMessageId } : {}),
     senderId: ref.senderId,
     ...(ref.senderName ? { senderName: ref.senderName } : {}),
     verifiedOwner: args.verifiedOwner,
   };
-  return [
-    `${CHANNEL_MSG_OPEN}${JSON.stringify(header)}${CHANNEL_MSG_CLOSE}`,
-    args.message.text.trim(),
-  ].join('\n');
+  const parts = [`${CHANNEL_MSG_OPEN}${JSON.stringify(header)}${CHANNEL_MSG_CLOSE}`];
+  const quotedBlock = args.message.quotedMessage
+    ? formatQuotedMessageBlock(args.message.quotedMessage)
+    : null;
+  if (quotedBlock) {
+    parts.push(quotedBlock);
+  }
+  const userText = args.message.text.trim();
+  if (userText) {
+    parts.push(userText);
+  }
+  return parts.join('\n');
 }
 
-export function parseBotChannelMessagePrompt(
-  text: string | null | undefined
-): { header: BotChannelMessageHeader; body: string } | null {
+export function parseBotChannelMessagePrompt(text: string | null | undefined): {
+  header: BotChannelMessageHeader;
+  body: string;
+  quotedMessage?: ExternalQuotedMessage;
+} | null {
   if (!text) return null;
   const start = text.indexOf(CHANNEL_MSG_OPEN);
   if (start === -1) return null;
@@ -364,7 +415,43 @@ export function parseBotChannelMessagePrompt(
     const pluginParsed = ConnectorPluginIdSchema.safeParse(raw.pluginId);
     if (!pluginParsed.success) return null;
     const chatType = raw.chatType === 'group' ? 'group' : 'p2p';
-    const body = text.slice(end + CHANNEL_MSG_CLOSE.length).trim();
+    let body = text.slice(end + CHANNEL_MSG_CLOSE.length).trim();
+    let quotedMessage: ExternalQuotedMessage | undefined;
+
+    if (body.startsWith(QUOTED_MSG_OPEN)) {
+      const closeIdx = body.indexOf(QUOTED_MSG_CLOSE, QUOTED_MSG_OPEN.length);
+      if (closeIdx !== -1) {
+        const inner = body.slice(QUOTED_MSG_OPEN.length, closeIdx);
+        const newlineIdx = inner.indexOf('\n');
+        if (newlineIdx !== -1) {
+          try {
+            const meta = JSON.parse(inner.slice(0, newlineIdx)) as Record<string, unknown>;
+            const quotedText = inner.slice(newlineIdx + 1).trim();
+            if (typeof meta.messageId === 'string' && typeof meta.messageType === 'string') {
+              quotedMessage = {
+                messageId: meta.messageId,
+                messageType: meta.messageType,
+                text: quotedText,
+                ...(typeof meta.senderId === 'string' && meta.senderId
+                  ? { senderId: meta.senderId }
+                  : {}),
+                ...(typeof meta.senderType === 'string' && meta.senderType
+                  ? { senderType: meta.senderType }
+                  : {}),
+                ...(typeof meta.senderName === 'string' && meta.senderName
+                  ? { senderName: meta.senderName }
+                  : {}),
+                ...(meta.deleted === true ? { deleted: true } : {}),
+              };
+              body = body.slice(closeIdx + QUOTED_MSG_CLOSE.length).trim();
+            }
+          } catch {
+            // Preserve raw body if quoted metadata is malformed.
+          }
+        }
+      }
+    }
+
     return {
       header: {
         v: 1,
@@ -373,6 +460,9 @@ export function parseBotChannelMessagePrompt(
         chatType,
         chatId: raw.chatId,
         messageId: raw.messageId,
+        ...(typeof raw.parentMessageId === 'string' && raw.parentMessageId
+          ? { parentMessageId: raw.parentMessageId }
+          : {}),
         senderId: raw.senderId,
         ...(typeof raw.senderName === 'string' && raw.senderName
           ? { senderName: raw.senderName }
@@ -380,6 +470,7 @@ export function parseBotChannelMessagePrompt(
         verifiedOwner: raw.verifiedOwner === true,
       },
       body,
+      ...(quotedMessage ? { quotedMessage } : {}),
     };
   } catch {
     return null;
