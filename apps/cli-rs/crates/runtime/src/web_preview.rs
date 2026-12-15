@@ -2,7 +2,8 @@ use crate::DaemonRuntime;
 use lody_ports::{
     BackendPort, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId,
     MachineAccessCheck, MachineAccessDecision, MachineId, ManagedArtifactSource, PortError,
-    PortErrorKind, PortResult, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
+    PortErrorKind, PortResult, PreviewCandidateRecord, SessionId, UserId, VerifiedPrincipal,
+    WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -10,7 +11,8 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    net::IpAddr,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
     sync::{
         Arc,
@@ -23,6 +25,7 @@ use std::{
 const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const CREATE_CALL_TIMEOUT: Duration = Duration::from_secs(500);
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const LOOPBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum WorkerCallOutcome {
@@ -32,6 +35,57 @@ enum WorkerCallOutcome {
 }
 
 type Pending = Arc<Mutex<BTreeMap<u64, mpsc::Sender<WorkerCallOutcome>>>>;
+type BeforeLaunchHook = Arc<dyn Fn() -> PortResult<()> + Send + Sync>;
+
+struct PendingCandidateJob {
+    generation: u64,
+    workspace_id: WorkspaceId,
+    session_id: SessionId,
+    frame: Value,
+    candidate_payload: Value,
+}
+
+#[derive(Default)]
+struct PendingCandidateState {
+    generation: u64,
+    in_flight: bool,
+    next: Option<PendingCandidateJob>,
+}
+
+#[derive(Clone)]
+struct LaunchContext {
+    project_catalog_data_dir: Option<PathBuf>,
+    artifact_source: ManagedArtifactSource,
+    data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
+    data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
+    push_sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    backend: Option<Arc<dyn BackendPort>>,
+    machine_id: MachineId,
+    clock: Arc<dyn ClockPort>,
+}
+
+impl LaunchContext {
+    fn from_runtime(rt: &DaemonRuntime) -> Self {
+        Self {
+            project_catalog_data_dir: rt.project_catalog_data_dir.clone(),
+            artifact_source: rt.deps.artifacts.source().clone(),
+            data_plane_slot: Arc::clone(&rt.data_plane_slot),
+            data_plane: rt.data_plane.clone(),
+            push_sink_slot: Arc::clone(&rt.push_sink_slot),
+            backend: rt.deps.backend.clone(),
+            machine_id: rt.deps.machine_id.clone(),
+            clock: Arc::clone(&rt.deps.clock),
+        }
+    }
+
+    fn resolve_data_plane(&self) -> PortResult<Arc<dyn DataPlaneSyncPort>> {
+        self.data_plane_slot
+            .read()
+            .clone()
+            .or_else(|| self.data_plane.clone())
+            .ok_or_else(|| unavailable("Web preview data plane unavailable"))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Supervisor {
@@ -39,6 +93,8 @@ pub(super) struct Supervisor {
     serial: AtomicU64,
     shutting_down: AtomicBool,
     script_override: Mutex<Option<(PathBuf, PathBuf)>>,
+    before_launch: Mutex<Option<BeforeLaunchHook>>,
+    pending_candidates: Mutex<BTreeMap<(String, String), PendingCandidateState>>,
 }
 
 struct Worker {
@@ -96,6 +152,29 @@ fn format_exit_status(status: Option<ExitStatus>) -> String {
     }
 }
 
+fn persist_loro_and_notify(
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    ws: &str,
+    sid: &str,
+    state: &Value,
+    summary: &serde_json::Map<String, Value>,
+) -> PortResult<()> {
+    let id = WorkspaceId(ws.to_owned());
+    dp.session_preview(&id, sid, Some(state))?;
+    dp.update_loro_session_meta_fields(&id, sid, &summary.clone().into_iter().collect())?;
+    if let Some(s) = sink.read().clone() {
+        s.notify_room_updated(
+            ws,
+            DataPlaneRoom::Doc {
+                doc_id: format!("session-{sid}"),
+            },
+        );
+        s.notify_room_updated(ws, DataPlaneRoom::Meta);
+    }
+    Ok(())
+}
+
 fn persist_preview_state(
     dp: &Arc<dyn DataPlaneSyncPort>,
     sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
@@ -105,24 +184,13 @@ fn persist_preview_state(
     state: &Value,
     summary: &serde_json::Map<String, Value>,
 ) -> PortResult<()> {
-    let id = WorkspaceId(ws.to_owned());
-    dp.session_preview(&id, sid, Some(state))?;
-    dp.update_loro_session_meta_fields(&id, sid, &summary.clone().into_iter().collect())?;
+    persist_loro_and_notify(dp, sink, ws, sid, state, summary)?;
     let status = state.pointer("/connection/status").and_then(Value::as_str);
     let key = (ws.to_owned(), sid.to_owned());
     if matches!(status, Some("active" | "creating")) {
         live_sessions.lock().insert(key, state.clone());
     } else {
         live_sessions.lock().remove(&key);
-    }
-    if let Some(s) = sink.read().clone() {
-        s.notify_room_updated(
-            ws,
-            DataPlaneRoom::Doc {
-                doc_id: format!("session-{sid}"),
-            },
-        );
-        s.notify_room_updated(ws, DataPlaneRoom::Meta);
     }
     Ok(())
 }
@@ -279,11 +347,53 @@ fn handle_host_rpc(
     write_host_rpc_response(&stdin, &id, outcome);
 }
 
-fn resolve_worker_host_env(rt: &DaemonRuntime) -> PortResult<lody_env::HostEnv> {
+fn expected_node_sha() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "aarch64") => {
+            Some("439e9c438acdf6a6ffe47418da709153d66c4bed812e30a473faacb107dd2791")
+        }
+        ("linux", "x86_64") => {
+            Some("5848553868b402d3fabb5b09270649977780a390f832155721025a08b5104455")
+        }
+        ("macos", "aarch64") => {
+            Some("d38bd5e5a2ddce6bbb5ce45e46e208337da4d51fffe611e567fd32073d6439f6")
+        }
+        ("macos", "x86_64") => {
+            Some("525c9b29bb0263d687de60a4cec0e2a6db876a8eb032369e5795eca71e7c358e")
+        }
+        ("windows", "aarch64") => {
+            Some("a9427139595156ef484e1fb08957676e09d4232368dd1743a2a9f93f3d241b14")
+        }
+        ("windows", "x86_64") => {
+            Some("dcc60d59a0746999f99064a01c020445d54d84228c691cdbf25b49ac3b59150a")
+        }
+        _ => None,
+    }
+}
+
+fn has_ready_cached_node(data_dir: &Path) -> bool {
+    let Some(sha) = expected_node_sha() else {
+        return false;
+    };
+    let dir = data_dir.join("runtimes").join("node").join(sha);
+    let node = dir.join(if cfg!(windows) {
+        "node.exe"
+    } else {
+        "bin/node"
+    });
+    let npx = node.with_file_name(if cfg!(windows) {
+        "node_modules/npm/bin/npx-cli.js"
+    } else {
+        "../lib/node_modules/npm/bin/npx-cli.js"
+    });
+    node.is_file() && npx.is_file() && dir.join(".lody-ready").is_file()
+}
+
+fn resolve_worker_host_env(data_dir: Option<&Path>) -> PortResult<lody_env::HostEnv> {
     match lody_env::HostEnv::from_process() {
         Ok(env) => Ok(env),
         Err(err) => {
-            let Some(dir) = rt.project_catalog_data_dir.clone() else {
+            let Some(dir) = data_dir else {
                 return Err(unavailable(format!(
                     "Web preview host environment unavailable: {err}"
                 )));
@@ -304,13 +414,49 @@ impl Supervisor {
         self.script_override.lock().is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn set_worker_override(&self, node: PathBuf, script: PathBuf) {
         *self.script_override.lock() = Some((node, script));
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn set_before_launch_hook(&self, hook: BeforeLaunchHook) {
+        *self.before_launch.lock() = Some(hook);
+    }
+
+    fn can_report_candidate_sync(&self, rt: &DaemonRuntime) -> bool {
+        let Some(slot) = self.worker.try_lock() else {
+            // Avoid blocking a fast MCP stdio probe behind an active cold runtime install.
+            return false;
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|w| !w.reader.is_finished() && !w.idle_exited.load(Ordering::SeqCst))
+        {
+            return true;
+        }
+        drop(slot);
+        if self.before_launch.lock().is_some() {
+            return false;
+        }
+        if self.has_worker_override() || !lody_agent::node_runtime::EMBEDDED {
+            return true;
+        }
+        resolve_worker_host_env(rt.project_catalog_data_dir.as_deref())
+            .is_ok_and(|host| has_ready_cached_node(&host.data_dir))
+    }
+
+    fn invalidate_pending_candidate(&self, ws: &WorkspaceId, sid: &SessionId) {
+        let mut pending = self.pending_candidates.lock();
+        if let Some(entry) = pending.get_mut(&(ws.0.clone(), sid.0.clone())) {
+            entry.generation = entry.generation.saturating_add(1);
+            entry.next = None;
+        }
+    }
+
     pub(super) fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.pending_candidates.lock().clear();
         let Some(w) = self.worker.lock().take() else {
             return;
         };
@@ -339,8 +485,11 @@ impl Supervisor {
         drop(w.stderr_thread.join());
     }
 
-    fn launch(&self, rt: &DaemonRuntime) -> PortResult<Worker> {
-        let host = resolve_worker_host_env(rt)?;
+    fn launch_with_ctx(&self, ctx: &LaunchContext) -> PortResult<Worker> {
+        if let Some(hook) = self.before_launch.lock().clone() {
+            hook()?;
+        }
+        let host = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())?;
         let (node, script) = if let Some(pair) = self.script_override.lock().clone() {
             pair
         } else if lody_agent::node_runtime::EMBEDDED {
@@ -348,7 +497,7 @@ impl Supervisor {
             (
                 lody_agent::node_runtime::ensure(
                     &root,
-                    rt.deps.artifacts.source(),
+                    &ctx.artifact_source,
                     host.https_proxy.as_deref(),
                 )?,
                 lody_agent::node_runtime::bundle(&root)?.join("lody-preview-worker.mjs"),
@@ -362,13 +511,8 @@ impl Supervisor {
             )
         };
         let env = host.agent_spawn_env(&node, None);
-        let dp = rt
-            .data_plane_slot
-            .read()
-            .clone()
-            .or_else(|| rt.data_plane.clone())
-            .ok_or_else(|| unavailable("Web preview data plane unavailable"))?;
-        let sink = rt.push_sink_slot.clone();
+        let dp = ctx.resolve_data_plane()?;
+        let sink = ctx.push_sink_slot.clone();
         let mut child = Command::new(&node)
             .arg(&script)
             .env_clear()
@@ -457,9 +601,9 @@ impl Supervisor {
         let live_for_reader = Arc::clone(&live_sessions);
         let stderr_for_reader = Arc::clone(&stderr_tail);
         let done_for_reader = Arc::clone(&done);
-        let backend = rt.deps.backend.clone();
-        let machine_id = rt.deps.machine_id.clone();
-        let clock = Arc::clone(&rt.deps.clock);
+        let backend = ctx.backend.clone();
+        let machine_id = ctx.machine_id.clone();
+        let clock = Arc::clone(&ctx.clock);
 
         let reader = std::thread::spawn(move || {
             for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -569,7 +713,16 @@ impl Supervisor {
         })
     }
 
-    fn call(&self, rt: &DaemonRuntime, method: &str, mut frame: Value) -> PortResult<Value> {
+    fn call(&self, rt: &DaemonRuntime, method: &str, frame: Value) -> PortResult<Value> {
+        self.call_with_ctx(&LaunchContext::from_runtime(rt), method, frame)
+    }
+
+    fn call_with_ctx(
+        &self,
+        ctx: &LaunchContext,
+        method: &str,
+        mut frame: Value,
+    ) -> PortResult<Value> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(unavailable("Web preview worker is shutting down"));
         }
@@ -591,7 +744,7 @@ impl Supervisor {
                     .as_ref()
                     .is_none_or(|w| w.reader.is_finished() || w.idle_exited.load(Ordering::SeqCst))
                 {
-                    *slot = Some(self.launch(rt)?);
+                    *slot = Some(self.launch_with_ctx(ctx)?);
                 }
                 let w = slot
                     .as_ref()
@@ -701,7 +854,395 @@ impl Supervisor {
     }
 }
 
+struct PreparedPreviewContext {
+    sid: SessionId,
+    owner: String,
+    active_user: Option<String>,
+    runtime_base_url: Option<String>,
+    local_project_id: Option<String>,
+    is_archived: bool,
+    deleted: bool,
+    require_proof_for_stop_process: bool,
+    owned_root_pids: Vec<u32>,
+    params: Value,
+    existing_preview: Option<Value>,
+    dp: Arc<dyn DataPlaneSyncPort>,
+    sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+}
+
+impl PreparedPreviewContext {
+    fn into_frame(self, method: &str) -> Value {
+        json!({
+            "owner": self.owner,
+            "activeUser": self.active_user,
+            "runtimeBaseUrl": self.runtime_base_url,
+            "localProjectId": self.local_project_id,
+            "isArchived": self.is_archived,
+            "deleted": self.deleted,
+            "requireProofForStopProcess": self.require_proof_for_stop_process,
+            "ownedRootPids": self.owned_root_pids,
+            "method": method,
+            "params": self.params,
+            "preview": self.existing_preview,
+        })
+    }
+}
+
+enum PreparePreviewOutcome {
+    EarlyResponse(Value),
+    Ready(Box<PreparedPreviewContext>),
+}
+
+#[derive(Debug)]
+struct LoopbackProbeError {
+    code: &'static str,
+    message: String,
+}
+
+fn normalize_candidate_host(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&trimmed)
+        .to_owned()
+}
+
+fn normalize_loopback_target(
+    candidate: &PreviewCandidateRecord,
+) -> Result<Value, LoopbackProbeError> {
+    let protocol = candidate.protocol.trim();
+    if protocol != "http" && protocol != "https" {
+        return Err(LoopbackProbeError {
+            code: "invalid_protocol",
+            message: "HTTP(S) only.".to_string(),
+        });
+    }
+    if candidate.port == 0 {
+        return Err(LoopbackProbeError {
+            code: "invalid_port",
+            message: format!("Invalid port: {}", candidate.port),
+        });
+    }
+    let host = normalize_candidate_host(&candidate.host);
+    let is_loopback =
+        host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if !is_loopback {
+        return Err(LoopbackProbeError {
+            code: "host_not_loopback",
+            message: format!("Loopback host required: {}.", candidate.host),
+        });
+    }
+    let normalized_path = match &candidate.path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let valid = trimmed.starts_with('/')
+                && !trimmed.starts_with("//")
+                && !trimmed
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                && !trimmed
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+            if !valid {
+                return Err(LoopbackProbeError {
+                    code: "local_server_unreachable",
+                    message: "Path must start with \"/\".".to_string(),
+                });
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let mut target = json!({
+        "protocol": protocol,
+        "host": host,
+        "port": candidate.port,
+    });
+    if let Some(p) = normalized_path {
+        target["path"] = json!(p);
+    }
+    Ok(target)
+}
+
+fn format_probe_host(host: &str) -> String {
+    if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn probe_loopback_target(rt: &DaemonRuntime, target: &Value) -> Result<(), LoopbackProbeError> {
+    let protocol = target["protocol"].as_str().unwrap_or("http").to_owned();
+    let host = target["host"].as_str().unwrap_or("127.0.0.1").to_owned();
+    let port = target["port"].as_u64().unwrap_or(0);
+    let path = target["path"].as_str().unwrap_or("/").to_owned();
+    let probe_hosts: Vec<String> = if host == "localhost" {
+        vec!["::1".to_owned(), "127.0.0.1".to_owned()]
+    } else {
+        vec![host.clone()]
+    };
+
+    crate::invocation_context::block_on_runtime(rt, async move {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(LOOPBACK_PROBE_TIMEOUT)
+            .timeout(LOOPBACK_PROBE_TIMEOUT)
+            .build()
+            .map_err(|e| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("local_server_unreachable:{e}"),
+                )
+            })?;
+
+        let futs: Vec<_> = probe_hosts
+            .into_iter()
+            .map(|h| {
+                let c = client.clone();
+                let url = format!("{protocol}://{}:{port}{path}", format_probe_host(&h));
+                Box::pin(async move { c.head(&url).send().await })
+            })
+            .collect();
+        match futures_util::future::select_ok(futs).await {
+            Ok(_) => Ok(()),
+            Err(first_err) => {
+                let code = if first_err.is_connect() {
+                    "port_not_listening"
+                } else {
+                    "local_server_unreachable"
+                };
+                let msg = if code == "port_not_listening" {
+                    format!("No server on {host}:{port}.")
+                } else {
+                    format!("HTTP probe failed: {first_err}")
+                };
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    format!("{code}\n{msg}"),
+                ))
+            }
+        }
+    })
+    .map_err(|err| {
+        if let Some((code, msg)) = err.message.split_once('\n') {
+            LoopbackProbeError {
+                code: if code == "port_not_listening" {
+                    "port_not_listening"
+                } else {
+                    "local_server_unreachable"
+                },
+                message: msg.to_owned(),
+            }
+        } else {
+            LoopbackProbeError {
+                code: "local_server_unreachable",
+                message: err.message,
+            }
+        }
+    })
+}
+
+fn build_candidate_state_and_summary(
+    existing_preview: Option<&Value>,
+    candidate_payload: Value,
+    status: &str,
+    updated_at_ms: u64,
+) -> (Value, serde_json::Map<String, Value>) {
+    let mut state_map = existing_preview
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    state_map.insert("candidate".to_string(), candidate_payload);
+
+    let mut summary = serde_json::Map::new();
+    summary.insert(
+        "previewCandidate".to_string(),
+        json!({ "status": status, "updatedAt": updated_at_ms }),
+    );
+    if let Some(conn) = state_map.get("connection").and_then(Value::as_object)
+        && let Some(conn_status) = conn.get("status").and_then(Value::as_str)
+    {
+        let mut conn_summary = serde_json::Map::new();
+        conn_summary.insert("status".to_string(), json!(conn_status));
+        if let Some(conn_updated) = conn.get("updatedAt") {
+            conn_summary.insert("updatedAt".to_string(), conn_updated.clone());
+        }
+        summary.insert("previewConnection".to_string(), Value::Object(conn_summary));
+    }
+    (Value::Object(state_map), summary)
+}
+
+struct CandidateStatusUpdate<'a> {
+    candidate_payload: Value,
+    status: &'a str,
+    validation: Value,
+    updated_at_ms: u64,
+}
+
+fn persist_candidate_status_to_loro(
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    sink: &Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+    mut update: CandidateStatusUpdate<'_>,
+) -> PortResult<()> {
+    let existing = dp.session_preview(ws, &sid.0, None)?;
+    if let Some(obj) = update.candidate_payload.as_object_mut() {
+        obj.insert("status".to_string(), json!(update.status));
+        obj.insert("updatedAt".to_string(), json!(update.updated_at_ms));
+        obj.insert("validation".to_string(), update.validation);
+    }
+    let (state, summary) = build_candidate_state_and_summary(
+        (!existing.is_null()).then_some(&existing),
+        update.candidate_payload,
+        update.status,
+        update.updated_at_ms,
+    );
+    persist_loro_and_notify(dp, sink, &ws.0, &sid.0, &state, &summary)
+}
+
+fn drain_pending_candidates(
+    supervisor: Arc<Supervisor>,
+    ctx: LaunchContext,
+    key: (String, String),
+) {
+    loop {
+        let job = {
+            let mut pending = supervisor.pending_candidates.lock();
+            if supervisor.shutting_down.load(Ordering::SeqCst) {
+                pending.remove(&key);
+                return;
+            }
+            let Some(entry) = pending.get_mut(&key) else {
+                return;
+            };
+            let Some(job) = entry.next.take() else {
+                entry.in_flight = false;
+                pending.remove(&key);
+                return;
+            };
+            job
+        };
+
+        let mut frame = job.frame;
+        if let Ok(dp) = ctx.resolve_data_plane()
+            && let Ok(latest_preview) =
+                dp.session_preview(&job.workspace_id, &job.session_id.0, None)
+        {
+            frame["preview"] = json!(latest_preview);
+        }
+
+        let outcome = supervisor.call_with_ctx(&ctx, "session/preview-candidate-report", frame);
+        let failure_message = match outcome {
+            Ok(ref val) if val["success"] == true => None,
+            Ok(val) => Some(
+                val["message"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Web preview candidate validation failed")
+                    .to_owned(),
+            ),
+            Err(err) => Some(err.message),
+        };
+
+        if let Some(msg) = failure_message {
+            let should_write_invalid = {
+                let mut pending = supervisor.pending_candidates.lock();
+                if supervisor.shutting_down.load(Ordering::SeqCst) {
+                    pending.remove(&key);
+                    return;
+                }
+                match pending.get_mut(&key) {
+                    Some(entry) if entry.next.is_some() || entry.generation != job.generation => {
+                        false
+                    }
+                    Some(_) => {
+                        pending.remove(&key);
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if should_write_invalid && let Ok(dp) = ctx.resolve_data_plane() {
+                let now_ms = ctx.clock.now_epoch_ms().as_u64();
+                persist_candidate_status_to_loro(
+                    &dp,
+                    &ctx.push_sink_slot,
+                    &job.workspace_id,
+                    &job.session_id,
+                    CandidateStatusUpdate {
+                        candidate_payload: job.candidate_payload,
+                        status: "invalid",
+                        validation: json!({
+                            "lastCheckedAt": now_ms,
+                            "stage": "report",
+                            "ok": false,
+                            "errorCode": "preview_runtime_unavailable",
+                            "message": msg,
+                        }),
+                        updated_at_ms: now_ms,
+                    },
+                )
+                .log_warn_if_err("failed to persist preview runtime failure state");
+                return;
+            }
+            if should_write_invalid {
+                return;
+            }
+        }
+    }
+}
+
+fn enqueue_candidate_report(
+    supervisor: &Arc<Supervisor>,
+    ctx: LaunchContext,
+    ws: WorkspaceId,
+    sid: SessionId,
+    frame: Value,
+    candidate_payload: Value,
+) {
+    let key = (ws.0.clone(), sid.0.clone());
+    let should_spawn = {
+        let mut pending = supervisor.pending_candidates.lock();
+        let entry = pending.entry(key.clone()).or_default();
+        entry.generation = entry.generation.saturating_add(1);
+        let generation = entry.generation;
+        entry.next = Some(PendingCandidateJob {
+            generation,
+            workspace_id: ws,
+            session_id: sid,
+            frame,
+            candidate_payload,
+        });
+        if entry.in_flight {
+            false
+        } else {
+            entry.in_flight = true;
+            true
+        }
+    };
+    if should_spawn {
+        let sup = Arc::clone(supervisor);
+        std::thread::spawn(move || drain_pending_candidates(sup, ctx, key));
+    }
+}
+
 impl DaemonRuntime {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_web_preview_worker_override_for_test(&self, node: PathBuf, script: PathBuf) {
+        self.preview_worker.set_worker_override(node, script);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_web_preview_before_launch_for_test(&self, hook: BeforeLaunchHook) {
+        self.preview_worker.set_before_launch_hook(hook);
+    }
+
     fn collect_session_owned_root_pids(&self, ws: &WorkspaceId, sid: &SessionId) -> Vec<u32> {
         let mut pids = self.deps.pty.list_session_terminal_pids(sid);
         if let Some(runner) = &self.loro_runner
@@ -722,34 +1263,18 @@ impl DaemonRuntime {
         pids
     }
 
-    pub(crate) fn request_preview(
+    fn prepare_session_preview_context(
         &self,
         caller: &VerifiedPrincipal,
         ws: &WorkspaceId,
         method: &str,
         mut params: Value,
-    ) -> PortResult<Value> {
+    ) -> PortResult<PreparePreviewOutcome> {
         let denied = || PortError::new(PortErrorKind::Forbidden, "preview session access denied");
         let ordinary = matches!(
             crate::invocation_context::effective_workspace_security_mode(self, ws),
             lody_ports::WorkspaceSecurityMode::Plaintext
         );
-        if method == "machine/preview-control" {
-            if matches!(
-                caller,
-                VerifiedPrincipal::AgentSession { .. } | VerifiedPrincipal::EncryptedMember { .. }
-            ) || (caller.is_remote() && !ordinary)
-            {
-                return Err(denied());
-            }
-            let frame = json!({
-                "method": "machine/preview-control",
-                "machineId": self.deps.machine_id.0,
-                "params": params,
-            });
-            return self.preview_worker.call(self, method, frame);
-        }
-
         let sid = SessionId(
             params["sessionId"]
                 .as_str()
@@ -779,45 +1304,45 @@ impl DaemonRuntime {
             .or_else(|| self.data_plane.clone())
             .ok_or_else(|| unavailable("Web preview data plane unavailable"))?;
         let Some(meta) = dp.read_session_meta_entry(ws, &sid.0)? else {
-            return Ok(json!({
+            return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
                 "sessionId": sid.0,
                 "success": false,
                 "error": "session_not_found",
                 "message": format!("Session not found: {}", sid.0),
-            }));
+            })));
         };
         if caller.is_remote() && !ordinary {
             return Err(denied());
         }
         if meta.is_deleted {
-            return Ok(json!({
+            return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
                 "sessionId": sid.0,
                 "success": false,
                 "error": "session_not_found",
                 "message": format!("Session not found: {}", sid.0),
-            }));
+            })));
         }
         if meta.machine_id != machine.0 {
-            return Ok(json!({
+            return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
                 "sessionId": sid.0,
                 "success": false,
                 "error": "session_mismatch",
                 "message": "Preview request does not match this CLI machine or workspace.",
-            }));
+            })));
         }
         if meta.is_archived {
-            return Ok(json!({
+            return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
                 "sessionId": sid.0,
                 "success": false,
                 "error": "session_archived",
                 "message": "Archived sessions cannot manage remote previews.",
-            }));
+            })));
         }
-        let owner = meta.owner_user_id.as_deref().ok_or_else(denied)?;
+        let owner = meta.owner_user_id.clone().ok_or_else(denied)?;
         match caller {
             VerifiedPrincipal::LocalHost { .. } => {
                 if params["requestedByUserId"]
@@ -851,13 +1376,13 @@ impl DaemonRuntime {
                     && params["stopProcess"] == true
                     && !params.get("proof").is_some_and(Value::is_object)
                 {
-                    return Ok(json!({
+                    return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                         "type": "session/preview-revoke_response",
                         "sessionId": sid.0,
                         "success": false,
                         "error": "grant_denied",
                         "message": "Stopping the preview process requires preview control authorization.",
-                    }));
+                    })));
                 }
             }
             VerifiedPrincipal::AgentSession { .. } => {}
@@ -887,24 +1412,227 @@ impl DaemonRuntime {
         };
         params["workspaceId"] = json!(ws.0);
         params["machineId"] = json!(machine.0);
-        let preview = dp.session_preview(ws, &sid.0, None)?;
-        self.preview_worker.call(
-            self,
-            method,
-            json!({
-                "owner": owner,
-                "activeUser": active,
-                "runtimeBaseUrl": base,
-                "localProjectId": meta.local_project_id,
-                "isArchived": meta.is_archived,
-                "deleted": meta.is_deleted,
-                "requireProofForStopProcess": matches!(caller, VerifiedPrincipal::ConnectedMember { .. }),
-                "ownedRootPids": owned_root_pids,
-                "method": method,
+        let existing_preview = dp.session_preview(ws, &sid.0, None)?;
+        Ok(PreparePreviewOutcome::Ready(Box::new(
+            PreparedPreviewContext {
+                sid,
+                owner,
+                active_user: active,
+                runtime_base_url: base.cloned(),
+                local_project_id: meta.local_project_id,
+                is_archived: meta.is_archived,
+                deleted: meta.is_deleted,
+                require_proof_for_stop_process: matches!(
+                    caller,
+                    VerifiedPrincipal::ConnectedMember { .. }
+                ),
+                owned_root_pids,
+                params,
+                existing_preview: (!existing_preview.is_null()).then_some(existing_preview),
+                dp,
+                sink: Arc::clone(&self.push_sink_slot),
+            },
+        )))
+    }
+
+    pub(crate) fn request_preview(
+        &self,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        method: &str,
+        params: Value,
+    ) -> PortResult<Value> {
+        let denied = || PortError::new(PortErrorKind::Forbidden, "preview session access denied");
+        let ordinary = matches!(
+            crate::invocation_context::effective_workspace_security_mode(self, ws),
+            lody_ports::WorkspaceSecurityMode::Plaintext
+        );
+        if method == "machine/preview-control" {
+            if matches!(
+                caller,
+                VerifiedPrincipal::AgentSession { .. } | VerifiedPrincipal::EncryptedMember { .. }
+            ) || (caller.is_remote() && !ordinary)
+            {
+                return Err(denied());
+            }
+            let frame = json!({
+                "method": "machine/preview-control",
+                "machineId": self.deps.machine_id.0,
                 "params": params,
-                "preview": preview,
-            }),
-        )
+            });
+            return self.preview_worker.call(self, method, frame);
+        }
+
+        match self.prepare_session_preview_context(caller, ws, method, params)? {
+            PreparePreviewOutcome::EarlyResponse(val) => Ok(val),
+            PreparePreviewOutcome::Ready(ctx) => {
+                self.preview_worker
+                    .call(self, method, ctx.into_frame(method))
+            }
+        }
+    }
+
+    pub(crate) fn report_preview_candidate(
+        &self,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        candidate: &mut PreviewCandidateRecord,
+    ) -> PortResult<()> {
+        let mut target = json!({
+            "protocol": candidate.protocol,
+            "host": candidate.host,
+            "port": candidate.port,
+        });
+        if let Some(path) = &candidate.path {
+            target["path"] = json!(path);
+        }
+        let mut source = json!({
+            "toolName": "lody_report_preview_candidate",
+            "devServerType": candidate.dev_server_type,
+            "command": candidate.command,
+            "cwd": candidate.cwd,
+            "pid": candidate.pid,
+        });
+        if let Some(fields) = source.as_object_mut() {
+            fields.retain(|_, v| !v.is_null());
+        }
+        let params = json!({
+            "sessionId": candidate.session_id.0,
+            "target": target,
+            "source": source,
+        });
+
+        let prepared = match self.prepare_session_preview_context(
+            caller,
+            ws,
+            "session/preview-candidate-report",
+            params,
+        )? {
+            PreparePreviewOutcome::EarlyResponse(val) => {
+                return Err(unavailable(
+                    val["message"].as_str().unwrap_or("preview probe failed"),
+                ));
+            }
+            PreparePreviewOutcome::Ready(ctx) => ctx,
+        };
+
+        if self.preview_worker.can_report_candidate_sync(self) {
+            self.preview_worker
+                .invalidate_pending_candidate(ws, &prepared.sid);
+            let result = self.preview_worker.call(
+                self,
+                "session/preview-candidate-report",
+                prepared.into_frame("session/preview-candidate-report"),
+            )?;
+            if result["success"] != true {
+                return Err(unavailable(
+                    result["message"].as_str().unwrap_or("preview probe failed"),
+                ));
+            }
+            candidate.status = Some(
+                result["candidate"]["status"]
+                    .as_str()
+                    .unwrap_or("available")
+                    .to_owned(),
+            );
+            return Ok(());
+        }
+
+        // Cold runtime preparation: verify target syntax and loopback reachability synchronously,
+        // write honest `validating` state to Loro/Meta, and finish worker handoff in the background
+        // so short-timeout entrypoints (`lody mcp stdio`) do not block behind slow Node installs.
+        let sid = prepared.sid.clone();
+        let dp = Arc::clone(&prepared.dp);
+        let sink = Arc::clone(&prepared.sink);
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let candidate_id = self.deps.ids.next_uuid();
+        let reported_at_ms = u64::try_from(candidate.reported_at_ms).unwrap_or(now_ms);
+        let raw_target = target.clone();
+        let base_candidate = |target_val: Value| {
+            json!({
+                "candidateId": candidate_id,
+                "target": target_val,
+                "source": source,
+                "reportedAt": reported_at_ms,
+            })
+        };
+
+        let normalized_target = match normalize_loopback_target(candidate) {
+            Ok(norm) => norm,
+            Err(fail) => {
+                self.preview_worker.invalidate_pending_candidate(ws, &sid);
+                persist_candidate_status_to_loro(
+                    &dp,
+                    &sink,
+                    ws,
+                    &sid,
+                    CandidateStatusUpdate {
+                        candidate_payload: base_candidate(raw_target),
+                        status: "invalid",
+                        validation: json!({
+                            "lastCheckedAt": now_ms,
+                            "stage": "report",
+                            "ok": false,
+                            "errorCode": fail.code,
+                            "message": fail.message,
+                        }),
+                        updated_at_ms: now_ms,
+                    },
+                )?;
+                return Err(unavailable(fail.message));
+            }
+        };
+
+        if let Err(fail) = probe_loopback_target(self, &normalized_target) {
+            self.preview_worker.invalidate_pending_candidate(ws, &sid);
+            persist_candidate_status_to_loro(
+                &dp,
+                &sink,
+                ws,
+                &sid,
+                CandidateStatusUpdate {
+                    candidate_payload: base_candidate(normalized_target),
+                    status: "invalid",
+                    validation: json!({
+                        "lastCheckedAt": now_ms,
+                        "stage": "report",
+                        "ok": false,
+                        "errorCode": fail.code,
+                        "message": fail.message,
+                    }),
+                    updated_at_ms: now_ms,
+                },
+            )?;
+            return Err(unavailable(fail.message));
+        }
+
+        let candidate_payload = base_candidate(normalized_target);
+        persist_candidate_status_to_loro(
+            &dp,
+            &sink,
+            ws,
+            &sid,
+            CandidateStatusUpdate {
+                candidate_payload: candidate_payload.clone(),
+                status: "validating",
+                validation: json!({
+                    "lastCheckedAt": now_ms,
+                    "stage": "report",
+                    "ok": true,
+                }),
+                updated_at_ms: now_ms,
+            },
+        )?;
+        enqueue_candidate_report(
+            &self.preview_worker,
+            LaunchContext::from_runtime(self),
+            ws.clone(),
+            sid,
+            prepared.into_frame("session/preview-candidate-report"),
+            candidate_payload,
+        );
+        candidate.status = Some("validating".to_string());
+        Ok(())
     }
 }
 
@@ -1685,5 +2413,88 @@ rl.on('line', (line) => {{
 
         drop(pty.close_terminal(&term.terminal_id));
         runtime.preview_worker.shutdown();
+    }
+
+    #[test]
+    fn has_ready_cached_node_requires_binary_npx_and_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_ready_cached_node(dir.path()));
+
+        let sha = expected_node_sha().expect("supported test platform sha");
+        let runtime_dir = dir.path().join("runtimes/node").join(sha);
+        let node = runtime_dir.join(if cfg!(windows) {
+            "node.exe"
+        } else {
+            "bin/node"
+        });
+        let npx = node.with_file_name(if cfg!(windows) {
+            "node_modules/npm/bin/npx-cli.js"
+        } else {
+            "../lib/node_modules/npm/bin/npx-cli.js"
+        });
+        std::fs::create_dir_all(node.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(npx.parent().unwrap()).unwrap();
+        std::fs::write(&node, b"node").unwrap();
+        assert!(!has_ready_cached_node(dir.path()));
+
+        std::fs::write(&npx, b"npx").unwrap();
+        assert!(!has_ready_cached_node(dir.path()));
+
+        std::fs::write(runtime_dir.join(".lody-ready"), sha).unwrap();
+        assert!(has_ready_cached_node(dir.path()));
+    }
+
+    #[test]
+    fn normalize_loopback_target_rejects_invalid_scheme_host_and_path() {
+        let base = PreviewCandidateRecord {
+            session_id: SessionId("s1".to_string()),
+            protocol: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 3000,
+            path: None,
+            dev_server_type: None,
+            command: None,
+            cwd: None,
+            pid: None,
+            status: None,
+            reported_at_ms: 1,
+        };
+        assert_eq!(
+            normalize_loopback_target(&base).unwrap(),
+            json!({ "protocol": "http", "host": "127.0.0.1", "port": 3000 })
+        );
+        let ipv6_localhost = PreviewCandidateRecord {
+            host: " [::1] ".to_string(),
+            path: Some(" /app ".to_string()),
+            ..base.clone()
+        };
+        assert_eq!(
+            normalize_loopback_target(&ipv6_localhost).unwrap(),
+            json!({ "protocol": "http", "host": "::1", "port": 3000, "path": "/app" })
+        );
+        let bad_proto = PreviewCandidateRecord {
+            protocol: "ws".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            normalize_loopback_target(&bad_proto).unwrap_err().code,
+            "invalid_protocol"
+        );
+        let bad_host = PreviewCandidateRecord {
+            host: "example.com".to_string(),
+            ..base.clone()
+        };
+        assert_eq!(
+            normalize_loopback_target(&bad_host).unwrap_err().code,
+            "host_not_loopback"
+        );
+        let bad_path = PreviewCandidateRecord {
+            path: Some("//evil.test".to_string()),
+            ..base
+        };
+        assert_eq!(
+            normalize_loopback_target(&bad_path).unwrap_err().code,
+            "local_server_unreachable"
+        );
     }
 }

@@ -2288,5 +2288,7 @@ async fn concurrent_steer_single_delivery_crash_retry_guards_and_startup_reconci
     restarted_runtime.shutdown().await;
 }
 
+#[path = "mcp_session_orchestration/preview_stdio.rs"]
+mod preview_stdio;
 #[path = "mcp_session_orchestration/roost_steer.rs"]
 mod roost_steer;

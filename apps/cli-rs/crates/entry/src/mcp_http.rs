@@ -1333,6 +1333,7 @@ async fn execute_tool_call(
                     .get("pid")
                     .and_then(Value::as_u64)
                     .and_then(|p| u32::try_from(p).ok()),
+                status: None,
                 reported_at_ms: now_ms,
             };
             let cmd = AppCommand::ReportPreviewCandidate {
@@ -1341,7 +1342,11 @@ async fn execute_tool_call(
             };
             match tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await {
                 Ok(Ok(AppResponse::PreviewCandidateReported(candidate))) => {
-                    mcp_tool_result(&json!({ "ok": true, "candidate": candidate }), false)
+                    let mut payload = json!({ "ok": true, "candidate": &candidate });
+                    if let Some(status) = candidate.status.as_deref() {
+                        payload["status"] = json!(status);
+                    }
+                    mcp_tool_result(&payload, false)
                 }
                 Ok(Ok(_)) => mcp_tool_result(&json!({ "error": "unexpected response" }), true),
                 Ok(Err(err)) => mcp_tool_result(

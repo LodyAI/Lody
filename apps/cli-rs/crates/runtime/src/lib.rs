@@ -1871,34 +1871,7 @@ impl DaemonRuntime {
                     candidate.reported_at_ms = self.deps.clock.now_epoch_ms().as_i64();
                 }
                 if lody_app::ApplicationService::has_web_preview(self) {
-                    let mut target = serde_json::json!({
-                        "protocol":candidate.protocol, "host":candidate.host, "port":candidate.port
-                    });
-                    if let Some(path) = &candidate.path {
-                        target["path"] = serde_json::json!(path);
-                    }
-                    let mut source = serde_json::json!({
-                        "toolName":"lody_report_preview_candidate",
-                        "devServerType":candidate.dev_server_type, "command":candidate.command,
-                        "cwd":candidate.cwd, "pid":candidate.pid
-                    });
-                    if let Some(fields) = source.as_object_mut() {
-                        fields.retain(|_, v| !v.is_null());
-                    }
-                    let result = self.request_preview(
-                        caller,
-                        &workspace_id,
-                        "session/preview-candidate-report",
-                        serde_json::json!({
-                            "sessionId":candidate.session_id.0, "target":target, "source":source
-                        }),
-                    )?;
-                    if result["success"] != true {
-                        return Err(PortError::new(
-                            PortErrorKind::Unavailable,
-                            result["message"].as_str().unwrap_or("preview probe failed"),
-                        ));
-                    }
+                    self.report_preview_candidate(caller, &workspace_id, &mut candidate)?;
                 }
                 self.preview_candidates.write().insert(
                     (workspace_id, candidate.session_id.clone()),

@@ -553,6 +553,10 @@ async fn handle_probe_state(
     })?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
+        obj.insert(
+            "webPreview".to_string(),
+            json!(st.service.has_web_preview()),
+        );
         if let Some(ref sup) = st.supervisor {
             obj.insert(
                 "supervisor".to_string(),

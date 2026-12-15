@@ -1492,6 +1492,8 @@ pub struct PreviewCandidateRecord {
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub reported_at_ms: i64,
 }
 
