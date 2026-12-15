@@ -44,7 +44,6 @@ const CLI_RUNTIME_PACKAGE_CHAIN = [
   { name: '@lydell/node-pty', from: 'cli' },
   // tinypool drives the diff line-count worker pool; it stays external because it
   // resolves its own entry/worker.js relative to its package dir. Pure JS, no deps.
-  { name: '@lody/plugin-sdk', from: 'cli' },
   { name: 'esbuild', from: 'cli' },
   { name: 'zod', from: 'cli' },
   { name: 'tinypool', from: 'cli' }
