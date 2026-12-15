@@ -91,7 +91,10 @@ impl CloudCoordinator {
                     }
                     Err(err)
                         if err.kind == PortErrorKind::NotFound
-                            || Self::is_transient_session_bootstrap_error(&err) =>
+                            || Self::is_transient_session_bootstrap_error(&err)
+                            || (err.kind == PortErrorKind::CapabilityUnavailable
+                                && coord.workspace_stream_mode(&workspace_id)
+                                    == crate::cloud_link::WorkspaceStreamMode::Encrypted) =>
                     {
                         let retry_after = if err.kind == PortErrorKind::NotFound {
                             Some(30_000)
@@ -217,7 +220,12 @@ impl CloudCoordinator {
                         .await
                     {
                         Ok(offset) => break offset,
-                        Err(err) if Self::is_transient_session_bootstrap_error(&err) => {
+                        Err(err)
+                            if Self::is_transient_session_bootstrap_error(&err)
+                                || (err.kind == PortErrorKind::CapabilityUnavailable
+                                    && coord.workspace_stream_mode(&ws_owned)
+                                        == crate::cloud_link::WorkspaceStreamMode::Encrypted) =>
+                        {
                             let retry_after = match err.disposition {
                                 ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
                                 _ => err.retry_after_ms(),

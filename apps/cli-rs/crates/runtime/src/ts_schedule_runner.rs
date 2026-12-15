@@ -1,6 +1,10 @@
 use crate::DaemonRuntime;
 use crate::acp_helpers::parse_agent_config_record;
 use crate::schedule_runner::mark_run_state;
+use crate::ts_schedule_e2ee_auth::{
+    E2eeScheduleAuthRequest, authorize_e2ee_ts_schedule_run,
+    verify_e2ee_schedule_auth_still_current,
+};
 use crate::ts_schedule_sync_gate::{
     TsLiveGateVerdict, TsWorkspaceExecutionGate, evaluate_ts_run_live_gate_for_run,
     evaluate_ts_workspace_gate, is_ts_schedule_doc_synced, is_ts_schedule_doc_synced_for_runtime,
@@ -19,7 +23,7 @@ use lody_app::{
 use lody_kernel::{
     KernelMisfirePolicy, KernelOverlapPolicy, KernelScheduleTrigger, MisfireDisposition,
     PlannedSlotOutcome, SlotPlanningContext, decide_planned_slot_outcome, evaluate_schedule_slot,
-    schedule_run_ids, schedule_run_key, validate_trigger,
+    manual_schedule_run_key, schedule_run_ids, schedule_run_key, validate_trigger,
 };
 use lody_ports::{
     AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, ScheduleCursorRecord,
@@ -627,6 +631,8 @@ struct PreparedSessionInputSpec<'a> {
     scheduled_for: i64,
     planned_at: i64,
     now_ms: i64,
+    e2ee_manual_run_key: Option<&'a str>,
+    include_e2ee_schedule_run_fields: bool,
 }
 
 fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Value {
@@ -644,6 +650,8 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
         scheduled_for,
         planned_at,
         now_ms,
+        e2ee_manual_run_key,
+        include_e2ee_schedule_run_fields,
     } = spec;
     let created_at = format_iso_utc_millis(now_ms);
     let source_ts = format_iso_utc_millis(planned_at);
@@ -676,6 +684,20 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
     {
         meta_obj.insert("project".to_string(), project);
     }
+    let mut schedule_run = json!({
+        "scheduleId": ts_sched.record.schedule_id,
+        "turnId": user_turn_id,
+        "title": notification_label(&ts_sched.record.title),
+    });
+    if include_e2ee_schedule_run_fields && let Some(sr_obj) = schedule_run.as_object_mut() {
+        sr_obj.insert(
+            "definitionFingerprint".to_string(),
+            json!(ts_sched.record.definition_fingerprint),
+        );
+        if let Some(manual_key) = e2ee_manual_run_key {
+            sr_obj.insert("manualRunKey".to_string(), json!(manual_key));
+        }
+    }
     json!({
         "sessionId": session_id,
         "meta": meta,
@@ -704,11 +726,7 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
             },
             "fileDiff": [],
             "finished": true,
-            "scheduleRun": {
-                "scheduleId": ts_sched.record.schedule_id,
-                "turnId": user_turn_id,
-                "title": notification_label(&ts_sched.record.title),
-            },
+            "scheduleRun": schedule_run,
         },
         "source": {
             "id": source_entry_id,
@@ -879,6 +897,68 @@ fn defer_ts_owner_or_agent_unavailable(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn defer_ts_configuration_error_async(
+    runtime: &DaemonRuntime,
+    run_key: &str,
+    allowed_from: &[ScheduleRunState],
+    payload: &mut Value,
+    error_code: &str,
+    restore_attempts: Option<u32>,
+    now_ms: i64,
+    record_wake: &mut impl FnMut(Option<i64>),
+) -> PortResult<()> {
+    let rt = runtime.clone();
+    let run_key = run_key.to_string();
+    let from = allowed_from.to_vec();
+    let code = error_code.to_string();
+    let mut payload_defer = payload.clone();
+    let (wake, updated_payload) =
+        tokio::task::spawn_blocking(move || -> PortResult<(Option<i64>, Value)> {
+            let mut wake = None;
+            defer_ts_configuration_error(
+                &rt,
+                &run_key,
+                &from,
+                &mut payload_defer,
+                &code,
+                restore_attempts,
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            Ok((wake, payload_defer))
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+    *payload = updated_payload;
+    record_wake(wake);
+    Ok(())
+}
+
+fn validate_e2ee_manual_run_key(
+    schedule_id: &str,
+    run_key: &str,
+    is_manual: bool,
+    payload: &Value,
+) -> Result<Option<String>, &'static str> {
+    if !is_manual {
+        return Ok(None);
+    }
+    let Some(manual_run_id) = payload
+        .get("manualRunId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err("E2EE_SCHEDULE_NOT_AUTHORIZED");
+    };
+    let derived = manual_schedule_run_key(schedule_id, manual_run_id);
+    if derived != run_key {
+        return Err("E2EE_SCHEDULE_NOT_AUTHORIZED");
+    }
+    Ok(Some(derived))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_ts_active_run(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
@@ -926,9 +1006,15 @@ pub(crate) async fn process_ts_active_run(
     let act_c = expected_act.clone();
     let fp_c = expected_fp.clone();
     let mut payload_p1 = payload.clone();
-    let phase1 =
-        tokio::task::spawn_blocking(move || -> PortResult<Option<(String, bool, Value)>> {
-            let (local_uid, is_connected) = match evaluate_ts_run_live_gate_for_run(
+    struct LiveGatePhase1 {
+        local_uid: String,
+        is_connected: bool,
+        encrypted_genesis_hex: Option<String>,
+        payload: Value,
+    }
+    let phase1 = tokio::task::spawn_blocking(move || -> PortResult<Option<LiveGatePhase1>> {
+        let (local_uid, is_connected, encrypted_genesis_hex) =
+            match evaluate_ts_run_live_gate_for_run(
                 &rt,
                 &ws,
                 &run_c.schedule_id,
@@ -940,7 +1026,8 @@ pub(crate) async fn process_ts_active_run(
                 TsLiveGateVerdict::Authorized {
                     session_owner_uid,
                     is_connected,
-                } => (session_owner_uid, is_connected),
+                    encrypted_genesis_hex,
+                } => (session_owner_uid, is_connected, encrypted_genesis_hex),
                 TsLiveGateVerdict::PreserveLedger => return Ok(None),
                 TsLiveGateVerdict::Mismatch => {
                     handle_ts_live_gate_miss(
@@ -959,45 +1046,56 @@ pub(crate) async fn process_ts_active_run(
                 }
             };
 
-            if now_ms.saturating_sub(run_c.planned_at)
-                >= initial_c.record.retry_policy.dispatch_max_age_ms
-            {
-                mark_run_state(
-                    &rt,
-                    &run_c.run_key,
-                    &states,
-                    ScheduleRunState::Skipped,
-                    &mut payload_p1,
-                    Some("DISPATCH_EXPIRED"),
-                    now_ms,
-                )?;
-                return Ok(None);
-            }
-            let has_message = payload_p1.get("message").is_some_and(|v| !v.is_null())
-                || initial_c.message_payload.is_some();
-            if has_message
-                && rt
-                    .deps
-                    .schedule_ledger
-                    .has_consumed_complete_message(&ws, &run_c.schedule_id)?
-            {
-                mark_run_state(
-                    &rt,
-                    &run_c.run_key,
-                    &states,
-                    ScheduleRunState::Skipped,
-                    &mut payload_p1,
-                    Some("MESSAGE_ALREADY_SENT"),
-                    now_ms,
-                )?;
-                return Ok(None);
-            }
-            Ok(Some((local_uid, is_connected, payload_p1)))
-        })
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        if now_ms.saturating_sub(run_c.planned_at)
+            >= initial_c.record.retry_policy.dispatch_max_age_ms
+        {
+            mark_run_state(
+                &rt,
+                &run_c.run_key,
+                &states,
+                ScheduleRunState::Skipped,
+                &mut payload_p1,
+                Some("DISPATCH_EXPIRED"),
+                now_ms,
+            )?;
+            return Ok(None);
+        }
+        let has_message = payload_p1.get("message").is_some_and(|v| !v.is_null())
+            || initial_c.message_payload.is_some();
+        if has_message
+            && rt
+                .deps
+                .schedule_ledger
+                .has_consumed_complete_message(&ws, &run_c.schedule_id)?
+        {
+            mark_run_state(
+                &rt,
+                &run_c.run_key,
+                &states,
+                ScheduleRunState::Skipped,
+                &mut payload_p1,
+                Some("MESSAGE_ALREADY_SENT"),
+                now_ms,
+            )?;
+            return Ok(None);
+        }
+        Ok(Some(LiveGatePhase1 {
+            local_uid,
+            is_connected,
+            encrypted_genesis_hex,
+            payload: payload_p1,
+        }))
+    })
+    .await
+    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-    let Some((local_uid, is_connected, payload_after_p1)) = phase1 else {
+    let Some(LiveGatePhase1 {
+        local_uid,
+        is_connected,
+        encrypted_genesis_hex,
+        payload: payload_after_p1,
+    }) = phase1
+    else {
         return Ok(());
     };
     *payload = payload_after_p1;
@@ -1005,8 +1103,66 @@ pub(crate) async fn process_ts_active_run(
     let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return Ok(());
     };
+    let e2ee_manual_key = match if encrypted_genesis_hex.is_some() {
+        validate_e2ee_manual_run_key(&run.schedule_id, &run.run_key, is_manual, payload)
+    } else {
+        Ok(None)
+    } {
+        Ok(key) => key,
+        Err(code) => {
+            defer_ts_configuration_error_async(
+                runtime,
+                &run.run_key,
+                pre_dispatch_states,
+                payload,
+                code,
+                None,
+                now_ms,
+                record_wake,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+    let authorized_e2ee = if let Some(genesis_hex) = encrypted_genesis_hex.as_deref() {
+        match authorize_e2ee_ts_schedule_run(
+            runtime,
+            dp.as_ref(),
+            E2eeScheduleAuthRequest {
+                workspace_id,
+                expected_genesis_hex: genesis_hex,
+                schedule_id: &run.schedule_id,
+                expected_fp: &expected_fp,
+                expected_owner_uid: &local_uid,
+                manual_run_key: e2ee_manual_key.as_deref(),
+                allow_disabled: is_manual,
+            },
+        )
+        .await?
+        {
+            Ok(auth) => Some(auth),
+            Err(code) => {
+                defer_ts_configuration_error_async(
+                    runtime,
+                    &run.run_key,
+                    pre_dispatch_states,
+                    payload,
+                    code,
+                    None,
+                    now_ms,
+                    record_wake,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+
     let local_project_id = raw_definition_local_project_id(&initial_sched.raw_definition);
     if is_connected
+        && encrypted_genesis_hex.is_none()
         && !verify_connected_schedule_member_access(
             runtime,
             workspace_id,
@@ -1015,26 +1171,17 @@ pub(crate) async fn process_ts_active_run(
         )
         .await
     {
-        let rt = runtime.clone();
-        let run_key = run.run_key.clone();
-        let states = *pre_dispatch_states;
-        let mut payload_defer = payload.clone();
-        let wake = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
-            let mut wake = None;
-            defer_ts_owner_or_agent_unavailable(
-                &rt,
-                &run_key,
-                &states,
-                &mut payload_defer,
-                None,
-                now_ms,
-                &mut |w| wake = w,
-            )?;
-            Ok(wake)
-        })
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-        record_wake(wake);
+        defer_ts_configuration_error_async(
+            runtime,
+            &run.run_key,
+            pre_dispatch_states,
+            payload,
+            "OWNER_OR_AGENT_UNAVAILABLE",
+            None,
+            now_ms,
+            record_wake,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1060,6 +1207,9 @@ pub(crate) async fn process_ts_active_run(
     let act_c = expected_act.clone();
     let fp_c = expected_fp.clone();
     let mut payload_p2 = payload.clone();
+    let e2ee_genesis_p2 = encrypted_genesis_hex.clone();
+    let auth_p2 = authorized_e2ee.clone();
+    let e2ee_manual_key_p2 = e2ee_manual_key.clone();
     let phase2 = tokio::task::spawn_blocking(move || -> PortResult<TsPhase2Result> {
         let mut wake = None;
         if is_connected {
@@ -1316,6 +1466,8 @@ pub(crate) async fn process_ts_active_run(
                 scheduled_for,
                 planned_at: run_c.planned_at,
                 now_ms,
+                e2ee_manual_run_key: e2ee_manual_key_p2.as_deref(),
+                include_e2ee_schedule_run_fields: e2ee_genesis_p2.is_some(),
             });
             if let Some(msg) = &run_message_p2
                 && let Err(code) = apply_scheduled_message_to_prepared_turn(
@@ -1393,6 +1545,47 @@ pub(crate) async fn process_ts_active_run(
                 meta.insert("title".into(), json!(initial_c.record.title));
                 meta.insert("titleSource".into(), json!("user"));
             }
+        }
+        if e2ee_genesis_p2.is_some()
+            && let Some(sr) = prepared_val
+                .pointer_mut("/userTurn/scheduleRun")
+                .and_then(Value::as_object_mut)
+        {
+            sr.insert("definitionFingerprint".to_string(), json!(fp_c));
+            if let Some(manual_key) = e2ee_manual_key_p2.as_deref() {
+                sr.insert("manualRunKey".to_string(), json!(manual_key));
+            }
+        }
+        if let (Some(auth), Some(genesis_hex)) = (&auth_p2, &e2ee_genesis_p2)
+            && !verify_e2ee_schedule_auth_still_current(
+                &rt,
+                dp_c.as_ref(),
+                &ws,
+                genesis_hex,
+                &run_c.schedule_id,
+                &fp_c,
+                auth,
+            )
+        {
+            let defer_from = if run_c.state == ScheduleRunState::SessionPrepared {
+                &[ScheduleRunState::SessionPrepared][..]
+            } else {
+                &[ScheduleRunState::Claimed][..]
+            };
+            defer_ts_configuration_error(
+                &rt,
+                &run_c.run_key,
+                defer_from,
+                &mut payload_p2,
+                "E2EE_SCHEDULE_NOT_AUTHORIZED",
+                Some(prior_attempts),
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
         }
         let is_roost = materialize_prepared_session_with_backend(
             &dp_c,
@@ -1476,6 +1669,32 @@ pub(crate) async fn process_ts_active_run(
                 });
             }
         };
+        if let (Some(auth), Some(genesis_hex)) = (&auth_p2, &e2ee_genesis_p2)
+            && !verify_e2ee_schedule_auth_still_current(
+                &rt,
+                dp_c.as_ref(),
+                &ws,
+                genesis_hex,
+                &run_c.schedule_id,
+                &fp_c,
+                auth,
+            )
+        {
+            defer_ts_configuration_error(
+                &rt,
+                &run_c.run_key,
+                &[ScheduleRunState::SessionPrepared],
+                &mut payload_p2,
+                "E2EE_SCHEDULE_NOT_AUTHORIZED",
+                Some(prior_attempts),
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake,
+            });
+        }
         if now_ms.saturating_sub(run_c.planned_at)
             >= recheck_2.record.retry_policy.dispatch_max_age_ms
         {
@@ -1637,7 +1856,58 @@ pub(crate) async fn process_ts_active_run(
     };
     *payload = payload_after_p2;
 
-    if is_connected
+    if let (Some(prev_auth), Some(genesis_hex)) = (&authorized_e2ee, &encrypted_genesis_hex) {
+        let recheck_auth = authorize_e2ee_ts_schedule_run(
+            runtime,
+            dp.as_ref(),
+            E2eeScheduleAuthRequest {
+                workspace_id,
+                expected_genesis_hex: genesis_hex,
+                schedule_id: &run.schedule_id,
+                expected_fp: &expected_fp,
+                expected_owner_uid: &recheck_author.0,
+                manual_run_key: e2ee_manual_key.as_deref(),
+                allow_disabled: is_manual,
+            },
+        )
+        .await?;
+        let pre_dispatch_ok = match recheck_auth {
+            Ok(ref latest_auth) => {
+                verify_e2ee_schedule_auth_still_current(
+                    runtime,
+                    dp.as_ref(),
+                    workspace_id,
+                    genesis_hex,
+                    &run.schedule_id,
+                    &expected_fp,
+                    prev_auth,
+                ) && verify_e2ee_schedule_auth_still_current(
+                    runtime,
+                    dp.as_ref(),
+                    workspace_id,
+                    genesis_hex,
+                    &run.schedule_id,
+                    &expected_fp,
+                    latest_auth,
+                )
+            }
+            Err(_) => false,
+        };
+        if !pre_dispatch_ok {
+            defer_ts_configuration_error_async(
+                runtime,
+                &run.run_key,
+                &[ScheduleRunState::SessionPrepared],
+                payload,
+                "E2EE_SCHEDULE_NOT_AUTHORIZED",
+                Some(prior_attempts),
+                now_ms,
+                record_wake,
+            )
+            .await?;
+            return Ok(());
+        }
+    } else if is_connected
         && !verify_connected_schedule_member_access(
             runtime,
             workspace_id,
@@ -1646,25 +1916,17 @@ pub(crate) async fn process_ts_active_run(
         )
         .await
     {
-        let rt = runtime.clone();
-        let run_key = run.run_key.clone();
-        let mut payload_defer = payload.clone();
-        let wake = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
-            let mut wake = None;
-            defer_ts_owner_or_agent_unavailable(
-                &rt,
-                &run_key,
-                &[ScheduleRunState::SessionPrepared],
-                &mut payload_defer,
-                Some(prior_attempts),
-                now_ms,
-                &mut |w| wake = w,
-            )?;
-            Ok(wake)
-        })
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-        record_wake(wake);
+        defer_ts_configuration_error_async(
+            runtime,
+            &run.run_key,
+            &[ScheduleRunState::SessionPrepared],
+            payload,
+            "OWNER_OR_AGENT_UNAVAILABLE",
+            Some(prior_attempts),
+            now_ms,
+            record_wake,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1675,60 +1937,92 @@ pub(crate) async fn process_ts_active_run(
     let tid_disp = turn_id.clone();
     let run_c = run.clone();
     let mut payload_p3 = payload.clone();
-    let dispatched = tokio::task::spawn_blocking(move || -> PortResult<bool> {
-        let recheck_3 = rt.deps.schedule_repo.get_ts_executable_schedule_for_run(
-            &ws,
-            &run_c.schedule_id,
-            is_manual,
-        )?;
-        match evaluate_ts_run_live_gate_for_run(
-            &rt,
-            &ws,
-            &run_c.schedule_id,
-            recheck_3.as_ref(),
-            &expected_act,
-            &expected_fp,
-            is_manual,
-        ) {
-            TsLiveGateVerdict::Authorized { .. } => {}
-            TsLiveGateVerdict::PreserveLedger => return Ok(false),
-            TsLiveGateVerdict::Mismatch => {
-                handle_ts_live_gate_miss(
+    let e2ee_genesis_p3 = encrypted_genesis_hex.clone();
+    let auth_p3 = authorized_e2ee.clone();
+    let (dispatched, p3_wake) =
+        tokio::task::spawn_blocking(move || -> PortResult<(bool, Option<i64>)> {
+            let recheck_3 = rt.deps.schedule_repo.get_ts_executable_schedule_for_run(
+                &ws,
+                &run_c.schedule_id,
+                is_manual,
+            )?;
+            match evaluate_ts_run_live_gate_for_run(
+                &rt,
+                &ws,
+                &run_c.schedule_id,
+                recheck_3.as_ref(),
+                &expected_act,
+                &expected_fp,
+                is_manual,
+            ) {
+                TsLiveGateVerdict::Authorized { .. } => {}
+                TsLiveGateVerdict::PreserveLedger => return Ok((false, None)),
+                TsLiveGateVerdict::Mismatch => {
+                    handle_ts_live_gate_miss(
+                        &rt,
+                        &ws,
+                        &run_c,
+                        recheck_3.as_ref(),
+                        &expected_act,
+                        &expected_fp,
+                        expected_def_updated_at,
+                        &[ScheduleRunState::SessionPrepared],
+                        &mut payload_p3,
+                        now_ms,
+                    )?;
+                    return Ok((false, None));
+                }
+            }
+            if let (Some(auth), Some(genesis_hex)) = (&auth_p3, &e2ee_genesis_p3)
+                && !verify_e2ee_schedule_auth_still_current(
                     &rt,
+                    dp_disp.as_ref(),
                     &ws,
-                    &run_c,
-                    recheck_3.as_ref(),
-                    &expected_act,
+                    genesis_hex,
+                    &run_c.schedule_id,
                     &expected_fp,
-                    expected_def_updated_at,
+                    auth,
+                )
+            {
+                let mut wake = None;
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_c.run_key,
                     &[ScheduleRunState::SessionPrepared],
                     &mut payload_p3,
+                    "E2EE_SCHEDULE_NOT_AUTHORIZED",
+                    Some(prior_attempts),
                     now_ms,
+                    &mut |w| wake = w,
                 )?;
-                return Ok(false);
+                return Ok((false, wake));
             }
-        }
 
-        if !has_session_dispatch_evidence_for_backend(dp_disp.as_ref(), &ws, &sid_disp, &tid_disp)?
-        {
-            let mut fields = BTreeMap::new();
-            fields.insert("latestUserMsgId".to_string(), json!(tid_disp.0));
-            dp_disp.update_loro_session_meta_fields(&ws, &sid_disp.0, &fields)?;
-        }
+            if !has_session_dispatch_evidence_for_backend(
+                dp_disp.as_ref(),
+                &ws,
+                &sid_disp,
+                &tid_disp,
+            )? {
+                let mut fields = BTreeMap::new();
+                fields.insert("latestUserMsgId".to_string(), json!(tid_disp.0));
+                dp_disp.update_loro_session_meta_fields(&ws, &sid_disp.0, &fields)?;
+            }
 
-        mark_run_state(
-            &rt,
-            &run_c.run_key,
-            &[ScheduleRunState::SessionPrepared],
-            ScheduleRunState::Dispatched,
-            &mut payload_p3,
-            None,
-            now_ms,
-        )?;
-        Ok(true)
-    })
-    .await
-    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            mark_run_state(
+                &rt,
+                &run_c.run_key,
+                &[ScheduleRunState::SessionPrepared],
+                ScheduleRunState::Dispatched,
+                &mut payload_p3,
+                None,
+                now_ms,
+            )?;
+            Ok((true, None))
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+    record_wake(p3_wake);
 
     if !dispatched {
         return Ok(());

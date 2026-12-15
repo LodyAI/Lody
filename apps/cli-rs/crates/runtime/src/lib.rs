@@ -57,6 +57,7 @@ pub mod task_scope;
 mod text;
 mod title_generator;
 pub mod tonbo_hold;
+mod ts_schedule_e2ee_auth;
 mod ts_schedule_runner;
 mod ts_schedule_sync_gate;
 mod ts_schedule_targets;

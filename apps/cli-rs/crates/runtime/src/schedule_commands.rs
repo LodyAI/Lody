@@ -229,6 +229,7 @@ impl DaemonRuntime {
             TsWorkspaceExecutionGate::ConnectedReady {
                 auth_user_id,
                 is_service_principal,
+                ..
             } => {
                 if is_service_principal {
                     return Err(PortError::new(
@@ -311,6 +312,7 @@ impl DaemonRuntime {
                 TsWorkspaceExecutionGate::ConnectedReady {
                     auth_user_id,
                     is_service_principal,
+                    ..
                 } => {
                     if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
                         return Err(PortError::new(
@@ -416,6 +418,7 @@ impl DaemonRuntime {
             TsWorkspaceExecutionGate::ConnectedReady {
                 auth_user_id,
                 is_service_principal,
+                ..
             } => {
                 if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
                     return Err(PortError::new(
@@ -598,6 +601,7 @@ impl DaemonRuntime {
             TsWorkspaceExecutionGate::ConnectedReady {
                 auth_user_id,
                 is_service_principal,
+                ..
             } => {
                 if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
                     return Err(PortError::new(

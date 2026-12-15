@@ -8,6 +8,8 @@ use lody_ports::{
     validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
 };
 
+#[path = "ts_schedule_auth.rs"]
+pub(crate) mod ts_schedule_auth;
 #[path = "ts_schedule_exec.rs"]
 mod ts_schedule_exec;
 #[path = "ts_schedule_messages.rs"]

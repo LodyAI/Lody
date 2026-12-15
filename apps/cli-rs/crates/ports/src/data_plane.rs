@@ -1313,6 +1313,20 @@ pub trait DataPlanePushSink: Send + Sync {
     }
 }
 
+/// Atomic snapshot of a TS schedule document's authorization records and Loro causal fence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsScheduleAuthSnapshot {
+    pub schedule_id: String,
+    pub computed_fingerprint: Option<String>,
+    pub owner_id: Option<String>,
+    pub machine_id: Option<String>,
+    pub enabled: Option<bool>,
+    pub local_project_id: Option<String>,
+    pub oplog_version_bytes: Vec<u8>,
+    pub selected_definition: Option<Value>,
+    pub selected_manual: Option<Value>,
+}
+
 /// A writer owned by one active turn. Dropping it releases any private replica.
 pub type LoroSessionWriter =
     dyn Fn(&LoroSessionDocMutation) -> PortResult<Option<String>> + Send + Sync;
@@ -1834,6 +1848,31 @@ pub trait DataPlaneSyncPort: Send + Sync {
             has_pending_dependencies: false,
             latest_cursor: 0,
         })
+    }
+
+    /// Reads an atomic Loro snapshot and `scheduleAuthorizations` selection for E2EE checks.
+    fn inspect_ts_schedule_authorization(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+        _manual_run_key: Option<&str>,
+    ) -> PortResult<Option<TsScheduleAuthSnapshot>> {
+        Err(PortError::capability_unavailable(
+            "tsScheduleAuthInspection",
+        ))
+    }
+
+    /// Checks that no `definition`, `prompt`, `message`, or selected declaration changed since `snapshot`.
+    fn ts_schedule_doc_unchanged_since(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _schedule_id: &str,
+        _manual_run_key: Option<&str>,
+        _snapshot: &TsScheduleAuthSnapshot,
+    ) -> PortResult<bool> {
+        Err(PortError::capability_unavailable(
+            "tsScheduleAuthInspection",
+        ))
     }
 
     /// Returns the workspace security mode visible to the data plane.

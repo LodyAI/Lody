@@ -87,6 +87,16 @@ pub(crate) fn plan_ts_manual_requests(
         {
             continue;
         }
+        if matches!(
+            gate,
+            TsWorkspaceExecutionGate::ConnectedReady {
+                encrypted_genesis_hex: Some(_),
+                ..
+            }
+        ) && (req.actor_id != sched.author_user_id.0 || req.requested_at > now_ms)
+        {
+            continue;
+        }
         if is_connected && !is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &sched.schedule_id)
         {
             continue;

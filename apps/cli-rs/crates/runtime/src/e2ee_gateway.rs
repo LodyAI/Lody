@@ -583,6 +583,54 @@ impl E2eeRemoteRpcGateway {
         self.member_derivation_quota.read().as_ref().map(Arc::clone)
     }
 
+    /// Returns the active verified E2EE trust port.
+    pub(crate) fn trust_port(&self) -> Arc<dyn E2eeWorkspaceTrustPort> {
+        Arc::clone(&self.trust.read())
+    }
+
+    /// Authorizes whether `device` (resolved from verified ledger) may sign schedule declarations
+    /// targeting this machine (and optional `local_project_id`).
+    pub(crate) async fn authorize_schedule_signer(
+        &self,
+        workspace_id: &WorkspaceId,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        local_project_id: Option<&LocalProjectId>,
+    ) -> PortResult<MachineExecutionAllowReason> {
+        if device.revoked || device.is_recovery {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "revoked or recovery device cannot authorize schedules",
+            ));
+        }
+        if device.is_owner {
+            if device.membership_id != trust_state.owner_membership_id {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "owner device membership mismatch",
+                ));
+            }
+            return Ok(MachineExecutionAllowReason::Owner);
+        }
+        let trust = self.trust_port();
+        let target = match local_project_id {
+            Some(project_id) => E2eeFeatureTarget::Project {
+                local_project_id: project_id.0.clone(),
+            },
+            None => E2eeFeatureTarget::Machine,
+        };
+        let policy = if local_project_id.is_some() {
+            e2ee_rpc_policy("local-project/control")
+        } else {
+            e2ee_rpc_policy("machine/agent-config")
+        }
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::Internal, "missing schedule sharing policy")
+        })?;
+        self.evaluate_machine_sharing(&trust, trust_state, device, policy, &target, workspace_id)
+            .await
+    }
+
     pub(crate) fn has_verified_workspace_trust(
         &self,
         workspace_id: &WorkspaceId,
