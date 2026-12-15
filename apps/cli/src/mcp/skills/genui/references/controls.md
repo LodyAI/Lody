@@ -63,6 +63,24 @@ Use `<Switch>` for instant mode/feature toggles and `<Checkbox>` for multi-item 
 </Row>
 ```
 
+```genui
+{@state const [confirmed, setConfirmed] = useState(false)}
+<Column gap={8}>
+  <Row gap={8}>
+    <Checkbox checked={confirmed} onCheckedChange={(v) => setConfirmed(v)} />
+    <Text>I verified the backup snapshot before migrating.</Text>
+  </Row>
+  <Button
+    variant="primary"
+    size="small"
+    disabled={!confirmed}
+    onClick={() => lody.sendPrompt('Apply the database migration')}
+  >
+    Apply Migration
+  </Button>
+</Column>
+```
+
 ## `Select`
 
 Single-choice dropdown menu.
