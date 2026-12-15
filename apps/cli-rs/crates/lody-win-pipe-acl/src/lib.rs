@@ -55,20 +55,84 @@ pub fn validate_pipe_name(pipe_name: &str) -> io::Result<&str> {
     Ok(trimmed)
 }
 
+/// Formats a Windows `CreateProcessW` command line using standard `CommandLineToArgvW` quoting.
+#[cfg(any(windows, test))]
+fn append_quoted_windows_arg_u16(out: &mut Vec<u16>, arg: &[u16]) {
+    let needs_quotes = arg.is_empty()
+        || arg
+            .iter()
+            .any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+    if !needs_quotes {
+        out.extend_from_slice(arg);
+        return;
+    }
+    out.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for &unit in arg {
+        if unit == b'\\' as u16 {
+            backslashes += 1;
+        } else if unit == b'"' as u16 {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push(b'\\' as u16);
+            }
+            backslashes = 0;
+            out.push(b'"' as u16);
+        } else {
+            for _ in 0..backslashes {
+                out.push(b'\\' as u16);
+            }
+            backslashes = 0;
+            out.push(unit);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push(b'\\' as u16);
+    }
+    out.push(b'"' as u16);
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_command_line_u16(exe_wide: &[u16], args: &[&str]) -> io::Result<Vec<u16>> {
+    if exe_wide.is_empty() || exe_wide.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows executable path must be non-empty and free of NUL units",
+        ));
+    }
+    let mut out = Vec::with_capacity(exe_wide.len() + 32);
+    append_quoted_windows_arg_u16(&mut out, exe_wide);
+    for arg in args {
+        if arg.contains('\0') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Windows command line argument cannot contain NUL bytes",
+            ));
+        }
+        out.push(b' ' as u16);
+        let arg_wide: Vec<u16> = arg.encode_utf16().collect();
+        append_quoted_windows_arg_u16(&mut out, &arg_wide);
+    }
+    out.push(0);
+    Ok(out)
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win32_acl {
-    use super::{build_owner_only_sddl, validate_pipe_name};
+    use super::{build_owner_only_sddl, build_windows_command_line_u16, validate_pipe_name};
     use core::ffi::c_void;
     use std::io;
     use std::mem::size_of;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+    use std::path::Path;
     use std::ptr;
     use std::time::Duration;
     use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HANDLE_FLAG_INHERIT,
+        HLOCAL, INVALID_HANDLE_VALUE, LocalFree, STILL_ACTIVE, SetHandleInformation, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -84,8 +148,12 @@ mod win32_acl {
         SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+        EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
+        OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     struct HandleGuard(HANDLE);
@@ -383,6 +451,128 @@ mod win32_acl {
         // OpenProcess failed with ERROR_INVALID_PARAMETER (or similar): process is gone.
         true
     }
+
+    struct ProcThreadAttrList {
+        buf: Vec<usize>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn new_handle_list(handles: &mut [HANDLE]) -> io::Result<Self> {
+            let mut size: usize = 0;
+            // SAFETY: Size query with null list and `size = 0`; return value is expected to be `FALSE`.
+            let probe_ok =
+                unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+            if probe_ok != 0 {
+                return Err(io::Error::other(
+                    "InitializeProcThreadAttributeList zero-byte probe succeeded unexpectedly",
+                ));
+            }
+            if size == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let words = size.div_ceil(size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            let lp_list = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+            // SAFETY: `buf` is pointer-aligned and holds at least `size` bytes.
+            let init_ok = unsafe { InitializeProcThreadAttributeList(lp_list, 1, 0, &mut size) };
+            if init_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut guard = Self {
+                buf,
+                initialized: true,
+            };
+            let cb_size = handles.len().saturating_mul(size_of::<HANDLE>());
+            // SAFETY: `guard.as_mut_ptr()` was initialized for 1 attribute and `handles` stays valid.
+            let upd_ok = unsafe {
+                UpdateProcThreadAttribute(
+                    guard.as_mut_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_mut_ptr().cast(),
+                    cb_size,
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            if upd_ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(guard)
+        }
+
+        fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized {
+                // SAFETY: `self.buf` contains an initialized attribute list.
+                unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
+            }
+        }
+    }
+
+    pub(super) fn spawn_detached_nul_stdio_impl(exe: &Path, args: &[&str]) -> io::Result<u32> {
+        let exe_units: Vec<u16> = exe.as_os_str().encode_wide().collect();
+        let mut cmdline_wide = build_windows_command_line_u16(&exe_units, args)?;
+        let mut exe_wide = exe_units;
+        exe_wide.push(0);
+
+        let nul_in = std::fs::OpenOptions::new().read(true).open("NUL")?;
+        let nul_out = std::fs::OpenOptions::new().write(true).open("NUL")?;
+        let nul_err = std::fs::OpenOptions::new().write(true).open("NUL")?;
+        let mut handles = [
+            nul_in.as_raw_handle() as HANDLE,
+            nul_out.as_raw_handle() as HANDLE,
+            nul_err.as_raw_handle() as HANDLE,
+        ];
+        for &h in &handles {
+            // SAFETY: Each `h` is an owned file handle to `NUL` alive across `CreateProcessW`.
+            let ok = unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        let mut attr_list = ProcThreadAttrList::new_handle_list(&mut handles)?;
+        let mut si = STARTUPINFOEXW::default();
+        si.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>())
+            .map_err(|_| io::Error::other("STARTUPINFOEXW size overflow"))?;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = handles[0];
+        si.StartupInfo.hStdOutput = handles[1];
+        si.StartupInfo.hStdError = handles[2];
+        si.lpAttributeList = attr_list.as_mut_ptr();
+
+        let mut pi = PROCESS_INFORMATION::default();
+        // SAFETY: `exe_wide` and `cmdline_wide` are NUL-terminated UTF-16, `si` passes
+        // `EXTENDED_STARTUPINFO_PRESENT`, and `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limits inheritance
+        // exclusively to the three `NUL` handles so parent pipes cannot leak.
+        let created = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                cmdline_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT,
+                ptr::null(),
+                ptr::null(),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        if created == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _proc_guard = HandleGuard(pi.hProcess);
+        let _thread_guard = HandleGuard(pi.hThread);
+        Ok(pi.dwProcessId)
+    }
 }
 
 /// Creates a Windows Named Pipe instance secured by `D:P(A;;GA;;;<USER_SID>)(A;;GA;;;SY)`
@@ -441,6 +631,14 @@ pub fn wait_for_process_exit(pid: u32, timeout: std::time::Duration) -> bool {
     win32_acl::wait_for_process_exit_impl(pid, timeout)
 }
 
+/// Spawns `exe` with `args` detached in a new process group, inheriting only fresh
+/// `NUL` stdio handles via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so caller stdout/stderr
+/// pipes close cleanly as soon as the spawning CLI exits.
+#[cfg(windows)]
+pub fn spawn_detached_nul_stdio(exe: &std::path::Path, args: &[&str]) -> io::Result<u32> {
+    win32_acl::spawn_detached_nul_stdio_impl(exe, args)
+}
+
 /// Non-Windows no-op stubs with zero `unsafe`.
 #[cfg(not(windows))]
 mod non_windows {
@@ -484,15 +682,24 @@ mod non_windows {
         false
     }
 
-    /// Non-Windows stub; Unix callers use native process checks.
+    /// Non-Windows stub; Unix callers use `std::process::Command`.
     pub fn wait_for_process_exit(_pid: u32, _timeout: Duration) -> bool {
         false
+    }
+
+    /// Non-Windows stub returning `ErrorKind::Unsupported`; Unix callers use `std::process::Command`.
+    pub fn spawn_detached_nul_stdio(_exe: &std::path::Path, _args: &[&str]) -> io::Result<u32> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Windows detached NUL spawn is only supported on Windows",
+        ))
     }
 }
 
 #[cfg(not(windows))]
 pub use non_windows::{
-    JobObject, create_owner_only_named_pipe, is_process_alive, wait_for_process_exit,
+    JobObject, create_owner_only_named_pipe, is_process_alive, spawn_detached_nul_stdio,
+    wait_for_process_exit,
 };
 
 #[cfg(test)]
@@ -551,5 +758,20 @@ mod tests {
                 .expect_err("non-Windows returns Unsupported");
             assert_eq!(err.kind(), io::ErrorKind::Unsupported);
         }
+    }
+
+    #[test]
+    fn builds_windows_command_line_with_command_line_to_argv_quoting() {
+        let exe: Vec<u16> = r"C:\Program Files\Lody\lody.exe".encode_utf16().collect();
+        let wide = build_windows_command_line_u16(&exe, &["daemon", "run", r#"a "b"\c\"#])
+            .expect("quote command line");
+        assert_eq!(wide.last().copied(), Some(0));
+        let rendered = String::from_utf16(&wide[..wide.len() - 1]).expect("utf16");
+        assert_eq!(
+            rendered,
+            r#""C:\Program Files\Lody\lody.exe" daemon run "a \"b\"\c\\""#
+        );
+        assert!(build_windows_command_line_u16(&[], &[]).is_err());
+        assert!(build_windows_command_line_u16(&exe, &["bad\0arg"]).is_err());
     }
 }
