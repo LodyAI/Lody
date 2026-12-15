@@ -425,6 +425,17 @@ pub struct CustomCommandSpec {
     pub args: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionStartupConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub config_option_values: BTreeMap<String, Value>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpSpawnSpec {
     pub adapter_id: String,
@@ -435,6 +446,8 @@ pub struct AcpSpawnSpec {
     pub mcp_mounts: Vec<McpServerMount>,
     #[serde(default)]
     pub resume_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_config: Option<AcpSessionStartupConfig>,
 }
 
 impl std::fmt::Debug for McpHttpHeader {
@@ -490,6 +503,7 @@ impl std::fmt::Debug for AcpSpawnSpec {
             .field("env", &"[REDACTED]")
             .field("mcp_mounts", &self.mcp_mounts)
             .field("resume_session_id", &self.resume_session_id)
+            .field("session_config", &self.session_config)
             .finish()
     }
 }
@@ -1385,19 +1399,25 @@ impl AutomationSandboxPort for UnavailableAutomationSandbox {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GithubPullRequestSnapshot {
     pub url: String,
     pub repository: String,
     pub pr_number: u64,
     pub state: String,
+    #[serde(default)]
+    pub draft: bool,
     pub merged: bool,
     pub head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
     pub updated_at_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GithubWorkflowRunItem {
     pub id: u64,
@@ -1408,6 +1428,16 @@ pub struct GithubWorkflowRunItem {
     pub head_sha: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_numbers: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,7 +1,10 @@
 //! Consolidated Lody `_lody/*` wire extension constants and `ai.lody/*` `_meta` codecs.
 
-use lody_ports::{AcpGoalCapability, AcpNativeActivity, AcpProtocolVersion, AcpSessionArchiveMode};
-use serde_json::{Value, json};
+use lody_ports::{
+    AcpGoalCapability, AcpNativeActivity, AcpProtocolVersion, AcpSessionArchiveMode,
+    AcpSessionStartupConfig,
+};
+use serde_json::{Map, Value, json};
 
 pub mod lody_extension_methods {
     pub const RATE_LIMITS_GET: &str = "_lody/rate_limits/get";
@@ -419,6 +422,178 @@ pub fn parse_session_activity_update(
     }
 }
 
+/// Parses legacy Codex bracketed model IDs such as `gpt-5.4[high]` into `(base_model, effort)`.
+pub fn parse_legacy_codex_bracketed_model_id(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let open = trimmed.find('[')?;
+    let close = trimmed.strip_suffix(']')?;
+    let base = trimmed[..open].trim();
+    let effort = close.get(open + 1..)?.trim();
+    if base.is_empty() || effort.is_empty() || base.contains('[') || effort.contains(['[', ']']) {
+        return None;
+    }
+    Some((base, effort))
+}
+
+fn is_valid_startup_config_value(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) => true,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Legacy model string (before `[effort]` splitting) paired with ordered `(config_id, value)` entries.
+pub type OrderedStartupConfig = (Option<String>, Vec<(String, Value)>);
+
+/// Orders initial session configuration values matching dependency semantics across ACP adapters:
+/// `agent_preset` (DSH) -> `model` -> `mode` (`permission_mode`) -> dependent options (`ultracode`,
+/// `fast_mode`, `reasoning_effort`/`effort`/`thinking`, etc.), splitting legacy Codex `model[effort]`.
+pub fn order_session_startup_config(cfg: &AcpSessionStartupConfig) -> Option<OrderedStartupConfig> {
+    let raw_model_id = cfg
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let raw_config_model = cfg
+        .config_option_values
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let parsed_legacy = raw_model_id
+        .as_deref()
+        .and_then(parse_legacy_codex_bracketed_model_id)
+        .map(|(m, e)| (m.to_owned(), e.to_owned()));
+    let parsed_cfg = raw_config_model
+        .as_deref()
+        .and_then(parse_legacy_codex_bracketed_model_id)
+        .map(|(m, e)| (m.to_owned(), e.to_owned()));
+    let effective_model = parsed_cfg
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .or(raw_config_model)
+        .or_else(|| parsed_legacy.as_ref().map(|(m, _)| m.clone()))
+        .or_else(|| raw_model_id.clone());
+    let derived_effort = parsed_cfg
+        .map(|(_, e)| e)
+        .or_else(|| parsed_legacy.map(|(_, e)| e));
+
+    let mut ordered: Vec<(String, Value)> = Vec::new();
+    let mut push_unique = |k: String, v: Value| {
+        if !is_valid_startup_config_value(&v) || ordered.iter().any(|(ek, _)| ek == &k) {
+            return;
+        }
+        ordered.push((k, v));
+    };
+
+    if let Some(preset) = cfg.config_option_values.get("agent_preset") {
+        push_unique("agent_preset".to_string(), preset.clone());
+    }
+    if let Some(model) = effective_model {
+        push_unique("model".to_string(), Value::String(model));
+    }
+    if let Some(mode) = cfg
+        .mode_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        push_unique("mode".to_string(), Value::String(mode.to_string()));
+    } else if let Some(mode) = cfg.config_option_values.get("mode") {
+        push_unique("mode".to_string(), mode.clone());
+    }
+    if let Some(ultracode) = cfg.config_option_values.get("ultracode") {
+        push_unique("ultracode".to_string(), ultracode.clone());
+    }
+    if let Some(fast_mode) = cfg.config_option_values.get("fast_mode") {
+        push_unique("fast_mode".to_string(), fast_mode.clone());
+    }
+    for (k, v) in &cfg.config_option_values {
+        if matches!(
+            k.as_str(),
+            "agent_preset" | "model" | "mode" | "ultracode" | "fast_mode"
+        ) {
+            continue;
+        }
+        push_unique(k.clone(), v.clone());
+    }
+    if let Some(effort) = derived_effort {
+        push_unique("reasoning_effort".to_string(), Value::String(effort));
+    }
+
+    if raw_model_id.is_none() && ordered.is_empty() {
+        return None;
+    }
+    Some((raw_model_id, ordered))
+}
+
+pub fn encode_session_setup_config_meta(
+    protocol_version: AcpProtocolVersion,
+    cfg: &AcpSessionStartupConfig,
+    existing_meta: Option<Value>,
+) -> Option<Value> {
+    let (raw_model_id, ordered) = order_session_startup_config(cfg)?;
+    let mut config_values = Map::new();
+    for (k, v) in &ordered {
+        config_values.insert(k.clone(), v.clone());
+    }
+    let mut sc = Map::new();
+    sc.insert("version".to_string(), json!(1));
+    if let Some(model_id) = raw_model_id {
+        sc.insert("modelId".to_string(), Value::String(model_id));
+    }
+    sc.insert(
+        "configOptionValues".to_string(),
+        Value::Object(config_values),
+    );
+    let session_config = Value::Object(sc);
+
+    let mut meta = existing_meta
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut lody = meta
+        .get("lody")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    lody.insert("sessionConfig".to_string(), session_config.clone());
+    meta.insert("lody".to_string(), Value::Object(lody));
+    if protocol_version == AcpProtocolVersion::V2 {
+        meta.insert(lody_meta_keys::SESSION_CONFIG.to_string(), session_config);
+    }
+    Some(Value::Object(meta))
+}
+
+pub fn encode_v2_initial_config_options(cfg: &AcpSessionStartupConfig) -> Option<Vec<Value>> {
+    let (_, ordered) = order_session_startup_config(cfg)?;
+    if ordered.is_empty() {
+        return None;
+    }
+    Some(
+        ordered
+            .into_iter()
+            .map(|(config_id, value)| {
+                if let Some(b) = value.as_bool() {
+                    json!({
+                        "configId": config_id,
+                        "type": "boolean",
+                        "value": b,
+                    })
+                } else {
+                    json!({
+                        "configId": config_id,
+                        "type": "id",
+                        "value": value,
+                    })
+                }
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +662,71 @@ mod tests {
                 "clear".to_string()
             ])
         );
+    }
+
+    #[test]
+    fn startup_session_config_orders_dependencies_splits_legacy_effort_and_encodes_v1_v2() {
+        let mut opts = std::collections::BTreeMap::new();
+        opts.insert("thinking".to_string(), json!("high"));
+        opts.insert("fast_mode".to_string(), json!(true));
+        opts.insert("agent_preset".to_string(), json!("minimal"));
+        let cfg = AcpSessionStartupConfig {
+            model_id: Some("gpt-5.4[low]".to_string()),
+            mode_id: Some("workspace-write".to_string()),
+            config_option_values: opts,
+        };
+
+        let (raw_model, ordered) =
+            order_session_startup_config(&cfg).expect("ordered startup config");
+        assert_eq!(raw_model.as_deref(), Some("gpt-5.4[low]"));
+        let keys: Vec<&str> = ordered.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "agent_preset",
+                "model",
+                "mode",
+                "fast_mode",
+                "thinking",
+                "reasoning_effort"
+            ]
+        );
+        assert_eq!(ordered[1].1, json!("gpt-5.4"));
+        assert_eq!(ordered[5].1, json!("low"));
+
+        let v1_meta = encode_session_setup_config_meta(AcpProtocolVersion::V1, &cfg, None)
+            .expect("v1 startup meta");
+        assert_eq!(
+            v1_meta["lody"]["sessionConfig"]["modelId"],
+            json!("gpt-5.4[low]")
+        );
+        assert!(v1_meta.get(lody_meta_keys::SESSION_CONFIG).is_none());
+
+        let v2_meta = encode_session_setup_config_meta(AcpProtocolVersion::V2, &cfg, None)
+            .expect("v2 startup meta");
+        assert_eq!(
+            v2_meta["lody"]["sessionConfig"],
+            v2_meta[lody_meta_keys::SESSION_CONFIG]
+        );
+
+        let v2_opts = encode_v2_initial_config_options(&cfg).expect("v2 configOptions");
+        assert_eq!(
+            v2_opts
+                .iter()
+                .map(|v| v["configId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                "agent_preset",
+                "model",
+                "mode",
+                "fast_mode",
+                "thinking",
+                "reasoning_effort"
+            ]
+        );
+        assert_eq!(v2_opts[3]["type"], json!("boolean"));
+        assert_eq!(v2_opts[3]["value"], json!(true));
+        assert_eq!(v2_opts[1]["type"], json!("id"));
+        assert_eq!(v2_opts[1]["value"], json!("gpt-5.4"));
     }
 }

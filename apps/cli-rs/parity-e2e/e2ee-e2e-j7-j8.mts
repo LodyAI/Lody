@@ -6,7 +6,17 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { Effect, Result } from '../../cli/node_modules/effect/dist/index.js';
-import { Bytes, openRpcResponseContent } from '../../../packages/e2ee-core/src/protocol/index.ts';
+import {
+  Bytes,
+  hashRecordBytes,
+  openRpcResponseContent,
+  signExecutionIntent,
+} from '../../../packages/e2ee-core/src/protocol/index.ts';
+import {
+  E2EE_INTENT_KIND,
+  canonicalIntentJson,
+  encodeE2eeIntentRecord,
+} from '../../../packages/shared/src/e2ee-execution-intent.ts';
 import {
   decodeE2eeRpcResponseBody,
   encodeE2eeRpcRequestBody,
@@ -82,7 +92,7 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-function assistantText(entry: any): string {
+export function assistantText(entry: any): string {
   if (!entry) return '';
   if (typeof entry.text === 'string' && entry.text.length > 0) return entry.text;
   if (typeof entry.content === 'string' && entry.content.length > 0) return entry.content;
@@ -111,14 +121,23 @@ function parseMcpCallOutcome(replyText: string, expectedServer: string, expected
   }
 }
 
-function parseMcpCallRaw(replyText: string, expectedServer: string, expectedTool: string): string {
+export function parseMcpCallRaw(
+  replyText: string,
+  expectedServer: string,
+  expectedTool: string
+): string {
   const prefix = `MCP_CALL_RESULT:${expectedServer}:${expectedTool}:`;
   const idx = replyText.indexOf(prefix);
   assert.ok(idx >= 0, `Expected '${prefix}' in reply: ${replyText}`);
   return replyText.slice(idx + prefix.length);
 }
 
-async function waitForDaemonUnlocked(rig: any, deps: JourneyDeps, daemon: any, run: DaemonRunInfo) {
+export async function waitForDaemonUnlocked(
+  rig: any,
+  deps: JourneyDeps,
+  daemon: any,
+  run: DaemonRunInfo
+) {
   await deps.waitFor(
     async () => {
       const doc = await daemon.doctorSnapshot();
@@ -138,14 +157,15 @@ async function waitForDaemonUnlocked(rig: any, deps: JourneyDeps, daemon: any, r
   }
 }
 
-async function sendEncryptedRpc(
+export async function sendEncryptedRpc(
   rig: any,
   deps: JourneyDeps,
   machineId: string,
   machineDeviceId: string,
   method: string,
   params: Record<string, unknown>,
-  epoch = 0
+  epoch = 0,
+  options?: { signIntent?: boolean; scope?: string }
 ): Promise<{ status: string; payload: any }> {
   const { token, gatewayBaseUrl } = await deps.fetchOwnerContentStreamsToken(rig);
   const reqStream = e2eeRpcRequestStream(rig.workspaceId, machineId);
@@ -167,11 +187,45 @@ async function sendEncryptedRpc(
 
   const reqIdBytes = randomBytes(16);
   const reqIdHex = reqIdBytes.toString('hex');
+  let wireParams: Record<string, unknown> = params;
+  if (options?.signIntent) {
+    const headHash = hashRecordBytes(rig.records.at(-1)!);
+    const scope =
+      options.scope ??
+      (typeof params.sessionId === 'string' && params.sessionId.length > 0
+        ? params.sessionId
+        : machineId);
+    const contentDigest = createHash('sha256')
+      .update(canonicalIntentJson({ v: 1, method, params }))
+      .digest();
+    const signature = await Effect.runPromise(
+      signExecutionIntent({
+        kind: E2EE_INTENT_KIND.memberInput,
+        genesis: rig.genesis,
+        workspaceId: rig.workspaceId,
+        targetMachineId: machineId,
+        scope,
+        messageId: reqIdHex,
+        contentDigest,
+        ledgerPosition: rig.records.length - 1,
+        ledgerHead: headHash,
+        signer: rig.owner.ledgerSigner,
+      })
+    );
+    const e2eeIntent = encodeE2eeIntentRecord({
+      kind: E2EE_INTENT_KIND.memberInput,
+      signerDeviceId: rig.owner.deviceId,
+      ledgerPosition: rig.records.length - 1,
+      ledgerHead: headHash.toBytes(),
+      signature,
+    });
+    wireParams = { ...params, e2eeIntent };
+  }
   const bodyBytes = encodeE2eeRpcRequestBody({
     requestId: reqIdBytes,
     expiresAt: Date.now() + 120_000,
     method,
-    params: new TextEncoder().encode(JSON.stringify(params)),
+    params: new TextEncoder().encode(JSON.stringify(wireParams)),
   });
   const sealed = await deps.sealTestRpcRequest(rig, machineId, bodyBytes, epoch);
 
@@ -239,7 +293,7 @@ async function sendEncryptedRpc(
   return { status: decoded.kind, payload };
 }
 
-async function seedLoroSessionMetaAndOpen(input: {
+export async function seedLoroSessionMetaAndOpen(input: {
   dp: DataPlaneTestClient;
   workspaceId: string;
   peerId: string;
@@ -300,7 +354,7 @@ function collectSessionHistoryFromDp(dp: DataPlaneTestClient, roomId: string): a
   return ((merged.toJSON() as any)?.history ?? []) as any[];
 }
 
-async function runLoroTurnAndWaitReply(input: {
+export async function runLoroTurnAndWaitReply(input: {
   deps: JourneyDeps;
   dp: DataPlaneTestClient;
   workspaceId: string;

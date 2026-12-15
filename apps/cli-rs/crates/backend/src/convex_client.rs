@@ -6,8 +6,8 @@ use lody_core::e2ee::retained_binding::{
     RetainedModeVerdict, classify_retained_e2ee_mode, validate_workspace_id_component,
 };
 use lody_ports::{
-    BackendNetworkPolicy, ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult,
-    RemoteCatalogBootstrap, RemoteCatalogWorkspace,
+    BackendNetworkPolicy, ErrorCode, ErrorDisposition, MachineAccessDecision, PortError,
+    PortErrorKind, PortResult, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -39,6 +39,36 @@ pub(crate) struct ConvexEnvelope {
     #[serde(rename = "errorCode")]
     pub(crate) error_code: Option<String>,
     pub(crate) code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConvexCanUseMachineReply {
+    pub(crate) allowed: bool,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+}
+
+impl ConvexCanUseMachineReply {
+    pub(crate) fn into_decision(self) -> MachineAccessDecision {
+        if self.allowed {
+            MachineAccessDecision::Allowed
+        } else {
+            MachineAccessDecision::Denied {
+                reason: self.reason.unwrap_or_else(|| "denied".to_string()),
+            }
+        }
+    }
+}
+
+pub(crate) fn decode_can_use_machine_reply(
+    context: &str,
+    val: Value,
+) -> PortResult<MachineAccessDecision> {
+    let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
+        PortError::from_source(PortErrorKind::Internal, format!("{context} decode: {e}"), e)
+    })?;
+    Ok(reply.into_decision())
 }
 
 #[derive(Debug, Deserialize)]
@@ -992,6 +1022,27 @@ impl ConvexAsyncClient {
             ));
         }
         Ok(())
+    }
+
+    pub async fn can_use_machine(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        requester_user_id: &str,
+    ) -> PortResult<MachineAccessDecision> {
+        let val = self
+            .call_convex(
+                "query",
+                "machines:canUseMachineFromCliToken",
+                json!({
+                    "workspaceId": workspace_id,
+                    "machineId": machine_id,
+                    "cliToken": self.cfg.credentials.token,
+                    "requesterUserId": requester_user_id,
+                }),
+            )
+            .await?;
+        decode_can_use_machine_reply("canUseMachineFromCliToken", val)
     }
 
     pub async fn fetch_loro_streams_token(

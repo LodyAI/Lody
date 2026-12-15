@@ -2093,7 +2093,12 @@ impl DaemonRuntime {
                     .and_then(|f| non_empty_str(f, "modelId").map(ToOwned::to_owned))
             })
             .or(last_model);
-        let config_option_values = resolved_rc.config_option_values.clone().or(last_cov);
+        let config_option_values =
+            crate::mcp_session_orchestration::merge_chat_turn_config_option_values(
+                resolved_rc.config_option_values.clone(),
+                last_cov,
+                resolved_rc.model_id.as_deref(),
+            );
 
         let target_chain_depth = chain_depth + 1;
         let mut cfg_obj = Map::new();

@@ -1660,6 +1660,10 @@ impl LoroSessionRunner {
                                 fingerprint: fingerprint.to_string(),
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
+                                session_config:
+                                    crate::session_history_sink::session_startup_config_from_turn(
+                                        turn,
+                                    ),
                                 generation,
                                 slot: Arc::clone(slot),
                                 sink: sink.clone(),

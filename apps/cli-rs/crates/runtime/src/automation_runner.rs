@@ -630,12 +630,20 @@ impl RuntimeAutomationHostOps {
                 .and_then(|o| o.get("state").or_else(|| o.get("status")))
                 .and_then(Value::as_str)
                 .unwrap_or(link.status.as_str());
+            let draft = cp_obj
+                .and_then(|o| o.get("draft"))
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| state == "draft" || link.status == "draft");
             let merged = cp_obj
                 .and_then(|o| o.get("merged"))
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| state == "merged" || link.status == "merged");
             let head_sha = cp_obj
                 .and_then(|o| o.get("headSha"))
+                .and_then(Value::as_str);
+            let branch = cp_obj.and_then(|o| o.get("branch")).and_then(Value::as_str);
+            let head_repository = cp_obj
+                .and_then(|o| o.get("headRepository"))
                 .and_then(Value::as_str);
 
             out.push(json!({
@@ -644,9 +652,13 @@ impl RuntimeAutomationHostOps {
                 "repository": repository,
                 "prNumber": pr_number,
                 "state": state,
+                "draft": draft,
                 "merged": merged,
                 "headSha": head_sha,
+                "branch": branch,
+                "headRepository": head_repository,
                 "updatedAt": updated_at,
+                "observedAt": observed_ts,
             }));
         }
 
@@ -663,7 +675,24 @@ impl RuntimeAutomationHostOps {
             .as_ref()
             .map(|m| m.linked_pull_requests.as_slice())
             .unwrap_or(&[]);
-        let open_links: Vec<_> = links.iter().filter(|l| l.status == "open").collect();
+        // Follow TS `getCurrentPullRequestsByRepository`: keep only the last linked PR per repo.
+        let mut last_idx_by_repo: HashMap<String, usize> = HashMap::new();
+        for (idx, link) in links.iter().enumerate() {
+            if let Some((repo, _)) = parse_github_pr_url(&link.url) {
+                last_idx_by_repo.insert(repo.to_ascii_lowercase(), idx);
+            }
+        }
+        let open_links: Vec<_> = links
+            .iter()
+            .enumerate()
+            .filter(|(idx, l)| {
+                let is_current = parse_github_pr_url(&l.url)
+                    .and_then(|(repo, _)| last_idx_by_repo.get(&repo.to_ascii_lowercase()).copied())
+                    .is_none_or(|last| last == *idx);
+                is_current && matches!(l.status.as_str(), "open" | "draft")
+            })
+            .map(|(_, l)| l)
+            .collect();
         if open_links.is_empty() {
             return Ok(AutomationReadObservation {
                 value: json!({
@@ -739,7 +768,7 @@ impl RuntimeAutomationHostOps {
                 .get("merged")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| pr_state == "merged");
-            if pr_merged || pr_state != "open" {
+            if pr_merged || !matches!(pr_state, "open" | "draft") {
                 continue;
             }
             let Some(head_sha) = pr_obj
@@ -761,6 +790,18 @@ impl RuntimeAutomationHostOps {
                 .or_else(|| pr_obj.get("repoFullName"))
                 .and_then(Value::as_str)
                 .unwrap_or(parsed_repo.as_str());
+            if let Some(head_repo) = pr_obj.get("headRepository").and_then(Value::as_str)
+                && !head_repo.eq_ignore_ascii_case(repository)
+            {
+                return Ok(AutomationReadObservation {
+                    value: json!({
+                        "status": "unknown",
+                        "reason": "current_ci_evidence_unavailable",
+                    }),
+                    observed_at: pr_updated_at,
+                    evidence: Vec::new(),
+                });
+            }
             let pr_number = pr_obj
                 .get("prNumber")
                 .and_then(Value::as_u64)

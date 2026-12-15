@@ -2064,6 +2064,7 @@ impl SessionActor {
                     env,
                     mcp_mounts,
                     resume_session_id: None,
+                    session_config: None,
                 };
                 let spec_for_launch = spec.clone();
                 let data_plane = self.data_plane.clone();
@@ -2577,8 +2578,8 @@ fn resolve_local_agent(
     let mut launch = deps
         .artifacts
         .resolve_acp_launch_spec(&cfg, &spec.cwd, spec.mcp_mounts)?;
-    let mut env = (deps.agent_env_builder)(&launch.command);
-    env.extend(launch.env);
-    launch.env = env;
+    let env = (deps.agent_env_builder)(&launch.command);
+    launch.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, env, launch.env);
+    launch.session_config = spec.session_config;
     Ok(launch)
 }

@@ -214,6 +214,7 @@ impl ParsedScheduleDraft {
                 "retryPolicy",
                 "prompt",
                 "message",
+                "messageVersion",
             ],
             "draft",
         )?;
@@ -269,10 +270,24 @@ impl ParsedScheduleDraft {
 
         let message_payload = match obj.get("message") {
             None => {
+                if obj.contains_key("messageVersion") {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "draft.messageVersion requires draft.message",
+                    ));
+                }
                 validate_schedule_prompt(&prompt)?;
                 None
             }
             Some(msg_val) => {
+                if let Some(mv) = obj.get("messageVersion")
+                    && mv.as_i64() != Some(1)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "draft.messageVersion must be 1",
+                    ));
+                }
                 if mcp_server_ids.is_some() {
                     return Err(PortError::new(
                         PortErrorKind::InvalidInput,
@@ -772,7 +787,14 @@ impl ParsedScheduleDraft {
                 ));
             }
         }
-        Ok(Value::Object(out))
+        let result = Value::Object(out);
+        if !crate::schedules::ts_schedule_messages::is_valid_scheduled_message_payload(&result) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "Scheduled message payload is invalid",
+            ));
+        }
+        Ok(result)
     }
 
     fn build_definition_map(
@@ -1086,7 +1108,7 @@ impl EngineScheduleRepo {
         Ok(())
     }
 
-    fn verify_local_machine_target(
+    pub(super) fn verify_local_machine_target(
         &self,
         workspace_id: &WorkspaceId,
         author: &UserId,
@@ -1270,6 +1292,25 @@ impl EngineScheduleRepo {
             }
             ScheduleDestination::ExistingSession { session_id } => session_id.clone(),
         };
+        let meta_room = RoomKey::meta();
+        let session_room_id = format!("session-{}", target_sid.0);
+        let explicitly_deleted = self
+            .hub
+            .flock_get_optional(workspace_id, &meta_room, &["e", &session_room_id])?
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        if explicitly_deleted {
+            let msg = match draft.destination_kind {
+                ScheduleDestination::ExistingSession { .. } => {
+                    "Choose one of your own chats on the target machine, driven by the same Agent"
+                }
+                ScheduleDestination::OwnSession { .. } => {
+                    "This schedule's chat uses a different Agent; start a new chat to change it"
+                }
+                ScheduleDestination::NewSession => unreachable!(),
+            };
+            return Err(PortError::new(PortErrorKind::InvalidInput, msg));
+        }
         let fields = read_session_meta_fields_map(&self.hub, workspace_id, &target_sid.0)?;
         let Some(meta) = fields else {
             return match draft.destination_kind {
@@ -1281,7 +1322,9 @@ impl EngineScheduleRepo {
                 ScheduleDestination::NewSession => Ok(()),
             };
         };
-        let deleted = meta.get("deletedAt").is_some_and(|v| !v.is_null());
+        let deleted = meta.get("deletedAt").is_some_and(|v| !v.is_null())
+            || meta.get("deleted").and_then(Value::as_bool) == Some(true)
+            || meta.get("isDeleted").and_then(Value::as_bool) == Some(true);
         let same_owner = non_empty_str(meta.get("userId")) == Some(author.0.as_str());
         let same_machine = non_empty_str(meta.get("machineId")) == Some(machine_id);
         let same_agent =
@@ -1531,12 +1574,15 @@ impl EngineScheduleRepo {
             "actorId": author.0,
             "createdAt": now_ms,
         });
-        let synthesized_doc = json!({
+        let mut synthesized_doc = json!({
             "definition": Value::Object(def_map.clone()),
             "prompt": parsed.prompt.clone(),
             "message": {},
             "timeline": [activity.clone()],
         });
+        if let Some(ref payload) = parsed.message_payload {
+            synthesized_doc["message"] = json!({ "payload": payload.clone() });
+        }
         if !is_ts_subset_eligible(&schedule_id, &next_row, &synthesized_doc)
             || self.is_activation_import_fenced(workspace_id, &schedule_id, &request_id)?
         {
@@ -1552,7 +1598,7 @@ impl EngineScheduleRepo {
         let (initial_doc_tx, _) = self
             .doc_read_with_tx(workspace_id, &doc_room)?
             .ok_or_else(|| PortError::new(PortErrorKind::Internal, "doc room unreadable"))?;
-        let ops = vec![
+        let mut ops = vec![
             JsonOp::Set {
                 path: JsonPath::from(vec![PathSeg::Key("definition".to_string())]),
                 value: value_to_wire(&Value::Object(def_map))?.0,
@@ -1568,6 +1614,15 @@ impl EngineScheduleRepo {
                 items: vec![value_to_wire(&activity)?.0],
             },
         ];
+        if let Some(ref payload) = parsed.message_payload {
+            ops.push(JsonOp::Set {
+                path: JsonPath::from(vec![
+                    PathSeg::Key("message".to_string()),
+                    PathSeg::Key("payload".to_string()),
+                ]),
+                value: value_to_wire(payload)?.0,
+            });
+        }
         drop(self.hub.execute(ClientRequest::DocApplyPatch {
             namespace: workspace_id.0.clone(),
             room: doc_room,

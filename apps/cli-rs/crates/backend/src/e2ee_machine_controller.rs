@@ -7,7 +7,7 @@
 #[path = "e2ee_machine_controller_recovery.rs"]
 mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
-mod store;
+pub(crate) mod store;
 
 pub use store::LocalFsE2eeWipeFence;
 use store::{

@@ -290,6 +290,71 @@ impl ProviderQuirks {
         self.config_options = options.to_vec();
     }
 
+    pub(crate) fn find_config_option_by_category(&self, category: &str) -> Option<&Value> {
+        self.config_options.iter().find(|opt| {
+            let opt_cat = opt.get("category").and_then(Value::as_str);
+            let opt_id = Self::config_option_id(opt);
+            opt_cat == Some(category)
+                || opt_id == Some(category)
+                || (category == "mode"
+                    && (opt_cat == Some("_permission") || opt_id == Some("permission_mode")))
+                || (category == "thought_level"
+                    && matches!(
+                        opt_id,
+                        Some("thought_level" | "reasoning_effort" | "effort" | "thinking")
+                    ))
+        })
+    }
+
+    pub(crate) fn config_option_select_values(opt: &Value) -> Vec<String> {
+        let Some(arr) = opt.get("options").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in arr {
+            if let Some(children) = entry.get("options").and_then(Value::as_array) {
+                for child in children {
+                    if let Some(v) = child.get("value").and_then(Value::as_str) {
+                        out.push(v.to_string());
+                    }
+                }
+            } else if let Some(v) = entry.get("value").and_then(Value::as_str) {
+                out.push(v.to_string());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn has_config_option(&self, config_id: &str) -> bool {
+        self.config_options.iter().any(|opt| {
+            opt.get("id")
+                .or_else(|| opt.get("configId"))
+                .and_then(Value::as_str)
+                == Some(config_id)
+        })
+    }
+
+    pub(crate) fn config_option_has_select_choice(opt: &Value, choice_value: &str) -> bool {
+        let Some(arr) = opt.get("options").and_then(Value::as_array) else {
+            return false;
+        };
+        arr.iter().any(|entry| {
+            if let Some(children) = entry.get("options").and_then(Value::as_array) {
+                children
+                    .iter()
+                    .any(|c| c.get("value").and_then(Value::as_str) == Some(choice_value))
+            } else {
+                entry.get("value").and_then(Value::as_str) == Some(choice_value)
+            }
+        })
+    }
+
+    pub(crate) fn config_option_id(opt: &Value) -> Option<&str> {
+        opt.get("id")
+            .or_else(|| opt.get("configId"))
+            .and_then(Value::as_str)
+    }
+
     pub(crate) fn update_current_mode(&mut self, mode_id: &str) {
         for opt in &mut self.config_options {
             let is_mode = opt.get("category").and_then(Value::as_str) == Some("mode")

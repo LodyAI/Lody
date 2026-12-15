@@ -233,6 +233,31 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         Ok(())
     }
 
+    fn commit_manual_run(&self, run: &ScheduleLedgerRunRecord) -> PortResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let synced_payload = sync_schedule_payload_state(&run.payload_json, run.state);
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO schedule_runs
+                 (run_key, workspace_id, schedule_id, state, planned_at, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &run.run_key,
+                    &run.workspace_id.0,
+                    &run.schedule_id,
+                    run.state.as_wire_str(),
+                    run.planned_at,
+                    &synced_payload,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(inserted > 0)
+    }
+
     fn get_run(&self, run_key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
         let conn = self.conn.lock();
         let row: Option<(String, String, String, i64, String)> = conn

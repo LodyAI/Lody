@@ -606,6 +606,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 fork,
+                req.session_config.clone(),
                 acp_sink,
             )
             .await
@@ -617,6 +618,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 resume_owned.clone(),
+                req.session_config.clone(),
                 acp_sink,
                 !switching_agent && resume_owned.is_some(),
             )
@@ -686,6 +688,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.cwd.to_path_buf(),
                 mcp_mounts,
                 None,
+                req.session_config.clone(),
                 fresh_sink,
                 false,
             )
@@ -753,6 +756,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub fingerprint: String,
     pub external_mcp_mounts: Vec<McpServerMount>,
     pub mcp_selection_digest: String,
+    pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
     pub slot: Arc<Mutex<SessionSlot>>,
     pub sink: LoroHistorySink,
@@ -788,6 +792,7 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 external_mcp_mounts: &args.external_mcp_mounts,
                 mcp_selection_digest: &args.mcp_selection_digest,
                 resume_session_id: resume_owned.as_deref(),
+                session_config: args.session_config.clone(),
                 generation: args.generation,
                 slot: &args.slot,
             },

@@ -1,27 +1,40 @@
 use crate::DaemonRuntime;
 use crate::acp_helpers::parse_agent_config_record;
-use crate::schedule_runner::{is_session_archived_or_deleted, mark_run_state};
+use crate::schedule_runner::mark_run_state;
+use crate::ts_schedule_params::{
+    ResolvedScheduleAgentOverrides, ResolvedScheduleProjectMeta,
+    apply_agent_overrides_to_input_config, apply_resolved_project_to_meta,
+    authorize_and_resolve_github_project, is_github_schedule_project, mark_tonbo_hold_if_due_soon,
+    normalize_and_validate_schedule_agent_overrides, raw_definition_local_project_id,
+    resolve_schedule_local_project_meta, resolve_schedule_mcp_server_ids,
+};
 use crate::ts_schedule_sync_gate::{
-    TsLiveGateVerdict, TsWorkspaceExecutionGate, evaluate_ts_run_live_gate,
+    TsLiveGateVerdict, TsWorkspaceExecutionGate, evaluate_ts_run_live_gate_for_run,
     evaluate_ts_workspace_gate, is_ts_schedule_doc_synced, is_ts_schedule_doc_synced_for_runtime,
     ts_schedule_author_matches, verify_connected_schedule_member_access,
+};
+use crate::ts_schedule_targets::{
+    DestinationTargetCheck, apply_scheduled_message_to_prepared_turn,
+    has_session_dispatch_evidence_for_backend, kernel_destination,
+    materialize_prepared_session_with_backend, plan_ts_manual_requests,
+    resolve_destination_inherited_mcp_server_ids, validate_destination_target,
 };
 use chrono::SecondsFormat;
 use lody_app::{
     ApplicationService, PortError, PortErrorKind, PortResult, SessionId, TurnId, WorkspaceId,
 };
 use lody_kernel::{
-    KernelMisfirePolicy, KernelOverlapPolicy, KernelScheduleDestination, KernelScheduleTrigger,
-    MisfireDisposition, PlannedSlotOutcome, SlotPlanningContext, decide_planned_slot_outcome,
-    evaluate_schedule_slot, schedule_run_ids, schedule_run_key, validate_trigger,
+    KernelMisfirePolicy, KernelOverlapPolicy, KernelScheduleTrigger, MisfireDisposition,
+    PlannedSlotOutcome, SlotPlanningContext, decide_planned_slot_outcome, evaluate_schedule_slot,
+    schedule_run_ids, schedule_run_key, validate_trigger,
 };
 use lody_ports::{
-    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroSessionDocMutation,
-    ScheduleCursorRecord, ScheduleLedgerRunRecord, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
-    ScheduleRunAuthority, ScheduleRunExpectation, ScheduleRunState, TsExecutableSchedule,
+    AgentConfigRecord, DataPlaneRoom, DataPlaneSyncPort, ScheduleCursorRecord,
+    ScheduleLedgerRunRecord, ScheduleMisfirePolicy, ScheduleOverlapPolicy, ScheduleRunAuthority,
+    ScheduleRunExpectation, ScheduleRunState, TsExecutableSchedule,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const TS_CONFIG_RETRY_DELAY_MS: i64 = 30_000;
@@ -153,6 +166,22 @@ pub(crate) fn plan_ts_executable_schedules(
             Err(err) => return Err(err),
         };
 
+    if let Err(err) = plan_ts_manual_requests(
+        runtime,
+        workspace_id,
+        &gate,
+        is_connected,
+        &dp,
+        &ts_schedules,
+        now_ms,
+    ) {
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id.0,
+            error = %err.message,
+            "ts manual schedule planning error; continuing"
+        );
+    }
+
     for ts_sched in &ts_schedules {
         let sched = &ts_sched.record;
         if !sched.enabled
@@ -162,6 +191,14 @@ pub(crate) fn plan_ts_executable_schedules(
             continue;
         }
         if is_connected && !is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &sched.schedule_id)
+        {
+            continue;
+        }
+        if ts_sched.message_payload.is_some()
+            && runtime
+                .deps
+                .schedule_ledger
+                .has_consumed_complete_message(workspace_id, &sched.schedule_id)?
         {
             continue;
         }
@@ -213,6 +250,7 @@ fn plan_single_ts_schedule(
         return Ok(());
     };
     record_wake(eval.next_slot_ms);
+    mark_tonbo_hold_if_due_soon(runtime, eval.next_slot_ms, now_ms);
 
     let prior_last_slot = cursor.as_ref().and_then(|c| c.last_slot);
     let new_due_slot = eval
@@ -280,11 +318,8 @@ fn plan_single_ts_schedule(
         }
 
         let run_key = schedule_run_key(&schedule.schedule_id, &schedule.activation_id, slot_ms);
-        let ids = schedule_run_ids(
-            &run_key,
-            &schedule.schedule_id,
-            &KernelScheduleDestination::NewSession,
-        );
+        let dest = kernel_destination(&schedule.destination);
+        let ids = schedule_run_ids(&run_key, &schedule.schedule_id, &dest);
         let (initial_state, err_code) = match outcome {
             PlannedSlotOutcome::EnqueuePending { .. } => (ScheduleRunState::Pending, None),
             PlannedSlotOutcome::RecordSkipped { error_code } => {
@@ -312,6 +347,11 @@ fn plan_single_ts_schedule(
             "definition": ts_sched.raw_definition,
             "prompt": schedule.prompt_text,
         });
+        if let Some(msg) = &ts_sched.message_payload
+            && let Some(obj) = run_payload.as_object_mut()
+        {
+            obj.insert("message".to_string(), msg.clone());
+        }
         if let Some(code) = err_code
             && let Some(obj) = run_payload.as_object_mut()
         {
@@ -366,228 +406,14 @@ fn plan_single_ts_schedule(
     Ok(())
 }
 
-fn raw_definition_local_project_id(raw_definition: &Value) -> Option<LocalProjectId> {
-    let project = raw_definition.get("project")?.as_object()?;
-    if project.get("kind").and_then(Value::as_str) != Some("local") {
-        return None;
-    }
-    project
-        .get("localProjectId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| LocalProjectId(s.to_string()))
-}
-
-enum ResolvedScheduleProject {
-    None,
-    Ready(Value),
-    Unavailable,
-}
-
-fn resolve_ts_schedule_project_meta(
-    runtime: &DaemonRuntime,
-    dp: &dyn DataPlaneSyncPort,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-    raw_definition: &Value,
-) -> ResolvedScheduleProject {
-    let Some(project_val) = raw_definition.get("project") else {
-        return ResolvedScheduleProject::None;
-    };
-    let Some(obj) = project_val.as_object() else {
-        return ResolvedScheduleProject::Unavailable;
-    };
-    if obj.get("kind").and_then(Value::as_str) != Some("local") {
-        return ResolvedScheduleProject::Unavailable;
-    }
-    let Some(pid) = obj
-        .get("localProjectId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return ResolvedScheduleProject::Unavailable;
-    };
-
-    let (name, root_path) = match dp.read_local_project_entry(workspace_id, machine_id, pid) {
-        Ok(Some(entry)) => {
-            let name = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(pid)
-                .to_string();
-            let Some(root_path) = entry
-                .get("rootPath")
-                .or_else(|| entry.get("path"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-            else {
-                return ResolvedScheduleProject::Unavailable;
-            };
-            (name, root_path)
-        }
-        _ => {
-            let store_match = runtime
-                .deps
-                .projects
-                .for_workspace(workspace_id)
-                .and_then(|s| s.list_projects().ok())
-                .and_then(|all| all.into_iter().find(|p| p.project_id.0 == pid));
-            let Some(rec) = store_match else {
-                return ResolvedScheduleProject::Unavailable;
-            };
-            (rec.name, rec.root_path.to_string_lossy().to_string())
-        }
-    };
-
-    let mut proj_map = serde_json::Map::from_iter([
-        ("kind".to_string(), json!("local")),
-        ("localProjectId".to_string(), json!(pid)),
-        ("name".to_string(), json!(name)),
-        ("rootPath".to_string(), json!(root_path)),
-    ]);
-    if let Some(use_wt) = obj.get("useWorktree").and_then(Value::as_bool) {
-        proj_map.insert("useWorktree".to_string(), json!(use_wt));
-    }
-    for key in ["branch", "githubRepoFullName"] {
-        if let Some(val) = obj
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            proj_map.insert(key.to_string(), json!(val));
-        }
-    }
-    ResolvedScheduleProject::Ready(Value::Object(proj_map))
-}
-
-fn project_mcp_key(project: Option<&Value>, machine_id: &str) -> Option<String> {
-    let obj = project?.as_object()?;
-    match obj.get("kind").and_then(Value::as_str)? {
-        "local" => {
-            let machine = machine_id.trim();
-            let id = obj.get("localProjectId")?.as_str()?.trim();
-            if machine.is_empty() || id.is_empty() {
-                return None;
-            }
-            serde_json::to_string(&["v1", "local", machine, id]).ok()
-        }
-        "github" => {
-            let repo = obj
-                .get("repoFullName")?
-                .as_str()?
-                .trim()
-                .to_ascii_lowercase();
-            if repo.is_empty() {
-                return None;
-            }
-            serde_json::to_string(&["v1", "github", repo.as_str()]).ok()
-        }
-        _ => None,
-    }
-}
-
-fn parse_mcp_default_ids(val: Option<&Value>) -> Option<Vec<String>> {
-    let ids = val?.as_object()?.get("ids")?.as_array()?;
-    let mut out = Vec::with_capacity(ids.len());
-    for entry in ids {
-        let s = entry.as_str()?.trim();
-        if s.is_empty() {
-            return None;
-        }
-        out.push(s.to_string());
-    }
-    Some(out)
-}
-
-fn resolve_ts_schedule_mcp_server_ids(
-    dp: &dyn DataPlaneSyncPort,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-    raw_definition: &Value,
-) -> Vec<String> {
-    if let Some(explicit) = raw_definition.get("mcpServerIds").and_then(Value::as_array) {
-        return explicit
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-    }
-    let wf_room = DataPlaneRoom::FlockDoc {
-        flock_doc_id: format!("{}:wf", workspace_id.0),
-    };
-    let rows = dp
-        .flock_scan_prefix(workspace_id, &wf_room, &["mcpServer"])
-        .unwrap_or_default();
-    let mut available = BTreeSet::new();
-    let mut enabled_by_default = Vec::new();
-    for (key, val) in rows {
-        if key.len() != 2 || key[0] != "mcpServer" {
-            continue;
-        }
-        let Some(obj) = val.as_object() else {
-            continue;
-        };
-        let id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(key[1].as_str());
-        if id.is_empty() {
-            continue;
-        }
-        available.insert(id.to_string());
-        if obj.get("enabledByDefault").and_then(Value::as_bool) == Some(true) {
-            enabled_by_default.push(id.to_string());
-        }
-    }
-    if available.is_empty() {
-        return Vec::new();
-    }
-    let project_override = project_mcp_key(raw_definition.get("project"), machine_id)
-        .and_then(|key| {
-            dp.flock_get_value(workspace_id, &wf_room, &["projectMcpDefault", &key])
-                .ok()
-                .flatten()
-        })
-        .and_then(|val| parse_mcp_default_ids(Some(&val)));
-    let machine_override = if project_override.is_none() && !machine_id.trim().is_empty() {
-        let mf_room = DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.trim()),
-        };
-        dp.flock_get_value(workspace_id, &mf_room, &["mcpDefault"])
-            .ok()
-            .flatten()
-            .and_then(|val| parse_mcp_default_ids(Some(&val)))
-    } else {
-        None
-    };
-    let selected = project_override
-        .or(machine_override)
-        .unwrap_or(enabled_by_default);
-    let mut seen = BTreeSet::new();
-    selected
-        .into_iter()
-        .filter(|id| available.contains(id) && seen.insert(id.clone()))
-        .collect()
-}
-
 struct PreparedSessionInputSpec<'a> {
     ts_sched: &'a TsExecutableSchedule,
     local_uid: &'a str,
     machine_id: &'a str,
     cfg: &'a AgentConfigRecord,
     agent_prompt: Option<&'a str>,
-    project_meta: Option<Value>,
+    agent_overrides: &'a ResolvedScheduleAgentOverrides,
+    project_meta: Option<ResolvedScheduleProjectMeta>,
     mcp_server_ids: Vec<String>,
     session_id: &'a str,
     user_turn_id: &'a str,
@@ -604,6 +430,7 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
         machine_id,
         cfg,
         agent_prompt,
+        agent_overrides,
         project_meta,
         mcp_server_ids,
         session_id,
@@ -639,10 +466,18 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
         "titleSource": "user",
         "scheduleId": ts_sched.record.schedule_id,
     });
-    if let Some(project) = project_meta
-        && let Some(meta_obj) = meta.as_object_mut()
-    {
-        meta_obj.insert("project".to_string(), project);
+    if let Some(meta_obj) = meta.as_object_mut() {
+        apply_resolved_project_to_meta(meta_obj, project_meta);
+    }
+    let mut input_config = json!({
+        "mcpServerIds": mcp_server_ids,
+        "prompt": effective_prompt,
+        "cliType": cfg.cli_type,
+        "agentType": cfg.agent_type,
+        "agentConfigId": cfg.id,
+    });
+    if let Some(cfg_obj) = input_config.as_object_mut() {
+        apply_agent_overrides_to_input_config(cfg_obj, agent_overrides);
     }
     json!({
         "sessionId": session_id,
@@ -663,13 +498,7 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
                 "type": "text",
                 "text": ts_sched.record.prompt_text,
             }],
-            "inputConfig": {
-                "mcpServerIds": mcp_server_ids,
-                "prompt": effective_prompt,
-                "cliType": cfg.cli_type,
-                "agentType": cfg.agent_type,
-                "agentConfigId": cfg.id,
-            },
+            "inputConfig": input_config,
             "fileDiff": [],
             "finished": true,
             "scheduleRun": {
@@ -690,81 +519,6 @@ fn build_prepared_session_input_json(spec: PreparedSessionInputSpec<'_>) -> Valu
             "finished": true,
         },
     })
-}
-
-fn materialize_prepared_session(
-    dp: &Arc<dyn DataPlaneSyncPort>,
-    workspace_id: &WorkspaceId,
-    prepared: &Value,
-) -> PortResult<()> {
-    let session_id = prepared
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared missing sessionId"))?;
-    let meta_obj = prepared
-        .get("meta")
-        .and_then(Value::as_object)
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared missing meta"))?;
-    let expected_machine = meta_obj
-        .get("machineId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let expected_user = meta_obj.get("userId").and_then(Value::as_str).unwrap_or("");
-    let expected_agent_cfg = meta_obj
-        .get("agentConfigId")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-
-    let dp_ref = Arc::clone(dp);
-    let ws = workspace_id.clone();
-    let sid = session_id.to_string();
-    let existing = dp_ref.read_session_meta_fields_map(&ws, &sid)?;
-    if let Some(fields) = existing {
-        let deleted = fields
-            .get("deleted")
-            .or_else(|| fields.get("isDeleted"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if deleted {
-            return Err(PortError::session_archived(&sid));
-        }
-        if let Some(existing_id) = fields.get("id").and_then(Value::as_str)
-            && !existing_id.is_empty()
-        {
-            if existing_id != session_id
-                || fields.get("machineId").and_then(Value::as_str) != Some(expected_machine)
-                || fields.get("userId").and_then(Value::as_str) != Some(expected_user)
-                || fields.get("agentConfigId").and_then(Value::as_str) != Some(expected_agent_cfg)
-            {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "Prepared Session identity conflict",
-                ));
-            }
-        } else {
-            write_session_meta_fields_from_object(dp.as_ref(), workspace_id, session_id, meta_obj)?;
-        }
-    } else {
-        write_session_meta_fields_from_object(dp.as_ref(), workspace_id, session_id, meta_obj)?;
-    }
-
-    let mut entries = Vec::with_capacity(2);
-    if let Some(source) = prepared.get("source").filter(|v| !v.is_null()) {
-        entries.push(source.clone());
-    }
-    let user_turn = prepared
-        .get("userTurn")
-        .cloned()
-        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "prepared missing userTurn"))?;
-    entries.push(user_turn);
-
-    drop(dp.mutate_loro_session_doc(
-        workspace_id,
-        session_id,
-        false,
-        &LoroSessionDocMutation::EnsurePreparedHistoryEntries { entries },
-    )?);
-    Ok(())
 }
 
 fn write_session_meta_fields_from_object(
@@ -791,118 +545,6 @@ fn write_session_meta_fields_from_object(
         batch.push((&slices[idx], *val));
     }
     dp.flock_put_batch(workspace_id, &DataPlaneRoom::Meta, &batch)
-}
-
-pub(crate) fn has_loro_session_dispatch_evidence(
-    dp: &dyn DataPlaneSyncPort,
-    workspace_id: &WorkspaceId,
-    session_id: &SessionId,
-    turn_id: &TurnId,
-) -> PortResult<bool> {
-    let Some(meta) = dp.read_session_meta_entry(workspace_id, &session_id.0)? else {
-        return Ok(false);
-    };
-    if meta.is_deleted {
-        return Ok(false);
-    }
-    let history = dp.read_loro_session_history_entries(workspace_id, &session_id.0)?;
-    let has_user = history.iter().any(|entry| {
-        entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
-            && entry.get("role").and_then(Value::as_str) == Some("user")
-    });
-    if !has_user {
-        return Ok(false);
-    }
-    let user_terminal = history.iter().any(|entry| {
-        entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
-            && entry.get("role").and_then(Value::as_str) == Some("user")
-            && matches!(
-                entry.get("status").and_then(Value::as_str),
-                Some("handled" | "failed" | "canceled")
-            )
-    });
-    let assistant_finished = history.iter().any(|entry| {
-        entry.get("role").and_then(Value::as_str) == Some("assistant")
-            && entry.get("userTurnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
-            && (entry.get("finished").and_then(Value::as_bool) == Some(true)
-                || entry.get("endedAt").is_some_and(Value::is_number))
-    });
-    Ok(
-        meta.latest_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-            || meta.processing_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-            || meta.last_handled_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-            || user_terminal
-            || assistant_finished,
-    )
-}
-
-pub(crate) fn is_loro_session_active(
-    runtime: &DaemonRuntime,
-    dp: &dyn DataPlaneSyncPort,
-    workspace_id: &WorkspaceId,
-    session_id: &SessionId,
-    turn_id: &TurnId,
-) -> bool {
-    if runtime
-        .loro_runner
-        .as_ref()
-        .is_some_and(|runner| runner.is_session_busy_or_active(workspace_id, &session_id.0))
-    {
-        return true;
-    }
-    let Ok(Some(meta)) = dp.read_session_meta_entry(workspace_id, &session_id.0) else {
-        return false;
-    };
-    if meta.is_deleted || meta.is_archived {
-        return false;
-    }
-    meta.processing_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-        || (meta.latest_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-            && meta.last_handled_user_msg_id.as_deref() != Some(turn_id.0.as_str()))
-}
-
-pub(crate) fn is_loro_session_finished(
-    runtime: &DaemonRuntime,
-    dp: &dyn DataPlaneSyncPort,
-    workspace_id: &WorkspaceId,
-    session_id: &SessionId,
-    turn_id: &TurnId,
-) -> PortResult<bool> {
-    if runtime
-        .loro_runner
-        .as_ref()
-        .is_some_and(|runner| runner.is_session_busy_or_active(workspace_id, &session_id.0))
-    {
-        return Ok(false);
-    }
-    let Some(meta) = dp.read_session_meta_entry(workspace_id, &session_id.0)? else {
-        return Ok(false);
-    };
-    if meta.is_deleted {
-        return Ok(true);
-    }
-    if meta.processing_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-        || (meta.latest_user_msg_id.as_deref() == Some(turn_id.0.as_str())
-            && meta.last_handled_user_msg_id.as_deref() != Some(turn_id.0.as_str()))
-    {
-        return Ok(false);
-    }
-    let history = dp.read_loro_session_history_entries(workspace_id, &session_id.0)?;
-    let user_finished = history.iter().any(|entry| {
-        entry.get("id").and_then(Value::as_str) == Some(turn_id.0.as_str())
-            && entry.get("role").and_then(Value::as_str) == Some("user")
-            && matches!(
-                entry.get("status").and_then(Value::as_str),
-                Some("handled" | "failed" | "canceled")
-            )
-    });
-    let assistant_finished = history.iter().any(|entry| {
-        entry.get("role").and_then(Value::as_str) == Some("assistant")
-            && entry.get("userTurnId").and_then(Value::as_str) == Some(turn_id.0.as_str())
-            && (entry.get("finished").and_then(Value::as_bool) == Some(true)
-                || entry.get("endedAt").is_some_and(Value::is_number))
-    });
-    Ok(user_finished || assistant_finished)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -981,11 +623,13 @@ fn handle_ts_live_gate_miss(
     Ok(())
 }
 
-fn defer_ts_owner_or_agent_unavailable(
+#[allow(clippy::too_many_arguments)]
+fn defer_ts_configuration_error(
     runtime: &DaemonRuntime,
     run_key: &str,
     allowed_from: &[ScheduleRunState],
     payload: &mut Value,
+    error_code: &str,
     restore_attempts: Option<u32>,
     now_ms: i64,
     record_wake: &mut impl FnMut(Option<i64>),
@@ -1005,8 +649,29 @@ fn defer_ts_owner_or_agent_unavailable(
         allowed_from,
         ScheduleRunState::RetryWait,
         payload,
-        Some("OWNER_OR_AGENT_UNAVAILABLE"),
+        Some(error_code),
         now_ms,
+    )
+}
+
+fn defer_ts_owner_or_agent_unavailable(
+    runtime: &DaemonRuntime,
+    run_key: &str,
+    allowed_from: &[ScheduleRunState],
+    payload: &mut Value,
+    restore_attempts: Option<u32>,
+    now_ms: i64,
+    record_wake: &mut impl FnMut(Option<i64>),
+) -> PortResult<()> {
+    defer_ts_configuration_error(
+        runtime,
+        run_key,
+        allowed_from,
+        payload,
+        "OWNER_OR_AGENT_UNAVAILABLE",
+        restore_attempts,
+        now_ms,
+        record_wake,
     )
 }
 
@@ -1046,6 +711,10 @@ pub(crate) async fn process_ts_active_run(
         .pointer("/definition/updatedAt")
         .and_then(Value::as_i64);
 
+    let is_manual = payload
+        .get("manual")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let rt = runtime.clone();
     let ws = workspace_id.clone();
     let run_c = run.clone();
@@ -1056,13 +725,14 @@ pub(crate) async fn process_ts_active_run(
     let mut payload_p1 = payload.clone();
     let phase1 =
         tokio::task::spawn_blocking(move || -> PortResult<Option<(String, bool, Value)>> {
-            let (local_uid, is_connected) = match evaluate_ts_run_live_gate(
+            let (local_uid, is_connected) = match evaluate_ts_run_live_gate_for_run(
                 &rt,
                 &ws,
                 &run_c.schedule_id,
                 Some(&initial_c),
                 &act_c,
                 &fp_c,
+                is_manual,
             ) {
                 TsLiveGateVerdict::Authorized {
                     session_owner_uid,
@@ -1096,6 +766,25 @@ pub(crate) async fn process_ts_active_run(
                     ScheduleRunState::Skipped,
                     &mut payload_p1,
                     Some("DISPATCH_EXPIRED"),
+                    now_ms,
+                )?;
+                return Ok(None);
+            }
+            let has_message = payload_p1.get("message").is_some_and(|v| !v.is_null())
+                || initial_c.message_payload.is_some();
+            if has_message
+                && rt
+                    .deps
+                    .schedule_ledger
+                    .has_consumed_complete_message(&ws, &run_c.schedule_id)?
+            {
+                mark_run_state(
+                    &rt,
+                    &run_c.run_key,
+                    &states,
+                    ScheduleRunState::Skipped,
+                    &mut payload_p1,
+                    Some("MESSAGE_ALREADY_SENT"),
                     now_ms,
                 )?;
                 return Ok(None);
@@ -1146,11 +835,49 @@ pub(crate) async fn process_ts_active_run(
         return Ok(());
     }
 
+    let github_project_meta = match authorize_and_resolve_github_project(
+        runtime,
+        workspace_id,
+        &initial_sched.record.author_user_id,
+        is_connected,
+        &initial_sched.raw_definition,
+    )
+    .await
+    {
+        Ok(meta) => meta,
+        Err(code) => {
+            let rt = runtime.clone();
+            let run_key = run.run_key.clone();
+            let states = *pre_dispatch_states;
+            let mut payload_defer = payload.clone();
+            let wake = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
+                let mut wake = None;
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_key,
+                    &states,
+                    &mut payload_defer,
+                    code,
+                    None,
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                Ok(wake)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            record_wake(wake);
+            return Ok(());
+        }
+    };
+
     struct TsPhase2Prepared {
         target_session_id: SessionId,
         turn_id: TurnId,
         recheck_author: lody_app::UserId,
+        recheck_definition: Value,
         prior_attempts: u32,
+        is_roost: bool,
         payload: Value,
     }
     struct TsPhase2Result {
@@ -1170,17 +897,19 @@ pub(crate) async fn process_ts_active_run(
     let phase2 = tokio::task::spawn_blocking(move || -> PortResult<TsPhase2Result> {
         let mut wake = None;
         if is_connected {
-            let post_auth_raw = rt
-                .deps
-                .schedule_repo
-                .get_ts_executable_schedule(&ws, &run_c.schedule_id)?;
-            match evaluate_ts_run_live_gate(
+            let post_auth_raw = rt.deps.schedule_repo.get_ts_executable_schedule_for_run(
+                &ws,
+                &run_c.schedule_id,
+                is_manual,
+            )?;
+            match evaluate_ts_run_live_gate_for_run(
                 &rt,
                 &ws,
                 &run_c.schedule_id,
                 post_auth_raw.as_ref(),
                 &act_c,
                 &fp_c,
+                is_manual,
             ) {
                 TsLiveGateVerdict::Authorized { .. } => {}
                 TsLiveGateVerdict::PreserveLedger => {
@@ -1230,21 +959,21 @@ pub(crate) async fn process_ts_active_run(
             });
         };
 
-        let project_meta = match resolve_ts_schedule_project_meta(
-            &rt,
+        let agent_overrides = match normalize_and_validate_schedule_agent_overrides(
             dp_c.as_ref(),
             &ws,
             &rt.deps.machine_id.0,
+            &initial_c.record.adapter_id,
             &initial_c.raw_definition,
         ) {
-            ResolvedScheduleProject::None => None,
-            ResolvedScheduleProject::Ready(val) => Some(val),
-            ResolvedScheduleProject::Unavailable => {
-                defer_ts_owner_or_agent_unavailable(
+            Ok(overrides) => overrides,
+            Err(code) => {
+                defer_ts_configuration_error(
                     &rt,
                     &run_c.run_key,
                     &states,
                     &mut payload_p2,
+                    code,
                     None,
                     now_ms,
                     &mut |w| wake = w,
@@ -1256,11 +985,38 @@ pub(crate) async fn process_ts_active_run(
             }
         };
 
-        let ids = schedule_run_ids(
-            &run_c.run_key,
-            &initial_c.record.schedule_id,
-            &KernelScheduleDestination::NewSession,
-        );
+        let project_meta = if let Some(gh) = github_project_meta {
+            Some(gh)
+        } else {
+            match resolve_schedule_local_project_meta(
+                &rt,
+                dp_c.as_ref(),
+                &ws,
+                &rt.deps.machine_id.0,
+                &initial_c.raw_definition,
+            ) {
+                Ok(val) => val,
+                Err(code) => {
+                    defer_ts_configuration_error(
+                        &rt,
+                        &run_c.run_key,
+                        &states,
+                        &mut payload_p2,
+                        code,
+                        None,
+                        now_ms,
+                        &mut |w| wake = w,
+                    )?;
+                    return Ok(TsPhase2Result {
+                        prepared: None,
+                        wake,
+                    });
+                }
+            }
+        };
+
+        let dest = kernel_destination(&initial_c.record.destination);
+        let ids = schedule_run_ids(&run_c.run_key, &initial_c.record.schedule_id, &dest);
         let target_session_id = SessionId(ids.session_id.clone());
         let turn_id = TurnId(ids.user_turn_id.clone());
         let source_entry_id = ids.source_entry_id.clone();
@@ -1268,22 +1024,73 @@ pub(crate) async fn process_ts_active_run(
             .get("scheduledFor")
             .and_then(Value::as_i64)
             .unwrap_or(run_c.planned_at);
+        let run_message_p2 = payload_p2
+            .get("message")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .or_else(|| initial_c.message_payload.clone());
 
-        if is_session_archived_or_deleted(&rt, &ws, &target_session_id) {
-            mark_run_state(
-                &rt,
-                &run_c.run_key,
-                &states,
-                ScheduleRunState::Skipped,
-                &mut payload_p2,
-                Some("SESSION_ARCHIVED"),
-                now_ms,
-            )?;
-            return Ok(TsPhase2Result {
-                prepared: None,
-                wake,
-            });
-        }
+        let existing_dest_meta = match validate_destination_target(
+            &rt,
+            dp_c.as_ref(),
+            &ws,
+            &initial_c.record.destination,
+            &target_session_id,
+            &turn_id,
+            &local_uid,
+            &rt.deps.machine_id.0,
+            &cfg.id,
+            run_message_p2.is_some(),
+        )? {
+            DestinationTargetCheck::Ready { session_meta } => session_meta,
+            DestinationTargetCheck::Busy => {
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_c.run_key,
+                    &states,
+                    &mut payload_p2,
+                    "SESSION_BUSY",
+                    None,
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+            DestinationTargetCheck::Unavailable(code) => {
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_c.run_key,
+                    &states,
+                    &mut payload_p2,
+                    code,
+                    None,
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+            DestinationTargetCheck::Skip(code) => {
+                mark_run_state(
+                    &rt,
+                    &run_c.run_key,
+                    &states,
+                    ScheduleRunState::Skipped,
+                    &mut payload_p2,
+                    Some(code),
+                    now_ms,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        };
 
         let prior_attempts = payload_p2
             .get("attempts")
@@ -1306,6 +1113,9 @@ pub(crate) async fn process_ts_active_run(
                 .or_insert_with(|| initial_c.raw_definition.clone());
             obj.entry("prompt")
                 .or_insert_with(|| json!(initial_c.record.prompt_text));
+            if let Some(msg) = &run_message_p2 {
+                obj.entry("message").or_insert_with(|| msg.clone());
+            }
             obj.remove("retryAt");
             obj.remove("errorCode");
         }
@@ -1341,18 +1151,28 @@ pub(crate) async fn process_ts_active_run(
         }
 
         if payload_p2.get("prepared").is_none() {
-            let mcp_server_ids = resolve_ts_schedule_mcp_server_ids(
+            let mcp_server_ids = resolve_destination_inherited_mcp_server_ids(
                 dp_c.as_ref(),
                 &ws,
-                &rt.deps.machine_id.0,
                 &initial_c.raw_definition,
+                run_message_p2.as_ref(),
+                existing_dest_meta.as_deref(),
+                || {
+                    resolve_schedule_mcp_server_ids(
+                        dp_c.as_ref(),
+                        &ws,
+                        &rt.deps.machine_id.0,
+                        &initial_c.raw_definition,
+                    )
+                },
             );
-            let prepared = build_prepared_session_input_json(PreparedSessionInputSpec {
+            let mut prepared = build_prepared_session_input_json(PreparedSessionInputSpec {
                 ts_sched: &initial_c,
                 local_uid: &local_uid,
                 machine_id: &rt.deps.machine_id.0,
                 cfg: &cfg,
                 agent_prompt: agent_prompt.as_deref(),
+                agent_overrides: &agent_overrides,
                 project_meta,
                 mcp_server_ids,
                 session_id: &target_session_id.0,
@@ -1362,6 +1182,34 @@ pub(crate) async fn process_ts_active_run(
                 planned_at: run_c.planned_at,
                 now_ms,
             });
+            if let Some(msg) = &run_message_p2
+                && let Err(code) = apply_scheduled_message_to_prepared_turn(
+                    &mut prepared,
+                    msg,
+                    agent_prompt.as_deref(),
+                    &rt.deps.machine_id.0,
+                )
+            {
+                let defer_from = if run_c.state == ScheduleRunState::SessionPrepared {
+                    &[ScheduleRunState::SessionPrepared][..]
+                } else {
+                    &[ScheduleRunState::Claimed][..]
+                };
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_c.run_key,
+                    defer_from,
+                    &mut payload_p2,
+                    code,
+                    Some(prior_attempts),
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
             if let Some(obj) = payload_p2.as_object_mut() {
                 obj.insert("prepared".to_string(), prepared);
                 obj.insert("updatedAt".to_string(), json!(now_ms));
@@ -1411,7 +1259,12 @@ pub(crate) async fn process_ts_active_run(
                 meta.insert("titleSource".into(), json!("user"));
             }
         }
-        materialize_prepared_session(&dp_c, &ws, &prepared_val)?;
+        let is_roost = materialize_prepared_session_with_backend(
+            &dp_c,
+            &ws,
+            &prepared_val,
+            write_session_meta_fields_from_object,
+        )?;
 
         if run_c.state != ScheduleRunState::SessionPrepared {
             if let Some(obj) = payload_p2.as_object_mut() {
@@ -1440,17 +1293,19 @@ pub(crate) async fn process_ts_active_run(
         }
 
         // Recheck 2 (after materialize): re-read registry + document + origin/sync gate.
-        let recheck_2_raw = rt
-            .deps
-            .schedule_repo
-            .get_ts_executable_schedule(&ws, &run_c.schedule_id)?;
-        let recheck_2 = match evaluate_ts_run_live_gate(
+        let recheck_2_raw = rt.deps.schedule_repo.get_ts_executable_schedule_for_run(
+            &ws,
+            &run_c.schedule_id,
+            is_manual,
+        )?;
+        let recheck_2 = match evaluate_ts_run_live_gate_for_run(
             &rt,
             &ws,
             &run_c.schedule_id,
             recheck_2_raw.as_ref(),
             &act_c,
             &fp_c,
+            is_manual,
         ) {
             TsLiveGateVerdict::Authorized { .. } => match recheck_2_raw.as_ref() {
                 Some(sched) => sched,
@@ -1505,29 +1360,40 @@ pub(crate) async fn process_ts_active_run(
         }
 
         // Validate target + Recheck 3 (close authorization window immediately before pointer commit).
-        if validate_local_agent_config(
+        let recheck_err = if validate_local_agent_config(
             dp_c.as_ref(),
             &ws,
             &rt.deps.machine_id.0,
             &recheck_2.record.adapter_id,
         )
         .is_none()
-            || matches!(
-                resolve_ts_schedule_project_meta(
-                    &rt,
-                    dp_c.as_ref(),
-                    &ws,
-                    &rt.deps.machine_id.0,
-                    &recheck_2.raw_definition,
-                ),
-                ResolvedScheduleProject::Unavailable
-            )
         {
-            defer_ts_owner_or_agent_unavailable(
+            Some("OWNER_OR_AGENT_UNAVAILABLE")
+        } else if let Err(code) = normalize_and_validate_schedule_agent_overrides(
+            dp_c.as_ref(),
+            &ws,
+            &rt.deps.machine_id.0,
+            &recheck_2.record.adapter_id,
+            &recheck_2.raw_definition,
+        ) {
+            Some(code)
+        } else {
+            resolve_schedule_local_project_meta(
+                &rt,
+                dp_c.as_ref(),
+                &ws,
+                &rt.deps.machine_id.0,
+                &recheck_2.raw_definition,
+            )
+            .err()
+        };
+        if let Some(code) = recheck_err {
+            defer_ts_configuration_error(
                 &rt,
                 &run_c.run_key,
                 &[ScheduleRunState::SessionPrepared],
                 &mut payload_p2,
+                code,
                 Some(prior_attempts),
                 now_ms,
                 &mut |w| wake = w,
@@ -1537,14 +1403,19 @@ pub(crate) async fn process_ts_active_run(
                 wake,
             });
         }
-        if is_session_archived_or_deleted(&rt, &ws, &target_session_id) {
+        if (run_message_p2.is_some() || recheck_2.message_payload.is_some())
+            && rt
+                .deps
+                .schedule_ledger
+                .has_consumed_complete_message(&ws, &run_c.schedule_id)?
+        {
             mark_run_state(
                 &rt,
                 &run_c.run_key,
                 &[ScheduleRunState::SessionPrepared],
                 ScheduleRunState::Skipped,
                 &mut payload_p2,
-                Some("SESSION_ARCHIVED"),
+                Some("MESSAGE_ALREADY_SENT"),
                 now_ms,
             )?;
             return Ok(TsPhase2Result {
@@ -1552,12 +1423,75 @@ pub(crate) async fn process_ts_active_run(
                 wake,
             });
         }
+        match validate_destination_target(
+            &rt,
+            dp_c.as_ref(),
+            &ws,
+            &recheck_2.record.destination,
+            &target_session_id,
+            &turn_id,
+            &local_uid,
+            &rt.deps.machine_id.0,
+            &recheck_2.record.adapter_id,
+            run_message_p2.is_some() || recheck_2.message_payload.is_some(),
+        )? {
+            DestinationTargetCheck::Ready { .. } => {}
+            DestinationTargetCheck::Busy => {
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_c.run_key,
+                    &[ScheduleRunState::SessionPrepared],
+                    &mut payload_p2,
+                    "SESSION_BUSY",
+                    Some(prior_attempts),
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+            DestinationTargetCheck::Unavailable(code) => {
+                defer_ts_configuration_error(
+                    &rt,
+                    &run_c.run_key,
+                    &[ScheduleRunState::SessionPrepared],
+                    &mut payload_p2,
+                    code,
+                    Some(prior_attempts),
+                    now_ms,
+                    &mut |w| wake = w,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+            DestinationTargetCheck::Skip(code) => {
+                mark_run_state(
+                    &rt,
+                    &run_c.run_key,
+                    &[ScheduleRunState::SessionPrepared],
+                    ScheduleRunState::Skipped,
+                    &mut payload_p2,
+                    Some(code),
+                    now_ms,
+                )?;
+                return Ok(TsPhase2Result {
+                    prepared: None,
+                    wake,
+                });
+            }
+        }
         Ok(TsPhase2Result {
             prepared: Some(TsPhase2Prepared {
                 target_session_id,
                 turn_id,
                 recheck_author: recheck_2.record.author_user_id.clone(),
+                recheck_definition: recheck_2.raw_definition.clone(),
                 prior_attempts,
+                is_roost,
                 payload: payload_p2,
             }),
             wake,
@@ -1571,7 +1505,9 @@ pub(crate) async fn process_ts_active_run(
         target_session_id,
         turn_id,
         recheck_author,
+        recheck_definition,
         prior_attempts,
+        is_roost,
         payload: payload_after_p2,
     }) = phase2.prepared
     else {
@@ -1610,6 +1546,39 @@ pub(crate) async fn process_ts_active_run(
         return Ok(());
     }
 
+    if is_github_schedule_project(&recheck_definition)
+        && let Err(code) = authorize_and_resolve_github_project(
+            runtime,
+            workspace_id,
+            &recheck_author,
+            is_connected,
+            &recheck_definition,
+        )
+        .await
+    {
+        let rt = runtime.clone();
+        let run_key = run.run_key.clone();
+        let mut payload_defer = payload.clone();
+        let wake = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
+            let mut wake = None;
+            defer_ts_configuration_error(
+                &rt,
+                &run_key,
+                &[ScheduleRunState::SessionPrepared],
+                &mut payload_defer,
+                code,
+                Some(prior_attempts),
+                now_ms,
+                &mut |w| wake = w,
+            )?;
+            Ok(wake)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        record_wake(wake);
+        return Ok(());
+    }
+
     let rt = runtime.clone();
     let ws = workspace_id.clone();
     let dp_disp = Arc::clone(&dp);
@@ -1618,17 +1587,19 @@ pub(crate) async fn process_ts_active_run(
     let run_c = run.clone();
     let mut payload_p3 = payload.clone();
     let dispatched = tokio::task::spawn_blocking(move || -> PortResult<bool> {
-        let recheck_3 = rt
-            .deps
-            .schedule_repo
-            .get_ts_executable_schedule(&ws, &run_c.schedule_id)?;
-        match evaluate_ts_run_live_gate(
+        let recheck_3 = rt.deps.schedule_repo.get_ts_executable_schedule_for_run(
+            &ws,
+            &run_c.schedule_id,
+            is_manual,
+        )?;
+        match evaluate_ts_run_live_gate_for_run(
             &rt,
             &ws,
             &run_c.schedule_id,
             recheck_3.as_ref(),
             &expected_act,
             &expected_fp,
+            is_manual,
         ) {
             TsLiveGateVerdict::Authorized { .. } => {}
             TsLiveGateVerdict::PreserveLedger => return Ok(false),
@@ -1649,7 +1620,8 @@ pub(crate) async fn process_ts_active_run(
             }
         }
 
-        if !has_loro_session_dispatch_evidence(dp_disp.as_ref(), &ws, &sid_disp, &tid_disp)? {
+        if !has_session_dispatch_evidence_for_backend(dp_disp.as_ref(), &ws, &sid_disp, &tid_disp)?
+        {
             let mut fields = BTreeMap::new();
             fields.insert("latestUserMsgId".to_string(), json!(tid_disp.0));
             dp_disp.update_loro_session_meta_fields(&ws, &sid_disp.0, &fields)?;
@@ -1673,13 +1645,19 @@ pub(crate) async fn process_ts_active_run(
         return Ok(());
     }
 
-    let doc_room = DataPlaneRoom::Doc {
-        doc_id: format!("session-{}", target_session_id.0),
+    let history_room = if is_roost {
+        DataPlaneRoom::RoostStream {
+            session_id: target_session_id.0.clone(),
+        }
+    } else {
+        DataPlaneRoom::Doc {
+            doc_id: format!("session-{}", target_session_id.0),
+        }
     };
-    runtime.notify_data_plane_room_changed(workspace_id, &doc_room);
+    runtime.notify_data_plane_room_changed(workspace_id, &history_room);
     runtime.notify_data_plane_room_changed(workspace_id, &DataPlaneRoom::Meta);
     if let Some(sink) = runtime.push_sink_slot.read().clone() {
-        sink.notify_room_updated(&workspace_id.0, doc_room);
+        sink.notify_room_updated(&workspace_id.0, history_room);
         sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
     }
 

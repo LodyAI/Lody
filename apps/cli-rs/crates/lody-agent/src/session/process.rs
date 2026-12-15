@@ -135,6 +135,9 @@ impl ProcessSupervisor {
     ) -> Result<(Arc<Self>, ChildStdout), AcpFailure> {
         let _span = acp_span("spawn_process", adapter_id).entered();
         let mut cmd = Command::new(command);
+        if env.keys().any(|k| k.eq_ignore_ascii_case("PATH")) {
+            cmd.env_clear();
+        }
         cmd.args(args)
             .envs(env)
             .stdin(Stdio::piped())
@@ -951,5 +954,33 @@ process.exit(0);
             summary.contains("leader stderr line"),
             "expected stderr line before timeout, got: {summary:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_clears_inherited_parent_env_when_path_is_supplied() {
+        let mut env = BTreeMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        env.insert("LODY_EXPLICIT_VAR".to_string(), "isolated-ok".to_string());
+
+        let (sup, stdout) = ProcessSupervisor::spawn(
+            Path::new("/bin/sh"),
+            &[
+                "-c".to_string(),
+                r#"printf '{"hasHome":%s,"explicit":"%s"}\n' "${HOME:+true}" "${LODY_EXPLICIT_VAR:-missing}""#
+                    .to_string(),
+            ],
+            None,
+            &env,
+            "test-env-clear",
+        )
+        .expect("spawn sh with explicit PATH");
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read child env report");
+        sup.graceful_shutdown(None);
+
+        assert_eq!(line.trim(), r#"{"hasHome":,"explicit":"isolated-ok"}"#);
     }
 }
