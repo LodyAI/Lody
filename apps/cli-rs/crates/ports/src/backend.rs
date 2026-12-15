@@ -320,4 +320,9 @@ pub trait BackendPort: Send + Sync {
     fn e2ee_control(&self) -> Option<&dyn E2eeControlPort> {
         None
     }
+    fn cloud_attachment_upload(
+        &self,
+    ) -> Option<&dyn crate::attachments::CloudAttachmentUploadPort> {
+        None
+    }
 }

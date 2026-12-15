@@ -82,8 +82,8 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) deps: Arc<DaemonDependencies>,
     pub(crate) data_plane: Arc<dyn DataPlaneSyncPort>,
     attachments: Arc<dyn SessionAttachmentPort>,
-    push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
-    roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
+    pub(crate) push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    pub(crate) roost_mutated: Arc<RwLock<Option<RoostMutatedCallback>>>,
     settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -1921,12 +1921,22 @@ impl LoroSessionRunner {
                                     .map(|r| r.replay_prompt_text.as_str())
                             });
                         let goal_control = self.take_goal_prompt_control(&turn.turn_id);
+                        let effective_turn = crate::attachments::materialize_turn_async(
+                            self.deps.clone(),
+                            self.attachments.clone(),
+                            workspace_id,
+                            session_id,
+                            cwd,
+                            turn,
+                            workspace_encrypted,
+                        )
+                        .await;
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
                             sink,
                             meta,
-                            turn,
+                            &effective_turn,
                             slot,
                             generation,
                             workspace_encrypted,

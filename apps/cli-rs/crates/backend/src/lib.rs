@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cloud_attachments;
 pub mod cloud_bridge;
 pub mod cloud_config;
 pub mod cloud_link;
@@ -16,6 +17,10 @@ pub mod loro_streams;
 pub mod roost_transport;
 pub mod sync_fsm;
 
+pub use cloud_attachments::{
+    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_allowed_image_mime,
+    resolve_file_mime_type,
+};
 pub use cloud_bridge::CloudSyncBridge;
 pub use cloud_config::CloudEnvConfig;
 pub use cloud_link::{

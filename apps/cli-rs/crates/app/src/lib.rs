@@ -21,36 +21,37 @@ pub use lody_ports::{
     AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
     BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CODE_COLLAB_MAX_CHECK_PATHS,
-    CapabilitySet, CheckoutBranchOutcome, ClockPort, CodeCollabCallContext, CodeCollabCheckPathsOk,
-    CodeCollabCheckPathsRequest, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload,
-    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk,
-    CodeCollabInitDirectoryRequest, CodeCollabListDirEntry, CodeCollabListDirOk,
-    CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk,
-    CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
-    CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
-    CodeCollabSaveTextRequest, CodeCollabSaveTextResponse, CodeCollabSearchFilesOk,
-    CodeCollabTextFormat, CustomCommandSpec, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, DataPlaneSyncResult, DelegatedResultRecord, DiffCaptureScope, DiffFileEntry,
-    DirectoryChildEntry, DirectoryListPage, EntitlementStatus, EpochMs, ErrorCode,
-    ErrorDisposition, FileSearchResult, HistoryBlock, HistoryTurnRecord, IdGeneratorPort,
-    InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS, LocalImageSource, LocalMachineRegistration,
-    LocalProjectGitSummary, LocalProjectId, LocalProjectRecord, LocalProjectRemovalPreflight,
-    LocalProjectWorktreeCleanupItem, LoroMetaSessionInfo, LoroPendingUserTurn,
-    LoroSessionControlSnapshot, LoroSessionDocMutation, MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo,
-    MachineFlockSessionCommand, MachineId, MachineIdentityRestoreOutcome,
-    MachineLifecycleCapability, MachineMonitorObserverState, MachineMonitorResourceUsage,
-    MachineMonitorSampler, MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot,
-    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, MonitorLeaseEffect,
-    MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs, PendingInboxInputSummary,
-    PermissionDecision, PlatformCapability, PortError, PortErrorKind, PortResult,
-    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    CapabilitySet, CheckoutBranchOutcome, ClockPort, CloudAttachmentUploadPort,
+    CodeCollabCallContext, CodeCollabCheckPathsOk, CodeCollabCheckPathsRequest,
+    CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
+    CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk, CodeCollabInitDirectoryRequest,
+    CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenDiffManifestRequest,
+    CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk, CodeCollabReadBlobOk,
+    CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest, CodeCollabRefreshTextResponse,
+    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSaveTextRequest,
+    CodeCollabSaveTextResponse, CodeCollabSearchFilesOk, CodeCollabTextFormat, CustomCommandSpec,
+    DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
+    DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
+    EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
+    HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
+    LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
+    LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
+    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
+    MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
+    MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
+    MachineResourceInfo, MachineStatusSnapshot, McpEnvVar, McpHttpHeader, McpServerMount,
+    McpServerTransport, MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase, MonotonicMs,
+    PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
+    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
     ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
     RemoteMachinePresence, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,
     ResolveLocalAttachmentRequest, ResolveLocalImageRequest, ResolvedLocalAttachment,
     RoomChangedNotifier, RoomObserverGeneration, RoostRawEntryRecord, SESSION_FILE_MAX_COUNT,
-    SESSION_FILE_MAX_SIZE_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES,
+    SESSION_FILE_MAX_SIZE_BYTES, SESSION_FILE_PART_SIZE_BYTES, SESSION_FILE_PREVIEW_SNIFF_BYTES,
+    SESSION_IMAGE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES,
     ScannedFileEntry, ScannedFileIndex, ScheduleEditPatch, ScheduleListResult,
     ScheduleProposalOutcome, ScheduleRecord, SendLocalFilesRequest, SentLocalFileRecord,
     SequentialIdGenerator, SessionAttachmentPort, SessionForkErrorCode, SessionForkPort,
@@ -60,12 +61,13 @@ pub use lody_ports::{
     SessionHistorySubscriptionSink, SessionHistoryWriteResult, SessionId, SessionLiveActivity,
     SessionLiveStatus, SessionMetaSnapshot, SessionTitleGoalPort, SteerVerdict, StorageLeaseMode,
     TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
-    TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome, UserId,
-    VerifiedPrincipal, VirtualClock, WorkspaceBundleExportSummary, WorkspaceBundleGap,
-    WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome, WorkspaceBundlePlan,
-    WorkspaceBundlePlanRoom, WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId,
-    WorkspaceSecurityMode, encode_uri_component, get_machine_monitor_observer_key,
-    get_machine_monitor_snapshot_key, platform_machine_monitor_sample_ms,
+    TerminalOutboundEvent, TerminalSnapshot, TurnDiffSummary, TurnId, TurnTerminalOutcome,
+    UploadedSessionFile, UploadedSessionImage, UserId, VerifiedPrincipal, VirtualClock,
+    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
+    WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
+    WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
+    encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
+    platform_machine_monitor_sample_ms,
 };
 pub use machine_agent_config::{
     ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
@@ -1225,6 +1227,24 @@ pub trait LocalE2eeControlPort: Send + Sync {
         ))
     }
 
+    /// Returns the plaintext cloud attachment upload/download port if configured and authenticated.
+    fn cloud_attachment_upload(&self) -> Option<&dyn CloudAttachmentUploadPort> {
+        None
+    }
+
+    /// Persists uploaded image or file items into session history when the session exists in
+    /// workspace metadata, returning `Ok(Some((history_entry_id, attached_to)))`, or `Ok(None)`
+    /// when the session has no metadata doc yet.
+    fn record_uploaded_session_attachments(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _kind: &str,
+        _items: &[Value],
+    ) -> PortResult<Option<(String, String)>> {
+        Ok(None)
+    }
+
     /// Downloads, AEAD-verifies, and decrypts an encrypted attachment manifest to `dest_path`.
     fn download_encrypted_file(
         &self,
@@ -1469,6 +1489,24 @@ pub trait ApplicationService: Send + Sync {
             ErrorCode::CapabilityUnavailable,
             "e2ee_attachment_unavailable",
         ))
+    }
+
+    /// Returns the plaintext cloud attachment upload/download port if configured and authenticated.
+    fn cloud_attachment_upload(&self) -> Option<&dyn CloudAttachmentUploadPort> {
+        None
+    }
+
+    /// Persists uploaded image or file items into session history when the session exists in
+    /// workspace metadata, returning `Ok(Some((history_entry_id, attached_to)))`, or `Ok(None)`
+    /// when the session has no metadata doc yet.
+    fn record_uploaded_session_attachments(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _kind: &str,
+        _items: &[Value],
+    ) -> PortResult<Option<(String, String)>> {
+        Ok(None)
     }
 
     /// Downloads, AEAD-verifies, and decrypts an encrypted attachment manifest to `dest_path`.

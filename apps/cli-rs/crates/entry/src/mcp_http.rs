@@ -22,6 +22,9 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[path = "mcp_upload.rs"]
+mod mcp_upload;
+
 pub const MCP_HTTP_SESSION_ID_HEADER: &str = "x-lody-mcp-session-id";
 pub const MCP_HTTP_WORKSPACE_ID_HEADER: &str = "x-lody-mcp-workspace-id";
 pub const MCP_HTTP_MACHINE_ID_HEADER: &str = "x-lody-mcp-machine-id";
@@ -736,7 +739,8 @@ fn builtin_mcp_tool_definitions() -> Value {
                 "required": ["host", "port"],
                 "additionalProperties": false
             }
-        }
+        },
+        mcp_upload::upload_tool_definition()
     ])
 }
 
@@ -1202,6 +1206,7 @@ async fn execute_tool_call(
                 Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
             }
         }
+        mcp_upload::UPLOAD_TOOL_NAME => mcp_upload::handle_mcp_lody_upload(st, ctx, args).await,
         unknown => mcp_tool_result(
             &json!({ "error": format!("unknown Lody MCP tool '{unknown}'") }),
             true,
