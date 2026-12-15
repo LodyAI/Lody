@@ -228,6 +228,7 @@ import {
   readMessageAuthor,
   buildCreateDraftPrBasePrompt,
   buildCreatePrBasePrompt,
+  isAcpPlanModeConfigOption,
   resolveSessionPullRequestLinkList,
 } from '@lody/shared';
 import { encryptedRemoteEditAndResendAvailable } from '../../lib/encrypted-machine-controls';
@@ -455,6 +456,7 @@ import {
 import { Menu } from '@/ui/menu';
 import {
   isThoughtLevelSelector,
+  type AcpBooleanConfigOptionSelector,
   type AcpConfigOptionValue,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
@@ -3944,10 +3946,30 @@ export const SessionChatInterface = memo(
     const thinkEffortCurrent = thinkEffortSelector
       ? configOptionValues[thinkEffortSelector.configId]
       : undefined;
+    const planModeSelector = useMemo(
+      () =>
+        configOptionSelectors.find(
+          (selector): selector is AcpBooleanConfigOptionSelector =>
+            selector.type === 'boolean' &&
+            isAcpPlanModeConfigOption({ id: selector.configId, category: selector.category })
+        ),
+      [configOptionSelectors]
+    );
     useComposerCycleCommands({
       // Session detail keeps its toolbar and inactive tabs mounted. Only the active
       // conversation may own these duplicate command ids.
       enabled: !hideMessageArea && syncEnabled,
+      plan: hideMessageArea
+        ? null
+        : planModeSelector
+          ? {
+              current:
+                typeof configOptionValues[planModeSelector.configId] === 'boolean'
+                  ? (configOptionValues[planModeSelector.configId] as boolean)
+                  : planModeSelector.currentValue,
+              onSelect: (value) => handleConfigOptionChange(planModeSelector.configId, value),
+            }
+          : null,
       mode: hideMessageArea
         ? null
         : {

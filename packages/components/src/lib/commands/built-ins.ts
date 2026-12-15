@@ -190,6 +190,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Session',
   },
   {
+    id: 'session.togglePlan',
+    titleKey: 'commands.session.togglePlan',
+    title: 'Toggle Plan Mode',
+    category: 'Session',
+  },
+  {
     id: 'mention.toggleSessionProjectScope',
     titleKey: 'commands.mention.toggleSessionProjectScope',
     title: 'Toggle Session Mention Project Scope',

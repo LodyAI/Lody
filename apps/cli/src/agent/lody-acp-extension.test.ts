@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 import type { RequestPermissionRequest, SessionConfigOption } from '@agentclientprotocol/sdk';
-import { parseLodyExtensionMessage } from './drivers/extensions/lody-extensions';
+import {
+  parseLodyExtensionCapabilities,
+  parseLodyExtensionMessage,
+} from './drivers/extensions/lody-extensions';
 import { getBuiltinToolPermissionOutcome } from './drivers/v1/quirks/v1-provider-quirks';
 
 describe('Core usage accounting boundary', () => {
@@ -29,6 +32,25 @@ describe('Core usage accounting boundary', () => {
     // The Codex adapter's duplicate `codex.usageTurnId` spelling is not an accounting scope.
     expect(parse({ codex: { usageTurnId: 'turn-b' } })).toEqual({ type: 'usage', update });
     expect(parse({ lody: { usageScopeId: '' } })).toEqual({ type: 'usage', update });
+  });
+});
+
+describe('parseLodyExtensionCapabilities sessionTitle versioning', () => {
+  it('accepts version 1 for turn-end title ownership', () => {
+    const parsed = parseLodyExtensionCapabilities({ lody: { sessionTitle: { version: 1 } } });
+    expect((parsed.sessionTitle as { version?: number } | undefined)?.version).toBe(1);
+  });
+
+  it('preserves version 2, which adds in-place title regeneration', () => {
+    // The acp-extension-core type pins the literal 1, but Sorbet advertises 2;
+    // dropping it would silently lose every pushed title update.
+    const parsed = parseLodyExtensionCapabilities({ lody: { sessionTitle: { version: 2 } } });
+    expect((parsed.sessionTitle as { version?: number } | undefined)?.version).toBe(2);
+  });
+
+  it('rejects non-numeric versions instead of half-parsing them', () => {
+    const parsed = parseLodyExtensionCapabilities({ lody: { sessionTitle: { version: '2' } } });
+    expect(parsed.sessionTitle).toBeUndefined();
   });
 });
 

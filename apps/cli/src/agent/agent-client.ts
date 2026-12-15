@@ -106,6 +106,7 @@ import {
   parseLodyExtensionCapabilities,
   parseLodyExtensionMessage,
   resolveAuthoritativeSessionTitle,
+  SESSION_TITLE_REGENERATE_METHOD,
 } from './drivers/extensions/lody-extensions';
 import {
   negotiateWireDriverOnStream,
@@ -1936,9 +1937,48 @@ export class AgentClient {
     }
   }
 
+  /**
+   * sessionTitle capability version, duck-typed: acp-extension-core pins the
+   * literal version 1, while version 2 (Sorbet) adds the on-demand
+   * `_lody/session/regenerate_title` extension. Anything >= 1 owns turn-end
+   * title generation.
+   */
+  private sessionTitleCapabilityVersion(): number {
+    const version = (this.lodyCapabilities.sessionTitle as { version?: unknown } | undefined)
+      ?.version;
+    return typeof version === 'number' && Number.isFinite(version) ? version : 0;
+  }
+
   /** The live process, rather than its provider identity, advertised title ownership. */
   supportsSessionTitleGeneration(): boolean {
-    return this.lodyCapabilities.sessionTitle?.version === 1;
+    return this.sessionTitleCapabilityVersion() >= 1;
+  }
+
+  /** Version 2 capability: the agent accepts on-demand title regeneration. */
+  supportsSessionTitleRegeneration(): boolean {
+    return this.sessionTitleCapabilityVersion() >= 2;
+  }
+
+  /**
+   * Ask the live agent to regenerate this session's title in place. The agent
+   * answers whether it did (`regenerated` false covers sessions without a
+   * usable first user message or an explicit host-set title) and pushes the
+   * new title through the usual tagged session_info_update. Throws when the
+   * connection is unavailable or the agent rejects the extension.
+   */
+  async regenerateSessionTitle(sessionId: ACPSessionId): Promise<boolean> {
+    if (this.transport.kind === 'disconnected') {
+      throw new Error('ACP connection is not available');
+    }
+    const response = await this.transport.connection.request<
+      unknown,
+      { sessionId: string }
+    >(SESSION_TITLE_REGENERATE_METHOD, { sessionId });
+    return (
+      Boolean(response) &&
+      typeof response === 'object' &&
+      (response as { regenerated?: unknown }).regenerated === true
+    );
   }
 
   private handleAgentSessionTitleUpdate(notification: AcpSessionNotification): void {

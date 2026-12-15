@@ -3814,6 +3814,29 @@ export class MessageHandler {
       );
     }
 
+    // A live agent owning sessionTitle v2 regenerates in place and pushes the
+    // tagged session_info_update itself; only fall through to the isolated
+    // one-shot agent when that path cannot produce a title.
+    if (await this.regenerateSessionTitleInPlace({ sessionId: args.sessionId })) {
+      // The pushed session_info_update stores the title through the ordinary
+      // generated-source write; read it back rather than inventing one.
+      const liveTitle = await this.workspaceDocument
+        .getOrCreateSessionDoc(args.sessionId)
+        .then((doc) => doc.getMetaState())
+        .then((liveMeta) => liveMeta?.title?.trim() || null)
+        .catch(() => null);
+      if (liveTitle) {
+        return {
+          type: 'session/generate-title_response',
+          sessionId: args.sessionId,
+          success: true,
+          title: liveTitle,
+        };
+      }
+      this.logger.debug(
+        `[${args.sessionId}] In-place title regeneration produced no stored title; falling back to isolated generation`
+      );
+    }
     const resolvedProvider = await this.resolveIsolatedTitleProvider(meta);
     if (!resolvedProvider.ok) {
       return sessionGenerateTitleFailure(
@@ -3852,6 +3875,36 @@ export class MessageHandler {
       success: true,
       title: result.title,
     };
+  }
+
+  /**
+   * Prefer the live session's own title regeneration (sessionTitle v2: the
+   * agent reruns generation in place and pushes the tagged session_info_update,
+   * never overwriting an explicit title). Falls back to the isolated one-shot
+   * agent whenever the capability, the live attachment, or the RPC itself is
+   * unavailable — the extension is duck-typed because agents predate version 2.
+   */
+  private async regenerateSessionTitleInPlace(args: { sessionId: SessionId }): Promise<boolean> {
+    const liveSession = this.sessionManager.getSession(args.sessionId);
+    const client = liveSession?.agentClient;
+    const acpSessionId = liveSession?.acpSessionId;
+    if (!client || !acpSessionId || !client.supportsSessionTitleRegeneration()) {
+      return false;
+    }
+    try {
+      const regenerated = await client.regenerateSessionTitle(acpSessionId);
+      if (!regenerated) {
+        this.logger.debug(
+          `[${args.sessionId}] Agent declined in-place title regeneration; falling back to isolated generation`
+        );
+      }
+      return regenerated;
+    } catch (error) {
+      this.logger.debug(
+        `[${args.sessionId}] In-place title regeneration failed, falling back to isolated generation: ${formatErrorMessage(error)}`
+      );
+      return false;
+    }
   }
 
   private async editAndResendSessionWithAccessCheck(

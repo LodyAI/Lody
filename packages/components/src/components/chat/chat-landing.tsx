@@ -26,7 +26,7 @@ import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
 import { useScanToJoinEntry } from '../e2ee-scan-to-join-entry';
 import { useElectronCliDaemon } from '@/hooks/use-electron-cli-daemon';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
-import { bindAgentRoleTarget, snapshotAgentRole } from '@lody/shared';
+import { bindAgentRoleTarget, isAcpPlanModeConfigOption, snapshotAgentRole } from '@lody/shared';
 import { buildDraftUserHistoryEntry, ownDisplayName } from '@/lib/session-attachment-draft';
 import { formatAttachmentWorkspaceAccessError } from '@/lib/attachment-workspace-access';
 import { sessionHasUnreadMessages } from '@/lib/session-read-receipt';
@@ -675,6 +675,7 @@ import { useOnlineMachines } from '@/hooks/use-online-machines';
 import { getLocalProjectVisibilityKey as buildLocalProjectKey } from '@/lib/visible-local-project-index';
 import {
   isThoughtLevelSelector,
+  type AcpBooleanConfigOptionSelector,
   type AcpSelectConfigOptionSelector,
 } from '@/components/shared/acp-selector-options';
 import { useComposerCycleCommands } from '@/hooks/use-composer-cycle-commands';
@@ -2500,6 +2501,15 @@ function WorkspaceChatLanding({
   const cycleThinkEffortCurrent = cycleThinkEffortSelector
     ? configOptionValues[cycleThinkEffortSelector.configId]
     : undefined;
+  const planModeSelector = useMemo(
+    () =>
+      configOptionSelectors.find(
+        (selector): selector is AcpBooleanConfigOptionSelector =>
+          selector.type === 'boolean' &&
+          isAcpPlanModeConfigOption({ id: selector.configId, category: selector.category })
+      ),
+    [configOptionSelectors]
+  );
   const cycleProviderSelections = useMemo(
     () =>
       getChatLandingAgentSelectionsForMachine(executorConfigs, selectedAgent?.machineId ?? null),
@@ -2524,6 +2534,15 @@ function WorkspaceChatLanding({
               ? cycleThinkEffortCurrent
               : cycleThinkEffortSelector.currentValue,
           onSelect: (value) => handleConfigOptionChange(cycleThinkEffortSelector.configId, value),
+        }
+      : null,
+    plan: planModeSelector
+      ? {
+          current:
+            typeof configOptionValues[planModeSelector.configId] === 'boolean'
+              ? (configOptionValues[planModeSelector.configId] as boolean)
+              : planModeSelector.currentValue,
+          onSelect: (value) => handleConfigOptionChange(planModeSelector.configId, value),
         }
       : null,
     provider: selectedAgent
