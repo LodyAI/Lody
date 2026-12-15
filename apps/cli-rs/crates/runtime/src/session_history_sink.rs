@@ -2108,22 +2108,26 @@ pub(crate) async fn apply_turn_config_options(
     let mode_opt = turn.mode_id.clone();
     let extra_opts = turn.config_option_values.clone();
     tokio::task::spawn_blocking(move || {
+        let mut applied_model = false;
         if let Some(model_id) = model_opt
             && !model_id.trim().is_empty()
         {
+            applied_model = true;
             port_for_cfg
                 .set_config_option("model", &json!(model_id))
                 .log_debug_if_err("loro_runner.set_model_option");
         }
+        let mut applied_mode = false;
         if let Some(mode_id) = mode_opt
             && !mode_id.trim().is_empty()
         {
+            applied_mode = true;
             port_for_cfg
                 .set_config_option("mode", &json!(mode_id))
                 .log_debug_if_err("loro_runner.set_mode_option");
         }
         for (k, v) in extra_opts {
-            if k == "model" || k == "mode" {
+            if (k == "model" && applied_model) || (k == "mode" && applied_mode) {
                 continue;
             }
             port_for_cfg

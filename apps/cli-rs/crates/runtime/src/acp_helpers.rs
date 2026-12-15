@@ -333,9 +333,33 @@ pub(crate) fn build_acp_capability_cache_entry(
     Value::Object(entry)
 }
 
+pub(crate) fn has_empty_model_select_option_json(config_options: Option<&Value>) -> bool {
+    config_options
+        .and_then(Value::as_array)
+        .is_some_and(|opts| {
+            opts.iter().any(|opt| {
+                opt.get("category").and_then(Value::as_str) == Some("model")
+                    && opt.get("type").and_then(Value::as_str) == Some("select")
+                    && opt
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .is_none_or(Vec::is_empty)
+            })
+        })
+}
+
+#[cfg(test)]
 pub(crate) fn acp_capability_cache_entry_needs_refresh(
     existing: Option<&Value>,
     cfg: &AgentConfigRecord,
+) -> bool {
+    acp_capability_cache_entry_needs_refresh_for_source(existing, cfg, None)
+}
+
+pub(crate) fn acp_capability_cache_entry_needs_refresh_for_source(
+    existing: Option<&Value>,
+    cfg: &AgentConfigRecord,
+    expected_source_version: Option<&str>,
 ) -> bool {
     let Some(obj) = existing.and_then(Value::as_object) else {
         return true;
@@ -349,6 +373,16 @@ pub(crate) fn acp_capability_cache_entry_needs_refresh(
         return true;
     }
     if !obj.get("acknowledgedSteer").is_some_and(Value::is_boolean) {
+        return true;
+    }
+    if has_empty_model_select_option_json(obj.get("configOptions")) {
+        return true;
+    }
+    if let Some(expected) = expected_source_version
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && obj.get("sourceVersion").and_then(Value::as_str) != Some(expected)
+    {
         return true;
     }
     let stored_cli = obj.get("cliType").and_then(Value::as_str).unwrap_or("");
@@ -397,7 +431,11 @@ pub(crate) fn write_live_acp_capabilities_if_missing(
         .flock_get_value(workspace_id, &mf_room, &["acpCapability", &cfg.id])
         .ok()
         .flatten();
-    if !acp_capability_cache_entry_needs_refresh(existing.as_ref(), cfg) {
+    if !acp_capability_cache_entry_needs_refresh_for_source(
+        existing.as_ref(),
+        cfg,
+        Some(observed.source_version.as_str()),
+    ) {
         return false;
     }
 
@@ -492,11 +530,39 @@ pub(crate) fn run_authenticate_acp(
             read_model_options: false,
         };
         let noop = |_prog: lody_ports::AcpBinaryProgress| {};
-        let refreshed = runtime
-            .run_acp_capability_refresh(&refresh_req, &noop)
-            .map(|r| r.success)
-            .unwrap_or(false);
-        outcome.capabilities_refreshed = Some(refreshed);
+        match runtime.run_acp_capability_refresh(&refresh_req, &noop) {
+            Ok(probe) => {
+                let empty_models = probe.config_options.iter().any(|o| {
+                    o.category.as_deref() == Some("model")
+                        && o.option_type == "select"
+                        && o.options.is_empty()
+                });
+                let refreshed = probe.success && !probe.auth_required && !empty_models;
+                outcome.auth_required = Some(probe.auth_required);
+                if !probe.auth_methods.is_empty() {
+                    outcome.auth_methods = Some(probe.auth_methods);
+                }
+                outcome.capabilities_refreshed = Some(refreshed);
+                if !refreshed {
+                    outcome.error = Some(if probe.auth_required {
+                        "Sign-in completed but the provider still requires authentication."
+                            .to_string()
+                    } else if empty_models {
+                        "Authentication succeeded, but the provider reported no usable models"
+                            .to_string()
+                    } else {
+                        probe.error.unwrap_or_else(|| {
+                            "Authentication succeeded, but capability refresh failed".to_string()
+                        })
+                    });
+                }
+            }
+            Err(err) => {
+                outcome.auth_required = None;
+                outcome.capabilities_refreshed = Some(false);
+                outcome.error = Some(err.message().to_string());
+            }
+        }
     }
     Ok(outcome)
 }
@@ -673,5 +739,43 @@ mod tests {
             })),
             &cfg
         ));
+        assert!(
+            super::acp_capability_cache_entry_needs_refresh_for_source(
+                Some(&json!({
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "cacheVersion": 14,
+                    "acknowledgedSteer": false,
+                    "sourceVersion": "v1",
+                    "configOptions": [{
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": null,
+                        "options": []
+                    }],
+                    "fetchedAt": 1_000
+                })),
+                &cfg,
+                Some("v1")
+            ),
+            "empty model select option must stay stale so post-login models replace it"
+        );
+        assert!(
+            super::acp_capability_cache_entry_needs_refresh_for_source(
+                Some(&json!({
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "cacheVersion": 14,
+                    "acknowledgedSteer": false,
+                    "sourceVersion": "endpoint-a",
+                    "fetchedAt": 1_000
+                })),
+                &cfg,
+                Some("endpoint-b")
+            ),
+            "sourceVersion mismatch after config switch must trigger refresh"
+        );
     }
 }
