@@ -7,7 +7,11 @@ import {
   type ChangelogEntry,
   type ChangelogLocale,
 } from '@site/lib/changelog';
-import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+import {
+  localizeSitePath,
+  type ChangelogPostRouteData,
+  type SiteLocale,
+} from '@site/src/site-pages/shared';
 
 type ChangelogCopy = {
   eyebrow: string;
@@ -251,20 +255,16 @@ export function ChangelogDetailPage({
   entry,
   newer,
   older,
+  localeFallbacks,
   locale,
-}: {
-  entry: ChangelogEntry;
-  newer?: ChangelogEntry;
-  older?: ChangelogEntry;
-  locale: ChangelogLocale;
-}) {
+}: ChangelogPostRouteData & { locale: ChangelogLocale }) {
   const t = copy[locale];
   const dateLabel = formatChangelogDate(entry.date, locale) ?? entry.title;
   const changelogHref = localizeSitePath('/changelog', locale);
 
   return (
     <main className="lody-changelog-shell cl-shell marketing-shell">
-      <SiteNav locale={locale} />
+      <SiteNav locale={locale} localeFallbacks={localeFallbacks} />
       <article className="cl-detail">
         <SiteAnchor className="cl-back" href={changelogHref}>
           <ArrowLeftIcon />

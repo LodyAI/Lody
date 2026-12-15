@@ -121,6 +121,7 @@ export type ChangelogPostRouteData = {
   entry: ChangelogEntry;
   newer?: ChangelogEntry;
   older?: ChangelogEntry;
+  localeFallbacks: Partial<Record<SiteLocale, string>>;
 };
 
 export function localeCode(locale: SiteLocale): SiteBcp47Locale {

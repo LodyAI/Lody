@@ -192,7 +192,7 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
     const keywords = landingSeoKeywords(locale);
     const title = landingPageTitle(locale);
     const description = landingMetaDescription(locale);
-    const jsonLd = landingJsonLd(locale);
+    const [jsonLd, website] = landingJsonLd(locale)['@graph'];
 
     assert.ok(title.startsWith('Lody'), `Landing title must lead with brand for ${locale}`);
     assert.equal(brandTitle(title), title, `Landing title must not double-brand for ${locale}`);
@@ -204,9 +204,19 @@ await test('landing SEO maps localized primary keywords, titles, descriptions, a
       keywords.secondary.length >= 5,
       `Landing keyword map for ${locale} should include native secondary keywords`
     );
+    // The domain gets a single site name. Product links stay in the reader's language.
+    assert.equal(website?.['@type'], locale === 'en' ? 'WebSite' : undefined);
+    if (website) {
+      assert.equal(website.name, 'Lody');
+      assert.equal(website.url, 'https://lody.ai/');
+      assert.equal(website.about['@id'], jsonLd['@id']);
+    }
+    assert.equal(jsonLd['@type'], 'SoftwareApplication');
     assert.equal(jsonLd.inLanguage, localeCode(locale));
     assert.equal(jsonLd.description, description);
     assert.equal(jsonLd.url, `https://lody.ai${localePrefix(locale)}/`);
+    assert.equal(jsonLd.installUrl, `${jsonLd.url}download/`);
+    assert.equal(jsonLd.offers.url, `${jsonLd.url}price/`);
     assert.equal(Array.isArray(jsonLd.featureList) && jsonLd.featureList.length, 12);
 
     titles.add(title);

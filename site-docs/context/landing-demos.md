@@ -7,6 +7,19 @@ a motion sensor. The remote install command lives at `#connect`.
 Show the featured agents in settings order and the ACP runtime guide together in
 the subscription section below the workspace screenshot.
 
+## Refreshing homepage link previews
+
+After changing the headline, artwork, or screenshots, capture the eight Open Graph
+and X cards from a fresh static build. Use a machine with the CJK fonts installed.
+
+```sh
+pnpm --filter @lody/site-docs build
+BROWSER_CHANNEL=chrome pnpm --filter @lody/site-docs exec node scripts/capture-landing-cards.mjs
+```
+
+Review and commit the 1200 × 630 JPEGs under `public/landing/og-*.jpg`.
+Rebuild before testing the links locally. Visitors do not download these cards.
+
 ## Refreshing the product screenshots
 
 [Site / Workspace](../../packages/components/src/stories/SiteWorkspace.stories.tsx)
@@ -55,12 +68,13 @@ pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs --ios /path/
 ```
 
 | Files in `public/landing/` | Source                               | Reference dimensions          |
-| ------------------------- | ------------------------------------ | ----------------------------- |
-| `workspace-*`             | Desktop conversation                 | 1260 × 844 at 1× and 2×       |
-| `phone-*`                 | Native iOS conversation              | 688 or 804 pixels wide        |
-| `handset-*`               | Native iOS question                  | 402 × 874 at 1×               |
-| `review-*` and `reply-*`  | File list and teammate reply         | 370 × 164 and 352 × 116 at 2× |
-| `today-*`                 | Today / With conversations / Landing | 466 × 250 at 2×               |
+| -------------------------- | ------------------------------------ | ----------------------------- |
+| `workspace-*`              | Desktop conversation                 | 1260 × 844 at 1× and 2×       |
+| `og-*.jpg`                 | Localized homepage link preview      | 1200 × 630                    |
+| `phone-*`                  | Native iOS conversation              | 688 or 804 pixels wide        |
+| `handset-*`                | Native iOS question                  | 402 × 874 at 1×               |
+| `review-*` and `reply-*`   | File list and teammate reply         | 370 × 164 and 352 × 116 at 2× |
+| `today-*`                  | Today / With conversations / Landing | 466 × 250 at 2×               |
 
 Check all languages and crops before publishing. At 620 CSS pixels and
 narrower only the phone appears. The foreground handset starts at 1024px.

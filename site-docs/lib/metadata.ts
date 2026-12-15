@@ -57,6 +57,7 @@ export function pageHead(args: {
   type?: 'website' | 'article';
   publishedTime?: string;
   image?: string;
+  imageAlt?: string;
   alternates?: Alternate[];
   canonical?: boolean;
   robots?: Robots;
@@ -84,6 +85,7 @@ export function pageHead(args: {
       { property: 'og:locale', content: OG_LOCALE_BY_BCP47[args.locale] },
       { property: 'og:type', content: args.type ?? 'website' },
       { property: 'og:image', content: image },
+      ...(args.imageAlt ? [{ property: 'og:image:alt', content: args.imageAlt }] : []),
       ...(args.publishedTime
         ? [{ property: 'article:published_time', content: args.publishedTime }]
         : []),
@@ -91,6 +93,7 @@ export function pageHead(args: {
       { name: 'twitter:title', content: args.title },
       { name: 'twitter:description', content: description },
       { name: 'twitter:image', content: image },
+      ...(args.imageAlt ? [{ name: 'twitter:image:alt', content: args.imageAlt }] : []),
     ],
     links: [
       ...(canonical ? [{ rel: 'canonical', href: canonical }] : []),

@@ -110,7 +110,5 @@ export function ChangelogPostRoutePage({
   data: ChangelogPostRouteData;
   locale: ChangelogLocale;
 }) {
-  return (
-    <ChangelogDetailPage entry={data.entry} newer={data.newer} older={data.older} locale={locale} />
-  );
+  return <ChangelogDetailPage {...data} locale={locale} />;
 }

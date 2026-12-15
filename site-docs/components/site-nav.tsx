@@ -19,6 +19,7 @@ type SiteNavProps = {
   locale: SiteLocale;
   /** Optional backward-compatible override; language switcher links derive from current pathname. */
   languageHref?: string;
+  localeFallbacks?: Partial<Record<SiteLocale, string>>;
 };
 
 type SiteNavCopy = {
@@ -311,7 +312,7 @@ function useRouteLink() {
   );
 }
 
-export function SiteNav({ locale }: SiteNavProps) {
+export function SiteNav({ locale, localeFallbacks }: SiteNavProps) {
   const t = copy[locale];
   const location = useLocation();
   const menuId = useId();
@@ -340,7 +341,7 @@ export function SiteNav({ locale }: SiteNavProps) {
   const languageItems = SITE_LOCALES.map((targetLocale) => ({
     locale: targetLocale,
     label: SITE_LOCALE_META[targetLocale].label,
-    href: switchSiteLocalePath(location.pathname, targetLocale),
+    href: localeFallbacks?.[targetLocale] ?? switchSiteLocalePath(location.pathname, targetLocale),
   }));
 
   // Close the desktop language menu on outside click or Escape.
