@@ -339,8 +339,15 @@ impl DaemonRuntime {
             let allowed = self
                 .can_access_machine(workspace_id, requester_uid, m, local_project_id.as_deref())
                 .map_err(|err| {
-                    if matches!(err.kind(), PortErrorKind::Unavailable | PortErrorKind::Timeout) {
-                        err_struct("MACHINE_ACCESS_UNAVAILABLE", err.message().to_string(), true)
+                    if matches!(
+                        err.kind(),
+                        PortErrorKind::Unavailable | PortErrorKind::Timeout
+                    ) {
+                        err_struct(
+                            "MACHINE_ACCESS_UNAVAILABLE",
+                            err.message().to_string(),
+                            true,
+                        )
                     } else {
                         map_port_err(err)
                     }

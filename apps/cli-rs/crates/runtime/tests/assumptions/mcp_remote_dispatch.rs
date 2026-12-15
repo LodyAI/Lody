@@ -1938,7 +1938,7 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
         assert_eq!(code, "UNSUPPORTED");
     }
 
-    // Unregistered machine -> MACHINE_NOT_FOUND; Roost/steer remote chat -> UNSUPPORTED.
+    // Unregistered machines and remote interrupts are rejected. Roost and steer can dispatch.
     {
         let cp = RemoteTestControlPlane {
             auth_user: Some("user-1".to_string()),
@@ -1994,12 +1994,22 @@ async fn remote_dispatch_enforces_official_permissions_presence_ownership_and_re
             .expect("seed loro meta");
         let mut steer_req = make_chat_req("op-steer-remote", "remote-loro-1", "hi");
         steer_req.delivery_mode = Some("steer".to_string());
-        let (steer_code, _) = extract_err_code(
+        let steered = extract_json_payload(
             runtime
-                .execute(&principal, AppCommand::McpSessionChat { req: steer_req })
+                .execute_async(&principal, AppCommand::McpSessionChat { req: steer_req })
+                .await
+                .expect("remote steer dispatch"),
+        );
+        assert_eq!(steered["delivery"], "dispatched");
+        let mut interrupt = make_chat_req("op-interrupt-remote", "remote-loro-1", "hi");
+        interrupt.delivery_mode = Some("interrupt".to_string());
+        let (code, _) = extract_err_code(
+            runtime
+                .execute_async(&principal, AppCommand::McpSessionChat { req: interrupt })
+                .await
                 .unwrap(),
         );
-        assert_eq!(steer_code, "UNSUPPORTED");
+        assert_eq!(code, "UNSUPPORTED");
     }
 }
 
