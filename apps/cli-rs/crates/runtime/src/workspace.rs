@@ -784,6 +784,7 @@ impl DaemonRuntime {
         expected_turn_id: Option<&str>,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<lody_app::SessionSteerRpcOutcome> {
+        self.tonbo_hold.mark_activity("rpc:session/steer");
         let fut =
             self.handle_steer_session_rpc(caller, workspace_id, session_id, expected_turn_id, turn);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

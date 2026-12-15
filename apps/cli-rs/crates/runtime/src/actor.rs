@@ -16,6 +16,7 @@ use crate::session_history_sink::{
     SessionHistorySink, UnsavedTurnSummary,
 };
 use crate::task_scope::TaskSpawner;
+use crate::tonbo_hold::TonboHoldManager;
 use crate::{DaemonDependencies, McpStdioMountBuilder};
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
@@ -512,6 +513,7 @@ pub struct SessionSpawnOptions {
     pub permission_timeout: Duration,
     pub cancel_drain_timeout: Duration,
     pub supervisor_wake: Option<Arc<tokio::sync::Notify>>,
+    pub tonbo_hold: Option<Arc<TonboHoldManager>>,
 }
 
 struct LiveAgentSlot {
@@ -551,6 +553,8 @@ struct SessionActor {
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<ActorEvent>,
     next_agent_seq: u64,
+    tonbo_hold: Arc<TonboHoldManager>,
+    active_work_hold_id: Option<String>,
 }
 
 pub fn spawn_session_actor(
@@ -605,6 +609,10 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         Arc::clone(&active_turn),
     ));
 
+    let tonbo_hold = opts
+        .tonbo_hold
+        .clone()
+        .unwrap_or_else(|| Arc::new(TonboHoldManager::noop(Arc::clone(&deps.clock))));
     let actor = SessionActor {
         opts,
         deps,
@@ -633,6 +641,8 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         control_rx,
         event_rx,
         next_agent_seq: 0,
+        tonbo_hold,
+        active_work_hold_id: None,
     };
 
     drop(spawner.spawn_cooperative(move |cancel| actor.run(cancel)));
@@ -1488,6 +1498,7 @@ impl SessionActor {
                 false
             }
             ControlCommand::ReplyPermission { decision, reply } => {
+                self.tonbo_hold.mark_activity("permission-resolved");
                 let turn_id = active_turn_id_of_state(&self.state)
                     .unwrap_or("")
                     .to_string();
@@ -1631,7 +1642,33 @@ impl SessionActor {
             "ok",
             duration_ms,
         );
+        self.sync_work_hold();
         actions
+    }
+
+    fn sync_work_hold(&mut self) {
+        let sid = &self.opts.session_id.0;
+        let desired = match &self.state.phase {
+            SessionPhase::Preparing { invocation, .. }
+            | SessionPhase::Settling { invocation, .. } => {
+                Some(format!("turn:{sid}:{}", invocation.turn_id))
+            }
+            SessionPhase::Running(running) => running
+                .pending_permissions
+                .is_empty()
+                .then(|| format!("turn:{sid}:{}", running.invocation.turn_id)),
+            SessionPhase::Idle { .. } | SessionPhase::Archived => None,
+        };
+        if self.active_work_hold_id == desired {
+            return;
+        }
+        if let Some(prev) = self.active_work_hold_id.take() {
+            self.tonbo_hold.end_work(&prev);
+        }
+        if let Some(next) = desired {
+            self.tonbo_hold.begin_work(next.clone());
+            self.active_work_hold_id = Some(next);
+        }
     }
 
     async fn execute_steer(
@@ -2438,6 +2475,9 @@ impl SessionActor {
     }
 
     async fn cleanup_resources(&mut self) {
+        if let Some(id) = self.active_work_hold_id.take() {
+            self.tonbo_hold.end_work(&id);
+        }
         self.abort_pending_prepare();
         if let Some(slot) = self.live_agent.take() {
             terminate_port_blocking(
@@ -2452,6 +2492,9 @@ impl SessionActor {
 
 impl Drop for SessionActor {
     fn drop(&mut self) {
+        if let Some(id) = self.active_work_hold_id.take() {
+            self.tonbo_hold.end_work(&id);
+        }
         self.abort_pending_prepare();
         if let Some(slot) = self.live_agent.take() {
             spawn_background_port_terminate(

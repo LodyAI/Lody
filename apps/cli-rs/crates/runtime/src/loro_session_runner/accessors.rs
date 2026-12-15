@@ -2,15 +2,21 @@ use super::{
     ArchiveTombstoneMap, DaemonDependencies, LocalProjectDeleteCoordinator, LoroSessionRunner,
     RoostMutatedCallback,
 };
-use crate::kernel_action_exec::SessionSlot;
+use crate::kernel_action_exec::{
+    LoroActionStep, SessionSlot, execute_or_classify_loro_action, forward_loro_permission_reply,
+};
 use crate::loro_session_lifecycle::{
     SupervisorWakeCallback, collect_active_session_ids, wait_for_slot_drain_finish,
 };
+use crate::session_history_sink::{
+    PermissionOwner, active_turn_id, publish_running_presence_for_slot,
+};
+use crate::tonbo_hold::TonboHoldManager;
 use futures_util::future::join_all;
-use lody_kernel::{KernelAction, KernelEvent};
+use lody_kernel::{KernelAction, KernelEvent, SessionPhase};
 use lody_ports::{
     AcpGoalPromptControl, AcpInboundEvent, AcpSessionPort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, WorkspaceId,
+    DataPlaneSyncPort, PermissionDecision, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -32,6 +38,157 @@ impl LoroSessionRunner {
     ) -> Self {
         self.local_e2ee_control = slot;
         self
+    }
+
+    pub(crate) fn with_tonbo_hold(self, hold: Arc<TonboHoldManager>) -> Self {
+        self.set_tonbo_hold(hold);
+        self
+    }
+
+    pub(crate) fn set_tonbo_hold(&self, hold: Arc<TonboHoldManager>) {
+        *self.tonbo_hold.write() = Arc::clone(&hold);
+        let slots = self.slots.lock();
+        for slot in slots.values() {
+            slot.lock().set_tonbo_hold(Arc::clone(&hold));
+        }
+    }
+
+    pub(crate) fn current_tonbo_hold(&self) -> Arc<TonboHoldManager> {
+        Arc::clone(&self.tonbo_hold.read())
+    }
+
+    pub(crate) async fn reply_permission(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        decision: &PermissionDecision,
+    ) -> bool {
+        self.apply_permission_reply(workspace_id, session_id, decision, None)
+            .await
+    }
+
+    pub(super) async fn apply_permission_reply(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        decision: &PermissionDecision,
+        stored: Option<(&PermissionOwner, &str)>,
+    ) -> bool {
+        let targets = self.existing_targets(workspace_id, session_id);
+        for (ws, slot) in targets {
+            let (actions, is_roost, port, active_tid, perm_meta) = {
+                let mut guard = slot.lock();
+                // Claim the reply in the same critical section as the ownership
+                // check. A later turn may reuse both the request and tool IDs.
+                let SessionPhase::Running(running) = &guard.state.phase else {
+                    continue;
+                };
+                let Some(pending) = running.pending_permissions.get(&decision.request_id) else {
+                    continue;
+                };
+                let Some(meta) = guard.pending_perm_meta.get(&decision.request_id) else {
+                    continue;
+                };
+                if meta.owner.generation != running.generation
+                    || meta.tool_call_id != pending.tool_call_id
+                    || stored.is_some_and(|(owner, tool)| {
+                        owner != &meta.owner || tool != meta.tool_call_id
+                    })
+                {
+                    continue;
+                }
+                let Some(perm_meta) = guard.pending_perm_meta.remove(&decision.request_id) else {
+                    continue;
+                };
+                let actions = self.step_locked(
+                    &mut guard,
+                    session_id,
+                    KernelEvent::UserRepliedPermission {
+                        request_id: decision.request_id.clone(),
+                        selected_option_id: decision.selected_option_id.clone(),
+                        cancelled: decision.cancelled,
+                    },
+                    "user_replied_permission",
+                );
+                (
+                    actions,
+                    guard.is_roost,
+                    guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+                    active_turn_id(&guard.state).map(ToOwned::to_owned),
+                    perm_meta,
+                )
+            };
+            let sink = self.history_sink_for(&ws, session_id, is_roost);
+            let mut forwarded = false;
+            for action in actions {
+                match execute_or_classify_loro_action(
+                    &sink,
+                    &self.deps.clock,
+                    active_tid.as_deref(),
+                    false,
+                    action,
+                )
+                .await
+                {
+                    LoroActionStep::ForwardPermissionReply {
+                        request_id,
+                        selected_option_id,
+                        cancelled,
+                    } => {
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        if forward_loro_permission_reply(
+                            &sink,
+                            &perm_meta,
+                            port.as_ref(),
+                            &ws,
+                            session_id,
+                            stored.is_none(),
+                            request_id,
+                            selected_option_id,
+                            cancelled,
+                            decision.notes.clone(),
+                            now_ms,
+                        )
+                        .await
+                        {
+                            forwarded = true;
+                        }
+                    }
+                    LoroActionStep::PublishRunningPresence { reason } => {
+                        publish_running_presence_for_slot(
+                            &sink,
+                            &self.deps.clock,
+                            &slot,
+                            reason,
+                            None,
+                        )
+                        .await;
+                    }
+                    LoroActionStep::Done
+                    | LoroActionStep::PrepareNewAgent { .. }
+                    | LoroActionStep::ReuseWarmAgent { .. }
+                    | LoroActionStep::RetireAgent { .. }
+                    | LoroActionStep::DetachAgentBackgroundCleanup { .. }
+                    | LoroActionStep::StartAgentPrompt { .. }
+                    | LoroActionStep::AppendAssistantOutput { .. }
+                    | LoroActionStep::AppendAssistantThought { .. }
+                    | LoroActionStep::PublishPermissionPrompt
+                    | LoroActionStep::CancelPendingPermission { .. }
+                    | LoroActionStep::SendAgentSteer { .. }
+                    | LoroActionStep::SteerRejected { .. }
+                    | LoroActionStep::InterruptAgent
+                    | LoroActionStep::BeginSettling { .. }
+                    | LoroActionStep::FinalizeTurn { .. } => {}
+                }
+            }
+            slot.lock().drain_wake.notify_one();
+            if forwarded {
+                self.current_tonbo_hold()
+                    .mark_activity("permission-resolved");
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn deps(&self) -> &Arc<DaemonDependencies> {
