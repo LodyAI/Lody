@@ -133,21 +133,35 @@ Build passed <Icon name="circle-check" color="success" /> · Deploy <Badge tone=
 
 ## 5. Catalog Index & References
 
-| Tag | Purpose | Key props |
+The catalog is the whole vocabulary: any tag missing from this index does not exist. Pick the family by intent, then read only the reference you need for its full prop contract.
+
+**Layout & typography** — panel chrome, flex rows/columns, prose, status chips
+
+| Tag | Use when | Key props |
 |---|---|---|
-| `Card` | Bounded panel for control groups | — |
-| `Row` / `Column` | Flex row (wraps, centered) / column | `gap` |
-| `Divider` / `Spacer` | Horizontal rule / flex spacer | `size` (on `Spacer`) |
-| `Text` / `Heading` | Body copy / section heading (`h1`–`h6`) | `muted`, `size` / `level` |
-| `Badge` | Semantic status pill | `tone`: `neutral` \| `success` \| `warning` \| `danger` \| `running` |
-| `Icon` | Lucide icon (14px default) | `name` (kebab-case), `size`, `color` |
-| `Button` | Action trigger | `onClick`, `variant`, `size`, `disabled` |
-| `Input` | Text input | `value`, `onValueChange(v)`, `placeholder`, `disabled` |
-| `Checkbox` / `Switch` | Boolean toggles | `checked`, `onCheckedChange(v)`, `disabled` |
-| `Select` | Single-choice dropdown | `items`, `value`, `onValueChange(v)`, `placeholder`, `disabled` |
-| `Slider` | Numeric range with live readout | `value`, `min`, `max`, `step`, `onChange(n)`, `disabled` |
-| `Mock` | Declarative wireframe & schematic DSL | `w`, `h`, `pad`, `gap`; `Mock:Col`, `Mock:Row`, `Mock:Box`, `Mock:Cell`, `Mock:Lines` |
-| `svg` | Confined vector geometry | `viewBox`; `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `svg:text`, `svg:tspan` |
+| `Card` | Grouping a coherent control tool or status summary; never wrap prose | — |
+| `Row` / `Column` | Horizontal (wrapping, centered) / vertical flex layout | `gap` |
+| `Divider` / `Spacer` | Separating stacked sections / pushing siblings to opposite edges | `size` (on `Spacer`) |
+| `Text` / `Heading` | Body copy / section title (`h1`–`h6`, prefer `4` in cards) | `muted`, `size` / `level` |
+| `Badge` | Semantic status pill, one per distinct status | `tone`: `neutral` \| `success` \| `warning` \| `danger` \| `running` |
+| `Icon` | Lucide glyph (14px default); inline in prose with literal props | `name` (kebab-case), `size`, `color` |
+
+**Controls** — stateful inputs bound to `{@state}` through exact callback props
+
+| Tag | Use when | Key props |
+|---|---|---|
+| `Button` | Reset, apply, or dispatch a `lody.sendPrompt` turn | `onClick`, `variant`, `size`, `disabled` |
+| `Input` | Single-line text entry or filter | `value`, `onValueChange(v)`, `placeholder`, `disabled` |
+| `Checkbox` / `Switch` | Confirmation or multi-item toggle / instant mode switch | `checked`, `onCheckedChange(v)`, `disabled` |
+| `Select` | One choice from a short list | `items`, `value`, `onValueChange(v)`, `placeholder`, `disabled` |
+| `Slider` | Numeric parameter with live readout | `value`, `min`, `max`, `step`, `onChange(n)`, `disabled` |
+
+**Spatial & vector** — wireframes and custom geometry
+
+| Tag | Use when | Key props |
+|---|---|---|
+| `Mock` | Wireframes and layered architecture; declare the hierarchy, layout computes coordinates | `w`, `h`, `pad`, `gap`; children `Mock:Col`, `Mock:Row`, `Mock:Box`, `Mock:Cell`, `Mock:Lines` |
+| `svg` | Charts, gauges, plots; explicit coordinates | `viewBox`; children `g`, `rect`, `circle`, `ellipse`, `line`, `polyline`, `polygon`, `path`, `svg:text`, `svg:tspan` |
 
 Read on demand for the component families in use:
 
@@ -155,3 +169,15 @@ Read on demand for the component families in use:
 - [layout-text](references/layout-text.md) — `Card`, `Row`, `Column`, `Divider`, `Spacer`, `Text`, `Heading`, `Badge`, `Icon`.
 - [controls](references/controls.md) — `Button`, `Input`, `Checkbox`, `Switch`, `Select`, `Slider`.
 - [svg](references/svg.md) — `mermaid` vs `Mock` vs `svg`, proportional measurement, greyscale hierarchy, worked schematics.
+
+## 6. Before You Emit
+
+Nothing validates the fence before it renders, and render diagnostics never come back to you — with the fallback fence configured they are not even shown to the reader. Re-read the block against these failure modes before committing it:
+
+- **Catalog tags only**: every tag is in §5. Raw HTML (`<div>`, `<span>`, `<strong>`) and invented tags render as an inline `<Tag>` placeholder instead of failing loudly.
+- **Exact prop names**: a prop outside its tag's catalog entry is ignored silently, leaving controls inert and dropping SVG attributes outside the whitelist.
+- **Exact callback names**: `onClick` on `Button`, `onChange` on `Slider`, `onValueChange` on `Input` / `Select`, `onCheckedChange` on `Checkbox` / `Switch`.
+- **State shape and order**: each `{@state}` is `const [x, setX] = useState(init)` above the markup, never inside tags or callbacks. Initializers evaluate top to bottom and may read only names declared above them (a later name fails and drops that state), duplicate names are rejected, and an unused state only adds re-render cost.
+- **Vector text**: inside `<svg>`, labels are `<svg:text>` / `<svg:tspan>`; `<Text>` is the HTML paragraph and draws nothing on a vector canvas.
+- **Confined JavaScript**: no `import`, `async` / `await`, `window`, `document`, `fetch`, `setTimeout`, or `Promise` — only the safe globals in [expressions](references/expressions.md) plus `lody.*`, with statements allowed only inside arrow block bodies.
+- **Well-formed markup**: close every tag, match each `Mock:`/`svg:` namespaced tag, and brace every `{expr}`. An unclosed tag or stray `{` fails parsing and the whole fence falls back to its raw code block.
