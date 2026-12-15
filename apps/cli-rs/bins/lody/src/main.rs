@@ -471,11 +471,7 @@ fn resolve_connected_composition(
         let (backend, remote_sync) = match &bridge {
             Some(b) => {
                 let mut port = b.backend_port(Arc::clone(clock))?;
-                let bearer_token =
-                    lody_backend::load_server_bearer_token(&host_env.data_dir, &profile);
-                if let Ok(uploader) =
-                    lody_backend::CloudAttachmentClient::from_profile(&profile, bearer_token)
-                {
+                if let Ok(uploader) = b.attachment_client() {
                     port = lody_backend::attach_cloud_uploader(port, Arc::new(uploader));
                 }
                 (Some(port), Some(Arc::clone(b) as Arc<dyn RemoteSyncBridge>))
@@ -502,10 +498,7 @@ fn resolve_connected_composition(
         .as_ref()
         .and_then(|b| match b.backend_port(Arc::clone(clock)) {
             Ok(mut port) => {
-                if let Some(uploader) = lody_backend::CloudAttachmentClient::from_env_and_data_dir(
-                    &cloud_env,
-                    &host_env.data_dir,
-                ) {
+                if let Ok(uploader) = b.attachment_client() {
                     port = lody_backend::attach_cloud_uploader(port, Arc::new(uploader));
                 }
                 Some(port)

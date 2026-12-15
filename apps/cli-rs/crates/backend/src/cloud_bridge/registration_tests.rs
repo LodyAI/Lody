@@ -1930,3 +1930,603 @@ async fn dual_domain_site_auth_convex_registration_and_selfhost_compatibility() 
         }
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_bridge_live_reauth_refreshes_backend_port_and_attachment_client_after_500_upsert() {
+    use crate::cloud_bridge::CloudSyncBridge;
+    use lody_ports::{
+        MachineAccessCheck, MachineAccessDecision, MachineId, RemoteSyncBridge, SessionId,
+        UploadedSessionFile, UserId,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let old_token = "tok_live_reauth_old";
+    let new_token = "tok_live_reauth_new";
+    let machine_id = "m-live-reauth-1";
+    let user_id = "u_live_reauth";
+
+    let valid_tokens = Arc::new(Mutex::new(BTreeSet::from([old_token.to_string()])));
+    let upsert_fail_tokens = Arc::new(Mutex::new(BTreeSet::from([old_token.to_string()])));
+    let registered = Arc::new(Mutex::new(BTreeSet::<(String, String)>::new()));
+    let can_use_tokens = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let upload_bearers = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let valid_q = Arc::clone(&valid_tokens);
+    let reg_q = Arc::clone(&registered);
+    let can_use_q = Arc::clone(&can_use_tokens);
+    let valid_m = Arc::clone(&valid_tokens);
+    let fail_m = Arc::clone(&upsert_fail_tokens);
+    let reg_m = Arc::clone(&registered);
+    let valid_s = Arc::clone(&valid_tokens);
+    let valid_u = Arc::clone(&valid_tokens);
+    let bearers_u = Arc::clone(&upload_bearers);
+
+    let app = Router::new()
+        .route(
+            "/api/query",
+            post(move |Json(body): Json<Value>| {
+                let valid = Arc::clone(&valid_q);
+                let reg = Arc::clone(&reg_q);
+                let can_use = Arc::clone(&can_use_q);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let tok = args
+                        .get("token")
+                        .or_else(|| args.get("cliToken"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if path == "deviceAuth:validateCliToken" {
+                        if valid.lock().contains(tok) {
+                            return Json(json!({
+                                "valid": true,
+                                "userId": user_id,
+                                "user": { "id": user_id, "email": "reauth@lody.test", "name": "Reauth" }
+                            }))
+                            .into_response();
+                        }
+                        return Json(json!({ "valid": false, "reason": "invalid_token" }))
+                            .into_response();
+                    }
+                    if !valid.lock().contains(tok) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "status": "error", "errorMessage": "invalid token" })),
+                        )
+                            .into_response();
+                    }
+                    match path {
+                        "deviceAuth:listMyWorkspacesForCliToken" => Json(json!({
+                            "status": "success",
+                            "value": {
+                                "valid": true,
+                                "userId": user_id,
+                                "workspaces": [
+                                    { "id": "ws_alpha", "name": "Alpha", "slug": "alpha", "role": "owner" },
+                                    { "id": "ws_beta", "name": "Beta", "slug": "beta", "role": "owner" }
+                                ]
+                            }
+                        }))
+                        .into_response(),
+                        "machines:canUseMachineFromCliToken" => {
+                            let ws = args
+                                .get("workspaceId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let mid = args
+                                .get("machineId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            can_use.lock().push((ws.clone(), tok.to_string()));
+                            if reg.lock().contains(&(ws, mid)) {
+                                Json(json!({ "status": "success", "value": { "allowed": true } }))
+                                    .into_response()
+                            } else {
+                                Json(json!({
+                                    "status": "success",
+                                    "value": { "allowed": false, "reason": "machine_not_registered" }
+                                }))
+                                .into_response()
+                            }
+                        }
+                        _ => Json(json!({ "status": "success", "value": null })).into_response(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/mutation",
+            post(move |Json(body): Json<Value>| {
+                let valid = Arc::clone(&valid_m);
+                let fail = Arc::clone(&fail_m);
+                let reg = Arc::clone(&reg_m);
+                async move {
+                    let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let tok = args
+                        .get("cliToken")
+                        .or_else(|| args.get("token"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !valid.lock().contains(tok) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "status": "error", "errorMessage": "invalid token" })),
+                        )
+                            .into_response();
+                    }
+                    if path == "machines:upsertMachineRegistrationFromCliToken" {
+                        if fail.lock().contains(tok) {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "status": "error", "errorMessage": "Server Error" })),
+                            )
+                                .into_response();
+                        }
+                        let ws = args
+                            .get("workspaceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let mid = args
+                            .get("machineId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        reg.lock().insert((ws, mid));
+                        return Json(json!({
+                            "status": "success",
+                            "value": { "success": true, "existing": false, "sharedWithTeam": false }
+                        }))
+                        .into_response();
+                    }
+                    Json(json!({ "status": "success", "value": { "success": true } })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/loro-streams/token",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let valid = Arc::clone(&valid_s);
+                async move {
+                    let bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .unwrap_or("");
+                    if !valid.lock().contains(bearer) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "unauthorized" })),
+                        )
+                            .into_response();
+                    }
+                    let host = headers
+                        .get(axum::http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("127.0.0.1");
+                    let ws = body.get("workspaceId").and_then(Value::as_str).unwrap_or("");
+                    Json(json!({
+                        "token": format!("streams_{ws}"),
+                        "gatewayBaseUrl": format!("http://{host}"),
+                        "expiresInSecs": 300
+                    }))
+                    .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/workspaces/{ws}/session-files/upload",
+            post(move |headers: HeaderMap| {
+                let valid = Arc::clone(&valid_u);
+                let bearers = Arc::clone(&bearers_u);
+                async move {
+                    let bearer = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("Bearer "))
+                        .unwrap_or("")
+                        .to_string();
+                    bearers.lock().push(bearer.clone());
+                    if !valid.lock().contains(&bearer) {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "unauthorized" })),
+                        )
+                            .into_response();
+                    }
+                    let file = UploadedSessionFile {
+                        block_type: "session_file".to_string(),
+                        file_id: "file_1".to_string(),
+                        file_name: "note.txt".to_string(),
+                        mime_type: "text/plain".to_string(),
+                        size_bytes: 5,
+                        sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+                            .to_string(),
+                        text_preview: true,
+                        storage_id: None,
+                        download_url: Some("http://127.0.0.1/file_1".to_string()),
+                        transport: None,
+                        storage_session_id: None,
+                        uploaded_at: 1_760_000_000_000,
+                    };
+                    Json(json!({ "file": file })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/ds/{*tail}",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [("stream-next-offset", "0"), ("stream-up-to-date", "true")],
+                    Vec::<u8>::new(),
+                )
+            })
+            .post(|| async { (StatusCode::NO_CONTENT, Vec::<u8>::new()) }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    std::fs::write(
+        tmp.path().join("credentials.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "token": old_token,
+            "user": { "id": user_id },
+            "machine": { "machineId": machine_id }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+
+    let bridge = CloudSyncBridge::from_env_and_data_dir(env, tmp.path()).expect("bridge resolves");
+    let clock_arc: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let mut backend_port = bridge.backend_port(Arc::clone(&clock_arc)).unwrap();
+    let attachment_client = bridge.attachment_client().unwrap();
+    backend_port = crate::attach_cloud_uploader(backend_port, Arc::new(attachment_client));
+
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let handle = bridge
+        .start(RemoteSyncContext {
+            preview_control: None,
+            provider_check: None,
+            data_dir: tmp.path().to_path_buf(),
+            machine_id: machine_id.to_string(),
+            default_machine_name: "ReauthHost".to_string(),
+            cli_version: "0.1.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap: RemoteCatalogBootstrap {
+                user_id: user_id.to_string(),
+                machine_name: Some("ReauthHost".to_string()),
+                workspaces: vec![
+                    RemoteCatalogWorkspace {
+                        workspace_id: "ws_alpha".to_string(),
+                        name: "Alpha".to_string(),
+                        slug: "alpha".to_string(),
+                        role: "owner".to_string(),
+                    },
+                    RemoteCatalogWorkspace {
+                        workspace_id: "ws_beta".to_string(),
+                        name: "Beta".to_string(),
+                        slug: "beta".to_string(),
+                        role: "owner".to_string(),
+                    },
+                ],
+            },
+            sync_port,
+            local_push_sink: Arc::new(NoopPushSink),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::clone(&clock_arc),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        })
+        .expect("start sync bridge");
+
+    // Wait until initial 500 registration failures settle for both workspaces.
+    let initial_diag = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(diag) = handle.cloud_diagnostics()
+                && diag.workspaces.len() == 2
+                && diag
+                    .workspaces
+                    .iter()
+                    .all(|w| w.state == RemoteRegistrationState::NotRegistered && !w.online)
+            {
+                return diag;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected initial not_registered diagnostics");
+    assert!(!initial_diag.workspaces[0].online);
+    assert!(!initial_diag.workspaces[1].online);
+
+    let denied = backend_port
+        .control_plane()
+        .verify_machine_access(&MachineAccessCheck {
+            workspace_id: WorkspaceId("ws_alpha".to_string()),
+            requester_user_id: UserId(user_id.to_string()),
+            machine_id: Some(MachineId(machine_id.to_string())),
+            local_project_id: None,
+        })
+        .expect("verify_machine_access before re-pairing");
+    assert!(matches!(denied, MachineAccessDecision::Denied { .. }));
+
+    // Re-pair on disk preserving the same machineId, and revoke the old token on fake cloud.
+    valid_tokens.lock().insert(new_token.to_string());
+    valid_tokens.lock().remove(old_token);
+    std::fs::write(
+        tmp.path().join("credentials.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "token": new_token,
+            "user": { "id": user_id },
+            "machine": { "machineId": machine_id }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    handle.trigger_cloud_recheck();
+
+    // Wait for live recovery in both workspaces.
+    let recovered_diag = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(diag) = handle.cloud_diagnostics()
+                && diag.workspaces.len() == 2
+                && diag
+                    .workspaces
+                    .iter()
+                    .all(|w| w.state == RemoteRegistrationState::Registered && w.online)
+            {
+                return diag;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected recovered registered diagnostics");
+    assert_eq!(recovered_diag.connection_state, "connected");
+
+    // BackendPort must now send `new_token` without daemon restart.
+    for ws in ["ws_alpha", "ws_beta"] {
+        let decision = backend_port
+            .control_plane()
+            .verify_machine_access(&MachineAccessCheck {
+                workspace_id: WorkspaceId(ws.to_string()),
+                requester_user_id: UserId(user_id.to_string()),
+                machine_id: Some(MachineId(machine_id.to_string())),
+                local_project_id: None,
+            })
+            .expect("verify_machine_access after re-pairing");
+        assert!(matches!(decision, MachineAccessDecision::Allowed));
+    }
+    let seen_can_use = can_use_tokens.lock().clone();
+    assert!(seen_can_use.contains(&("ws_alpha".to_string(), new_token.to_string())));
+    assert!(seen_can_use.contains(&("ws_beta".to_string(), new_token.to_string())));
+
+    // CloudAttachmentClient obtained at startup must also use `new_token`.
+    let note_path = tmp.path().join("note.txt");
+    std::fs::write(&note_path, b"hello").unwrap();
+    backend_port
+        .cloud_attachment_upload()
+        .expect("cloud attachment uploader")
+        .upload_session_file(
+            &WorkspaceId("ws_alpha".to_string()),
+            &SessionId("sess_1".to_string()),
+            &note_path,
+            Some("text/plain"),
+        )
+        .expect("upload succeeds with reloaded bearer token");
+    assert_eq!(
+        upload_bearers.lock().last().map(String::as_str),
+        Some(new_token)
+    );
+
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn upsert_machine_registration_with_reload_recovers_from_500_when_credentials_updated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old_token = "tok_upsert_500_old";
+    let new_token = "tok_upsert_500_new";
+    let machine_id = "m-upsert-500";
+    let user_id = "u_upsert_500";
+    let seen_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_m = Arc::clone(&seen_tokens);
+
+    let app = Router::new()
+        .route(
+            "/api/query",
+            post(|Json(body): Json<Value>| async move {
+                let path = body.get("path").and_then(Value::as_str).unwrap_or("");
+                if path == "deviceAuth:validateCliToken" {
+                    return Json(json!({
+                        "valid": true,
+                        "userId": "u_upsert_500",
+                        "user": { "id": "u_upsert_500", "email": "u@lody.test", "name": "U" }
+                    }))
+                    .into_response();
+                }
+                Json(json!({ "status": "success", "value": null })).into_response()
+            }),
+        )
+        .route(
+            "/api/mutation",
+            post(move |Json(body): Json<Value>| {
+                let seen = Arc::clone(&seen_m);
+                async move {
+                    let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                    let tok = args
+                        .get("cliToken")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().push(tok.clone());
+                    if tok == old_token {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "status": "error", "errorMessage": "Server Error" })),
+                        )
+                            .into_response();
+                    }
+                    Json(json!({
+                        "status": "success",
+                        "value": { "success": true, "existing": false, "sharedWithTeam": false }
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        drop(axum::serve(listener, app).await);
+    });
+
+    // Write the NEW token to disk (simulating a parallel login updating credentials.json before recheck),
+    // while in-memory session still starts with the old broken token.
+    std::fs::write(
+        tmp.path().join("credentials.json"),
+        serde_json::to_vec(&json!({
+            "version": 3,
+            "token": new_token,
+            "user": { "id": user_id },
+            "machine": { "machineId": machine_id }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+
+    let mut cfg = CloudSessionConfig::resolve(&env, tmp.path()).unwrap();
+    cfg.credentials = CloudCredentials {
+        token: old_token.to_string(),
+        user_id: Some(user_id.to_string()),
+        machine_id: Some(machine_id.to_string()),
+        machine_name: None,
+    };
+    let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+    let streams = StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap();
+    let sync_port = Arc::new(TrackingSyncPort::default());
+    let clock_arc: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let roost = Arc::new(
+        RoostTransportCoordinator::new(
+            Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+            Arc::clone(&clock_arc),
+            Arc::new(|_, _| {}),
+            Arc::new(NoopPushSink),
+            streams.clone(),
+            &BackendNetworkPolicy::default(),
+            Arc::clone(&convex),
+            machine_id.to_string(),
+        )
+        .unwrap(),
+    );
+    let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+    let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+    let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+
+    let coord = CloudCoordinator {
+        ctx: RemoteSyncContext {
+            preview_control: None,
+            provider_check: None,
+            data_dir: tmp.path().to_path_buf(),
+            machine_id: machine_id.to_string(),
+            default_machine_name: "Host".to_string(),
+            cli_version: "0.1.0-test".to_string(),
+            os: "macos".to_string(),
+            bootstrap: RemoteCatalogBootstrap {
+                user_id: user_id.to_string(),
+                machine_name: Some("Host".to_string()),
+                workspaces: vec![RemoteCatalogWorkspace {
+                    workspace_id: "ws_1".to_string(),
+                    name: "One".to_string(),
+                    slug: "one".to_string(),
+                    role: "owner".to_string(),
+                }],
+            },
+            sync_port,
+            local_push_sink: Arc::new(NoopPushSink),
+            room_changed_notifier: Arc::new(|_, _| {}),
+            machine_monitor_sampler: None,
+            clock: Arc::clone(&clock_arc),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+        },
+        session: CloudSessionRuntime::new(convex, cfg, Some(env), None, tmp.path().to_path_buf()),
+        streams,
+        roost,
+        monitor: CloudMachineMonitor::new(
+            machine_id.to_string(),
+            None,
+            Arc::clone(&clock_arc),
+            StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
+        ),
+        presence_instance_id: "pres-500".to_string(),
+        root_cancel: CancellationToken::new(),
+        auth_revoked: Arc::new(AtomicBool::new(false)),
+        e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
+        cloud_user_id: Mutex::new(user_id.to_string()),
+        workspace_links: Mutex::new(BTreeMap::new()),
+        sync_machines: Mutex::new(BTreeMap::new()),
+        rooms: Mutex::new(BTreeMap::new()),
+        synced_schedules: Mutex::new(BTreeSet::new()),
+        room_sync_generations: Mutex::new(BTreeMap::new()),
+        synced_remote_flocks: Mutex::new(BTreeSet::new()),
+        session_watchers: Mutex::new(BTreeMap::new()),
+        pending_offline_rooms: Mutex::new(BTreeMap::new()),
+        retained_observers: Mutex::new(BTreeMap::new()),
+        bootstrap_inflight: Mutex::new(BTreeSet::new()),
+        known_cloud_workspaces: Mutex::new(BTreeMap::from([(
+            "ws_1".to_string(),
+            "owner".to_string(),
+        )])),
+        e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+        active_session_presence: Mutex::new(BTreeMap::new()),
+        presence_states: Mutex::new(BTreeMap::new()),
+        registration: CloudRegistrationTracker::default(),
+        registration_wakeup_tx,
+        _registration_wakeup_rx,
+        catalog_wakeup_tx,
+        _catalog_wakeup_rx,
+        link_ready_tx,
+        _link_ready_rx,
+    };
+
+    coord
+        .upsert_machine_registration_with_reload("ws_1")
+        .await
+        .expect("should reload credentials on 500 and succeed");
+    assert_eq!(
+        seen_tokens.lock().as_slice(),
+        &[old_token.to_string(), new_token.to_string()]
+    );
+}

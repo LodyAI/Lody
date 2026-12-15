@@ -11,6 +11,7 @@ use lody_ports::{
     SESSION_FILE_PREVIEW_SNIFF_BYTES, SESSION_IMAGE_MAX_SIZE_BYTES, SessionId, UploadedSessionFile,
     UploadedSessionImage, WorkspaceId, encode_uri_component,
 };
+use parking_lot::RwLock;
 use reqwest::{Client, Method, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct CloudAttachmentClient {
     api_base_url: String,
     bearer_token: Option<SecretString>,
+    shared_convex: Option<Arc<RwLock<Arc<convex_client::ConvexAsyncClient>>>>,
     http: Client,
     multipart_part_size_bytes: usize,
 }
@@ -44,7 +46,10 @@ impl std::fmt::Debug for CloudAttachmentClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CloudAttachmentClient")
             .field("api_base_url", &self.api_base_url)
-            .field("has_token", &self.bearer_token.is_some())
+            .field(
+                "has_token",
+                &(self.bearer_token.is_some() || self.shared_convex.is_some()),
+            )
             .field("multipart_part_size_bytes", &self.multipart_part_size_bytes)
             .finish()
     }
@@ -88,9 +93,18 @@ impl CloudAttachmentClient {
         Ok(Self {
             api_base_url: base,
             bearer_token: token,
+            shared_convex: None,
             http,
             multipart_part_size_bytes: SESSION_FILE_PART_SIZE_BYTES,
         })
+    }
+
+    pub(crate) fn with_shared_convex(
+        mut self,
+        shared_convex: Arc<RwLock<Arc<convex_client::ConvexAsyncClient>>>,
+    ) -> Self {
+        self.shared_convex = Some(shared_convex);
+        self
     }
 
     /// Builds a [`CloudAttachmentClient`] from a [`ServerProfile`] and optional bearer token.
@@ -120,28 +134,37 @@ impl CloudAttachmentClient {
         self
     }
 
-    fn require_token(&self) -> PortResult<&str> {
+    fn current_token_string(&self) -> Option<String> {
+        if let Some(shared) = &self.shared_convex {
+            let convex = Arc::clone(&shared.read());
+            let trimmed = convex.config().credentials.token.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
         self.bearer_token
             .as_ref()
-            .map(|s| s.expose_secret())
-            .filter(|t| !t.trim().is_empty())
-            .ok_or_else(|| {
-                PortError::with_code(
-                    ErrorCode::CapabilityUnavailable,
-                    "cloud_attachment_upload_unavailable: missing authentication token",
-                )
-            })
+            .map(|s| s.expose_secret().trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
+
+    fn require_token(&self) -> PortResult<String> {
+        self.current_token_string().ok_or_else(|| {
+            PortError::with_code(
+                ErrorCode::CapabilityUnavailable,
+                "cloud_attachment_upload_unavailable: missing authentication token",
+            )
+        })
     }
 
     fn redact_text(&self, text: &str) -> String {
-        let Some(token) = self.bearer_token.as_ref() else {
+        let Some(raw) = self.current_token_string() else {
             return text.to_string();
         };
-        let raw = token.expose_secret();
-        if raw.is_empty() || !text.contains(raw) {
+        if raw.is_empty() || !text.contains(&raw) {
             return text.to_string();
         }
-        text.replace(raw, "[REDACTED]")
+        text.replace(&raw, "[REDACTED]")
     }
 
     fn run_sync<F, T>(fut: F) -> PortResult<T>

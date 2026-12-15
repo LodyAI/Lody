@@ -682,9 +682,7 @@ impl CloudSessionConfig {
             .or_else(|| server_url.clone())
             .unwrap_or_else(|| fallback.clone());
         let auth_base_url = auth_site_url
-            .or(auth_url)
-            .or(server_url)
-            .unwrap_or(fallback);
+            .unwrap_or_else(|| crate::cloud_auth::derive_convex_site_url(&convex_base_url));
 
         let network = BackendNetworkPolicy {
             custom_ca_bundle_path: None,
@@ -1051,5 +1049,24 @@ mod tests {
                 .kind,
             PortErrorKind::Forbidden
         );
+    }
+
+    #[test]
+    fn resolve_derives_convex_site_url_when_auth_site_url_is_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("credentials.json"),
+            r#"{"token":"tok_site_derive","user":{"id":"user_1"}}"#,
+        )
+        .unwrap();
+
+        let env = test_env(None, Some("https://happy-otter-123.convex.cloud"), None);
+        let session = CloudSessionConfig::resolve(&env, dir.path()).expect("session resolved");
+        assert_eq!(
+            session.convex_base_url,
+            "https://happy-otter-123.convex.cloud"
+        );
+        assert_eq!(session.auth_base_url, "https://happy-otter-123.convex.site");
+        assert_eq!(session.api_base_url, "https://happy-otter-123.convex.cloud");
     }
 }
