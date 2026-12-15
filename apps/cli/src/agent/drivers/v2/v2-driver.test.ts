@@ -67,6 +67,7 @@ import {
 import { assembleV2SessionPorts } from './v2-driver';
 import { mapV2NegotiatedCapabilities, mapV2SessionNotification } from './v2-event-mapper';
 import {
+  V2_LEGACY_DIFFS_META_KEY,
   projectEntityTransitionsToLegacyNotifications,
   toLegacyRequestPermission,
 } from './v2-legacy-compat';
@@ -1495,7 +1496,21 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
     // the empty change placeholders) into a whole-file diff. The completed tool
     // result's exact details.oldText/newText is the only safe source.
     expect(legacyProjected).toHaveLength(1);
-    expect(legacyProjected[0]?.update).toMatchObject({ sessionUpdate: 'tool_call' });
+    expect(legacyProjected[0]?.update).toMatchObject({
+      sessionUpdate: 'tool_call',
+      _meta: {
+        [V2_LEGACY_DIFFS_META_KEY]: [
+          {
+            kind: 'git_patch',
+            patch: 'diff --git a/src/a.ts b/src/a.ts',
+            changes: [
+              { type: 'create', path: 'src/a.ts', newText: '' },
+              { type: 'modify', path: 'src/b.ts', oldText: '', newText: '' },
+            ],
+          },
+        ],
+      },
+    });
     expect(legacyProjected[0]?.update).not.toHaveProperty('content');
   });
 
@@ -1549,6 +1564,11 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
         }),
       }),
     ]);
+    expect(
+      (projected[0]?.update as { _meta?: Record<string, unknown> })?._meta?.[
+        V2_LEGACY_DIFFS_META_KEY
+      ]
+    ).toBeUndefined();
   });
 
   it('projects exact write details with a null pre-image as a create diff', () => {

@@ -1,5 +1,8 @@
+import path from 'node:path';
+import { formatPatch, parsePatch } from 'diff';
 import { v4 as uuidV4 } from 'uuid';
 import { isLodySubagentEvent, isLodySubagentOutput } from 'acp-extension-core';
+import type { CanonicalDiff } from '@lody/shared/agent-domain';
 
 import type {
   AcpSessionNotification,
@@ -26,6 +29,7 @@ import type {
   RequestPermissionRequest,
   RequestPermissionResponse,
 } from '@/agent/drivers/protocol-driver';
+import { V2_LEGACY_DIFFS_META_KEY } from '@/agent/drivers/v2/v2-legacy-compat';
 import type { Logger } from '@/utils/logger';
 import { captureMessage } from '@/instrument';
 import type { SessionDocument } from '@/lib/loro/doc';
@@ -98,6 +102,8 @@ type ToolCallAccumulator = {
    * carries nothing to reconstruct from.
    */
   editDiffsByPath?: Map<string, { oldText?: string; newText: string; isCreate: boolean }>;
+  /** Unprojected ACP v2 canonical diffs retained from non-terminal updates. */
+  editV2Diffs?: readonly CanonicalDiff[];
   /** Edit-tool `old_string`/`new_string` from an in-progress update's rawInput. */
   editReplacement?: { oldString: string; newString: string };
   /** Retained `rawInput` record from non-terminal edit tool notifications. */
@@ -878,8 +884,15 @@ const enrichNotificationBatch = (
       }
     }
 
+    const v2Diffs = readV2DiffsFromMeta((update as { readonly _meta?: unknown })._meta);
     // A present list supersedes every earlier diff, including an explicit clear.
-    if (Array.isArray(update.content)) state.get(id)?.editDiffsByPath?.clear();
+    if (Array.isArray(update.content)) {
+      const existingAcc = state.get(id);
+      existingAcc?.editDiffsByPath?.clear();
+      if (existingAcc && v2Diffs === undefined) {
+        existingAcc.editV2Diffs = undefined;
+      }
+    }
 
     // Accumulate edit evidence from non-terminal updates (Claude Code's completed update is
     // bare; see ToolCallAccumulator.editDiffsByPath).
@@ -907,16 +920,18 @@ const enrichNotificationBatch = (
             Boolean(loc && typeof loc.path === 'string' && loc.path.trim().length > 0)
           )
         : [];
+      const hasV2Diffs = v2Diffs !== undefined && v2Diffs.length > 0;
       const remembersEditPayload =
         (update.kind === 'edit' || state.get(id)?.kind === 'edit') &&
         (rawInputRecord !== undefined || updateLocations.length > 0);
-      if (diffs.length > 0 || replacement !== undefined || remembersEditPayload) {
+      if (diffs.length > 0 || hasV2Diffs || replacement !== undefined || remembersEditPayload) {
         let acc = state.get(id);
         if (!acc) {
           acc = { parsedInput: {} };
           state.set(id, acc);
         }
         if (update.kind === 'edit') acc.kind = 'edit';
+        if (hasV2Diffs) acc.editV2Diffs = v2Diffs;
         if (replacement !== undefined) acc.editReplacement = replacement;
         if (rawInputRecord !== undefined) acc.editRawInput = rawInputRecord;
         if (updateLocations.length > 0) acc.editLocations = updateLocations;
@@ -1411,6 +1426,238 @@ function editEvidenceFromRawChanges(rawValue: unknown): Map<string, AcpAgentEdit
   return evidence;
 }
 
+function readV2DiffsFromMeta(meta: unknown): readonly CanonicalDiff[] | undefined {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return undefined;
+  const raw = (meta as Record<string, unknown>)[V2_LEGACY_DIFFS_META_KEY];
+  if (!Array.isArray(raw)) return undefined;
+  const diffs: CanonicalDiff[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    if (record.kind === 'git_patch' && typeof record.patch === 'string') {
+      diffs.push(entry as CanonicalDiff);
+    } else if (record.kind === 'changes' && Array.isArray(record.changes)) {
+      diffs.push(entry as CanonicalDiff);
+    }
+  }
+  return diffs;
+}
+
+function resolveV2DiffPath(targetPath: string, rootPath?: string): string {
+  if (!rootPath || path.isAbsolute(targetPath)) return targetPath;
+  return path.resolve(rootPath, targetPath);
+}
+
+function normalizeGitHeaderPath(rawName: string | undefined): string | undefined {
+  if (!rawName) return undefined;
+  const trimmed = rawName.trim();
+  if (!trimmed || trimmed === '/dev/null') return undefined;
+  return trimmed.replace(/\\/g, '/');
+}
+
+function stripGitDiffPrefix(filePath: string, prefix: 'a/' | 'b/'): string {
+  return filePath.startsWith(prefix) ? filePath.slice(2) : filePath;
+}
+
+function patchMatchesPath(
+  headerName: string | undefined,
+  candidatePath: string,
+  prefix: 'a/' | 'b/',
+  rootPath?: string
+): boolean {
+  const normalizedHeader = normalizeGitHeaderPath(headerName);
+  if (!normalizedHeader) return false;
+  const normalizedCandidate = candidatePath.replace(/\\/g, '/');
+  if (normalizedHeader === normalizedCandidate) return true;
+  const stripped = stripGitDiffPrefix(normalizedHeader, prefix);
+  if (stripped === normalizedCandidate) return true;
+  if (rootPath) {
+    const resolvedCandidate = resolveV2DiffPath(candidatePath, rootPath).replace(/\\/g, '/');
+    if (normalizedHeader === resolvedCandidate) return true;
+    const resolvedHeader = resolveV2DiffPath(stripped, rootPath).replace(/\\/g, '/');
+    if (resolvedHeader === resolvedCandidate) return true;
+  }
+  return false;
+}
+
+type ParsedUnifiedPatch = ReturnType<typeof parsePatch>[number];
+
+function safeParsePatchList(patchText: string): ParsedUnifiedPatch[] {
+  try {
+    return parsePatch(patchText);
+  } catch {
+    return [];
+  }
+}
+
+function editEvidenceFromV2Diffs(diffs: readonly CanonicalDiff[]): AcpAgentEditEvidence[] {
+  const out: AcpAgentEditEvidence[] = [];
+  for (const diff of diffs) {
+    if (diff.kind === 'git_patch') {
+      const changes = diff.changes ?? [];
+      if (changes.length === 1) {
+        const ch = changes[0]!;
+        if (ch.type === 'create') {
+          out.push({
+            path: resolveV2DiffPath(ch.path, diff.rootPath),
+            changeType: 'add',
+            unifiedDiff: diff.patch,
+          });
+        } else if (ch.type === 'delete') {
+          out.push({
+            path: resolveV2DiffPath(ch.path, diff.rootPath),
+            changeType: 'delete',
+            unifiedDiff: diff.patch,
+          });
+        } else if (ch.type === 'modify') {
+          out.push({
+            path: resolveV2DiffPath(ch.path, diff.rootPath),
+            changeType: 'update',
+            unifiedDiff: diff.patch,
+          });
+        } else if (ch.type === 'rename') {
+          out.push({
+            path: resolveV2DiffPath(ch.oldPath, diff.rootPath),
+            movePath: resolveV2DiffPath(ch.newPath, diff.rootPath),
+            changeType: 'update',
+            unifiedDiff: diff.patch,
+          });
+        }
+        continue;
+      }
+
+      const parsed = safeParsePatchList(diff.patch);
+      if (changes.length > 1) {
+        const usedPatchIndices = new Set<number>();
+        for (const ch of changes) {
+          if (ch.type === 'binary') continue;
+          const oldPath = ch.type === 'rename' ? ch.oldPath : ch.path;
+          const newPath = ch.type === 'rename' ? ch.newPath : ch.path;
+          const matchIndex = parsed.findIndex(
+            (candidate, index) =>
+              !usedPatchIndices.has(index) &&
+              (patchMatchesPath(candidate.newFileName, newPath, 'b/', diff.rootPath) ||
+                patchMatchesPath(candidate.oldFileName, oldPath, 'a/', diff.rootPath))
+          );
+          let filePatch: string | undefined;
+          if (matchIndex >= 0) {
+            usedPatchIndices.add(matchIndex);
+            const matched = parsed[matchIndex]!;
+            if (matched.hunks.length > 0) {
+              filePatch = formatPatch(matched);
+            }
+          }
+          if (ch.type === 'create') {
+            out.push({
+              path: resolveV2DiffPath(ch.path, diff.rootPath),
+              changeType: 'add',
+              ...(filePatch ? { unifiedDiff: filePatch } : {}),
+            });
+          } else if (ch.type === 'delete') {
+            out.push({
+              path: resolveV2DiffPath(ch.path, diff.rootPath),
+              changeType: 'delete',
+              ...(filePatch ? { unifiedDiff: filePatch } : {}),
+            });
+          } else if (ch.type === 'modify') {
+            out.push({
+              path: resolveV2DiffPath(ch.path, diff.rootPath),
+              changeType: 'update',
+              ...(filePatch ? { unifiedDiff: filePatch } : {}),
+            });
+          } else if (ch.type === 'rename') {
+            out.push({
+              path: resolveV2DiffPath(ch.oldPath, diff.rootPath),
+              movePath: resolveV2DiffPath(ch.newPath, diff.rootPath),
+              changeType: 'update',
+              ...(filePatch ? { unifiedDiff: filePatch } : {}),
+            });
+          }
+        }
+        continue;
+      }
+
+      for (const candidate of parsed) {
+        const rawOld = normalizeGitHeaderPath(candidate.oldFileName);
+        const rawNew = normalizeGitHeaderPath(candidate.newFileName);
+        const oldName = rawOld ? stripGitDiffPrefix(rawOld, 'a/') : undefined;
+        const newName = rawNew ? stripGitDiffPrefix(rawNew, 'b/') : undefined;
+        const filePatch =
+          parsed.length === 1
+            ? diff.patch
+            : candidate.hunks.length > 0
+              ? formatPatch(candidate)
+              : undefined;
+        if (!oldName && newName) {
+          out.push({
+            path: resolveV2DiffPath(newName, diff.rootPath),
+            changeType: 'add',
+            ...(filePatch ? { unifiedDiff: filePatch } : {}),
+          });
+        } else if (oldName && !newName) {
+          out.push({
+            path: resolveV2DiffPath(oldName, diff.rootPath),
+            changeType: 'delete',
+            ...(filePatch ? { unifiedDiff: filePatch } : {}),
+          });
+        } else if (oldName && newName && oldName !== newName) {
+          out.push({
+            path: resolveV2DiffPath(oldName, diff.rootPath),
+            movePath: resolveV2DiffPath(newName, diff.rootPath),
+            changeType: 'update',
+            ...(filePatch ? { unifiedDiff: filePatch } : {}),
+          });
+        } else if (newName || oldName) {
+          out.push({
+            path: resolveV2DiffPath((newName ?? oldName)!, diff.rootPath),
+            changeType: 'update',
+            ...(filePatch ? { unifiedDiff: filePatch } : {}),
+          });
+        }
+      }
+      continue;
+    }
+
+    for (const ch of diff.changes) {
+      if (ch.type === 'create') {
+        out.push({
+          path: ch.path,
+          changeType: 'add',
+          ...(typeof ch.newText === 'string' && ch.newText.length > 0
+            ? { fullNewText: ch.newText }
+            : {}),
+        });
+      } else if (ch.type === 'delete') {
+        out.push({
+          path: ch.path,
+          changeType: 'delete',
+          ...(typeof ch.oldText === 'string' && ch.oldText.length > 0
+            ? { contentOldText: ch.oldText }
+            : {}),
+        });
+      } else if (ch.type === 'modify') {
+        out.push({
+          path: ch.path,
+          changeType: 'update',
+          ...(typeof ch.oldText === 'string' && ch.oldText.length > 0
+            ? { contentOldText: ch.oldText }
+            : {}),
+          ...(typeof ch.newText === 'string' && ch.newText.length > 0
+            ? { contentNewText: ch.newText }
+            : {}),
+        });
+      } else if (ch.type === 'rename') {
+        out.push({
+          path: ch.oldPath,
+          movePath: ch.newPath,
+          changeType: 'update',
+        });
+      }
+    }
+  }
+  return out;
+}
+
 const triggerEditCallbacksFromNotifications = async (
   batch: AcpSessionNotification[],
   state: EnrichmentState,
@@ -1425,11 +1672,20 @@ const triggerEditCallbacksFromNotifications = async (
     const acc = state.get(update.toolCallId);
     // Read from the enriched notification batch (not from persisted history), because history
     const contents = update.content ?? [];
+    const updateV2Diffs = readV2DiffsFromMeta((update as { readonly _meta?: unknown })._meta);
+    const effectiveV2Diffs =
+      updateV2Diffs ?? (update.content == null ? acc?.editV2Diffs : undefined);
+    const v2Evidence =
+      effectiveV2Diffs && effectiveV2Diffs.length > 0
+        ? editEvidenceFromV2Diffs(effectiveV2Diffs)
+        : [];
     // ACP marks `kind` as optional on tool updates. Codex can send terminal updates with diff
     // content but no kind, and accumulator state is best-effort across flush/doc lifetimes.
     // A completed diff payload is already file-edit evidence, so accept it as the fallback.
     const hasDiffContent =
-      contents.some((content) => content.type === 'diff') || (acc?.editDiffsByPath?.size ?? 0) > 0;
+      contents.some((content) => content.type === 'diff') ||
+      (acc?.editDiffsByPath?.size ?? 0) > 0 ||
+      v2Evidence.length > 0;
     // Codex apply_patch reports its change map on the completed update's rawOutput (rawInput on
     // the begin notification); it is the only payload carrying full unified diffs.
     const evidenceByPath = editEvidenceFromRawChanges(
@@ -1457,6 +1713,19 @@ const triggerEditCallbacksFromNotifications = async (
             typeof rawInputRecord.newText === 'string'
           ? { oldString: rawInputRecord.oldText, newString: rawInputRecord.newText }
           : acc?.editReplacement;
+
+    for (const item of v2Evidence) {
+      if (evidenceByPath.has(item.path)) continue;
+      const attachReplacement =
+        replacement !== undefined &&
+        v2Evidence.length === 1 &&
+        item.changeType === 'update' &&
+        item.movePath === undefined;
+      evidenceByPath.set(item.path, {
+        ...item,
+        ...(attachReplacement ? replacement : {}),
+      });
+    }
 
     // Only omission reuses the earlier list; an explicit list replaces it wholly.
     const diffBlocks = new Map<string, { oldText?: string; newText: string; isCreate: boolean }>(
