@@ -939,6 +939,9 @@ impl LoroSessionRunner {
                 }
             };
         self.schedule_session_drain(workspace_id.clone(), session_id.to_owned());
+        if disposition == "accepted" {
+            self.current_tonbo_hold().mark_activity("rpc-user-turn");
+        }
         Ok(disposition.to_owned())
     }
 

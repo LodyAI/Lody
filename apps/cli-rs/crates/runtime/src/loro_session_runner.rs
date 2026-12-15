@@ -15,8 +15,8 @@ use crate::kernel_action_exec::{
     LoroPendingExit, LoroTurnLoopExit, RunningAcpEventStep, SessionSlot, TaggedAcpEvent,
     build_live_status_from_slot, cancel_pending_permissions_for_settling, compute_pending_exit,
     dispatch_loro_prompt_to_port, dp_lookup_owned_session_meta, dp_read_pending_turns,
-    drain_loro_acp_turn, execute_or_classify_loro_action, forward_loro_permission_reply,
-    is_turn_scoped_acp_event, map_idle_acp_event_to_kernel, translate_running_acp_event,
+    drain_loro_acp_turn, execute_or_classify_loro_action, is_turn_scoped_acp_event,
+    map_idle_acp_event_to_kernel, translate_running_acp_event,
 };
 use crate::loro_cancel::{
     CancelOutcome, PostCancelArgs, SeenCancelMarkerMap, SlotCancelCtx, SlotCancelPrecheck,
@@ -52,8 +52,8 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpSessionPort, AgentConfigRecord, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PermissionDecision, PortResult,
-    SessionAttachmentPort, SessionId, SessionLiveStatus, WorkspaceId, WorkspaceSecurityMode,
+    LoroMetaSessionInfo, LoroPendingUserTurn, McpServerMount, PortResult, SessionAttachmentPort,
+    SessionId, SessionLiveStatus, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::{
     ParityTraceEvent, ResultObserveExt as _, emit_parity_event, session_turn_span,
@@ -93,6 +93,7 @@ pub(crate) struct LoroSessionRunner {
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
     pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
+    tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
@@ -129,6 +130,9 @@ impl LoroSessionRunner {
         permission_timeout: Duration,
         cancel_drain_timeout: Duration,
     ) -> Self {
+        let default_hold = Arc::new(crate::tonbo_hold::TonboHoldManager::noop(Arc::clone(
+            &deps.clock,
+        )));
         Self {
             deps,
             data_plane,
@@ -158,6 +162,7 @@ impl LoroSessionRunner {
             local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
             local_e2ee_control: Arc::new(RwLock::new(None)),
+            tonbo_hold: Arc::new(RwLock::new(default_hold)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             rpc_offer_seq: Arc::new(AtomicU64::new(0)),
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -213,6 +218,7 @@ impl LoroSessionRunner {
         );
         {
             let mut guard = slot.lock();
+            guard.set_tonbo_hold(self.current_tonbo_hold());
             guard.state.workspace_encrypted = encrypted;
             guard.state.permission_timeout_ms = perm_ms;
         }
@@ -298,6 +304,7 @@ impl LoroSessionRunner {
             if actions.is_empty() { "noop" } else { "step" },
             duration_ms,
         );
+        guard.sync_work_hold(session_id);
         actions
     }
 
@@ -461,6 +468,7 @@ impl LoroSessionRunner {
                     self.deps.clock.now_monotonic_ms().as_u64(),
                     self.cancel_drain_timeout,
                 );
+                guard.sync_work_hold(session_id);
                 guard.drain_wake.notify_one();
                 (
                     actions,
@@ -683,138 +691,6 @@ impl LoroSessionRunner {
         }
     }
 
-    pub(crate) async fn reply_permission(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        decision: &PermissionDecision,
-    ) -> bool {
-        self.apply_permission_reply(workspace_id, session_id, decision, None)
-            .await
-    }
-
-    async fn apply_permission_reply(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &str,
-        decision: &PermissionDecision,
-        stored: Option<(&PermissionOwner, &str)>,
-    ) -> bool {
-        let targets = self.existing_targets(workspace_id, session_id);
-        for (ws, slot) in targets {
-            let (actions, is_roost, port, active_tid, perm_meta) = {
-                let mut guard = slot.lock();
-                // Claim the reply in the same critical section as the ownership
-                // check. A later turn may reuse both the request and tool IDs.
-                let SessionPhase::Running(running) = &guard.state.phase else {
-                    continue;
-                };
-                let Some(pending) = running.pending_permissions.get(&decision.request_id) else {
-                    continue;
-                };
-                let Some(meta) = guard.pending_perm_meta.get(&decision.request_id) else {
-                    continue;
-                };
-                if meta.owner.generation != running.generation
-                    || meta.tool_call_id != pending.tool_call_id
-                    || stored.is_some_and(|(owner, tool)| {
-                        owner != &meta.owner || tool != meta.tool_call_id
-                    })
-                {
-                    continue;
-                }
-                let Some(perm_meta) = guard.pending_perm_meta.remove(&decision.request_id) else {
-                    continue;
-                };
-                let actions = self.step_locked(
-                    &mut guard,
-                    session_id,
-                    KernelEvent::UserRepliedPermission {
-                        request_id: decision.request_id.clone(),
-                        selected_option_id: decision.selected_option_id.clone(),
-                        cancelled: decision.cancelled,
-                    },
-                    "user_replied_permission",
-                );
-                (
-                    actions,
-                    guard.is_roost,
-                    guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
-                    active_turn_id(&guard.state).map(ToOwned::to_owned),
-                    perm_meta,
-                )
-            };
-            let sink = self.history_sink_for(&ws, session_id, is_roost);
-            let mut forwarded = false;
-            for action in actions {
-                match execute_or_classify_loro_action(
-                    &sink,
-                    &self.deps.clock,
-                    active_tid.as_deref(),
-                    false,
-                    action,
-                )
-                .await
-                {
-                    LoroActionStep::ForwardPermissionReply {
-                        request_id,
-                        selected_option_id,
-                        cancelled,
-                    } => {
-                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-                        if forward_loro_permission_reply(
-                            &sink,
-                            &perm_meta,
-                            port.as_ref(),
-                            &ws,
-                            session_id,
-                            stored.is_none(),
-                            request_id,
-                            selected_option_id,
-                            cancelled,
-                            decision.notes.clone(),
-                            now_ms,
-                        )
-                        .await
-                        {
-                            forwarded = true;
-                        }
-                    }
-                    LoroActionStep::PublishRunningPresence { reason } => {
-                        publish_running_presence_for_slot(
-                            &sink,
-                            &self.deps.clock,
-                            &slot,
-                            reason,
-                            None,
-                        )
-                        .await;
-                    }
-                    LoroActionStep::Done
-                    | LoroActionStep::PrepareNewAgent { .. }
-                    | LoroActionStep::ReuseWarmAgent { .. }
-                    | LoroActionStep::RetireAgent { .. }
-                    | LoroActionStep::DetachAgentBackgroundCleanup { .. }
-                    | LoroActionStep::StartAgentPrompt { .. }
-                    | LoroActionStep::AppendAssistantOutput { .. }
-                    | LoroActionStep::AppendAssistantThought { .. }
-                    | LoroActionStep::PublishPermissionPrompt
-                    | LoroActionStep::CancelPendingPermission { .. }
-                    | LoroActionStep::SendAgentSteer { .. }
-                    | LoroActionStep::SteerRejected { .. }
-                    | LoroActionStep::InterruptAgent
-                    | LoroActionStep::BeginSettling { .. }
-                    | LoroActionStep::FinalizeTurn { .. } => {}
-                }
-            }
-            slot.lock().drain_wake.notify_one();
-            if forwarded {
-                return true;
-            }
-        }
-        false
-    }
-
     #[cfg(test)]
     pub(crate) async fn handle_kernel_event(
         &self,
@@ -960,6 +836,7 @@ impl LoroSessionRunner {
             );
             let should_spawn = {
                 let mut guard = slot.lock();
+                guard.set_tonbo_hold(self.current_tonbo_hold());
                 guard.state.workspace_encrypted = encrypted;
                 guard.state.permission_timeout_ms = perm_ms;
                 if self.shutdown_token.is_cancelled() {
@@ -1422,9 +1299,11 @@ impl LoroSessionRunner {
             guard.absorbed_turn_ids.clear();
             guard.absorbed_turn_ids.push(turn_id.clone());
             guard.active_assistant_id = Some(assistant_id.clone());
+            guard.sync_work_hold(session_id);
         }
         let _in_flight_guard = InFlightTurnGuard {
             slot: Arc::clone(slot),
+            session_id: session_id.to_string(),
         };
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         if self.is_pre_start_canceled(workspace_id, session_id, &turn_id) {
@@ -2691,6 +2570,7 @@ impl LoroSessionRunner {
                     &mut guard.state,
                     KernelEvent::SettlingCompleted { generation },
                 );
+                guard.sync_work_hold(&sid_owned);
                 let phase_after = guard.state.phase.name();
                 guard.resolve_cancel_waiters();
                 let duration_ms = deps_owned
@@ -2858,6 +2738,7 @@ impl LoroSessionRunner {
                             continue;
                         }
                         let now_ms = runner.deps.clock.now_epoch_ms().as_u64();
+                        runner.current_tonbo_hold().mark_activity("acp-update");
                         if runner.handle_session_info_acp_event(
                             &workspace_id,
                             &session_id,
