@@ -8,6 +8,7 @@ use lody_app::{
     McpProjectKind, McpStructuredError, PortError, PortErrorKind, PortResult, UserId,
     VerifiedPrincipal, WorkspaceId,
 };
+use lody_ports::backend::GithubRepository;
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
     MachineId,
@@ -61,6 +62,7 @@ impl DaemonRuntime {
             }
             McpCatalogQuery::Projects(q) => {
                 self.catalog_list_projects(&workspace_id, &requester_user_id, &q)
+                    .await
             }
             McpCatalogQuery::McpServers(q) => {
                 self.catalog_list_mcp_servers(&workspace_id, &requester_user_id, &q)
@@ -567,7 +569,27 @@ impl DaemonRuntime {
         Ok(ok_catalog_json(Value::Object(payload)))
     }
 
-    fn catalog_list_projects(
+    pub(crate) async fn github_repositories(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> PortResult<Vec<GithubRepository>> {
+        let Some(backend) = self.deps.backend.clone() else {
+            return Ok(Vec::new());
+        };
+        let workspace = workspace.clone();
+        let requester = requester.clone();
+        let query = query.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            backend.list_github_repositories(&workspace, &requester, query.as_deref(), limit)
+        })
+        .await
+        .map_err(|_| PortError::new(PortErrorKind::Internal, "GitHub catalog task failed"))?
+    }
+
+    async fn catalog_list_projects(
         &self,
         workspace_id: &WorkspaceId,
         requester_user_id: &UserId,
@@ -585,29 +607,73 @@ impl DaemonRuntime {
             filters.insert("kind".to_string(), json!(kind));
         }
 
-        if q.kind == Some(McpProjectKind::Github) {
-            if self.is_connected_composition() {
-                return Err(PortError::capability_unavailable("githubRepositoryCatalog"));
-            }
-            let page = match discovery_page(
-                Vec::<ProjectRow>::new(),
-                q.limit,
-                q.cursor.as_deref(),
-                &scope,
-                &Value::Object(filters),
-                |p| row_sort_key("github", None, &p.id),
-            )? {
-                Ok(page) => page,
+        let mut rows = Vec::new();
+        if q.kind != Some(McpProjectKind::Github) {
+            let local = match self.local_project_rows(workspace_id, requester_user_id, q)? {
+                Ok(rows) => rows,
                 Err(err) => return Ok(catalog_err(err.code, err.message, err.retryable)),
             };
-            let mut payload = Map::new();
-            payload.insert("ok".to_string(), json!(true));
-            payload.insert("workspaceId".to_string(), json!(workspace_id.0));
-            payload.insert("items".to_string(), json!([]));
-            payload.insert("hasMore".to_string(), json!(page.has_more));
-            return Ok(ok_catalog_json(Value::Object(payload)));
+            rows.extend(local.into_iter().map(|p| (
+                row_sort_key("local", Some(&p.machine_id), &p.id),
+                json!({
+                    "id": p.id, "name": p.name, "kind": "local",
+                    "machineId": p.machine_id, "rootPath": p.root_path, "availability": p.availability,
+                }),
+            )));
         }
+        if q.kind != Some(McpProjectKind::Local) && q.machine_id.is_none() {
+            // A backend without a repository catalog can still list local projects.
+            let repos = match self
+                .github_repositories(workspace_id, requester_user_id, q.query.as_deref(), None)
+                .await
+            {
+                Err(err)
+                    if q.kind.is_none() && err.kind() == PortErrorKind::CapabilityUnavailable =>
+                {
+                    Vec::new()
+                }
+                result => result?,
+            };
+            rows.extend(repos.into_iter().map(|repo| {
+                (
+                    row_sort_key("github", None, &repo.full_name),
+                    json!({
+                        "id": repo.full_name, "name": repo.full_name,
+                        "kind": "github", "repoFullName": repo.full_name,
+                    }),
+                )
+            }));
+        }
+        let page = match discovery_page(
+            rows,
+            q.limit,
+            q.cursor.as_deref(),
+            &scope,
+            &Value::Object(filters),
+            |(key, _)| key.clone(),
+        )? {
+            Ok(page) => page,
+            Err(err) => return Ok(catalog_err(err.code, err.message, err.retryable)),
+        };
+        let items: Vec<Value> = page.items.into_iter().map(|(_, item)| item).collect();
 
+        let mut payload = Map::new();
+        payload.insert("ok".to_string(), json!(true));
+        payload.insert("workspaceId".to_string(), json!(workspace_id.0));
+        payload.insert("items".to_string(), Value::Array(items));
+        payload.insert("hasMore".to_string(), json!(page.has_more));
+        if let Some(next_cursor) = page.next_cursor {
+            payload.insert("nextCursor".to_string(), json!(next_cursor));
+        }
+        Ok(ok_catalog_json(Value::Object(payload)))
+    }
+
+    fn local_project_rows(
+        &self,
+        workspace_id: &WorkspaceId,
+        requester_user_id: &UserId,
+        q: &McpCatalogProjectQuery,
+    ) -> PortResult<Result<Vec<ProjectRow>, McpStructuredError>> {
         let all_machines = if let Some(dp) = &self.data_plane {
             self.load_workspace_machines(dp.as_ref(), workspace_id)?
         } else {
@@ -627,7 +693,7 @@ impl DaemonRuntime {
         let effective_machine_id =
             match self.resolve_machine_filter(q.machine_id.as_deref(), &authorized) {
                 Ok(mid) => mid,
-                Err(err) => return Ok(catalog_err(err.code, err.message, err.retryable)),
+                Err(err) => return Ok(Err(err)),
             };
 
         let mut rows = Vec::new();
@@ -712,42 +778,7 @@ impl DaemonRuntime {
             }
         }
 
-        let page = match discovery_page(
-            rows,
-            q.limit,
-            q.cursor.as_deref(),
-            &scope,
-            &Value::Object(filters),
-            |p| row_sort_key("local", Some(&p.machine_id), &p.id),
-        )? {
-            Ok(page) => page,
-            Err(err) => return Ok(catalog_err(err.code, err.message, err.retryable)),
-        };
-
-        let items: Vec<Value> = page
-            .items
-            .into_iter()
-            .map(|p| {
-                json!({
-                    "id": p.id,
-                    "name": p.name,
-                    "kind": "local",
-                    "machineId": p.machine_id,
-                    "rootPath": p.root_path,
-                    "availability": p.availability,
-                })
-            })
-            .collect();
-
-        let mut payload = Map::new();
-        payload.insert("ok".to_string(), json!(true));
-        payload.insert("workspaceId".to_string(), json!(workspace_id.0));
-        payload.insert("items".to_string(), Value::Array(items));
-        payload.insert("hasMore".to_string(), json!(page.has_more));
-        if let Some(next_cursor) = page.next_cursor {
-            payload.insert("nextCursor".to_string(), json!(next_cursor));
-        }
-        Ok(ok_catalog_json(Value::Object(payload)))
+        Ok(Ok(rows))
     }
 
     fn catalog_list_mcp_servers(
@@ -1378,5 +1409,254 @@ impl DaemonRuntime {
             "workspaceId": workspace_id.0,
             "members": members,
         })))
+    }
+}
+
+/// Resolve an exact enabled repository before emitting a local or remote ProjectRef.
+/// No filesystem work belongs on the dispatching host.
+#[allow(
+    dead_code,
+    reason = "the two create match arms are owned by the parallel orchestration change"
+)]
+impl DaemonRuntime {
+    pub(crate) async fn resolve_github_project(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        context: &Map<String, Value>,
+    ) -> Result<Value, McpStructuredError> {
+        let (name, branch) = github_context(context)?;
+        let repos = self
+            .github_repositories(workspace, requester, Some(name), None)
+            .await
+            .map_err(crate::mcp_session_orchestration::map_port_err)?;
+        github_project_ref(name, branch, repos)
+    }
+}
+
+fn github_context(
+    context: &Map<String, Value>,
+) -> Result<(&str, Option<&str>), McpStructuredError> {
+    let invalid = || {
+        McpStructuredError::new(
+            "INVALID_INPUT",
+            "Expected GitHub owner/repo and optional base branch",
+            false,
+        )
+    };
+    if context.get("kind").and_then(Value::as_str) != Some("github")
+        || context
+            .keys()
+            .any(|k| !matches!(k.as_str(), "kind" | "repo" | "branch"))
+    {
+        return Err(invalid());
+    }
+    let repo = context
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| GithubRepository::valid_full_name(name))
+        .ok_or_else(invalid)?;
+    let branch = match context.get("branch") {
+        None => None,
+        Some(Value::String(s))
+            if !s.trim().is_empty()
+                && !s.trim().starts_with('-')
+                && !s.contains(['\0', '\r', '\n']) =>
+        {
+            Some(s.trim())
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((repo, branch))
+}
+
+fn github_project_ref(
+    name: &str,
+    branch: Option<&str>,
+    repos: Vec<GithubRepository>,
+) -> Result<Value, McpStructuredError> {
+    let repo = repos
+        .into_iter()
+        .find(|r| r.full_name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| {
+            McpStructuredError::new(
+                "PROJECT_NOT_FOUND",
+                "GitHub repository unavailable in this workspace",
+                false,
+            )
+        })?;
+    // ProjectRefSchema requires a branch. Match the TS sender's synthesized
+    // value for older catalogs. The execution host resolves omitted bases via HEAD.
+    let base = branch.or(repo.default_branch.as_deref()).unwrap_or("main");
+    Ok(json!({"kind":"github","repoFullName":repo.full_name,"branch":base}))
+}
+
+/// Target-only preparation after machine and repository authorization. Pass the
+/// original optional branch so an omitted base follows the actual remote HEAD.
+#[allow(
+    dead_code,
+    reason = "target workdir admission is outside the catalog change"
+)]
+pub(crate) async fn prepare_github_worktree(
+    port: Arc<dyn lody_ports::WorktreePort>,
+    session: lody_ports::SessionId,
+    repo: &str,
+    branch: Option<&str>,
+) -> Result<lody_ports::WorktreeLease, McpStructuredError> {
+    if !GithubRepository::valid_full_name(repo) {
+        return Err(McpStructuredError::new(
+            "INVALID_INPUT",
+            "Expected GitHub owner/repo",
+            false,
+        ));
+    }
+    let id = LocalProjectId(format!(
+        "github---{}",
+        repo.to_ascii_lowercase().replace('/', "---")
+    ));
+    let wt = port
+        .resolve_session_worktree_path(&id.0, &session)
+        .map_err(crate::mcp_session_orchestration::map_port_err)?;
+    let bare = wt
+        .parent()
+        .and_then(std::path::Path::parent)
+        .ok_or_else(|| {
+            McpStructuredError::new("INVALID_INPUT", "Invalid managed worktree path", false)
+        })?
+        .join("bare.git");
+    let branch = branch.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        port.acquire_worktree(&id, &bare, &session, branch.as_deref())
+    })
+    .await
+    .map_err(|_| McpStructuredError::new("INTERNAL_ERROR", "GitHub worktree task failed", false))?
+    .map_err(|err| match err.kind() {
+        PortErrorKind::NotFound => {
+            McpStructuredError::new("BRANCH_NOT_FOUND", err.message(), false)
+        }
+        _ => crate::mcp_session_orchestration::map_port_err(err),
+    })
+}
+
+#[cfg(test)]
+mod github_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn target_port_uses_managed_cache_and_reports_missing_branches() {
+        use lody_ports::{SessionId, WorktreePort};
+        use lody_worktree::GitWorktreeManager;
+        use std::path::Path;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(dir)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&root, &["init", "-b", "trunk", "seed"]);
+        run(
+            &root.join("seed"),
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "seed",
+            ],
+        );
+        run(&root, &["clone", "--bare", "seed", "origin.git"]);
+        run(
+            &root,
+            &[
+                "clone",
+                "--bare",
+                "origin.git",
+                "github---org---repo/bare.git",
+            ],
+        );
+        let bare = root.join("github---org---repo/bare.git");
+        let url = "https://github.com/org/repo.git";
+        run(&bare, &["config", "protocol.https.allow", "never"]);
+        run(&bare, &["config", "remote.origin.url", url]);
+        run(
+            &bare,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", root.join("origin.git").display()),
+                url,
+            ],
+        );
+        let port: Arc<dyn WorktreePort> = Arc::new(GitWorktreeManager::new(&root));
+        let sid = SessionId("child".into());
+        let lease = prepare_github_worktree(port.clone(), sid.clone(), "Org/Repo", None)
+            .await
+            .unwrap();
+        assert_eq!(lease.base_branch.as_deref(), Some("trunk"));
+        assert_eq!(
+            lease.worktree_path,
+            port.resolve_session_worktree_path("github---Org---Repo", &sid)
+                .unwrap()
+        );
+        let err = prepare_github_worktree(port, SessionId("next".into()), "Org/Repo", Some("main"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "BRANCH_NOT_FOUND");
+    }
+
+    #[test]
+    fn dispatch_requires_exact_enabled_name_and_sends_only_project_fields() {
+        let enabled = || {
+            vec![GithubRepository {
+                full_name: "Org/Repo".into(),
+                default_branch: Some("trunk".into()),
+            }]
+        };
+        let wc = json!({"kind":"github","repo":"org/repo","branch":"feature/topic"});
+        let (repo, branch) = github_context(wc.as_object().unwrap()).unwrap();
+        assert_eq!(
+            github_project_ref(repo, branch, enabled()).unwrap(),
+            json!({"kind":"github","repoFullName":"Org/Repo","branch":"feature/topic"})
+        );
+        assert_eq!(
+            github_project_ref(repo, None, enabled()).unwrap()["branch"],
+            "trunk"
+        );
+        assert_eq!(
+            github_project_ref("org/rep", None, enabled())
+                .unwrap_err()
+                .code,
+            "PROJECT_NOT_FOUND"
+        );
+        for invalid in [
+            json!({"kind":"github","repo":"../repo"}),
+            json!({"kind":"github","repo":"org/repo","worktree":false}),
+            json!({"kind":"github","repo":"org/repo","branch":"--detach"}),
+        ] {
+            assert_eq!(
+                github_context(invalid.as_object().unwrap())
+                    .unwrap_err()
+                    .code,
+                "INVALID_INPUT"
+            );
+        }
     }
 }

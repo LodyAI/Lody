@@ -299,7 +299,48 @@ pub trait E2eeControlPort: Send + Sync {
     fn iroh_relays(&self) -> Option<&IrohRelaySet>;
 }
 
+/// Workspace-enabled repository visible to the delegated requester.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubRepository {
+    pub full_name: String,
+    /// The current cloud contract can omit this. Resolve HEAD on the execution host.
+    pub default_branch: Option<String>,
+}
+
+impl GithubRepository {
+    /// Accept only the owner/name form used in project metadata and cache keys.
+    pub fn valid_full_name(name: &str) -> bool {
+        let Some((owner, repo)) = name.split_once('/') else {
+            return false;
+        };
+        let valid = |part: &str, max| {
+            part.len() <= max
+                && part
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && !part.contains("..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        };
+        valid(owner, 39) && !owner.contains("---") && !owner.ends_with('-') && valid(repo, 100)
+    }
+}
+
 pub trait BackendPort: Send + Sync {
+    /// List enabled repositories in server order. Apply case-insensitive substring
+    /// matching before the optional limit. Mixed-project cursors belong to the caller.
+    fn list_github_repositories(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _requester: &UserId,
+        _query: Option<&str>,
+        _limit: Option<usize>,
+    ) -> PortResult<Vec<GithubRepository>> {
+        Err(PortError::capability_unavailable("githubRepositoryCatalog"))
+    }
+
     fn profile(&self) -> &BackendProfile;
     fn capabilities(&self) -> &CapabilitySet {
         &self.profile().discovery.capabilities

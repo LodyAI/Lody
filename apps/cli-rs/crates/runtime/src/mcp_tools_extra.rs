@@ -500,12 +500,29 @@ impl DaemonRuntime {
             "localProjects".to_string(),
             Value::Array(local_projects_json),
         );
+        let repo_query = req
+            .repo_query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut repos = Vec::new();
+        if let Some(query) = repo_query {
+            let matches = self
+                .github_repositories(
+                    &req.workspace_id,
+                    &requester_uid,
+                    Some(query),
+                    Some(MAX_CREATE_OPTIONS_MATCHES),
+                )
+                .await?;
+            repos.extend(matches.into_iter().take(MAX_CREATE_OPTIONS_MATCHES).map(|repo| {
+                // enabledOnly is enforced by the requester-scoped catalog.
+                json!({"fullName":repo.full_name, "defaultBranch":repo.default_branch, "linked":true})
+            }));
+        }
         resp.insert(
             "githubRepos".to_string(),
-            json!({
-                "queryRequired": req.repo_query.is_none(),
-                "items": [],
-            }),
+            json!({"queryRequired": repo_query.is_none(), "items": repos}),
         );
         Ok(ok_json(Value::Object(resp)))
     }
