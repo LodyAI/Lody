@@ -1574,4 +1574,84 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
+
+    /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
+    fn today_read(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _action: &str,
+        _args: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("lody_today"))
+    }
+
+    /// Mutates workspace Today outline notes for MCP `lody_today_edit`.
+    fn today_edit(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _action: &str,
+        _args: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("lody_today_edit"))
+    }
+
+    /// Submits concise product feedback from an MCP agent session (`lody_feedback`).
+    fn submit_agent_feedback(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _feedback: &str,
+        _cli_version: &str,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("lody_feedback"))
+    }
+
+    /// Controls native iOS Simulator or Android Emulator preview for MCP `lody_simulator_preview`.
+    fn simulator_preview_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _platform: &str,
+        _command: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("lody_simulator_preview"))
+    }
+
+    /// Proposes a schedule with optional `destination` and `target` routing fields.
+    /// Defaults to forwarding the core proposal fields through `AppCommand::ProposeSchedule`.
+    #[allow(clippy::too_many_arguments)]
+    fn propose_schedule_with_options(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &SessionId,
+        request_id: String,
+        title: String,
+        prompt_text: String,
+        rule: Value,
+        _destination: Option<Value>,
+        _target: Option<Value>,
+    ) -> PortResult<ScheduleProposalOutcome> {
+        match self.execute(
+            caller,
+            AppCommand::ProposeSchedule {
+                workspace_id: workspace_id.clone(),
+                invoking_session_id: invoking_session_id.clone(),
+                request_id,
+                title,
+                prompt_text,
+                rule,
+            },
+        )? {
+            AppResponse::ScheduleProposed(out) => Ok(out),
+            _ => Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected schedule proposal response",
+            )),
+        }
+    }
 }

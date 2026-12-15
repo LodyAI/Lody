@@ -22,6 +22,12 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
+#[path = "mcp_feedback.rs"]
+mod mcp_feedback;
+#[path = "mcp_simulator_preview.rs"]
+mod mcp_simulator_preview;
+#[path = "mcp_today.rs"]
+mod mcp_today;
 #[path = "mcp_upload.rs"]
 mod mcp_upload;
 
@@ -410,7 +416,26 @@ fn builtin_mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "command": { "type": "string" }
+                    "command": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100,
+                        "description": "Command name; omit for the command index."
+                    },
+                    "action": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 100,
+                        "description": "One action of an action tool."
+                    },
+                    "detail": {
+                        "type": "string",
+                        "enum": ["full"]
+                    },
+                    "section": {
+                        "type": "string",
+                        "enum": ["batch", "legacy"]
+                    }
                 },
                 "additionalProperties": false
             }
@@ -543,12 +568,12 @@ fn builtin_mcp_tool_definitions() -> Value {
                     "direction": { "type": "string", "enum": ["backward", "forward"], "description": "Pagination direction. Defaults to backward." },
                     "role": { "type": "string", "enum": ["user", "assistant", "all"], "description": "Filter content to user prompts, assistant replies, or all (default)." },
                     "since": { "type": "string", "description": "Filter to turns updated on or after this ISO timestamp." },
-                    "maxChars": { "type": "integer", "minimum": 100, "maximum": 100000, "description": "Optional character cap across all turns." },
-                    "maxTokens": { "type": "integer", "minimum": 500, "maximum": 32000, "description": "Optional token budget (500-32000). Defaults to 8000." },
+                    "maxChars": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Truncate each entry text to this many characters; cut entries carry truncated and originalChars. With turnId: exact characters to read." },
+                    "maxTokens": { "type": "integer", "minimum": 1, "maximum": 32000, "description": "Estimated token budget for the response (default 8000, max 32000) to avoid host tool-output truncation." },
                     "format": { "type": "string", "enum": ["compact", "json"], "description": "Output format: json (default) or compact markdown text." },
                     "turnId": { "type": "string", "description": "Inspect one specific turn in detail with offset paging." },
                     "offset": { "type": "integer", "minimum": 0, "description": "Character offset within the turn when turnId is set." },
-                    "verbose": { "type": "boolean", "description": "Include detailed tool call arguments and output summaries." }
+                    "verbose": { "type": "boolean", "description": "Return complete author records." }
                 },
                 "additionalProperties": false
             }
@@ -598,8 +623,15 @@ fn builtin_mcp_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["propose", "propose_edit", "pause"] },
-                    "arguments": { "type": "object" }
+                    "action": {
+                        "type": "string",
+                        "enum": ["propose", "propose_edit", "pause"],
+                        "description": "propose | propose_edit | pause"
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "Fields of the chosen action; lody_help({command, action}) lists them."
+                    }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -740,7 +772,11 @@ fn builtin_mcp_tool_definitions() -> Value {
                 "additionalProperties": false
             }
         },
-        mcp_upload::upload_tool_definition()
+        mcp_upload::upload_tool_definition(),
+        mcp_today::today_tool_definition(),
+        mcp_today::today_edit_tool_definition(),
+        mcp_feedback::feedback_tool_definition(),
+        mcp_simulator_preview::simulator_preview_tool_definition()
     ])
 }
 
@@ -758,6 +794,146 @@ fn mcp_tool_result(payload: &Value, is_error: bool) -> Value {
 
 fn mcp_error_code(err: &PortError) -> &'static str {
     crate::error_map::mcp_tool_error_code(err)
+}
+
+fn validate_schedule_destination(raw: &Value) -> Result<Value, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("destination must be an object".to_string());
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "destination.kind is required".to_string())?;
+    match kind {
+        "new_session" | "own_session" => {
+            if obj.len() != 1 {
+                return Err(format!("destination.{kind} does not accept extra fields"));
+            }
+            Ok(json!({ "kind": kind }))
+        }
+        "existing_session" => {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "kind" | "sessionId") {
+                    return Err(format!("Unrecognized key in destination: '{key}'"));
+                }
+            }
+            let session_id = obj
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "destination.sessionId is required for existing_session".to_string()
+                })?;
+            Ok(json!({ "kind": "existing_session", "sessionId": session_id }))
+        }
+        other => Err(format!(
+            "Invalid destination.kind '{other}': expected new_session, own_session, or existing_session"
+        )),
+    }
+}
+
+fn validate_schedule_project_ref(raw: &Value) -> Result<Value, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("target.project must be an object".to_string());
+    };
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "target.project.kind is required".to_string())?;
+    match kind {
+        "github" => {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "kind" | "repoFullName" | "branch") {
+                    return Err(format!("Unrecognized key in target.project: '{key}'"));
+                }
+            }
+            let repo = obj
+                .get("repoFullName")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "target.project.repoFullName is required".to_string())?;
+            let branch = obj
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "target.project.branch is required".to_string())?;
+            Ok(json!({ "kind": "github", "repoFullName": repo, "branch": branch }))
+        }
+        "local" => {
+            for key in obj.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "kind" | "localProjectId" | "branch" | "githubRepoFullName" | "useWorktree"
+                ) {
+                    return Err(format!("Unrecognized key in target.project: '{key}'"));
+                }
+            }
+            let local_project_id = obj
+                .get("localProjectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "target.project.localProjectId is required".to_string())?;
+            let mut out = serde_json::Map::new();
+            out.insert("kind".into(), "local".into());
+            out.insert("localProjectId".into(), local_project_id.into());
+            if let Some(v) = obj.get("branch") {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "target.project.branch must be a non-empty string".to_string()
+                    })?;
+                out.insert("branch".into(), s.into());
+            }
+            if let Some(v) = obj.get("githubRepoFullName") {
+                let s = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "target.project.githubRepoFullName must be a non-empty string".to_string()
+                    })?;
+                out.insert("githubRepoFullName".into(), s.into());
+            }
+            if let Some(v) = obj.get("useWorktree") {
+                let b = v
+                    .as_bool()
+                    .ok_or_else(|| "target.project.useWorktree must be a boolean".to_string())?;
+                out.insert("useWorktree".into(), b.into());
+            }
+            Ok(Value::Object(out))
+        }
+        other => Err(format!(
+            "Invalid target.project.kind '{other}': expected github or local"
+        )),
+    }
+}
+
+fn validate_schedule_target(raw: &Value) -> Result<Value, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("target must be an object".to_string());
+    };
+    let mut out = serde_json::Map::new();
+    for (key, val) in obj {
+        match key.as_str() {
+            "agentConfigId" | "agentRoleId" | "machineId" | "projectId" => {
+                let s = val
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("target.{key} must be a non-empty string"))?;
+                out.insert(key.clone(), s.into());
+            }
+            "project" => {
+                out.insert("project".into(), validate_schedule_project_ref(val)?);
+            }
+            other => return Err(format!("Unrecognized key in target: '{other}'")),
+        }
+    }
+    Ok(Value::Object(out))
 }
 
 async fn execute_tool_call(
@@ -789,45 +965,10 @@ async fn execute_tool_call(
 
     match tool_name {
         "lody_help" => {
-            let all_tools = builtin_mcp_tool_definitions();
-            match args
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "index")
-            {
-                Some(target) => {
-                    let found = all_tools.as_array().and_then(|items| {
-                        items
-                            .iter()
-                            .find(|t| t.get("name").and_then(Value::as_str) == Some(target))
-                            .cloned()
-                    });
-                    match found {
-                        Some(tool) => mcp_tool_result(
-                            &json!({
-                                "command": target,
-                                "tool": tool,
-                            }),
-                            false,
-                        ),
-                        None => mcp_tool_result(
-                            &json!({
-                                "ok": false,
-                                "code": "NOT_FOUND",
-                                "error": format!("unknown Lody MCP command '{target}'"),
-                            }),
-                            true,
-                        ),
-                    }
-                }
-                None => mcp_tool_result(
-                    &json!({
-                        "command": "index",
-                        "tools": all_tools,
-                    }),
-                    false,
-                ),
+            if args.get("detail").and_then(Value::as_str) == Some("summary") {
+                crate::mcp_skills::handle_lody_help_enhanced(&json!({ "detail": "invalid" }))
+            } else {
+                crate::mcp_skills::handle_lody_help_enhanced(args)
             }
         }
         "lody_session_list" => {
@@ -889,41 +1030,88 @@ async fn execute_tool_call(
         "lody_schedule" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("");
             let sub = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let cmd = match action {
-                "propose" => {
-                    let Some(request_id) = sub.get("requestId").and_then(Value::as_str) else {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "requestId is required" }),
-                            true,
-                        );
-                    };
-                    let Some(title) = sub.get("title").and_then(Value::as_str) else {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "title is required" }),
-                            true,
-                        );
-                    };
-                    let Some(prompt_text) = sub.get("prompt").and_then(Value::as_str) else {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "prompt is required" }),
-                            true,
-                        );
-                    };
-                    let Some(rule) = sub.get("rule").cloned() else {
-                        return mcp_tool_result(
-                            &json!({ "ok": false, "code": "INVALID_INPUT", "error": "rule is required" }),
-                            true,
-                        );
-                    };
-                    AppCommand::ProposeSchedule {
-                        workspace_id: ctx.workspace_id.clone(),
-                        invoking_session_id: ctx.session_id.clone(),
-                        request_id: request_id.to_string(),
-                        title: title.to_string(),
-                        prompt_text: prompt_text.to_string(),
+            if action == "propose" {
+                let Some(request_id) = sub.get("requestId").and_then(Value::as_str) else {
+                    return mcp_tool_result(
+                        &json!({ "ok": false, "code": "INVALID_INPUT", "error": "requestId is required" }),
+                        true,
+                    );
+                };
+                let Some(title) = sub.get("title").and_then(Value::as_str) else {
+                    return mcp_tool_result(
+                        &json!({ "ok": false, "code": "INVALID_INPUT", "error": "title is required" }),
+                        true,
+                    );
+                };
+                let Some(prompt_text) = sub.get("prompt").and_then(Value::as_str) else {
+                    return mcp_tool_result(
+                        &json!({ "ok": false, "code": "INVALID_INPUT", "error": "prompt is required" }),
+                        true,
+                    );
+                };
+                let Some(rule) = sub.get("rule").cloned() else {
+                    return mcp_tool_result(
+                        &json!({ "ok": false, "code": "INVALID_INPUT", "error": "rule is required" }),
+                        true,
+                    );
+                };
+                let destination = match sub.get("destination") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => match validate_schedule_destination(raw) {
+                        Ok(valid) => Some(valid),
+                        Err(msg) => {
+                            return mcp_tool_result(
+                                &json!({ "ok": false, "code": "INVALID_INPUT", "error": msg }),
+                                true,
+                            );
+                        }
+                    },
+                };
+                let target = match sub.get("target") {
+                    None | Some(Value::Null) => None,
+                    Some(raw) => match validate_schedule_target(raw) {
+                        Ok(valid) => Some(valid),
+                        Err(msg) => {
+                            return mcp_tool_result(
+                                &json!({ "ok": false, "code": "INVALID_INPUT", "error": msg }),
+                                true,
+                            );
+                        }
+                    },
+                };
+                let workspace_id = ctx.workspace_id.clone();
+                let invoking_session_id = ctx.session_id.clone();
+                let request_id = request_id.to_string();
+                let title = title.to_string();
+                let prompt_text = prompt_text.to_string();
+                return match tokio::task::spawn_blocking(move || {
+                    service.propose_schedule_with_options(
+                        &caller,
+                        &workspace_id,
+                        &invoking_session_id,
+                        request_id,
+                        title,
+                        prompt_text,
                         rule,
-                    }
-                }
+                        destination,
+                        target,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(out)) => mcp_tool_result(&json!({ "ok": true, "proposal": out }), false),
+                    Ok(Err(err)) => mcp_tool_result(
+                        &json!({
+                            "ok": false,
+                            "code": mcp_error_code(&err),
+                            "error": err.message,
+                        }),
+                        true,
+                    ),
+                    Err(err) => mcp_tool_result(&json!({ "error": err.to_string() }), true),
+                };
+            }
+            let cmd = match action {
                 "propose_edit" => {
                     let Some(schedule_id) = sub.get("scheduleId").and_then(Value::as_str) else {
                         return mcp_tool_result(
@@ -1207,6 +1395,18 @@ async fn execute_tool_call(
             }
         }
         mcp_upload::UPLOAD_TOOL_NAME => mcp_upload::handle_mcp_lody_upload(st, ctx, args).await,
+        mcp_today::TODAY_TOOL_NAME => {
+            mcp_today::handle_mcp_lody_today(st, ctx, principal, args).await
+        }
+        mcp_today::TODAY_EDIT_TOOL_NAME => {
+            mcp_today::handle_mcp_lody_today_edit(st, ctx, principal, args).await
+        }
+        mcp_feedback::FEEDBACK_TOOL_NAME => {
+            mcp_feedback::handle_mcp_lody_feedback(st, ctx, principal, args).await
+        }
+        mcp_simulator_preview::SIMULATOR_PREVIEW_TOOL_NAME => {
+            mcp_simulator_preview::handle_mcp_lody_simulator_preview(st, ctx, principal, args).await
+        }
         unknown => mcp_tool_result(
             &json!({ "error": format!("unknown Lody MCP tool '{unknown}'") }),
             true,
@@ -1611,26 +1811,8 @@ async fn process_single_jsonrpc(
     let id = id_opt?;
 
     match method {
-        "initialize" => {
-            let proto = params
-                .get("protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("2025-03-26");
-            Some(json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": proto,
-                    "capabilities": {
-                        "tools": { "listChanged": false }
-                    },
-                    "serverInfo": {
-                        "name": "lody",
-                        "version": st.version,
-                    }
-                }
-            }))
-        }
+        "initialize" | "server/discover" | "skills/list" | "skills/get" | "resources/list"
+        | "resources/read" => crate::mcp_skills::dispatch(&req),
         "ping" => Some(json!({
             "jsonrpc": "2.0",
             "id": id,
