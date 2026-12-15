@@ -1,7 +1,6 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtom, useAtomValue } from 'jotai';
 import { atomWithStorage } from 'jotai/utils';
-import { PlatformContext } from '@lody/platform/react';
 import {
   machineSupportsGitHostControl,
   GitLabRepoRefSchema,
@@ -13,11 +12,17 @@ import {
   type MachineViewMeta,
 } from '@lody/shared';
 import { currentWorkspaceIdAtom, userAtom } from '@/atoms';
-import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
-import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
+import {
+  useLegacyWorkspaceMutation,
+  useLegacyWorkspaceQuery,
+} from '@/hooks/use-legacy-workspace-query';
+import { useIsWorkspaceAdmin, useMachineAccessMap } from '@/hooks/use-machine-access';
+import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { cloudOperations } from '@/lib/cloud-api-operations';
+import { resolveMachineGitLabPolicy } from '@/lib/machine-access';
 import { toast } from '@/lib/toast';
+import type { MachineVisibilityAccess } from '@/lib/visible-machine-index';
 
 const REPOS_CACHE_TTL_MS = 60_000;
 const BRANCHES_CACHE_TTL_MS = 30_000;
@@ -214,23 +219,30 @@ const projectsAtom = atomWithStorage<Record<string, Project[]>>(
   { getOnInit: true }
 );
 
+const EMPTY_VISIBILITY_ACCESS_MAP: ReadonlyMap<MachineId, MachineVisibilityAccess> = new Map();
+
 export function useGitLabProjects() {
   const workspace = useAtomValue(currentWorkspaceIdAtom);
   const user = useAtomValue(userAtom);
-  const runtime = useAtomValue(activeWorkspaceRuntimeAtom);
-  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
-  const rawMachines = useAtomValue(getMachineMetaMapAtom);
-  const platform = useContext(PlatformContext);
-  const cloudApi = platform?.capabilities.has('remoteMachines') ? platform.cloudApi : null;
-  const queryCloudProjects = Boolean(cloudApi && workspace && runtime?.contentMode !== 'e2ee');
-  const cloudRows = cloudApi?.useQuery(
+  const isWorkspaceAdmin = useIsWorkspaceAdmin(workspace);
+  const visibleMachines = useVisibleMachineMetas({
+    includeMachineFlock: false,
+    syncMachineFlock: false,
+  });
+  const machineAccessMap = useMachineAccessMap({
+    machines: visibleMachines.machines,
+    accessByMachineId: visibleMachines.accessByMachineId ?? EMPTY_VISIBILITY_ACCESS_MAP,
+    workspaceId: workspace,
+    isWorkspaceAdmin,
+  });
+  const cloudRows = useLegacyWorkspaceQuery(
     cloudOperations.machines.listCloudMachineGitLabProjects,
-    queryCloudProjects && workspace ? { workspaceId: workspace } : 'skip'
+    workspace ? { workspaceId: workspace } : 'skip'
   );
-  const setCloudProjectEnabled = cloudApi?.useMutation(
+  const setCloudProjectEnabled = useLegacyWorkspaceMutation(
     cloudOperations.machines.setCloudMachineGitLabProjectEnabled
   );
-  const removeCloudInstanceProjects = cloudApi?.useMutation(
+  const removeCloudInstanceProjects = useLegacyWorkspaceMutation(
     cloudOperations.machines.removeCloudMachineGitLabInstanceProjects
   );
   const [stored, setStored] = useAtom(projectsAtom);
@@ -238,27 +250,15 @@ export function useGitLabProjects() {
     (machineId: MachineId) => JSON.stringify([user?.id, workspace, machineId]),
     [user?.id, workspace]
   );
-  const isCloudMachine = useCallback(
-    (machineId: MachineId): boolean => {
-      if (cloudMachinesById.has(machineId)) return true;
-      const meta = rawMachines.get(machineId);
-      if (meta?.hostType === 'cloud') return true;
-      return Boolean(workspace && meta?.ownerUserId === `svc_ws_${workspace}`);
-    },
-    [cloudMachinesById, rawMachines, workspace]
-  );
-  const isTeammatePersonalMachine = useCallback(
-    (machineId: MachineId): boolean => {
-      if (isCloudMachine(machineId)) return false;
-      const ownerUserId = rawMachines.get(machineId)?.ownerUserId;
-      return Boolean(ownerUserId && user?.id && ownerUserId !== user.id);
-    },
-    [isCloudMachine, rawMachines, user?.id]
+  const policyForMachine = useCallback(
+    (machineId: MachineId) => resolveMachineGitLabPolicy(machineAccessMap.get(machineId)),
+    [machineAccessMap]
   );
   const forMachine = useCallback(
     (machineId: MachineId | null | undefined): GitHostRepositorySummary[] => {
       if (!machineId) return [];
-      if (isCloudMachine(machineId)) {
+      const policy = policyForMachine(machineId);
+      if (policy === 'cloud_admin' || policy === 'cloud_member_readonly') {
         return (cloudRows ?? [])
           .filter((row) => row.machineId === machineId)
           .flatMap((row) => {
@@ -278,7 +278,7 @@ export function useGitLabProjects() {
             ];
           });
       }
-      if (isTeammatePersonalMachine(machineId)) return [];
+      if (policy !== 'personal_owner') return [];
       const projects = stored?.[scope(machineId)];
       if (!Array.isArray(projects)) return [];
       return projects.flatMap((project) => {
@@ -294,23 +294,24 @@ export function useGitLabProjects() {
         ];
       });
     },
-    [cloudRows, isCloudMachine, isTeammatePersonalMachine, scope, stored]
+    [cloudRows, policyForMachine, scope, stored]
   );
   const update = useCallback(
     (
       machineId: MachineId,
       change: { project: Project; enabled: boolean } | { removeInstance: string }
     ) => {
-      if (isCloudMachine(machineId)) {
+      const policy = policyForMachine(machineId);
+      if (policy === 'cloud_admin') {
         if (!workspace) return;
         const run =
           'removeInstance' in change
-            ? removeCloudInstanceProjects?.({
+            ? removeCloudInstanceProjects({
                 workspaceId: workspace,
                 machineId,
                 instanceId: change.removeInstance,
               })
-            : setCloudProjectEnabled?.({
+            : setCloudProjectEnabled({
                 workspaceId: workspace,
                 machineId,
                 instanceId: change.project.instanceId,
@@ -319,11 +320,12 @@ export function useGitLabProjects() {
                 defaultBranch: change.project.defaultBranch,
                 enabled: change.enabled,
               });
-        void run?.catch((err: unknown) => {
+        void run.catch((err: unknown) => {
           toast.error(err instanceof Error ? err.message : 'Failed to update GitLab project.');
         });
         return;
       }
+      if (policy !== 'personal_owner') return;
       const key = scope(machineId);
       setStored((previous) => {
         const items = previous?.[key];
@@ -342,7 +344,7 @@ export function useGitLabProjects() {
       });
     },
     [
-      isCloudMachine,
+      policyForMachine,
       removeCloudInstanceProjects,
       scope,
       setCloudProjectEnabled,

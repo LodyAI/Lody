@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   assertSafeRepoId,
+  classifyGitHostControlScope,
   DEFAULT_GITHUB_BASE_URL,
   DEFAULT_GITLAB_BASE_URL,
   deriveGitHostInstanceId,
@@ -303,5 +304,23 @@ describe('GitLab MR URL parsing and security boundaries', () => {
         repoPath: 'org/../escape',
       }).success
     ).toBe(false);
+  });
+
+  it('classifies manage vs repo-scoped Git-host control operations', () => {
+    expect(classifyGitHostControlScope({ action: 'list' })).toEqual({ scope: 'manage' });
+    expect(classifyGitHostControlScope({ action: 'list-repos' })).toEqual({ scope: 'manage' });
+    expect(
+      classifyGitHostControlScope({
+        action: 'list-branches',
+        remoteRepo: {
+          provider: 'gitlab',
+          baseUrl: 'https://gitlab.com',
+          repoPath: 'Acme/App',
+        },
+      })
+    ).toEqual({
+      scope: 'repo',
+      repoKey: 'gitlab|https://gitlab.com|acme/app',
+    });
   });
 });

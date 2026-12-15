@@ -1717,23 +1717,20 @@ export class SessionDispatchWatcher {
       // outcome falls through to the pre-started backend verify DAG node, so the
       // dominant "owner sending to their own machine" case skips the blocking wait
       // while still using the prepared-turn execution path.
-      const bypassMemberCacheForGitLab =
-        Boolean(gitlabRepoKey) && requesterUserId !== this.deps.currentUserId;
       const localAccess = this.deps.encryptedWorkspace
         ? ({ outcome: 'allow' } as const)
-        : bypassMemberCacheForGitLab
-          ? ({ outcome: 'remote' } as const)
-          : this.deps.accessPolicy && this.deps.currentUserId
-            ? await Effect.runPromise(
-                this.deps.accessPolicy.decide({
-                  workspaceId: this.deps.workspaceId,
-                  currentUserId: this.deps.currentUserId,
-                  requesterUserId,
-                  machineId: this.deps.machineId,
-                  ...(localProjectId ? { localProjectId } : {}),
-                })
-              )
-            : ({ outcome: 'remote' } as const);
+        : this.deps.accessPolicy && this.deps.currentUserId
+          ? await Effect.runPromise(
+              this.deps.accessPolicy.decide({
+                workspaceId: this.deps.workspaceId,
+                currentUserId: this.deps.currentUserId,
+                requesterUserId,
+                machineId: this.deps.machineId,
+                ...(localProjectId ? { localProjectId } : {}),
+                ...(gitlabRepoKey ? { gitlabRepoKey } : {}),
+              })
+            )
+          : ({ outcome: 'remote' } as const);
       if (!isActive()) {
         outcome = 'stale-lifecycle';
         return;

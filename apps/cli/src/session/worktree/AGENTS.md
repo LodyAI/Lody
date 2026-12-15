@@ -58,10 +58,11 @@ and file responsibilities: [../README.md](../README.md).
   correct workspace never takes the pointer back. A session in workspace A would then
   authenticate through B's token manager and fail with `repo_not_linked` →
   `terminal prompts disabled`.
-- Keep `WorktreeGitAuth` per-call on shared `WorktreeManager` instances, append GitLab config
-  via `appendGitConfigEnvOverlay`, and restore evicted `gitlab` parents in `resolveSharedWorkdir`
-  ([git-hosts](../../lib/git-hosts/AGENTS.md)). The GitHub helper's
-  connection-refused fallback is scoped by `LODY_GIT_CRED_BROKER_STATE_FILE`
+- Pass `GitCredentialBrokerAuth` per-call on shared `WorktreeManager` instances for both
+  GitHub and GitLab remotes (never embed PATs in `GIT_CONFIG_*`), forward
+  `LODY_GITLAB_CRED_BASE_URL` in `brokerAuth.transportEnv` for GitLab, and restore evicted
+  `gitlab` parents in `resolveSharedWorkdir` ([git-hosts](../../lib/git-hosts/AGENTS.md)). The
+  credential helper's connection-refused fallback is scoped by `LODY_GIT_CRED_BROKER_STATE_FILE`
   (per-workspace `broker-<workspaceId>.json`) for the same reason. Diagnostics must probe the
   same broker the failing command used, or they report a misroute as the caller's workspace
   lacking the repo link. Regression test: `worktree-manager-broker-auth.test.ts`.

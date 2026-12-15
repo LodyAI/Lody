@@ -74,10 +74,11 @@ export interface SessionConfig {
   repoId?: RepoId;
   /** GitHub repository URL for cloning */
   githubRepoUrl?: string;
-  /** Per-call GitLab HTTPS clone URL and scoped `GIT_CONFIG_*` entries, kept ephemeral in memory. */
+  /** Secret-free GitLab HTTPS clone URL and host-scoped TLS overrides, kept ephemeral in memory. */
   gitlabTransport?: {
+    baseUrl: string;
     cloneUrl: string;
-    configEntries: ReadonlyArray<readonly [string, string]>;
+    tlsConfigEntries: ReadonlyArray<readonly [string, string]>;
   };
   /** GitHub worktree setup config passed from workspace-scoped repo settings. */
   worktreeSetup?: WorktreeSetupScriptConfig;

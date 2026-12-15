@@ -615,23 +615,24 @@ Host corp-gl
       tls: { caFile: '/etc/ssl/corp-ca.pem' },
     });
 
-    const gitTransport = await service.resolveGitLabGitTransport({
+    const gitTransport = service.resolveGitLabGitTransport({
       provider: 'gitlab',
       baseUrl: 'https://git.corp.internal/subpath',
       repoPath: 'org/team/app',
     });
+    expect(gitTransport.baseUrl).toBe('https://git.corp.internal/subpath');
     expect(gitTransport.cloneUrl).toBe('https://git.corp.internal/subpath/org/team/app.git');
     expect(gitTransport.cloneUrl).not.toContain('glpat-');
-    expect(gitTransport.configEntries).toEqual(
-      expect.arrayContaining([
-        [
-          'http.https://git.corp.internal/subpath.extraHeader',
-          expect.stringContaining('Authorization: Basic '),
-        ],
-        ['credential.https://git.corp.internal/subpath.helper', ''],
-        ['http.https://git.corp.internal/subpath.sslCAInfo', '/etc/ssl/corp-ca.pem'],
-      ])
-    );
+    expect(gitTransport.tlsConfigEntries).toEqual([
+      ['http.https://git.corp.internal/subpath.sslCAInfo', '/etc/ssl/corp-ca.pem'],
+    ]);
+    await expect(
+      service.resolveGitLabRawToken({
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/subpath',
+        repoPath: 'org/team/app',
+      })
+    ).resolves.toEqual({ token: 'glpat-secret-token' });
 
     const mergedOverlay = appendGitConfigEnvOverlay(
       {
@@ -639,14 +640,11 @@ Host corp-gl
         GIT_CONFIG_KEY_0: 'http.proxy',
         GIT_CONFIG_VALUE_0: 'http://proxy.corp.internal:3128',
       },
-      gitTransport.configEntries
+      gitTransport.tlsConfigEntries
     );
-    expect(mergedOverlay.GIT_CONFIG_COUNT).toBe('4');
+    expect(mergedOverlay.GIT_CONFIG_COUNT).toBe('2');
     expect(mergedOverlay.GIT_CONFIG_KEY_0).toBeUndefined();
-    expect(mergedOverlay.GIT_CONFIG_KEY_1).toBe(
-      'http.https://git.corp.internal/subpath.extraHeader'
-    );
-    expect(mergedOverlay.GIT_CONFIG_KEY_3).toBe('http.https://git.corp.internal/subpath.sslCAInfo');
+    expect(mergedOverlay.GIT_CONFIG_KEY_1).toBe('http.https://git.corp.internal/subpath.sslCAInfo');
   });
 
   it('propagates sub-request 401s to invalidate cached tokens, caps large diffs, scopes /changes fallback to 404/405, and probes merged branchExists + binary files', async () => {

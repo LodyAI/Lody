@@ -302,7 +302,12 @@ process.exit(result.status ?? 1);
           acquireContext: () =>
             Effect.acquireRelease(
               Effect.sync(() => ({
-                context: { sessionId: context, requesterUserId: context, machineId: 'machine' },
+                context: {
+                  kind: 'github' as const,
+                  sessionId: context,
+                  requesterUserId: context,
+                  machineId: 'machine',
+                },
                 contextToken: context,
                 stateFilePath,
                 contextFilePath: stateFilePath + '.contexts/' + context + '.json',

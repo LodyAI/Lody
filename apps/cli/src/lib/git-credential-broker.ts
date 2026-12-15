@@ -37,13 +37,21 @@ export const BROKER_STATE_FILE_CONTAINER_PATH = '/home/node/.lody/broker.json';
 export const LODY_GIT_CRED_CONTEXT_TOKEN_ENV = 'LODY_GIT_CRED_CONTEXT_TOKEN';
 export const LODY_GIT_CRED_CONTEXT_FILE_ENV = 'LODY_GIT_CRED_CONTEXT_FILE';
 
-export type GitCredentialBrokerSessionContext = {
-  nativeRepositories?: readonly string[];
-  gitlabRepo?: GitLabRepoRef;
-  sessionId: string;
-  requesterUserId: string;
-  machineId: string;
-};
+export type GitCredentialBrokerSessionContext =
+  | {
+      kind: 'github';
+      nativeRepositories?: readonly string[];
+      sessionId: string;
+      requesterUserId: string;
+      machineId: string;
+    }
+  | {
+      kind: 'gitlab';
+      gitlabRepo: Readonly<GitLabRepoRef>;
+      sessionId: string;
+      requesterUserId: string;
+      machineId: string;
+    };
 
 /** A capability owned by one runtime, never looked up by logical Session ID. */
 export interface GitCredentialLease {
@@ -76,10 +84,20 @@ const matchesGitLabCredentialRequest = (
   expected: GitLabRepoRef,
   request: { protocol: string; host: string; path: string }
 ): boolean => {
+  const protocol = request.protocol.trim().toLowerCase();
+  if (protocol !== 'http' && protocol !== 'https') {
+    return false;
+  }
+  if (!request.host || /[@/?#\\\s]/.test(request.host) || /[?#\\]/.test(request.path)) {
+    return false;
+  }
   try {
     const target = new URL(`${expected.baseUrl.replace(/\/+$/g, '')}/${expected.repoPath}`);
     const cleanPath = request.path.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-    const actual = new URL(`${request.protocol}://${request.host}/${cleanPath}`);
+    const actual = new URL(`${protocol}://${request.host}/${cleanPath}`);
+    if (actual.username || actual.password || actual.search || actual.hash) {
+      return false;
+    }
     return (
       actual.protocol === target.protocol &&
       actual.host.toLowerCase() === target.host.toLowerCase() &&
@@ -170,10 +188,34 @@ export const createGitCredentialBrokerHandler = (options: {
         );
         return;
       }
+      const assertContextCurrent = (
+        contextToken: string | null,
+        expected: GitCredentialBrokerSessionContext,
+        message: string
+      ): boolean => {
+        const current = contextToken ? options.resolveContext?.(contextToken) : null;
+        if (
+          current &&
+          current.kind === expected.kind &&
+          current.sessionId === expected.sessionId &&
+          current.requesterUserId === expected.requesterUserId &&
+          current.machineId === expected.machineId
+        ) {
+          return true;
+        }
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'invalid_context',
+            message,
+          })
+        );
+        return false;
+      };
       if (req.url === '/gitlab-credential') {
         const contextToken = obj && typeof obj.contextToken === 'string' ? obj.contextToken : null;
         const context = contextToken ? (options.resolveContext?.(contextToken) ?? null) : null;
-        if (!context?.gitlabRepo) {
+        if (!context || context.kind !== 'gitlab') {
           res.writeHead(403, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -201,6 +243,17 @@ export const createGitCredentialBrokerHandler = (options: {
           return;
         }
         const resolved = await options.resolveGitLabCredential?.(context.gitlabRepo);
+        // Re-verify context liveness after async resolution so a revoked session
+        // cannot receive a PAT that was in flight during ownership/termination change.
+        if (
+          !assertContextCurrent(
+            contextToken,
+            context,
+            'GitLab requester changed during credential resolution.'
+          )
+        ) {
+          return;
+        }
         if (!resolved?.token) {
           res.writeHead(404, { 'Content-Type': 'application/json' });
           res.end(
@@ -235,7 +288,7 @@ export const createGitCredentialBrokerHandler = (options: {
         return;
       }
       const context = contextToken ? (options.resolveContext?.(contextToken) ?? null) : null;
-      if (!context) {
+      if (!context || context.kind !== 'github') {
         res.writeHead(403, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -245,24 +298,12 @@ export const createGitCredentialBrokerHandler = (options: {
         );
         return;
       }
-      const isContextCurrent = () => {
-        const current = contextToken ? options.resolveContext?.(contextToken) : null;
-        if (
-          current &&
-          current.sessionId === context.sessionId &&
-          current.requesterUserId === context.requesterUserId &&
-          current.machineId === context.machineId
-        )
-          return true;
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            error: 'invalid_context',
-            message: 'GitHub requester changed during credential resolution.',
-          })
+      const isContextCurrent = () =>
+        assertContextCurrent(
+          contextToken,
+          context,
+          'GitHub requester changed during credential resolution.'
         );
-        return false;
-      };
       const source = obj?.source;
       if (source !== undefined && source !== 'personal' && source !== 'app') {
         res.writeHead(400);
@@ -543,10 +584,22 @@ export class GitCredentialBroker {
     return Effect.acquireRelease(
       Effect.try({
         try: (): GitCredentialLease => {
-          const snapshot = Object.freeze({
-            ...context,
-            nativeRepositories: Object.freeze([...(context.nativeRepositories ?? [])]),
-          });
+          const snapshot: GitCredentialBrokerSessionContext =
+            context.kind === 'gitlab'
+              ? Object.freeze({
+                  kind: 'gitlab' as const,
+                  sessionId: context.sessionId,
+                  requesterUserId: context.requesterUserId,
+                  machineId: context.machineId,
+                  gitlabRepo: Object.freeze({ ...context.gitlabRepo }),
+                })
+              : Object.freeze({
+                  kind: 'github' as const,
+                  sessionId: context.sessionId,
+                  requesterUserId: context.requesterUserId,
+                  machineId: context.machineId,
+                  nativeRepositories: Object.freeze([...(context.nativeRepositories ?? [])]),
+                });
           const contextToken = randomBytes(32).toString('hex');
           const file = this.getPinnedContextFilePath(contextToken);
           const allowLocalAuth = snapshot.requesterUserId === this.ownerUserId;
@@ -560,7 +613,8 @@ export class GitCredentialBroker {
                   version: 1,
                   contextToken,
                   allowLocalAuth,
-                  nativeRepositories: snapshot.nativeRepositories,
+                  nativeRepositories:
+                    snapshot.kind === 'github' ? (snapshot.nativeRepositories ?? []) : [],
                 }),
                 {
                   mode: 0o600,

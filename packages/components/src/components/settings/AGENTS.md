@@ -35,7 +35,11 @@ follow [Lody Agent setup](README.md#lody-agent-setup).
   [share inventory jump](../../../../../.agents/notes/implemented/feature/2026-09-15-share-inventory-session-jump.md).
 
 - Desktop Settings > Projects lists enabled GitLab projects under their machine.
-  GitLab switches are device preferences scoped by user, workspace and machine.
+  GitLab policy is derived solely via `resolveMachineGitLabPolicy` (`lib/machine-access.ts`):
+  personal machines are strictly owner-only (device preferences scoped by user, workspace,
+  and machine); shared Cloud Machines store their enabled allowlist in Convex
+  (`cloudMachineGitLabProjects`, admin-write / member-read) and gate live RPCs and wake
+  controls on `useRealOnlineMachineIds()` + `useEnsureCloudMachineAwake()`.
   The page stacks every source (each machine, then GitHub
   owners) as a `CompactSection` of ruled project rows. Clicking a project opens
   a nested project window (header, page tabs) — never inline the editor beside the list.

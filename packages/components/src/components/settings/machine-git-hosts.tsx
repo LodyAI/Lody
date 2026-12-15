@@ -1,14 +1,5 @@
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAtomValue } from 'jotai';
-import { PlatformContext } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import {
@@ -41,10 +32,8 @@ import {
   currentWorkspaceIdAtom,
   settingsSelectedMachineIdAtom,
   settingsSelectedProjectKeyAtom,
-  userAtom,
 } from '@/atoms';
-import { workspaceCloudMachinesByIdAtom } from '@/atoms/cloud-machines';
-import { cloudOperations } from '@/lib/cloud-api-operations';
+import { wakingCloudMachineIdsAtom } from '@/atoms/presence';
 import { Input } from '@lody/ui/input';
 import { Select } from '@lody/ui/select';
 import { Spinner } from '@lody/ui/spinner';
@@ -59,11 +48,17 @@ import {
   useGitLabProjects,
   useSelectedGitLabProjects,
 } from '@/hooks/use-gitlab-machine-repos';
-import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
+import { useEnsureCloudMachineAwake } from '@/hooks/use-ensure-cloud-machine-awake';
+import { useIsWorkspaceAdmin, useMachineAccessMap } from '@/hooks/use-machine-access';
+import { useOnlineMachineIds, useRealOnlineMachineIds } from '@/hooks/use-machine-online-status';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { GitLabIcon } from '@/lib/git-host-presentation';
+import { resolveMachineGitLabPolicy } from '@/lib/machine-access';
 import { toast } from '@/lib/toast';
-import { withoutEncryptedSharedMachines } from '@/lib/visible-machine-index';
+import {
+  withoutEncryptedSharedMachines,
+  type MachineVisibilityAccess,
+} from '@/lib/visible-machine-index';
 import { settingsRecordsCard } from './compact-layout';
 import { CollapsibleSection, Field, FormMessage } from './form-primitives';
 import { MachinePills, type MachinePillItem } from './machine-pills';
@@ -1463,6 +1458,8 @@ function CloudMachineGitLabReadOnlySection({ machine }: { machine: MachineViewMe
   );
 }
 
+const EMPTY_VISIBILITY_ACCESS_MAP: ReadonlyMap<MachineId, MachineVisibilityAccess> = new Map();
+
 function MachineGitHostsSection({
   machine,
   isCloudMachine,
@@ -1471,16 +1468,13 @@ function MachineGitHostsSection({
   isCloudMachine: boolean;
 }) {
   const { t } = useTranslation();
-  const online = useMachineOnlineStatus(machine.id) === 'online';
+  const realOnlineMachineIds = useRealOnlineMachineIds();
+  const wakingMachineIds = useAtomValue(wakingCloudMachineIdsAtom);
+  const ensureCloudMachineAwake = useEnsureCloudMachineAwake();
+  const online = realOnlineMachineIds.has(machine.id);
+  const waking = wakingMachineIds.has(machine.id);
   const supported = machineSupportsGitHostControl(machine);
   const [editorInitial, setEditorInitial] = useState<EditorDraft | null>(null);
-  const [waking, setWaking] = useState(false);
-  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const platform = useContext(PlatformContext);
-  const ensureAwakeAction =
-    platform?.capabilities.has('cloudAccount') && platform.cloudApi
-      ? platform.cloudApi.useAction(cloudOperations.cloudMachines.ensureAwake)
-      : null;
 
   const target = useAtomValue(settingsSelectedProjectKeyAtom);
   const [projectInstance, setProjectInstance] = useState<string | null>(() =>
@@ -1492,14 +1486,10 @@ function MachineGitHostsSection({
   const refreshing = state.loading || state.discovering;
 
   const wakeCloudMachine = async () => {
-    if (!workspaceId || !ensureAwakeAction) return;
-    setWaking(true);
     try {
-      await ensureAwakeAction({ workspaceId, lodyMachineId: machine.id });
+      await ensureCloudMachineAwake(machine.id, { force: true, skipIfRealOnline: true });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Failed to wake cloud machine.');
-    } finally {
-      setWaking(false);
     }
   };
 
@@ -1565,7 +1555,7 @@ function MachineGitHostsSection({
                 'Bring this machine online to inspect or configure its Git host instances.'
               )}
             </span>
-            {isCloudMachine && ensureAwakeAction ? (
+            {isCloudMachine ? (
               <Button
                 type="button"
                 variant="secondary"
@@ -1628,37 +1618,16 @@ function MachineGitHostsSection({
 export function GitLabIntegrationPanel() {
   const { t } = useTranslation();
   const localMachineId = useAtomValue(localMachineIdAtom);
-  const currentUserId = useAtomValue(userAtom)?.id ?? null;
   const workspaceId = useAtomValue(currentWorkspaceIdAtom);
-  const cloudMachinesById = useAtomValue(workspaceCloudMachinesByIdAtom);
-  const platform = useContext(PlatformContext);
+  const isWorkspaceAdmin = useIsWorkspaceAdmin(workspaceId);
   const visibleMachineIndex = useVisibleMachineMetas();
   const onlineMachineIds = useOnlineMachineIds();
-
-  const workspacesState = useSyncExternalStore(
-    useCallback(
-      (onStoreChange) => (platform ? platform.workspaces.state.subscribe(onStoreChange) : () => {}),
-      [platform]
-    ),
-    () => platform?.workspaces.state.get() ?? null,
-    () => platform?.workspaces.state.get() ?? null
-  );
-  const isWorkspaceAdmin = useMemo(() => {
-    if (workspacesState?.status !== 'ready' || !workspaceId) return false;
-    const role = workspacesState.workspaces
-      .find((ws) => ws.id === workspaceId)
-      ?.role?.trim()
-      .toLowerCase();
-    return role === 'owner' || role === 'admin';
-  }, [workspaceId, workspacesState]);
-
-  const isCloudMachine = useCallback(
-    (machine: MachineViewMeta): boolean =>
-      cloudMachinesById.has(machine.id) ||
-      machine.hostType === 'cloud' ||
-      Boolean(workspaceId && machine.ownerUserId === `svc_ws_${workspaceId}`),
-    [cloudMachinesById, workspaceId]
-  );
+  const machineAccessMap = useMachineAccessMap({
+    machines: visibleMachineIndex.machines,
+    accessByMachineId: visibleMachineIndex.accessByMachineId ?? EMPTY_VISIBILITY_ACCESS_MAP,
+    workspaceId,
+    isWorkspaceAdmin,
+  });
 
   const ownMachines = useMemo(() => {
     const visible = withoutEncryptedSharedMachines(
@@ -1666,11 +1635,9 @@ export function GitLabIntegrationPanel() {
       visibleMachineIndex
     );
     return Array.from(visible.values())
-      .filter((machine) => {
-        if (isCloudMachine(machine)) return true;
-        // Personal machines are strictly owner-only for GitLab config/tokens.
-        return !machine.ownerUserId || !currentUserId || machine.ownerUserId === currentUserId;
-      })
+      .filter(
+        (machine) => resolveMachineGitLabPolicy(machineAccessMap.get(machine.id)) !== 'denied'
+      )
       .sort((a, b) => {
         if (a.id === localMachineId && b.id !== localMachineId) return -1;
         if (b.id === localMachineId && a.id !== localMachineId) return 1;
@@ -1679,7 +1646,7 @@ export function GitLabIntegrationPanel() {
         if (aOnline !== bOnline) return aOnline ? -1 : 1;
         return (a.name || a.id).localeCompare(b.name || b.id);
       });
-  }, [currentUserId, isCloudMachine, localMachineId, onlineMachineIds, visibleMachineIndex]);
+  }, [localMachineId, machineAccessMap, onlineMachineIds, visibleMachineIndex]);
 
   const targetMachine = useAtomValue(settingsSelectedMachineIdAtom);
   const [selectedMachineId, setSelectedMachineId] = useState<MachineId | null>(targetMachine);
@@ -1714,7 +1681,7 @@ export function GitLabIntegrationPanel() {
     );
   }
 
-  const resolvedIsCloud = isCloudMachine(resolvedMachine);
+  const resolvedPolicy = resolveMachineGitLabPolicy(machineAccessMap.get(resolvedMachine.id));
 
   return (
     <div {...stylex.props(styles.panel)}>
@@ -1725,13 +1692,13 @@ export function GitLabIntegrationPanel() {
           onSelect={(id) => setSelectedMachineId(id as MachineId)}
         />
       ) : null}
-      {resolvedIsCloud && !isWorkspaceAdmin ? (
+      {resolvedPolicy === 'cloud_member_readonly' ? (
         <CloudMachineGitLabReadOnlySection key={resolvedMachine.id} machine={resolvedMachine} />
       ) : (
         <MachineGitHostsSection
           key={resolvedMachine.id}
           machine={resolvedMachine}
-          isCloudMachine={resolvedIsCloud}
+          isCloudMachine={resolvedPolicy === 'cloud_admin'}
         />
       )}
     </div>

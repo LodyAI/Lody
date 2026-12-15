@@ -118,6 +118,7 @@ describe('GitCredentialBroker', () => {
       return pending;
     });
     let current: GitCredentialBrokerSessionContext | null = {
+      kind: 'github',
       sessionId: 's1',
       requesterUserId: 'owner',
       machineId: 'm1',
@@ -224,6 +225,7 @@ describe('GitCredentialBroker', () => {
         const firstScope = yield* Scope.make();
         const secondScope = yield* Scope.make();
         const context = {
+          kind: 'github' as const,
           sessionId: 's1',
           requesterUserId: 'u1',
           machineId: 'm1',
@@ -233,8 +235,12 @@ describe('GitCredentialBroker', () => {
         const second = yield* Scope.provide(broker.acquireContext(context), secondScope);
         expect(second.contextToken).not.toBe(first.contextToken);
         context.nativeRepositories.push('owner/late');
-        expect(first.context.nativeRepositories).toEqual(['owner/local']);
-        expect(second.context.nativeRepositories).toEqual(['owner/local']);
+        expect(first.context.kind === 'github' ? first.context.nativeRepositories : []).toEqual([
+          'owner/local',
+        ]);
+        expect(second.context.kind === 'github' ? second.context.nativeRepositories : []).toEqual([
+          'owner/local',
+        ]);
         const handler = (
           broker as unknown as {
             createHandler(auth: string): ReturnType<typeof createGitCredentialBrokerHandler>;
@@ -365,7 +371,9 @@ describe('pull request report endpoint', () => {
       'session-other': { machineId, userId: 'u' },
     });
     const links = createSessionPullRequestLinks({ store: s.value, machineId, nowMs: () => 5_000 });
-    const h = handler(links, { ctx: { sessionId: 'child', requesterUserId: 'u', machineId } });
+    const h = handler(links, {
+      ctx: { kind: 'github', sessionId: 'child', requesterUserId: 'u', machineId },
+    });
     const url = 'https://github.com/LodyAI/Lody/pull/3019';
     expect(await report(h, { contextToken: 'ctx', url, sessionId: 'other' })).toEqual({
       status: 200,
@@ -390,10 +398,10 @@ describe('pull request report endpoint', () => {
       'session-archived': { machineId, userId: 'u', isArchived: true },
     });
     const links = createSessionPullRequestLinks({ store: s.value, machineId, nowMs: () => 1 });
-    const contexts = Object.fromEntries(
+    const contexts: Record<string, GitCredentialBrokerSessionContext> = Object.fromEntries(
       ['moved', 'gone', 'ok', 'archived'].map((id) => [
         id,
-        { sessionId: id, requesterUserId: 'u', machineId },
+        { kind: 'github' as const, sessionId: id, requesterUserId: 'u', machineId },
       ])
     );
     const h = handler(links, contexts);
@@ -438,9 +446,10 @@ describe('pull request report endpoint', () => {
 });
 
 describe('GitLab broker credential endpoint', () => {
-  it('issues the GitLab PAT only for the session-bound repository and rejects other repos or revoked contexts', async () => {
+  it('enforces repo binding, rejects cross-provider reuse, URL smuggling, and in-flight revocation', async () => {
     const activeContexts: Record<string, GitCredentialBrokerSessionContext> = {
-      ctx1: {
+      glCtx: {
+        kind: 'gitlab',
         sessionId: 's-1',
         requesterUserId: 'member-1',
         machineId: 'cloud-1',
@@ -450,17 +459,31 @@ describe('GitLab broker credential endpoint', () => {
           repoPath: 'team/sub/app',
         },
       },
+      ghCtx: {
+        kind: 'github',
+        sessionId: 's-2',
+        requesterUserId: 'member-1',
+        machineId: 'cloud-1',
+      },
     };
+    const tokenManager = {
+      getAppTokenForRepo: vi.fn().mockResolvedValue('gh-app-token'),
+      getWriteTokenForRepo: vi.fn().mockResolvedValue('gh-write-token'),
+    } as unknown as GitHubTokenManager;
+    let resolveGitLab: () => Promise<{ token: string } | null> = async () => ({
+      token: 'glpat-secret-123',
+    });
     const h = createGitCredentialBrokerHandler({
       authToken: 'bearer',
+      tokenManager,
       logger: { debug: vi.fn() } as unknown as Logger,
       resolveContext: (token) => activeContexts[token] ?? null,
-      resolveGitLabCredential: async () => ({ token: 'glpat-secret-123' }),
+      resolveGitLabCredential: () => resolveGitLab(),
     });
 
-    const post = async (body: Record<string, unknown>) => {
+    const post = async (url: string, body: Record<string, unknown>) => {
       const res = makeRes();
-      h(makeReq({ url: '/gitlab-credential', auth: 'Bearer bearer', body }), res);
+      h(makeReq({ url, auth: 'Bearer bearer', body }), res);
       await res.finished;
       return {
         status: res.statusCode as number,
@@ -469,8 +492,8 @@ describe('GitLab broker credential endpoint', () => {
     };
 
     expect(
-      await post({
-        contextToken: 'ctx1',
+      await post('/gitlab-credential', {
+        contextToken: 'glCtx',
         protocol: 'https',
         host: 'git.corp.internal',
         path: 'gitlab/team/sub/app.git',
@@ -480,31 +503,64 @@ describe('GitLab broker credential endpoint', () => {
       body: { username: 'oauth2', password: 'glpat-secret-123' },
     });
 
-    // Different repository on the same GitLab instance is denied.
+    // Cross-provider context tokens are rejected on both sides.
     expect(
-      await post({
-        contextToken: 'ctx1',
-        protocol: 'https',
-        host: 'git.corp.internal',
-        path: 'gitlab/team/other-private-repo.git',
-      })
-    ).toMatchObject({
-      status: 403,
-      body: { error: 'repo_not_allowed' },
-    });
-
-    // Revoked session context cannot mint credentials.
-    delete activeContexts.ctx1;
+      await post('/github-token', { contextToken: 'glCtx', repoFullName: 'acme/app' })
+    ).toMatchObject({ status: 403, body: { error: 'invalid_context' } });
     expect(
-      await post({
-        contextToken: 'ctx1',
+      await post('/gitlab-credential', {
+        contextToken: 'ghCtx',
         protocol: 'https',
         host: 'git.corp.internal',
         path: 'gitlab/team/sub/app.git',
       })
-    ).toMatchObject({
-      status: 403,
-      body: { error: 'invalid_context' },
+    ).toMatchObject({ status: 403, body: { error: 'invalid_context' } });
+    expect(tokenManager.getWriteTokenForRepo).not.toHaveBeenCalled();
+
+    // Different repo and URL smuggling (userinfo/query/non-http) are denied.
+    for (const bad of [
+      { protocol: 'https', host: 'git.corp.internal', path: 'gitlab/team/other-private-repo.git' },
+      { protocol: 'https', host: 'evil@git.corp.internal', path: 'gitlab/team/sub/app.git' },
+      { protocol: 'https', host: 'git.corp.internal', path: 'gitlab/team/sub/app.git?x=1' },
+      { protocol: 'ssh', host: 'git.corp.internal', path: 'gitlab/team/sub/app.git' },
+    ]) {
+      expect(await post('/gitlab-credential', { contextToken: 'glCtx', ...bad })).toMatchObject({
+        status: 403,
+        body: { error: 'repo_not_allowed' },
+      });
+    }
+
+    // Revocation while async PAT resolution is in flight fails closed without leaking the PAT.
+    let releaseLookup!: (v: { token: string }) => void;
+    let enteredLookup!: () => void;
+    const entered = new Promise<void>((r) => {
+      enteredLookup = r;
     });
+    resolveGitLab = () => {
+      enteredLookup();
+      return new Promise((r) => {
+        releaseLookup = r;
+      });
+    };
+    const inFlightRes = makeRes();
+    h(
+      makeReq({
+        url: '/gitlab-credential',
+        auth: 'Bearer bearer',
+        body: {
+          contextToken: 'glCtx',
+          protocol: 'https',
+          host: 'git.corp.internal',
+          path: 'gitlab/team/sub/app.git',
+        },
+      }),
+      inFlightRes
+    );
+    await entered;
+    delete activeContexts.glCtx;
+    releaseLookup({ token: 'glpat-leaked-if-no-fence' });
+    await inFlightRes.finished;
+    expect(inFlightRes.statusCode).toBe(403);
+    expect(inFlightRes.body).not.toContain('glpat-leaked-if-no-fence');
   });
 });

@@ -35,8 +35,29 @@ export function acquireSessionCredentialsLegacy(
   broker: GitCredentialBroker,
   context: GitCredentialBrokerSessionContext
 ): SessionCredentials {
+  return acquirePreparedSessionCredentialsLegacy(broker, context, () => {});
+}
+
+/**
+ * Acquires a broker lease and runs synchronous session-env preparation inside
+ * one Effect Scope. If `prepare` throws, Effect automatically closes the Scope
+ * and revokes the lease before rethrowing, eliminating manual try/catch cleanup.
+ */
+export function acquirePreparedSessionCredentialsLegacy(
+  broker: GitCredentialBroker,
+  context: GitCredentialBrokerSessionContext,
+  prepare: (lease: GitCredentialLease) => void
+): Extract<SessionCredentials, { mode: 'managed' }> {
   const scope = Scope.makeUnsafe();
-  const acquired = Effect.runSyncExit(Scope.provide(broker.acquireContext(context), scope));
+  const program = Effect.gen(function* () {
+    const lease = yield* broker.acquireContext(context);
+    yield* Effect.try({
+      try: () => prepare(lease),
+      catch: (cause) => cause,
+    });
+    return lease;
+  });
+  const acquired = Effect.runSyncExit(Scope.provide(program, scope));
   if (Exit.isFailure(acquired)) {
     Effect.runSync(Scope.close(scope, acquired));
     throw Cause.squash(acquired.cause);

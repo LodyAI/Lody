@@ -260,21 +260,21 @@ export async function canUseMachineForCliToken(input: {
   }
 }
 
-export async function verifyGitHostControlTokenForCli(input: {
-  token: string;
-  workspaceId: string;
-  machineId: string;
-  scope: 'manage' | 'repo';
-  repoKey?: string;
-  requestToken: string;
-}): Promise<boolean> {
+export async function verifyGitHostControlTokenForCli(
+  input: {
+    token: string;
+    workspaceId: string;
+    machineId: string;
+    requestToken: string;
+  } & import('@lody/shared').GitHostControlScope
+): Promise<boolean> {
   const client = createAuthConvexClient();
   const result = await client.action(api.machines.verifyGitHostControlToken, {
     cliToken: input.token,
     workspaceId: input.workspaceId,
     machineId: input.machineId,
     scope: input.scope,
-    ...(input.repoKey ? { repoKey: input.repoKey } : {}),
+    ...(input.scope === 'repo' ? { repoKey: input.repoKey } : {}),
     requestToken: input.requestToken,
   });
   return result?.allowed === true;

@@ -992,11 +992,7 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       verifyGitHostControl: async (request) =>
         await verifyGitHostControlTokenForCli({
           token: options.token,
-          workspaceId: request.workspaceId,
-          machineId: request.machineId,
-          scope: request.scope,
-          repoKey: request.repoKey,
-          requestToken: request.requestToken,
+          ...request,
         }),
       registerMachineAccess: async (request) => {
         await registerMachineAccessForCliToken({

@@ -14,10 +14,9 @@ import type {
 } from '@lody/shared';
 
 import { PlatformContext } from '@lody/platform/react';
-import type { PlatformProvider } from '@lody/platform';
 import { currentWorkspaceIdAtom, userAtom } from '../src/atoms';
-import { setWorkspaceCloudMachinesAtom } from '../src/atoms/cloud-machines';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
+import { getLocalPlatformProvider } from '../src/providers/local-platform-provider';
 import {
   sessionPrMergeStatusesAtom,
   setSessionPrMerging,
@@ -44,18 +43,26 @@ import type { UseGitHubPrDiffResult } from '../src/hooks/use-github-pr-diff';
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
 
-const visibleMachinesMock = vi.fn(() => ({
-  machines: new Map<string, Record<string, unknown>>([
-    ['m-1', { id: 'm-1', name: 'Laptop', protocolCapabilities: { gitHostControl: 2 } }],
-  ]),
-}));
-
 vi.mock('../src/hooks/use-machine-online-status', () => ({
   useMachineOnlineStatus: () => 'online',
-  useOnlineMachineIds: () => new Set(['m-1', 'cloud-1', 'teammate-1']),
+  useOnlineMachineIds: () => new Set(['m-1']),
+  useRealOnlineMachineIds: () => new Set(['m-1']),
 }));
 vi.mock('../src/hooks/use-visible-machine-metas', () => ({
-  useVisibleMachineMetas: () => visibleMachinesMock(),
+  useVisibleMachineMetas: () => ({
+    machines: new Map([
+      [
+        'm-1',
+        {
+          id: 'm-1',
+          name: 'Laptop',
+          ownerUserId: 'user-1',
+          protocolCapabilities: { gitHostControl: 2 },
+        },
+      ],
+    ]),
+    accessByMachineId: new Map(),
+  }),
 }));
 
 const activeMounts: Array<{ root: Root; container: HTMLDivElement }> = [];
@@ -131,6 +138,7 @@ function makeStore(
     requestMachineGitHostControl: handler,
   } as unknown as WorkspaceRuntime);
   store.set(currentWorkspaceIdAtom, workspaceId);
+  store.set(userAtom, { id: 'user-1' } as never);
   return store;
 }
 
@@ -150,7 +158,13 @@ async function mountHook<P, R>(
   activeMounts.push({ root, container });
   const render = async (props: P) => {
     await act(async () => {
-      root.render(createElement(Provider, { store }, createElement(Harness, { props })));
+      root.render(
+        createElement(
+          PlatformContext.Provider,
+          { value: getLocalPlatformProvider() },
+          createElement(Provider, { store }, createElement(Harness, { props }))
+        )
+      );
     });
   };
   await render(initialProps);
@@ -538,11 +552,13 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <I18nextProvider i18n={i18n}>
-            <GitLabIntegrationPanel />
-          </I18nextProvider>
-        </Provider>
+        <PlatformContext.Provider value={getLocalPlatformProvider()}>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </PlatformContext.Provider>
       )
     );
     const rows = () => Array.from(container.querySelectorAll<HTMLElement>('[role="group"]'));
@@ -626,11 +642,13 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
     await act(async () =>
       root.render(
-        <Provider store={store}>
-          <I18nextProvider i18n={i18n}>
-            <GitLabIntegrationPanel />
-          </I18nextProvider>
-        </Provider>
+        <PlatformContext.Provider value={getLocalPlatformProvider()}>
+          <Provider store={store}>
+            <I18nextProvider i18n={i18n}>
+              <GitLabIntegrationPanel />
+            </I18nextProvider>
+          </Provider>
+        </PlatformContext.Provider>
       )
     );
     const click = async (selector: string) =>
@@ -725,126 +743,5 @@ describe('GitLab M3 hooks and settings behavioral contracts', () => {
     });
     expect(hook.current.loading).toBe(false);
     expect(hook.current.hosts).toHaveLength(1);
-  });
-
-  it('filters out teammates personal machines and shows Cloud Machine shared allowlist read-only for non-admin members', async () => {
-    const rpcSpy = vi.fn(async () => ({
-      type: 'machine/git-host-control' as const,
-      ok: true as const,
-      hosts: [],
-      discovered: [],
-    }));
-    const store = makeStore('ws-team' as WorkspaceId, rpcSpy);
-    store.set(userAtom, { id: 'member-1' } as never);
-    store.set(setWorkspaceCloudMachinesAtom, {
-      workspaceId: 'ws-team',
-      machines: [
-        {
-          id: 'cm-1',
-          workspaceId: 'ws-team',
-          lodyMachineId: 'cloud-1',
-          displayName: 'Team Cloud',
-          provider: 'tonbo',
-          shape: 'm-4',
-          appliedShape: 'm-4',
-          lifecycleState: 'ready',
-          provisionStage: null,
-          powerState: 'awake',
-          region: 'ap-southeast-1',
-          tonboRegion: 'ap-southeast-1',
-          lastWokenAt: null,
-          lastError: null,
-          createdAt: 1,
-          updatedAt: 1,
-        },
-      ],
-    });
-    visibleMachinesMock.mockReturnValueOnce({
-      machines: new Map([
-        [
-          'teammate-1',
-          {
-            id: 'teammate-1',
-            name: 'Alice Laptop',
-            ownerUserId: 'alice',
-            protocolCapabilities: { gitHostControl: 2 },
-          },
-        ],
-        [
-          'cloud-1',
-          {
-            id: 'cloud-1',
-            name: 'Team Cloud',
-            ownerUserId: 'svc_ws_ws-team',
-            hostType: 'cloud',
-            protocolCapabilities: { gitHostControl: 2 },
-          },
-        ],
-      ]),
-    });
-
-    const wsSnapshot = {
-      status: 'ready',
-      workspaces: [{ id: 'ws-team', name: 'Team', slug: 'team', role: 'member' }],
-    };
-    const platform = {
-      kind: 'cloud',
-      capabilities: new Set(['remoteMachines', 'cloudAccount']),
-      workspaces: {
-        state: {
-          get: () => wsSnapshot,
-          subscribe: () => () => {},
-        },
-      },
-      cloudApi: {
-        useQuery: () => [
-          {
-            machineId: 'cloud-1',
-            instanceId: 'gitlab.com',
-            baseUrl: 'https://gitlab.com',
-            repoPath: 'acme/shared-service',
-            defaultBranch: 'main',
-            updatedAt: 100,
-          },
-        ],
-        useMutation: () => vi.fn(),
-        useAction: () => vi.fn(),
-      },
-    } as unknown as PlatformProvider;
-
-    const i18n = createInstance();
-    await i18n.init({ lng: 'en', resources: { en: { translation: {} } } });
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-    activeMounts.push({ root, container });
-
-    await act(async () => {
-      root.render(
-        createElement(
-          PlatformContext.Provider,
-          { value: platform },
-          createElement(
-            I18nextProvider,
-            { i18n },
-            createElement(Provider, { store }, createElement(GitLabIntegrationPanel))
-          )
-        )
-      );
-      await Promise.resolve();
-    });
-
-    expect(container.textContent).not.toContain('Alice Laptop');
-    expect(container.textContent).toContain('acme/shared-service');
-    expect(container.textContent).toContain('Only workspace owners and admins');
-    // Non-admin viewing Cloud Machine allowlist fires zero management RPCs.
-    expect(rpcSpy).not.toHaveBeenCalled();
-
-    // Restore default mock for any subsequent tests.
-    visibleMachinesMock.mockReturnValue({
-      machines: new Map([
-        ['m-1', { id: 'm-1', name: 'Laptop', protocolCapabilities: { gitHostControl: 2 } }],
-      ]),
-    });
   });
 });

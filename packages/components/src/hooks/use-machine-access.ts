@@ -1,5 +1,6 @@
 import { useMemo } from 'react';
 import { useAtomValue, type useStore } from 'jotai';
+import { usePlatformWorkspaces } from '@lody/platform/react';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
 import { userAtom } from '@/atoms';
 import { localMachineIdAtom } from '@/atoms/local-probe';
@@ -8,6 +9,7 @@ import { activeWorkspaceRuntimeAtom, type WorkspaceRuntime } from '@/atoms/runti
 import { currentWorkspaceIdAtom } from '@/atoms/workspace-context';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import {
+  isWorkspaceAdminRole,
   resolveMachineAccess,
   workspaceSecurityContextFromLegacyStatus,
   workspaceSecurityContextFromRuntime,
@@ -16,6 +18,18 @@ import {
   type MachineAccessVisibilityRow,
   type WorkspaceSecurityContext,
 } from '@/lib/machine-access';
+
+/** Returns whether the signed-in user is an owner/admin of the active workspace. */
+export function useIsWorkspaceAdmin(workspaceId?: string | null): boolean {
+  const currentWorkspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const resolvedWorkspaceId = workspaceId === undefined ? currentWorkspaceId : workspaceId;
+  const workspacesState = usePlatformWorkspaces();
+  return useMemo(() => {
+    if (workspacesState.status !== 'ready' || !resolvedWorkspaceId) return false;
+    const role = workspacesState.workspaces.find((ws) => ws.id === resolvedWorkspaceId)?.role;
+    return isWorkspaceAdminRole(role);
+  }, [resolvedWorkspaceId, workspacesState]);
+}
 
 /** Resolve fail-closed workspace security context from admission status. */
 export function useWorkspaceSecurityContext(workspaceId?: string | null): WorkspaceSecurityContext {
