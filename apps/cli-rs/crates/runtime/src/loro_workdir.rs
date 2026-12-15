@@ -581,6 +581,7 @@ pub(crate) async fn fail_loro_workdir_resolution(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) async fn prepare_loro_session_workdir_for_start(
     deps: &Arc<DaemonDependencies>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
@@ -592,6 +593,33 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
 ) -> Option<PathBuf> {
+    prepare_loro_session_workdir_for_start_result(
+        deps,
+        data_plane,
+        data_dir,
+        workspace_id,
+        meta,
+        turn_id,
+        assistant_id,
+        sink,
+        slot,
+    )
+    .await
+    .ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_loro_session_workdir_for_start_result(
+    deps: &Arc<DaemonDependencies>,
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    data_dir: Option<&Path>,
+    workspace_id: &WorkspaceId,
+    meta: &LoroMetaSessionInfo,
+    turn_id: &str,
+    assistant_id: &str,
+    sink: &LoroHistorySink,
+    slot: &Arc<Mutex<SessionSlot>>,
+) -> Result<PathBuf, String> {
     let resolved =
         match resolve_loro_session_workdir(deps, data_plane, data_dir, workspace_id, meta, true)
             .await
@@ -600,7 +628,7 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
             Err(err) => {
                 fail_loro_workdir_resolution(sink, &deps.clock, slot, turn_id, assistant_id, &err)
                     .await;
-                return None;
+                return Err(err.message().to_string());
             }
         };
 
@@ -654,9 +682,9 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
         }
     };
     if archived_during_prepare {
-        return None;
+        return Err("Session archived while preparing working directory".to_string());
     }
-    Some(resolved.cwd)
+    Ok(resolved.cwd)
 }
 
 pub(crate) struct PreparedLoroTurnStart {
@@ -679,7 +707,7 @@ pub(crate) async fn prepare_loro_turn_start(
     is_roost: bool,
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
-) -> Option<PreparedLoroTurnStart> {
+) -> Result<PreparedLoroTurnStart, String> {
     let cfg = resolve_loro_turn_config_for_start(
         data_plane,
         &deps.machine_id.0,
@@ -690,8 +718,9 @@ pub(crate) async fn prepare_loro_turn_start(
         &deps.clock,
         slot,
     )
-    .await?;
-    let cwd = prepare_loro_session_workdir_for_start(
+    .await
+    .ok_or_else(|| "Failed to prepare agent config or working directory".to_string())?;
+    let cwd = prepare_loro_session_workdir_for_start_result(
         deps,
         data_plane,
         data_dir,
@@ -718,7 +747,7 @@ pub(crate) async fn prepare_loro_turn_start(
             || meta.repo_full_name.is_some();
         guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
     }
-    Some(PreparedLoroTurnStart {
+    Ok(PreparedLoroTurnStart {
         cfg,
         cwd,
         fingerprint,

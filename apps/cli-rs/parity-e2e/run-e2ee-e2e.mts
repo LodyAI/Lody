@@ -99,9 +99,10 @@ import {
   spawnTsDaemon,
 } from './e2ee-e2e-lib.mts';
 import { startFakeE2eeCloud } from './fake-e2ee-cloud.mts';
+import { type JourneyDeps, runJ7, runJ8 } from './e2ee-e2e-j7-j8.mts';
 
-type JourneyId = 'J1' | 'J2' | 'J3' | 'J4' | 'J5' | 'J6';
-const ALL_JOURNEYS: readonly JourneyId[] = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
+type JourneyId = 'J1' | 'J2' | 'J3' | 'J4' | 'J5' | 'J6' | 'J7' | 'J8';
+const ALL_JOURNEYS: readonly JourneyId[] = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7', 'J8'];
 
 const PROXY_KEYS = [
   'http_proxy',
@@ -714,10 +715,13 @@ async function setupMachineProjectAndScriptedAcp(input: {
   run: DaemonRunInfo;
   machineId: string;
   configId?: string;
+  projectRootParent?: string;
 }) {
   const { rig, run, machineId } = input;
   const cfgId = input.configId ?? `cfg-scripted-${rig.rng.hex(4)}`;
-  const repoDir = createGitFixtureRepo(rig.sandbox.root);
+  const parentDir = input.projectRootParent ?? rig.sandbox.root;
+  mkdirSync(parentDir, { recursive: true });
+  const repoDir = createGitFixtureRepo(parentDir);
 
   const projRes = await udsRequest(run, '/project-control', {
     method: 'POST',
@@ -1568,18 +1572,31 @@ async function runJ2(seed: string) {
 
     // Member sends 20 derived ExecutionIntentV2 write calls against same rootTurnId -> all 20 succeed; 21st rejected!
     const sharedRootTurn = `root-j2-${rig.rng.hex(4)}`;
+    const makeSteerParams = (rootTurnId: string, seq: number) => ({
+      sessionId: 'sess-j2-shared',
+      rootTurnId,
+      expectedTurnId: 'turn-expected-j2',
+      userTurnId: `user-turn-j2-${seq}`,
+      userId: rig.accountId,
+      timestamp: new Date().toISOString(),
+      inputConfig: { prompt: `steer-${seq}` },
+    });
     for (let i = 1; i <= 20; i++) {
-      const r = await sendSignedMemberRpc(rustRun, 'session/steer', `j2-derive-${i}`, {
-        sessionId: 'sess-j2-shared',
-        rootTurnId: sharedRootTurn,
-      });
+      const r = await sendSignedMemberRpc(
+        rustRun,
+        'session/steer',
+        `j2-derive-${i}`,
+        makeSteerParams(sharedRootTurn, i)
+      );
       assert.equal(r.status, 200, `derived #${i} failed (${r.status}): ${r.raw}`);
       assert.equal(r.data?.ok, true, `derived #${i} !ok: ${r.raw}`);
     }
-    const denied21 = await sendSignedMemberRpc(rustRun, 'session/steer', 'j2-derive-21', {
-      sessionId: 'sess-j2-shared',
-      rootTurnId: sharedRootTurn,
-    });
+    const denied21 = await sendSignedMemberRpc(
+      rustRun,
+      'session/steer',
+      'j2-derive-21',
+      makeSteerParams(sharedRootTurn, 21)
+    );
     assert.notEqual(denied21.status, 200, `21st derived call should be denied: ${denied21.raw}`);
 
     // Restart Rust daemon and confirm 21st derivation STILL denied (SQLite durable quota!)
@@ -1590,7 +1607,7 @@ async function runJ2(seed: string) {
       rustRun2,
       'session/steer',
       'j2-derive-21-after-restart',
-      { sessionId: 'sess-j2-shared', rootTurnId: sharedRootTurn }
+      makeSteerParams(sharedRootTurn, 22)
     );
     assert.notEqual(
       denied21AfterRestart.status,
@@ -1604,14 +1621,12 @@ async function runJ2(seed: string) {
     let revAttempt = 0;
     const revokedCall = await waitFor(
       async () => {
+        const idx = ++revAttempt;
         const r = await sendSignedMemberRpc(
           rustRun2,
           'session/steer',
-          `j2-after-revoke-${++revAttempt}`,
-          {
-            sessionId: 'sess-j2-shared',
-            rootTurnId: 'fresh-root-after-revoke',
-          }
+          `j2-after-revoke-${idx}`,
+          makeSteerParams('fresh-root-after-revoke', 100 + idx)
         );
         return r.status !== 200 ? r : null;
       },
@@ -2564,6 +2579,18 @@ async function runJ6(seed: string) {
   }
 }
 
+const journeyDeps: JourneyDeps = {
+  createRig,
+  pairDaemonWithElectronMain,
+  setupMachineProjectAndScriptedAcp,
+  assertZeroLeaks,
+  fetchOwnerContentStreamsToken,
+  sealTestRpcRequest,
+  udsRequest,
+  runDoctorJson,
+  waitFor,
+};
+
 const ALL_HANDLERS: Record<JourneyId, (seed: string) => Promise<void>> = {
   J1: runJ1,
   J2: runJ2,
@@ -2571,6 +2598,8 @@ const ALL_HANDLERS: Record<JourneyId, (seed: string) => Promise<void>> = {
   J4: runJ4,
   J5: runJ5,
   J6: runJ6,
+  J7: (seed) => runJ7(seed, journeyDeps),
+  J8: (seed) => runJ8(seed, journeyDeps),
 };
 
 async function main() {

@@ -1,7 +1,9 @@
 use crate::DaemonDependencies;
 use crate::McpStdioMountBuilder;
 use crate::acp_helpers::{PromptFailureDisposition, prompt_failure_kernel_events};
-use crate::loro_prompt_blocks::{build_loro_prompt_blocks, prepend_agent_switch_replay_block};
+use crate::loro_prompt_blocks::{
+    build_loro_prompt_blocks_with_trusted, prepend_agent_switch_replay_block,
+};
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
     apply_turn_config_options, execute_native_completion_sink, map_native_activity,
@@ -529,6 +531,7 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     sink: &LoroHistorySink,
     meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
+    trusted_local_paths: &std::collections::BTreeSet<std::path::PathBuf>,
     slot: &Arc<Mutex<SessionSlot>>,
     generation: Generation,
     workspace_encrypted: bool,
@@ -539,13 +542,14 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     let session_id = sink.session_id.as_str();
     let machine_owner_user_id =
         resolve_prompt_machine_owner(sink, meta, turn, workspace_encrypted).await;
-    let send_res = match build_loro_prompt_blocks(
+    let send_res = match build_loro_prompt_blocks_with_trusted(
         attachments,
         workspace_id,
         session_id,
         turn,
         workspace_encrypted,
         machine_owner_user_id.as_deref(),
+        trusted_local_paths,
     )
     .await
     {

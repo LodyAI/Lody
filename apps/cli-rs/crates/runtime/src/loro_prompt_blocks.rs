@@ -107,15 +107,18 @@ fn resolve_local_attachment_blocks(
     session_id: &SessionId,
     block: &Value,
     workspace_encrypted: bool,
+    trusted_materialized: bool,
     machine_owner_user_id: Option<&str>,
     turn_user_id: Option<&str>,
 ) -> PortResult<PreparedAttachmentSlot> {
-    require_machine_owner(
-        workspace_encrypted,
-        machine_owner_user_id,
-        turn_user_id,
-        "Local attachment paths require the machine owner",
-    )?;
+    if !trusted_materialized {
+        require_machine_owner(
+            workspace_encrypted,
+            machine_owner_user_id,
+            turn_user_id,
+            "Local attachment paths require the machine owner",
+        )?;
+    }
 
     let machine_id = require_non_empty_field(block, "machineId")?.trim();
     let raw_path = require_non_empty_field(block, "path")?;
@@ -391,6 +394,7 @@ pub(crate) fn prepend_agent_switch_replay_block(
 /// Converts a pending Loro user turn into ordered ACP prompt blocks, validating
 /// any `local_attachment` or `transport=local` `image` references against local
 /// machine/owner/path boundaries and formatting structured comment/visual annotations.
+#[cfg(test)]
 pub(crate) async fn build_loro_prompt_blocks(
     attachments: &Arc<dyn SessionAttachmentPort>,
     workspace_id: &WorkspaceId,
@@ -398,6 +402,27 @@ pub(crate) async fn build_loro_prompt_blocks(
     turn: &LoroPendingUserTurn,
     workspace_encrypted: bool,
     machine_owner_user_id: Option<&str>,
+) -> PortResult<Vec<AcpPromptBlock>> {
+    build_loro_prompt_blocks_with_trusted(
+        attachments,
+        workspace_id,
+        session_id,
+        turn,
+        workspace_encrypted,
+        machine_owner_user_id,
+        &std::collections::BTreeSet::new(),
+    )
+    .await
+}
+
+pub(crate) async fn build_loro_prompt_blocks_with_trusted(
+    attachments: &Arc<dyn SessionAttachmentPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    turn: &LoroPendingUserTurn,
+    workspace_encrypted: bool,
+    machine_owner_user_id: Option<&str>,
+    trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
 ) -> PortResult<Vec<AcpPromptBlock>> {
     if turn.input_blocks.is_empty() {
         return Ok(vec![AcpPromptBlock::Text {
@@ -411,6 +436,7 @@ pub(crate) async fn build_loro_prompt_blocks(
     let fallback_text = turn.prompt.clone();
     let turn_user_id = turn.user_id.clone();
     let machine_owner = machine_owner_user_id.map(ToOwned::to_owned);
+    let trusted_local_paths = trusted_local_paths.clone();
 
     tokio::task::spawn_blocking(move || -> PortResult<Vec<AcpPromptBlock>> {
         let mut local_attachment_blocks = Vec::new();
@@ -474,12 +500,18 @@ pub(crate) async fn build_loro_prompt_blocks(
                     });
                 }
                 "local_attachment" => {
+                    let trusted_materialized = workspace_encrypted
+                        && block
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| trusted_local_paths.contains(Path::new(p)));
                     let slot = resolve_local_attachment_blocks(
                         &attachments,
                         &ws,
                         &sid,
                         block,
                         workspace_encrypted,
+                        trusted_materialized,
                         machine_owner.as_deref(),
                         turn_user_id.as_deref(),
                     )?;

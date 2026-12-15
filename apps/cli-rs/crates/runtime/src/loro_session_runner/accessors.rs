@@ -26,6 +26,14 @@ impl LoroSessionRunner {
         self
     }
 
+    pub(crate) fn with_local_e2ee_control(
+        mut self,
+        slot: Arc<parking_lot::RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
+    ) -> Self {
+        self.local_e2ee_control = slot;
+        self
+    }
+
     pub(crate) fn deps(&self) -> &Arc<DaemonDependencies> {
         &self.deps
     }

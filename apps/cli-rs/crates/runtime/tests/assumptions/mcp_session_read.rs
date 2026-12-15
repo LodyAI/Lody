@@ -2416,7 +2416,7 @@ async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_prot
     assert_eq!(tab_alice_ok["ok"], true);
     assert_eq!(tab_alice_ok["alreadyStopped"], true);
 
-    // 3. Cross-machine target rejected with FORBIDDEN.
+    // 3. Cross-machine target denied without machine edit grant.
     let (cross_mach_code, _) = unwrap_mcp_cancel_err(
         runtime
             .execute_async(
@@ -2432,7 +2432,7 @@ async fn mcp_cancel_enforces_ownership_machine_stale_turn_subagent_and_stop_prot
             .await
             .expect("cross-machine denial"),
     );
-    assert_eq!(cross_mach_code, "FORBIDDEN");
+    assert_eq!(cross_mach_code, "SESSION_MANAGEMENT_DENIED");
 
     // 4. Shared machine edit access (Charlie) can cancel Bob's running session.
     let shared_cancel = unwrap_mcp_cancel_json(

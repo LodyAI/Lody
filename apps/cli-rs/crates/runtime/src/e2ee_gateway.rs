@@ -1229,6 +1229,7 @@ impl E2eeRemoteRpcGateway {
                             if let Some(params) = params.as_object_mut() {
                                 params.remove("e2eeIntent");
                                 params.remove("e2ee_intent");
+                                params.remove("rootTurnId");
                             }
                             executor
                                 .execute(

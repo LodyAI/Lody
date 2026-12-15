@@ -91,6 +91,7 @@ pub(crate) struct LoroSessionRunner {
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
     data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
@@ -155,6 +156,7 @@ impl LoroSessionRunner {
             meta_lifecycle: Arc::new(WorkspaceMetaLifecycleState::default()),
             local_project_delete: Arc::new(LocalProjectDeleteCoordinator::default()),
             archived_sessions: Arc::new(RwLock::new(None)),
+            local_e2ee_control: Arc::new(RwLock::new(None)),
             warm_agent_seq: Arc::new(AtomicU64::new(1)),
             rpc_offer_seq: Arc::new(AtomicU64::new(0)),
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1436,7 +1438,7 @@ impl LoroSessionRunner {
             return;
         }
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
-        let Some(prepared) = prepare_loro_turn_start(
+        let prepared = match prepare_loro_turn_start(
             &self.deps,
             &self.data_plane,
             self.data_dir.as_deref(),
@@ -1451,26 +1453,19 @@ impl LoroSessionRunner {
             slot,
         )
         .await
-        else {
-            let (ownership_lost, archived) = {
-                let guard = slot.lock();
-                (guard.ownership_lost, guard.state.is_archived())
-            };
-            let settled_ids = take_settled_turn_ids(slot, &turn_id);
-            if !ownership_lost && !archived {
-                for tid in &settled_ids {
-                    self.record_terminal_turn(workspace_id, session_id, tid, "failed", true);
-                }
+        {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.finish_prepare_start_failed(
+                    workspace_id,
+                    session_id,
+                    &turn_id,
+                    &assistant_id,
+                    &reason,
+                    slot,
+                );
+                return;
             }
-            self.emit_turn_settlement(LoroTurnSettlement::failed(
-                workspace_id,
-                session_id,
-                settled_ids,
-                &assistant_id,
-                "Failed to prepare agent config or working directory",
-            ));
-            roost_steer::clear_slot_active_assistant_id(slot);
-            return;
         };
         let (cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
         if slot.lock().ownership_lost
@@ -1922,9 +1917,11 @@ impl LoroSessionRunner {
                                     .map(|r| r.replay_prompt_text.as_str())
                             });
                         let goal_control = self.take_goal_prompt_control(&turn.turn_id);
-                        let effective_turn = crate::attachments::materialize_turn_async(
+                        let e2ee_ctrl = self.local_e2ee_control.read().clone();
+                        let materialized = crate::attachments::materialize_turn_async(
                             self.deps.clone(),
                             self.attachments.clone(),
+                            e2ee_ctrl,
                             workspace_id,
                             session_id,
                             cwd,
@@ -1932,12 +1929,14 @@ impl LoroSessionRunner {
                             workspace_encrypted,
                         )
                         .await;
+                        let effective_turn = &materialized.turn;
                         match dispatch_loro_prompt_to_port(
                             port,
                             &self.attachments,
                             sink,
                             meta,
-                            &effective_turn,
+                            effective_turn,
+                            &materialized.trusted_local_paths,
                             slot,
                             generation,
                             workspace_encrypted,

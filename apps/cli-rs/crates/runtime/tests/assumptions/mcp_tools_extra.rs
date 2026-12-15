@@ -1,9 +1,9 @@
 use super::*;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpOrchestrationOutcome,
-    McpStructuredError, parse_lody_agent_role_call, parse_lody_mcp_configure_call,
-    parse_lody_operation_cancel_call, parse_lody_session_create_options_call,
-    parse_lody_session_manage_call,
+    McpSessionManageAction, McpStructuredError, parse_lody_agent_role_call,
+    parse_lody_mcp_configure_call, parse_lody_operation_cancel_call,
+    parse_lody_session_create_options_call, parse_lody_session_manage_call,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
@@ -821,22 +821,29 @@ fn mcp_session_manage_and_operation_cancel_contracts() {
     );
     assert_eq!(listed_after["items"], json!([]));
 
-    // 6. share is not advertised by the MCP parser.
-    for bad_share in [
-        json!({ "action": "share", "arguments": {} }),
-        json!({ "action": "share", "arguments": { "requestId": "req-share-1", "purpose": "review" } }),
-    ] {
-        let parse_err = parse_lody_session_manage_call(
-            ws.clone(),
-            SessionId("sess-root".to_string()),
-            &bad_share,
-        )
-        .expect_err("share must be rejected at parse boundary");
-        assert_eq!(parse_err.code, "INVALID_INPUT");
-        if let Some((_, supported)) = parse_err.message.split_once("actions:") {
-            assert!(!supported.contains("share"));
+    // 6. share validates required inputs and parses requestId/purpose/sessionIds.
+    let bad_share = parse_lody_session_manage_call(
+        ws.clone(),
+        SessionId("sess-root".to_string()),
+        &json!({ "action": "share", "arguments": {} }),
+    )
+    .expect_err("share missing requestId/purpose must be rejected");
+    assert_eq!(bad_share.code, "INVALID_INPUT");
+
+    let share_req = parse_lody_session_manage_call(
+        ws.clone(),
+        SessionId("sess-root".to_string()),
+        &json!({ "action": "share", "arguments": { "requestId": "req-share-1", "purpose": "review" } }),
+    )
+    .expect("share should parse cleanly");
+    assert_eq!(
+        share_req.action,
+        McpSessionManageAction::Share {
+            request_id: "req-share-1".to_string(),
+            purpose: "review".to_string(),
+            session_ids: vec!["sess-root".to_string()],
         }
-    }
+    );
 
     let wrong_caller = extra_agent_caller(&ws, "sess-root", mid, "user-wrong");
     let mismatch_req = parse_lody_session_manage_call(
