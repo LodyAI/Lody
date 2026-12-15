@@ -3,6 +3,8 @@
 Status: implemented
 Translation: current
 
+PR: [#4460](https://github.com/LodyAI/Lody/pull/4460)
+
 [中文](2026-12-15-local-worktree-script-cli.zh.md)
 
 ## Abstract
@@ -31,5 +33,7 @@ rules. Local configuration grants no approval for shared scripts.
 
 [Command tests](../../../../apps/cli/src/commands/project.test.ts) exercise the command
 parser and real configuration store with a simulated daemon transport. They cover
-ambiguous registrations and preservation of the other shell and phase. They do
-not exercise concurrent writers or remote execution.
+ambiguous registrations and preservation of the other shell and phase. A Linux daemon
+check applied the same cleanup file to two projects. Clearing Bash on one preserved
+its PowerShell script and the second project’s Bash script. Concurrent writers and
+remote execution remain unverified.

@@ -3,6 +3,8 @@
 Status: implemented
 Translation: current
 
+PR: [#4460](https://github.com/LodyAI/Lody/pull/4460)
+
 [English](2026-12-15-local-worktree-script-cli.md)
 
 ## 摘要
@@ -26,4 +28,5 @@ GitHub 仓库目录支持用 CLI 令牌读取。`packages/cloud-api/src/index.ts
 
 [命令测试](../../../../apps/cli/src/commands/project.test.ts)模拟守护进程通信，使用真实命令解析器和配置存储。
 测试覆盖多个工作区匹配时的行为，以及对另一种 shell 和另一阶段配置的保留。
-测试不覆盖并发写入和远程执行。
+在 Linux 上用本机守护进程向两个测试项目写入同一份脚本，清除一个项目的 Bash 脚本后，
+该项目的 PowerShell 脚本和另一个项目的 Bash 脚本均保留。未验证并发写入和远程执行。
