@@ -1566,6 +1566,8 @@ export type ChatFailedReason =
   | 'acp_internal_error' // -32603: Internal JSON-RPC error
   | 'acp_upstream_api_error' // -32603 with upstream API error (500/529) - transient, retryable
   | 'acp_provider_overloaded' // provider capacity exhausted; safe to continue in a new turn
+  | 'acp_quota_exhausted' // provider quota window exhausted; wait for the reset before retrying
+  | 'acp_billing_exhausted' // provider balance/credits exhausted; top up or switch credentials
   | 'acp_session_storage_incompatible' // -32603 from an incompatible session-persistence root
   | 'acp_resource_not_found' // -32002: Resource not found
   | 'acp_request_cancelled' // -32800: Request cancelled

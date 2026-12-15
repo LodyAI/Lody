@@ -1,4 +1,7 @@
-import { getCliNodeExecutable } from '@/lib/managed-daemon-release';
+import {
+  cliNodeExecutableRequiresElectronRunAsNode,
+  getCliNodeExecutable,
+} from '@/lib/managed-daemon-release';
 import path from 'node:path';
 import {
   accessSync,
@@ -14,7 +17,7 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { writeIfChanged } from './shell-file-utils';
+import { buildWindowsNodeCmdLauncher, writeIfChanged } from './shell-file-utils';
 import { githubCredentialRuntime } from './github-credential-runtime';
 import { formatErrorMessage } from '@/utils/format-error';
 
@@ -308,6 +311,11 @@ main().catch(error => { diagnostic('git', 'failed', error); process.exitCode = 1
     String.raw`#!/usr/bin/env node
 const { spawn } = require('child_process');
 const path = require('path');
+// Strip ELECTRON_RUN_AS_NODE once the wrapper itself is running so native git,
+// hooks, and spawned editors never inherit it.
+for (const key of Object.keys(process.env)) {
+  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
+}
 const args = process.argv.slice(2);
 let command;
 for (let i = 0; i < args.length; i++) {
@@ -336,7 +344,9 @@ child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signa
   if (process.platform === 'win32') {
     writeIfChanged(
       path.join(directory, 'git.cmd'),
-      `@echo off\r\n"${getCliNodeExecutable()}" "%~dp0git" %*\r\n`
+      buildWindowsNodeCmdLauncher(getCliNodeExecutable(), 'git', {
+        electronRunAsNode: cliNodeExecutableRequiresElectronRunAsNode(),
+      })
     );
   }
   // Written last: a marker exists only for a fully materialized transport.

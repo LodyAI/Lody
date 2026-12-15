@@ -61,6 +61,7 @@
     "@lody/iroh-native": "workspace:*",
     "@lody/loro-streams-rpc": "workspace:*",
     "@lody/platform": "workspace:*",
+    "@lody/plugin-sdk": "workspace:*",
     "@lody/shared": "workspace:*",
     "@lody/turn-diff-store": "workspace:*",
     "@loro-dev/flock-wasm": "catalog:",
@@ -146,7 +147,6 @@
   "dependencies": {
     "@earendil-works/pi-ai": "1.6.0",
     "@effect/platform-node-shared": "catalog:",
-    "@lody/plugin-sdk": "workspace:^",
     "@loro-dev/roost-node": "0.4.0",
     "@lydell/node-pty": "1.2.0-beta.14",
     "@napi-rs/keyring": "2.1.0",

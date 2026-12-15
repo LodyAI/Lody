@@ -179,11 +179,21 @@ it.each(Object.keys(sorbetRemoteRequests) as Array<keyof typeof sorbetRemoteRequ
         return { ok: true };
       },
     });
+    // Shared members are refused before dispatch even with a full context;
+    // only the verified machine owner reaches the local handler.
     await expect(
       runtime.handleEncryptedFeatureRpc(request, {
         requestId: 'request',
         expiresAt: 1,
         signal: controller.signal,
+      })
+    ).rejects.toThrow('Verified machine owner required');
+    await expect(
+      runtime.handleEncryptedFeatureRpc(request, {
+        requestId: 'request',
+        expiresAt: 1,
+        signal: controller.signal,
+        machineOwner: true,
       })
     ).resolves.toEqual({ ok: true });
     controller.abort();

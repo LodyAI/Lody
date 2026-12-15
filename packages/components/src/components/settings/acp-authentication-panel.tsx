@@ -358,7 +358,23 @@ export function AcpAuthenticationPanel({
   const [runningMethodId, setRunningMethodId] = useState<string | null>(null);
   const waiting = phase === 'running' || phase === 'verifying';
   const elapsedSeconds = useElapsedSeconds(waiting ? runningSince : null);
-  const [error, setError] = useState<string | null>(null);
+  const [rawError, setError] = useState<string | null>(null);
+  // The CLI composes these two failures from plain English text (there is no
+  // structured error channel yet); map the deterministic suffixes onto the
+  // localized copy and keep everything else verbatim.
+  const error = useMemo(() => {
+    if (!rawError) return null;
+    if (/authentication timed out\. Please try again\.?$/.test(rawError)) {
+      return t('agents.authentication.timeout', 'Authentication timed out. Please try again.');
+    }
+    if (/authentication is already running$/.test(rawError)) {
+      return t(
+        'agents.authentication.alreadyRunning',
+        'Sign-in is already in progress for this agent.'
+      );
+    }
+    return rawError;
+  }, [rawError, t]);
   const [authorization, setAuthorization] = useState<AcpAuthorizationDetails | null>(null);
   const [interaction, setInteraction] = useState<AuthenticationInteraction | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});

@@ -3951,6 +3951,8 @@ export const ChatFailedReasonSchema = z.enum([
   'acp_internal_error',
   'acp_upstream_api_error',
   'acp_provider_overloaded',
+  'acp_quota_exhausted',
+  'acp_billing_exhausted',
   'acp_session_storage_incompatible',
   'acp_resource_not_found',
   'acp_request_cancelled',

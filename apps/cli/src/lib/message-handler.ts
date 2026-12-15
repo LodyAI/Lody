@@ -1105,7 +1105,6 @@ export class MessageHandler {
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_BASE_DELAY_MS = 100;
   private static readonly CODE_COLLAB_EVIDENCE_RETRY_MAX_DELAY_MS = 1_600;
   private static readonly CONTEXT_WINDOW_USAGE_THROTTLE_MS = 10_000;
-  // Track permission wait time: requestId -> timestamp when permission was requested
   private readonly permissionRequestStartTimes = new Map<string, number>();
   private readonly pendingPermissionRequests = new Map<SessionId, Set<string>>();
   private readonly authenticToolCallsBySession = new Map<
@@ -2048,7 +2047,8 @@ export class MessageHandler {
     sessionDoc: SessionDocument,
     reason: ChatFailedReason,
     message?: string,
-    code?: ChatFailedCode
+    code?: ChatFailedCode,
+    meta?: { resetAt?: string; resetAtEpochSeconds?: number }
   ): Promise<void> {
     // Failure notices append to the history list; order them after the user
     // turn entry for RPC fast-path turns (no-op when no gate is pending).
@@ -2062,6 +2062,10 @@ export class MessageHandler {
         reason,
         ...(code ? { code } : {}),
         message,
+        ...(meta?.resetAt ? { resetAt: meta.resetAt } : {}),
+        ...(meta?.resetAtEpochSeconds !== undefined
+          ? { resetAtEpochSeconds: meta.resetAtEpochSeconds }
+          : {}),
       },
     };
     const systemNotice: SessionHistoryInput = {
@@ -3081,7 +3085,6 @@ export class MessageHandler {
       attachmentSlots.push({ kind: 'image', orderIndex });
     }
 
-    // Download prompt images in parallel so multi-image turns do not pay per-image RTT serially.
     const imagePromptAttachments = await Promise.all(
       imageInputBlocks.map(async (block) => {
         if (block.localImageId && block.machineId === this.machineId) {
@@ -3162,7 +3165,6 @@ export class MessageHandler {
       fileBlocks: fileInputBlocks,
     });
 
-    // Build the full text prompt: comment references first, then user text
     const senderHeader = await this.readSenderHeader(args.sessionId, args.userTurnId);
     const prefixParts = [
       ...(senderHeader ? [senderHeader] : []),
@@ -4026,7 +4028,6 @@ export class MessageHandler {
     this.sorbetCredentials = config.sorbetCredentials;
     this.refreshSorbetStoreMirror = config.refreshSorbetStoreMirror;
     this.encryptedAttachments = config.encryptedWorkspace === true;
-    // Create a child logger with workspace context for file logging
     this.logger = logger.child({
       workspaceName: config.workspaceSlug || config.workspaceId,
     });
@@ -4330,8 +4331,8 @@ export class MessageHandler {
         },
       },
       awaitTurnHistoryGate: (sessionId) => this.awaitTurnHistoryGate(sessionId),
-      recordChatFailure: async (sessionDoc, reason, message, code) =>
-        await this.recordChatFailure(sessionDoc, reason, message, code),
+      recordChatFailure: async (sessionDoc, reason, message, code, meta) =>
+        await this.recordChatFailure(sessionDoc, reason, message, code, meta),
       recordSessionStopFailure: async (sessionId, turnId, failure) =>
         await this.recordAgentWarning(
           sessionId,
@@ -5342,9 +5343,7 @@ export class MessageHandler {
         const meta = await sessionDoc.getMetaState();
         if (!meta) continue;
         if (meta.machineId !== this.machineId) continue;
-        // Skip sessions that are already idle
         if (meta.status?.type === 'idle') continue;
-        // Skip sessions that are still actively running locally.
         if (this.hasSessionActivePresence(sessionId)) continue;
 
         await sessionDoc.setStatus(SessionStatusFactory.idle());
@@ -13384,10 +13383,8 @@ export class MessageHandler {
       void this.syncLiveActivitySummary(permissionUserId, { urgent: true });
     }
 
-    // Track when permission was requested for duration calculation
     this.permissionRequestStartTimes.set(requestId, Date.now());
 
-    // Subscribe to LoroDoc and wait for outcome
     return new Promise<RequestPermissionResponse>((resolve) => {
       let timedOutResolution = false;
       let unsubscribe: (() => void) | null = null;
@@ -13484,7 +13481,6 @@ export class MessageHandler {
         cleanup();
         this.getTonboHold().markActivity('permission-resolved');
 
-        // Accumulate permission wait time for this session
         const requestStartTime = this.permissionRequestStartTimes.get(requestId);
         if (requestStartTime) {
           const waitMs = Date.now() - requestStartTime;
@@ -13698,7 +13694,6 @@ export class MessageHandler {
         }
       };
 
-      // Subscribe to control and history changes alike.
       unsubscribe = subscribeSessionChanges(doc, () => {
         void checkForOutcome();
       });
@@ -13727,7 +13722,6 @@ export class MessageHandler {
       // or the config changed while history/status/notifications were being prepared.
       void checkAutomaticOutcome(false);
 
-      // Setup timeout
       timeoutId = setTimeout(() => {
         void (async () => {
           if (resolved) return;
@@ -14789,7 +14783,6 @@ export class MessageHandler {
     await this.sessionActivePresence.close();
     await inboxShutdown;
     await this.flushAllACPUpdates();
-    // Wait for any in-flight flushes to complete
     const inFlightPromises = this.store
       .sessionIds()
       .map((id) => this.store.get(id).acpFlushInFlight)

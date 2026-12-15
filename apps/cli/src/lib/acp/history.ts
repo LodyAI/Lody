@@ -938,7 +938,6 @@ const enrichNotificationBatch = (
       }
     }
 
-    // Parse JSON from in-progress content (skip if agent already provides rawInput)
     if (
       update.sessionUpdate === 'tool_call_update' &&
       !isTerminal &&

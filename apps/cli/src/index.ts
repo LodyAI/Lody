@@ -119,7 +119,6 @@ void (async () => {
       process.exit(0);
     }
 
-    // Parse command line arguments. Use parseAsync so async command actions are awaited.
     await program.parseAsync(userArgs, { from: 'user' });
     await closeLoginShellApplicationLegacy();
   } catch (error) {

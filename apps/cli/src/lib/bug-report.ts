@@ -81,7 +81,6 @@ export const collectBugReportLogs = async (
       try {
         raw = await readDailyLogFile(file);
       } catch {
-        // Skip unreadable rotations.
         continue;
       }
       const { text, truncated } = tailOfLog(raw, remaining);

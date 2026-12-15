@@ -1002,6 +1002,9 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
   };
   const container = document.body.appendChild(document.createElement('div'));
   const root = createRoot(container);
+  // PulseScreen initializes and refreshes its 7d window via Date.now(); pin
+  // it to the fixture clock so the turns never age out as calendar days pass.
+  const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(nowMs);
   try {
     await act(async () =>
       root.render(
@@ -1085,6 +1088,7 @@ it('renders Pulse recap diagnostics, active delegation fleet, and session trace 
     });
     expect(container.querySelector('[data-testid="pulse-screen"]')).toBeNull();
   } finally {
+    dateNowSpy.mockRestore();
     setBuiltinClientPluginEnabled(workspaceId, 'pulse', false);
     await act(async () => root.unmount());
     container.remove();
