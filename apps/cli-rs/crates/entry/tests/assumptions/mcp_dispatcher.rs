@@ -929,7 +929,7 @@ async fn mcp_dispatcher_routes_lody_catalog_and_enforces_contracts() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
+async fn mcp_dispatcher_advertises_core_tools_and_routes_d20_extra_tools() {
     use lody_app::{
         AppCommand, AppQuery, AppResponse, ApplicationService, McpAgentRoleProposalCommand,
         McpOrchestrationOutcome, McpSessionManageAction, PortError, PortErrorKind, PortResult,
@@ -1047,45 +1047,60 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    let mut names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().expect("tool name"))
-        .collect();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        vec![
-            "lody_agent_role",
-            "lody_automation",
-            "lody_catalog",
-            "lody_help",
-            "lody_mcp_configure",
-            "lody_operation",
-            "lody_operation_cancel",
-            "lody_report_preview_candidate",
-            "lody_schedule",
-            "lody_session_cancel",
-            "lody_session_chat",
-            "lody_session_create",
-            "lody_session_create_options",
-            "lody_session_history",
-            "lody_session_list",
-            "lody_session_manage",
-            "lody_session_queue",
-            "lody_session_status_many",
-        ]
-    );
-    for unimplemented in [
+    // The cross-language gate owns the exact set of remaining gaps. Keep this
+    // lower bound independent of the order in which the other TS tools land.
+    let core = [
+        "lody_agent_role",
+        "lody_automation",
+        "lody_catalog",
+        "lody_help",
+        "lody_mcp_configure",
+        "lody_operation",
+        "lody_operation_cancel",
+        "lody_report_preview_candidate",
+        "lody_schedule",
+        "lody_session_cancel",
+        "lody_session_chat",
+        "lody_session_create",
+        "lody_session_create_options",
+        "lody_session_history",
+        "lody_session_list",
+        "lody_session_manage",
+        "lody_session_queue",
+        "lody_session_status_many",
+    ];
+    let additional = [
         "lody_feedback",
         "lody_simulator_preview",
         "lody_today",
         "lody_today_edit",
         "lody_upload",
-    ] {
+    ];
+    let mut names = std::collections::BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name");
+        assert!(names.insert(name), "duplicate registration: {name}");
         assert!(
-            !names.contains(&unimplemented),
-            "unimplemented tool {unimplemented} must not be exposed"
+            core.contains(&name) || additional.contains(&name),
+            "unknown tool: {name}"
         );
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name}");
+        let properties = schema["properties"].as_object().expect("schema properties");
+        assert!(properties.values().all(Value::is_object), "{name}");
+        if let Some(required) = schema.get("required") {
+            let mut fields = std::collections::BTreeSet::new();
+            for field in required.as_array().expect("required array") {
+                let key = field.as_str().expect("required property name");
+                assert!(
+                    properties.contains_key(key) && fields.insert(key),
+                    "{name}.{key}"
+                );
+            }
+        }
+    }
+    for name in core {
+        assert!(names.contains(name), "missing core tool: {name}");
     }
     let manage_tool = tools
         .iter()
@@ -1148,6 +1163,7 @@ async fn mcp_dispatcher_advertises_18_tools_and_routes_d20_extra_tools() {
         .filter(|t| t["annotations"]["readOnlyHint"] == true)
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
+    readonly_names.retain(|name| core.contains(name));
     readonly_names.sort_unstable();
     assert_eq!(
         readonly_names,
