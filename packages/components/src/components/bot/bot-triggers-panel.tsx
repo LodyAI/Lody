@@ -1548,6 +1548,7 @@ export function BotConnectorsPanel({
   const [view, setView] = useState<PanelView>({ kind: 'list' });
   const [connectorsStatus, setConnectorsStatus] = useState<BotConnectorStatusSummary | null>(null);
   const [lastCheckAtByTriggerId, setLastCheckAtByTriggerId] = useState<Record<string, number>>({});
+  const [daemonConnections, setDaemonConnections] = useState<BotConnectionDoc[] | null>(null);
   const [connectionRuntimeById, setConnectionRuntimeById] = useState<
     Record<string, BotConnectionRuntimeStatus>
   >({});
@@ -1561,17 +1562,32 @@ export function BotConnectorsPanel({
   const machineTimeZone = targetMachine?.timeZone ?? getDeviceTimeZone();
   const machineDisplayName = targetMachine?.name?.trim() || effectiveMachineId || 'Local';
 
-  const mountedConnections = useMemo(
-    () =>
-      Object.values(flockConnections).sort(
-        (a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id)
-      ),
-    [flockConnections]
-  );
+  const mountedConnections = useMemo(() => {
+    const merged = new Map<string, BotConnectionDoc>();
+    for (const conn of Object.values(flockConnections)) {
+      if (
+        daemonConnections !== null &&
+        effectiveMachineId &&
+        conn.machineId === effectiveMachineId
+      ) {
+        continue;
+      }
+      merged.set(conn.id, conn);
+    }
+    if (daemonConnections !== null) {
+      for (const conn of daemonConnections) {
+        merged.set(conn.id, conn);
+      }
+    }
+    return [...merged.values()].sort(
+      (a, b) => (a.createdAt || 0) - (b.createdAt || 0) || a.id.localeCompare(b.id)
+    );
+  }, [daemonConnections, effectiveMachineId, flockConnections]);
 
   useEffect(() => {
     setView({ kind: 'list' });
     setLastCheckAtByTriggerId({});
+    setDaemonConnections(null);
     setConnectionRuntimeById({});
     setPendingPairings([]);
     setChannelContexts([]);
@@ -1664,8 +1680,12 @@ export function BotConnectorsPanel({
         sessionId: coordinatorSessionId,
         action,
       });
+      const errorTitle =
+        action.kind === 'connection_pair_confirm'
+          ? t('bot.triggers.feishu.pairingFailed', 'Pairing failed')
+          : t('bot.triggers.saveError', 'Failed to save connector');
       if (!res.ok) {
-        toast.error(t('bot.triggers.saveError', 'Failed to save connector'), {
+        toast.error(errorTitle, {
           description: res.error,
         });
         return null;
@@ -1674,7 +1694,7 @@ export function BotConnectorsPanel({
         (item): item is SessionBotTriggersResponse => item.type === 'session/bot-triggers_response'
       );
       if (!reply?.ok) {
-        toast.error(t('bot.triggers.saveError', 'Failed to save connector'), {
+        toast.error(errorTitle, {
           description: reply?.error,
         });
         return null;
@@ -1684,6 +1704,9 @@ export function BotConnectorsPanel({
       }
       if (reply.lastCheckAtByTriggerId) {
         setLastCheckAtByTriggerId((prev) => ({ ...prev, ...reply.lastCheckAtByTriggerId }));
+      }
+      if (reply.connections) {
+        setDaemonConnections(reply.connections);
       }
       if (reply.connectionRuntimeById) {
         setConnectionRuntimeById(reply.connectionRuntimeById);
@@ -1715,6 +1738,7 @@ export function BotConnectorsPanel({
       );
       if (reply?.connectors) setConnectorsStatus(reply.connectors);
       if (reply?.lastCheckAtByTriggerId) setLastCheckAtByTriggerId(reply.lastCheckAtByTriggerId);
+      if (reply?.connections) setDaemonConnections(reply.connections);
       if (reply?.connectionRuntimeById) setConnectionRuntimeById(reply.connectionRuntimeById);
       if (reply?.pendingPairings) setPendingPairings(reply.pendingPairings);
       if (reply?.channelContexts) setChannelContexts(reply.channelContexts);
@@ -2239,7 +2263,9 @@ export function BotConnectorsPanel({
       {view.kind === 'connection_connect' && activeConnectionConnectUi ? (
         <activeConnectionConnectUi.ConnectForm
           botName={resolvedBot?.name || 'Bot'}
-          existingConnection={view.existingConnection}
+          existingConnection={
+            view.existingConnection ?? mountedConnections.find((c) => c.pluginId === view.pluginId)
+          }
           saving={saving}
           onSavingChange={setSaving}
           onDispatchAction={dispatchTriggerAction}

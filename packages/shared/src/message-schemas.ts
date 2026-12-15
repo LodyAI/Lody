@@ -23,6 +23,7 @@ import {
 } from './bot-actions';
 import {
   BotChannelContextSummarySchema,
+  BotConnectionDocSchema,
   BotConnectionPendingPairingSchema,
   BotConnectionRuntimeStatusSchema,
 } from './bot-connectors';
@@ -2764,6 +2765,7 @@ export const LocalSessionControlResponseSchema = z.discriminatedUnion('type', [
       remoteBotId: z.string().optional(),
       connectors: BotConnectorStatusSummarySchema.optional(),
       lastCheckAtByTriggerId: z.record(z.string(), z.number()).optional(),
+      connections: z.array(BotConnectionDocSchema).optional(),
       connectionRuntimeById: z.record(z.string(), BotConnectionRuntimeStatusSchema).optional(),
       pendingPairings: z.array(BotConnectionPendingPairingSchema).optional(),
       channelContexts: z.array(BotChannelContextSummarySchema).optional(),

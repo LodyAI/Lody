@@ -19,6 +19,7 @@ export function resolveFeishuApiBaseUrl(domain: FeishuDomain): string {
 }
 
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
+const DEFAULT_HTTP_TIMEOUT_MS = 15_000;
 const FEISHU_MAX_TEXT_CHUNK_CHARS = 3_500;
 const FEISHU_UUID_MAX_CHARS = 48;
 const DEFAULT_PING_INTERVAL_MS = 120_000;
@@ -46,6 +47,7 @@ export interface FeishuApiClientOptions {
   readonly domain?: FeishuDomain;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
+  readonly requestTimeoutMs?: number;
 }
 
 export function splitFeishuTextChunks(
@@ -89,6 +91,7 @@ export class FeishuApiClient {
   readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
+  private readonly requestTimeoutMs: number;
   private cachedToken: { token: string; expiresAt: number } | null = null;
   private inflightTokenPromise: Promise<string> | null = null;
 
@@ -96,6 +99,27 @@ export class FeishuApiClient {
     this.baseUrl = resolveFeishuApiBaseUrl(options.domain ?? 'feishu');
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
+  }
+
+  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+    if (this.requestTimeoutMs <= 0) {
+      return await this.fetchImpl(url, init);
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, this.requestTimeoutMs);
+    try {
+      return await this.fetchImpl(url, { ...init, signal: controller.signal });
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error(`Feishu HTTP request timed out after ${this.requestTimeoutMs}ms`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   invalidateToken(): void {
@@ -116,7 +140,7 @@ export class FeishuApiClient {
     }
 
     const promise = (async () => {
-      const response = await this.fetchImpl(
+      const response = await this.fetchWithTimeout(
         `${this.baseUrl}/open-apis/auth/v3/tenant_access_token/internal`,
         {
           method: 'POST',
@@ -165,7 +189,7 @@ export class FeishuApiClient {
     attempt = 1
   ): Promise<T> {
     const token = await this.getTenantAccessToken(attempt > 1);
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+    const response = await this.fetchWithTimeout(`${this.baseUrl}${path}`, {
       method: init.method,
       headers: {
         Authorization: `Bearer ${token}`,

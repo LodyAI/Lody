@@ -106,6 +106,11 @@ export interface ConnectorConnectionStartArgs<
   readonly config: TConnConfig;
   readonly secrets: Readonly<Record<string, string>>;
   readonly ctx: ConnectorHostContext;
+  /** Previously verified remote bot identity, avoiding redundant blocking discovery calls on connect. */
+  readonly knownRemoteBot?: {
+    readonly name?: string;
+    readonly id?: string;
+  };
   readonly onInput: (input: ConnectorInput) => Promise<void>;
   readonly onStatusChange?: (status: BotConnectionRuntimeStatus) => void;
 }
@@ -152,6 +157,11 @@ export interface ConnectorPluginRuntime<
   validateConnectionConfig?(config: TConnConfig): void;
   /** Optional non-sensitive single-line account/app label derived from connection config. */
   formatConnectionSummary?(config: TConnConfig): string | undefined;
+  /**
+   * Optional normalized account/app key (e.g. `feishu:cli_xxx`) used to deduplicate retried
+   * saves for the same Bot and prevent duplicate active connections for the same app across Bots.
+   */
+  getConnectionAccountKey?(config: TConnConfig): string | undefined;
   /** Polling cadence for fixed-interval poll/hybrid plugins. */
   getPollIntervalMs?(config: TConfig): number;
   /**

@@ -840,6 +840,7 @@ export class BotTriggerService {
             ok: true,
             connectors,
             lastCheckAtByTriggerId: this.readLastCheckAtByTriggerId(botSessionId, botId),
+            connections: connSnapshot.connections,
             connectionRuntimeById: connSnapshot.connectionRuntimeById,
             pendingPairings: connSnapshot.pendingPairings,
             channelContexts: connSnapshot.channelContexts,

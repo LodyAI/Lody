@@ -2023,6 +2023,12 @@ describe('BotTriggerService & pluggable connectors', () => {
       formatConnectionSummary(config) {
         return typeof config.settings?.appId === 'string' ? config.settings.appId : undefined;
       },
+      getConnectionAccountKey(config) {
+        const domain =
+          typeof config.settings?.domain === 'string' ? config.settings.domain : 'feishu';
+        const appId = typeof config.settings?.appId === 'string' ? config.settings.appId : '';
+        return appId ? `${domain}:${appId}` : undefined;
+      },
       async checkAuth() {
         return { status: 'needs_auth' };
       },
@@ -2398,9 +2404,608 @@ describe('BotTriggerService & pluggable connectors', () => {
       connectionId: 'conn_feishu_poc',
     });
     expect(delRes.ok).toBe(true);
+    expect(delRes.connections).toEqual([]);
     expect(disposedCount).toBe(1);
     expect(await secretStore.get('conn_feishu_poc')).toBeNull();
     expect(readWorkspaceBotConnectionsFromFlock(flockHandle.flock, botId)).toEqual({});
+
+    service.dispose();
+  });
+
+  it('deduplicates concurrent and retried connection upserts on the same Bot and blocks cross-Bot account conflicts', async () => {
+    const workspaceId = 'workspace-feishu-dedup' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const ownerUserId = 'user-owner';
+    const bot1Id: BotId = derivePrimaryBotId(workspaceId, ownerUserId);
+    const bot2Id: BotId = 'bot:specialist:user-owner:second' as BotId;
+    const bot1SessionId = 'bot-dedup-1' as SessionId;
+    const bot2SessionId = 'bot-dedup-2' as SessionId;
+    const now = Date.parse('2026-12-15T09:00:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: bot1Id,
+      kind: 'primary',
+      ownerUserId,
+      visibility: 'private',
+      name: 'Chief',
+      machineId,
+      activeSessionId: bot1SessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: bot2Id,
+      kind: 'specialist',
+      ownerUserId,
+      visibility: 'private',
+      name: 'Helper',
+      machineId,
+      activeSessionId: bot2SessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        bot1SessionId,
+        {
+          id: bot1SessionId,
+          machineId,
+          userId: ownerUserId,
+          bot: { version: 1, botId: bot1Id },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+      [
+        bot2SessionId,
+        {
+          id: bot2SessionId,
+          machineId,
+          userId: ownerUserId,
+          bot: { version: 1, botId: bot2Id },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+
+    const repo = {
+      openFlockDoc: async (docId: string) => await loroRepo.openFlockDoc(docId),
+      getMeta: () => ({
+        scan: async () =>
+          [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
+      }),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+        else if (patch.id) metaMap.set(patch.id, patch as SessionMeta);
+      },
+      flush: async () => {},
+    };
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => {
+        const doc = new SessionDocument(repo as never, id, async () => {}, logger);
+        composeTestSessionDoc(doc);
+        return doc;
+      },
+    } as unknown as LoroDocumentManager;
+
+    let releaseFirstTest: (() => void) | null = null;
+    let markFirstTestEntered: (() => void) | null = null;
+    const firstTestEntered = new Promise<void>((resolve) => {
+      markFirstTestEntered = resolve;
+    });
+    let testCallCount = 0;
+    let startCallCount = 0;
+    const seenKnownRemoteBots: Array<{ name?: string; id?: string } | undefined> = [];
+
+    const fakePlugin: ConnectorPluginRuntime<
+      ConnectorTriggerConfig,
+      Record<string, unknown>,
+      BotConnectionConfig
+    > = {
+      pluginId: 'feishu',
+      displayName: 'Feishu',
+      deliveryMode: 'push',
+      capabilities: ['channel', 'trigger'],
+      requiredSecretKeys: ['appSecret'],
+      formatConnectionSummary: (config) =>
+        typeof config.settings?.appId === 'string' ? config.settings.appId : undefined,
+      getConnectionAccountKey: (config) =>
+        `${String(config.settings?.domain ?? 'feishu')}:${String(config.settings?.appId ?? '')}`,
+      checkAuth: async () => ({ status: 'needs_auth' }),
+      seedCursor: () => ({}),
+      async testConnection() {
+        testCallCount += 1;
+        if (testCallCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstTest = resolve;
+            markFirstTestEntered?.();
+          });
+        }
+        return { ok: true, remoteBotName: 'Lody', remoteBotId: 'ou_bot_lody' };
+      },
+      async startConnection(args) {
+        startCallCount += 1;
+        seenKnownRemoteBots.push(args.knownRemoteBot);
+        args.onStatusChange?.({
+          connectionId: args.connectionId,
+          state: 'connected',
+          lastConnectedAt: now,
+        });
+        return {
+          remoteBotName: args.knownRemoteBot?.name,
+          remoteBotId: args.knownRemoteBot?.id,
+          getRuntimeStatus: () => ({
+            connectionId: args.connectionId,
+            state: 'connected',
+            lastConnectedAt: now,
+          }),
+          dispose: () => {},
+        };
+      },
+    };
+
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: ownerUserId,
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      registry: new ConnectorPluginRegistry().register(fakePlugin),
+      secretStore: new InMemoryConnectorSecretStore(),
+    });
+    service.start();
+
+    const payload = {
+      enabled: true,
+      config: {
+        pluginId: 'feishu' as const,
+        settings: { domain: 'feishu', appId: 'cli_same_app_001' },
+        channel: {
+          enableDm: true,
+          enableGroupAt: false,
+          replyToMessage: true,
+          accessPolicy: 'owner_only' as const,
+        },
+      },
+      secrets: { appSecret: 'sec_same_secret' },
+    };
+
+    // Simulate two concurrent retries (without connectionId) while the first save is slow.
+    const firstPromise = service.handleAction(bot1SessionId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+    const secondPromise = service.handleAction(bot1SessionId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+    await firstTestEntered;
+    releaseFirstTest?.();
+
+    const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+    const thirdRes = await service.handleAction(bot1SessionId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+
+    expect(firstRes.ok).toBe(true);
+    expect(secondRes.ok).toBe(true);
+    expect(thirdRes.ok).toBe(true);
+    expect(secondRes.connectionId).toBe(firstRes.connectionId);
+    expect(thirdRes.connectionId).toBe(firstRes.connectionId);
+    // Only ONE connection row & ONE live WebSocket handle was ever created, and knownRemoteBot was forwarded.
+    expect(thirdRes.connections).toHaveLength(1);
+    expect(Object.keys(readWorkspaceBotConnectionsFromFlock(flockHandle.flock, bot1Id))).toEqual([
+      firstRes.connectionId!,
+    ]);
+    expect(startCallCount).toBe(1);
+    expect(testCallCount).toBe(1);
+    expect(seenKnownRemoteBots[0]).toEqual({ name: 'Lody', id: 'ou_bot_lody' });
+
+    // Pairing confirmation before any message arrives clearly reports no pending pairing code.
+    const noPendingRes = await service.handleAction(bot1SessionId, {
+      kind: 'connection_pair_confirm',
+      connectionId: firstRes.connectionId!,
+      code: '123456',
+    });
+    expect(noPendingRes.ok).toBe(false);
+    expect(noPendingRes.error).toContain('No active pairing code');
+
+    // A second Bot attempting to connect the exact same Feishu app is cleanly rejected.
+    const conflictRes = await service.handleAction(bot2SessionId, {
+      kind: 'connection_upsert',
+      payload,
+    });
+    expect(conflictRes.ok).toBe(false);
+    expect(conflictRes.error).toContain('already connected to another Bot');
+    expect(readWorkspaceBotConnectionsFromFlock(flockHandle.flock, bot2Id)).toEqual({});
+
+    // Toggling local channel routing settings (e.g. enableGroupAt) skips redundant testConnection re-auth.
+    const toggleGroupRes = await service.handleAction(bot1SessionId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: firstRes.connectionId!,
+        enabled: true,
+        config: {
+          ...payload.config,
+          channel: { ...payload.config.channel, enableGroupAt: true },
+        },
+      },
+    });
+    expect(toggleGroupRes.ok).toBe(true);
+    expect(testCallCount).toBe(1);
+
+    service.dispose();
+  });
+
+  it('enforces DM-only owner pairing and anchors group @mention turns (including async Worker completions) in the group thread', async () => {
+    const workspaceId = 'workspace-feishu-group' as WorkspaceId;
+    const machineId = 'machine-1' as MachineId;
+    const ownerUserId = 'user-owner';
+    const botId: BotId = derivePrimaryBotId(workspaceId, ownerUserId);
+    const primarySessionId = 'bot-group-1' as SessionId;
+    let now = Date.parse('2026-12-15T10:00:00.000Z');
+
+    const noop = () => {};
+    const logger: Logger = {
+      debug: noop,
+      trace: noop,
+      info: noop,
+      warn: noop,
+      error: noop,
+      success: noop,
+      setLevel: noop,
+      setDebug: noop,
+      child: () => logger,
+      close: async () => {},
+    };
+
+    const loroRepo = await LoroRepo.create({});
+    const flockHandle = await loroRepo.openFlockDoc(getWorkspaceFlockDocId(workspaceId));
+    writeWorkspaceBotToFlock(flockHandle.flock, {
+      v: WORKSPACE_BOT_VERSION,
+      id: botId,
+      kind: 'primary',
+      ownerUserId,
+      visibility: 'private',
+      name: 'Chief',
+      machineId,
+      activeSessionId: primarySessionId,
+      createdAt: now,
+      updatedAt: now,
+      revision: 1,
+    });
+
+    const metaMap = new Map<SessionId, SessionMeta>([
+      [
+        primarySessionId,
+        {
+          id: primarySessionId,
+          machineId,
+          userId: ownerUserId,
+          bot: { version: 1, botId },
+          cliType: 'builtin',
+          agentType: 'claude',
+          status: SessionStatusFactory.idle(),
+          isArchived: false,
+        } as SessionMeta,
+      ],
+    ]);
+
+    const docs = new Map<SessionId, SessionDocument>();
+    const repo = {
+      openFlockDoc: async (docId: string) => await loroRepo.openFlockDoc(docId),
+      getMeta: () => ({
+        scan: async () =>
+          [...metaMap.values()].map((meta) => ({ key: ['e', getSessionRoomId(meta.id)] })),
+      }),
+      getDocMeta: async (room: string) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        return found ? { meta: found } : undefined;
+      },
+      upsertDocMeta: async (room: string, patch: Partial<SessionMeta>) => {
+        const found = [...metaMap.values()].find((meta) => getSessionRoomId(meta.id) === room);
+        if (found) metaMap.set(found.id, { ...found, ...patch });
+        else if (patch.id) metaMap.set(patch.id, patch as SessionMeta);
+      },
+      flush: async () => {},
+    };
+    const ensureDoc = (id: SessionId) => {
+      let doc = docs.get(id);
+      if (!doc) {
+        doc = new SessionDocument(repo as never, id, async () => {}, logger);
+        composeTestSessionDoc(doc);
+        docs.set(id, doc);
+      }
+      return doc;
+    };
+    const manager = {
+      repo,
+      isEncryptedWorkspace: () => false,
+      signMachineInput: async () => undefined,
+      getOrCreateSessionDoc: async (id: SessionId) => ensureDoc(id),
+    } as unknown as LoroDocumentManager;
+
+    let emitFromFeishu: ((input: ConnectorInput) => Promise<void>) | null = null;
+    const sentReplies: Array<{
+      kind: 'reply' | 'send';
+      target: string;
+      text: string;
+      replyInThread?: boolean;
+    }> = [];
+    const enqueuedSessions: SessionId[] = [];
+
+    const fakePlugin: ConnectorPluginRuntime<
+      ConnectorTriggerConfig,
+      Record<string, unknown>,
+      BotConnectionConfig
+    > = {
+      pluginId: 'feishu',
+      displayName: 'Feishu',
+      deliveryMode: 'push',
+      capabilities: ['channel', 'trigger'],
+      requiredSecretKeys: ['appSecret'],
+      getConnectionAccountKey: (c) => `feishu:${String(c.settings?.appId ?? '')}`,
+      checkAuth: async () => ({ status: 'needs_auth' }),
+      seedCursor: () => ({}),
+      testConnection: async () => ({ ok: true, remoteBotName: 'Chief', remoteBotId: 'ou_bot' }),
+      startConnection: async (args) => {
+        emitFromFeishu = args.onInput;
+        args.onStatusChange?.({
+          connectionId: args.connectionId,
+          state: 'connected',
+          lastConnectedAt: now,
+        });
+        return {
+          remoteBotName: 'Chief',
+          remoteBotId: 'ou_bot',
+          getRuntimeStatus: () => ({
+            connectionId: args.connectionId,
+            state: 'connected',
+            lastConnectedAt: now,
+          }),
+          messenger: {
+            replyMessage: async (msg) => {
+              sentReplies.push({
+                kind: 'reply',
+                target: msg.messageId,
+                text: msg.text,
+                ...(msg.replyInThread ? { replyInThread: true } : {}),
+              });
+              return { messageId: `om_out_${sentReplies.length}` };
+            },
+            sendMessage: async (msg) => {
+              sentReplies.push({ kind: 'send', target: msg.chatId, text: msg.text });
+              return { messageId: `om_out_${sentReplies.length}` };
+            },
+          },
+          dispose: () => {},
+        };
+      },
+    };
+
+    const service = new BotTriggerService({
+      workspaceId,
+      machineId,
+      userId: ownerUserId,
+      manager,
+      logger,
+      location: { kind: 'memory' },
+      nowMs: () => now,
+      registry: new ConnectorPluginRegistry().register(fakePlugin),
+      secretStore: new InMemoryConnectorSecretStore(),
+      enqueueSessionCheck: (sid) => enqueuedSessions.push(sid),
+    });
+    service.start();
+
+    const connRes = await service.handleAction(primarySessionId, {
+      kind: 'connection_upsert',
+      payload: {
+        connectionId: 'conn_group_1',
+        enabled: true,
+        config: {
+          pluginId: 'feishu',
+          settings: { domain: 'feishu', appId: 'cli_group_001' },
+          channel: {
+            enableDm: true,
+            enableGroupAt: true,
+            replyToMessage: true,
+            accessPolicy: 'owner_only',
+          },
+        },
+        secrets: { appSecret: 'sec_group' },
+      },
+    });
+    expect(connRes.ok).toBe(true);
+
+    // 1. Before owner DM pairing, @Bot in a group NEVER leaks a pairing code or creates pending pairing.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_eng:om_g0',
+          tenantKey: 't1',
+          chatId: 'oc_eng',
+          chatType: 'group',
+          senderId: 'ou_admin',
+          messageId: 'om_g0',
+        },
+        occurredAt: now,
+        text: '帮我查一下构建',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(0);
+    expect(sentReplies).toHaveLength(1);
+    expect(sentReplies[0]!.kind).toBe('reply');
+    expect(sentReplies[0]!.text).toContain('私聊');
+    expect(sentReplies[0]!.text).not.toMatch(/\d{6}/);
+    const statusAfterGroup = await service.handleAction(primarySessionId, { kind: 'status' });
+    expect(statusAfterGroup.pendingPairings).toHaveLength(0);
+
+    // 2. Admin completes pairing strictly via 1:1 DM.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'p2p:t1:ou_admin',
+          tenantKey: 't1',
+          chatId: 'oc_dm_admin',
+          chatType: 'p2p',
+          senderId: 'ou_admin',
+          messageId: 'om_dm_pair',
+        },
+        occurredAt: now + 1_000,
+        text: 'hi',
+        messageType: 'text',
+      },
+    });
+    const code = sentReplies[1]!.text.match(/配对码：(\d{6})/)![1]!;
+    const paired = await service.handleAction(primarySessionId, {
+      kind: 'connection_pair_confirm',
+      connectionId: 'conn_group_1',
+      code,
+    });
+    expect(paired.ok).toBe(true);
+
+    // 3. Unbound coworker @Bot in the group is denied without leaking any pairing code or waking model.
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_eng:om_coworker',
+          tenantKey: 't1',
+          chatId: 'oc_eng',
+          chatType: 'group',
+          senderId: 'ou_coworker',
+          messageId: 'om_coworker',
+        },
+        occurredAt: now + 2_000,
+        text: '帮我发版',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(0);
+    expect(sentReplies[3]!.text).toContain('仅限已绑定的 Bot 管理员');
+    expect(sentReplies[3]!.text).not.toMatch(/\d{6}/);
+
+    // 4. Bound admin @Bot in a Feishu group topic -> runs in isolated group context and replies in thread
+    //    for BOTH Turn 1 AND Turn 2 (async Worker completion).
+    now += 3_000;
+    await emitFromFeishu!({
+      kind: 'conversation',
+      message: {
+        ref: {
+          pluginId: 'feishu',
+          connectionId: 'conn_group_1',
+          conversationKey: 'group:t1:oc_eng:omt_rel_1',
+          tenantKey: 't1',
+          chatId: 'oc_eng',
+          chatType: 'group',
+          threadId: 'omt_rel_1',
+          senderId: 'ou_admin',
+          messageId: 'om_topic_1',
+        },
+        occurredAt: now,
+        text: '看一下 release 分支 CI',
+        messageType: 'text',
+        mentionedBot: true,
+      },
+    });
+    expect(enqueuedSessions).toHaveLength(1);
+    const groupSessionId = enqueuedSessions[0]!;
+    const groupDoc = ensureDoc(groupSessionId);
+    const turn1Id = (await groupDoc.getDocState()).mq[0]!.userTurnId;
+
+    await groupDoc.sessionData.commands.appendTurn({
+      id: `assistant:${turn1Id}`,
+      role: 'assistant',
+      userTurnId: turn1Id,
+      timestamp: new Date(now + 1_000).toISOString(),
+      finished: true,
+      items: [{ type: 'bot_message', id: 'g-1', body: '已派发 Worker 检查 CI。', createdAt: now }],
+    } as never);
+    await service.handleTurnOutcome({
+      sessionId: groupSessionId,
+      turnId: turn1Id,
+      assistantTurnId: `assistant:${turn1Id}`,
+      outcomeKind: 'succeeded',
+    });
+    expect(sentReplies[4]).toEqual({
+      kind: 'reply',
+      target: 'om_topic_1',
+      text: '已派发 Worker 检查 CI。',
+      replyInThread: true,
+    });
+
+    // Async Worker finishes later (Turn 2) -> STILL anchored via replyMessage + replyInThread!
+    const turn2Id = 'worker-done-group-2';
+    await groupDoc.sessionData.commands.appendTurn({
+      id: `assistant:${turn2Id}`,
+      role: 'assistant',
+      userTurnId: turn2Id,
+      timestamp: new Date(now + 60_000).toISOString(),
+      finished: true,
+      items: [
+        { type: 'bot_message', id: 'g-2', body: 'release 分支 CI 全部通过。', createdAt: now },
+      ],
+    } as never);
+    await service.handleTurnOutcome({
+      sessionId: groupSessionId,
+      turnId: turn2Id,
+      assistantTurnId: `assistant:${turn2Id}`,
+      outcomeKind: 'succeeded',
+    });
+    expect(sentReplies[5]).toEqual({
+      kind: 'reply',
+      target: 'om_topic_1',
+      text: 'release 分支 CI 全部通过。',
+      replyInThread: true,
+    });
 
     service.dispose();
   });

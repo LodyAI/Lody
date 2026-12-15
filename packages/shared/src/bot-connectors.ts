@@ -99,6 +99,25 @@ export const BotConnectionIdentityBindingSchema = z
   .strict();
 export type BotConnectionIdentityBinding = z.infer<typeof BotConnectionIdentityBindingSchema>;
 
+export const BotConnectionDocSchema = z
+  .object({
+    id: z.string().trim().min(1).max(128),
+    pluginId: ConnectorPluginIdSchema,
+    title: z.string().max(160),
+    enabled: z.boolean(),
+    machineId: z.string().trim().min(1).max(128),
+    config: BotConnectionConfigSchema,
+    accountLabel: z.string().max(256).optional(),
+    remoteBotName: z.string().max(160).optional(),
+    remoteBotId: z.string().max(160).optional(),
+    boundIdentities: z.array(BotConnectionIdentityBindingSchema),
+    lastConnectedAt: z.number().finite().nonnegative().optional(),
+    lastError: z.string().max(500).optional(),
+    createdAt: z.number().finite().nonnegative(),
+    updatedAt: z.number().finite().nonnegative(),
+  })
+  .strict();
+
 /**
  * Non-sensitive projection of a persistent Connector Connection stored in
  * Workspace Flock (`['botConnection', botId, connectionId]`).

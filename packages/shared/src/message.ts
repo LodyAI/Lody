@@ -1089,6 +1089,8 @@ export type SessionBotTriggersResponse = {
   connectors?: import('./bot-triggers').BotConnectorStatusSummary;
   /** Local SQLite poll timestamps keyed by triggerId, returned on demand without writing heartbeats to Workspace Flock. */
   lastCheckAtByTriggerId?: Record<string, number>;
+  /** Non-sensitive snapshot of connections owned by the local daemon for this Bot. */
+  connections?: import('./bot-connectors').BotConnectionDoc[];
   /** Live local runtime state for each persistent Connection (e.g. Feishu WebSocket state). */
   connectionRuntimeById?: Record<string, import('./bot-connectors').BotConnectionRuntimeStatus>;
   /** Pending owner pairing requests (codes withheld; owner enters code received in external IM). */

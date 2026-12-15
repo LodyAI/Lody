@@ -6,7 +6,7 @@ import {
   splitFeishuTextChunks,
   type FeishuWsSocketLike,
 } from './feishu-client';
-import { parseFeishuInboundMessage } from './feishu';
+import { createFeishuConnectorPlugin, parseFeishuInboundMessage } from './feishu';
 import {
   decodePbbp2Frame,
   encodePbbp2Frame,
@@ -348,5 +348,178 @@ describe('FeishuWsClient & im.message.receive_v1 parser', () => {
 
     client.close();
     expect(client.getRuntimeStatus().state).toBe('disconnected');
+  });
+
+  it('skips redundant blocking bot/v3/info calls in startConnection when knownRemoteBot is provided', async () => {
+    const requestedUrls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url === 'https://open.feishu.cn/callback/ws/endpoint') {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            msg: 'ok',
+            data: { URL: 'wss://msg-frontier.feishu.cn/ws/v2?service_id=1' },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('unexpected', { status: 500 });
+    };
+
+    const plugin = createFeishuConnectorPlugin({
+      createWebSocket: () => {
+        const sock = new FakeWsSocket();
+        queueMicrotask(() => sock.simulateOpen());
+        return sock;
+      },
+    });
+    const handle = await plugin.startConnection!({
+      connectionId: 'conn_fast',
+      config: {
+        pluginId: 'feishu',
+        settings: { domain: 'feishu', appId: 'cli_a1b2c3d4e5f60001' },
+        channel: {
+          enableDm: true,
+          enableGroupAt: false,
+          replyToMessage: true,
+          accessPolicy: 'owner_only',
+        },
+      },
+      secrets: { appSecret: 'sec_fast' },
+      knownRemoteBot: { name: 'Lody', id: 'ou_bot_lody' },
+      ctx: {
+        workspaceId: 'ws-1',
+        machineId: 'm-1',
+        userId: 'u-1',
+        resolveCredential: async () => null,
+        invalidateCredential: () => {},
+        listWorkspaceHints: async () => ({ suggestedRepos: [] }),
+        fetchImpl,
+      },
+      onInput: async () => {},
+    });
+
+    expect(handle.remoteBotName).toBe('Lody');
+    expect(handle.remoteBotId).toBe('ou_bot_lody');
+    expect(requestedUrls.some((u) => u.includes('/bot/v3/info'))).toBe(false);
+    expect(requestedUrls.some((u) => u.includes('/tenant_access_token/'))).toBe(false);
+    await handle.dispose();
+  });
+
+  it('parses group @mentions with thread/root conversation keys and ignores non-bot mentions', () => {
+    const groupConfig = {
+      pluginId: 'feishu' as const,
+      settings: { domain: 'feishu', appId: 'cli_a1b2c3d4e5f60001' },
+      channel: {
+        enableDm: true,
+        enableGroupAt: true,
+        replyToMessage: true,
+        accessPolicy: 'owner_only' as const,
+      },
+    };
+
+    const baseEvent = (overrides: Record<string, unknown>) => ({
+      schema: '2.0',
+      header: {
+        event_id: 'evt_grp_1',
+        event_type: 'im.message.receive_v1',
+        tenant_key: 'tenant_1',
+        create_time: '1700000002000',
+      },
+      event: {
+        sender: {
+          sender_type: 'user',
+          sender_id: { open_id: 'ou_admin_1' },
+        },
+        message: {
+          message_id: 'om_grp_1',
+          chat_id: 'oc_group_eng',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 帮我查一下发布进度' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot_self' }, name: 'Lody' }],
+          ...overrides,
+        },
+      },
+    });
+
+    // Fresh @Bot in group anchors on message_id.
+    const rootParsed = parseFeishuInboundMessage({
+      connectionId: 'conn_1',
+      config: groupConfig,
+      remoteBotOpenId: 'ou_bot_self',
+      envelope: baseEvent({}),
+    });
+    expect(rootParsed).toMatchObject({
+      text: '帮我查一下发布进度',
+      mentionedBot: true,
+      ref: {
+        chatType: 'group',
+        chatId: 'oc_group_eng',
+        conversationKey: 'group:tenant_1:oc_group_eng:om_grp_1',
+      },
+    });
+
+    // Quote-replying to the bot's reply shares the same root_id -> same conversationKey!
+    const followUp = parseFeishuInboundMessage({
+      connectionId: 'conn_1',
+      config: groupConfig,
+      remoteBotOpenId: 'ou_bot_self',
+      envelope: baseEvent({
+        message_id: 'om_grp_2',
+        root_id: 'om_grp_1',
+        parent_id: 'om_bot_reply_1',
+      }),
+    });
+    expect(followUp?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng:om_grp_1');
+
+    // Topic group anchors on thread_id and preserves threadId for replyInThread.
+    const topicMsg = parseFeishuInboundMessage({
+      connectionId: 'conn_1',
+      config: groupConfig,
+      remoteBotOpenId: 'ou_bot_self',
+      envelope: baseEvent({
+        message_id: 'om_grp_3',
+        thread_id: 'omt_release_42',
+      }),
+    });
+    expect(topicMsg?.ref.conversationKey).toBe('group:tenant_1:oc_group_eng:omt_release_42');
+    expect(topicMsg?.ref.threadId).toBe('omt_release_42');
+
+    // Mentioning another colleague or @all without mentioning the bot is ignored.
+    expect(
+      parseFeishuInboundMessage({
+        connectionId: 'conn_1',
+        config: groupConfig,
+        remoteBotOpenId: 'ou_bot_self',
+        envelope: baseEvent({
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_someone_else' }, name: 'Bob' }],
+        }),
+      })
+    ).toBeNull();
+    expect(
+      parseFeishuInboundMessage({
+        connectionId: 'conn_1',
+        config: groupConfig,
+        envelope: baseEvent({
+          mentions: [{ key: '@_all', name: '所有人' }],
+        }),
+      })
+    ).toBeNull();
+
+    // Group chat disabled -> ignored even when @Bot is present.
+    expect(
+      parseFeishuInboundMessage({
+        connectionId: 'conn_1',
+        config: {
+          ...groupConfig,
+          channel: { ...groupConfig.channel, enableGroupAt: false },
+        },
+        remoteBotOpenId: 'ou_bot_self',
+        envelope: baseEvent({}),
+      })
+    ).toBeNull();
   });
 });

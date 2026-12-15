@@ -135,7 +135,7 @@ export function parseFeishuInboundMessage(args: {
     Boolean(
       args.remoteBotOpenId
         ? mentions.some((m) => m.id?.open_id === args.remoteBotOpenId)
-        : mentions.length > 0
+        : mentions.some((m) => Boolean(m.id?.open_id))
     );
   if (chatType === 'group' && (!args.config.channel.enableGroupAt || !mentionedBot)) {
     return null;
@@ -150,10 +150,11 @@ export function parseFeishuInboundMessage(args: {
 
   const threadId = message.thread_id?.trim() || undefined;
   const rootMessageId = message.root_id?.trim() || undefined;
+  const parentMessageId = message.parent_id?.trim() || undefined;
   const conversationKey =
     chatType === 'p2p'
       ? `p2p:${tenantKey}:${senderOpenId}`
-      : `group:${tenantKey}:${chatId}:${threadId ?? rootMessageId ?? messageId}`;
+      : `group:${tenantKey}:${chatId}:${threadId ?? rootMessageId ?? parentMessageId ?? messageId}`;
 
   return {
     ref: {
@@ -195,6 +196,12 @@ export function createFeishuConnectorPlugin(options?: {
       const parsed = FeishuConnectionSettingsSchema.safeParse(config.settings ?? {});
       if (!parsed.success) return undefined;
       return parsed.data.domain === 'lark' ? `${parsed.data.appId} (Lark)` : parsed.data.appId;
+    },
+
+    getConnectionAccountKey(config) {
+      const parsed = FeishuConnectionSettingsSchema.safeParse(config.settings ?? {});
+      if (!parsed.success) return undefined;
+      return `${parsed.data.domain}:${parsed.data.appId}`;
     },
 
     async checkAuth(): Promise<{ status: 'needs_auth' | 'connected' }> {
@@ -254,14 +261,22 @@ export function createFeishuConnectorPlugin(options?: {
         now: options?.now,
       });
 
-      let remoteBotName: string | undefined;
-      let remoteBotOpenId: string | undefined;
-      try {
-        const info = await api.getBotInfo();
-        remoteBotName = info.appName;
-        remoteBotOpenId = info.openId;
-      } catch {
-        // Non-fatal: still attempt WebSocket startup; status callback will report auth issues.
+      let remoteBotName: string | undefined = args.knownRemoteBot?.name;
+      let remoteBotOpenId: string | undefined = args.knownRemoteBot?.id;
+      let disposed = false;
+      if (!remoteBotOpenId) {
+        // Populate bot open_id asynchronously without blocking startup or save RPCs;
+        // `sender.sender_type !== 'user'` already drops bot echoes before open_id loads.
+        void api
+          .getBotInfo()
+          .then((info) => {
+            if (disposed) return;
+            remoteBotName = info.appName;
+            remoteBotOpenId = info.openId;
+          })
+          .catch(() => {
+            // Non-fatal: WS status callback reports auth issues independently.
+          });
       }
 
       const messenger: ConnectorMessenger = {
@@ -301,6 +316,7 @@ export function createFeishuConnectorPlugin(options?: {
         ...(remoteBotOpenId ? { remoteBotId: remoteBotOpenId } : {}),
         getRuntimeStatus: () => wsClient.getRuntimeStatus(),
         dispose: () => {
+          disposed = true;
           wsClient.close();
         },
       };

@@ -492,6 +492,8 @@ export function ChannelConnectionDetailView({
             'Owner identity paired — you can now chat with this Bot in Feishu.'
           )
         );
+      } else {
+        void onRefreshStatus();
       }
     } finally {
       onSavingChange(false);
@@ -713,6 +715,27 @@ export function ChannelConnectionDetailView({
           <div {...stylex.props(styles.switchRow)}>
             <div {...stylex.props(styles.switchText)}>
               <span {...stylex.props(styles.fieldLabel)}>
+                {t('bot.triggers.feishu.enableGroupAt', 'Receive Group @Mentions')}
+              </span>
+              <span {...stylex.props(styles.fieldHint)}>
+                {t(
+                  'bot.triggers.feishu.enableGroupAtHint',
+                  'Respond when the DM-paired owner @mentions this Bot in group chats, keeping each thread isolated.'
+                )}
+              </span>
+            </div>
+            <Switch
+              checked={connection.config.channel.enableGroupAt}
+              disabled={saving}
+              onCheckedChange={(checked) =>
+                void handleUpdateChannelSetting({ enableGroupAt: checked })
+              }
+            />
+          </div>
+
+          <div {...stylex.props(styles.switchRow)}>
+            <div {...stylex.props(styles.switchText)}>
+              <span {...stylex.props(styles.fieldLabel)}>
                 {t('bot.triggers.feishu.replyInOriginal', 'Reply to Original Message')}
               </span>
               <span {...stylex.props(styles.fieldHint)}>
@@ -845,7 +868,7 @@ export function FeishuConnectForm({
             },
             channel: existingConnection?.config.channel ?? {
               enableDm: true,
-              enableGroupAt: false,
+              enableGroupAt: true,
               replyToMessage: true,
               accessPolicy: 'owner_only',
             },
@@ -941,6 +964,7 @@ export function FeishuConnectForm({
                 'Create a self-built app, enable Bot capability, and grant permissions:'
               )}{' '}
               <code {...stylex.props(styles.guideCode)}>im:message.p2p_msg:readonly</code>,{' '}
+              <code {...stylex.props(styles.guideCode)}>im:message.group_at_msg:readonly</code>,{' '}
               <code {...stylex.props(styles.guideCode)}>im:message:send_as_bot</code>.
             </span>
             <span>
@@ -991,7 +1015,7 @@ export const feishuConnectionUiPlugin: ConnectionPluginUiDefinition = {
   connectSubtitleKey: 'bot.triggers.feishu.connectSubtitle',
   defaultConnectSubtitle: 'Connect this Bot to Feishu via a local WebSocket long-connection.',
   detailSubtitleKey: 'bot.triggers.feishu.detailSubtitle',
-  defaultDetailSubtitle: 'Manage live connection status, owner pairing, and DM replies.',
+  defaultDetailSubtitle: 'Manage live connection status, owner DM pairing, and DM / group replies.',
   ConnectForm: FeishuConnectForm,
   DetailView: ChannelConnectionDetailView,
 };
