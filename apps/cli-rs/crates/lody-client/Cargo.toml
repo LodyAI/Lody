@@ -17,6 +17,7 @@ chrono.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 lody-core.workspace = true
+lody-mobile-projection.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
 loro.workspace = true

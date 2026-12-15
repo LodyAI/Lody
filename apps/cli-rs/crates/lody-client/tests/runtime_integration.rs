@@ -2894,3 +2894,141 @@ async fn session_steer_cancel_and_resolve_permission_write_daemon_aligned_paths(
 
     runtime.stop().await.expect("stop");
 }
+
+#[tokio::test]
+async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed() {
+    let e2ee = Arc::new(PlaintextStubE2eeEngine::new());
+    let clock = Arc::new(VirtualClock::new(1_765_803_516_000));
+    let (runtime, _, _) = build_test_runtime(e2ee, Arc::clone(&clock));
+
+    // Stopped runtime fails closed before start.
+    let stopped_err = runtime
+        .runtime_call(None, "ping", json!({}))
+        .await
+        .expect_err("runtime_call before start must fail");
+    assert_eq!(stopped_err.kind, PortErrorKind::Conflict);
+
+    let ws = WorkspaceId("ws-runtime-bus".to_string());
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-runtime-bus"),
+            initial_workspace_id: Some(ws.clone()),
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    // Direct runtime_call("hello", "{}")
+    let hello = runtime
+        .runtime_call(None, "hello", json!({}))
+        .await
+        .expect("hello succeeds");
+    assert_eq!(hello["engine"], json!("rust"));
+    assert_eq!(
+        hello["protocolVersion"],
+        json!(lody_client::RUNTIME_PROTOCOL_VERSION)
+    );
+    assert_eq!(hello["workspaceId"], json!("ws-runtime-bus"));
+    assert_eq!(
+        hello["supportedMethods"],
+        json!(["hello", "ping", "capabilities"])
+    );
+
+    // Direct runtime_call("ping", "{}") vs ClientCommand::Extended { namespace: "runtime", action: "ping" }
+    let direct_ping = runtime
+        .runtime_call(None, "ping", json!({}))
+        .await
+        .expect("direct ping");
+    assert_eq!(direct_ping["ok"], json!(true));
+    assert_eq!(direct_ping["engine"], json!("rust"));
+    assert_eq!(direct_ping["timestampMs"], json!(1_765_803_516_000u64));
+
+    let ext_ping_reply = runtime
+        .execute(ClientCommand::Extended {
+            namespace: "runtime".to_string(),
+            action: "ping".to_string(),
+            schema_version: 1,
+            payload: json!({}),
+        })
+        .await
+        .expect("extended runtime ping");
+    let ClientReply::Json {
+        data: ext_ping_data,
+        ..
+    } = ext_ping_reply
+    else {
+        panic!("expected json reply");
+    };
+    assert_eq!(ext_ping_data, direct_ping);
+
+    // Capabilities reflect real runtime state (PlaintextStub -> e2ee: false, todayNative: true).
+    let caps = runtime
+        .runtime_call(None, "capabilities", json!({}))
+        .await
+        .expect("capabilities");
+    assert_eq!(caps["engine"], json!("rust"));
+    assert_eq!(caps["e2ee"], json!(false));
+    assert_eq!(caps["todayNative"], json!(true));
+    assert_eq!(caps["methods"], json!(["hello", "ping", "capabilities"]));
+
+    // Invalid params rejected cleanly.
+    let bad_proto = runtime
+        .runtime_call(None, "hello", json!({ "protocol": 99 }))
+        .await
+        .expect_err("wrong protocol must fail");
+    assert_eq!(bad_proto.kind, PortErrorKind::InvalidInput);
+
+    let non_obj = runtime
+        .runtime_call(None, "ping", json!([1, 2, 3]))
+        .await
+        .expect_err("array params must fail");
+    assert_eq!(non_obj.kind, PortErrorKind::InvalidInput);
+
+    // Unimplemented S1-S5 methods fail closed with CapabilityUnavailable + unsupported_method.
+    for unimplemented in ["listCatalog", "sendTurn", "openSession"] {
+        let err = runtime
+            .runtime_call(None, unimplemented, json!({}))
+            .await
+            .expect_err("unimplemented method must fail closed");
+        assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+        assert_eq!(err.message, format!("unsupported_method: {unimplemented}"));
+
+        let ext_err = runtime
+            .execute(ClientCommand::Extended {
+                namespace: "runtime".to_string(),
+                action: unimplemented.to_string(),
+                schema_version: 1,
+                payload: json!({}),
+            })
+            .await
+            .expect_err("extended unimplemented method must fail closed");
+        assert_eq!(ext_err.kind, PortErrorKind::CapabilityUnavailable);
+        assert_eq!(
+            ext_err.message,
+            format!("unsupported_method: {unimplemented}")
+        );
+    }
+
+    // ClientEventKind::Runtime emits RuntimeEventEnvelope JSON onto event bus.
+    let mut rx = runtime.subscribe_events().await.expect("subscribe events");
+    let env = lody_client::RuntimeEventEnvelope::for_topic(
+        1,
+        lody_client::RuntimeEventTopic::CatalogDelta,
+        Some(ws.0.clone()),
+        Some(clock.now_epoch_ms().as_u64()),
+        json!({ "revision": 5 }),
+    );
+    runtime
+        .emit_runtime_event(&env)
+        .expect("emit runtime event");
+    let received = rx.recv().await.expect("receive runtime event");
+    let ClientEventKind::Runtime { event_json } = received.kind else {
+        panic!("expected ClientEventKind::Runtime, got {:?}", received.kind);
+    };
+    let parsed = lody_client::RuntimeEventEnvelope::from_json_str(&event_json)
+        .expect("parse emitted envelope");
+    assert_eq!(parsed, env);
+
+    runtime.stop().await.expect("stop");
+}

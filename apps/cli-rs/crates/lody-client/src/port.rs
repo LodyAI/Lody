@@ -3,8 +3,8 @@ use crate::e2ee::ClientE2eeEngine;
 use async_trait::async_trait;
 use lody_core::ServerProfile;
 use lody_ports::{
-    EpochMs, LocalProjectId, MachineId, PortResult, SessionId, TurnId, WorkspaceId,
-    WorkspaceSecurityMode,
+    EpochMs, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult, SessionId, TurnId,
+    WorkspaceId, WorkspaceSecurityMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -196,6 +196,7 @@ pub enum ClientEventKind {
     Session(SessionEvent),
     E2ee(E2eeState),
     Status(ClientStatus),
+    Runtime { event_json: String },
 }
 
 /// Primary L2 client port consumed by desktop (`lody-app-server`) and mobile (`lody-mobile-uniffi`) shells.
@@ -212,6 +213,42 @@ pub trait LodyClientPort: Send + Sync {
 
     /// Executes a command in one of the nine domains or the versioned extension lane.
     async fn execute(&self, command: ClientCommand) -> PortResult<ClientReply>;
+
+    /// Executes a unified `runtime` JSON-RPC method (`hello`, `ping`, `capabilities`, ...).
+    async fn runtime_call(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        method: &str,
+        params: Value,
+    ) -> PortResult<Value> {
+        let mut payload = match params {
+            Value::Null => serde_json::Map::new(),
+            Value::Object(map) => map,
+            other => {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("runtime_call '{method}' params must be a JSON object, got {other}"),
+                ));
+            }
+        };
+        if let Some(ws) = workspace_id
+            && !payload.contains_key("workspaceId")
+        {
+            payload.insert("workspaceId".to_string(), Value::String(ws.0.clone()));
+        }
+        let reply = self
+            .execute(ClientCommand::Extended {
+                namespace: "runtime".to_string(),
+                action: method.to_string(),
+                schema_version: 1,
+                payload: Value::Object(payload),
+            })
+            .await?;
+        match reply {
+            ClientReply::Accepted => Ok(Value::Object(serde_json::Map::new())),
+            ClientReply::Json { data, .. } => Ok(data),
+        }
+    }
 
     /// Subscribes to ordered [`ClientEvent`] notifications.
     async fn subscribe_events(&self) -> PortResult<broadcast::Receiver<ClientEvent>>;

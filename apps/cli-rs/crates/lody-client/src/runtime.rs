@@ -19,6 +19,10 @@ use crate::rooms::{
 };
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile};
+use lody_mobile_projection::{
+    RUNTIME_ENGINE_NAME, RUNTIME_PROTOCOL_VERSION, RuntimeCapabilitiesResult, RuntimeEventEnvelope,
+    RuntimeHelloParams, RuntimeHelloResult, RuntimePingResult, s0_supported_methods,
+};
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
 };
@@ -175,6 +179,135 @@ impl LodyClientRuntime {
     /// Returns a cloned snapshot of the materialized projection for `workspace_id`.
     pub fn projection_snapshot(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceProjection> {
         self.projections.read().get(workspace_id).cloned()
+    }
+
+    /// Executes a unified `runtime` JSON-RPC method (`hello`, `ping`, `capabilities`, etc.).
+    ///
+    /// Both direct callers and `ClientCommand::Extended { namespace: "runtime", .. }`
+    /// converge onto this single handler. Unimplemented methods fail closed with
+    /// [`PortErrorKind::CapabilityUnavailable`] (`unsupported_method: <method>`).
+    pub async fn runtime_call(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        self.ensure_started()?;
+        let method = method.trim();
+        if method.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "runtime_call method must not be empty",
+            ));
+        }
+
+        let normalized_params = match params {
+            serde_json::Value::Null => serde_json::Value::Object(serde_json::Map::new()),
+            obj @ serde_json::Value::Object(_) => obj,
+            other => {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!("runtime_call '{method}' params must be a JSON object, got {other}"),
+                ));
+            }
+        };
+
+        let param_workspace_id = normalized_params
+            .get("workspaceId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| WorkspaceId(s.to_string()));
+        let effective_workspace = workspace_id
+            .cloned()
+            .or(param_workspace_id)
+            .or_else(|| self.active_workspace());
+
+        match method {
+            "hello" => {
+                let hello_params: RuntimeHelloParams = serde_json::from_value(normalized_params)
+                    .map_err(|err| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!("invalid_params: hello: {err}"),
+                        )
+                    })?;
+                if let Err(err_payload) = hello_params.validate() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        err_payload
+                            .detail
+                            .unwrap_or_else(|| "invalid_params: hello".to_string()),
+                    ));
+                }
+                let methods = s0_supported_methods();
+                let result = RuntimeHelloResult {
+                    engine: RUNTIME_ENGINE_NAME.to_string(),
+                    protocol_version: RUNTIME_PROTOCOL_VERSION,
+                    protocol: RUNTIME_PROTOCOL_VERSION,
+                    workspace_id: effective_workspace.map(|w| w.0),
+                    supported_methods: methods.clone(),
+                    methods,
+                    read_only_offline: self.read_only_offline(),
+                };
+                serde_json::to_value(result).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("serialize runtime hello result: {err}"),
+                        err,
+                    )
+                })
+            }
+            "ping" => {
+                let result = RuntimePingResult {
+                    ok: true,
+                    engine: RUNTIME_ENGINE_NAME.to_string(),
+                    timestamp_ms: self.clock.now_epoch_ms().as_u64(),
+                };
+                serde_json::to_value(result).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("serialize runtime ping result: {err}"),
+                        err,
+                    )
+                })
+            }
+            "capabilities" => {
+                let result = RuntimeCapabilitiesResult {
+                    engine: RUNTIME_ENGINE_NAME.to_string(),
+                    protocol_version: RUNTIME_PROTOCOL_VERSION,
+                    methods: s0_supported_methods(),
+                    e2ee: self.e2ee_engine.engine_mode_name() == "loro_e2ee",
+                    today_native: true,
+                    read_only_offline: self.read_only_offline(),
+                    workspace_id: effective_workspace.map(|w| w.0),
+                };
+                serde_json::to_value(result).map_err(|err| {
+                    PortError::from_source(
+                        PortErrorKind::Internal,
+                        format!("serialize runtime capabilities result: {err}"),
+                        err,
+                    )
+                })
+            }
+            other => Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                format!("unsupported_method: {other}"),
+            )),
+        }
+    }
+
+    /// Emits a unified [`RuntimeEventEnvelope`] on the client event bus as
+    /// [`ClientEventKind::Runtime`].
+    pub fn emit_runtime_event(&self, envelope: &RuntimeEventEnvelope) -> PortResult<ClientEvent> {
+        let event_json = envelope.to_json_string().map_err(|err| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("serialize runtime event envelope: {err}"),
+                err,
+            )
+        })?;
+        Ok(self.event_bus.emit(ClientEventKind::Runtime { event_json }))
     }
 
     pub(crate) fn repo_client(&self) -> &Arc<RepoClient> {
@@ -690,6 +823,15 @@ impl LodyClientPort for LodyClientRuntime {
 
     async fn execute(&self, command: ClientCommand) -> PortResult<ClientReply> {
         commands::execute_command(self, command).await
+    }
+
+    async fn runtime_call(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        self.runtime_call(workspace_id, method, params).await
     }
 
     async fn subscribe_events(&self) -> PortResult<broadcast::Receiver<ClientEvent>> {

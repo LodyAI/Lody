@@ -1179,8 +1179,9 @@ pub fn from_lody_client_reply(reply: ClientReply) -> ClientReplyDto {
     }
 }
 
-/// Converts a `lody_client::ClientEvent` to a protocol [`ClientEventDto`].
-pub fn from_lody_client_event(event: ClientEvent) -> ClientEventDto {
+/// Converts a `lody_client::ClientEvent` to a protocol [`ClientEventDto`], returning
+/// `None` for mobile-only `ClientEventKind::Runtime` envelopes.
+pub fn from_lody_client_event(event: ClientEvent) -> Option<ClientEventDto> {
     let kind = match event.kind {
         ClientEventKind::Catalog(c) => ClientEventKindDto::Catalog(match c {
             CatalogEvent::WorkspaceAttached {
@@ -1240,11 +1241,12 @@ pub fn from_lody_client_event(event: ClientEvent) -> ClientEventDto {
             ClientStatus::Ready { active_workspace } => ClientStatusDto::Ready { active_workspace },
             ClientStatus::Degraded { reason } => ClientStatusDto::Degraded { reason },
         }),
+        ClientEventKind::Runtime { .. } => return None,
     };
 
-    ClientEventDto {
+    Some(ClientEventDto {
         seq: event.seq,
         timestamp_ms: event.timestamp_ms,
         kind,
-    }
+    })
 }

@@ -234,6 +234,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     allowed_internal.insert("lody-telemetry", BTreeSet::new());
     allowed_internal.insert("lody-wire", BTreeSet::from(["lody-ports"]));
     allowed_internal.insert("lody-app-protocol", BTreeSet::from(["lody-ports"]));
+    allowed_internal.insert("lody-mobile-projection", BTreeSet::new());
     allowed_internal.insert("lody-win-pipe-acl", BTreeSet::new());
     allowed_internal.insert(
         "lody-core",
@@ -241,7 +242,12 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     );
     allowed_internal.insert(
         "lody-client",
-        BTreeSet::from(["lody-core", "lody-ports", "lody-telemetry"]),
+        BTreeSet::from([
+            "lody-core",
+            "lody-mobile-projection",
+            "lody-ports",
+            "lody-telemetry",
+        ]),
     );
     allowed_internal.insert(
         "lody-mobile-uniffi",
@@ -249,6 +255,7 @@ fn allowed_internal_map() -> BTreeMap<&'static str, BTreeSet<&'static str>> {
             "lody-backend",
             "lody-client",
             "lody-core",
+            "lody-mobile-projection",
             "lody-ports",
             "lody-telemetry",
         ]),
@@ -356,8 +363,14 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
 
             if matches!(
                 pkg_name.as_str(),
-                "lody-kernel" | "lody-ports" | "lody-env" | "lody-wire" | "lody-app-protocol"
-            ) && forbidden_io_deps.contains(dep_name)
+                "lody-kernel"
+                    | "lody-ports"
+                    | "lody-env"
+                    | "lody-wire"
+                    | "lody-app-protocol"
+                    | "lody-mobile-projection"
+            ) && (forbidden_io_deps.contains(dep_name)
+                || matches!(dep_name, "native-tls" | "openssl-sys"))
             {
                 violations.push(format!(
                     "purity violation: {pkg_name} must not depend on IO/async crate {dep_name}"
@@ -466,6 +479,36 @@ fn validate_architecture_dag(model: &DagModel) -> Vec<String> {
             if forbidden {
                 violations.push(format!(
                     "rule 3b violation: lody-core transitive tree must not contain {dep}"
+                ));
+            }
+        }
+    }
+
+    // Rule 3c: `lody-mobile-projection` is a pure L1 domain crate; its transitive closure
+    // must never pull IO/async/DB/TLS crates or any L2/L3/daemon/agent/backend crates.
+    if model.normal_deps.contains_key("lody-mobile-projection")
+        || model.workspace_names.contains("lody-mobile-projection")
+    {
+        for dep in model.transitive_normal_closure("lody-mobile-projection") {
+            let forbidden = is_backend_crate(&dep)
+                || DAEMON_CRATES.contains(&dep.as_str())
+                || forbidden_io_deps.contains(dep.as_str())
+                || matches!(
+                    dep.as_str(),
+                    "lody-client"
+                        | "lody-mobile-uniffi"
+                        | "lody-core"
+                        | "lody-app-server"
+                        | "lody"
+                        | "lody-agent"
+                        | "lody-acp"
+                        | "lody-win-pipe-acl"
+                        | "native-tls"
+                        | "openssl-sys"
+                );
+            if forbidden {
+                violations.push(format!(
+                    "rule 3c violation: lody-mobile-projection transitive tree must not contain {dep}"
                 ));
             }
         }
@@ -1358,6 +1401,53 @@ fn negative_rule_3b_rejects_lody_core_forbidden_deps() {
                 .iter()
                 .any(|v| v.contains("rule 3b violation") && v.contains(forbidden_target)),
             "expected rule 3b rejection for lody-core -> {forbidden_target}, got: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn negative_rule_3c_rejects_lody_mobile_projection_io_and_layer_violations() {
+    for forbidden_target in [
+        "tokio",
+        "reqwest",
+        "rusqlite",
+        "axum",
+        "native-tls",
+        "openssl-sys",
+        "lody-backend",
+        "lody-kernel",
+        "lody-engine",
+        "lody-agent",
+        "lody-client",
+        "lody-mobile-uniffi",
+    ] {
+        let mut model = DagModel::default();
+        model
+            .workspace_names
+            .insert("lody-mobile-projection".to_string());
+        if forbidden_target.starts_with("lody-") {
+            model.workspace_names.insert(forbidden_target.to_string());
+        }
+        model.normal_deps.insert(
+            "lody-mobile-projection".to_string(),
+            vec![DepEdge {
+                target: "transitive-helper".to_string(),
+                optional: false,
+            }],
+        );
+        model.normal_deps.insert(
+            "transitive-helper".to_string(),
+            vec![DepEdge {
+                target: forbidden_target.to_string(),
+                optional: false,
+            }],
+        );
+        let violations = validate_architecture_dag(&model);
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("rule 3c violation") && v.contains(forbidden_target)),
+            "expected rule 3c rejection for lody-mobile-projection -> {forbidden_target}, got: {violations:?}"
         );
     }
 }

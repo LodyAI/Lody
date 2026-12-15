@@ -22,14 +22,17 @@ sqlite-store = ["loro-e2ee/sqlite", "lody-client/sqlite-store"]
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 lody-backend.workspace = true
 lody-client.workspace = true
 lody-core.workspace = true
+lody-mobile-projection.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
 loro-e2ee.workspace = true
 loro-repo-client.workspace = true
 loro-repo-engine.workspace = true
+reqwest.workspace = true
 rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
 serde.workspace = true
 serde_json.workspace = true
