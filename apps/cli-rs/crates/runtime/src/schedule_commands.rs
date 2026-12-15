@@ -312,6 +312,7 @@ impl DaemonRuntime {
             TsWorkspaceExecutionGate::ConnectedReady {
                 auth_user_id,
                 is_service_principal,
+                ..
             } => {
                 if is_service_principal {
                     return Err(PortError::new(
@@ -429,6 +430,7 @@ impl DaemonRuntime {
                 TsWorkspaceExecutionGate::ConnectedReady {
                     auth_user_id,
                     is_service_principal,
+                    ..
                 } => {
                     if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
                         return Err(PortError::new(
@@ -556,6 +558,7 @@ impl DaemonRuntime {
             TsWorkspaceExecutionGate::ConnectedReady {
                 auth_user_id,
                 is_service_principal,
+                ..
             } => {
                 if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
                     return Err(PortError::new(
@@ -684,7 +687,13 @@ impl DaemonRuntime {
                 TsWorkspaceExecutionGate::ConnectedReady {
                     auth_user_id,
                     is_service_principal,
+                    encrypted_genesis_hex,
                 } => {
+                    if encrypted_genesis_hex.is_some() {
+                        return Err(PortError::capability_unavailable(
+                            "e2eeScheduleAuthorization",
+                        ));
+                    }
                     if !self.is_schedule_tombstoned_in_registry(&workspace_id, &valid_sched)
                         && !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched)
                     {
@@ -804,6 +813,7 @@ impl DaemonRuntime {
             TsWorkspaceExecutionGate::ConnectedReady {
                 auth_user_id,
                 is_service_principal,
+                ..
             } => {
                 if !is_ts_schedule_doc_synced_for_runtime(self, &workspace_id, &valid_sched) {
                     return Err(PortError::new(

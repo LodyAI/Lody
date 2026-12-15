@@ -1734,6 +1734,36 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::roost_transport::roost_import_remote_frames(self, workspace_id, session_id, frames)
     }
 
+    fn inspect_ts_schedule_authorization(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        manual_run_key: Option<&str>,
+    ) -> PortResult<Option<lody_ports::TsScheduleAuthSnapshot>> {
+        crate::schedules::ts_schedule_auth::inspect_ts_schedule_authorization(
+            self,
+            workspace_id,
+            schedule_id,
+            manual_run_key,
+        )
+    }
+
+    fn ts_schedule_doc_unchanged_since(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        manual_run_key: Option<&str>,
+        snapshot: &lody_ports::TsScheduleAuthSnapshot,
+    ) -> PortResult<bool> {
+        crate::schedules::ts_schedule_auth::ts_schedule_doc_unchanged_since(
+            self,
+            workspace_id,
+            schedule_id,
+            manual_run_key,
+            snapshot,
+        )
+    }
+
     fn workspace_bundle_security_mode(
         &self,
         workspace_id: &WorkspaceId,

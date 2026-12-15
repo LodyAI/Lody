@@ -19,6 +19,7 @@ pub(crate) enum TsWorkspaceExecutionGate {
     ConnectedReady {
         auth_user_id: String,
         is_service_principal: bool,
+        encrypted_genesis_hex: Option<String>,
     },
     ConnectedSyncPending,
     Blocked,
@@ -29,6 +30,7 @@ pub(crate) enum TsLiveGateVerdict {
     Authorized {
         session_owner_uid: String,
         is_connected: bool,
+        encrypted_genesis_hex: Option<String>,
     },
     PreserveLedger,
     Mismatch,
@@ -332,35 +334,68 @@ pub(crate) fn evaluate_ts_workspace_gate(
     let Some(dp) = runtime.data_plane_slot.read().clone() else {
         return TsWorkspaceExecutionGate::Blocked;
     };
-    if !matches!(
+    let (auth_user_id, encrypted_genesis_hex) = match (
         runtime.resolve_workspace_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Plaintext)
-    ) || !matches!(
         dp.workspace_bundle_security_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Plaintext)
     ) {
-        return TsWorkspaceExecutionGate::Blocked;
-    }
-
-    match dp.flock_get_value(
-        workspace_id,
-        &DataPlaneRoom::Meta,
-        &["workspace", "securityMode"],
-    ) {
-        Ok(Some(mode_val)) => {
-            let Ok(mode) = serde_json::from_value::<WorkspaceSecurityMode>(mode_val) else {
+        (Ok(WorkspaceSecurityMode::Plaintext), Ok(WorkspaceSecurityMode::Plaintext)) => {
+            match dp.flock_get_value(
+                workspace_id,
+                &DataPlaneRoom::Meta,
+                &["workspace", "securityMode"],
+            ) {
+                Ok(Some(mode_val)) => {
+                    let Ok(mode) = serde_json::from_value::<WorkspaceSecurityMode>(mode_val) else {
+                        return TsWorkspaceExecutionGate::Blocked;
+                    };
+                    if mode != WorkspaceSecurityMode::Plaintext {
+                        return TsWorkspaceExecutionGate::Blocked;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return TsWorkspaceExecutionGate::Blocked,
+            }
+            let Some(uid) = resolve_connected_plaintext_user_id(runtime, workspace_id) else {
                 return TsWorkspaceExecutionGate::Blocked;
             };
-            if mode != WorkspaceSecurityMode::Plaintext {
-                return TsWorkspaceExecutionGate::Blocked;
-            }
+            (uid, None)
         }
-        Ok(None) => {}
-        Err(_) => return TsWorkspaceExecutionGate::Blocked,
-    }
-
-    let Some(auth_user_id) = resolve_connected_plaintext_user_id(runtime, workspace_id) else {
-        return TsWorkspaceExecutionGate::Blocked;
+        (
+            Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }),
+            Ok(WorkspaceSecurityMode::Encrypted {
+                genesis_hash: bundle_genesis,
+            }),
+        ) if genesis_hash == bundle_genesis => {
+            match dp.flock_get_value(
+                workspace_id,
+                &DataPlaneRoom::Meta,
+                &["workspace", "securityMode"],
+            ) {
+                Ok(Some(mode_val)) => {
+                    let Ok(mode) = serde_json::from_value::<WorkspaceSecurityMode>(mode_val) else {
+                        return TsWorkspaceExecutionGate::Blocked;
+                    };
+                    if !matches!(
+                        mode,
+                        WorkspaceSecurityMode::Encrypted { genesis_hash: meta_genesis }
+                            if meta_genesis == genesis_hash
+                    ) {
+                        return TsWorkspaceExecutionGate::Blocked;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return TsWorkspaceExecutionGate::Blocked,
+            }
+            let Some(uid) = crate::ts_schedule_e2ee_auth::resolve_connected_e2ee_user_id(
+                runtime,
+                workspace_id,
+                &genesis_hash,
+            ) else {
+                return TsWorkspaceExecutionGate::Blocked;
+            };
+            (uid, Some(genesis_hash))
+        }
+        _ => return TsWorkspaceExecutionGate::Blocked,
     };
 
     let sr_room = DataPlaneRoom::FlockDoc {
@@ -397,7 +432,8 @@ pub(crate) fn evaluate_ts_workspace_gate(
         return TsWorkspaceExecutionGate::Blocked;
     }
 
-    let is_service_principal = is_workspace_service_principal(&auth_user_id, workspace_id);
+    let is_service_principal = encrypted_genesis_hex.is_none()
+        && is_workspace_service_principal(&auth_user_id, workspace_id);
     match dp.flock_get_value(
         workspace_id,
         &DataPlaneRoom::Meta,
@@ -420,6 +456,7 @@ pub(crate) fn evaluate_ts_workspace_gate(
     TsWorkspaceExecutionGate::ConnectedReady {
         auth_user_id,
         is_service_principal,
+        encrypted_genesis_hex,
     }
 }
 
@@ -457,6 +494,7 @@ pub(crate) fn ts_schedule_author_matches(
         TsWorkspaceExecutionGate::ConnectedReady {
             auth_user_id,
             is_service_principal,
+            ..
         } => {
             if *is_service_principal {
                 !author_user_id.0.trim().is_empty()
@@ -493,12 +531,16 @@ pub(crate) fn evaluate_ts_run_live_gate_for_run(
                 TsLiveGateVerdict::Authorized {
                     session_owner_uid: owner_user_id.clone(),
                     is_connected: false,
+                    encrypted_genesis_hex: None,
                 }
             } else {
                 TsLiveGateVerdict::Mismatch
             }
         }
-        TsWorkspaceExecutionGate::ConnectedReady { .. } => {
+        TsWorkspaceExecutionGate::ConnectedReady {
+            encrypted_genesis_hex,
+            ..
+        } => {
             if !is_ts_schedule_doc_synced_for_runtime(runtime, workspace_id, schedule_id) {
                 return TsLiveGateVerdict::PreserveLedger;
             }
@@ -515,6 +557,7 @@ pub(crate) fn evaluate_ts_run_live_gate_for_run(
                 TsLiveGateVerdict::Authorized {
                     session_owner_uid: s.author_user_id.0.clone(),
                     is_connected: true,
+                    encrypted_genesis_hex: encrypted_genesis_hex.clone(),
                 }
             } else {
                 TsLiveGateVerdict::Mismatch
@@ -639,7 +682,14 @@ pub(crate) fn handle_schedule_room_changed(
         && runtime.ensure_not_shutting_down().is_ok()
         && should_auto_attach_connected_schedule_workspace(runtime, workspace_id)
     {
-        drop(runtime.attach_workspace(workspace_id, Some(WorkspaceSecurityMode::Plaintext)));
+        let attach_mode = match evaluate_ts_workspace_gate(runtime, workspace_id) {
+            TsWorkspaceExecutionGate::ConnectedReady {
+                encrypted_genesis_hex: Some(genesis_hash),
+                ..
+            } => WorkspaceSecurityMode::Encrypted { genesis_hash },
+            _ => WorkspaceSecurityMode::Plaintext,
+        };
+        drop(runtime.attach_workspace(workspace_id, Some(attach_mode)));
         runtime.wake_workspace_supervisor(workspace_id);
     }
 }
