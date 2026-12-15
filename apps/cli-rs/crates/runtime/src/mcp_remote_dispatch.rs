@@ -612,6 +612,93 @@ impl DaemonRuntime {
         self.remote_sync_handle.read().clone()
     }
 
+    pub(crate) fn verify_remote_workspace_security_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+        op_label: &str,
+    ) -> Result<(), McpStructuredError> {
+        let attached_mode = self
+            .workspaces
+            .read()
+            .list_views()
+            .into_iter()
+            .find(|v| &v.workspace_id == workspace_id)
+            .map(|v| v.security_mode);
+
+        match self.resolve_workspace_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => {
+                if attached_mode.is_some_and(|m| m != WorkspaceSecurityMode::Plaintext) {
+                    return Err(err_struct(
+                        "UNSUPPORTED",
+                        format!("{op_label} rejected due to workspace security mode conflict"),
+                        false,
+                    ));
+                }
+                if self
+                    .local_e2ee_control()
+                    .is_some_and(|ctrl| ctrl.is_workspace_encrypted(&workspace_id.0))
+                {
+                    return Err(err_struct(
+                        "UNSUPPORTED",
+                        format!(
+                            "{op_label} rejected: E2EE controller conflicts with plaintext mode"
+                        ),
+                        false,
+                    ));
+                }
+                Ok(())
+            }
+            Ok(WorkspaceSecurityMode::Encrypted { genesis_hash }) => {
+                if attached_mode.is_some_and(|m| {
+                    m != WorkspaceSecurityMode::Encrypted {
+                        genesis_hash: genesis_hash.clone(),
+                    }
+                }) {
+                    return Err(err_struct(
+                        "UNSUPPORTED",
+                        format!("{op_label} rejected due to E2EE workspace genesis mismatch"),
+                        false,
+                    ));
+                }
+                if self
+                    .local_e2ee_control()
+                    .is_some_and(|ctrl| !ctrl.is_workspace_encrypted(&workspace_id.0))
+                {
+                    return Err(err_struct(
+                        "UNSUPPORTED",
+                        format!(
+                            "{op_label} rejected: E2EE controller is not encrypted for workspace"
+                        ),
+                        false,
+                    ));
+                }
+                if !self.e2ee_gateway.is_remote_control_enabled() {
+                    return Err(err_struct(
+                        "UNSUPPORTED",
+                        format!("{op_label} requires e2eeRemoteControl for E2EE workspaces"),
+                        false,
+                    ));
+                }
+                if !self
+                    .e2ee_gateway
+                    .has_verified_workspace_trust(workspace_id, &genesis_hash)
+                {
+                    return Err(err_struct(
+                        "UNSUPPORTED",
+                        format!("{op_label} requires an unlocked, ledger-verified E2EE workspace"),
+                        false,
+                    ));
+                }
+                Ok(())
+            }
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => Err(err_struct(
+                "UNSUPPORTED",
+                format!("{op_label} requires a verified workspace security mode"),
+                false,
+            )),
+        }
+    }
+
     async fn verify_remote_backend_and_identity(
         &self,
         workspace_id: &WorkspaceId,
@@ -625,23 +712,7 @@ impl DaemonRuntime {
             ));
         };
 
-        match self.resolve_workspace_mode(workspace_id) {
-            Ok(WorkspaceSecurityMode::Plaintext) => {}
-            Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
-                return Err(err_struct(
-                    "UNSUPPORTED",
-                    "Remote machine dispatch is not supported for E2EE workspaces",
-                    false,
-                ));
-            }
-            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
-                return Err(err_struct(
-                    "UNSUPPORTED",
-                    "Workspace security mode is unverified for remote dispatch",
-                    false,
-                ));
-            }
-        }
+        self.verify_remote_workspace_security_mode(workspace_id, "Remote machine dispatch")?;
 
         if backend.control_plane().has_authenticated_session() == Some(false) {
             return Err(err_struct(
@@ -2304,23 +2375,7 @@ impl DaemonRuntime {
         target_sid: &str,
         user_turn_id: &str,
     ) -> Result<(), McpStructuredError> {
-        match self.resolve_workspace_mode(workspace_id) {
-            Ok(WorkspaceSecurityMode::Plaintext) => {}
-            Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
-                return Err(err_struct(
-                    "UNSUPPORTED",
-                    "Remote session cancel is not yet supported for encrypted (E2EE) workspaces",
-                    false,
-                ));
-            }
-            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
-                return Err(err_struct(
-                    "UNSUPPORTED",
-                    "Remote session cancel requires a verified plaintext workspace mode",
-                    false,
-                ));
-            }
-        }
+        self.verify_remote_workspace_security_mode(workspace_id, "Remote session cancel")?;
         let Some(dp) = &self.data_plane else {
             return Err(err_struct(
                 "UNAVAILABLE",
