@@ -116,6 +116,7 @@ pub(crate) struct ProcessSupervisor {
     closing: AtomicBool,
     watchdog_stop: Arc<(Mutex<bool>, Condvar)>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    external_mcp_credentials: AtomicBool,
     stderr_done: Arc<(Mutex<bool>, Condvar)>,
     stderr_join: Mutex<Option<JoinHandle<()>>>,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -259,6 +260,7 @@ impl ProcessSupervisor {
             closing: AtomicBool::new(false),
             watchdog_stop: Arc::new((Mutex::new(false), Condvar::new())),
             stderr_tail: Arc::clone(&stderr_tail),
+            external_mcp_credentials: AtomicBool::new(false),
             stderr_done: Arc::clone(&stderr_done),
             stderr_join: Mutex::new(None),
             _job: job,
@@ -324,10 +326,21 @@ impl ProcessSupervisor {
         }
     }
 
+    pub(super) fn protect_external_mcp_credentials(&self) {
+        self.external_mcp_credentials.store(true, Ordering::Release);
+    }
+
+    pub(super) fn has_external_mcp_credentials(&self) -> bool {
+        self.external_mcp_credentials.load(Ordering::Acquire)
+    }
+
     pub(crate) fn stderr_summary(&self) -> String {
         let tail = self.stderr_tail.lock();
         if tail.is_empty() {
             return String::new();
+        }
+        if self.has_external_mcp_credentials() {
+            return "[REDACTED]".to_owned();
         }
         tail.iter().cloned().collect::<Vec<_>>().join(" | ")
     }

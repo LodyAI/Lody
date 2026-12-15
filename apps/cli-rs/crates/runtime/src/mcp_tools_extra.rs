@@ -529,6 +529,39 @@ impl DaemonRuntime {
             Err(err) => return Ok(mcp_outcome_err(err)),
         };
 
+        use crate::mcp_mounts::{contains_reserved_mcp_env_reference, reserved_mcp_env};
+        let references_reserved_env = match &req.connection {
+            McpConfigureConnection::Stdio {
+                command,
+                args,
+                env,
+                env_passthrough,
+            } => {
+                env.keys()
+                    .chain(env_passthrough)
+                    .any(|name| reserved_mcp_env(name))
+                    || std::iter::once(command)
+                        .chain(args)
+                        .chain(env.values())
+                        .any(|value| contains_reserved_mcp_env_reference(value))
+            }
+            McpConfigureConnection::Http {
+                url,
+                bearer_token,
+                headers,
+            } => std::iter::once(url)
+                .chain(bearer_token)
+                .chain(headers.values())
+                .any(|value| contains_reserved_mcp_env_reference(value)),
+        };
+        if references_reserved_env {
+            return Ok(err_resp(
+                "COMMAND_REJECTED",
+                "External MCP servers cannot use reserved daemon environment variables.".to_owned(),
+                false,
+            ));
+        }
+
         let _lock = self
             .acquire_mcp_op_lock(&req.workspace_id.0, "__mcp_configure__")
             .await;
