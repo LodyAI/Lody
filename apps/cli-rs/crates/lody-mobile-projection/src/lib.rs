@@ -8,7 +8,10 @@
 
 pub mod catalog;
 pub mod publication;
+pub mod roost_history;
 pub mod s1;
+pub mod session;
+pub mod session_items;
 
 pub use catalog::{
     AgentQuota, AgentUsage, AgentUsageConfig, Catalog, CatalogLabels, ContextWindowUsage, FlockRow,
@@ -22,6 +25,10 @@ pub use publication::{
     CatalogDeltaEmitter, CatalogDeltaEvent, CatalogDeltaTable, CatalogPublishBatch,
     CatalogPublishError, CatalogRun, SyncErrorEvent, SyncErrorReason, SyncedEvent,
     creation_options_changed_envelope, machine_presence_envelope, sync_error_envelope,
+};
+pub use roost_history::{
+    RawRoostTurn, merge_loro_and_roost_entries, normalize_history_entry_records,
+    reconstruct_roost_entries,
 };
 pub use s1::{
     AgentProvidersResult, AgentRoleAgent, AgentRoleItem, AgentRoleRunConfig, AgentRoleSnapshot,
@@ -37,6 +44,28 @@ pub use s1::{
     is_supported_method, lifecycle_session_ids, machine_name_for, manages_machine,
     sensitive_role_option_key, session_deletion_blocked, session_deletion_targets, session_present,
     supported_methods,
+};
+pub use session::{
+    CloseSessionParams, DEFAULT_ROOST_WINDOW, DetailValue, EnsureSessionParams, HISTORY_PAGE_TURNS,
+    ITEM_DETAIL_BYTE_LIMIT, ItemDetailOption, ItemDetailParams, ItemDetailResult,
+    LoadOlderSessionParams, OpenSessionParams, ReleaseReserveParams,
+    RestoreSessionSubscriptionsParams, RoostHistorySyncState, S2_NEW_METHODS,
+    SESSION_PRESENCE_TTL_MS, SessionBackgroundWork, SessionBackgroundWorkState,
+    SessionCacheEventPayload, SessionEventPayload, SessionLiveDetail, SessionLiveReason,
+    SessionLiveSource, SessionLiveState, SessionLiveStatusBanner, SessionLiveStatusParams,
+    SessionLiveStatusResult, SessionProjectionEnvelope, SessionProjectionInput,
+    SessionProjectionOutput, SessionSubscriptionsEventPayload,
+    UNSTARTED_TRAILING_USER_TURN_TIMEOUT_MS, build_item_detail,
+    has_fresh_pending_user_turn_activation, has_pending_user_turn_activation,
+    inspect_session_live_status, is_s2_supported_method, next_older_window_start, page_start,
+    parse_live_session_status, project_session_snapshot, resolve_session_presence_detail,
+    s2_supported_methods, session_cache_event_envelope, session_event_envelope, session_is_working,
+    session_subscriptions_envelope,
+};
+pub use session_items::{
+    ContextWindowUsageSummary, MessageQuote, MessageReference, SessionComposerProjection,
+    SessionProjectionTracker, SessionUsage, SteerReceipt, present_message_text,
+    resolve_session_composer_state, split_message_quotes,
 };
 
 use serde::{Deserialize, Serialize};
@@ -217,6 +246,9 @@ impl RuntimeErrorPayload {
 pub enum RuntimeEventTopic {
     CatalogDelta,
     Session,
+    SessionCache,
+    SessionSubscriptions,
+    SessionTrace,
     SyncState,
     Diagnostic,
 }
@@ -227,6 +259,9 @@ impl RuntimeEventTopic {
         match self {
             Self::CatalogDelta => "catalogDelta",
             Self::Session => "session",
+            Self::SessionCache => "sessionCache",
+            Self::SessionSubscriptions => "sessionSubscriptions",
+            Self::SessionTrace => "sessionTrace",
             Self::SyncState => "syncState",
             Self::Diagnostic => "diagnostic",
         }

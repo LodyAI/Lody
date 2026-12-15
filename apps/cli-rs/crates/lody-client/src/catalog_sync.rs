@@ -1,14 +1,18 @@
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
 use crate::port::ClientEventKind;
-use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, machine_flock_id, workspace_flock_id};
+use crate::rooms::{
+    DEFAULT_REMOTE_ID, json_from_wire_value, machine_flock_id, session_doc_id, workspace_flock_id,
+};
 use lody_mobile_projection::{
     Catalog, CatalogDeltaEmitter, CatalogLabels, FlockRow, MachinePresence, Project,
     SyncErrorReason, build_creation_options, creation_options_changed_envelope,
-    machine_presence_envelope, merge_workspace_catalog, project_machine_presence, project_rows,
-    sync_error_envelope,
+    doc_fields_from_meta, machine_presence_envelope, merge_workspace_catalog,
+    project_machine_presence, project_rows, sync_error_envelope,
 };
-use lody_ports::{ClockPort, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    ClockPort, MachineId, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
+};
 use loro_repo_client::loro_repo_types::{
     ClientRequest, EphemeralEntryWire, FlockEntry, FlockPageCursor, FlockReadBudget,
     FlockScanQuery, FlockStateEntry, RemoteHealthState, RemoteStatus, RoomKey, RpcResult, TxId,
@@ -20,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::task::JoinHandle;
 
 const FLOCK_SCAN_MAX_ROWS: usize = 1024;
@@ -269,6 +273,7 @@ pub(crate) struct WorkspaceCatalogCoordinator {
     data: Mutex<WorkspaceCatalogData>,
     publish_gate: AsyncMutex<()>,
     dirty_notify: Arc<Notify>,
+    change_tx: watch::Sender<u64>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     machine_tasks: Mutex<BTreeMap<String, JoinHandle<()>>>,
 }
@@ -282,6 +287,7 @@ impl WorkspaceCatalogCoordinator {
         event_bus: Arc<ClientEventBus>,
         runtime_gen: Arc<Mutex<u64>>,
     ) -> Arc<Self> {
+        let (change_tx, _) = watch::channel(0u64);
         Arc::new(Self {
             workspace_id,
             ns,
@@ -293,9 +299,40 @@ impl WorkspaceCatalogCoordinator {
             data: Mutex::new(WorkspaceCatalogData::default()),
             publish_gate: AsyncMutex::new(()),
             dirty_notify: Arc::new(Notify::new()),
+            change_tx,
             tasks: Mutex::new(Vec::new()),
             machine_tasks: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.change_tx.subscribe()
+    }
+
+    pub(crate) fn session_meta_fields(&self, session_id: &str) -> Option<BTreeMap<String, Value>> {
+        let data = self.data.lock();
+        let meta_flock = map_to_flock_rows(&data.meta_rows);
+        let doc_id = session_doc_id(&SessionId(session_id.to_string()));
+        let fields = doc_fields_from_meta(&meta_flock, &doc_id);
+        if fields.is_empty() {
+            None
+        } else {
+            Some(fields.into_iter().collect())
+        }
+    }
+
+    pub(crate) fn presence_snapshot(&self) -> Vec<(String, Value)> {
+        self.data.lock().presence_entries.clone()
+    }
+
+    pub(crate) fn machine_presence(&self) -> MachinePresence {
+        self.data.lock().presence.clone()
+    }
+
+    fn notify_session_observers(&self) {
+        self.change_tx.send_modify(|v| {
+            *v = v.wrapping_add(1);
+        });
     }
 
     fn current_gen(&self) -> u64 {
@@ -428,6 +465,7 @@ impl WorkspaceCatalogCoordinator {
             data.pending_since_ms = Some(now_ms);
         }
         drop(data);
+        self.notify_session_observers();
         self.dirty_notify.notify_one();
     }
 
@@ -559,6 +597,7 @@ impl WorkspaceCatalogCoordinator {
             data.presence_live = true;
             data.recompute_presence(now_ms);
         }
+        self.notify_session_observers();
         Ok(())
     }
 
@@ -727,6 +766,8 @@ impl WorkspaceCatalogCoordinator {
                         if let Some(p) = changed {
                             pres_coord.emit_presence_if_changed(Some(p), false);
                             pres_coord.mark_dirty();
+                        } else {
+                            pres_coord.notify_session_observers();
                         }
                     }
                     Observed::Invalidated => {}
