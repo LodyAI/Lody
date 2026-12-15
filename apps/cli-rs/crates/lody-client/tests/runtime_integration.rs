@@ -14,8 +14,9 @@ use lody_core::{
 };
 use lody_ports::{
     AuthMethodDescriptor, ClockPort, IceServerConfig, MachineAccessCheck, MachineAccessDecision,
-    MachineId, PortError, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
-    SessionId, StreamsSyncToken, TurnId, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
+    MachineId, PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
+    ScmRepoCredential, SessionId, StreamsSyncToken, TurnId, UserId, VirtualClock, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
     ClientEnvelope, ClientRequest, FlockEntry, FlockOp, FlockReadPage, FlockReadSelector,
@@ -2595,7 +2596,9 @@ async fn attach_workspace_configures_default_remote_and_lody_routes() {
         lody_client::runtime::DEFAULT_REMOTE_ID
     );
     assert_eq!(configured.remote_id, "default");
+    assert!(!configured.encrypted);
     assert_eq!(configured.bucket.as_deref(), Some("lody"));
+    assert_eq!(configured.aad_domain, None);
     assert_eq!(configured.base_url, "https://streams.invalid");
     assert_eq!(configured.auth_token.as_deref(), Some("streams-tok-123"));
     assert!(configured.routes.len() >= 10);
@@ -2605,6 +2608,133 @@ async fn attach_workspace_configures_default_remote_and_lody_routes() {
                 && r.stream_id == "ws-remote-check:sh:{rest}"
         }),
         "workspace routes must include session history roost prefix ws:sh:"
+    );
+
+    runtime.stop().await.expect("stop");
+}
+
+#[tokio::test]
+async fn attach_workspace_routes_e2ee_bucket_and_rejects_unknown_mode() {
+    struct ConfigurableModeE2eeEngine {
+        modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
+    }
+
+    #[async_trait]
+    impl ClientE2eeEngine for ConfigurableModeE2eeEngine {
+        fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+            self.modes.lock().get(workspace_id).cloned()
+        }
+
+        fn verify_and_pin_mode(
+            &self,
+            workspace_id: &WorkspaceId,
+            next_mode: &WorkspaceSecurityMode,
+        ) -> PortResult<()> {
+            self.modes
+                .lock()
+                .insert(workspace_id.clone(), next_mode.clone());
+            Ok(())
+        }
+
+        async fn seal_outbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            plaintext: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(plaintext.to_vec())
+        }
+
+        async fn open_inbound_bytes(
+            &self,
+            _workspace_id: &WorkspaceId,
+            payload: &[u8],
+        ) -> PortResult<Vec<u8>> {
+            Ok(payload.to_vec())
+        }
+    }
+
+    let e2ee = Arc::new(ConfigurableModeE2eeEngine {
+        modes: Mutex::new(BTreeMap::new()),
+    });
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (runtime, server, _) = build_test_runtime(e2ee, clock);
+
+    runtime
+        .start(ClientStartConfig {
+            server_profile: test_profile(),
+            base_data_dir: PathBuf::from("/tmp/lody-test-bucket-modes"),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+
+    let ws_plain = WorkspaceId("ws-bucket-plain".to_string());
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_plain.clone()),
+            payload: json!({ "mode": "plaintext" }),
+        })
+        .await
+        .expect("pin plaintext");
+    runtime
+        .set_active(Some(ws_plain.clone()))
+        .await
+        .expect("attach plaintext workspace");
+
+    let ws_enc = WorkspaceId("ws-bucket-e2ee".to_string());
+    let genesis_hash = "ab".repeat(32);
+    runtime
+        .execute(ClientCommand::Workspace {
+            action: "pin_security_mode".to_string(),
+            workspace_id: Some(ws_enc.clone()),
+            payload: json!({
+                "mode": "encrypted",
+                "genesis_hash": genesis_hash,
+            }),
+        })
+        .await
+        .expect("pin encrypted");
+    runtime
+        .set_active(Some(ws_enc.clone()))
+        .await
+        .expect("attach encrypted workspace");
+
+    let ws_unknown = WorkspaceId("ws-bucket-unknown".to_string());
+    let unknown_err = runtime
+        .set_active(Some(ws_unknown.clone()))
+        .await
+        .expect_err("unknown workspace security mode must be rejected");
+    assert_eq!(unknown_err.kind, PortErrorKind::Forbidden);
+    assert!(!server.has_configure_remote_for(&ws_unknown.0));
+
+    let find_remote = |ws: &WorkspaceId| {
+        server
+            .state
+            .lock()
+            .requests
+            .iter()
+            .rev()
+            .find_map(|env| match &env.request {
+                ClientRequest::ConfigureRemote { namespace, remote } if namespace == &ws.0 => {
+                    Some(remote.clone())
+                }
+                _ => None,
+            })
+    };
+
+    let plain_remote = find_remote(&ws_plain).expect("plaintext remote configured");
+    assert!(!plain_remote.encrypted);
+    assert_eq!(plain_remote.bucket.as_deref(), Some("lody"));
+    assert_eq!(plain_remote.aad_domain, None);
+
+    let enc_remote = find_remote(&ws_enc).expect("encrypted remote configured");
+    assert!(enc_remote.encrypted);
+    assert_eq!(enc_remote.bucket.as_deref(), Some("lody-ec"));
+    assert_eq!(
+        enc_remote.aad_domain.as_deref(),
+        Some(format!("lody-e2ee:{genesis_hash}").as_str())
     );
 
     runtime.stop().await.expect("stop");

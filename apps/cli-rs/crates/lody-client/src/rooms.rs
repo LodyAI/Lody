@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 pub(crate) const DEFAULT_REMOTE_ID: &str = "default";
 pub(crate) const LODY_STREAMS_BUCKET_ID: &str = "lody";
+pub(crate) const LODY_E2EE_STREAMS_BUCKET_ID: &str = "lody-ec";
 const DEFAULT_FILE_INDEX_TTL_SECONDS: u64 = 180 * 86_400;
 const EXCLUDE_DOC_PREFIXES: [&str; 2] = ["session-comment-", "shortcut-working:"];
 const EXCLUDE_FLOCK_PREFIXES: [&str; 2] = ["lody-migrations", "shortcut-local:"];

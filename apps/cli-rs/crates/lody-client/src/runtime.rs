@@ -14,7 +14,9 @@ use crate::projection::{
     WorkspaceObserverHandles, WorkspaceProjection, spawn_session_observers,
     spawn_workspace_observers,
 };
-use crate::rooms::{LODY_STREAMS_BUCKET_ID, lody_workspace_routes, workspace_flock_id};
+use crate::rooms::{
+    LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID, lody_workspace_routes, workspace_flock_id,
+};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile};
 use lody_ports::{
@@ -345,6 +347,29 @@ impl LodyClientRuntime {
         Ok(ns)
     }
 
+    fn remote_security_config(
+        workspace_id: &WorkspaceId,
+        security_mode: &WorkspaceSecurityMode,
+    ) -> PortResult<(bool, String, Option<String>)> {
+        match security_mode {
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => Ok((
+                true,
+                LODY_E2EE_STREAMS_BUCKET_ID.to_string(),
+                Some(format!("lody-e2ee:{genesis_hash}")),
+            )),
+            WorkspaceSecurityMode::Plaintext => {
+                Ok((false, LODY_STREAMS_BUCKET_ID.to_string(), None))
+            }
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; refusing remote sync configuration",
+                    workspace_id.0
+                ),
+            )),
+        }
+    }
+
     async fn configure_workspace_remote(
         &self,
         workspace_id: &WorkspaceId,
@@ -353,6 +378,8 @@ impl LodyClientRuntime {
         profile: &ServerProfile,
         configured_sync_url: &str,
     ) -> PortResult<()> {
+        let (encrypted, bucket, aad_domain) =
+            Self::remote_security_config(workspace_id, security_mode)?;
         let host_token = match self
             .host_bridge
             .current_auth_token(&profile.server_id)
@@ -402,17 +429,11 @@ impl LodyClientRuntime {
                 (configured_sync_url.to_string(), None)
             }
         };
-        let (encrypted, aad_domain) = match security_mode {
-            WorkspaceSecurityMode::Encrypted { genesis_hash } => {
-                (true, Some(format!("lody-e2ee:{genesis_hash}")))
-            }
-            WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => (false, None),
-        };
         ns.configure_remote(RemoteConfig {
             remote_id: DEFAULT_REMOTE_ID.to_string(),
             base_url: sync_url,
             encrypted,
-            bucket: Some(LODY_STREAMS_BUCKET_ID.to_string()),
+            bucket: Some(bucket),
             space: None,
             snapshot_zstd: true,
             paused: false,
@@ -681,5 +702,37 @@ impl LodyClientPort for LodyClientRuntime {
 
     fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
         Some(self.e2ee_engine.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_security_config_selects_e2ee_bucket_and_fails_closed_on_unknown() {
+        let ws = WorkspaceId("ws-bucket-check".to_string());
+
+        let (plain_enc, plain_bucket, plain_aad) =
+            LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Plaintext)
+                .expect("plaintext config");
+        assert!(!plain_enc);
+        assert_eq!(plain_bucket, "lody");
+        assert_eq!(plain_aad, None);
+
+        let (e2ee_enc, e2ee_bucket, e2ee_aad) = LodyClientRuntime::remote_security_config(
+            &ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: "deadbeef".to_string(),
+            },
+        )
+        .expect("encrypted config");
+        assert!(e2ee_enc);
+        assert_eq!(e2ee_bucket, "lody-ec");
+        assert_eq!(e2ee_aad.as_deref(), Some("lody-e2ee:deadbeef"));
+
+        let err = LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Unknown)
+            .expect_err("unknown security mode must fail closed");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
     }
 }
