@@ -6,6 +6,283 @@ import { fileURLToPath } from 'node:url';
 
 const SKIPPED_SELFHOST_POSTINSTALL_PACKAGES = new Set(['@posthog/cli']);
 
+function parseSemver(raw) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/u.exec(String(raw ?? '').trim());
+  if (!match) {
+    return null;
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ?? null,
+  };
+}
+
+export function isCatalogVersionCompatible(privateVersion, ossVersion) {
+  const priv = String(privateVersion ?? '').trim();
+  const oss = String(ossVersion ?? '').trim();
+  if (priv === oss) {
+    return true;
+  }
+  if (!oss.startsWith('^')) {
+    return false;
+  }
+  const ossBase = parseSemver(oss.slice(1));
+  const privBase = parseSemver(priv.startsWith('^') ? priv.slice(1) : priv);
+  if (!ossBase || !privBase || ossBase.prerelease || privBase.prerelease) {
+    return false;
+  }
+  if (ossBase.major === 0) {
+    return (
+      privBase.major === 0 && privBase.minor === ossBase.minor && privBase.patch >= ossBase.patch
+    );
+  }
+  if (privBase.major !== ossBase.major) {
+    return false;
+  }
+  if (privBase.minor !== ossBase.minor) {
+    return privBase.minor > ossBase.minor;
+  }
+  return privBase.patch >= ossBase.patch;
+}
+
+function parseCatalogEntries(yamlText) {
+  const lines = String(yamlText ?? '').split(/\r?\n/u);
+  const entries = new Map();
+  let inCatalog = false;
+  for (const line of lines) {
+    if (/^catalog:\s*(?:#.*)?$/u.test(line)) {
+      inCatalog = true;
+      continue;
+    }
+    if (!inCatalog) {
+      continue;
+    }
+    if (line.trim() === '' || /^\s*#/u.test(line)) {
+      continue;
+    }
+    if (!/^\s/u.test(line)) {
+      break;
+    }
+    const match = /^\s+((?:'([^']+)'|"([^"]+)"|([^:#\s]+)))\s*:\s*([^#\n]+?)\s*(?:#.*)?$/u.exec(
+      line
+    );
+    if (!match) {
+      continue;
+    }
+    const rawKey = match[1];
+    const key = match[2] ?? match[3] ?? match[4];
+    const value = match[5].trim();
+    if (key && value) {
+      entries.set(key, { rawKey, value });
+    }
+  }
+  return entries;
+}
+
+export function mergeCatalogFromOss(privateYaml, ossYaml) {
+  const ossCatalog = parseCatalogEntries(ossYaml);
+  if (ossCatalog.size === 0) {
+    return { changed: false, content: privateYaml };
+  }
+  const newline = privateYaml.includes('\r\n') ? '\r\n' : '\n';
+  const lines = privateYaml.split(/\r?\n/u);
+  let inCatalog = false;
+  let catalogHeaderIndex = -1;
+  let lastCatalogEntryIndex = -1;
+  let changed = false;
+  const seenKeys = new Set();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^catalog:\s*(?:#.*)?$/u.test(line)) {
+      inCatalog = true;
+      catalogHeaderIndex = i;
+      lastCatalogEntryIndex = i;
+      continue;
+    }
+    if (!inCatalog) {
+      continue;
+    }
+    if (line.trim() === '' || /^\s*#/u.test(line)) {
+      continue;
+    }
+    if (!/^\s/u.test(line)) {
+      inCatalog = false;
+      continue;
+    }
+    lastCatalogEntryIndex = i;
+    const match = /^(\s+)((?:'([^']+)'|"([^"]+)"|([^:#\s]+)))\s*:\s*([^#\n]+?)\s*(#.*)?$/u.exec(
+      line
+    );
+    if (!match) {
+      continue;
+    }
+    const indent = match[1];
+    const rawKey = match[2];
+    const key = match[3] ?? match[4] ?? match[5];
+    const currentValue = match[6].trim();
+    const comment = match[7] ? ` ${match[7]}` : '';
+    seenKeys.add(key);
+
+    const ossEntry = ossCatalog.get(key);
+    if (ossEntry && !isCatalogVersionCompatible(currentValue, ossEntry.value)) {
+      lines[i] = `${indent}${rawKey}: ${ossEntry.value}${comment}`;
+      changed = true;
+    }
+  }
+
+  if (catalogHeaderIndex === -1) {
+    return { changed: false, content: privateYaml };
+  }
+
+  const missingLines = [];
+  for (const [key, { rawKey, value }] of ossCatalog) {
+    if (!seenKeys.has(key)) {
+      missingLines.push(`  ${rawKey}: ${value}`);
+    }
+  }
+  if (missingLines.length > 0) {
+    lines.splice(lastCatalogEntryIndex + 1, 0, ...missingLines);
+    changed = true;
+  }
+
+  return { changed, content: lines.join(newline) };
+}
+
+function parseExcludeEntry(entry) {
+  const trimmed = String(entry ?? '').trim();
+  const atIdx = trimmed.lastIndexOf('@');
+  if (atIdx <= 0) {
+    return { pkg: trimmed, bare: true, versions: [] };
+  }
+  const pkg = trimmed.slice(0, atIdx);
+  const versions = trimmed
+    .slice(atIdx + 1)
+    .split('||')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return { pkg, bare: false, versions };
+}
+
+function extractYamlList(yamlText, sectionKey) {
+  const lines = String(yamlText ?? '').split(/\r?\n/u);
+  const header = new RegExp(`^${sectionKey}:\\s*(?:#.*)?$`, 'u');
+  let inSection = false;
+  const items = [];
+  for (const line of lines) {
+    if (header.test(line)) {
+      inSection = true;
+      continue;
+    }
+    if (!inSection) {
+      continue;
+    }
+    if (line.trim() === '' || /^\s*#/u.test(line)) {
+      continue;
+    }
+    if (!/^\s/u.test(line)) {
+      break;
+    }
+    const match = /^\s*-\s*(?:'([^']+)'|"([^"]+)"|([^#\s]+))\s*(?:#.*)?$/u.exec(line);
+    const value = match?.[1] ?? match?.[2] ?? match?.[3];
+    if (value) {
+      items.push(value);
+    }
+  }
+  return items;
+}
+
+export function mergeMinimumReleaseAgeExcludeFromOss(privateYaml, ossYaml) {
+  const ossItems = extractYamlList(ossYaml, 'minimumReleaseAgeExclude');
+  if (ossItems.length === 0) {
+    return { changed: false, content: privateYaml };
+  }
+  const newline = privateYaml.includes('\r\n') ? '\r\n' : '\n';
+  const lines = privateYaml.split(/\r?\n/u);
+  let inSection = false;
+  let sectionHeaderIndex = -1;
+  let lastEntryIndex = -1;
+  const firstRuleByPkg = new Map();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^minimumReleaseAgeExclude:\s*(?:#.*)?$/u.test(line)) {
+      inSection = true;
+      sectionHeaderIndex = i;
+      lastEntryIndex = i;
+      continue;
+    }
+    if (!inSection) {
+      continue;
+    }
+    if (line.trim() === '' || /^\s*#/u.test(line)) {
+      continue;
+    }
+    if (!/^\s/u.test(line)) {
+      inSection = false;
+      continue;
+    }
+    lastEntryIndex = i;
+    const match = /^(\s*)-\s*(?:'([^']+)'|"([^"]+)"|([^#\s]+))\s*(?:#.*)?$/u.exec(line);
+    const value = match?.[2] ?? match?.[3] ?? match?.[4];
+    if (!value) {
+      continue;
+    }
+    const parsed = parseExcludeEntry(value);
+    if (!firstRuleByPkg.has(parsed.pkg)) {
+      firstRuleByPkg.set(parsed.pkg, { index: i, indent: match[1], ...parsed });
+    }
+  }
+
+  if (sectionHeaderIndex === -1) {
+    return { changed: false, content: privateYaml };
+  }
+
+  let changed = false;
+  const appended = [];
+
+  for (const item of ossItems) {
+    const ossRule = parseExcludeEntry(item);
+    const existing = firstRuleByPkg.get(ossRule.pkg);
+    if (!existing) {
+      const formatted = `  - '${item}'`;
+      appended.push(formatted);
+      firstRuleByPkg.set(ossRule.pkg, { index: -1, indent: '  ', ...ossRule });
+      changed = true;
+      continue;
+    }
+    if (existing.bare) {
+      continue;
+    }
+    if (ossRule.bare) {
+      existing.bare = true;
+      existing.versions = [];
+      if (existing.index >= 0) {
+        lines[existing.index] = `${existing.indent}- '${ossRule.pkg}'`;
+      }
+      changed = true;
+      continue;
+    }
+    const missingVersions = ossRule.versions.filter((v) => !existing.versions.includes(v));
+    if (missingVersions.length > 0) {
+      existing.versions.push(...missingVersions);
+      if (existing.index >= 0) {
+        lines[existing.index] =
+          `${existing.indent}- '${existing.pkg}@${existing.versions.join(' || ')}'`;
+      }
+      changed = true;
+    }
+  }
+
+  if (appended.length > 0) {
+    lines.splice(lastEntryIndex + 1, 0, ...appended);
+  }
+
+  return { changed, content: lines.join(newline) };
+}
+
 export function stripSkippedPostinstallPackages(workspaceYaml) {
   const lines = workspaceYaml.split(/\r?\n/u);
   const newline = workspaceYaml.includes('\r\n') ? '\r\n' : '\n';
@@ -111,14 +388,37 @@ export async function installSelfhostWorkspace({
   }
   const workspaceDir = resolve(dir);
   const workspaceYamlPath = join(workspaceDir, 'pnpm-workspace.yaml');
+  const ossWorkspaceYamlPath = join(workspaceDir, 'lody-oss', 'pnpm-workspace.yaml');
   let originalWorkspaceYaml = null;
 
   if (existsSync(workspaceYamlPath)) {
     const rawBytes = readFileSync(workspaceYamlPath);
-    const { changed, content } = stripSkippedPostinstallPackages(rawBytes.toString('utf8'));
+    let nextContent = rawBytes.toString('utf8');
+    let changed = false;
+
+    const stripped = stripSkippedPostinstallPackages(nextContent);
+    if (stripped.changed) {
+      nextContent = stripped.content;
+      changed = true;
+    }
+
+    if (existsSync(ossWorkspaceYamlPath)) {
+      const ossYaml = readFileSync(ossWorkspaceYamlPath, 'utf8');
+      const catalogMerged = mergeCatalogFromOss(nextContent, ossYaml);
+      if (catalogMerged.changed) {
+        nextContent = catalogMerged.content;
+        changed = true;
+      }
+      const excludeMerged = mergeMinimumReleaseAgeExcludeFromOss(nextContent, ossYaml);
+      if (excludeMerged.changed) {
+        nextContent = excludeMerged.content;
+        changed = true;
+      }
+    }
+
     if (changed) {
       originalWorkspaceYaml = rawBytes;
-      writeFileSync(workspaceYamlPath, content, 'utf8');
+      writeFileSync(workspaceYamlPath, nextContent, 'utf8');
     }
   }
 

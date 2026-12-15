@@ -747,6 +747,24 @@ jobs:
           prefix="${R2_ELECTRON_UPDATE_PREFIX#/}"
           prefix="${prefix%/}"
 
+          s3_cp_with_retry() {
+            local attempt=1
+            local max_attempts=3
+            while true; do
+              if aws s3 cp "$@"; then
+                return 0
+              fi
+              local status=$?
+              if (( attempt >= max_attempts )); then
+                return "${status}"
+              fi
+              local delay=$(( attempt * 5 ))
+              echo "aws s3 cp failed (attempt ${attempt}/${max_attempts}, exit ${status}); retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
           upload_asset() {
             local file="$1"
             local relative_path="${file#electron-release-assets/}"
@@ -765,7 +783,7 @@ jobs:
                 --key "${object_key}" \
                 --endpoint-url "${endpoint_url}" \
                 >/dev/null 2>"${head_error}"; then
-                aws s3 cp "s3://${R2_BUCKET}/${object_key}" "${existing_file}" \
+                s3_cp_with_retry "s3://${R2_BUCKET}/${object_key}" "${existing_file}" \
                   --endpoint-url "${endpoint_url}" \
                   --no-progress
                 if ! cmp -s "$file" "${existing_file}"; then
@@ -786,7 +804,7 @@ jobs:
             else
               cache_control="no-cache"
             fi
-            aws s3 cp "$file" "s3://${R2_BUCKET}/${object_key}" \
+            s3_cp_with_retry "$file" "s3://${R2_BUCKET}/${object_key}" \
               --endpoint-url "${endpoint_url}" \
               --no-progress \
               --cache-control "${cache_control}"
@@ -794,7 +812,7 @@ jobs:
 
           # Each worker has isolated shell state and unique temporary files. Wait
           # for every immutable upload before publishing any mutable feed pointer.
-          export -f upload_asset
+          export -f s3_cp_with_retry upload_asset
           export endpoint_url prefix
           # shellcheck disable=SC2016 # The child Bash intentionally expands its own $1.
           find electron-release-assets -type f \
@@ -901,6 +919,24 @@ jobs:
           echo "Download aliases:"
           ls -la download-aliases/
 
+          s3_cp_with_retry() {
+            local attempt=1
+            local max_attempts=3
+            while true; do
+              if aws s3 cp "$@"; then
+                return 0
+              fi
+              local status=$?
+              if (( attempt >= max_attempts )); then
+                return "${status}"
+              fi
+              local delay=$(( attempt * 5 ))
+              echo "aws s3 cp failed (attempt ${attempt}/${max_attempts}, exit ${status}); retrying in ${delay}s..." >&2
+              sleep "${delay}"
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
           # Upload aliases and version.json. All of these objects are mutable
           # pointers overwritten on every release, so they must always
           # revalidate (no-cache) instead of relying on heuristic caching.
@@ -915,7 +951,7 @@ jobs:
             if [[ "$filename" == "version.json" ]]; then
               extra_args=(--content-type application/json)
             fi
-            aws s3 cp "$file" "s3://${R2_BUCKET}/${object_key}" \
+            s3_cp_with_retry "$file" "s3://${R2_BUCKET}/${object_key}" \
               --endpoint-url "${endpoint_url}" \
               --no-progress \
               --cache-control "no-cache" \
