@@ -511,6 +511,19 @@ pub struct ScheduleSummary {
 pub struct TsExecutableSchedule {
     pub record: ScheduleRecord,
     pub raw_definition: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_payload: Option<Value>,
+}
+
+/// A manual trigger request persisted in the `:sr` Flock under `['manual', scheduleId, manualRunId]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TsManualRunRequest {
+    pub schedule_id: String,
+    pub actor_id: String,
+    pub manual_run_id: String,
+    pub activation_id: String,
+    pub requested_at: i64,
 }
 
 /// Run-ledger expectations used when querying whether the local schedule store
@@ -594,6 +607,28 @@ pub trait ScheduleRepoPort: Send + Sync {
         _schedule_id: &str,
     ) -> PortResult<Option<TsExecutableSchedule>> {
         Ok(None)
+    }
+
+    /// Returns one TS-authored schedule for execution, optionally admitting paused schedules for manual runs.
+    fn get_ts_executable_schedule_for_run(
+        &self,
+        workspace_id: &WorkspaceId,
+        schedule_id: &str,
+        allow_disabled: bool,
+    ) -> PortResult<Option<TsExecutableSchedule>> {
+        if allow_disabled {
+            Ok(None)
+        } else {
+            self.get_ts_executable_schedule(workspace_id, schedule_id)
+        }
+    }
+
+    /// Lists pending manual trigger requests persisted in the `:sr` registry Flock.
+    fn list_ts_manual_run_requests(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<TsManualRunRequest>> {
+        Ok(Vec::new())
     }
 
     /// Inspects whether the local repository has authoritative evidence to run,
@@ -687,6 +722,19 @@ pub trait ScheduleRepoPort: Send + Sync {
         _workspace_id: &WorkspaceId,
         _author: &UserId,
         _schedule_id: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "schedule repository unavailable",
+        ))
+    }
+
+    fn request_run(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _author: &UserId,
+        _schedule_id: &str,
+        _manual_run_id: &str,
     ) -> PortResult<()> {
         Err(PortError::new(
             PortErrorKind::Unavailable,

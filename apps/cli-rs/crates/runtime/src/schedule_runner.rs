@@ -96,13 +96,14 @@ fn reconcile_single_run(
         ScheduleRunState::Claimed | ScheduleRunState::SessionPrepared => {
             if let Some((sid, tid)) = resolve_run_target_ids(&payload) {
                 if is_loro_prepared_run && let Some(dp_ref) = dp.as_deref() {
-                    let dispatched = crate::ts_schedule_runner::has_loro_session_dispatch_evidence(
-                        dp_ref,
-                        workspace_id,
-                        &sid,
-                        &tid,
-                    )
-                    .unwrap_or(false);
+                    let dispatched =
+                        crate::ts_schedule_targets::has_session_dispatch_evidence_for_backend(
+                            dp_ref,
+                            workspace_id,
+                            &sid,
+                            &tid,
+                        )
+                        .unwrap_or(false);
                     if dispatched {
                         mark_run_state(
                             runtime,
@@ -113,7 +114,7 @@ fn reconcile_single_run(
                             None,
                             now_ms,
                         )?;
-                        let finished = crate::ts_schedule_runner::is_loro_session_finished(
+                        let finished = crate::ts_schedule_targets::is_session_finished_for_backend(
                             runtime,
                             dp_ref,
                             workspace_id,
@@ -203,7 +204,7 @@ fn reconcile_single_run(
                         }
                         return Ok(());
                     };
-                    let finished = crate::ts_schedule_runner::is_loro_session_finished(
+                    let finished = crate::ts_schedule_targets::is_session_finished_for_backend(
                         runtime,
                         dp_ref,
                         workspace_id,
@@ -211,7 +212,7 @@ fn reconcile_single_run(
                         &tid,
                     )
                     .unwrap_or(false);
-                    let active = crate::ts_schedule_runner::is_loro_session_active(
+                    let active = crate::ts_schedule_targets::is_session_active_for_backend(
                         runtime,
                         dp_ref,
                         workspace_id,
@@ -442,7 +443,7 @@ async fn process_single_active_run(
                 if let Some(ts_sched) = rt
                     .deps
                     .schedule_repo
-                    .get_ts_executable_schedule(&ws, &run_clone.schedule_id)?
+                    .get_ts_executable_schedule_for_run(&ws, &run_clone.schedule_id, is_manual)?
                 {
                     return Ok(Some(ts_sched));
                 }
@@ -461,7 +462,7 @@ async fn process_single_active_run(
                     if let Some(ts_sched) = rt
                         .deps
                         .schedule_repo
-                        .get_ts_executable_schedule(&ws, &run_clone.schedule_id)?
+                        .get_ts_executable_schedule_for_run(&ws, &run_clone.schedule_id, is_manual)?
                     {
                         return Ok(Some(ts_sched));
                     }
@@ -562,7 +563,7 @@ pub(crate) fn is_session_archived_or_deleted(
                 .ok()
                 .flatten()
         })
-        .is_some_and(|info| info.is_archived)
+        .is_some_and(|info| info.is_archived || info.is_deleted)
 }
 
 pub(crate) fn mark_run_state(
