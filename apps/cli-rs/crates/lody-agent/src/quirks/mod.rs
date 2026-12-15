@@ -298,7 +298,31 @@ impl ProviderQuirks {
                 || opt_id == Some(category)
                 || (category == "mode"
                     && (opt_cat == Some("_permission") || opt_id == Some("permission_mode")))
+                || (category == "thought_level"
+                    && matches!(
+                        opt_id,
+                        Some("thought_level" | "reasoning_effort" | "effort" | "thinking")
+                    ))
         })
+    }
+
+    pub(crate) fn config_option_select_values(opt: &Value) -> Vec<String> {
+        let Some(arr) = opt.get("options").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in arr {
+            if let Some(children) = entry.get("options").and_then(Value::as_array) {
+                for child in children {
+                    if let Some(v) = child.get("value").and_then(Value::as_str) {
+                        out.push(v.to_string());
+                    }
+                }
+            } else if let Some(v) = entry.get("value").and_then(Value::as_str) {
+                out.push(v.to_string());
+            }
+        }
+        out
     }
 
     pub(crate) fn has_config_option(&self, config_id: &str) -> bool {

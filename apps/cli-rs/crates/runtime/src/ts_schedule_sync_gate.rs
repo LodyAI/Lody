@@ -468,13 +468,14 @@ pub(crate) fn ts_schedule_author_matches(
     }
 }
 
-pub(crate) fn evaluate_ts_run_live_gate(
+pub(crate) fn evaluate_ts_run_live_gate_for_run(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     schedule_id: &str,
     ts_sched: Option<&TsExecutableSchedule>,
     expected_act: &str,
     expected_fp: &str,
+    is_manual: bool,
 ) -> TsLiveGateVerdict {
     let gate = evaluate_ts_workspace_gate(runtime, workspace_id);
     match &gate {
@@ -483,7 +484,7 @@ pub(crate) fn evaluate_ts_run_live_gate(
                 return TsLiveGateVerdict::Mismatch;
             };
             let s = &sched.record;
-            if s.enabled
+            if (s.enabled || is_manual)
                 && s.machine_id == runtime.deps.machine_id
                 && s.author_user_id.0 == *owner_user_id
                 && s.activation_id == expected_act
@@ -505,7 +506,7 @@ pub(crate) fn evaluate_ts_run_live_gate(
                 return TsLiveGateVerdict::Mismatch;
             };
             let s = &sched.record;
-            if s.enabled
+            if (s.enabled || is_manual)
                 && s.machine_id == runtime.deps.machine_id
                 && ts_schedule_author_matches(&gate, &s.author_user_id)
                 && s.activation_id == expected_act
@@ -586,15 +587,39 @@ pub(crate) fn should_auto_attach_connected_schedule_workspace(
             .schedule_repo
             .list_ts_executable_schedules(workspace_id, 200, 0)
     {
-        return schedules.iter().any(|ts_sched| {
+        if schedules.iter().any(|ts_sched| {
             let s = &ts_sched.record;
             s.enabled
                 && s.machine_id == runtime.deps.machine_id
                 && ts_schedule_author_matches(&gate, &s.author_user_id)
                 && is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &s.schedule_id)
-        });
+        }) {
+            return true;
+        }
+        if let Ok(manual_reqs) = runtime
+            .deps
+            .schedule_repo
+            .list_ts_manual_run_requests(workspace_id)
+            && manual_reqs.iter().any(|req| {
+                runtime
+                    .deps
+                    .schedule_repo
+                    .get_ts_executable_schedule_for_run(workspace_id, &req.schedule_id, true)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ts_sched| {
+                        let s = &ts_sched.record;
+                        s.activation_id == req.activation_id
+                            && s.machine_id == runtime.deps.machine_id
+                            && ts_schedule_author_matches(&gate, &s.author_user_id)
+                            && is_ts_schedule_doc_synced(dp.as_ref(), workspace_id, &s.schedule_id)
+                    })
+            })
+        {
+            return true;
+        }
     }
-    false
+    crate::ts_schedule_cloud_wake::has_owned_cloud_runtime_sync_work(runtime, workspace_id, &gate)
 }
 
 pub(crate) fn handle_schedule_room_changed(

@@ -110,6 +110,14 @@ impl ScheduleLedgerPort for MemoryScheduleLedger {
         }
         Ok(())
     }
+    fn commit_manual_run(&self, run: &ScheduleLedgerRunRecord) -> PortResult<bool> {
+        let mut guard = self.runs.lock().unwrap();
+        if guard.contains_key(&run.run_key) {
+            return Ok(false);
+        }
+        guard.insert(run.run_key.clone(), run.clone());
+        Ok(true)
+    }
     fn get_run(&self, key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
         Ok(self.runs.lock().unwrap().get(key).cloned())
     }
@@ -145,6 +153,22 @@ impl ScheduleLedgerPort for MemoryScheduleLedger {
             })
             .cloned()
             .collect())
+    }
+    fn latest_schedule_runs(&self, ws: &WorkspaceId) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+        let mut rows: Vec<ScheduleLedgerRunRecord> = self
+            .runs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|r| &r.workspace_id == ws)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.planned_at
+                .cmp(&a.planned_at)
+                .then_with(|| b.run_key.cmp(&a.run_key))
+        });
+        Ok(rows)
     }
     fn transition_run(
         &self,
@@ -1650,6 +1674,7 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
                 merged: false,
                 head_sha: "deadbeef1234".to_string(),
                 updated_at_ms: 1_000_000,
+                ..Default::default()
             })
         }
 
@@ -1671,6 +1696,7 @@ async fn github_pr_poller_runner_writes_automation_checkpoints_and_backs_off_on_
                     conclusion: Some("success".to_string()),
                     head_sha: head_sha.to_string(),
                     html_url: Some("https://github.com/LodyAI/Lody/actions/runs/77".to_string()),
+                    ..Default::default()
                 }],
                 observed_at_ms: 1_000_000,
             })

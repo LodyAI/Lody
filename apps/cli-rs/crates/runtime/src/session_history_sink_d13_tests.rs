@@ -1270,12 +1270,19 @@ mod cases {
 
         struct RecordingPort {
             calls: Mutex<Vec<(String, Value)>>,
+            reject_effort: bool,
         }
         impl AcpSessionPort for RecordingPort {
             fn acp_session_id(&self) -> &str {
                 "acp-order"
             }
             fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+                if self.reject_effort && config_id == "reasoning_effort" {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "unsupported effort",
+                    ));
+                }
                 self.calls
                     .lock()
                     .push((config_id.to_string(), value.clone()));
@@ -1328,9 +1335,12 @@ mod cases {
 
         let rec = Arc::new(RecordingPort {
             calls: Mutex::new(Vec::new()),
+            reject_effort: false,
         });
         let port: Arc<dyn AcpSessionPort> = Arc::clone(&rec) as Arc<dyn AcpSessionPort>;
-        apply_turn_config_options(&port, &turn).await;
+        apply_turn_config_options(&port, &turn)
+            .await
+            .expect("apply_turn_config_options succeeds");
 
         let calls = rec.calls.lock().clone();
         assert_eq!(
@@ -1344,5 +1354,14 @@ mod cases {
                 ("reasoning_effort".to_string(), json!("high")),
             ]
         );
+
+        let failing_port: Arc<dyn AcpSessionPort> = Arc::new(RecordingPort {
+            calls: Mutex::new(Vec::new()),
+            reject_effort: true,
+        });
+        let err = apply_turn_config_options(&failing_port, &turn)
+            .await
+            .expect_err("failed set_config_option must propagate instead of silently succeeding");
+        assert!(err.message().contains("unsupported effort"));
     }
 }

@@ -61,6 +61,8 @@ pub(super) struct LaunchContext {
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     backend: Option<Arc<dyn BackendPort>>,
+    e2ee_gateway: Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
+    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     machine_id: MachineId,
     clock: Arc<dyn ClockPort>,
     pub(super) tonbo_hold: Arc<TonboHoldManager>,
@@ -75,6 +77,8 @@ impl LaunchContext {
             data_plane: rt.data_plane.clone(),
             push_sink_slot: Arc::clone(&rt.push_sink_slot),
             backend: rt.deps.backend.clone(),
+            e2ee_gateway: Arc::clone(&rt.e2ee_gateway),
+            owned_tokio: rt.owned_tokio.clone(),
             machine_id: rt.deps.machine_id.clone(),
             clock: Arc::clone(&rt.deps.clock),
             tonbo_hold: Arc::clone(&rt.tonbo_hold),
@@ -193,6 +197,26 @@ impl WorkerHoldTracker {
     }
 }
 
+type ActiveE2eeDevices = Arc<Mutex<BTreeMap<(String, String, String), (String, usize)>>>;
+
+struct ActiveE2eeDeviceGuard {
+    map: ActiveE2eeDevices,
+    key: (String, String, String),
+}
+
+impl Drop for ActiveE2eeDeviceGuard {
+    fn drop(&mut self) {
+        let mut guard = self.map.lock();
+        if let Some((_hex, count)) = guard.get_mut(&self.key) {
+            if *count <= 1 {
+                guard.remove(&self.key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Supervisor {
     worker: Mutex<Option<Worker>>,
@@ -202,6 +226,7 @@ pub(super) struct Supervisor {
     extra_worker_env: Mutex<BTreeMap<String, String>>,
     before_launch: Mutex<Option<BeforeLaunchHook>>,
     pending_candidates: Mutex<BTreeMap<(String, String), PendingCandidateState>>,
+    active_e2ee_devices: ActiveE2eeDevices,
 }
 
 struct Worker {
@@ -379,6 +404,72 @@ fn write_host_rpc_response(
     }
 }
 
+fn workspace_is_ordinary(
+    e2ee_gateway: &crate::e2ee_gateway::E2eeRemoteRpcGateway,
+    ws: &str,
+) -> bool {
+    let trimmed = ws.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    matches!(
+        e2ee_gateway.workspace_security_mode(&WorkspaceId(trimmed.to_owned())),
+        Ok(lody_ports::WorkspaceSecurityMode::Plaintext)
+    )
+}
+
+fn verify_e2ee_preview_access_blocking(
+    e2ee_gateway: &crate::e2ee_gateway::E2eeRemoteRpcGateway,
+    owned_tokio: Option<&Arc<tokio::runtime::Runtime>>,
+    ws: &WorkspaceId,
+    device_pubkey_hex: &str,
+    account_id: &UserId,
+    sid: &SessionId,
+    local_project_id: Option<&LocalProjectId>,
+) -> PortResult<bool> {
+    if let Some(cached) = e2ee_gateway.verify_encrypted_session_preview_access_cached(
+        ws,
+        device_pubkey_hex,
+        account_id,
+        sid,
+        local_project_id,
+    )? {
+        return Ok(cached);
+    }
+    let fut = e2ee_gateway.verify_encrypted_session_preview_access_async(
+        ws,
+        device_pubkey_hex,
+        account_id,
+        sid,
+        local_project_id,
+    );
+    if let Ok(handle) = tokio::runtime::Handle::try_current()
+        && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        return tokio::task::block_in_place(|| handle.block_on(fut));
+    }
+    if let Some(rt) = owned_tokio {
+        return rt.block_on(fut);
+    }
+    std::thread::scope(|scope| {
+        let joined = scope.spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|err| {
+                    PortError::from_source(PortErrorKind::Internal, "preview tokio runtime", err)
+                })?;
+            rt.block_on(fut)
+        });
+        joined.join().unwrap_or_else(|_| {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "preview thread panicked",
+            ))
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_host_rpc(
     id: String,
@@ -389,6 +480,9 @@ fn handle_host_rpc(
     sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     holds: Arc<WorkerHoldTracker>,
     backend: Option<Arc<dyn BackendPort>>,
+    e2ee_gateway: Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
+    owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    active_e2ee_devices: ActiveE2eeDevices,
     machine_id: MachineId,
 ) {
     let outcome: Result<Value, String> = match method.as_str() {
@@ -406,13 +500,20 @@ fn handle_host_rpc(
                 .map(|()| json!({ "ok": true }))
                 .map_err(|e| e.message)
         }
-        "verify-control" => match backend {
-            Some(ref b) => b
-                .control_plane()
-                .verify_session_preview_control(&params)
-                .map_err(|e| e.message),
-            None => Err("Remote preview authorization is unavailable.".to_string()),
-        },
+        "verify-control" => {
+            let ws = params["intent"]["workspaceId"].as_str().unwrap_or("");
+            if !workspace_is_ordinary(&e2ee_gateway, ws) {
+                Err("Remote preview authorization is unavailable.".to_string())
+            } else {
+                match backend {
+                    Some(ref b) => b
+                        .control_plane()
+                        .verify_session_preview_control(&params)
+                        .map_err(|e| e.message),
+                    None => Err("Remote preview authorization is unavailable.".to_string()),
+                }
+            }
+        }
         "verify-session-access" => {
             let ws = params["workspaceId"].as_str().unwrap_or("").trim();
             let uid = params["requesterUserId"].as_str().unwrap_or("").trim();
@@ -421,6 +522,44 @@ fn handle_host_rpc(
                     "allowed": false,
                     "message": "Missing workspace or requester identity for preview access.",
                 }))
+            } else if !workspace_is_ordinary(&e2ee_gateway, ws) {
+                let sid = params["sessionId"].as_str().unwrap_or("").trim();
+                let ws_id = WorkspaceId(ws.to_owned());
+                let meta_project_id = (!sid.is_empty())
+                    .then(|| dp.read_session_meta_entry(&ws_id, sid).ok().flatten())
+                    .flatten()
+                    .and_then(|meta| meta.local_project_id.map(LocalProjectId));
+                let fallback_project_id = params["localProjectId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| LocalProjectId(s.to_owned()));
+                let local_project_id = meta_project_id.or(fallback_project_id);
+                let device_hex = active_e2ee_devices
+                    .lock()
+                    .get(&(ws.to_owned(), sid.to_owned(), uid.to_owned()))
+                    .map(|(hex, _)| hex.clone());
+                match device_hex {
+                    Some(hex) if !sid.is_empty() => match verify_e2ee_preview_access_blocking(
+                        &e2ee_gateway,
+                        owned_tokio.as_ref(),
+                        &ws_id,
+                        &hex,
+                        &UserId(uid.to_owned()),
+                        &SessionId(sid.to_owned()),
+                        local_project_id.as_ref(),
+                    ) {
+                        Ok(true) => Ok(json!({ "allowed": true })),
+                        Ok(false) | Err(_) => Ok(json!({
+                            "allowed": false,
+                            "message": "You do not have access to this machine or project preview.",
+                        })),
+                    },
+                    _ => Ok(json!({
+                        "allowed": false,
+                        "message": "Only an authorized member can manage this preview.",
+                    })),
+                }
             } else if let Some(ref b) = backend {
                 let local_project_id = params["localProjectId"]
                     .as_str()
@@ -723,6 +862,9 @@ impl Supervisor {
         let stderr_for_reader = Arc::clone(&stderr_tail);
         let done_for_reader = Arc::clone(&done);
         let backend = ctx.backend.clone();
+        let e2ee_gateway = Arc::clone(&ctx.e2ee_gateway);
+        let owned_tokio = ctx.owned_tokio.clone();
+        let active_e2ee_devices = Arc::clone(&self.active_e2ee_devices);
         let machine_id = ctx.machine_id.clone();
         let clock = Arc::clone(&ctx.clock);
 
@@ -749,11 +891,14 @@ impl Supervisor {
                     let sink_cb = Arc::clone(&sink);
                     let holds_cb = Arc::clone(&holds_for_reader);
                     let backend_cb = backend.clone();
+                    let e2ee_cb = Arc::clone(&e2ee_gateway);
+                    let ot_cb = owned_tokio.clone();
+                    let devices_cb = Arc::clone(&active_e2ee_devices);
                     let mid_cb = machine_id.clone();
                     std::thread::spawn(move || {
                         handle_host_rpc(
                             req_id, method, params, stdin_cb, dp_cb, sink_cb, holds_cb, backend_cb,
-                            mid_cb,
+                            e2ee_cb, ot_cb, devices_cb, mid_cb,
                         );
                     });
                     continue;
@@ -1449,15 +1594,11 @@ impl DaemonRuntime {
         self.preview_worker.set_before_launch_hook(hook);
     }
 
-    pub(super) fn resolve_preview_runtime_base_url(&self, ws: &WorkspaceId) -> Option<String> {
-        let ordinary = matches!(
-            crate::invocation_context::effective_workspace_security_mode(self, ws),
-            lody_ports::WorkspaceSecurityMode::Plaintext
-        );
+    pub(super) fn resolve_preview_runtime_base_url(&self, _ws: &WorkspaceId) -> Option<String> {
         match self.deps.artifacts.source() {
             ManagedArtifactSource::PublicDefault { base_url }
             | ManagedArtifactSource::Mirror { base_url }
-                if ordinary && self.is_connected_composition() =>
+                if self.is_connected_composition() =>
             {
                 Some(base_url.clone())
             }
@@ -1493,10 +1634,8 @@ impl DaemonRuntime {
         mut params: Value,
     ) -> PortResult<PreparePreviewOutcome> {
         let denied = || PortError::new(PortErrorKind::Forbidden, "preview session access denied");
-        let ordinary = matches!(
-            crate::invocation_context::effective_workspace_security_mode(self, ws),
-            lody_ports::WorkspaceSecurityMode::Plaintext
-        );
+        let security_mode = crate::invocation_context::effective_workspace_security_mode(self, ws);
+        let ordinary = matches!(security_mode, lody_ports::WorkspaceSecurityMode::Plaintext);
         let sid = SessionId(
             params["sessionId"]
                 .as_str()
@@ -1525,6 +1664,28 @@ impl DaemonRuntime {
             .clone()
             .or_else(|| self.data_plane.clone())
             .ok_or_else(|| unavailable("Web preview data plane unavailable"))?;
+        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. }) && !ordinary {
+            return Err(denied());
+        }
+        if matches!(caller, VerifiedPrincipal::EncryptedMember { .. })
+            && !matches!(
+                method,
+                "session/preview-create" | "session/preview-revoke" | "session/preview-status"
+            )
+        {
+            return Err(denied());
+        }
+        let scope_mismatch = params["workspaceId"].as_str().is_some_and(|w| w != ws.0)
+            || params["machineId"].as_str().is_some_and(|m| m != machine.0);
+        if scope_mismatch {
+            return Ok(PreparePreviewOutcome::EarlyResponse(json!({
+                "type": format!("{method}_response"),
+                "sessionId": sid.0,
+                "success": false,
+                "error": "session_mismatch",
+                "message": "Preview request does not match this CLI machine or workspace.",
+            })));
+        }
         let Some(meta) = dp.read_session_meta_entry(ws, &sid.0)? else {
             return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
@@ -1534,9 +1695,6 @@ impl DaemonRuntime {
                 "message": format!("Session not found: {}", sid.0),
             })));
         };
-        if caller.is_remote() && !ordinary {
-            return Err(denied());
-        }
         if meta.is_deleted {
             return Ok(PreparePreviewOutcome::EarlyResponse(json!({
                 "type": format!("{method}_response"),
@@ -1608,7 +1766,54 @@ impl DaemonRuntime {
                 }
             }
             VerifiedPrincipal::AgentSession { .. } => {}
-            VerifiedPrincipal::EncryptedMember { .. } => return Err(denied()),
+            VerifiedPrincipal::EncryptedMember {
+                account_id,
+                device_pubkey_hex,
+                ..
+            } => {
+                let lody_ports::WorkspaceSecurityMode::Encrypted { genesis_hash } = &security_mode
+                else {
+                    return Err(denied());
+                };
+                if !crate::invocation_context::caller_authorized_for_encrypted_workspace(
+                    self,
+                    caller,
+                    ws,
+                    &sid,
+                    genesis_hash,
+                ) {
+                    return Err(denied());
+                }
+                let req_uid = params["requestedByUserId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::InvalidInput, "missing requestedByUserId")
+                    })?;
+                if req_uid != account_id.0 {
+                    return Err(denied());
+                }
+                let lp = meta
+                    .local_project_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| LocalProjectId(s.to_owned()));
+                if !verify_e2ee_preview_access_blocking(
+                    &self.e2ee_gateway,
+                    self.owned_tokio.as_ref(),
+                    ws,
+                    device_pubkey_hex,
+                    account_id,
+                    &sid,
+                    lp.as_ref(),
+                )
+                .unwrap_or(false)
+                {
+                    return Err(denied());
+                }
+            }
         }
 
         let active = if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
@@ -1617,7 +1822,11 @@ impl DaemonRuntime {
         } else {
             None
         };
-        let base = self.resolve_preview_runtime_base_url(ws);
+        let base = if method == "session/preview-candidate-report" && !ordinary {
+            None
+        } else {
+            self.resolve_preview_runtime_base_url(ws)
+        };
         let owned_root_pids = if method == "session/preview-revoke" && params["stopProcess"] == true
         {
             self.collect_session_owned_root_pids(ws, &sid)
@@ -1680,6 +1889,30 @@ impl DaemonRuntime {
         match self.prepare_session_preview_context(caller, ws, method, params)? {
             PreparePreviewOutcome::EarlyResponse(val) => Ok(val),
             PreparePreviewOutcome::Ready(ctx) => {
+                let _e2ee_guard = if let VerifiedPrincipal::EncryptedMember {
+                    account_id,
+                    device_pubkey_hex,
+                    ..
+                } = caller
+                {
+                    let key = (ws.0.clone(), ctx.sid.0.clone(), account_id.0.clone());
+                    let mut map = self.preview_worker.active_e2ee_devices.lock();
+                    match map.get_mut(&key) {
+                        Some((existing_hex, count)) => {
+                            *existing_hex = device_pubkey_hex.clone();
+                            *count += 1;
+                        }
+                        None => {
+                            map.insert(key.clone(), (device_pubkey_hex.clone(), 1));
+                        }
+                    }
+                    Some(ActiveE2eeDeviceGuard {
+                        map: Arc::clone(&self.preview_worker.active_e2ee_devices),
+                        key,
+                    })
+                } else {
+                    None
+                };
                 self.preview_worker
                     .call(self, method, ctx.into_frame(method))
             }

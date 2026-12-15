@@ -58,10 +58,13 @@ pub mod keys {
     pub const LODY_E2EE_DEV_CUSTODY: &str = "LODY_E2EE_DEV_CUSTODY";
     pub const LODY_E2EE_OFFER: &str = "LODY_E2EE_OFFER";
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
+    pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
+    pub const GH_TOKEN: &str = "GH_TOKEN";
+    pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
@@ -211,6 +214,16 @@ pub fn xdg_runtime_dir() -> Option<PathBuf> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+/// Reads `HOME` or `USERPROFILE` from the process environment.
+/// Reads `GH_TOKEN` or `GITHUB_TOKEN` from the process environment for host GitHub polling.
+pub fn github_env_token() -> Option<String> {
+    std::env::var(keys::GH_TOKEN)
+        .or_else(|_| std::env::var(keys::GITHUB_TOKEN))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Reads the user home directory (`HOME` or `USERPROFILE`) from the process environment.
@@ -865,6 +878,11 @@ impl TonboHoldEnv {
             idle_window_ms,
         }
     }
+}
+
+/// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
+pub fn schedules_disabled_from_process() -> bool {
+    std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
 #[cfg(test)]

@@ -460,7 +460,10 @@ async fn mock_cloud_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
 }
 
 async fn mock_cloud_mutation() -> Json<Value> {
-    Json(json!({ "status": "success", "value": {} }))
+    Json(json!({
+        "status": "success",
+        "value": { "success": true, "existing": false, "sharedWithTeam": false }
+    }))
 }
 
 async fn mock_cloud_time(State(st): State<Arc<MockCloudState>>) -> Json<Value> {
@@ -1413,7 +1416,10 @@ async fn harness_query(Json(body): Json<ConvexCallBody>) -> Json<Value> {
 }
 
 async fn harness_mutation() -> Json<Value> {
-    Json(json!({ "status": "success", "value": {} }))
+    Json(json!({
+        "status": "success",
+        "value": { "success": true, "existing": true, "sharedWithTeam": false }
+    }))
 }
 
 async fn harness_time() -> Json<Value> {
@@ -2997,7 +3003,10 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
     }
 
     async fn i_mutation() -> Json<Value> {
-        Json(json!({ "status": "success", "value": {} }))
+        Json(json!({
+            "status": "success",
+            "value": { "success": true, "existing": true, "sharedWithTeam": false }
+        }))
     }
 
     async fn i_time() -> Json<Value> {
@@ -3518,7 +3527,10 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
     }
 
     async fn s_mutation() -> Json<Value> {
-        Json(json!({ "status": "success", "value": {} }))
+        Json(json!({
+            "status": "success",
+            "value": { "success": true, "existing": true, "sharedWithTeam": false }
+        }))
     }
 
     async fn s_time() -> Json<Value> {

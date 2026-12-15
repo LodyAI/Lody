@@ -607,19 +607,22 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     {
         Ok(mut prompt_blocks) => {
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
-            apply_turn_config_options(&port, turn).await;
-            let port_send = Arc::clone(&port);
-            let goal_control_owned = goal_control.cloned();
-            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                    &port_send,
-                    control,
-                    &prompt_blocks,
-                ),
-                None => port_send.send_prompt_blocks(&prompt_blocks),
-            })
-            .await
-            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            if let Err(err) = apply_turn_config_options(&port, turn).await {
+                Err(err)
+            } else {
+                let port_send = Arc::clone(&port);
+                let goal_control_owned = goal_control.cloned();
+                tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
+                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                        &port_send,
+                        control,
+                        &prompt_blocks,
+                    ),
+                    None => port_send.send_prompt_blocks(&prompt_blocks),
+                })
+                .await
+                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            }
         }
         Err(err) => Err(err),
     };

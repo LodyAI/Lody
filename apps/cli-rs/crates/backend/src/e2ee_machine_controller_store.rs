@@ -607,7 +607,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> PortResult<()> {
     Ok(())
 }
 
-pub(super) fn atomic_write_private_file(target: &Path, content: &[u8]) -> PortResult<()> {
+pub(crate) fn atomic_write_private_file(target: &Path, content: &[u8]) -> PortResult<()> {
     let dir = target
         .parent()
         .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing parent dir"))?;

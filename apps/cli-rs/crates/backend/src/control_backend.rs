@@ -1,5 +1,7 @@
 use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
-use crate::convex_client::{ConvexAsyncClient, build_async_http_client};
+use crate::convex_client::{
+    ConvexAsyncClient, build_async_http_client, decode_can_use_machine_reply,
+};
 use crate::{classify_http_status_error, classify_transport_error, parse_retry_after_ms};
 use async_trait::async_trait;
 use lody_core::{
@@ -11,11 +13,12 @@ use lody_core::{
 };
 use lody_ports::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobUploadRequest,
-    CapabilitySet, ClockPort, ControlPlanePort, EntitlementPort, EntitlementStatus,
-    IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId,
-    NegotiatedUploadPlan, PlatformCapability, PortError, PortErrorKind, PortResult,
-    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
-    UserId, WorkspaceId,
+    CapabilitySet, ClockPort, CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
+    CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
+    ControlPlanePort, EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet,
+    MachineAccessCheck, MachineAccessDecision, MachineId, NegotiatedUploadPlan, PlatformCapability,
+    PortError, PortErrorKind, PortResult, PullRequestAssociation, ScmProviderKind,
+    ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,14 +33,6 @@ where
     D: Deserializer<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConvexCanUseMachineReply {
-    allowed: bool,
-    #[serde(default)]
-    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,6 +407,101 @@ impl ConvexControlBackend {
         }
         Ok(parsed)
     }
+
+    pub async fn verify_cloud_schedule_requester(
+        &self,
+        check: &CloudScheduleRequesterCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        let token = self.require_token()?;
+        let mut args = json!({
+            "workspaceId": check.workspace_id.0,
+            "machineId": check.machine_id.0,
+            "cliToken": token,
+        });
+        if let Some(local_project_id) = &check.local_project_id
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "localProjectId".to_string(),
+                Value::String(local_project_id.0.clone()),
+            );
+        }
+        let val = self
+            .convex
+            .call_convex("query", "machines:canRequestMachineFromCliToken", args)
+            .await?;
+        let reply: ConvexCanRequestMachineReply = serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("canRequestMachineFromCliToken decode: {e}"),
+                e,
+            )
+        })?;
+        if !reply.allowed {
+            return Ok(MachineAccessDecision::Denied {
+                reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
+            });
+        }
+        if let Some(expected_requester) = &check.requester_user_id
+            && reply.requester_user_id.as_deref() != Some(expected_requester.0.as_str())
+        {
+            return Ok(MachineAccessDecision::Denied {
+                reason: "requester_user_mismatch".to_string(),
+            });
+        }
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    pub async fn upsert_cloud_schedule_alarm(
+        &self,
+        request: &CloudScheduleAlarmUpsertRequest,
+    ) -> PortResult<CloudScheduleAlarmUpsertResult> {
+        let token = self.require_token()?;
+        let args = json!({
+            "cliToken": token,
+            "workspaceId": request.workspace_id.0,
+            "lodyMachineId": request.machine_id.0,
+            "scheduleId": request.schedule_id,
+            "enabled": request.enabled,
+            "trigger": request.trigger,
+            "activeFrom": request.active_from,
+        });
+        let val = self
+            .convex
+            .call_convex("mutation", "cloudMachines:upsertScheduleAlarmForCli", args)
+            .await?;
+        serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("upsertScheduleAlarmForCli decode: {e}"),
+                e,
+            )
+        })
+    }
+
+    pub async fn delete_cloud_schedule_alarm(
+        &self,
+        request: &CloudScheduleAlarmDeleteRequest,
+    ) -> PortResult<CloudScheduleAlarmDeleteResult> {
+        let token = self.require_token()?;
+        let args = json!({
+            "cliToken": token,
+            "workspaceId": request.workspace_id.0,
+            "lodyMachineId": request.machine_id.0,
+            "scheduleId": request.schedule_id,
+        });
+        let val = self
+            .convex
+            .call_convex("mutation", "cloudMachines:deleteScheduleAlarmForCli", args)
+            .await?;
+        serde_json::from_value(val).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("deleteScheduleAlarmForCli decode: {e}"),
+                e,
+            )
+        })
+    }
 }
 
 #[async_trait]
@@ -445,20 +535,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .convex
             .call_convex("query", "machines:canUseMachineFromCliToken", args)
             .await?;
-        let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
-            PortError::from_source(
-                PortErrorKind::Internal,
-                format!("canUseMachineFromCliToken decode: {e}"),
-                e,
-            )
-        })?;
-        if reply.allowed {
-            Ok(MachineAccessDecision::Allowed)
-        } else {
-            Ok(MachineAccessDecision::Denied {
-                reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
-            })
-        }
+        decode_can_use_machine_reply("canUseMachineFromCliToken", val)
     }
 
     async fn verify_delegated_machine_access(
@@ -492,19 +569,7 @@ impl AuthAndAccessPort for ConvexControlBackend {
             .await
         {
             Ok(val) => {
-                let reply: ConvexCanUseMachineReply = serde_json::from_value(val).map_err(|e| {
-                    PortError::from_source(
-                        PortErrorKind::Internal,
-                        format!("canDelegateMachineUseFromCliToken decode: {e}"),
-                        e,
-                    )
-                })?;
-                if reply.allowed {
-                    return Ok(MachineAccessDecision::Allowed);
-                }
-                return Ok(MachineAccessDecision::Denied {
-                    reason: reply.reason.unwrap_or_else(|| "denied".to_string()),
-                });
+                return decode_can_use_machine_reply("canDelegateMachineUseFromCliToken", val);
             }
             Err(err)
                 if err.kind == PortErrorKind::NotFound
@@ -1259,6 +1324,36 @@ impl ControlPlanePort for ControlBackendPortAdapter {
         };
         Self::run_sync(convex_backend.verify_session_preview_control(input))
     }
+
+    fn verify_cloud_schedule_requester(
+        &self,
+        check: &CloudScheduleRequesterCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Err(PortError::capability_unavailable("managedCloudSchedules"));
+        };
+        Self::run_sync(convex_backend.verify_cloud_schedule_requester(check))
+    }
+
+    fn upsert_cloud_schedule_alarm(
+        &self,
+        request: &CloudScheduleAlarmUpsertRequest,
+    ) -> PortResult<CloudScheduleAlarmUpsertResult> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Err(PortError::capability_unavailable("managedCloudSchedules"));
+        };
+        Self::run_sync(convex_backend.upsert_cloud_schedule_alarm(request))
+    }
+
+    fn delete_cloud_schedule_alarm(
+        &self,
+        request: &CloudScheduleAlarmDeleteRequest,
+    ) -> PortResult<CloudScheduleAlarmDeleteResult> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Err(PortError::capability_unavailable("managedCloudSchedules"));
+        };
+        Self::run_sync(convex_backend.delete_cloud_schedule_alarm(request))
+    }
 }
 
 impl EntitlementPort for ControlBackendPortAdapter {
@@ -1442,7 +1537,38 @@ mod tests {
                         "errorMessage": "Unauthorized: invalid token"
                     }));
                 }
-                json!({ "allowed": true, "requesterUserId": "user_convex_1" })
+                let machine = args.get("machineId").and_then(Value::as_str).unwrap_or("");
+                let project = args.get("localProjectId").and_then(Value::as_str);
+                if machine == "cloud_denied" || project == Some("unshared_proj") {
+                    json!({ "allowed": false, "reason": "not_authorized" })
+                } else {
+                    json!({ "allowed": true, "requesterUserId": "user_convex_1" })
+                }
+            }
+            "cloudMachines:upsertScheduleAlarmForCli" => {
+                if tok != st.expected_token {
+                    return Json(json!({
+                        "status": "error",
+                        "errorMessage": "Unauthorized: invalid token"
+                    }));
+                }
+                let schedule_id = args.get("scheduleId").and_then(Value::as_str).unwrap_or("");
+                if schedule_id == "sched_unsynced" {
+                    json!({ "synced": false, "reason": "alarm_sync_rejected" })
+                } else {
+                    let active_from = args.get("activeFrom").and_then(Value::as_i64).unwrap_or(0);
+                    json!({ "synced": true, "nextWakeAt": active_from + 60_000 })
+                }
+            }
+            "cloudMachines:deleteScheduleAlarmForCli" => {
+                if tok != st.expected_token {
+                    return Json(json!({
+                        "status": "error",
+                        "errorMessage": "Unauthorized: invalid token"
+                    }));
+                }
+                let schedule_id = args.get("scheduleId").and_then(Value::as_str).unwrap_or("");
+                json!({ "deleted": schedule_id != "sched_missing_alarm" })
             }
             "machines:upsertMachineRegistrationFromCliToken" => {
                 json!({ "success": true, "existing": false, "sharedWithTeam": false })
@@ -2020,6 +2146,107 @@ mod tests {
             .await
             .expect_err("malformed payload rejected");
         assert_eq!(malformed.kind, PortErrorKind::Internal);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_schedule_alarm_and_requester_rpcs_work_over_convex() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let state = Arc::new(MockConvexState {
+            origin: origin.clone(),
+            expected_token: "cli_tok_valid".to_string(),
+        });
+        let app = Router::new()
+            .route("/.well-known/lody-configuration", get(mock_well_known))
+            .route("/api/query", post(mock_convex_rpc))
+            .route("/api/mutation", post(mock_convex_rpc))
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+            .await
+            .expect("discover profile");
+        let convex = Arc::new(
+            ConvexControlBackend::from_profile(profile, Some("cli_tok_valid".to_string()), clock)
+                .expect("construct backend"),
+        );
+
+        let allowed = convex
+            .verify_cloud_schedule_requester(&CloudScheduleRequesterCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                machine_id: MachineId("m_cloud".to_string()),
+                requester_user_id: Some(UserId("user_convex_1".to_string())),
+                local_project_id: None,
+            })
+            .await
+            .expect("requester check");
+        assert_eq!(allowed, MachineAccessDecision::Allowed);
+
+        let denied_user = convex
+            .verify_cloud_schedule_requester(&CloudScheduleRequesterCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                machine_id: MachineId("m_cloud".to_string()),
+                requester_user_id: Some(UserId("user_other".to_string())),
+                local_project_id: None,
+            })
+            .await
+            .expect("requester mismatch check");
+        assert!(matches!(denied_user, MachineAccessDecision::Denied { .. }));
+
+        let denied_proj = convex
+            .verify_cloud_schedule_requester(&CloudScheduleRequesterCheck {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                machine_id: MachineId("m_cloud".to_string()),
+                requester_user_id: Some(UserId("user_convex_1".to_string())),
+                local_project_id: Some(lody_ports::LocalProjectId("unshared_proj".to_string())),
+            })
+            .await
+            .expect("project access denied");
+        assert!(matches!(denied_proj, MachineAccessDecision::Denied { .. }));
+
+        let upserted = convex
+            .upsert_cloud_schedule_alarm(&CloudScheduleAlarmUpsertRequest {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                machine_id: MachineId("m_cloud".to_string()),
+                schedule_id: "sched_1".to_string(),
+                enabled: true,
+                trigger: json!({ "kind": "minutes", "every": 5 }),
+                active_from: 1_760_000_000_000,
+            })
+            .await
+            .expect("upsert alarm");
+        assert!(upserted.synced);
+        assert_eq!(upserted.next_wake_at, Some(1_760_000_060_000));
+
+        let unsynced = convex
+            .upsert_cloud_schedule_alarm(&CloudScheduleAlarmUpsertRequest {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                machine_id: MachineId("m_cloud".to_string()),
+                schedule_id: "sched_unsynced".to_string(),
+                enabled: true,
+                trigger: json!({ "kind": "minutes", "every": 5 }),
+                active_from: 1_760_000_000_000,
+            })
+            .await
+            .expect("unsynced response");
+        assert!(!unsynced.synced);
+        assert_eq!(unsynced.reason.as_deref(), Some("alarm_sync_rejected"));
+
+        let deleted = convex
+            .delete_cloud_schedule_alarm(&CloudScheduleAlarmDeleteRequest {
+                workspace_id: WorkspaceId("ws_1".to_string()),
+                machine_id: MachineId("m_cloud".to_string()),
+                schedule_id: "sched_1".to_string(),
+            })
+            .await
+            .expect("delete alarm");
+        assert!(deleted.deleted);
 
         server.abort();
     }

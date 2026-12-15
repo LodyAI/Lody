@@ -254,7 +254,42 @@ fn today_read_edit_list_search_roundtrip_persists_in_loro() {
     assert_eq!(nodes[2]["depth"], 2);
     assert_eq!(nodes[2]["todo"], "done");
 
-    // 3. Edit with expectText conflict check and mention protection.
+    // 3. Seed accessible (alice) and inaccessible (bob) sessions in Meta, then test
+    // mention hydration, fail-closed redaction, expectText against rendered text,
+    // multiset edit preservation, and allowDropMentions.
+    let now_ms = 1_797_292_800_000_i64;
+    _hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "session-ses_alice"], &json!(true)),
+            (&["m", "session-ses_alice", "id"], &json!("ses_alice")),
+            (&["m", "session-ses_alice", "userId"], &json!("alice")),
+            (
+                &["m", "session-ses_alice", "title"],
+                &json!("Alice OAuth [Debug]"),
+            ),
+            (&["m", "session-ses_alice", "isArchived"], &json!(false)),
+            (
+                &["m", "session-ses_alice", "lastMessageAt"],
+                &json!(now_ms - 1_000),
+            ),
+            (
+                &["m", "session-ses_alice", "lastReadAt"],
+                &json!(now_ms - 5_000),
+            ),
+            (&["e", "session-ses_bob"], &json!(true)),
+            (&["m", "session-ses_bob", "id"], &json!("ses_bob")),
+            (&["m", "session-ses_bob", "userId"], &json!("bob")),
+            (
+                &["m", "session-ses_bob", "title"],
+                &json!("Bob Secret Review"),
+            ),
+            (&["m", "session-ses_bob", "isArchived"], &json!(false)),
+        ],
+    )
+    .unwrap();
+
     let conflict = runtime.today_edit(
         &caller,
         &ws,
@@ -274,21 +309,109 @@ fn today_read_edit_list_search_roundtrip_persists_in_loro() {
             "edit",
             json!({
                 "ref": root_link,
-                "text": "Ship P2-D2 \u{FFFC} runtime wiring",
+                "text": "Ship P2-D2 with lody://member/bob on [@A](lody://session/ses_alice?workspace=ws-p2d2) and lody://session/ses_bob?workspace=ws-p2d2",
                 "expectText": "Ship P2-D2 runtime wiring"
             }),
         )
         .unwrap();
-    assert_eq!(edited["node"]["text"], "Ship P2-D2 \u{FFFC} runtime wiring");
+    let expected_rendered = "Ship P2-D2 with [@bob](lody://member/bob) on [@Alice OAuth \\[Debug\\]](lody://session/ses_alice?workspace=ws-p2d2) (unread) and [Unavailable session](lody://session/ses_bob?workspace=ws-p2d2)";
+    assert_eq!(edited["node"]["text"], expected_rendered);
+    assert!(
+        !edited["node"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Bob Secret Review"),
+        "inaccessible session title must never leak"
+    );
+    assert_eq!(
+        edited["node"]["mentions"],
+        json!([
+            {
+                "kind": "member",
+                "id": "bob",
+                "link": "lody://member/bob",
+            },
+            {
+                "kind": "session",
+                "id": "ses_alice",
+                "accessible": true,
+                "title": "Alice OAuth [Debug]",
+                "status": "unread",
+                "link": "lody://session/ses_alice?workspace=ws-p2d2",
+            },
+            {
+                "kind": "session",
+                "id": "ses_bob",
+                "accessible": false,
+                "link": "lody://session/ses_bob?workspace=ws-p2d2",
+            },
+        ])
+    );
 
-    // Dropping mention without allowDropMentions must fail.
+    // Search must match resolved accessible session title, and never match redacted title.
+    let mention_search = runtime
+        .today_read(
+            &caller,
+            &ws,
+            "search",
+            json!({ "query": "Alice OAuth", "date": "2026-12-15" }),
+        )
+        .unwrap();
+    assert_eq!(mention_search["hits"].as_array().unwrap().len(), 1);
+    let redacted_search = runtime
+        .today_read(
+            &caller,
+            &ws,
+            "search",
+            json!({ "query": "Bob Secret", "date": "2026-12-15" }),
+        )
+        .unwrap();
+    assert_eq!(redacted_search["hits"].as_array().unwrap().len(), 0);
+
+    // Dropping or swapping a mention without allowDropMentions must fail.
     let drop_err = runtime.today_edit(
         &caller,
         &ws,
         "edit",
-        json!({ "ref": root_id, "text": "No mention" }),
+        json!({ "ref": root_id, "text": "No mention", "expectText": expected_rendered }),
     );
     assert_eq!(drop_err.unwrap_err().kind, PortErrorKind::InvalidInput);
+
+    // Re-editing with rendered expectText while preserving all mentions must succeed.
+    let preserved_edit = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({
+                "ref": root_id,
+                "text": "Updated P2-D2 with [@bob](lody://member/bob) on [@Alice OAuth \\[Debug\\]](lody://session/ses_alice?workspace=ws-p2d2) and [Unavailable session](lody://session/ses_bob?workspace=ws-p2d2)",
+                "expectText": expected_rendered
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        preserved_edit["node"]["mentions"].as_array().unwrap().len(),
+        3
+    );
+
+    // Explicitly allowing drop removes the mention cleanly.
+    let dropped_ok = runtime
+        .today_edit(
+            &caller,
+            &ws,
+            "edit",
+            json!({
+                "ref": root_id,
+                "text": "Ship P2-D2 with lody://member/bob only",
+                "allowDropMentions": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        dropped_ok["node"]["mentions"],
+        json!([{ "kind": "member", "id": "bob", "link": "lody://member/bob" }])
+    );
 
     // 4. Toggle / done / clear todo states.
     let todo_done = runtime

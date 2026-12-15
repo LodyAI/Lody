@@ -497,80 +497,6 @@ async fn handle_healthz(
     }))
 }
 
-async fn handle_probe_state(
-    State(st): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    check_token(&headers, &st.token)?;
-    let service = Arc::clone(&st.service);
-    let mounts = tokio::task::spawn_blocking(move || {
-        let caller = VerifiedPrincipal::LocalHost {
-            caller_pid: Some(std::process::id()),
-            account_id: None,
-        };
-        service.query(&caller, AppQuery::ListAttachedWorkspaces)
-    })
-    .await;
-    let updated_at_ms = st.service.clock().now_epoch_ms().as_u64();
-    let (mounted_workspaces, issues) = match mounts {
-        Ok(Ok(AppResponse::AttachedWorkspacesListed { workspaces })) => (
-            Some(workspaces.into_iter().map(|ws| ws.workspace_id.0).collect()),
-            Vec::new(),
-        ),
-        _ => (
-            None,
-            vec![json!({
-                "id": "workspace_mount_count_unavailable",
-                "code": "workspace_mount_count_unavailable",
-                "severity": "warning",
-                "recoverable": true,
-                "message": "The daemon could not read its workspace mounts.",
-                "firstSeenAtMs": updated_at_ms,
-                "lastSeenAtMs": updated_at_ms,
-                "count": 1,
-            })],
-        ),
-    };
-    let wire = lody_wire::DaemonStateResponse {
-        schema_version: 1,
-        phase: "running".to_string(),
-        startup_stage: "ready".to_string(),
-        machine_id: st.machine_id.clone(),
-        user_id: st.local_user_id.clone(),
-        pid: std::process::id(),
-        updated_at_ms,
-        mounted_workspaces,
-        issues,
-        protocol_capabilities: lody_wire::ProtocolCapabilitiesWire::default(),
-    };
-    let mut value = serde_json::to_value(wire).map_err(|err| {
-        let mut obj = serde_json::Map::new();
-        obj.insert(
-            "error".to_string(),
-            Value::String(format!("encode daemon state: {err}")),
-        );
-        (StatusCode::INTERNAL_SERVER_ERROR, Json(Value::Object(obj)))
-    })?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("e2ee".to_string(), st.service.e2ee_doctor_summary());
-        obj.insert(
-            "webPreview".to_string(),
-            json!(st.service.has_web_preview()),
-        );
-        if let Some(ref sup) = st.supervisor {
-            obj.insert(
-                "supervisor".to_string(),
-                json!({
-                    "instanceId": sup.instance_id,
-                    "pid": sup.pid,
-                    "launchMode": sup.launch_mode,
-                }),
-            );
-        }
-    }
-    Ok(Json(value))
-}
-
 async fn handle_daemon_shutdown(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -1657,7 +1583,7 @@ fn is_usable_hostname(candidate: &str) -> bool {
     )
 }
 
-fn resolve_local_machine_name(fallback: &str) -> String {
+pub fn resolve_local_machine_name(fallback: &str) -> String {
     if let Ok(output) = std::process::Command::new("hostname").output()
         && output.status.success()
     {
@@ -2560,7 +2486,10 @@ async fn serve_local_daemon_inner(
 
     let probe_app = Router::new()
         .route("/healthz", get(handle_healthz))
-        .route("/state", get(handle_probe_state))
+        .route(
+            "/state",
+            get(crate::cloud_diagnostics_ipc::handle_probe_state),
+        )
         .with_state(Arc::clone(&shared));
 
     let control_app = build_control_router(Arc::clone(&shared));
@@ -2639,6 +2568,10 @@ async fn serve_local_daemon_inner(
 fn build_control_router(shared: Arc<ServerState>) -> Router {
     Router::new()
         .route("/daemon-shutdown", post(handle_daemon_shutdown))
+        .route(
+            "/cloud/recheck",
+            post(crate::cloud_diagnostics_ipc::handle_cloud_recheck),
+        )
         .route(
             "/project-control",
             post(crate::project_ipc::handle_project_control),

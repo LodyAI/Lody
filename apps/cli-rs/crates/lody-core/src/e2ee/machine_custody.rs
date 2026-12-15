@@ -77,7 +77,7 @@ const UNIX_O_NOFOLLOW: i32 = 0x0100;
         target_arch = "powerpc64"
     )
 ))]
-const UNIX_O_NOFOLLOW: i32 = 0x10000;
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
 
 #[cfg(all(
     unix,

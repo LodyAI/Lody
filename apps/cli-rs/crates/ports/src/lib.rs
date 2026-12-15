@@ -32,7 +32,9 @@ pub use attachments::{
 };
 pub use backend::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, BlobTransferPort,
-    BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, ControlPlanePort, E2eeControlPort,
+    BlobUploadRequest, CANONICAL_LODY_CLOUD_ORIGIN, CloudScheduleAlarmDeleteRequest,
+    CloudScheduleAlarmDeleteResult, CloudScheduleAlarmUpsertRequest,
+    CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, E2eeControlPort,
     EntitlementPort, EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck,
     MachineAccessDecision, NegotiatedUploadPlan, PullRequestAssociation, ScmProviderKind,
     ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
@@ -60,19 +62,20 @@ pub use data_plane::{
     LoroSessionDocMutation, LoroSessionWriter, LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair,
     MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineSignTurnRequest,
     MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
-    RemoteMachinePresence, RemoteRoomConnectionSyncStatus, RemoteSyncBridge, RemoteSyncContext,
-    RemoteSyncHandle, RoomChangedNotifier, RoomObserverGeneration, RoostExportFramesBatch,
+    RemoteCloudDiagnostics, RemoteMachinePresence, RemoteRegistrationState,
+    RemoteRoomConnectionSyncStatus, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,
+    RemoteWorkspaceDiagnostic, RoomChangedNotifier, RoomObserverGeneration, RoostExportFramesBatch,
     RoostImportFramesOutcome, RoostRawEntryRecord, RpcTurnState, ScheduleDestination,
     ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
     ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
     ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation, ScheduleSummary,
     SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
-    SessionPullRequestLink, SessionRunStatus, TsExecutableSchedule, TurnTerminalOutcome,
-    UnavailableScheduleRepo, WorkspaceCatalogBaselineStatus, WorkspaceRemoteSyncConfig,
-    WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, is_meta_map_excluding_turn,
-    is_user_turn_repair_candidate_entry, read_turn_agent_config_id, read_turn_mcp_server_ids,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    SessionPullRequestLink, SessionRunStatus, TsExecutableSchedule, TsManualRunRequest,
+    TurnTerminalOutcome, UnavailableScheduleRepo, WorkspaceCatalogBaselineStatus,
+    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome,
+    is_meta_map_excluding_turn, is_user_turn_repair_candidate_entry, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
@@ -154,6 +157,7 @@ pub use storage::{
     ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage,
     TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnFileTexts,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
+    UnreadCompletedItemSummary,
 };
 pub use workspace_bundle::{
     BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,

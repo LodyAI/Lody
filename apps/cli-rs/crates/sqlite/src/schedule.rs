@@ -230,6 +230,31 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
         Ok(())
     }
 
+    fn commit_manual_run(&self, run: &ScheduleLedgerRunRecord) -> PortResult<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let synced_payload = sync_schedule_payload_state(&run.payload_json, run.state);
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO schedule_runs
+                 (run_key, workspace_id, schedule_id, state, planned_at, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    &run.run_key,
+                    &run.workspace_id.0,
+                    &run.schedule_id,
+                    run.state.as_wire_str(),
+                    run.planned_at,
+                    &synced_payload,
+                ],
+            )
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(inserted > 0)
+    }
+
     fn get_run(&self, run_key: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
         let conn = self.conn.lock();
         let row: Option<(String, String, String, i64, String)> = conn
@@ -304,6 +329,62 @@ impl ScheduleLedgerPort for SqliteScheduleLedgerStore {
                 planned_at,
                 payload_json,
             });
+        }
+        Ok(out)
+    }
+
+    fn latest_schedule_runs(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<ScheduleLedgerRunRecord>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_key, schedule_id, state, planned_at, payload
+                 FROM schedule_runs
+                 WHERE workspace_id = ?1
+                 ORDER BY rowid DESC",
+            )
+            .map_err(map_sql_err)?;
+        let rows = stmt
+            .query_map(params![&workspace_id.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(map_sql_err)?;
+
+        let mut seen_latest = BTreeSet::new();
+        let mut seen_dispatched = BTreeSet::new();
+        let mut out = Vec::new();
+        for item in rows {
+            let (run_key, schedule_id, state_raw, planned_at, payload_json) =
+                item.map_err(map_sql_err)?;
+            let state = ScheduleRunState::from_wire_str(&state_raw).ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("unknown schedule run state '{state_raw}'"),
+                )
+            })?;
+            let is_latest = seen_latest.insert(schedule_id.clone());
+            let is_latest_dispatched = matches!(
+                state,
+                ScheduleRunState::Dispatched | ScheduleRunState::Finished
+            ) && seen_dispatched.insert(schedule_id.clone());
+            if is_latest || is_latest_dispatched {
+                out.push(ScheduleLedgerRunRecord {
+                    run_key,
+                    workspace_id: workspace_id.clone(),
+                    schedule_id,
+                    state,
+                    planned_at,
+                    payload_json,
+                });
+            }
         }
         Ok(out)
     }

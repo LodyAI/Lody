@@ -430,7 +430,12 @@ impl DaemonRuntime {
                 target_raw_fields.and_then(|f| non_empty_str(f, "modelId").map(ToOwned::to_owned))
             })
             .or(last_model);
-        let config_option_values = resolved_run_cfg.config_option_values.clone().or(last_cov);
+        let config_option_values =
+            crate::mcp_session_orchestration::merge_chat_turn_config_option_values(
+                resolved_run_cfg.config_option_values.clone(),
+                last_cov,
+                resolved_run_cfg.model_id.as_deref(),
+            );
 
         let mut canonical_obj = serde_json::Map::from_iter([
             ("kind".to_string(), json!("session_chat")),

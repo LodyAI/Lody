@@ -1387,6 +1387,20 @@ mod moved_tests {
                         self.recorded.lock().push(format!("delete:{schedule_id}"));
                         Ok(AppResponse::ScheduleMutated { schedule_id })
                     }
+                    AppCommand::RunSchedule {
+                        schedule_id,
+                        invoking_session_id,
+                        ..
+                    } => {
+                        if invoking_session_id.is_some() {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Schedule enablement requires a human action",
+                            ));
+                        }
+                        self.recorded.lock().push(format!("run:{schedule_id}"));
+                        Ok(AppResponse::ScheduleMutated { schedule_id })
+                    }
                     _ => Err(PortError::new(PortErrorKind::InvalidInput, "unexpected")),
                 }
             }
@@ -1451,7 +1465,7 @@ mod moved_tests {
             }
         };
 
-        // Missing draft or unsupported `run` -> 400.
+        // Missing draft or missing requestId on `run` -> 400.
         let (st_missing, j_missing) = post(json!({
             "machineId": "m-sched-http",
             "workspaceId": "ws-1",
@@ -1461,14 +1475,14 @@ mod moved_tests {
         assert_eq!(st_missing, StatusCode::BAD_REQUEST);
         assert_eq!(j_missing["ok"], false);
 
-        let (st_run, j_run) = post(json!({
+        let (st_run_missing, j_run_missing) = post(json!({
             "machineId": "m-sched-http",
             "workspaceId": "ws-1",
-            "command": { "action": "run", "scheduleId": "s1", "requestId": "r1" }
+            "command": { "action": "run", "scheduleId": "s1" }
         }))
         .await;
-        assert_eq!(st_run, StatusCode::BAD_REQUEST);
-        assert_eq!(j_run["ok"], false);
+        assert_eq!(st_run_missing, StatusCode::BAD_REQUEST);
+        assert_eq!(j_run_missing["ok"], false);
 
         // Agent session context (`requesterSessionId`) rejects mutations with `ok: false`.
         for cmd in [
@@ -1476,6 +1490,7 @@ mod moved_tests {
             json!({ "action": "edit", "scheduleId": "s1", "requestId": "r2", "draft": {} }),
             json!({ "action": "resume", "scheduleId": "s1", "requestId": "r3" }),
             json!({ "action": "delete", "scheduleId": "s1" }),
+            json!({ "action": "run", "scheduleId": "s1", "requestId": "r4" }),
         ] {
             let (st, j) = post(json!({
                 "machineId": "m-sched-http",
@@ -1496,6 +1511,7 @@ mod moved_tests {
             json!({ "action": "edit", "scheduleId": "s1", "requestId": "r2", "draft": {} }),
             json!({ "action": "resume", "scheduleId": "s1", "requestId": "r3" }),
             json!({ "action": "delete", "scheduleId": "s1" }),
+            json!({ "action": "run", "scheduleId": "s1", "requestId": "r4" }),
         ] {
             let (st, j) = post(json!({
                 "machineId": "m-sched-http",
@@ -1511,7 +1527,7 @@ mod moved_tests {
         }
         assert_eq!(
             *svc_concrete.recorded.lock(),
-            vec!["create:s1", "edit:s1", "resume:s1", "delete:s1"]
+            vec!["create:s1", "edit:s1", "resume:s1", "delete:s1", "run:s1"]
         );
 
         // Unavailable local TS schedule creation returns HTTP 200 `{ ok: false, error }`.

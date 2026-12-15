@@ -141,6 +141,50 @@ pub struct StreamsSyncToken {
     pub expires_at_epoch_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScheduleRequesterCheck {
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub requester_user_id: Option<UserId>,
+    pub local_project_id: Option<LocalProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScheduleAlarmUpsertRequest {
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub schedule_id: String,
+    pub enabled: bool,
+    pub trigger: serde_json::Value,
+    pub active_from: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScheduleAlarmUpsertResult {
+    pub synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_wake_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScheduleAlarmDeleteRequest {
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub schedule_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudScheduleAlarmDeleteResult {
+    pub deleted: bool,
+}
+
 pub trait ControlPlanePort: Send + Sync {
     fn verify_machine_access(
         &self,
@@ -153,6 +197,27 @@ pub trait ControlPlanePort: Send + Sync {
         _check: &MachineAccessCheck,
     ) -> PortResult<MachineAccessDecision> {
         Err(PortError::capability_unavailable("delegatedMachineAccess"))
+    }
+    /// Verifies that the active human CLI token can request execution on a managed cloud machine.
+    fn verify_cloud_schedule_requester(
+        &self,
+        _check: &CloudScheduleRequesterCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Err(PortError::capability_unavailable("managedCloudSchedules"))
+    }
+    /// Upserts or pauses the managed cloud wake alarm before writing local schedule state.
+    fn upsert_cloud_schedule_alarm(
+        &self,
+        _request: &CloudScheduleAlarmUpsertRequest,
+    ) -> PortResult<CloudScheduleAlarmUpsertResult> {
+        Err(PortError::capability_unavailable("managedCloudSchedules"))
+    }
+    /// Deletes the managed cloud wake alarm when deleting or reassigning away from a cloud machine.
+    fn delete_cloud_schedule_alarm(
+        &self,
+        _request: &CloudScheduleAlarmDeleteRequest,
+    ) -> PortResult<CloudScheduleAlarmDeleteResult> {
+        Err(PortError::capability_unavailable("managedCloudSchedules"))
     }
     fn register_machine(
         &self,

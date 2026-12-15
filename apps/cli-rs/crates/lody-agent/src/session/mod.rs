@@ -1496,24 +1496,44 @@ impl AcpSessionPort for StdioAcpSession {
                         ProviderQuirks::config_option_has_select_choice(opt, base_model)
                     })
                 {
-                    let effort_opt_id = st
-                        .quirks
-                        .find_config_option_by_category("thought_level")
-                        .and_then(ProviderQuirks::config_option_id)
-                        .unwrap_or("reasoning_effort")
-                        .to_string();
-                    Some((
-                        model_opt_id,
-                        base_model.to_owned(),
-                        effort_opt_id,
-                        effort.to_owned(),
-                    ))
+                    Some((model_opt_id, base_model.to_owned(), effort.to_owned()))
                 } else {
                     None
                 }
             };
-            if let Some((model_opt_id, base_model, effort_opt_id, effort)) = split_plan {
+            if let Some((model_opt_id, base_model, effort)) = split_plan {
                 self.set_single_config_option(&model_opt_id, &json!(base_model))?;
+                // Re-read configOptions after switching models: providers such as Codex
+                // dynamically reveal or change `reasoning_effort` based on the active model.
+                let thought_lookup = {
+                    let st = self.rpc.state.lock();
+                    st.quirks
+                        .find_config_option_by_category("thought_level")
+                        .map(|opt| {
+                            let id = ProviderQuirks::config_option_id(opt)
+                                .unwrap_or("reasoning_effort")
+                                .to_string();
+                            let choices = ProviderQuirks::config_option_select_values(opt);
+                            (id, choices)
+                        })
+                };
+                let Some((effort_opt_id, choices)) = thought_lookup else {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!(
+                            "Model '{base_model}' does not offer a reasoning effort option to apply '{effort}' from '{raw_model}'"
+                        ),
+                    ));
+                };
+                if !choices.is_empty() && !choices.iter().any(|c| c == &effort) {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!(
+                            "Model '{base_model}' does not support reasoning effort '{effort}' (allowed: {})",
+                            choices.join(", ")
+                        ),
+                    ));
+                }
                 return self.set_single_config_option(&effort_opt_id, &json!(effort));
             }
             let effective_model_id = self
@@ -2392,6 +2412,129 @@ rl.on("line", (line) => {{
                 ("model", "gpt-5.4"),
                 ("reasoning_effort", "medium")
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_split_model_unlocks_reasoning_effort_after_switch_and_rejects_unsupported_effort() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("mock-codex-effort-acp.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+let currentModel = "gpt-5.3-codex";
+let currentEffort = "medium";
+const optsForModel = () => {
+  const opts = [
+    {
+      id: "model",
+      category: "model",
+      name: "Model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "gpt-6.2-sol", name: "6.2 Sol" },
+        { value: "no-effort-model", name: "No Effort Model" }
+      ]
+    }
+  ];
+  if (currentModel === "gpt-6.2-sol") {
+    opts.push({
+      id: "reasoning_effort",
+      category: "thought_level",
+      name: "Reasoning effort",
+      type: "select",
+      currentValue: currentEffort,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" }
+      ]
+    });
+  }
+  return opts;
+};
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-cdx-effort", configOptions: optsForModel() } });
+  } else if (msg.method === "session/set_config_option") {
+    if (msg.params?.configId === "model") currentModel = msg.params.value;
+    if (msg.params?.configId === "reasoning_effort") currentEffort = msg.params.value;
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: optsForModel() } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        struct ChanSink(std::sync::mpsc::Sender<AcpInboundEvent>);
+        impl AcpEventSink for ChanSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                drop(self.0.send(event));
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "builtin:codex".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![],
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(ChanSink(tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn codex effort session");
+
+        // Initial session (`gpt-5.3-codex`) omits `reasoning_effort`; switching to
+        // `gpt-6.2-sol[low]` switches `model` first, discovers `reasoning_effort`, then sets `low`.
+        session
+            .set_config_option("model", &json!("gpt-6.2-sol[low]"))
+            .expect("gpt-6.2-sol[low] switches model and unlocks reasoning_effort=low");
+
+        let mut observed_effort = None;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            if let AcpInboundEvent::ConfigOptionsUpdated { config_options } = ev {
+                for opt in config_options {
+                    if opt.get("id").and_then(Value::as_str) == Some("reasoning_effort") {
+                        observed_effort = opt.get("currentValue").cloned();
+                    }
+                }
+            }
+        }
+        assert_eq!(observed_effort, Some(json!("low")));
+
+        // Unsupported effort value on `gpt-6.2-sol` must fail explicitly with allowed choices.
+        let bad_choice = session
+            .set_config_option("model", &json!("gpt-6.2-sol[minimal]"))
+            .expect_err("unsupported effort choice must return explicit error");
+        assert!(bad_choice.message().contains("minimal"));
+        assert!(bad_choice.message().contains("low, medium, high"));
+
+        // Model with no `thought_level` option at all must return explicit diagnostic error.
+        let no_effort = session
+            .set_config_option("model", &json!("no-effort-model[low]"))
+            .expect_err("model without thought_level option must fail explicitly");
+        assert!(no_effort.message().contains("no-effort-model"));
+        assert!(
+            no_effort
+                .message()
+                .contains("does not offer a reasoning effort option")
         );
     }
 }

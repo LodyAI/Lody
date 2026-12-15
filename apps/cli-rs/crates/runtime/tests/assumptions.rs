@@ -1684,6 +1684,9 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
         ) -> PortResult<()> {
             Ok(())
         }
+        fn commit_manual_run(&self, _: &ScheduleLedgerRunRecord) -> PortResult<bool> {
+            Ok(false)
+        }
         fn get_run(&self, _: &str) -> PortResult<Option<ScheduleLedgerRunRecord>> {
             Ok(None)
         }
