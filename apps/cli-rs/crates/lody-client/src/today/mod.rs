@@ -3,6 +3,7 @@
 
 pub mod manager;
 pub mod outline;
+pub mod repo_meta;
 pub mod rich_text;
 pub mod types;
 pub mod undo;
@@ -12,6 +13,7 @@ pub use manager::{
     TodayMetaPort, TodayTitleResolverPort,
 };
 pub use outline::{TodayOutline, ViewChangeListener};
+pub use repo_meta::{MetaSessionTitleResolver, RepoTodayMetaStore};
 pub use rich_text::{
     configure_today_text_styles, diff_minimal_rich_text, hydrate_session_links_in_fragments,
     insert_today_rich, mention_rich, parse_session_links_in_rich_text, parse_today_paste_text,

@@ -1,0 +1,1662 @@
+//! Wave `S5-E2EE` onboarding, pairing, status, refresh, and remote machine offer flows
+//! unified onto [`LoroE2eeRuntimeEngine`].
+
+use super::LoroE2eeRuntimeEngine;
+use super::binding::{decode_hex_32, map_runtime_err};
+use super::projection::{format_safety_number_from_bytes, sample_state_event};
+use super::{DEFAULT_KEK_ID, s5_members_and_recovery};
+use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort};
+use aes_gcm::aead::Aead;
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use hmac::{KeyInit as HmacKeyInit, Mac};
+use lody_core::e2ee::machine_pairing::{
+    LocalE2eePrepareResponseV2, REMOTE_MACHINE_OFFER_V2_VERSION, RemoteMachineCommandV2,
+    RemoteMachineOfferV2, UnsignedRemoteMachineOfferV2, verify_remote_machine_claim_mac_v1,
+};
+use lody_mobile_projection::{
+    E2eeAccountPairingPendingStatus, E2eeAccountPairingPendingSummary, E2eeAutoPairOperation,
+    E2eeAutoPairParams, E2eeAutoPairRecord, E2eeAutoPairResult, E2eeAutoPairState,
+    E2eeCreateWorkspaceParams, E2eeCreateWorkspaceResult, E2eeMachineOfferOperation,
+    E2eeMachineOfferParams, E2eeMachineOfferResult, E2eePairApproveParams, E2eePairApproveResult,
+    E2eePairListPendingResult, E2eePairPollParams, E2eePairPollResult, E2eePairStartMode,
+    E2eePairStartParams, E2eePairStartResult, E2eeStateEvent, E2eeStatusParams,
+    E2eeWorkspaceStateKind,
+};
+use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use loro_e2ee::loro_e2ee_core::GroupId;
+use loro_e2ee::loro_e2ee_core::ProtocolProfile;
+use loro_e2ee::loro_e2ee_core::pq_sig::{SignatureSeed, derive_device_p384_key};
+use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceKind;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::hash_record_bytes;
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, UserId};
+use loro_e2ee::{
+    CustodyContainer, CustodyScope, E2eeBackend, E2eeRuntime, E2eeRuntimeConfig, KekCustody,
+    LedgerCheckpointPayload, RuntimeError, SimControlCloud, custody_kek_aad,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+pub(super) const MACHINE_OFFER_TTL_MS: u64 = 30 * 60 * 1_000;
+const AUTO_PAIR_TTL_MS: u64 = 5 * 60 * 1_000;
+const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
+
+#[derive(Clone)]
+pub(crate) struct PendingMachineOfferState {
+    pub(crate) workspace_id: String,
+    pub(crate) claim_secret: Zeroizing<[u8; 32]>,
+    pub(crate) expires_at: u64,
+}
+
+fn extract_claimed_machine_id(reply: &Value) -> Option<String> {
+    reply
+        .get("machineId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            reply
+                .get("material")
+                .and_then(|m| m.get("machineId"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn verify_machine_claim_mac(
+    claim_secret: &[u8; 32],
+    genesis_hash: &GroupId,
+    offer_id: &str,
+    reply: &Value,
+) -> bool {
+    let Some(claim_mac_hex) = reply.get("claimMac").and_then(Value::as_str) else {
+        return false;
+    };
+    let Ok(mac_vec) = hex::decode(claim_mac_hex) else {
+        return false;
+    };
+    let Ok(claim_mac) = <[u8; 32]>::try_from(mac_vec.as_slice()) else {
+        return false;
+    };
+    let Ok(psid_vec) = hex::decode(offer_id) else {
+        return false;
+    };
+    let Ok(pairing_session_id) = <[u8; 16]>::try_from(psid_vec.as_slice()) else {
+        return false;
+    };
+    let Some(mat_val) = reply.get("material").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let Ok(material) = serde_json::from_value::<LocalE2eePrepareResponseV2>(mat_val.clone()) else {
+        return false;
+    };
+    verify_remote_machine_claim_mac_v1(
+        claim_secret,
+        &pairing_session_id,
+        genesis_hash,
+        &material,
+        &claim_mac,
+    )
+    .unwrap_or(false)
+}
+
+#[derive(Clone)]
+pub(crate) struct StoredLinkSecret {
+    pub(crate) link_secret: Zeroizing<String>,
+    pub(crate) genesis_hash: String,
+}
+
+pub(super) struct ActiveDeviceMaterial {
+    pub(super) scope: CustodyScope,
+    pub(super) genesis_hash: String,
+    pub(super) credential_hex: Zeroizing<String>,
+    pub(super) signature_seed: Zeroizing<[u8; 32]>,
+    pub(super) device_id: [u8; 32],
+    pub(super) membership_id: Option<MembershipId>,
+    pub(super) runtime: Arc<E2eeRuntime>,
+}
+
+pub(super) fn random_bytes<const N: usize>() -> PortResult<[u8; N]> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("CSPRNG unavailable: {e}"),
+        )
+    })?;
+    Ok(buf)
+}
+
+pub(super) fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    type HmacSha256 = hmac::Hmac<sha2::Sha256>;
+    let mut block_input = Vec::with_capacity(salt.len() + 4);
+    block_input.extend_from_slice(salt);
+    block_input.extend_from_slice(&1u32.to_be_bytes());
+    let mut mac = <HmacSha256 as HmacKeyInit>::new_from_slice(password)
+        .unwrap_or_else(|_| unreachable!("HMAC accepts arbitrary key length"));
+    mac.update(&block_input);
+    let mut u = mac.finalize().into_bytes();
+    let mut t = u;
+    for _ in 1..iterations {
+        let mut iter_mac = <HmacSha256 as HmacKeyInit>::new_from_slice(password)
+            .unwrap_or_else(|_| unreachable!("HMAC accepts arbitrary key length"));
+        iter_mac.update(&u);
+        u = iter_mac.finalize().into_bytes();
+        for (dst, src) in t.iter_mut().zip(u.iter()) {
+            *dst ^= *src;
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&t);
+    out
+}
+
+pub(super) fn recovery_bundle_aad(
+    workspace_id: &str,
+    genesis_hash: &str,
+    device_id: &str,
+) -> Vec<u8> {
+    serde_json::to_vec(&(
+        "lody-e2ee-recovery-file/v2",
+        workspace_id,
+        genesis_hash,
+        device_id,
+    ))
+    .unwrap_or_default()
+}
+
+pub(super) fn seal_recovery_bundle_json(
+    workspace_id: &str,
+    genesis_hash: &str,
+    device_id: &str,
+    payload: &Value,
+    password: Option<&str>,
+) -> PortResult<(String, String)> {
+    let passphrase = password
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Zeroizing::new(s.to_string()))
+        .unwrap_or_else(|| Zeroizing::new(hex::encode(random_bytes::<16>().unwrap_or([0u8; 16]))));
+    let salt = random_bytes::<16>()?;
+    let iv = random_bytes::<12>()?;
+    let key = Zeroizing::new(pbkdf2_hmac_sha256(
+        passphrase.as_bytes(),
+        &salt,
+        RECOVERY_PBKDF2_ITERATIONS,
+    ));
+    let aad = recovery_bundle_aad(workspace_id, genesis_hash, device_id);
+    let plaintext = Zeroizing::new(serde_json::to_vec(payload).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("serialize recovery payload: {e}"),
+        )
+    })?);
+    let cipher = Aes256Gcm::new(key.as_ref().into());
+    let ct = cipher
+        .encrypt(
+            Nonce::from_slice(&iv),
+            aes_gcm::aead::Payload {
+                msg: &plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("encrypt recovery bundle: {e}"),
+            )
+        })?;
+    let envelope = json!({
+        "v": 2,
+        "kind": "lody-e2ee-recovery-bundle",
+        "workspaceId": workspace_id,
+        "genesisHash": genesis_hash,
+        "deviceId": device_id,
+        "kdf": {
+            "alg": "PBKDF2-SHA256",
+            "iterations": RECOVERY_PBKDF2_ITERATIONS,
+            "saltBase64": BASE64_STANDARD.encode(salt),
+        },
+        "cipher": {
+            "alg": "AES-256-GCM",
+            "ivBase64": BASE64_STANDARD.encode(iv),
+            "ciphertextBase64": BASE64_STANDARD.encode(ct),
+        }
+    });
+    let json_text = serde_json::to_string_pretty(&envelope).map_err(|e| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("encode recovery json: {e}"),
+        )
+    })?;
+    let file_name = format!("lody-recovery-{workspace_id}.json");
+    Ok((json_text, file_name))
+}
+
+pub(super) fn open_recovery_bundle_json(bundle_json: &str, password: &str) -> PortResult<Value> {
+    let raw: Value = serde_json::from_str(bundle_json)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle"))?;
+    let version = raw.get("v").and_then(Value::as_u64);
+    let workspace_id = raw
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+        })?;
+    let genesis_hash = raw
+        .get("genesisHash")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+        })?;
+    let device_id = raw.get("deviceId").and_then(Value::as_str).ok_or_else(|| {
+        PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+    })?;
+    if version != Some(2) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_unsupported_recovery_bundle_version",
+        ));
+    }
+    let kdf = raw.get("kdf").and_then(Value::as_object).ok_or_else(|| {
+        PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+    })?;
+    let cipher_obj = raw
+        .get("cipher")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+        })?;
+    let iterations = u32::try_from(
+        kdf.get("iterations")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(RECOVERY_PBKDF2_ITERATIONS)),
+    )
+    .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle"))?;
+    if iterations < 100_000 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_recovery_weak_kdf",
+        ));
+    }
+    let salt_b64 = kdf
+        .get("saltBase64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+        })?;
+    let iv_b64 = cipher_obj
+        .get("ivBase64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+        })?;
+    let ct_b64 = cipher_obj
+        .get("ciphertextBase64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle")
+        })?;
+    let salt = BASE64_STANDARD
+        .decode(salt_b64)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle"))?;
+    let iv = BASE64_STANDARD
+        .decode(iv_b64)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle"))?;
+    let ct = BASE64_STANDARD
+        .decode(ct_b64)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle"))?;
+    if iv.len() != 12 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "e2ee_invalid_recovery_bundle",
+        ));
+    }
+    let key = Zeroizing::new(pbkdf2_hmac_sha256(
+        password.trim().as_bytes(),
+        &salt,
+        iterations,
+    ));
+    let aad = recovery_bundle_aad(workspace_id, genesis_hash, device_id);
+    let cipher = Aes256Gcm::new(key.as_ref().into());
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(
+                Nonce::from_slice(&iv),
+                aes_gcm::aead::Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                PortError::new(PortErrorKind::Forbidden, "e2ee_recovery_decrypt_failed")
+            })?,
+    );
+    serde_json::from_slice(&plain)
+        .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee_invalid_recovery_bundle"))
+}
+
+impl LoroE2eeRuntimeEngine {
+    pub(super) fn require_cloud_rpc(&self) -> PortResult<Arc<dyn E2eeCloudRpcPort>> {
+        self.cloud_rpc
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| PortError::capability_unavailable("e2ee_cloud_rpc"))
+    }
+
+    pub(super) async fn current_account_id(&self) -> PortResult<String> {
+        let user = self
+            .control_backend
+            .auth_and_access()
+            .current_user_id()
+            .await?;
+        user.map(|u| u.0)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| PortError::new(PortErrorKind::Unauthorized, "unauthenticated"))
+    }
+
+    pub(super) fn account_user_id_bytes(account_id: &str) -> UserId {
+        if account_id.len() == 64
+            && account_id.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(raw) = decode_hex_32(account_id, "accountId")
+        {
+            return raw;
+        }
+        Sha256::digest(account_id.as_bytes()).into()
+    }
+
+    pub(super) async fn unseal_active_device_material(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<ActiveDeviceMaterial> {
+        let cred_hex = self
+            .resolve_active_device_credential_hex(workspace_id, None)
+            .await?;
+        let genesis_hash = match self.pinned_mode(workspace_id) {
+            Some(WorkspaceSecurityMode::Encrypted { genesis_hash }) => genesis_hash,
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace is not pinned encrypted",
+                ));
+            }
+        };
+        let group_id = decode_hex_32(&genesis_hash, "genesis_hash")?;
+        let scope = CustodyScope {
+            server_id: self
+                .control_backend
+                .profile()
+                .server_id
+                .as_str()
+                .to_string(),
+            group_id,
+        };
+        let loaded = self
+            .store
+            .load(&scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::NotFound, "e2ee custody not initialized")
+            })?;
+        let container = CustodyContainer::decode(&loaded.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let kek = self.kek_adapter(workspace_id, "lody-host-kek");
+        let aad = custody_kek_aad(&scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+        let dek = kek
+            .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+            .await
+            .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+        let (secrets, _ident) = loro_e2ee::custody::open_device_secrets(
+            &dek,
+            &group_id,
+            NodeDeviceKind::Personal,
+            &ProtocolProfile::LODY_V1,
+            &container.encrypted_device_blob,
+        )
+        .map_err(|e| map_runtime_err(&e))?;
+        let rt = self
+            .resolve_runtime_for_command(workspace_id, Some(group_id))
+            .await?;
+        let membership_id = rt.member_id().await;
+        Ok(ActiveDeviceMaterial {
+            scope,
+            genesis_hash,
+            credential_hex: cred_hex,
+            signature_seed: Zeroizing::new(secrets.signature_seed),
+            device_id: container.device_id,
+            membership_id,
+            runtime: rt,
+        })
+    }
+
+    pub(crate) async fn handle_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
+        match method {
+            "e2eeStatus" => self.s5_e2ee_status(params).await,
+            "e2eeRefresh" => self.s5_e2ee_refresh(params).await,
+            "e2eeCreateWorkspace" => self.s5_e2ee_create_workspace(params).await,
+            "e2eeAutoPair" => self.s5_e2ee_auto_pair(params).await,
+            "e2eePairStart" => self.s5_e2ee_pair_start(params).await,
+            "e2eePairPoll" => self.s5_e2ee_pair_poll(params).await,
+            "e2eePairListPending" => self.s5_e2ee_pair_list_pending(params).await,
+            "e2eePairApprove" => self.s5_e2ee_pair_approve(params).await,
+            "e2eeMachineOffer" => self.s5_e2ee_machine_offer(params).await,
+            "e2eeInviteCreate"
+            | "e2eeInviteJoin"
+            | "e2eeInviteListPending"
+            | "e2eeInviteDecide"
+            | "e2eeInviteRevoke"
+            | "e2eeMachineSharingList"
+            | "e2eeMachineSharingUpdate"
+            | "e2eeManageList"
+            | "e2eeManageAction"
+            | "e2eeMemberRetire"
+            | "e2eeRecovery"
+            | "e2eeReplaceCheckpoint" => {
+                Box::pin(s5_members_and_recovery::dispatch(self, method, params)).await
+            }
+            _ => Err(PortError::capability_unavailable(method)),
+        }
+    }
+
+    async fn s5_e2ee_status(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeStatusParams = decode_s5("e2eeStatus", params)?;
+        let ws = WorkspaceId(p.workspace_id);
+        let ev = sample_state_event(self, &ws).await?;
+        encode_s5("e2eeStatus", ev)
+    }
+
+    async fn s5_e2ee_refresh(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeStatusParams = decode_s5("e2eeRefresh", params)?;
+        let ws = WorkspaceId(p.workspace_id);
+        if matches!(
+            self.workspace_security_mode(&ws),
+            WorkspaceSecurityMode::Encrypted { .. }
+        ) {
+            let sync_res = self.handle_sync_ledger(&ws, &json!({})).await;
+            match sync_res {
+                Ok(_) => {
+                    drop(self.handle_sync_envelopes(&ws).await);
+                }
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    drop(self.refresh_and_emit_status(&ws).await);
+                    return Err(err);
+                }
+                Err(_) => {
+                    drop(self.refresh_and_emit_status(&ws).await);
+                }
+            }
+        } else {
+            drop(self.refresh_and_emit_status(&ws).await);
+        }
+        let ev = sample_state_event(self, &ws).await?;
+        encode_s5("e2eeRefresh", ev)
+    }
+
+    async fn s5_e2ee_create_workspace(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeCreateWorkspaceParams = decode_s5("e2eeCreateWorkspace", params)?;
+        let trimmed = p.name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: e2eeCreateWorkspace: name must not be empty",
+            ));
+        }
+        let account_id = self.current_account_id().await?;
+        let cloud = self.require_cloud_rpc()?;
+
+        // First allocate server-side workspace record via e2eeWorkspaces:create OR use group creation:
+        // Generate local genesis material through LoroE2eeRuntimeEngine first in temporary scope, or allocate server id.
+        let nonce_hex = hex::encode(random_bytes::<6>()?);
+        let slug_base = p
+            .slug
+            .as_deref()
+            .unwrap_or(&trimmed)
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let slug = if p.slug.is_some() && slug_base.len() >= 2 {
+            slug_base
+        } else {
+            let prefix = if slug_base.is_empty() {
+                "ws".to_string()
+            } else {
+                slug_base.chars().take(32).collect()
+            };
+            format!("{prefix}-{nonce_hex}")
+        };
+        let request_id = hex::encode(random_bytes::<16>()?);
+        let temp_ws = WorkspaceId(format!("create-{request_id}"));
+        let setup_cloud = Arc::new(SimControlCloud::default());
+        let setup_cfg = E2eeRuntimeConfig::new(
+            self.control_backend.profile().server_id.as_str(),
+            temp_ws.0.clone(),
+            Arc::clone(&setup_cloud) as Arc<dyn E2eeBackend>,
+            Arc::clone(&self.store),
+            Arc::new(self.kek_adapter(&temp_ws, "lody-host-kek")),
+            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>,
+        );
+        let rt_temp = Arc::new(E2eeRuntime::new(setup_cfg));
+        let user_bytes = Self::account_user_id_bytes(&account_id);
+        let membership_id = random_bytes::<16>()?;
+        let gid: GroupId = Box::pin(rt_temp.create_group(user_bytes, membership_id))
+            .await
+            .map_err(|e| map_runtime_err(&e))?;
+        let genesis_hash = hex::encode(gid);
+        let ledger_page = setup_cloud
+            .fetch_ledger_events(&gid, 0, 4)
+            .await
+            .map_err(|e| {
+                PortError::new(PortErrorKind::Internal, format!("read genesis cbor: {e}"))
+            })?;
+        let genesis_record_hex = ledger_page
+            .events
+            .first()
+            .map(|ev| hex::encode(&ev.signed_event_cbor))
+            .unwrap_or_else(|| genesis_hash.clone());
+
+        // Fetch local genesis record & credential hash from temp custody + backend ledger or submit directly.
+        let temp_scope = CustodyScope {
+            server_id: self
+                .control_backend
+                .profile()
+                .server_id
+                .as_str()
+                .to_string(),
+            group_id: gid,
+        };
+        let temp_loaded = self
+            .store
+            .load(&temp_scope)
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| PortError::new(PortErrorKind::Internal, "missing created custody"))?;
+
+        let device_id_bytes = rt_temp.device_id().await.unwrap_or([0u8; 32]);
+        let device_id_hex = hex::encode(device_id_bytes);
+        let safety_number = format_safety_number_from_bytes(&device_id_bytes);
+        let container = CustodyContainer::decode(&temp_loaded.custody_blob)
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let kek = self.kek_adapter(&temp_ws, "lody-host-kek");
+        let aad =
+            custody_kek_aad(&temp_scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
+        let dek = kek
+            .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+            .await
+            .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+        let recovery_secrets = if p.recovery_password.is_some() {
+            let (secrets, _ident) = loro_e2ee::custody::open_device_secrets(
+                &dek,
+                &gid,
+                NodeDeviceKind::Personal,
+                &ProtocolProfile::LODY_V1,
+                &container.encrypted_device_blob,
+            )
+            .map_err(|e| map_runtime_err(&e))?;
+            Some(secrets)
+        } else {
+            None
+        };
+        let cred_hash_hex = match container.encrypted_credential_blob.as_deref() {
+            Some(blob) => {
+                let cred = loro_e2ee::custody::open_device_credential(
+                    &dek,
+                    &gid,
+                    &container.device_id,
+                    blob,
+                )
+                .map_err(|e| map_runtime_err(&e))?;
+                hex::encode(Sha256::digest(cred.as_slice()))
+            }
+            None => hex::encode(random_bytes::<32>()?),
+        };
+
+        let created = cloud
+            .call_convex(
+                "action",
+                "e2eeWorkspaces:create",
+                None,
+                json!({
+                    "accountId": account_id,
+                    "name": trimmed,
+                    "slug": slug,
+                    "requestId": request_id,
+                    "genesisRecordHex": genesis_record_hex,
+                    "deviceCredentialHash": cred_hash_hex,
+                    "developerMode": true,
+                }),
+            )
+            .await?;
+
+        let workspace_id = created
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "e2eeWorkspaces:create response missing workspaceId",
+                )
+            })?
+            .to_string();
+
+        // Append any follow-up bootstrap ledger records produced by `create_group` (e.g. initial capabilities record)
+        // so the cloud ledger matches the local checkpoint length and head before rewrapping KEK custody.
+        for ev in ledger_page.events.iter().skip(1) {
+            let rec_hash = hash_record_bytes(&ev.signed_event_cbor, &ProtocolProfile::LODY_V1)
+                .map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("hash bootstrap record: {e}"),
+                    )
+                })?;
+            drop(
+                cloud
+                    .call_convex(
+                        "action",
+                        "e2eeWorkspaces:appendRecord",
+                        Some(&workspace_id),
+                        json!({
+                            "workspaceId": workspace_id,
+                            "requestId": hex::encode(rec_hash),
+                            "recordHex": hex::encode(&ev.signed_event_cbor),
+                        }),
+                    )
+                    .await?,
+            );
+        }
+
+        // Rewrap KEK custody under the real workspaceId namespace before binding the production runtime.
+        let real_ws = WorkspaceId(workspace_id.clone());
+        let real_kek = self.kek_adapter(&real_ws, "lody-host-kek");
+        rt_temp
+            .rewrap_kek(&real_kek, DEFAULT_KEK_ID)
+            .await
+            .map_err(|e| map_runtime_err(&e))?;
+        self.verify_and_pin_mode(
+            &real_ws,
+            &WorkspaceSecurityMode::Encrypted {
+                genesis_hash: genesis_hash.clone(),
+            },
+        )?;
+        let real_rt = self
+            .resolve_runtime_for_command(&real_ws, Some(gid))
+            .await?;
+        Box::pin(real_rt.unlock())
+            .await
+            .map_err(|e| self.handle_runtime_err(&real_ws, e))?;
+        self.mark_workspace_unlocked(&real_ws, true).await;
+        drop(self.refresh_and_emit_status(&real_ws).await?);
+
+        let (recovery_bundle_json, recovery_file_name) = if let (Some(pw), Some(secrets)) =
+            (p.recovery_password.as_ref(), recovery_secrets.as_ref())
+        {
+            let payload = json!({
+                "formatVersion": 2,
+                "workspaceId": workspace_id,
+                "genesisHash": genesis_hash,
+                "deviceId": device_id_hex,
+                "deviceSeeds": {
+                    "signatureSeedBase64": BASE64_STANDARD.encode(secrets.signature_seed),
+                    "encryptionSeedBase64": BASE64_STANDARD.encode(secrets.encryption_seed),
+                    "transportSeedBase64": BASE64_STANDARD.encode(secrets.transport_seed),
+                    "deviceId": device_id_hex,
+                },
+            });
+            let (bundle, fname) = seal_recovery_bundle_json(
+                &workspace_id,
+                &genesis_hash,
+                &device_id_hex,
+                &payload,
+                Some(pw),
+            )?;
+            (Some(bundle), Some(fname))
+        } else {
+            (None, None)
+        };
+
+        encode_s5(
+            "e2eeCreateWorkspace",
+            E2eeCreateWorkspaceResult {
+                workspace_id,
+                genesis_hash,
+                device_id: device_id_hex,
+                safety_number,
+                recovery_bundle_json,
+                recovery_file_name,
+            },
+        )
+    }
+
+    async fn s5_e2ee_auto_pair(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeAutoPairParams = decode_s5("e2eeAutoPair", params)?;
+        let cloud = self.cloud_rpc.as_ref();
+        match p.operation {
+            E2eeAutoPairOperation::Announce => {
+                let ws = p.workspace_id.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "workspaceId is required")
+                })?;
+                let genesis_hash = p.genesis_hash.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "genesisHash is required")
+                })?;
+                let device_name = p.device_name.unwrap_or_else(|| "lody-mobile".to_string());
+                let now = self.clock.now_epoch_ms().as_u64();
+                let expires_at = (now + AUTO_PAIR_TTL_MS) as i64;
+                let id = format!("autopair-{}", hex::encode(random_bytes::<12>()?));
+                let rec = if let Some(rpc) = cloud {
+                    let reply = rpc
+                        .call_convex(
+                            "mutation",
+                            "e2eeAutomaticPairing:exchange",
+                            Some(&ws),
+                            json!({
+                                "operation": "announce",
+                                "workspaceId": ws,
+                                "genesisHash": genesis_hash,
+                                "deviceName": device_name,
+                            }),
+                        )
+                        .await?;
+                    E2eeAutoPairRecord {
+                        id: reply
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&id)
+                            .to_string(),
+                        workspace_id: ws.clone(),
+                        genesis_hash: genesis_hash.clone(),
+                        device_name,
+                        expires_at: reply
+                            .get("expiresAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(expires_at),
+                        state: E2eeAutoPairState::Pending,
+                    }
+                } else {
+                    E2eeAutoPairRecord {
+                        id: id.clone(),
+                        workspace_id: ws.clone(),
+                        genesis_hash,
+                        device_name,
+                        expires_at,
+                        state: E2eeAutoPairState::Pending,
+                    }
+                };
+                self.pending_auto_pairs
+                    .lock()
+                    .await
+                    .insert(rec.id.clone(), rec.clone());
+                self.emit_runtime_state_event(E2eeStateEvent {
+                    workspace_id: ws,
+                    state: E2eeWorkspaceStateKind::AwaitingApproval,
+                    genesis_hash: Some(rec.genesis_hash.clone()),
+                    epoch: None,
+                    device_id: None,
+                    safety_number: None,
+                    reason: Some("pairing_required".to_string()),
+                    requires_recovery: None,
+                });
+                encode_s5(
+                    "e2eeAutoPair",
+                    E2eeAutoPairResult {
+                        ok: true,
+                        id: Some(rec.id),
+                        state: Some(E2eeAutoPairState::Pending),
+                        records: None,
+                        error_code: None,
+                    },
+                )
+            }
+            E2eeAutoPairOperation::Pending => {
+                let mut records: Vec<E2eeAutoPairRecord> = self
+                    .pending_auto_pairs
+                    .lock()
+                    .await
+                    .values()
+                    .filter(|r| r.state == E2eeAutoPairState::Pending)
+                    .cloned()
+                    .collect();
+                if let Some(rpc) = cloud
+                    && let Ok(remote) = rpc
+                        .call_convex(
+                            "query",
+                            "e2eeAutomaticPairing:pending",
+                            p.workspace_id.as_deref(),
+                            json!({}),
+                        )
+                        .await
+                    && let Some(arr) = remote.get("records").and_then(Value::as_array)
+                {
+                    for item in arr {
+                        if let Ok(rec) = serde_json::from_value::<E2eeAutoPairRecord>(item.clone())
+                            && !records.iter().any(|r| r.id == rec.id)
+                        {
+                            records.push(rec);
+                        }
+                    }
+                }
+                encode_s5(
+                    "e2eeAutoPair",
+                    E2eeAutoPairResult {
+                        ok: true,
+                        id: None,
+                        state: None,
+                        records: Some(records),
+                        error_code: None,
+                    },
+                )
+            }
+            E2eeAutoPairOperation::Poll => {
+                let id = p.id.ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "id is required for autoPair poll",
+                    )
+                })?;
+                if let Some(rpc) = cloud {
+                    let remote = rpc
+                        .call_convex(
+                            "query",
+                            "e2eeAutomaticPairing:read",
+                            p.workspace_id.as_deref(),
+                            json!({ "id": id }),
+                        )
+                        .await?;
+                    if let Some(st) = remote.get("state").and_then(Value::as_str).and_then(|s| {
+                        serde_json::from_value::<E2eeAutoPairState>(Value::String(s.to_string()))
+                            .ok()
+                    }) {
+                        if let Some(rec) = self.pending_auto_pairs.lock().await.get_mut(&id) {
+                            rec.state = st;
+                        }
+                        return encode_s5(
+                            "e2eeAutoPair",
+                            E2eeAutoPairResult {
+                                ok: true,
+                                id: Some(id),
+                                state: Some(st),
+                                records: None,
+                                error_code: None,
+                            },
+                        );
+                    }
+                }
+                let st = self
+                    .pending_auto_pairs
+                    .lock()
+                    .await
+                    .get(&id)
+                    .map(|r| r.state)
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::NotFound, "autoPair record not found")
+                    })?;
+                encode_s5(
+                    "e2eeAutoPair",
+                    E2eeAutoPairResult {
+                        ok: true,
+                        id: Some(id),
+                        state: Some(st),
+                        records: None,
+                        error_code: None,
+                    },
+                )
+            }
+            E2eeAutoPairOperation::Respond => {
+                let id = p.id.ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "id is required for autoPair respond",
+                    )
+                })?;
+                let terminal = p.terminal.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "terminal state is required")
+                })?;
+                if let Some(rpc) = cloud {
+                    drop(
+                        rpc.call_convex(
+                            "mutation",
+                            "e2eeAutomaticPairing:exchange",
+                            p.workspace_id.as_deref(),
+                            json!({
+                                "operation": "respond",
+                                "id": id,
+                                "terminal": terminal,
+                            }),
+                        )
+                        .await?,
+                    );
+                }
+                if let Some(rec) = self.pending_auto_pairs.lock().await.get_mut(&id) {
+                    rec.state = terminal;
+                }
+                encode_s5(
+                    "e2eeAutoPair",
+                    E2eeAutoPairResult {
+                        ok: true,
+                        id: Some(id),
+                        state: Some(terminal),
+                        records: None,
+                        error_code: None,
+                    },
+                )
+            }
+        }
+    }
+
+    async fn s5_e2ee_pair_start(&self, params: Value) -> PortResult<Value> {
+        let p: E2eePairStartParams = decode_s5("e2eePairStart", params)?;
+        match p.mode {
+            E2eePairStartMode::Requester => {
+                let ws_id = p.workspace_id.ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: e2eePairStart requester requires workspaceId",
+                    )
+                })?;
+                let ws = WorkspaceId(ws_id.clone());
+                let account = self
+                    .current_account_id()
+                    .await
+                    .unwrap_or_else(|_| "account@lody".to_string());
+                let res = self
+                    .handle_pair_initiate(
+                        &ws,
+                        &json!({
+                            "account": account,
+                            "deviceName": p.device_label.unwrap_or_else(|| "lody-mobile".to_string()),
+                        }),
+                    )
+                    .await?;
+                let pairing_session_id = res["channelId"].as_str().unwrap_or("").to_string();
+                let pairing_code = res["pairingCode"].as_str().map(ToOwned::to_owned);
+                let device_id = res["deviceId"].as_str().unwrap_or("");
+                let safety_number = hex::decode(device_id)
+                    .ok()
+                    .map(|b| format_safety_number_from_bytes(&b));
+                let qr_payload = pairing_code
+                    .as_deref()
+                    .map(|code| format!("lody://e2ee/pair?code={code}&id={pairing_session_id}"));
+                encode_s5(
+                    "e2eePairStart",
+                    E2eePairStartResult {
+                        pairing_session_id,
+                        status: "pending".to_string(),
+                        pairing_code,
+                        qr_payload,
+                        safety_number,
+                        device_label: None,
+                    },
+                )
+            }
+            E2eePairStartMode::Approver => {
+                let code = p.pairing_code.or(p.attempt_id).ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: e2eePairStart approver requires pairingCode or attemptId",
+                    )
+                })?;
+                let ws_id = p.workspace_id.ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid_params: workspaceId is required for approver",
+                    )
+                })?;
+                let rt = self
+                    .resolve_runtime_for_command(&WorkspaceId(ws_id), None)
+                    .await?;
+                let summary = rt
+                    .read_pairing_request(&code)
+                    .await
+                    .map_err(|e| map_runtime_err(&e))?
+                    .ok_or_else(|| {
+                        PortError::new(PortErrorKind::NotFound, "pairing request not found")
+                    })?;
+                let lookup_digest: [u8; 32] = Sha256::digest(summary.lookup_id.as_bytes()).into();
+                encode_s5(
+                    "e2eePairStart",
+                    E2eePairStartResult {
+                        pairing_session_id: summary.lookup_id,
+                        status: "pending".to_string(),
+                        pairing_code: Some(code),
+                        qr_payload: None,
+                        safety_number: Some(format_safety_number_from_bytes(&lookup_digest)),
+                        device_label: Some(summary.summary.device_name),
+                    },
+                )
+            }
+        }
+    }
+
+    async fn s5_e2ee_pair_poll(&self, params: Value) -> PortResult<Value> {
+        let p: E2eePairPollParams = decode_s5("e2eePairPoll", params)?;
+        let ws_id = p.workspace_id.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required for e2eePairPoll",
+            )
+        })?;
+        let ws = WorkspaceId(ws_id.clone());
+        match self.handle_pair_complete(&ws, &json!({})).await {
+            Ok(done) => {
+                let device_id = done["deviceId"].as_str().unwrap_or("");
+                let safety = hex::decode(device_id)
+                    .ok()
+                    .map(|b| format_safety_number_from_bytes(&b));
+                encode_s5(
+                    "e2eePairPoll",
+                    E2eePairPollResult {
+                        pairing_session_id: p.pairing_session_id,
+                        status: "approved".to_string(),
+                        safety_number: safety,
+                        device_label: None,
+                        completed_workspace_id: Some(ws_id),
+                        unfinished_workspace_ids: None,
+                        error_code: None,
+                    },
+                )
+            }
+            Err(err) if matches!(err.kind, PortErrorKind::NotFound | PortErrorKind::Conflict) => {
+                encode_s5(
+                    "e2eePairPoll",
+                    E2eePairPollResult {
+                        pairing_session_id: p.pairing_session_id,
+                        status: "pending".to_string(),
+                        safety_number: None,
+                        device_label: None,
+                        completed_workspace_id: None,
+                        unfinished_workspace_ids: Some(vec![ws_id]),
+                        error_code: None,
+                    },
+                )
+            }
+            Err(err) => encode_s5(
+                "e2eePairPoll",
+                E2eePairPollResult {
+                    pairing_session_id: p.pairing_session_id,
+                    status: "error".to_string(),
+                    safety_number: None,
+                    device_label: None,
+                    completed_workspace_id: None,
+                    unfinished_workspace_ids: Some(vec![ws_id]),
+                    error_code: Some(err.message),
+                },
+            ),
+        }
+    }
+
+    async fn s5_e2ee_pair_list_pending(&self, _params: Value) -> PortResult<Value> {
+        let cloud = self.require_cloud_rpc()?;
+        let val = cloud
+            .call_convex("query", "e2eeAccountPairing:pending", None, json!({}))
+            .await?;
+        let items = val
+            .as_array()
+            .or_else(|| val.get("requests").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        let mut requests = Vec::with_capacity(items.len());
+        for item in items {
+            let request_id = item["requestId"]
+                .as_str()
+                .or_else(|| item["lookupId"].as_str())
+                .unwrap_or("")
+                .to_string();
+            let status = match item["status"].as_str() {
+                Some("approved") => E2eeAccountPairingPendingStatus::Approved,
+                Some("declined") => E2eeAccountPairingPendingStatus::Declined,
+                Some("expired") => E2eeAccountPairingPendingStatus::Expired,
+                _ => E2eeAccountPairingPendingStatus::Pending,
+            };
+            let device_name = item["deviceName"]
+                .as_str()
+                .unwrap_or("Unknown device")
+                .to_string();
+            let approximate_location = item["approximateLocation"].as_str().map(ToOwned::to_owned);
+            let requested_at = item["requestedAt"]
+                .as_i64()
+                .or_else(|| item["createdAt"].as_i64())
+                .unwrap_or(0);
+            let expires_at = item["expiresAt"].as_i64().unwrap_or(0);
+            requests.push(E2eeAccountPairingPendingSummary {
+                request_id,
+                status,
+                device_name,
+                approximate_location,
+                requested_at,
+                expires_at,
+            });
+        }
+        encode_s5(
+            "e2eePairListPending",
+            E2eePairListPendingResult { requests },
+        )
+    }
+
+    async fn s5_e2ee_pair_approve(&self, params: Value) -> PortResult<Value> {
+        let p: E2eePairApproveParams = decode_s5("e2eePairApprove", params)?;
+        if let Some(auto_id) = p.auto_pair_id {
+            let term = if p.approve {
+                E2eeAutoPairState::Approved
+            } else {
+                E2eeAutoPairState::Declined
+            };
+            drop(
+                self.s5_e2ee_auto_pair(json!({
+                    "operation": "respond",
+                    "id": auto_id,
+                    "workspaceId": p.workspace_id,
+                    "terminal": term,
+                }))
+                .await?,
+            );
+            return encode_s5(
+                "e2eePairApprove",
+                E2eePairApproveResult {
+                    ok: true,
+                    status: if p.approve {
+                        "approved".to_string()
+                    } else {
+                        "declined".to_string()
+                    },
+                },
+            );
+        }
+
+        let ws_id = p.workspace_id.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid_params: workspaceId is required for e2eePairApprove",
+            )
+        })?;
+        let ws = WorkspaceId(ws_id);
+        let code_or_id = p
+            .pairing_code
+            .or(p.pairing_session_id)
+            .or(p.attempt_id)
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid_params: pairingCode or pairingSessionId is required",
+                )
+            })?;
+        if p.approve {
+            drop(
+                self.handle_pair_approve(&ws, &json!({ "pairingCode": code_or_id }))
+                    .await?,
+            );
+            encode_s5(
+                "e2eePairApprove",
+                E2eePairApproveResult {
+                    ok: true,
+                    status: "approved".to_string(),
+                },
+            )
+        } else {
+            drop(
+                self.handle_pair_decline(&ws, &json!({ "requestId": code_or_id }))
+                    .await?,
+            );
+            encode_s5(
+                "e2eePairApprove",
+                E2eePairApproveResult {
+                    ok: true,
+                    status: "declined".to_string(),
+                },
+            )
+        }
+    }
+
+    async fn s5_e2ee_machine_offer(&self, params: Value) -> PortResult<Value> {
+        let p: E2eeMachineOfferParams = decode_s5("e2eeMachineOffer", params)?;
+        let ws = WorkspaceId(p.workspace_id.clone());
+        let cloud = self.require_cloud_rpc()?;
+
+        match p.operation {
+            E2eeMachineOfferOperation::Create => {
+                let account_id = self.current_account_id().await?;
+                let mat = self.unseal_active_device_material(&ws).await?;
+                let ledger = mat
+                    .runtime
+                    .inspect_verified_ledger()
+                    .await
+                    .map_err(|e| map_runtime_err(&e))?;
+                let gid = mat.scope.group_id;
+                let membership_id = mat.membership_id.ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Forbidden,
+                        "active device has no membership in workspace",
+                    )
+                })?;
+                let pairing_session_bytes = random_bytes::<16>()?;
+                let pairing_session_id = hex::encode(pairing_session_bytes);
+                let token_bytes = random_bytes::<32>()?;
+                let now_ms = self.clock.now_epoch_ms().as_u64();
+                let ttl_ms = match p.ttl_ms {
+                    Some(0) => {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            "invalid_params: e2eeMachineOffer: ttlMs must be positive",
+                        ));
+                    }
+                    Some(v) => v.min(MACHINE_OFFER_TTL_MS),
+                    None => MACHINE_OFFER_TTL_MS,
+                };
+                let expires_at_ms = now_ms.saturating_add(ttl_ms);
+                let default_origin = self.control_backend.profile().server_origin.clone();
+                let deployment_url = p
+                    .deployment_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_origin)
+                    .trim_end_matches('/')
+                    .to_string();
+                let ingress_url = p
+                    .ingress_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&deployment_url)
+                    .trim_end_matches('/')
+                    .to_string();
+
+                let stored_state = self
+                    .store
+                    .load(&mat.scope)
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                let (checkpoint_position, checkpoint_hash) = stored_state
+                    .as_ref()
+                    .and_then(|st| LedgerCheckpointPayload::decode(&st.ledger_checkpoint_cbor).ok())
+                    .map(|ckpt| {
+                        let pos = ckpt.length.saturating_sub(1);
+                        if pos == 0 || !pos.is_multiple_of(129) {
+                            (0u64, gid)
+                        } else {
+                            (pos, ckpt.head)
+                        }
+                    })
+                    .unwrap_or((0u64, gid));
+
+                drop(ledger);
+                let seed = SignatureSeed::from_bytes(*mat.signature_seed);
+                let p384_key = derive_device_p384_key(seed.as_bytes(), &ProtocolProfile::LODY_V1);
+                let unsigned = UnsignedRemoteMachineOfferV2 {
+                    version: REMOTE_MACHINE_OFFER_V2_VERSION,
+                    account_id,
+                    workspace_id: p.workspace_id.clone(),
+                    genesis_hash: gid,
+                    membership_id,
+                    approver_device_id: mat.device_id,
+                    checkpoint_position,
+                    checkpoint_hash,
+                    pairing_session_id: pairing_session_bytes,
+                    deployment_url,
+                    ingress_url,
+                    expires_at: expires_at_ms,
+                    token: token_bytes,
+                    approver_signing_public_key: *p384_key.public_key(),
+                };
+                let signed_offer =
+                    RemoteMachineOfferV2::sign(unsigned, &seed, &ProtocolProfile::LODY_V1)?;
+
+                drop(
+                    cloud
+                        .call_convex(
+                            "mutation",
+                            "e2eeMachinePairing:begin",
+                            Some(&p.workspace_id),
+                            json!({
+                                "workspaceId": p.workspace_id,
+                                "credential": mat.credential_hex.as_str(),
+                                "offer": signed_offer,
+                            }),
+                        )
+                        .await?,
+                );
+
+                let claim_secret_bytes = Zeroizing::new(random_bytes::<32>()?);
+                let claim_secret_hex = Zeroizing::new(hex::encode(*claim_secret_bytes));
+                let encoded = RemoteMachineCommandV2 {
+                    offer: signed_offer,
+                    claim_secret: Some(*claim_secret_bytes),
+                }
+                .encode_payload()?;
+                let cli_command = format!("lody machine pair --e2ee-offer {encoded}");
+
+                self.pending_machine_offers.lock().await.insert(
+                    pairing_session_id.clone(),
+                    PendingMachineOfferState {
+                        workspace_id: p.workspace_id.clone(),
+                        claim_secret: claim_secret_bytes,
+                        expires_at: expires_at_ms,
+                    },
+                );
+
+                encode_s5(
+                    "e2eeMachineOffer",
+                    E2eeMachineOfferResult {
+                        offer_id: Some(pairing_session_id),
+                        cli_command: Some(cli_command),
+                        claim_secret: Some(claim_secret_hex.to_string()),
+                        expires_at: Some(expires_at_ms),
+                        offer: Some(encoded),
+                        status: "pending".to_string(),
+                        machine_id: None,
+                        machine_name: p.label,
+                        auto_approved: Some(false),
+                    },
+                )
+            }
+            E2eeMachineOfferOperation::Poll => {
+                let offer_id = p.offer_id.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "offerId is required")
+                })?;
+                let pending = self
+                    .pending_machine_offers
+                    .lock()
+                    .await
+                    .get(&offer_id)
+                    .cloned();
+                let Some(pending) = pending else {
+                    return encode_s5(
+                        "e2eeMachineOffer",
+                        E2eeMachineOfferResult {
+                            offer_id: Some(offer_id),
+                            cli_command: None,
+                            claim_secret: None,
+                            expires_at: None,
+                            offer: None,
+                            status: "claim_secret_lost".to_string(),
+                            machine_id: None,
+                            machine_name: None,
+                            auto_approved: Some(false),
+                        },
+                    );
+                };
+                if pending.workspace_id != p.workspace_id {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machine offer workspaceId mismatch",
+                    ));
+                }
+                let mat = self.unseal_active_device_material(&ws).await?;
+                let reply = cloud
+                    .call_convex(
+                        "query",
+                        "e2eeMachinePairing:inspect",
+                        Some(&p.workspace_id),
+                        json!({
+                            "workspaceId": p.workspace_id,
+                            "credential": mat.credential_hex.as_str(),
+                            "pairingSessionId": offer_id,
+                        }),
+                    )
+                    .await?;
+                let status_str = reply["status"].as_str().unwrap_or("pending").to_string();
+                let machine_id = extract_claimed_machine_id(&reply);
+                let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
+
+                // Strictly read-only: NEVER call `authorizeExisting` or set `autoApproved: true` during poll.
+                if status_str == "claimed" {
+                    if reply.get("claimMac").and_then(Value::as_str).is_some()
+                        && !verify_machine_claim_mac(
+                            &pending.claim_secret,
+                            &mat.scope.group_id,
+                            &offer_id,
+                            &reply,
+                        )
+                    {
+                        return encode_s5(
+                            "e2eeMachineOffer",
+                            E2eeMachineOfferResult {
+                                offer_id: Some(offer_id),
+                                cli_command: None,
+                                claim_secret: None,
+                                expires_at,
+                                offer: None,
+                                status: "mac_mismatch".to_string(),
+                                machine_id,
+                                machine_name,
+                                auto_approved: Some(false),
+                            },
+                        );
+                    }
+                    return encode_s5(
+                        "e2eeMachineOffer",
+                        E2eeMachineOfferResult {
+                            offer_id: Some(offer_id),
+                            cli_command: None,
+                            claim_secret: None,
+                            expires_at,
+                            offer: None,
+                            status: "claimed".to_string(),
+                            machine_id,
+                            machine_name,
+                            auto_approved: Some(false),
+                        },
+                    );
+                }
+
+                if matches!(
+                    status_str.as_str(),
+                    "expired"
+                        | "cancelled"
+                        | "canceled"
+                        | "conflict"
+                        | "admitted"
+                        | "ready"
+                        | "approved"
+                ) {
+                    self.pending_machine_offers.lock().await.remove(&offer_id);
+                }
+                let final_status = match status_str.as_str() {
+                    "admitted" | "ready" | "approved" => "approved".to_string(),
+                    "canceled" => "cancelled".to_string(),
+                    _ => status_str,
+                };
+                encode_s5(
+                    "e2eeMachineOffer",
+                    E2eeMachineOfferResult {
+                        offer_id: Some(offer_id),
+                        cli_command: None,
+                        claim_secret: None,
+                        expires_at,
+                        offer: None,
+                        status: final_status,
+                        machine_id,
+                        machine_name,
+                        auto_approved: Some(false),
+                    },
+                )
+            }
+            E2eeMachineOfferOperation::Approve => {
+                let offer_id = p.offer_id.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "offerId is required")
+                })?;
+                let pending = self
+                    .pending_machine_offers
+                    .lock()
+                    .await
+                    .get(&offer_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            "claim_secret_lost: machine offer claim secret is unavailable",
+                        )
+                    })?;
+                if pending.workspace_id != p.workspace_id {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machine offer workspaceId mismatch",
+                    ));
+                }
+                let mat = self.unseal_active_device_material(&ws).await?;
+                let reply = cloud
+                    .call_convex(
+                        "query",
+                        "e2eeMachinePairing:inspect",
+                        Some(&p.workspace_id),
+                        json!({
+                            "workspaceId": p.workspace_id,
+                            "credential": mat.credential_hex.as_str(),
+                            "pairingSessionId": offer_id,
+                        }),
+                    )
+                    .await?;
+                let status_str = reply["status"].as_str().unwrap_or("pending");
+                if status_str != "claimed" {
+                    return Err(PortError::new(
+                        PortErrorKind::Conflict,
+                        format!("machine offer cannot be approved in status '{status_str}'"),
+                    ));
+                }
+                let expires_at = reply["expiresAt"].as_u64().or(Some(pending.expires_at));
+                let machine_name = reply["machineName"].as_str().map(ToOwned::to_owned);
+                let inspected_machine_id = extract_claimed_machine_id(&reply);
+                let requested_machine_id = p
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let (Some(inspected), Some(requested)) = (
+                    inspected_machine_id.as_deref(),
+                    requested_machine_id.as_deref(),
+                ) && inspected != requested
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "machineId mismatch against claimed machine offer",
+                    ));
+                }
+                let resolved_machine_id = inspected_machine_id
+                    .or(requested_machine_id)
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::Conflict,
+                            "claimed machine offer missing machineId",
+                        )
+                    })?;
+                if reply.get("claimMac").and_then(Value::as_str).is_some()
+                    && !verify_machine_claim_mac(
+                        &pending.claim_secret,
+                        &mat.scope.group_id,
+                        &offer_id,
+                        &reply,
+                    )
+                {
+                    return encode_s5(
+                        "e2eeMachineOffer",
+                        E2eeMachineOfferResult {
+                            offer_id: Some(offer_id),
+                            cli_command: None,
+                            claim_secret: None,
+                            expires_at,
+                            offer: None,
+                            status: "mac_mismatch".to_string(),
+                            machine_id: Some(resolved_machine_id),
+                            machine_name,
+                            auto_approved: Some(false),
+                        },
+                    );
+                }
+                drop(
+                    cloud
+                        .call_convex(
+                            "mutation",
+                            "e2eeMachinePairing:authorizeExisting",
+                            Some(&p.workspace_id),
+                            json!({
+                                "workspaceId": p.workspace_id,
+                                "credential": mat.credential_hex.as_str(),
+                                "pairingSessionId": offer_id,
+                                "machineId": resolved_machine_id,
+                            }),
+                        )
+                        .await?,
+                );
+                self.pending_machine_offers.lock().await.remove(&offer_id);
+                encode_s5(
+                    "e2eeMachineOffer",
+                    E2eeMachineOfferResult {
+                        offer_id: Some(offer_id),
+                        cli_command: None,
+                        claim_secret: None,
+                        expires_at,
+                        offer: None,
+                        status: "approved".to_string(),
+                        machine_id: Some(resolved_machine_id),
+                        machine_name,
+                        auto_approved: Some(false),
+                    },
+                )
+            }
+            E2eeMachineOfferOperation::Cancel => {
+                let offer_id = p.offer_id.ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "offerId is required")
+                })?;
+                let mat = self.unseal_active_device_material(&ws).await?;
+                drop(
+                    cloud
+                        .call_convex(
+                            "mutation",
+                            "e2eeMachinePairing:cancel",
+                            Some(&p.workspace_id),
+                            json!({
+                                "workspaceId": p.workspace_id,
+                                "credential": mat.credential_hex.as_str(),
+                                "pairingSessionId": offer_id,
+                            }),
+                        )
+                        .await?,
+                );
+                let removed = self.pending_machine_offers.lock().await.remove(&offer_id);
+                encode_s5(
+                    "e2eeMachineOffer",
+                    E2eeMachineOfferResult {
+                        offer_id: Some(offer_id),
+                        cli_command: None,
+                        claim_secret: None,
+                        expires_at: removed.map(|r| r.expires_at),
+                        offer: None,
+                        status: "cancelled".to_string(),
+                        machine_id: None,
+                        machine_name: None,
+                        auto_approved: Some(false),
+                    },
+                )
+            }
+        }
+    }
+}
+
+pub(super) fn decode_s5<T: serde::de::DeserializeOwned>(
+    method: &str,
+    params: Value,
+) -> PortResult<T> {
+    serde_json::from_value(params).map_err(|err| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid_params: {method}: {err}"),
+        )
+    })
+}
+
+pub(super) fn encode_s5<T: serde::Serialize>(method: &str, val: T) -> PortResult<Value> {
+    serde_json::to_value(val).map_err(|err| {
+        PortError::new(
+            PortErrorKind::Internal,
+            format!("serialize {method} result: {err}"),
+        )
+    })
+}

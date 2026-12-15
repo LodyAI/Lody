@@ -2988,8 +2988,12 @@ async fn runtime_call_and_extended_runtime_bus_share_single_path_and_fail_closed
         .expect_err("array params must fail");
     assert_eq!(non_obj.kind, PortErrorKind::InvalidInput);
 
-    // Unimplemented S5 methods fail closed with CapabilityUnavailable + unsupported_method.
-    for unimplemented in ["listCatalog", "listDir", "readFile"] {
+    // Unimplemented host-only/unknown methods fail closed with CapabilityUnavailable + unsupported_method.
+    for unimplemented in [
+        "listCatalog",
+        "androidEmulatorControl",
+        "iosSimulatorControl",
+    ] {
         let err = runtime
             .runtime_call(None, unimplemented, json!({}))
             .await

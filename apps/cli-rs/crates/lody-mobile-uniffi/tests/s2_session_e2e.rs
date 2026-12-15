@@ -764,14 +764,19 @@ fn real_repo_engine_s2_uniffi_session_projection_paging_detail_and_lifecycle() {
     assert_eq!(live_res.state, SessionLiveState::Unknown);
     assert_eq!(live_res.reason, Some(SessionLiveReason::MachineOffline));
 
-    // 6. Verify S5 methods remain strictly fail-closed
-    for s5 in ["listDir", "readFile", "schedules", "remoteSettings"] {
+    // 6. Verify unsupported non-mobile host methods remain strictly fail-closed
+    for unsupported in [
+        "androidEmulatorControl",
+        "iosSimulatorControl",
+        "decideProposal",
+        "inspectProposal",
+    ] {
         let err = client
-            .runtime_call(s5.to_string(), "{}".to_string())
-            .expect_err("S5 must remain fail closed");
+            .runtime_call(unsupported.to_string(), "{}".to_string())
+            .expect_err("unsupported host method must remain fail closed");
         assert!(
             matches!(err, MobileClientError::Failed { ref code, .. } if code == "unsupported_method"),
-            "expected unsupported_method for {s5}, got {err:?}"
+            "expected unsupported_method for {unsupported}, got {err:?}"
         );
     }
 

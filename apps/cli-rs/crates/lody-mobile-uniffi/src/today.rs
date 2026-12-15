@@ -4,13 +4,17 @@
 use crate::MobileLodyClient;
 use crate::types::MobileClientError;
 use lody_client::today::{
-    TodayAppendSessionResult, TodayBreadcrumb, TodayCommand, TodayCommandResult,
-    TodayDatesChangedEvent, TodayEvent, TodayExtractResult, TodayFocusIntent, TodayListDatesResult,
-    TodayManager, TodayMention, TodayPageSnapshotPayload, TodayPasteKind, TodayRow,
-    TodaySetTodoState, TodaySubtreePayload, TodaySyncState, TodayTodoState,
+    MetaSessionTitleResolver, RepoTodayMetaStore, TodayAppendSessionResult, TodayBreadcrumb,
+    TodayCommand, TodayCommandResult, TodayDatesChangedEvent, TodayEvent, TodayExtractResult,
+    TodayFocusIntent, TodayListDatesResult, TodayManager, TodayMention, TodayMetaPort,
+    TodayPageSnapshotPayload, TodayPasteKind, TodayRow, TodaySetTodoState, TodaySubtreePayload,
+    TodaySyncState, TodayTitleResolverPort, TodayTodoState,
 };
+use lody_client::{ClientE2eeEngine, LodyClientRuntime};
 use lody_ports::{ClockPort, WorkspaceId};
+use loro_repo_client::RepoClient;
 use std::sync::{Arc, Mutex};
+use tokio::runtime::Handle;
 
 /// To-do state of a Today outline row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -685,11 +689,45 @@ pub trait MobileTodayEventListener: Send + Sync {
 pub(crate) struct MobileTodayState {
     pub(crate) manager: Arc<TodayManager>,
     listener: Arc<Mutex<Option<Arc<dyn MobileTodayEventListener>>>>,
+    repo_meta: Option<Arc<RepoTodayMetaStore>>,
+    title_resolver: Option<Arc<MetaSessionTitleResolver>>,
 }
 
 impl MobileTodayState {
     pub(crate) fn new(clock: Arc<dyn ClockPort>) -> Self {
         let manager = Arc::new(TodayManager::new(clock));
+        Self::from_manager(manager, None, None)
+    }
+
+    pub(crate) fn new_with_repo(
+        clock: Arc<dyn ClockPort>,
+        repo_client: Arc<RepoClient>,
+        runtime_handle: Handle,
+    ) -> Self {
+        let repo_meta = Arc::new(RepoTodayMetaStore::new(
+            Arc::clone(&repo_client),
+            runtime_handle.clone(),
+        ));
+        let title_resolver = Arc::new(MetaSessionTitleResolver::new(
+            Arc::clone(&repo_client),
+            runtime_handle,
+        ));
+        let manager = Arc::new(
+            TodayManager::with_ports(
+                clock,
+                Arc::clone(&repo_meta) as Arc<dyn TodayMetaPort>,
+                Arc::clone(&title_resolver) as Arc<dyn TodayTitleResolverPort>,
+            )
+            .with_repo_client(repo_client),
+        );
+        Self::from_manager(manager, Some(repo_meta), Some(title_resolver))
+    }
+
+    fn from_manager(
+        manager: Arc<TodayManager>,
+        repo_meta: Option<Arc<RepoTodayMetaStore>>,
+        title_resolver: Option<Arc<MetaSessionTitleResolver>>,
+    ) -> Self {
         let listener: Arc<Mutex<Option<Arc<dyn MobileTodayEventListener>>>> =
             Arc::new(Mutex::new(None));
         let listener_for_cb = Arc::clone(&listener);
@@ -715,7 +753,30 @@ impl MobileTodayState {
             };
             cb.on_today_event(converted);
         }));
-        Self { manager, listener }
+        Self {
+            manager,
+            listener,
+            repo_meta,
+            title_resolver,
+        }
+    }
+
+    pub(crate) fn attach_runtime(
+        &self,
+        repo_client: Arc<RepoClient>,
+        e2ee_engine: Option<Arc<dyn ClientE2eeEngine>>,
+        remote_id: Option<String>,
+        runtime: &Arc<LodyClientRuntime>,
+    ) {
+        if let Some(ref meta) = self.repo_meta {
+            meta.attach_e2ee_engine(e2ee_engine.clone());
+            meta.attach_remote_id(remote_id.clone());
+        }
+        if let Some(ref resolver) = self.title_resolver {
+            resolver.attach_runtime(runtime);
+        }
+        self.manager
+            .attach_repo_client(repo_client, e2ee_engine, remote_id);
     }
 
     pub(crate) fn close_all(&self) {
@@ -859,6 +920,13 @@ impl MobileLodyClient {
             self.today
                 .manager
                 .run_command(&workspace_id, &user_id, &date, command.into())?;
+        if result.changed && self.today.manager.has_repo_client() {
+            drop(self.tokio_runtime.block_on(self.today.manager.sync_page(
+                &workspace_id,
+                &user_id,
+                &date,
+            ))?);
+        }
         result.try_into()
     }
 
@@ -891,13 +959,24 @@ impl MobileLodyClient {
     ) -> Result<MobileTodayAppendSessionResult, MobileClientError> {
         self.ensure_ready()?;
         self.require_plaintext_today_workspace(&workspace_id)?;
-        let result = self.today.manager.append_session(
-            &workspace_id,
-            &user_id,
-            &date,
-            &session_id,
-            cached_snapshot_base64.as_deref(),
-        )?;
+        let result = if self.today.manager.has_repo_client() {
+            let mgr = Arc::clone(&self.today.manager);
+            self.tokio_runtime.block_on(mgr.append_session_synced(
+                &workspace_id,
+                &user_id,
+                &date,
+                &session_id,
+                cached_snapshot_base64.as_deref(),
+            ))?
+        } else {
+            self.today.manager.append_session(
+                &workspace_id,
+                &user_id,
+                &date,
+                &session_id,
+                cached_snapshot_base64.as_deref(),
+            )?
+        };
         Ok(result.into())
     }
 }

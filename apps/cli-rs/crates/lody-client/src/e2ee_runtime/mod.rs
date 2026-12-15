@@ -8,18 +8,22 @@
 mod binding;
 mod legacy;
 mod pairing;
+mod pins;
 mod projection;
 mod recovery;
+mod s5_members_and_recovery;
+mod s5_ops;
 
 pub use binding::encode_key_bundle_cbor;
 
-use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
+use crate::e2ee::{ClientE2eeEngine, E2eeCloudRpcPort, E2eeStateV2};
 use crate::e2ee_adapter::{ControlBackendE2eeAdapter, HostBridgeKekAdapter};
 use crate::host_bridge::{ClientHostBridge, RemoteMachineRpcPort};
 use crate::port::{ClientReply, E2eeState};
 use async_trait::async_trait;
 use binding::WorkspaceEntry;
 use lody_core::LodyControlBackend;
+use lody_mobile_projection::{E2eeAutoPairRecord, E2eeStateEvent};
 use lody_ports::{
     ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
@@ -44,6 +48,7 @@ pub(super) const DEFAULT_OFFER_TTL_MS: u64 = 86_400_000;
 
 pub(super) type E2eeEventSink = Arc<dyn Fn(E2eeState) + Send + Sync>;
 pub(super) type E2eeEventSinkV2 = Arc<dyn Fn(E2eeStateV2) + Send + Sync>;
+pub(super) type E2eeRuntimeEventSink = Arc<dyn Fn(E2eeStateEvent) + Send + Sync>;
 /// Workspace-scoped factory producing an optional blind [`E2eeBackend`] transport.
 pub type BlindE2eeBackendFactory =
     Arc<dyn Fn(&WorkspaceId) -> Option<Arc<dyn E2eeBackend>> + Send + Sync>;
@@ -58,16 +63,23 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) store: Arc<dyn E2eeStore>,
     pub(super) blind_backend: Option<Arc<dyn E2eeBackend>>,
     pub(super) blind_backend_factory: Option<BlindE2eeBackendFactory>,
+    pub(super) cloud_rpc: Option<Arc<dyn E2eeCloudRpcPort>>,
     pub(super) remote_rpc: Option<Arc<dyn RemoteMachineRpcPort>>,
     pub(super) keyring_sync: Arc<RepoClientKeyringSync>,
     pub(super) wiper: Arc<RepoClientNamespaceWiper>,
     pub(super) verifier: Arc<dyn LedgerVerifier>,
     pub(super) event_sink: RwLock<Option<E2eeEventSink>>,
     pub(super) event_sink_v2: RwLock<Option<E2eeEventSinkV2>>,
+    pub(super) runtime_event_sink: RwLock<Option<E2eeRuntimeEventSink>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     pub(super) unlocked_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     pub(super) workspaces: AsyncMutex<BTreeMap<WorkspaceId, WorkspaceEntry>>,
+    pub(super) pending_machine_offers:
+        AsyncMutex<BTreeMap<String, s5_ops::PendingMachineOfferState>>,
+    pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, s5_ops::StoredLinkSecret>>,
+    pub(super) pending_auto_pairs: AsyncMutex<BTreeMap<String, E2eeAutoPairRecord>>,
+    pin_store_path: RwLock<Option<PathBuf>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
 }
@@ -104,16 +116,22 @@ impl LoroE2eeRuntimeEngine {
             store,
             blind_backend: None,
             blind_backend_factory: None,
+            cloud_rpc: None,
             remote_rpc: None,
             keyring_sync,
             wiper,
             verifier: Arc::new(CoreLedgerVerifier::default()),
             event_sink: RwLock::new(None),
             event_sink_v2: RwLock::new(None),
+            runtime_event_sink: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: RwLock::new(BTreeMap::new()),
             unlocked_workspaces: RwLock::new(BTreeSet::new()),
             workspaces: AsyncMutex::new(BTreeMap::new()),
+            pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
+            pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
+            pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
+            pin_store_path: RwLock::new(None),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
         }
@@ -132,6 +150,13 @@ impl LoroE2eeRuntimeEngine {
     #[must_use]
     pub fn with_blind_backend_factory(mut self, factory: BlindE2eeBackendFactory) -> Self {
         self.blind_backend_factory = Some(factory);
+        self
+    }
+
+    /// Attaches a cloud RPC transport for E2EE onboarding, invitation, machine offer, and vault operations.
+    #[must_use]
+    pub fn with_cloud_rpc(mut self, cloud_rpc: Arc<dyn E2eeCloudRpcPort>) -> Self {
+        self.cloud_rpc = Some(cloud_rpc);
         self
     }
 
@@ -240,6 +265,15 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         *self.legacy_ts_data_dir.write() = Some(base_data_dir.to_path_buf());
     }
 
+    fn set_pin_store_dir(&self, scoped_data_dir: &Path) -> PortResult<()> {
+        pins::load_and_bind_pins(
+            scoped_data_dir,
+            self.control_backend.profile().server_id.as_str(),
+            &self.pin_store_path,
+            &self.pins,
+        )
+    }
+
     fn mark_legacy_ts_e2ee_workspace(&self, workspace_id: WorkspaceId) -> PortResult<()> {
         self.legacy_ts_workspaces.write().insert(workspace_id);
         Ok(())
@@ -254,18 +288,13 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         workspace_id: &WorkspaceId,
         next_mode: &WorkspaceSecurityMode,
     ) -> PortResult<()> {
-        let mut guard = self.pins.write();
-        if let Some(current) = guard.get(workspace_id) {
-            current
-                .validate_transition(next_mode)
-                .map_err(|reason| PortError::new(PortErrorKind::Forbidden, reason))?;
-            if matches!(current, WorkspaceSecurityMode::Unknown) {
-                guard.insert(workspace_id.clone(), next_mode.clone());
-            }
-            return Ok(());
-        }
-        guard.insert(workspace_id.clone(), next_mode.clone());
-        Ok(())
+        pins::verify_and_pin_mode_persisted(
+            &self.pin_store_path,
+            self.control_backend.profile().server_id.as_str(),
+            &self.pins,
+            workspace_id,
+            next_mode,
+        )
     }
 
     async fn seal_outbound_bytes(
@@ -296,8 +325,16 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         *self.event_sink_v2.write() = Some(sink);
     }
 
+    fn attach_runtime_event_sink(&self, sink: Arc<dyn Fn(E2eeStateEvent) + Send + Sync>) {
+        *self.runtime_event_sink.write() = Some(sink);
+    }
+
     async fn state_v2(&self, workspace_id: &WorkspaceId) -> PortResult<Option<E2eeStateV2>> {
         Ok(Some(projection::sample_state_v2(self, workspace_id).await?))
+    }
+
+    async fn execute_s5_rpc(&self, method: &str, params: Value) -> PortResult<Value> {
+        Box::pin(self.handle_s5_rpc(method, params)).await
     }
 
     async fn execute_e2ee_command(

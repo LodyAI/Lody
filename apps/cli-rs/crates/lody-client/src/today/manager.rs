@@ -964,6 +964,16 @@ impl TodayManager {
             if let Ok(mut meta) = page.meta.lock() {
                 meta.revision = meta.revision.saturating_add(1);
             }
+            if !page.outline.get_snapshot().is_empty {
+                let needs_reg = page
+                    .meta
+                    .lock()
+                    .map(|g| !g.registered_in_meta)
+                    .unwrap_or(false);
+                if needs_reg {
+                    register_page_and_emit(&page, &self.meta_port, &self.listeners);
+                }
+            }
             if let Some(ref other) = other_page
                 && let Ok(mut meta) = other.meta.lock()
             {
@@ -1505,6 +1515,43 @@ impl TodayManager {
             handle.import_raw(&frame).await.map_err(map_client_err)?;
         }
         self.set_sync_state(workspace_id, user_id, date, TodaySyncState::Live)
+    }
+
+    /// Synced variant of [`Self::append_session`] that hydrates an existing persisted page from
+    /// `RepoClient`, appends the session mention node, and flushes updates back before closing.
+    pub async fn append_session_synced(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        user_id: &str,
+        date: &str,
+        session_id: &str,
+        cached_snapshot_base64: Option<&str>,
+    ) -> PortResult<TodayAppendSessionResult> {
+        validate_non_empty(workspace_id, "workspace_id")?;
+        validate_non_empty(user_id, "user_id")?;
+        validate_non_empty(session_id, "session_id")?;
+        let parsed_date = parse_today_date(date).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid_today_date: '{date}'"),
+            )
+        })?;
+        let key = PageKey::new(workspace_id, user_id, parsed_date.as_str());
+        let was_already_open = self.get_open_page(&key)?.is_some();
+        if !was_already_open {
+            if let Some(b64) = cached_snapshot_base64
+                && !b64.is_empty()
+            {
+                drop(self.open_page(workspace_id, user_id, date, Some(b64))?);
+            }
+            drop(self.open_page_synced(workspace_id, user_id, date).await?);
+        }
+        let result = self.append_session(workspace_id, user_id, date, session_id, None)?;
+        drop(self.sync_page(workspace_id, user_id, date).await?);
+        if !was_already_open {
+            self.close_page(workspace_id, user_id, date)?;
+        }
+        Ok(result)
     }
 }
 

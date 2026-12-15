@@ -12,6 +12,7 @@ use lody_core::{
     RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2,
     encrypt_rpc_secret_v2_with_max_chars,
 };
+use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
 use lody_ports::{
     MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
@@ -20,6 +21,7 @@ use loro_e2ee::{LedgerCheckpointPayload, RuntimeStatusSnapshot, WipeReason};
 use loro_repo_client::loro_repo_types::{EncryptionPolicy, FlockOp, FlockScanQuery};
 use loro_repo_client::{NamespaceConfig, ReadMode};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -174,9 +176,28 @@ async fn load_device_notes(
 struct ProjectedSnapshot {
     v1_state: E2eeState,
     v2_state: E2eeStateV2,
+    state_event: E2eeStateEvent,
     json_state: Value,
     should_emit_v1_unlocked: bool,
     active_epoch: Option<u32>,
+}
+
+pub(super) fn format_safety_number_from_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut parts = Vec::with_capacity(6);
+    for i in 0..6 {
+        let val = ((u32::from(digest[i * 2]) << 8) | u32::from(digest[i * 2 + 1])) % 100_000;
+        parts.push(format!("{val:05}"));
+    }
+    parts.join(" ")
+}
+
+pub(super) fn safety_number_from_hex(hex_str: &str) -> Option<String> {
+    let bytes = hex::decode(hex_str).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(format_safety_number_from_bytes(&bytes))
 }
 
 async fn sample_runtime_and_project(
@@ -254,9 +275,20 @@ async fn sample_runtime_and_project(
             "activeMembers": [],
             "activeDevices": [],
         });
+        let state_event = E2eeStateEvent {
+            workspace_id: workspace_id.0.clone(),
+            state: E2eeWorkspaceStateKind::Plaintext,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: None,
+            requires_recovery: None,
+        };
         return Ok(ProjectedSnapshot {
             v1_state,
             v2_state,
+            state_event,
             json_state,
             should_emit_v1_unlocked: false,
             active_epoch: None,
@@ -298,9 +330,20 @@ async fn sample_runtime_and_project(
             "activeMembers": [],
             "activeDevices": [],
         });
+        let state_event = E2eeStateEvent {
+            workspace_id: workspace_id.0.clone(),
+            state: E2eeWorkspaceStateKind::Locked,
+            genesis_hash: None,
+            epoch: None,
+            device_id: None,
+            safety_number: None,
+            reason: Some("setup_required".to_string()),
+            requires_recovery: None,
+        };
         return Ok(ProjectedSnapshot {
             v1_state,
             v2_state,
+            state_event,
             json_state,
             should_emit_v1_unlocked: false,
             active_epoch: None,
@@ -343,7 +386,13 @@ async fn sample_runtime_and_project(
             .map(|c| c.epoch)
             .collect();
         if !stored.ledger_checkpoint_cbor.is_empty() {
-            persisted_ckpt = LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor).ok();
+            persisted_ckpt = match LedgerCheckpointPayload::decode(&stored.ledger_checkpoint_cbor) {
+                Ok(ckpt) => Some(ckpt),
+                Err(err) => {
+                    drop(err);
+                    None
+                }
+            };
         }
     }
 
@@ -654,13 +703,93 @@ async fn sample_runtime_and_project(
         json_state["reason"] = json!(legacy::REASON);
     }
 
+    let safety_number = device_id.as_deref().and_then(safety_number_from_hex);
+    let state_event = build_e2ee_state_event(
+        workspace_id,
+        phase,
+        genesis_hash,
+        snap.active_epoch,
+        device_id,
+        safety_number,
+        effective_revoked
+            .or(snap.pending_wipe)
+            .map(WipeReason::as_str),
+        upgrade_detail.as_deref(),
+        &mode,
+    );
+
     Ok(ProjectedSnapshot {
         v1_state,
         v2_state,
+        state_event,
         json_state,
         should_emit_v1_unlocked,
         active_epoch: snap.active_epoch,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_e2ee_state_event(
+    workspace_id: &WorkspaceId,
+    phase: &str,
+    genesis_hash: Option<String>,
+    epoch: Option<u32>,
+    device_id: Option<String>,
+    safety_number: Option<String>,
+    wiped_reason: Option<&str>,
+    upgrade_detail: Option<&str>,
+    mode: &WorkspaceSecurityMode,
+) -> E2eeStateEvent {
+    let (state, reason, requires_recovery) = match phase {
+        "plaintext" => (E2eeWorkspaceStateKind::Plaintext, None, None),
+        "unlocked" => (E2eeWorkspaceStateKind::Unlocked, None, None),
+        "awaiting_approval" => (
+            E2eeWorkspaceStateKind::AwaitingApproval,
+            Some("pairing_required".to_string()),
+            None,
+        ),
+        "awaiting_keys" => (E2eeWorkspaceStateKind::AwaitingKeys, None, None),
+        "sealing_held" => (
+            E2eeWorkspaceStateKind::AwaitingKeys,
+            Some("sealing_held".to_string()),
+            None,
+        ),
+        "revoked" | "pending_wipe" => (
+            E2eeWorkspaceStateKind::Revoked,
+            wiped_reason.map(ToOwned::to_owned),
+            Some(true),
+        ),
+        "upgrade_required" => (
+            E2eeWorkspaceStateKind::UpgradeRequired,
+            upgrade_detail.map(ToOwned::to_owned),
+            None,
+        ),
+        legacy::PHASE => (
+            E2eeWorkspaceStateKind::Error,
+            Some(legacy::REASON.to_string()),
+            Some(true),
+        ),
+        "uninitialized" => (
+            E2eeWorkspaceStateKind::Locked,
+            Some(if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+                "pairing_required".to_string()
+            } else {
+                "setup_required".to_string()
+            }),
+            None,
+        ),
+        _ => (E2eeWorkspaceStateKind::Locked, None, None),
+    };
+    E2eeStateEvent {
+        workspace_id: workspace_id.0.clone(),
+        state,
+        genesis_hash,
+        epoch: epoch.map(i64::from),
+        device_id,
+        safety_number,
+        reason,
+        requires_recovery,
+    }
 }
 
 pub(super) async fn sample_state_v2(
@@ -670,6 +799,15 @@ pub(super) async fn sample_state_v2(
     Ok(sample_runtime_and_project(engine, workspace_id)
         .await?
         .v2_state)
+}
+
+pub(super) async fn sample_state_event(
+    engine: &LoroE2eeRuntimeEngine,
+    workspace_id: &WorkspaceId,
+) -> PortResult<E2eeStateEvent> {
+    Ok(sample_runtime_and_project(engine, workspace_id)
+        .await?
+        .state_event)
 }
 
 impl LoroE2eeRuntimeEngine {
@@ -682,6 +820,12 @@ impl LoroE2eeRuntimeEngine {
     pub(super) fn emit_state_v2(&self, state: E2eeStateV2) {
         if let Some(sink) = self.event_sink_v2.read().clone() {
             sink(state);
+        }
+    }
+
+    pub(super) fn emit_runtime_state_event(&self, event: E2eeStateEvent) {
+        if let Some(sink) = self.runtime_event_sink.read().clone() {
+            sink(event);
         }
     }
 
@@ -709,6 +853,7 @@ impl LoroE2eeRuntimeEngine {
         if should_emit_v2 {
             self.emit_state_v2(projected.v2_state);
         }
+        self.emit_runtime_state_event(projected.state_event);
         Ok(projected.json_state)
     }
 

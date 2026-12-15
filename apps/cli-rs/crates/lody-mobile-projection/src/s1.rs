@@ -31,14 +31,14 @@ pub const S1_SUPPORTED_METHODS: [&str; 17] = [
     "mcpCatalog",
 ];
 
-/// Returns all runtime JSON-RPC methods supported through Wave S3+S4-A.
+/// Returns all runtime JSON-RPC methods supported through Wave `S5-A`.
 pub fn supported_methods() -> Vec<String> {
-    crate::s3_s4::s3_s4_supported_methods()
+    crate::s5::s5_supported_methods()
 }
 
-/// Returns `true` if `method` is supported through Wave S3+S4-A.
+/// Returns `true` if `method` is supported through Wave `S5-A`.
 pub fn is_supported_method(method: &str) -> bool {
-    crate::s3_s4::is_s3_s4_supported_method(method)
+    crate::s5::is_s5_supported_method(method)
 }
 
 // ---------------------------------------------------------------------------
