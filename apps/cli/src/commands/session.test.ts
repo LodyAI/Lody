@@ -2599,6 +2599,73 @@ describe('Cloud Machine automatic wake RPC and liveness admission', () => {
       }),
     ]);
     expect(wakeSpy).toHaveBeenCalledTimes(1);
+
+    wakeSpy.mockClear();
+    const isolatedMemo: CloudMachineWakeMemo = new Map();
+    wakeSpy.mockImplementation(async (input) => {
+      if (input.localProjectId === 'proj-denied') {
+        throw new Error('not_authorized: project not shared');
+      }
+      return {
+        kind: 'cloud_machine',
+        wakeable: true,
+        wakeScheduled: true,
+        lifecycleState: 'ready',
+        powerState: 'waking',
+      };
+    });
+    const [deniedOutcome, allowedOutcome] = await Promise.allSettled([
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-denied',
+          memo: isolatedMemo,
+        },
+      }),
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-allowed',
+          memo: isolatedMemo,
+        },
+      }),
+    ]);
+    expect(deniedOutcome.status).toBe('rejected');
+    expect((deniedOutcome as PromiseRejectedResult).reason).toMatchObject({
+      message: expect.stringContaining('not_authorized'),
+    });
+    expect(allowedOutcome).toEqual({ status: 'fulfilled', value: 'unknown' });
+    expect(wakeSpy).toHaveBeenCalledTimes(2);
+
+    wakeSpy.mockResolvedValueOnce({
+      kind: 'cloud_machine',
+      wakeable: true,
+      wakeScheduled: true,
+      lifecycleState: 'ready',
+      powerState: 'waking',
+    });
+    await expect(
+      ensureTargetMachineNotOffline({
+        auth,
+        workspaceId,
+        machineId,
+        manager: makeManager([], { hostType: 'cloud' }),
+        wakeCloudMachine: {
+          requesterUserId: 'req-1',
+          localProjectId: 'proj-denied',
+          memo: isolatedMemo,
+        },
+      })
+    ).resolves.toBe('unknown');
+    expect(wakeSpy).toHaveBeenCalledTimes(3);
   });
 
   it('skips duplicate availability wake during validateSessionCreateOptions when cloudMachineWakeSatisfied is set', async () => {

@@ -1628,6 +1628,132 @@ describe('daemon-hosted Session tools in the cloud composition', () => {
       }),
     ]);
     expect(wakeMutations).toHaveLength(1);
+
+    const deniedProjectId = '11111111-1111-4111-8111-111111111111' as LocalProjectId;
+    const allowedProjectId = '22222222-2222-4222-8222-222222222222' as LocalProjectId;
+    const cloudFlockHandle = await manager.repo.openFlockDoc(
+      getMachineFlockDocId(workspaceId, cloudMachineId)
+    );
+    writeMachineFlockRowToFlock(cloudFlockHandle.flock, {
+      key: machineFlockKeys.localProject(deniedProjectId),
+      value: {
+        id: deniedProjectId,
+        name: 'Denied Cloud Project',
+        rootPath: tempDir,
+        createdAtMs: 1,
+      },
+    });
+    writeMachineFlockRowToFlock(cloudFlockHandle.flock, {
+      key: machineFlockKeys.localProject(allowedProjectId),
+      value: {
+        id: allowedProjectId,
+        name: 'Allowed Cloud Project',
+        rootPath: tempDir,
+        createdAtMs: 2,
+      },
+    });
+    await manager.repo.flush();
+
+    vi.spyOn(ConvexHttpClient.prototype, 'mutation').mockImplementation(async (ref, args) => {
+      const name = getFunctionName(ref);
+      wakeMutations.push({ name, args: args as Record<string, unknown> });
+      if (name === 'cloudMachines:ensureAwakeForCli') {
+        if ((args as { localProjectId?: string }).localProjectId === deniedProjectId) {
+          throw new Error('not_authorized: project not shared');
+        }
+        return {
+          kind: 'cloud_machine',
+          wakeable: true,
+          wakeScheduled: true,
+          lifecycleState: 'ready',
+          powerState: 'asleep',
+        };
+      }
+      throw new Error(`Unexpected mutation: ${name}`);
+    });
+
+    wakeMutations.length = 0;
+    const singleCreateDeniedRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-single-create-denied-project',
+      machineId: cloudMachineId,
+      agentConfigId: cloudAgentId,
+      mcpServerIds: [],
+      workContext: { kind: 'local', projectId: deniedProjectId },
+      prompt: 'Denied project wake',
+    });
+    expect(singleCreateDeniedRes.isError).toBe(true);
+    expect(JSON.parse(singleCreateDeniedRes.content[0]?.text ?? '{}')).toEqual({
+      ok: false,
+      error: expect.objectContaining({
+        code: 'COMMAND_REJECTED',
+        retryable: false,
+        message: expect.stringContaining('not_authorized'),
+      }),
+    });
+
+    const singleCreateOfflineRes = await callTool('lody_session_create', {
+      operationId: 'op-personal-single-create-offline',
+      machineId: personalMachineId,
+      agentConfigId: personalAgentId,
+      mcpServerIds: [],
+      prompt: 'Offline personal machine',
+    });
+    expect(singleCreateOfflineRes.isError).toBe(true);
+    expect(JSON.parse(singleCreateOfflineRes.content[0]?.text ?? '{}')).toEqual({
+      ok: false,
+      error: expect.objectContaining({
+        code: 'MACHINE_OFFLINE',
+        retryable: true,
+      }),
+    });
+
+    wakeMutations.length = 0;
+    capturedCreateOpts.length = 0;
+    const batchIsolatedMemoRes = await callTool('lody_session_create', {
+      operationId: 'op-cloud-batch-create-isolated-memo',
+      items: [
+        {
+          label: 'denied-proj',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          workContext: { kind: 'local', projectId: deniedProjectId },
+          prompt: 'Denied project item',
+        },
+        {
+          label: 'allowed-proj-1',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          workContext: { kind: 'local', projectId: allowedProjectId },
+          prompt: 'Allowed item 1',
+        },
+        {
+          label: 'allowed-proj-2',
+          machineId: cloudMachineId,
+          agentConfigId: cloudAgentId,
+          mcpServerIds: [],
+          workContext: { kind: 'local', projectId: allowedProjectId },
+          prompt: 'Allowed item 2',
+        },
+      ],
+    });
+    expect(batchIsolatedMemoRes.isError, JSON.stringify(batchIsolatedMemoRes)).not.toBe(true);
+    expect(JSON.parse(batchIsolatedMemoRes.content[0]?.text ?? '{}').items).toEqual([
+      expect.objectContaining({
+        label: 'denied-proj',
+        status: 'failed',
+        error: expect.objectContaining({
+          code: 'INVALID_ITEM',
+          retryable: false,
+          message: expect.stringContaining('not_authorized'),
+        }),
+      }),
+      expect.objectContaining({ label: 'allowed-proj-1', status: 'active', inputDurable: true }),
+      expect.objectContaining({ label: 'allowed-proj-2', status: 'active', inputDurable: true }),
+    ]);
+    expect(wakeMutations).toHaveLength(2);
+    expect(capturedCreateOpts).toHaveLength(2);
   });
 
   it('keeps standalone discovery sync failures explicit and offline reads available', async () => {

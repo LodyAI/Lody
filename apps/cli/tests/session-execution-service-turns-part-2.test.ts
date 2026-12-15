@@ -4442,9 +4442,9 @@ describe('Operation Inbox execution boundary', () => {
         workspaceId: 'workspace-1',
         machineId: cloudMachineId,
         requesterUserId: 'user-1',
-        localProjectId: 'proj-req-1',
         callerObservedOffline: true,
       });
+      expect(wakeCalls[0]).not.toHaveProperty('localProjectId');
 
       shouldRejectWake = true;
       await f.doc.sessionData.commands.applyHistoryAction({

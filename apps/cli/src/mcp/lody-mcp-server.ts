@@ -4456,15 +4456,41 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
       targetMachineIds: [targetMachineId],
       reason: `mcp.session_create:${ctx.sessionId}:operation`,
     });
-    await assertMachineNotOfflineForSingleCommand({
-      auth,
-      workspaceId: workspace.id as WorkspaceId,
-      manager,
-      machineId: targetMachineId,
-      ctx,
-      requesterUserId: invoking.identity.userId,
-      ...(resolvedLocalProjectId ? { localProjectId: resolvedLocalProjectId } : {}),
-    });
+    const assertSingleCreateMachineAvailable = async (
+      targetMachine: MachineId,
+      localProjectId?: string
+    ): Promise<void> => {
+      try {
+        await assertMachineNotOfflineForSingleCommand({
+          auth,
+          workspaceId: workspace.id as WorkspaceId,
+          manager,
+          machineId: targetMachine,
+          ctx,
+          requesterUserId: invoking.identity.userId,
+          ...(localProjectId ? { localProjectId } : {}),
+        });
+      } catch (error) {
+        if (
+          error instanceof MachineOfflineError ||
+          error instanceof LocalDaemonAvailabilityError ||
+          error instanceof WorkspaceSyncUnavailableError ||
+          error instanceof MachineFlockReadUnavailableError
+        ) {
+          throw error;
+        }
+        const machineAccessError = toMachineAccessMcpError(error);
+        if (machineAccessError) {
+          throw new LodyOperationStoreError(
+            machineAccessError.code,
+            machineAccessError.message,
+            machineAccessError.retryable
+          );
+        }
+        throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
+      }
+    };
+    await assertSingleCreateMachineAvailable(targetMachineId, resolvedLocalProjectId);
     const createOptions = buildMcpCreateOptions(resolved.input, ctx);
     bindMcpCreateContext(createOptions, invoking.identity, currentSession);
     bindAgentRoleCreateOptions(createOptions, resolved.role);
@@ -4516,15 +4542,7 @@ const startSessionCreateOperation = async (args: SessionCreateCommandInput): Pro
     }
     if (targetMachineId !== initialTargetMachineId) {
       createOptions.cloudMachineWakeSatisfied = false;
-      await assertMachineNotOfflineForSingleCommand({
-        auth,
-        workspaceId: workspace.id as WorkspaceId,
-        manager,
-        machineId: targetMachineId,
-        ctx,
-        requesterUserId: invoking.identity.userId,
-        ...(resolvedLocalProjectId ? { localProjectId: resolvedLocalProjectId } : {}),
-      });
+      await assertSingleCreateMachineAvailable(targetMachineId, resolvedLocalProjectId);
       createOptions.cloudMachineWakeSatisfied = true;
     }
     const preallocatedSessionId = randomUUID() as SessionId;

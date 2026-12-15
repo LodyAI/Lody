@@ -2978,10 +2978,7 @@ async function ensureLocalRuntimeAvailable(
   }
 }
 
-export type CloudMachineWakeMemo = Map<
-  MachineId,
-  Promise<EnsureCloudMachineAwakeForCliResult | null>
->;
+export type CloudMachineWakeMemo = Map<string, Promise<EnsureCloudMachineAwakeForCliResult | null>>;
 
 export type CloudMachineWakeOptions = {
   requesterUserId?: string;
@@ -3068,10 +3065,17 @@ export async function ensureTargetMachineNotOffline(args: {
   const callEnsureAwake = (callerObservedOffline: boolean) => {
     const memo = wakeOptions.memo;
     if (!memo) return runEnsureAwake(callerObservedOffline);
-    let pending = memo.get(args.machineId);
+    const memoKey = `${args.machineId}\0${wakeOptions.requesterUserId ?? ''}\0${wakeOptions.localProjectId ?? ''}\0${callerObservedOffline ? '1' : '0'}`;
+    let pending = memo.get(memoKey);
     if (!pending) {
-      pending = runEnsureAwake(callerObservedOffline);
-      memo.set(args.machineId, pending);
+      const request = runEnsureAwake(callerObservedOffline).catch((error: unknown) => {
+        if (memo.get(memoKey) === request) {
+          memo.delete(memoKey);
+        }
+        throw error;
+      });
+      pending = request;
+      memo.set(memoKey, request);
     }
     return pending;
   };

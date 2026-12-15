@@ -6892,9 +6892,6 @@ export class SessionExecutionService {
         workspaceId: this.deps.workspaceId,
         machineId: requesterSessionMeta.machineId,
         ...(invocation?.requesterUserId ? { requesterUserId: invocation.requesterUserId } : {}),
-        ...(requesterSessionMeta.project?.kind === 'local'
-          ? { localProjectId: requesterSessionMeta.project.localProjectId }
-          : {}),
         callerObservedOffline,
       });
     } catch (error) {
