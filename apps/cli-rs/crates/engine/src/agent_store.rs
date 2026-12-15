@@ -806,7 +806,11 @@ impl LoroEngineHub {
                     v["status"] = op["status"].clone();
                     v["updatedAt"] = json!(now);
                     if v["status"] == "failed" {
-                        v["failureCode"] = json!("verification-failed");
+                        v["failureCode"] = if op["failureCode"] == "runtime-unavailable" {
+                            json!("runtime-unavailable")
+                        } else {
+                            json!("verification-failed")
+                        };
                     }
                     next.put("providerSetup", id, v);
                 }

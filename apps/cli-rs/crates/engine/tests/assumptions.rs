@@ -1993,6 +1993,22 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
         json!([{"id":"a","attempt":1}])
     );
     assert_eq!(
+        run(
+            json!({"action":"_settle","id":"a","attempt":1,"status":"failed","failureCode":"runtime-unavailable"})
+        )["ok"],
+        true
+    );
+    let setup_row = || {
+        hub.flock_get_optional(
+            &ws,
+            &loro_repo_engine::RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0)),
+            &["providerSetup", "a"],
+        )
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(setup_row()["failureCode"], "runtime-unavailable");
+    assert_eq!(
         run(op(json!({"action":"setup-retry","id":"a"}), 2))["ok"],
         true
     );
@@ -2003,6 +2019,7 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
     let list = || run(json!({"action":"list"}));
     let l = list();
     assert_eq!(l["configs"], json!([]));
+    assert!(setup_row().get("failureCode").is_none());
     let env = &l["preparing"][0]["config"]["env"];
     assert_eq!(env["DEEPSEEK_BASE_URL"]["value"], "https://example.org/v1");
     for k in ["PRIVATE_BASE_URL", "API_KEY"] {

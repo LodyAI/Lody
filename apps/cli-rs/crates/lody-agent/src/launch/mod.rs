@@ -601,7 +601,20 @@ mod tests {
                         .as_deref(),
                     expected.parent()
                 );
-                if spec.agent_type == "deepseek" {
+                if matches!(spec.agent_type.as_str(), "deepseek" | "minimax") {
+                    let spawn = lody_ports::AcpSpawnSpec {
+                        adapter_id: resolved.agent_identity_key.clone(),
+                        command: resolved.command.clone(),
+                        args: resolved.args.clone(),
+                        cwd: home.clone(),
+                        env: resolved.env.clone(),
+                        mcp_mounts: vec![],
+                        resume_session_id: None,
+                    };
+                    assert_eq!(
+                        crate::StdioAcpLauncher::default().effective_handshake_timeout(&spawn),
+                        ACP_COLD_NPX_INIT_TIMEOUT
+                    );
                     assert_eq!(
                         Path::new(&resolved.args[0]),
                         crate::node_runtime::npx_script(&expected)

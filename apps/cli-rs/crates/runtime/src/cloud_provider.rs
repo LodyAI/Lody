@@ -265,6 +265,18 @@ impl DaemonRuntime {
                         }
                     }
                     Err(err) => {
+                        if matches!(
+                            err.acp_failure(),
+                            Some(
+                                lody_ports::AcpFailure::ProcessSpawn { .. }
+                                    | lody_ports::AcpFailure::RuntimeMissing(_)
+                            )
+                        ) && matches!(
+                            result["agentType"].as_str(),
+                            Some("bub" | "dimcode" | "minimax")
+                        ) {
+                            result["failureCode"] = json!("runtime-unavailable");
+                        }
                         let kind = err.code.as_str();
                         lody_telemetry::tracing::warn!(
                             op = "cloud_provider.probe",

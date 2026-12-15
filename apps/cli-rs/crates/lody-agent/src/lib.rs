@@ -435,8 +435,12 @@ impl StdioAcpLauncher {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("");
-        let looks_npx =
-            matches!(cmd_name, "npx" | "npx.cmd" | "npx.exe") || spec.env.contains_key("DSH_HOME");
+        let looks_npx = matches!(cmd_name, "npx" | "npx.cmd" | "npx.exe")
+            || spec.env.contains_key("DSH_HOME")
+            || (matches!(cmd_name, "node" | "node.exe")
+                && spec.args.first().is_some_and(|script| {
+                    std::path::Path::new(script) == node_runtime::npx_script(&spec.command)
+                }));
         if looks_npx {
             self.cold_npx_handshake_timeout
         } else {

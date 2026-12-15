@@ -135,11 +135,12 @@ impl CloudCoordinator {
         link: &WorkspaceCloudLink,
         job: &Value,
         status: &str,
+        failure_code: Option<&str>,
     ) {
         if self
             .setup_control(
                 link,
-                json!({"action":"_settle","id":job["id"],"attempt":job["attempt"],"status":status}),
+                json!({"action":"_settle","id":job["id"],"attempt":job["attempt"],"status":status,"failureCode":failure_code}),
             )
             .await
             .is_some_and(|v| v["ok"] == true)
@@ -193,7 +194,8 @@ impl CloudCoordinator {
                         _=active.cancel.cancelled()=>return,
                         v=tokio::time::timeout(Duration::from_secs(180),task)=>v.ok().and_then(Result::ok).and_then(Result::ok)
                     };
-                    let status = match outcome {
+                    let failure_code = outcome.as_ref().and_then(|v| v["failureCode"].as_str());
+                    let status = match outcome.as_ref() {
                         Some(v) if v["authRequired"] == true => "awaiting-auth",
                         Some(v)
                             if v["success"] == true
@@ -211,7 +213,9 @@ impl CloudCoordinator {
                         }
                         _ => "failed",
                     };
-                    owner.settle_setup(&active, &job, status).await;
+                    owner
+                        .settle_setup(&active, &job, status, failure_code)
+                        .await;
                 }
             }
         };
