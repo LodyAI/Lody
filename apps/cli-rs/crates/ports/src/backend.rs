@@ -133,6 +133,30 @@ pub enum MachineAccessDecision {
     Denied { reason: String },
 }
 
+/// Request payload for ensuring a target Lody Cloud Machine is awake before
+/// remote dispatch or delegated turn completion delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudMachineWakeRequest {
+    pub workspace_id: WorkspaceId,
+    pub machine_id: MachineId,
+    pub requester_user_id: Option<UserId>,
+    pub local_project_id: Option<LocalProjectId>,
+    pub caller_observed_offline: bool,
+}
+
+/// Outcome of a control-plane Cloud Machine wake request (`cloudMachines:ensureAwakeForCli`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CloudMachineWakeDecision {
+    NotCloudMachine,
+    CloudMachine {
+        wakeable: bool,
+        wake_scheduled: bool,
+        lifecycle_state: String,
+        power_state: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamsSyncToken {
     pub token: String,
@@ -247,6 +271,15 @@ pub trait ControlPlanePort: Send + Sync {
     /// backend, or `Ok(None)` when logged out / unauthenticated.
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
         Ok(None)
+    }
+    /// Ensures a target Lody Cloud Machine is awake before remote dispatch or
+    /// delegated completion delivery. Defaults to [`CloudMachineWakeDecision::NotCloudMachine`]
+    /// for backends that do not manage Cloud Machines.
+    fn ensure_cloud_machine_awake(
+        &self,
+        _request: &CloudMachineWakeRequest,
+    ) -> PortResult<CloudMachineWakeDecision> {
+        Ok(CloudMachineWakeDecision::NotCloudMachine)
     }
 }
 

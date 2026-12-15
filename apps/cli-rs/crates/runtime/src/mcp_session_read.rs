@@ -1767,14 +1767,29 @@ impl DaemonRuntime {
                     }
                 })
             } else if machine_state == "offline" {
-                json!({
-                    "chat": "temporarily_blocked",
-                    "reason": {
-                        "code": "MACHINE_OFFLINE",
-                        "message": "Session Machine is offline.",
-                        "retryable": true,
-                    }
-                })
+                let is_auto_wake_cloud = self.is_connected_composition()
+                    && !meta.machine_id.is_empty()
+                    && self.data_plane.as_deref().is_some_and(|dp| {
+                        crate::mcp_cloud_wake::read_machine_host_type_in_meta(
+                            dp,
+                            &workspace_id,
+                            &meta.machine_id,
+                        )
+                        .as_deref()
+                            == Some("cloud")
+                    });
+                if is_auto_wake_cloud {
+                    json!({ "chat": "allowed" })
+                } else {
+                    json!({
+                        "chat": "temporarily_blocked",
+                        "reason": {
+                            "code": "MACHINE_OFFLINE",
+                            "message": "Session Machine is offline.",
+                            "retryable": true,
+                        }
+                    })
+                }
             } else {
                 json!({ "chat": "allowed" })
             };

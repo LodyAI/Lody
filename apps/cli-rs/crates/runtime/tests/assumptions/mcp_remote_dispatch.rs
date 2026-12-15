@@ -1,19 +1,19 @@
 use super::*;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService as _, McpChatRequest, McpCreateRequest,
-    McpOperationGetRequest, McpOrchestrationOutcome,
+    McpOperationGetRequest, McpOrchestrationOutcome, McpSessionReadOutcome,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AcceptOperationOutcome, AcceptOperationRequest, AcpInboundEvent, AuthMethodDescriptor,
-    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LocalMachineRegistration, LocalProjectId,
-    LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId, OperationItemError,
-    OperationItemStatus, OperationState, PortError, PortErrorKind, PortResult, ProfileId,
-    ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, RoomObserverGeneration,
-    SequentialIdGenerator, StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, UserId,
-    VirtualClock, WellKnownDiscoveryDocument, WorkspaceId, build_operation_completion_value,
-    format_iso_millis,
+    BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, CloudMachineWakeDecision,
+    CloudMachineWakeRequest, ControlPlanePort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
+    LocalMachineRegistration, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
+    MachineAccessDecision, MachineId, OperationItemError, OperationItemStatus, OperationState,
+    PortError, PortErrorKind, PortResult, ProfileId, ProjectStorePort, RemoteMachinePresence,
+    RemoteSyncHandle, RoomObserverGeneration, SequentialIdGenerator, StorageLeaseMode,
+    StoredOperationRecord, StreamsSyncToken, UserId, VirtualClock, WellKnownDiscoveryDocument,
+    WorkspaceId, build_operation_completion_value, format_iso_millis,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -3780,4 +3780,913 @@ async fn remote_roost_create_and_chat_dispatch_sync_watch_and_reconcile() {
             && e["role"] == json!("user")
             && e["items"][0]["text"] == json!("queued roost prompt")
     }));
+}
+
+struct CloudWakeTestControlPlane {
+    auth_user: Option<String>,
+    wake_responses: Mutex<BTreeMap<String, PortResult<CloudMachineWakeDecision>>>,
+    default_wake_response: Mutex<PortResult<CloudMachineWakeDecision>>,
+    recorded_wakes: Mutex<Vec<CloudMachineWakeRequest>>,
+    wake_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl CloudWakeTestControlPlane {
+    fn new(auth_user: Option<&str>) -> Arc<Self> {
+        let (wake_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            auth_user: auth_user.map(ToOwned::to_owned),
+            wake_responses: Mutex::new(BTreeMap::new()),
+            default_wake_response: Mutex::new(Ok(CloudMachineWakeDecision::NotCloudMachine)),
+            recorded_wakes: Mutex::new(Vec::new()),
+            wake_tx,
+        })
+    }
+
+    fn set_wake_result(&self, machine_id: &str, res: PortResult<CloudMachineWakeDecision>) {
+        self.wake_responses
+            .lock()
+            .expect("wake_responses")
+            .insert(machine_id.to_string(), res);
+    }
+
+    fn take_wakes(&self) -> Vec<CloudMachineWakeRequest> {
+        std::mem::take(&mut *self.recorded_wakes.lock().expect("recorded_wakes"))
+    }
+
+    async fn wait_for_wake_count(&self, min: usize) {
+        let mut rx = self.wake_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if self.recorded_wakes.lock().expect("recorded_wakes").len() >= min {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("completion wake called for remote cloud requester");
+    }
+}
+
+impl ControlPlanePort for CloudWakeTestControlPlane {
+    fn verify_machine_access(
+        &self,
+        check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        self.verify_delegated_machine_access(check)
+    }
+
+    fn verify_delegated_machine_access(
+        &self,
+        _check: &MachineAccessCheck,
+    ) -> PortResult<MachineAccessDecision> {
+        Ok(MachineAccessDecision::Allowed)
+    }
+
+    fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+        Ok(())
+    }
+
+    fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+        Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+    }
+
+    fn verify_session_history_read(
+        &self,
+        _: &WorkspaceId,
+        _: &MachineId,
+        _: &SessionId,
+        _: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+
+    fn has_authenticated_session(&self) -> Option<bool> {
+        Some(self.auth_user.is_some())
+    }
+
+    fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+        Ok(self.auth_user.clone().map(UserId))
+    }
+
+    fn ensure_cloud_machine_awake(
+        &self,
+        request: &CloudMachineWakeRequest,
+    ) -> PortResult<CloudMachineWakeDecision> {
+        self.recorded_wakes
+            .lock()
+            .expect("recorded_wakes")
+            .push(request.clone());
+        let res = self
+            .wake_responses
+            .lock()
+            .expect("wake_responses")
+            .get(&request.machine_id.0)
+            .cloned()
+            .unwrap_or_else(|| {
+                self.default_wake_response
+                    .lock()
+                    .expect("default_wake_response")
+                    .clone()
+            });
+        self.wake_tx.send_modify(|n| *n = n.wrapping_add(1));
+        res
+    }
+}
+
+struct CloudWakeTestBackend {
+    profile: BackendProfile,
+    cp: Arc<CloudWakeTestControlPlane>,
+}
+
+impl CloudWakeTestBackend {
+    fn new(cp: Arc<CloudWakeTestControlPlane>) -> Self {
+        Self {
+            profile: BackendProfile {
+                profile_id: ProfileId("prof-cloud-wake-test".to_string()),
+                server_origin: "https://example.invalid".to_string(),
+                discovery: WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-cloud-wake-test".to_string(),
+                    control_api_url: "https://example.invalid/api".to_string(),
+                    auth_issuer_url: "https://example.invalid/auth".to_string(),
+                    site_origin: None,
+                    auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: CapabilitySet::default(),
+                },
+                network: BackendNetworkPolicy::default(),
+            },
+            cp,
+        }
+    }
+}
+
+impl BackendPort for CloudWakeTestBackend {
+    fn profile(&self) -> &BackendProfile {
+        &self.profile
+    }
+
+    fn control_plane(&self) -> &dyn ControlPlanePort {
+        self.cp.as_ref()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_dispatch_wakes_offline_and_guards_online_cloud_machines() {
+    let cp = CloudWakeTestControlPlane::new(Some("user-1"));
+    let backend: Arc<dyn BackendPort> = Arc::new(CloudWakeTestBackend::new(Arc::clone(&cp)));
+    let (runtime, caller_hub, remote_hub, remote_handle, _inbox, _launches, _clock) =
+        setup_remote_env_with_backend(Some(backend), false).await;
+    let ws = WorkspaceId("ws-remote-1".to_string());
+    let principal = caller_principal("user-1");
+
+    let wakeable_decision = CloudMachineWakeDecision::CloudMachine {
+        wakeable: true,
+        wake_scheduled: true,
+        lifecycle_state: "waking".to_string(),
+        power_state: "starting".to_string(),
+    };
+
+    // (a) Offline wakeable Cloud Machine succeeds on remote create + chat instead of MACHINE_OFFLINE.
+    caller_hub
+        .flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(
+                &["m", "machine-machine-remote", "hostType"],
+                &json!("cloud"),
+            )],
+        )
+        .expect("mark machine-remote as cloud");
+    remote_handle.set_presence("machine-remote", RemoteMachinePresence::Offline);
+    cp.set_wake_result("machine-remote", Ok(wakeable_decision.clone()));
+
+    let cloud_create = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req(
+                        "op-cloud-create",
+                        Some("machine-remote"),
+                        Some("remote-proj-1"),
+                    ),
+                },
+            )
+            .await
+            .expect("offline wakeable cloud machine create"),
+    );
+    assert_eq!(cloud_create["state"], json!("active"));
+    let cloud_sid = cloud_create["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("cloud session id")
+        .to_string();
+    let wakes = cp.take_wakes();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].machine_id.0, "machine-remote");
+    assert_eq!(
+        wakes[0].requester_user_id,
+        Some(UserId("user-1".to_string()))
+    );
+    assert_eq!(
+        wakes[0].local_project_id,
+        Some(LocalProjectId("remote-proj-1".to_string()))
+    );
+    assert!(wakes[0].caller_observed_offline);
+
+    let cloud_chat = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-cloud-chat", &cloud_sid, "wake and continue"),
+                },
+            )
+            .await
+            .expect("offline wakeable cloud machine chat"),
+    );
+    assert_eq!(cloud_chat["state"], json!("active"));
+    let chat_wakes = cp.take_wakes();
+    assert_eq!(chat_wakes.len(), 1);
+    assert!(chat_wakes[0].caller_observed_offline);
+
+    // Offline machine with missing hostType also probes wake and succeeds when wakeable.
+    for hub in [&caller_hub, &remote_hub] {
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", "machine-machine-no-host"], &json!(true)),
+                (
+                    &["m", "machine-machine-no-host", "id"],
+                    &json!("machine-no-host"),
+                ),
+                (
+                    &["m", "machine-machine-no-host", "name"],
+                    &json!("No HostType"),
+                ),
+                (
+                    &["m", "machine-machine-no-host", "ownerUserId"],
+                    &json!("user-1"),
+                ),
+            ],
+        )
+        .expect("seed machine without hostType");
+    }
+    remote_hub
+        .flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:machine-no-host", ws.0),
+            },
+            &[(
+                &["agentConfig", "cfg-no-host"],
+                &json!({
+                    "id": "cfg-no-host",
+                    "name": "Agent",
+                    "machineId": "machine-no-host",
+                    "cliType": "custom",
+                    "agentType": "custom",
+                    "enabled": true,
+                }),
+            )],
+        )
+        .expect("seed cfg-no-host");
+    remote_handle.set_presence("machine-no-host", RemoteMachinePresence::Offline);
+    cp.set_wake_result("machine-no-host", Ok(wakeable_decision));
+    let no_host_create = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: McpCreateRequest {
+                        agent_config_id: Some("cfg-no-host".to_string()),
+                        ..make_create_req("op-no-host-create", Some("machine-no-host"), None)
+                    },
+                },
+            )
+            .await
+            .expect("offline missing hostType cloud machine create"),
+    );
+    assert_eq!(no_host_create["state"], json!("active"));
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    // (g) lody_session_status_many & lody_session_cancel on offline Cloud Machine do NOT wake.
+    let status_res = runtime
+        .query_async(
+            &principal,
+            AppQuery::McpGetSessionStatuses {
+                workspace_id: ws.clone(),
+                session_ids: vec![cloud_sid.clone()],
+            },
+        )
+        .await
+        .expect("status_many cloud offline");
+    let AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+        payload: status_json,
+    }) = status_res
+    else {
+        panic!("expected McpSessionRead Json");
+    };
+    assert_eq!(
+        status_json["items"][0]["value"]["machine"]["state"],
+        json!("offline")
+    );
+    assert_eq!(
+        status_json["items"][0]["value"]["actions"]["chat"],
+        json!("allowed")
+    );
+    assert!(cp.take_wakes().is_empty());
+
+    let cancel_res = runtime
+        .execute_async(
+            &principal,
+            AppCommand::McpCancelSession {
+                workspace_id: ws.clone(),
+                invoking_session_id: Some(SessionId("seed-sess-1".to_string())),
+                session_id: cloud_sid.clone(),
+                turn_id: None,
+                subagent_task_id: None,
+            },
+        )
+        .await
+        .expect("cancel remote cloud session");
+    assert!(matches!(
+        cancel_res,
+        AppResponse::McpSessionCancel(lody_app::McpSessionCancelOutcome::Json { .. })
+    ));
+    assert!(cp.take_wakes().is_empty());
+
+    // (e) Batch create targeting same offline Cloud Machine deduplicates wake calls.
+    let mut batch_req = make_create_req("op-cloud-batch", None, None);
+    batch_req.prompt = None;
+    batch_req.work_context = None;
+    batch_req.agent_config_id = None;
+    batch_req.use_current_session_as_parent = None;
+    batch_req.defaults = Some(json!({
+        "machineId": "machine-remote",
+        "agentConfigId": "cfg-remote-1",
+        "workContext": { "kind": "chat" },
+        "useCurrentSessionAsParent": false,
+    }));
+    batch_req.items = Some(json!([
+        { "label": "b1", "prompt": "Task one" },
+        { "label": "b2", "prompt": "Task two" },
+    ]));
+    let batch_res = extract_json_payload(
+        runtime
+            .execute_async(&principal, AppCommand::McpSessionCreate { req: batch_req })
+            .await
+            .expect("batch create offline cloud"),
+    );
+    assert_eq!(batch_res["state"], json!("active"));
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    // (b) Non-wakeable Cloud Machine, NotCloudMachine, transient error, and personal hostType="user".
+    cp.set_wake_result(
+        "machine-remote",
+        Ok(CloudMachineWakeDecision::CloudMachine {
+            wakeable: false,
+            wake_scheduled: false,
+            lifecycle_state: "stopped".to_string(),
+            power_state: "stopped".to_string(),
+        }),
+    );
+    let (code, retryable) = extract_err_code(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req("op-cloud-not-wakeable", Some("machine-remote"), None),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(code, "MACHINE_OFFLINE");
+    assert!(retryable);
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    cp.set_wake_result(
+        "machine-remote",
+        Ok(CloudMachineWakeDecision::NotCloudMachine),
+    );
+    let (code, retryable) = extract_err_code(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-cloud-not-cloud", &cloud_sid, "hi"),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(code, "MACHINE_OFFLINE");
+    assert!(retryable);
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    cp.set_wake_result(
+        "machine-remote",
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "control plane temporarily unavailable",
+        )),
+    );
+    let (code, retryable) = extract_err_code(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req("op-cloud-transient", Some("machine-remote"), None),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(code, "MACHINE_ACCESS_UNAVAILABLE");
+    assert!(retryable);
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    // (d) Forbidden wake response maps to SESSION_PERMISSION_DENIED (non-retryable) when offline.
+    cp.set_wake_result(
+        "machine-remote",
+        Err(PortError::new(PortErrorKind::Forbidden, "not authorized")),
+    );
+    let (code, retryable) = extract_err_code(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req("op-cloud-forbidden-off", Some("machine-remote"), None),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(code, "SESSION_PERMISSION_DENIED");
+    assert!(!retryable);
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    // (c) & (d) Online Cloud Machine STILL triggers wake guard (`caller_observed_offline: false`),
+    // continues on transient error, and rejects Forbidden.
+    remote_handle.set_presence("machine-remote", RemoteMachinePresence::Online);
+    cp.set_wake_result(
+        "machine-remote",
+        Err(PortError::new(PortErrorKind::Unavailable, "transient")),
+    );
+    let online_transient = extract_json_payload(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req("op-cloud-online-transient", Some("machine-remote"), None),
+                },
+            )
+            .await
+            .expect("online cloud machine transient wake continues"),
+    );
+    assert_eq!(online_transient["state"], json!("active"));
+    let guard_wakes = cp.take_wakes();
+    assert_eq!(guard_wakes.len(), 1);
+    assert!(!guard_wakes[0].caller_observed_offline);
+
+    cp.set_wake_result(
+        "machine-remote",
+        Err(PortError::new(PortErrorKind::Forbidden, "forbidden")),
+    );
+    let (code, retryable) = extract_err_code(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat_req("op-cloud-forbidden-on", &cloud_sid, "blocked"),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(code, "SESSION_PERMISSION_DENIED");
+    assert!(!retryable);
+    assert_eq!(cp.take_wakes().len(), 1);
+
+    // (b) & (g) Offline personal (`hostType = "user"`) returns MACHINE_OFFLINE with 0 wake calls,
+    // and status_many marks chat temporarily_blocked.
+    caller_hub
+        .flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[(&["m", "machine-machine-remote", "hostType"], &json!("user"))],
+        )
+        .expect("mark machine-remote as user");
+    remote_handle.set_presence("machine-remote", RemoteMachinePresence::Offline);
+    let (code, retryable) = extract_err_code(
+        runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionCreate {
+                    req: make_create_req("op-personal-offline", Some("machine-remote"), None),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(code, "MACHINE_OFFLINE");
+    assert!(retryable);
+    assert!(cp.take_wakes().is_empty());
+
+    let personal_status = runtime
+        .query_async(
+            &principal,
+            AppQuery::McpGetSessionStatuses {
+                workspace_id: ws.clone(),
+                session_ids: vec![cloud_sid],
+            },
+        )
+        .await
+        .expect("status_many personal offline");
+    let AppResponse::McpSessionRead(McpSessionReadOutcome::Json {
+        payload: personal_json,
+    }) = personal_status
+    else {
+        panic!("expected McpSessionRead Json");
+    };
+    assert_eq!(
+        personal_json["items"][0]["value"]["actions"]["chat"],
+        json!("temporarily_blocked")
+    );
+    assert_eq!(
+        personal_json["items"][0]["value"]["actions"]["reason"]["code"],
+        json!("MACHINE_OFFLINE")
+    );
+    assert!(cp.take_wakes().is_empty());
+}
+
+struct SettleSignalInbox {
+    inner: MemoryInbox,
+    settled_turns: Mutex<Vec<String>>,
+    settle_tx: tokio::sync::watch::Sender<u64>,
+}
+
+impl SettleSignalInbox {
+    fn new() -> Arc<Self> {
+        let (settle_tx, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(Self {
+            inner: MemoryInbox::default(),
+            settled_turns: Mutex::new(Vec::new()),
+            settle_tx,
+        })
+    }
+
+    async fn wait_for_settled_turn(&self, turn_id: &str) {
+        let mut rx = self.settle_tx.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if self
+                    .settled_turns
+                    .lock()
+                    .expect("settled_turns")
+                    .iter()
+                    .any(|id| id == turn_id)
+                {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("turn settlement hook fired");
+    }
+}
+
+impl InboxStorePort for SettleSignalInbox {
+    fn store_name(&self) -> &'static str {
+        self.inner.store_name()
+    }
+    fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
+        self.inner.admit_turn(input)
+    }
+    fn claim_next_runnable(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+    ) -> PortResult<Option<AdmittedTurnInput>> {
+        self.inner.claim_next_runnable(ws, sid)
+    }
+    fn update_submission_stage(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+        stage: SubmissionStage,
+    ) -> PortResult<()> {
+        self.inner.update_submission_stage(ws, sid, tid, stage)
+    }
+    fn is_input_ended(&self, ws: &WorkspaceId, sid: &SessionId, tid: &TurnId) -> PortResult<bool> {
+        self.inner.is_input_ended(ws, sid, tid)
+    }
+    fn input_presence(
+        &self,
+        ws: &WorkspaceId,
+        sid: &SessionId,
+        tid: &TurnId,
+    ) -> PortResult<Option<lody_ports::InboxInputPresence>> {
+        self.inner.input_presence(ws, sid, tid)
+    }
+    fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
+        self.inner.set_inbox_paused(ws, sid, paused)
+    }
+    fn erase_workspace_inbox(&self, ws: &WorkspaceId) -> PortResult<()> {
+        self.inner.erase_workspace_inbox(ws)
+    }
+    fn settle_operation_by_target(
+        &self,
+        _target_session_id: &str,
+        user_turn_id: &str,
+        _status: OperationItemStatus,
+        _assistant_turn_id: Option<&str>,
+        _output_text: Option<&str>,
+        _error: Option<&OperationItemError>,
+        _skip_receipt: bool,
+        _now_ms: i64,
+    ) -> PortResult<Vec<lody_ports::SettledOperationNotice>> {
+        self.settled_turns
+            .lock()
+            .expect("settled_turns")
+            .push(user_turn_id.to_string());
+        self.settle_tx.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(Vec::new())
+    }
+}
+
+struct CompletingWakeTestAcpSession {
+    sink: Arc<dyn AcpEventSink>,
+}
+
+impl AcpSessionPort for CompletingWakeTestAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-completing-wake-test"
+    }
+    fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+        let sink = Arc::clone(&self.sink);
+        drop(tokio::spawn(async move {
+            sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: "completed".to_string(),
+            });
+            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        }));
+        Ok(())
+    }
+    fn steer(&self, _prompt_text: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+    fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+struct CompletingWakeTestAcpLauncher;
+
+impl AcpLauncherPort for CompletingWakeTestAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        2
+    }
+    fn launch_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        Ok(Box::new(CompletingWakeTestAcpSession { sink }))
+    }
+}
+
+struct OfflineRequesterPresenceHandle;
+
+impl DataPlanePushSink for OfflineRequesterPresenceHandle {
+    fn notify_room_updated(&self, _workspace_id: &str, _room: DataPlaneRoom) {}
+    fn push_session_presence(
+        &self,
+        _workspace_id: &str,
+        _session_id: &str,
+        _status: Option<Value>,
+    ) {
+    }
+}
+
+impl RemoteSyncHandle for OfflineRequesterPresenceHandle {
+    fn shutdown(&self) {}
+    fn machine_presence(&self, _workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
+        match machine_id {
+            "machine-req-cloud" | "machine-req-user" => RemoteMachinePresence::Offline,
+            _ => RemoteMachinePresence::Unknown,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_standalone() {
+    let exec_mid = MachineId("machine-exec".to_string());
+    let ws = WorkspaceId("ws-completion-wake".to_string());
+    let hub = LoroEngineHub::in_memory(exec_mid.clone());
+    let cp = CloudWakeTestControlPlane::new(Some("user-1"));
+    cp.set_wake_result(
+        "machine-req-cloud",
+        Ok(CloudMachineWakeDecision::CloudMachine {
+            wakeable: true,
+            wake_scheduled: true,
+            lifecycle_state: "waking".to_string(),
+            power_state: "starting".to_string(),
+        }),
+    );
+    let backend: Arc<dyn BackendPort> = Arc::new(CloudWakeTestBackend::new(Arc::clone(&cp)));
+    let inbox = SettleSignalInbox::new();
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: exec_mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(exec_mid)),
+            default_cwd: PathBuf::from("/tmp/lody-completion-wake-test"),
+            shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(CallerLocalProjects(Vec::new())),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(CompletingWakeTestAcpLauncher),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: Some(backend),
+            clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_millis(20),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_remote_sync_handle(Arc::new(OfflineRequesterPresenceHandle));
+
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "machine-machine-exec"], &json!(true)),
+            (&["m", "machine-machine-exec", "id"], &json!("machine-exec")),
+            (&["m", "machine-machine-exec", "hostType"], &json!("user")),
+            (&["e", "machine-machine-req-cloud"], &json!(true)),
+            (
+                &["m", "machine-machine-req-cloud", "id"],
+                &json!("machine-req-cloud"),
+            ),
+            (
+                &["m", "machine-machine-req-cloud", "hostType"],
+                &json!("cloud"),
+            ),
+            (&["e", "machine-machine-req-user"], &json!(true)),
+            (
+                &["m", "machine-machine-req-user", "id"],
+                &json!("machine-req-user"),
+            ),
+            (
+                &["m", "machine-machine-req-user", "hostType"],
+                &json!("user"),
+            ),
+        ],
+    )
+    .expect("seed machines");
+
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:machine-exec", ws.0),
+        },
+        &[(
+            &["agentConfig", "cfg-local"],
+            &json!({
+                "id": "cfg-local",
+                "name": "Local Completing Agent",
+                "machineId": "machine-exec",
+                "cliType": "custom",
+                "agentType": "custom",
+                "enabled": true,
+            }),
+        )],
+    )
+    .expect("seed local agentConfig");
+
+    for (req_sid, req_mid) in [
+        ("sess-req-cloud", "machine-req-cloud"),
+        ("sess-req-user", "machine-req-user"),
+    ] {
+        let mut meta = BTreeMap::new();
+        meta.insert("id".to_string(), json!(req_sid));
+        meta.insert("machineId".to_string(), json!(req_mid));
+        meta.insert("userId".to_string(), json!("user-1"));
+        hub.create_loro_session_meta(&ws, req_sid, &meta)
+            .expect("seed requester session");
+    }
+
+    let seed_delegated_turn = |exec_sid: &str, turn_id: &str, req_sid: &str, standalone: bool| {
+        let mut meta = BTreeMap::new();
+        meta.insert("id".to_string(), json!(exec_sid));
+        meta.insert("machineId".to_string(), json!("machine-exec"));
+        meta.insert("userId".to_string(), json!("user-1"));
+        meta.insert("cliType".to_string(), json!("custom"));
+        meta.insert("agentType".to_string(), json!("custom"));
+        meta.insert("agentConfigId".to_string(), json!("cfg-local"));
+        meta.insert("latestUserMsgId".to_string(), json!(turn_id));
+        meta.insert("status".to_string(), json!({ "type": "idle" }));
+        hub.create_loro_session_meta(&ws, exec_sid, &meta)
+            .expect("seed exec session");
+
+        let mut cfg = serde_json::Map::from_iter([
+            ("prompt".to_string(), json!("run delegated")),
+            ("cliType".to_string(), json!("custom")),
+            ("agentType".to_string(), json!("custom")),
+            ("agentConfigId".to_string(), json!("cfg-local")),
+        ]);
+        if standalone {
+            cfg.insert("_lodyStandaloneCreate".to_string(), json!(true));
+        }
+        hub.mutate_loro_session_doc(
+            &ws,
+            exec_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                turn_id: turn_id.to_string(),
+                user_id: "user-1".to_string(),
+                author: Some(json!({
+                    "v": 1,
+                    "kind": "agent",
+                    "sessionId": req_sid,
+                    "turnId": "t-parent",
+                })),
+                status: "pending".to_string(),
+                text: "run delegated".to_string(),
+                items: Some(vec![json!({ "type": "text", "text": "run delegated" })]),
+                input_config: Value::Object(cfg),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("append delegated turn");
+    };
+
+    // 1. Standalone cloud-requested turn settles without waking requester.
+    seed_delegated_turn(
+        "sess-exec-standalone",
+        "turn-standalone",
+        "sess-req-cloud",
+        true,
+    );
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    inbox.wait_for_settled_turn("turn-standalone").await;
+    assert!(cp.take_wakes().is_empty());
+
+    // 2. Non-standalone personal-machine-requested turn settles without waking requester.
+    seed_delegated_turn("sess-exec-user", "turn-user-req", "sess-req-user", false);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    inbox.wait_for_settled_turn("turn-user-req").await;
+    assert!(cp.take_wakes().is_empty());
+
+    // 3. Non-standalone Cloud-Machine-requested turn settles and fires best-effort wake.
+    seed_delegated_turn("sess-exec-cloud", "turn-cloud-req", "sess-req-cloud", false);
+    runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
+    inbox.wait_for_settled_turn("turn-cloud-req").await;
+    cp.wait_for_wake_count(1).await;
+    let wakes = cp.take_wakes();
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].machine_id.0, "machine-req-cloud");
+    assert_eq!(
+        wakes[0].requester_user_id,
+        Some(UserId("user-1".to_string()))
+    );
+    assert!(wakes[0].caller_observed_offline);
 }

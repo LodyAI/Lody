@@ -1,9 +1,10 @@
 use crate::profile::{BackendCapabilities, ServerProfile};
 use async_trait::async_trait;
 use lody_ports::{
-    EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision,
-    MachineId, PortError, PortResult, PullRequestAssociation, ScmProviderKind, ScmRepoCredential,
-    SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    CloudMachineWakeDecision, CloudMachineWakeRequest, EntitlementStatus, IceServerConfig,
+    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortResult,
+    PullRequestAssociation, ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken,
+    UserId, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +67,15 @@ pub trait AuthAndAccessPort: Send + Sync {
     /// (`None` if the adapter does not track local credential presence).
     fn has_local_auth_credential(&self) -> Option<bool> {
         None
+    }
+
+    /// Ensures a target Lody Cloud Machine is awake before remote dispatch or
+    /// delegated completion delivery.
+    async fn ensure_cloud_machine_awake(
+        &self,
+        _request: &CloudMachineWakeRequest,
+    ) -> PortResult<CloudMachineWakeDecision> {
+        Ok(CloudMachineWakeDecision::NotCloudMachine)
     }
 }
 

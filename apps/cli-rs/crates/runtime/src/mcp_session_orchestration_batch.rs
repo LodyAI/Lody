@@ -565,6 +565,7 @@ impl DaemonRuntime {
             trusted_source_turn_id.as_deref(),
         );
 
+        let mut wake_cache = crate::mcp_cloud_wake::BatchCloudWakeCache::default();
         let mut prepared_results: Vec<
             Result<PreparedBatchCreateItem, (String, Value, McpStructuredError)>,
         > = Vec::with_capacity(merged_items.len());
@@ -589,6 +590,7 @@ impl DaemonRuntime {
                     now_ms,
                     &now_iso,
                     &operation_id,
+                    &mut wake_cache,
                 )
                 .await;
             match res {
@@ -909,6 +911,7 @@ impl DaemonRuntime {
         now_ms: i64,
         now_iso: &str,
         operation_id: &str,
+        wake_cache: &mut crate::mcp_cloud_wake::BatchCloudWakeCache,
     ) -> Result<PreparedBatchCreateItem, McpStructuredError> {
         let item_req = build_create_item_request(base, item_obj)?;
         let Some(prompt) = non_empty_trimmed_owned(item_req.prompt.as_deref()) else {
@@ -1064,6 +1067,7 @@ impl DaemonRuntime {
                     wc_obj,
                     &agent_cfg_selector,
                     item_req.mcp_server_ids.as_deref(),
+                    Some(wake_cache),
                 )
                 .await?;
             (
@@ -1353,6 +1357,9 @@ impl DaemonRuntime {
         cfg_obj.insert("agentType".to_string(), json!(agent_type));
         cfg_obj.insert("agentConfigId".to_string(), json!(resolved_agent_config_id));
         cfg_obj.insert("chainDepth".to_string(), json!(child_chain_depth));
+        if standalone {
+            cfg_obj.insert("_lodyStandaloneCreate".to_string(), json!(true));
+        }
         if let Some(m) = effective_mode_id.as_deref() {
             cfg_obj.insert("modeId".to_string(), json!(m));
         }
@@ -1472,6 +1479,7 @@ impl DaemonRuntime {
             trusted_source_turn_id.as_deref(),
         );
 
+        let mut wake_cache = crate::mcp_cloud_wake::BatchCloudWakeCache::default();
         let mut prepared_results: Vec<
             Result<PreparedBatchChatItem, (String, Value, McpStructuredError)>,
         > = Vec::with_capacity(merged_items.len());
@@ -1492,6 +1500,7 @@ impl DaemonRuntime {
                     &local_machine_id,
                     chain_depth,
                     &operation_id,
+                    &mut wake_cache,
                 )
                 .await;
             match res {
@@ -1887,6 +1896,7 @@ impl DaemonRuntime {
         local_machine_id: &str,
         chain_depth: u32,
         operation_id: &str,
+        wake_cache: &mut crate::mcp_cloud_wake::BatchCloudWakeCache,
     ) -> Result<PreparedBatchChatItem, McpStructuredError> {
         let Some(selector) =
             non_empty_trimmed_owned(opt_str_field(item_obj, "sessionId")?.as_deref())
@@ -2008,6 +2018,7 @@ impl DaemonRuntime {
                         target_meta,
                         &delivery_mode,
                         req_mcp_server_ids.as_deref(),
+                        Some(wake_cache),
                     )
                     .await?;
                 (

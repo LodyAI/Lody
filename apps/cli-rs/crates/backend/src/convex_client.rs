@@ -118,7 +118,9 @@ fn classify_structured_convex_code(
     match code.to_ascii_uppercase().as_str() {
         "AUTH_EXPIRED" | "TOKEN_EXPIRED" => Some(PortError::auth_expired(msg)),
         "UNAUTHORIZED" | "INVALID_TOKEN" | "AUTH_REVOKED" => Some(PortError::auth_revoked(msg)),
-        "FORBIDDEN" | "NOT_A_MEMBER" => Some(PortError::with_code(ErrorCode::Forbidden, msg)),
+        "FORBIDDEN" | "NOT_A_MEMBER" | "NOT_AUTHORIZED" => {
+            Some(PortError::with_code(ErrorCode::Forbidden, msg))
+        }
         "NOT_FOUND" => Some(PortError::with_code(ErrorCode::NotFound, msg)),
         "SESSION_NOT_FOUND" => Some(PortError::with_code(ErrorCode::SessionNotFound, msg)),
         "SESSION_ARCHIVED" => Some(PortError::with_code(ErrorCode::SessionArchived, msg)),
@@ -234,7 +236,10 @@ pub(crate) fn classify_convex_envelope_error(
     {
         return PortError::auth_revoked(msg);
     }
-    if lower.contains("forbidden") || lower.contains("not_a_member") {
+    if lower.contains("forbidden")
+        || lower.contains("not_a_member")
+        || lower.contains("not_authorized")
+    {
         return PortError::with_code(ErrorCode::Forbidden, msg);
     }
     PortError::with_code(default_error_code, msg)

@@ -35,10 +35,11 @@ use lody_core::{
 use lody_engine::LoroEngineHub;
 use lody_env::HostEnv;
 use lody_ports::{
-    BackendPort, BackendProfile, ClockPort, ControlPlanePort, EntitlementPort, EntitlementStatus,
-    IdGeneratorPort, MachineAccessCheck, MachineAccessDecision, MachineId, MachineIdentityPort,
-    PortError, PortErrorKind, PortResult, PreviewCandidateRecord, SessionId, StorageLeaseMode,
-    StorageLeasePort, StreamsSyncToken, UserId, WorkspaceId, WorkspaceSecurityMode,
+    BackendPort, BackendProfile, ClockPort, CloudMachineWakeDecision, CloudMachineWakeRequest,
+    ControlPlanePort, EntitlementPort, EntitlementStatus, IdGeneratorPort, MachineAccessCheck,
+    MachineAccessDecision, MachineId, MachineIdentityPort, PortError, PortErrorKind, PortResult,
+    PreviewCandidateRecord, SessionId, StorageLeaseMode, StorageLeasePort, StreamsSyncToken,
+    UserId, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_runtime::{DaemonRuntime, E2eeWorkspaceTrustPort};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
@@ -1191,6 +1192,17 @@ impl ControlPlanePort for AppServerControlBackendPortAdapter {
 
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
         Self::run_sync(self.control.auth_and_access().current_user_id())
+    }
+
+    fn ensure_cloud_machine_awake(
+        &self,
+        request: &CloudMachineWakeRequest,
+    ) -> PortResult<CloudMachineWakeDecision> {
+        Self::run_sync(
+            self.control
+                .auth_and_access()
+                .ensure_cloud_machine_awake(request),
+        )
     }
 }
 

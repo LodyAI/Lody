@@ -1,14 +1,17 @@
 use super::*;
 use lody_app::{
     AppQuery, AppResponse, ApplicationService as _, McpCatalogOutcome, parse_lody_catalog_call,
+    parse_lody_session_create_options_call,
 };
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
-    ControlPlanePort, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LocalProjectRecord,
-    MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
-    ProfileId, ProjectStorePort, SequentialIdGenerator, StorageLeaseMode, StreamsSyncToken, UserId,
-    VirtualClock, WellKnownDiscoveryDocument, WorkspaceId,
+    CloudMachineWakeDecision, CloudMachineWakeRequest, ControlPlanePort, DataPlanePushSink,
+    DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
+    MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult, ProfileId,
+    ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, SequentialIdGenerator,
+    StorageLeaseMode, StreamsSyncToken, UserId, VirtualClock, WellKnownDiscoveryDocument,
+    WorkspaceId,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1028,4 +1031,254 @@ fn lody_catalog_reports_explicit_errors_when_backends_or_stores_are_unavailable(
     )
     .expect_err("github projects must fail explicitly when connected without repo backend");
     assert_eq!(gh_err.kind, PortErrorKind::CapabilityUnavailable);
+}
+
+#[test]
+fn lody_catalog_and_create_options_surface_offline_cloud_machine_auto_wake_without_waking() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingCloudCatalogCp {
+        wake_calls: Arc<AtomicUsize>,
+    }
+
+    impl ControlPlanePort for CountingCloudCatalogCp {
+        fn verify_machine_access(
+            &self,
+            _check: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn ensure_cloud_machine_awake(
+            &self,
+            _request: &CloudMachineWakeRequest,
+        ) -> PortResult<CloudMachineWakeDecision> {
+            self.wake_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(CloudMachineWakeDecision::CloudMachine {
+                wakeable: true,
+                wake_scheduled: true,
+                lifecycle_state: "waking".to_string(),
+                power_state: "starting".to_string(),
+            })
+        }
+    }
+
+    struct CountingCloudCatalogBackend {
+        profile: BackendProfile,
+        cp: CountingCloudCatalogCp,
+    }
+
+    impl BackendPort for CountingCloudCatalogBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            &self.cp
+        }
+    }
+
+    struct CatalogPresenceHandle;
+
+    impl DataPlanePushSink for CatalogPresenceHandle {
+        fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
+        fn push_session_presence(&self, _ws: &str, _sid: &str, _status: Option<Value>) {}
+    }
+
+    impl RemoteSyncHandle for CatalogPresenceHandle {
+        fn shutdown(&self) {}
+        fn machine_presence(&self, _ws: &str, machine_id: &str) -> RemoteMachinePresence {
+            match machine_id {
+                "m-cloud-off" | "m-user-off" => RemoteMachinePresence::Offline,
+                "m-user-on" => RemoteMachinePresence::Online,
+                _ => RemoteMachinePresence::Unknown,
+            }
+        }
+    }
+
+    let ws = WorkspaceId("ws-cat-cloud".to_string());
+    let local_mid = "m-local";
+    let wake_calls = Arc::new(AtomicUsize::new(0));
+    let backend: Arc<dyn BackendPort> = Arc::new(CountingCloudCatalogBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("prof-cat-cloud".to_string()),
+            server_origin: "https://example.invalid".to_string(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "inst-cat-cloud".to_string(),
+                control_api_url: "https://example.invalid/api".to_string(),
+                auth_issuer_url: "https://example.invalid/auth".to_string(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        cp: CountingCloudCatalogCp {
+            wake_calls: Arc::clone(&wake_calls),
+        },
+    });
+    let (runtime, hub) = build_catalog_runtime(
+        local_mid,
+        1_760_000_000_000,
+        Arc::new(CatalogTestProjects::new(Vec::new())),
+        Some(backend),
+        true,
+    );
+    let hub = hub.expect("hub");
+    runtime.set_remote_sync_handle(Arc::new(CatalogPresenceHandle));
+
+    for (mid, name, host_type) in [
+        (local_mid, "Local Host", "user"),
+        ("m-cloud-off", "Sleeping Cloud", "cloud"),
+        ("m-user-off", "Sleeping Personal", "user"),
+        ("m-user-on", "Online Personal", "user"),
+    ] {
+        let room = format!("machine-{mid}");
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::Meta,
+            &[
+                (&["e", &room], &json!(true)),
+                (
+                    &["m", &room],
+                    &json!({
+                        "id": mid,
+                        "name": name,
+                        "ownerUserId": "user-1",
+                        "hostType": host_type,
+                        "cliVersion": "0.120.0",
+                        "os": "linux",
+                        "protocolCapabilities": {},
+                    }),
+                ),
+            ],
+        )
+        .expect("seed machine");
+    }
+    for (mid, cid) in [
+        ("m-cloud-off", "cfg-cloud-off"),
+        ("m-user-off", "cfg-user-off"),
+    ] {
+        hub.flock_put_batch(
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{mid}", ws.0),
+            },
+            &[(
+                &["agentConfig", cid],
+                &json!({
+                    "id": cid,
+                    "name": cid,
+                    "machineId": mid,
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                }),
+            )],
+        )
+        .expect("seed cfg");
+    }
+    seed_session_meta(&hub, &ws, "sess-cur", local_mid, "user-1");
+    let caller = agent_caller(&ws, "sess-cur", local_mid, "user-1");
+
+    let machines = unwrap_json(
+        call_catalog(&runtime, &caller, &ws, json!({ "action": "machines" }))
+            .expect("catalog machines"),
+    );
+    let machine_items = machines["items"].as_array().expect("machine items");
+    let by_id = |id: &str| {
+        machine_items
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap_or_else(|| panic!("missing machine {id}"))
+    };
+    assert_eq!(by_id("m-cloud-off")["onlineStatus"], json!("offline"));
+    assert_eq!(
+        by_id("m-cloud-off")["availability"],
+        json!({ "state": "available", "reason": "cloud_machine_auto_wake" })
+    );
+    assert_eq!(by_id("m-user-off")["onlineStatus"], json!("offline"));
+    assert_eq!(
+        by_id("m-user-off")["availability"],
+        json!({ "state": "unavailable", "reason": "machine_offline" })
+    );
+    assert_eq!(by_id("m-user-on")["onlineStatus"], json!("online"));
+    assert_eq!(
+        by_id("m-user-on")["availability"],
+        json!({ "state": "available" })
+    );
+
+    let cfgs = unwrap_json(
+        call_catalog(&runtime, &caller, &ws, json!({ "action": "agent_configs" }))
+            .expect("catalog agent_configs"),
+    );
+    let cfg_items = cfgs["items"].as_array().expect("cfg items");
+    let cloud_cfg = cfg_items
+        .iter()
+        .find(|item| item["id"] == "cfg-cloud-off")
+        .expect("cloud cfg");
+    assert_eq!(
+        cloud_cfg["availability"],
+        json!({ "state": "available", "reason": "cloud_machine_auto_wake" })
+    );
+    let user_cfg = cfg_items
+        .iter()
+        .find(|item| item["id"] == "cfg-user-off")
+        .expect("user cfg");
+    assert_eq!(
+        user_cfg["availability"],
+        json!({ "state": "unavailable", "reason": "machine_offline" })
+    );
+
+    let opts_req = parse_lody_session_create_options_call(
+        ws.clone(),
+        SessionId("sess-cur".to_string()),
+        &json!({}),
+    )
+    .expect("parse create options");
+    let AppResponse::McpOrchestration(lody_app::McpOrchestrationOutcome::Json { payload: opts }) =
+        runtime
+            .query(&caller, AppQuery::McpSessionCreateOptions { req: opts_req })
+            .expect("query create options")
+    else {
+        panic!("expected create options json");
+    };
+    let opt_machines = opts["machines"].as_array().expect("opts machines");
+    let opt_cloud = opt_machines
+        .iter()
+        .find(|m| m["id"] == "m-cloud-off")
+        .expect("offline Cloud Machine stays selectable in create_options");
+    assert_eq!(opt_cloud["online"], json!(false));
+    assert_eq!(opt_cloud["onlineStatus"], json!("offline"));
+    assert_eq!(
+        opt_cloud["availability"],
+        json!({ "state": "available", "reason": "cloud_machine_auto_wake" })
+    );
+    assert!(
+        opt_machines.iter().all(|m| m["id"] != "m-user-off"),
+        "offline personal machine must still be excluded when machineId is omitted"
+    );
+    assert_eq!(
+        wake_calls.load(Ordering::SeqCst),
+        0,
+        "read-only discovery and create_options must never wake Cloud Machines"
+    );
 }

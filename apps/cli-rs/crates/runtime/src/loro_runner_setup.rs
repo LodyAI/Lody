@@ -71,6 +71,7 @@ impl DaemonRuntime {
             Arc::clone(&self.deps),
             dp_for_hook,
             wake,
+            Arc::clone(&self.remote_sync_handle),
         );
         // Never capture `self` (`DaemonRuntime`) inside the settlement hook: `roost_history`
         // holds a strong `LoroSessionRunner` notifier, so capturing `DaemonRuntime` (which

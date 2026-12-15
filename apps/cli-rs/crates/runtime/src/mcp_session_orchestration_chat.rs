@@ -306,6 +306,7 @@ impl DaemonRuntime {
                     target_meta,
                     delivery_mode,
                     req.mcp_server_ids.as_deref(),
+                    None,
                 )
                 .await
             {
