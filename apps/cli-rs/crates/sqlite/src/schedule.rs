@@ -26,6 +26,7 @@ fn sync_schedule_payload_state(payload_json: &str, state: ScheduleRunState) -> S
     payload_json.to_string()
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn set_private_permissions(db_path: &Path) {
     #[cfg(unix)]
     {
@@ -37,10 +38,6 @@ fn set_private_permissions(db_path: &Path) {
         }
         fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))
             .log_debug_if_err("schedule_db.chmod_file");
-    }
-    #[cfg(not(unix))]
-    {
-        drop(db_path);
     }
 }
 

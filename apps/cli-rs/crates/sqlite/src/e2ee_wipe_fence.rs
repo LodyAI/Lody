@@ -158,28 +158,22 @@ fn ensure_dir_no_symlink(dir: &Path, create_if_missing: bool) -> PortResult<bool
     }
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn set_dir_mode_0700(dir: &Path) -> PortResult<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(map_io_err)?;
     }
-    #[cfg(not(unix))]
-    {
-        drop(dir);
-    }
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn sync_dir(dir: &Path) -> PortResult<()> {
     #[cfg(unix)]
     {
         let dir_handle = File::open(dir).map_err(map_io_err)?;
         dir_handle.sync_all().map_err(map_io_err)?;
-    }
-    #[cfg(not(unix))]
-    {
-        drop(dir);
     }
     Ok(())
 }

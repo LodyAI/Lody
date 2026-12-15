@@ -86,17 +86,15 @@ pub(crate) fn npx_script(node: &Path) -> PathBuf {
 }
 
 fn is_executable_file(meta: &fs::Metadata) -> bool {
-    if !meta.is_file() || meta.len() == 0 {
-        return false;
-    }
+    let basic = meta.is_file() && meta.len() > 0;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        basic && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        basic
     }
 }
 
@@ -773,5 +771,36 @@ mod tests {
 
         let resolved = handle.join().unwrap().unwrap();
         assert_eq!(resolved, seeded);
+    }
+
+    #[test]
+    fn offline_unreachable_mirror_reuses_ready_cache_and_fails_cleanly_when_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let install = temp.path().join("agent-binaries");
+        let seeded = seed_cached_node(&install);
+
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreachable_url = format!("http://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let offline_mirror = ManagedArtifactSource::Mirror {
+            base_url: unreachable_url,
+        };
+
+        // Warm ready cache must be reused offline without touching the mirror URL.
+        let resolved = ensure(&install, &offline_mirror, None).unwrap();
+        assert_eq!(resolved, seeded);
+
+        // Missing cache against an unreachable mirror must fail cleanly without leaving a ready marker.
+        let empty_install = temp.path().join("empty").join("agent-binaries");
+        let err = ensure(&empty_install, &offline_mirror, None).unwrap_err();
+        assert_eq!(err.kind, lody_ports::PortErrorKind::Unavailable);
+        let (_, sha) = distribution().unwrap();
+        assert!(
+            !runtime_root(&empty_install)
+                .join("node")
+                .join(sha)
+                .join(READY_MARKER)
+                .exists()
+        );
     }
 }

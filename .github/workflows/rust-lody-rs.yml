@@ -152,9 +152,22 @@ jobs:
         run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
 
   embedded-release:
-    name: lody-rs embedded-js package & smoke
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    name: lody-rs embedded-js package & smoke (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+            binary: apps/cli-rs/target/release/lody
+          - os: windows-latest
+            target: win32-x64
+            binary: apps/cli-rs/target/release/lody.exe
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -214,7 +227,13 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/cli-rs
-          key: embedded-js-release
+          key: embedded-js-release-${{ matrix.target }}
+
+      - name: Cache official Node archive for smoke mirror (outside LODY_DATA_DIR)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/lody-smoke-node-cache
+          key: smoke-node-v26.13.0-${{ matrix.target }}
 
       - name: Build embedded JS assets
         run: pnpm --dir apps/cli run build:rust-assets
@@ -238,8 +257,11 @@ jobs:
         run: pnpm --dir apps/cli run build:rust
 
       - name: Smoke test single-file release binary without system Node
-        run: node apps/cli-rs/scripts/smoke-embedded-release.mjs --binary apps/cli-rs/target/release/lody
+        run: node apps/cli-rs/scripts/smoke-embedded-release.mjs --binary "${{ matrix.binary }}" --node-cache-dir "${{ runner.temp }}/lody-smoke-node-cache"
 
       - name: Clean up git credential rewrite
         if: always()
-        run: git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' | xargs -r -n1 git config --global --unset-all || true
+        run: |
+          while IFS= read -r key; do
+            git config --global --unset-all "$key" || true
+          done < <(git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' || true)

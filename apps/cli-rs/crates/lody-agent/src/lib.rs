@@ -38,7 +38,6 @@ use lody_ports::{
     IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError,
     PortErrorKind, PortResult,
 };
-use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use session::ConnState;
@@ -138,16 +137,14 @@ impl ManagedArtifactInstaller {
         Ok(sha256_bytes_hex(&bytes).eq_ignore_ascii_case(expected_sha256))
     }
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     fn mark_executable(path: &Path) {
         #[cfg(unix)]
         {
+            use lody_telemetry::ResultObserveExt as _;
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))
                 .log_debug_if_err("acp.chmod_runtime");
-        }
-        #[cfg(not(unix))]
-        {
-            drop(path);
         }
     }
 

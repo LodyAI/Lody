@@ -101,9 +101,9 @@ struct ConnectionReplayState {
 pub fn resolve_terminal_socket_path_with_roots(
     data_dir: &Path,
     namespace: &str,
-    runtime_dir: Option<&Path>,
-    temp_dir: Option<&Path>,
-    home_dir: Option<&Path>,
+    #[cfg_attr(not(unix), allow(unused_variables))] runtime_dir: Option<&Path>,
+    #[cfg_attr(not(unix), allow(unused_variables))] temp_dir: Option<&Path>,
+    #[cfg_attr(not(unix), allow(unused_variables))] home_dir: Option<&Path>,
 ) -> io::Result<PathBuf> {
     let run_dir = data_dir.join("run");
     #[cfg(unix)]
@@ -126,7 +126,6 @@ pub fn resolve_terminal_socket_path_with_roots(
     }
     #[cfg(not(unix))]
     {
-        drop((runtime_dir, temp_dir, home_dir));
         fs::create_dir_all(&run_dir)?;
         let suffix = crate::socket_paths::short_data_dir_hash(data_dir);
         Ok(PathBuf::from(format!(

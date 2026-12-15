@@ -161,14 +161,15 @@ pub fn binding_path(data_dir: &Path, account_id: &str, workspace_id: &str) -> Po
 }
 
 fn is_not_found_or_not_dir(err: &std::io::Error) -> bool {
-    if err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory {
-        return true;
-    }
+    let base = err.kind() == ErrorKind::NotFound || err.kind() == ErrorKind::NotADirectory;
     #[cfg(unix)]
-    if err.raw_os_error() == Some(20) {
-        return true;
+    {
+        base || err.raw_os_error() == Some(20)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        base
+    }
 }
 
 fn check_no_symlink_components(

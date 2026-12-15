@@ -214,6 +214,7 @@ fn map_io_unavailable(err: std::io::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, err.to_string())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn precreate_private_file(db_path: &Path) -> PortResult<()> {
     #[cfg(unix)]
     {
@@ -228,10 +229,6 @@ fn precreate_private_file(db_path: &Path) -> PortResult<()> {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(map_io_unavailable(err)),
         }
-    }
-    #[cfg(not(unix))]
-    {
-        drop(db_path);
     }
     Ok(())
 }
