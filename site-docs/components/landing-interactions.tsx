@@ -2,6 +2,8 @@
 
 import { Check, Copy, ChevronLeft, ChevronRight, Maximize2, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { useHydrated } from '@tanstack/react-router';
+import { useTheme } from 'fumadocs-ui/provider/base';
 import type { LandingCopy } from './landing-copy';
 
 export function LandingEffects() {
@@ -22,6 +24,41 @@ export function LandingEffects() {
   return null;
 }
 
+/** Use the theme selected before hydration. Hidden lazy images stay unloaded. */
+export function ThemedCapture({
+  base,
+  alt = '',
+  width,
+  height,
+  className,
+}: {
+  base: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+  className?: string;
+}) {
+  const props = {
+    className,
+    width,
+    height,
+    alt,
+    loading: 'lazy',
+    fetchPriority: 'low',
+    decoding: 'async',
+  } as const;
+  return (
+    <>
+      <img {...props} data-theme="dark" src={`${base}.webp`} />
+      <picture className="landing-capture-light">
+        {/* Without scripts the site stays dark and browsers ignore loading="lazy". */}
+        <source media="(scripting: none)" srcSet={`${base}.webp`} />
+        <img {...props} data-theme="light" src={`${base}-light.webp`} />
+      </picture>
+    </>
+  );
+}
+
 const tools = [
   'inbox',
   'genui',
@@ -35,13 +72,22 @@ const tools = [
   'usage',
 ] as const;
 
-export function FeatureRail({ copy, capture }: { copy: LandingCopy['workflow']; capture: string }) {
+export function FeatureRail({
+  copy,
+  language,
+}: {
+  language: string;
+  copy: LandingCopy['workflow'];
+}) {
   const { title, previous, next } = copy;
   const dialog = useRef<HTMLDialogElement>(null);
   const [index, setIndex] = useState<number | null>(null);
   const active = index === null ? null : tools[index];
-  const src = (key: (typeof tools)[number]) =>
-    key === 'today' ? `/landing/today-${capture}.webp` : `/landing/workflow/${key}-${capture}.webp`;
+  const { resolvedTheme } = useTheme();
+  const light = useHydrated() && resolvedTheme === 'light';
+  const base = (key: (typeof tools)[number]) =>
+    `/landing/${key === 'today' ? '' : 'workflow/'}${key}-${language}`;
+  const src = (key: (typeof tools)[number]) => `${base(key)}${light ? '-light' : ''}.webp`;
 
   useEffect(() => {
     if (active && !dialog.current?.open) dialog.current?.showModal();
@@ -128,7 +174,7 @@ export function FeatureRail({ copy, capture }: { copy: LandingCopy['workflow']; 
                 }}
               >
                 <div className="tool-shot" data-feature={key}>
-                  <img loading="lazy" decoding="async" fetchPriority="low" alt="" src={src(key)} />
+                  <ThemedCapture base={base(key)} />
                 </div>
                 <h3>
                   <span>

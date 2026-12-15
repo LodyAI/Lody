@@ -65,10 +65,9 @@
   justify-content: center;
   color: hsl(var(--landing-ink-muted, 215 16% 38%));
   font-size: 0.875rem;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1;
   text-decoration: none;
-  transition: color 0.2s ease;
 }
 
 /* Single-icon theme toggle: a clipped window with a vertical icon track that
@@ -125,21 +124,24 @@
   }
 }
 
-.site-nav__link:hover {
-  color: hsl(var(--landing-ink, 0 0% 10%));
+.site-nav__link:hover,
+.site-nav__menu-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
 }
 
-/* Icon-only social links. The svg fills with currentColor and inherits
-   the muted/hover link colors above. */
-.site-nav__social svg {
-  width: 1.3rem;
-  height: 1.3rem;
+.site-nav__github {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  color: hsl(var(--landing-ink));
 }
 
-.site-nav__divider {
-  width: 1px;
-  height: 18px;
-  background: hsl(var(--landing-border, 214 32% 91%));
+.site-nav__github svg {
+  width: 1.35rem;
+  height: 1.35rem;
 }
 
 /* 8-language dropdown switcher (native <details>, seamless nav aesthetic). */
@@ -230,31 +232,22 @@
   border-radius: 8px;
   color: hsl(var(--landing-ink-muted, 215 16% 38%));
   font-size: 0.85rem;
-  font-weight: 500;
+  font-weight: 400;
   line-height: 1.2;
   text-decoration: none;
   white-space: nowrap;
-  transition:
-    background 0.15s ease,
-    color 0.15s ease;
 }
 
-.site-nav__lang-option:hover {
-  background: hsl(var(--landing-ink, 0 0% 10%) / 0.06);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-}
-
-.site-nav__lang-option[aria-current='true'] {
-  background: hsl(var(--landing-primary, 217 91% 60%) / 0.12);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-  font-weight: 600;
+.site-nav__lang-option:hover,
+.site-nav__menu-lang-option:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 .site-nav__lang-check {
   width: 14px;
   height: 14px;
   flex: none;
-  color: hsl(var(--landing-primary, 217 91% 60%));
 }
 
 .site-nav__menu-langs {
@@ -296,23 +289,8 @@
   border-radius: 9px;
   color: hsl(var(--landing-ink-muted, 215 16% 38%));
   font-size: 0.85rem;
-  font-weight: 500;
+  font-weight: 400;
   text-decoration: none;
-  transition:
-    background 0.15s ease,
-    color 0.15s ease;
-}
-
-.site-nav__menu-lang-option:hover,
-.site-nav__menu-lang-option:active {
-  background: hsl(var(--landing-ink, 0 0% 10%) / 0.05);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-}
-
-.site-nav__menu-lang-option[aria-current='true'] {
-  background: hsl(var(--landing-primary, 217 91% 60%) / 0.12);
-  color: hsl(var(--landing-ink, 0 0% 10%));
-  font-weight: 600;
 }
 
 /* Mobile menu primitives — hidden on desktop, revealed at <= 768px. */
@@ -434,18 +412,9 @@
     border-radius: 12px;
     color: hsl(var(--landing-ink, 0 0% 10%));
     font-size: 1.02rem;
-    font-weight: 600;
+    font-weight: 400;
     letter-spacing: -0.015em;
     text-decoration: none;
-    transition:
-      background 0.18s ease,
-      color 0.18s ease;
-  }
-
-  .site-nav__menu-link:hover,
-  .site-nav__menu-link:active {
-    background: hsl(var(--landing-ink, 0 0% 10%) / 0.05);
-    color: hsl(var(--landing-primary, 217 91% 60%));
   }
 
   .site-nav__menu-footer {
@@ -456,28 +425,6 @@
     margin-top: 0.35rem;
     padding: 0.75rem 0.9rem 0.15rem;
     border-top: 1px solid hsl(var(--landing-border, 214 32% 91%) / 0.45);
-  }
-
-  .site-nav__menu-secondary {
-    color: hsl(var(--landing-ink-muted, 215 16% 38%));
-    font-size: 0.9rem;
-    font-weight: 500;
-    text-decoration: none;
-    transition: color 0.18s ease;
-  }
-
-  .site-nav__menu-secondary:hover {
-    color: hsl(var(--landing-ink, 0 0% 10%));
-  }
-
-  .site-nav__menu-social {
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .site-nav__menu-social svg {
-    width: 1.35rem;
-    height: 1.35rem;
   }
 
   /*
@@ -535,15 +482,10 @@ html.dark .site-nav__backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .site-nav__link,
   .site-nav__lang-trigger,
   .site-nav__lang-chevron,
-  .site-nav__lang-option,
-  .site-nav__menu-lang-option,
   .site-nav__toggle,
   .site-nav__menu,
-  .site-nav__menu-link,
-  .site-nav__menu-secondary,
   .site-nav__backdrop {
     transition: none;
   }

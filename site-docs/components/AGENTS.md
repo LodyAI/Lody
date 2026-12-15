@@ -41,7 +41,9 @@ Screenshot notes live in
   on failure, reduced motion or data saving.
 - The hero and closing section share `landing-hero-download.tsx` and
   `landing-platform-download.ts`. The unhydrated primary link opens the
-  localized all-platform page. Preserve the Web App and Intel Mac links.
+  localized all-platform page. Keep one download action, with other platforms
+  and Intel Mac as text links. GitHub stays in the header. Keep the Web App,
+  X and Discord links in the footer, and the install command at `#connect`.
 - Featured agent marks follow the order of `BUILTIN_OPTIONS` in the
   product's Agent settings. Change the selection in
   `scripts/generate-landing-agents.mjs`, then run

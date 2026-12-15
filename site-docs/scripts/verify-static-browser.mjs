@@ -636,10 +636,12 @@ async function navigation() {
           await context.addInitScript(() => localStorage.setItem('theme', 'light'));
           const page = await context.newPage();
           const captures = new Set();
+          const inbox = new Set();
           page.on('request', (request) => {
             const { pathname } = new URL(request.url());
             if (/^\/landing\/(?:workspace|phone|handset|workflow\/machines)-/u.test(pathname))
               captures.add(pathname);
+            if (pathname.startsWith('/landing/workflow/inbox-')) inbox.add(pathname);
           });
           await page.goto(origin);
           await settled(page);
@@ -649,7 +651,7 @@ async function navigation() {
           await picker.scrollIntoViewIfNeeded();
           await picker.evaluate((image) => image.decode());
           const expected = mobile
-            ? ['/landing/phone-en-light.webp']
+            ? ['/landing/phone-sm-en-light.avif']
             : ['/landing/workspace-en-light.webp', '/landing/handset-en-light.webp'];
           assert.deepEqual(
             captures,
@@ -661,6 +663,11 @@ async function navigation() {
           const enlarged = page.getByRole('dialog').getByRole('img');
           await enlarged.evaluate((image) => image.decode());
           const href = await card.getAttribute('href');
+          assert.deepEqual(
+            [...inbox],
+            [href],
+            'Avoid fetching the opposite theme before hydration'
+          );
           assert.match(href, /-light\.webp$/u);
           assert.equal(await enlarged.getAttribute('src'), href);
           await page.keyboard.press('Escape');
@@ -685,6 +692,16 @@ async function navigation() {
           async () => {
             const page = await context.newPage();
             await page.goto(origin + (prefix || '/'));
+            // Before platform detection, the only hero action must still lead to a usable download.
+            const intro = page.locator('main section').first();
+            assert.deepEqual(
+              await intro
+                .getByRole('link')
+                .evaluateAll((links) => links.map((a) => a.getAttribute('href'))),
+              [`${prefix}/download/`]
+            );
+            assert.equal(await page.locator('main a[href="/login"]').count(), 0);
+            assert.equal(await page.locator('footer a[href="/login"]').count(), 1);
             await run(
               'App screenshot is visible before scrolling without JS ' +
                 `${prefix || '/'} ${mobile ? 'mobile' : 'desktop'}`,

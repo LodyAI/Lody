@@ -12,12 +12,10 @@ export type LandingCopy = {
   skipToContent: string;
   title: [string, string];
   lead: string | string[];
-  source: string;
   acp: string;
   workspace: string;
   agents: string;
   billing: string;
-  connect: string;
   devices: FeatureCopy & { alt: string };
   delegation: FeatureCopy & {
     related: string;
@@ -58,13 +56,12 @@ export type LandingCopy = {
     switching: [string, string];
     usage: [string, string];
   };
-  encryption: string;
   pricing: string;
   copyCommand: string;
   copied: string;
   close: string;
   download: string;
-  allPlatforms: string;
+  otherPlatforms: string;
   labels: PlatformDownloadLabels;
 };
 
@@ -73,18 +70,16 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
     skipToContent: 'Skip to content',
     title: ['One workspace', 'for all your coding agents'],
     lead: 'Use your existing subscription for Codex, Claude Code or Antigravity.\nRun agents on your own machines and hand\u00a0off live sessions to your team',
-    source: 'Open-source client on GitHub',
     acp: 'ACP agents',
     workspace:
       'A teammate asks for a save indicator after a Lody agent adds autosave and tests draft recovery.',
     agents: 'Bring your own subscription or API key',
     billing: 'Lody adds no markup to token costs',
-    connect: 'Connect a machine',
     devices: {
       alt: 'Four connected machines with CPU, memory and free disk space. Mac mini is selected at 6% CPU',
-      title: 'Put idle machines to work',
-      body: 'Compare CPU, memory and free disk space. Use Lody CLI from your terminal or CI to direct agents on any connected machine',
-      link: 'How end-to-end encryption works',
+      title: 'Connect all your devices',
+      body: 'Add a laptop or a shared server with one command',
+      link: 'End-to-end encrypted workspaces',
     },
     delegation: {
       title: 'Let one agent coordinate the rest',
@@ -122,7 +117,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'While your agents work',
+      title: 'Tools for everyday development',
       previous: 'Previous features',
       next: 'Next features',
       inspect: 'Enlarge screenshot',
@@ -145,13 +140,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['Track team usage', 'Compare token usage by member and model'],
     },
     pricing: 'Compare plans',
-    encryption:
-      'Only approved devices can read chats and files in an end-to-end encrypted workspace',
     copyCommand: 'Copy command',
     copied: 'Command copied',
     close: 'Get started for free',
     download: 'Download',
-    allPlatforms: 'All platforms',
+    otherPlatforms: 'Other platforms',
     labels: {
       macArm: 'Download for macOS',
       macIntel: 'Intel Mac',
@@ -159,7 +152,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: 'Download for Linux',
       ios: 'App Store',
       android: 'Android APK',
-      browser: 'Open Web App',
     },
   },
   zh: {
@@ -171,18 +163,16 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       '在自己的机器上运行，',
       '随时与队友共享会话、接力开发',
     ],
-    source: '在 GitHub 查看开源客户端',
     acp: 'ACP Agent',
     workspace:
       'Lody 中，Agent 实现了草稿自动保存，测试了断网和刷新后的恢复，队友接着建议加上保存提示。',
     agents: '沿用你的订阅或 API Key',
     billing: 'Lody 不对 Token 加价',
-    connect: '连接远程机器',
     devices: {
       alt: '四台已连接机器的 CPU、内存使用率和剩余磁盘空间，已选择 CPU 使用率为 6% 的 Mac mini',
-      title: '用上团队的闲置算力',
-      body: '查看 CPU、内存和剩余磁盘空间，选台空闲机器。用 Lody CLI 从终端或 CI 脚本调度各台机器上的 Agent',
-      link: '了解端到端加密',
+      title: '轻松连接你的所有设备',
+      body: '一条命令就能接入自己的电脑或团队的服务器',
+      link: '端到端加密工作区',
     },
     delegation: {
       title: '让 Agent 跨设备协作',
@@ -219,7 +209,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '任务跑起来之后',
+      title: '日常开发工具',
       previous: '上一组功能',
       next: '下一组功能',
       inspect: '放大截图',
@@ -239,12 +229,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['查看团队用量', '按成员和模型查看 Token 消耗'],
     },
     pricing: '查看价格',
-    encryption: '启用端到端加密后，只有授权设备能读取会话和文件',
     copyCommand: '复制命令',
     copied: '命令已复制',
     close: '立即免费开始',
     download: '下载 Lody',
-    allPlatforms: '全部平台',
+    otherPlatforms: '其他平台',
     labels: {
       macArm: '下载 macOS 版',
       macIntel: 'Intel Mac',
@@ -252,7 +241,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: '下载 Linux 版',
       ios: '前往 App Store',
       android: 'Android APK',
-      browser: '打开网页版',
     },
   },
   'zh-hant': {
@@ -264,18 +252,16 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       '在自己的電腦上執行，',
       '隨時與隊友分享對話、接力開發',
     ],
-    source: '在 GitHub 查看開源用戶端',
     acp: 'ACP Agent',
     workspace:
       '在 Lody 中，Agent 完成草稿自動儲存並測試離線與重新整理後的還原，隊友接著建議加上儲存提示。',
     agents: '沿用你的訂閱或 API 金鑰',
     billing: 'Lody 不加收 Token 費用',
-    connect: '連接遠端機器',
     devices: {
       alt: '四台已連線電腦的 CPU、記憶體使用率和剩餘磁碟空間，已選取 CPU 使用率為 6% 的 Mac mini',
-      title: '用上團隊的閒置算力',
-      body: '查看 CPU、記憶體和剩餘磁碟空間，挑一台空閒的電腦。在終端機或 CI 指令碼中用 Lody CLI 調度各台電腦上的 Agent',
-      link: '瞭解端對端加密',
+      title: '輕鬆連接你的所有裝置',
+      body: '用一行指令就能連接自己的電腦或團隊的伺服器',
+      link: '端對端加密工作區',
     },
     delegation: {
       title: '讓 Agent 跨裝置協作',
@@ -312,7 +298,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '任務開始後',
+      title: '日常開發工具',
       previous: '上一組功能',
       next: '下一組功能',
       inspect: '放大截圖',
@@ -332,12 +318,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['查看團隊用量', '依成員和模型查看 Token 用量'],
     },
     pricing: '查看價格',
-    encryption: '啟用端對端加密後，只有授權裝置能讀取對話和檔案',
     copyCommand: '複製指令',
     copied: '指令已複製',
     close: '立即免費開始',
     download: '下載 Lody',
-    allPlatforms: '所有平台',
+    otherPlatforms: '其他平台',
     labels: {
       macArm: '下載 macOS 版',
       macIntel: 'Intel Mac',
@@ -345,25 +330,22 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: '下載 Linux 版',
       ios: '前往 App Store',
       android: 'Android APK',
-      browser: '開啟網頁版',
     },
   },
   ja: {
     skipToContent: 'メインコンテンツへスキップ',
     title: ['コーディングエージェントを', 'ひとつの場所で'],
     lead: '自分のマシンでエージェントを実行。チームメイトはスマホからでも進行中のセッションを引き継げます',
-    source: 'GitHub でクライアントのソースを表示',
     acp: 'ACP 対応',
     workspace:
       'Lody でエージェントが下書きの自動保存を実装し、復元を検証。チームメイトが保存済みの表示を提案しています。',
     agents: 'お使いのサブスクリプションや API キーをそのまま利用',
     billing: 'Lody はトークン料金に上乗せしません',
-    connect: 'マシンを接続',
     devices: {
       alt: '接続済みの 4 台から CPU 使用率 6% の Mac mini を選択',
-      title: 'チームの空きマシンを活用',
-      body: 'CPU、メモリ、ディスクの空き容量を確認し、ターミナルや CI から Lody CLI で各マシンのエージェントを操作できます',
-      link: 'エンドツーエンド暗号化の仕組み',
+      title: 'すべてのデバイスを接続',
+      body: '手元のパソコンもチームのサーバーも、コマンドひとつで接続できます',
+      link: 'エンドツーエンド暗号化されたワークスペース',
     },
     delegation: {
       title: 'エージェントに分担を任せる',
@@ -401,7 +383,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '作業が進んでいる間に',
+      title: '日々の開発に役立つツール',
       previous: '前の機能',
       next: '次の機能',
       inspect: '画像を拡大',
@@ -421,13 +403,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['チームの使用量', 'メンバー別、モデル別にトークン数を比較'],
     },
     pricing: 'プランを比較',
-    encryption:
-      'エンドツーエンド暗号化を有効にすると、承認済みの端末だけが会話とファイルを読み取れます',
     copyCommand: 'コマンドをコピー',
     copied: 'コマンドをコピーしました',
     close: '今すぐ無料で始める',
     download: 'ダウンロード',
-    allPlatforms: 'すべてのプラットフォーム',
+    otherPlatforms: '他のプラットフォーム',
     labels: {
       macArm: 'macOS 版をダウンロード',
       macIntel: 'Intel Mac',
@@ -435,25 +415,22 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: 'Linux 版をダウンロード',
       ios: 'App Store',
       android: 'Android APK',
-      browser: 'Web アプリを開く',
     },
   },
   ko: {
     skipToContent: '본문으로 건너뛰기',
     title: ['코딩 에이전트를', '한 작업 공간에서'],
     lead: '내 컴퓨터에서 에이전트를 실행하세요. 팀원이 어떤 기기에서든 진행 중인 세션을 이어받을 수 있어요',
-    source: 'GitHub에서 오픈 소스 클라이언트 보기',
     acp: 'ACP 에이전트',
     workspace:
       'Lody에서 에이전트가 초안 자동 저장과 복원 테스트를 마치자 팀원이 저장 상태 표시를 제안합니다.',
     agents: '기존 구독이나 API 키를 그대로 사용하세요',
     billing: 'Lody는 토큰 요금에 수수료를 더하지 않습니다',
-    connect: '머신 연결',
     devices: {
       alt: '연결된 기기 4대 중 CPU 사용률이 6%인 Mac mini 선택',
-      title: '팀의 유휴 컴퓨터를 활용하세요',
-      body: 'CPU와 메모리 사용량, 남은 디스크 공간을 확인하고 터미널이나 CI에서 Lody CLI로 각 기기의 에이전트를 제어하세요',
-      link: '종단 간 암호화 알아보기',
+      title: '모든 기기를 간편하게 연결',
+      body: '명령어 하나로 내 컴퓨터나 팀 서버를 연결하세요',
+      link: '종단 간 암호화 워크스페이스',
     },
     delegation: {
       title: '한 에이전트에게 작업 분배 맡기기',
@@ -490,7 +467,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: '에이전트가 일하는 동안',
+      title: '매일 쓰는 개발 도구',
       previous: '이전 기능',
       next: '다음 기능',
       inspect: '스크린샷 확대',
@@ -510,12 +487,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['팀 사용량', '멤버와 모델별 토큰 사용량을 비교하세요'],
     },
     pricing: '요금제 비교',
-    encryption: '종단 간 암호화를 켜면 승인한 기기에서만 대화와 파일을 읽을 수 있습니다',
     copyCommand: '명령 복사',
     copied: '명령을 복사했습니다',
     close: '지금 무료로 시작하세요',
     download: 'Lody 다운로드',
-    allPlatforms: '모든 플랫폼',
+    otherPlatforms: '다른 플랫폼',
     labels: {
       macArm: 'macOS용 다운로드',
       macIntel: 'Intel Mac',
@@ -523,25 +499,22 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: 'Linux용 다운로드',
       ios: 'App Store에서 받기',
       android: 'Android APK',
-      browser: '웹 앱 열기',
     },
   },
   es: {
     skipToContent: 'Ir al contenido principal',
     title: ['Un solo espacio', 'para tus agentes de código'],
     lead: 'Ejecuta agentes en tus equipos y pasa la sesión en curso a un compañero para que la continúe desde cualquier dispositivo',
-    source: 'Cliente de código abierto en GitHub',
     acp: 'agentes ACP',
     workspace:
       'En Lody, un agente añade el guardado automático y prueba la recuperación de borradores. Una compañera pide un indicador de guardado.',
     agents: 'Usa tu suscripción o tu clave de API',
     billing: 'Lody no añade recargos al precio de los tokens',
-    connect: 'Conectar equipo',
     devices: {
       alt: 'Cuatro equipos conectados. Se ha elegido el Mac mini con un uso de CPU del 6 %',
-      title: 'Aprovecha los equipos libres',
-      body: 'Consulta el uso de CPU y memoria y el espacio libre en disco. Con Lody CLI puedes dirigir agentes en cada equipo desde la terminal o tu CI',
-      link: 'Cómo funciona el cifrado de extremo a extremo',
+      title: 'Conecta todos tus dispositivos',
+      body: 'Añade tu portátil o el servidor de tu equipo con un solo comando',
+      link: 'Espacios de trabajo con cifrado de extremo a extremo',
     },
     delegation: {
       title: 'Delega la coordinación en un agente',
@@ -579,7 +552,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Mientras trabajan tus agentes',
+      title: 'Herramientas para el día a día',
       previous: 'Funciones anteriores',
       next: 'Funciones siguientes',
       inspect: 'Ampliar captura',
@@ -611,13 +584,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['Consumo del equipo', 'Compara los tokens por persona y modelo'],
     },
     pricing: 'Comparar planes',
-    encryption:
-      'Con el cifrado de extremo a extremo, solo los dispositivos autorizados pueden leer chats y archivos',
     copyCommand: 'Copiar comando',
     copied: 'Comando copiado',
     close: 'Empieza gratis',
     download: 'Descargar Lody',
-    allPlatforms: 'Todas las plataformas',
+    otherPlatforms: 'Otras plataformas',
     labels: {
       macArm: 'Descargar para macOS',
       macIntel: 'Mac Intel',
@@ -625,25 +596,22 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: 'Descargar para Linux',
       ios: 'App Store',
       android: 'Android APK',
-      browser: 'Abrir app web',
     },
   },
   fr: {
     skipToContent: 'Aller au contenu principal',
     title: ['Un seul espace', 'pour vos agents de code'],
     lead: 'Lancez vos agents sur vos machines et passez le relais à un collègue en pleine session, sur n’importe quel appareil',
-    source: 'Client open source sur GitHub',
     acp: 'agents ACP',
     workspace:
       'Dans Lody, l’agent ajoute la sauvegarde automatique des brouillons et teste leur restauration. Une collègue propose un indicateur de sauvegarde.',
     agents: 'Utilisez votre abonnement ou votre clé API',
     billing: 'Lody ne majore pas le prix des tokens',
-    connect: 'Connecter une machine',
     devices: {
       alt: 'Quatre machines connectées. Le Mac mini sélectionné utilise 6 % de son processeur',
-      title: 'Profitez des machines disponibles',
-      body: 'Vérifiez la charge CPU, la mémoire et l’espace disque libre. Pilotez les agents de chaque machine via Lody CLI depuis le terminal ou votre CI',
-      link: 'Le chiffrement de bout en bout',
+      title: 'Connectez tous vos appareils',
+      body: 'Ajoutez votre ordinateur ou le serveur de votre équipe en une seule commande',
+      link: 'Espaces de travail chiffrés de bout en bout',
     },
     delegation: {
       title: 'Confiez la coordination à un agent',
@@ -681,7 +649,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Pendant que vos agents travaillent',
+      title: 'Vos outils de développement au quotidien',
       previous: 'Fonctions précédentes',
       next: 'Fonctions suivantes',
       inspect: 'Agrandir la capture',
@@ -710,13 +678,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['Consommation de l’équipe', 'Comparez les tokens par membre et par modèle'],
     },
     pricing: 'Comparer les offres',
-    encryption:
-      'Avec le chiffrement de bout en bout, seuls les appareils autorisés peuvent lire les conversations et les fichiers',
     copyCommand: 'Copier la commande',
     copied: 'Commande copiée',
     close: 'Commencez gratuitement',
     download: 'Télécharger',
-    allPlatforms: 'Toutes les plateformes',
+    otherPlatforms: 'Autres plateformes',
     labels: {
       macArm: 'Télécharger pour macOS',
       macIntel: 'Mac Intel',
@@ -724,25 +690,22 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: 'Télécharger pour Linux',
       ios: 'App Store',
       android: 'Android APK',
-      browser: "Ouvrir l'app web",
     },
   },
   ru: {
     skipToContent: 'Перейти к основному содержимому',
     title: ['Ваши ИИ-агенты', 'в одном пространстве'],
     lead: 'Запускайте агентов на своих компьютерах и передавайте сеанс коллеге, даже если у него под рукой только телефон',
-    source: 'Открытый код клиента на GitHub',
     acp: 'агенты ACP',
     workspace:
       'В Lody агент добавил автосохранение и проверил восстановление черновика. Коллега предлагает показывать статус сохранения.',
     agents: 'Используйте свою подписку или API-ключ',
     billing: 'Lody не делает наценку на токены',
-    connect: 'Подключить машину',
     devices: {
       alt: 'Из четырёх подключённых машин выбран Mac mini с загрузкой процессора 6 %',
-      title: 'Задействуйте свободные машины',
-      body: 'Проверьте загрузку процессора, память и место на диске. Управляйте агентами на подключённых машинах через Lody CLI из терминала или CI',
-      link: 'Как устроено сквозное шифрование',
+      title: 'Подключите все свои устройства',
+      body: 'Добавьте ноутбук или сервер команды одной командой',
+      link: 'Рабочие пространства со сквозным шифрованием',
     },
     delegation: {
       title: 'Поручите координацию одному агенту',
@@ -779,7 +742,7 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       },
     },
     workflow: {
-      title: 'Пока агенты работают',
+      title: 'Инструменты для повседневной разработки',
       previous: 'Предыдущие функции',
       next: 'Следующие функции',
       inspect: 'Увеличить снимок',
@@ -808,13 +771,11 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       usage: ['Расход токенов', 'Сравните расход по участникам и моделям'],
     },
     pricing: 'Сравнить тарифы',
-    encryption:
-      'При сквозном шифровании только одобренные устройства могут читать переписку и файлы',
     copyCommand: 'Скопировать команду',
     copied: 'Команда скопирована',
     close: 'Начните бесплатно',
     download: 'Скачать Lody',
-    allPlatforms: 'Все платформы',
+    otherPlatforms: 'Другие платформы',
     labels: {
       macArm: 'Скачать для macOS',
       macIntel: 'Intel Mac',
@@ -822,7 +783,6 @@ export const LANDING_COPY: Record<SiteLocale, LandingCopy> = {
       linux: 'Скачать для Linux',
       ios: 'App Store',
       android: 'Android APK',
-      browser: 'В браузере',
     },
   },
 };

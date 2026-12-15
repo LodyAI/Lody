@@ -32,14 +32,7 @@ export const Route = createRootRoute({
       { name: 'twitter:image', content: 'https://lody.ai/og-image.png' },
     ],
     links: [
-      { rel: 'icon', href: '/favicon.ico', sizes: 'any' },
-      { rel: 'icon', href: '/favicon-light.svg', type: 'image/svg+xml' },
-      {
-        rel: 'icon',
-        href: '/favicon-dark.svg',
-        type: 'image/svg+xml',
-        media: '(prefers-color-scheme: dark)',
-      },
+      { rel: 'icon', href: '/favicon.svg', type: 'image/svg+xml', sizes: 'any' },
       { rel: 'apple-touch-icon', href: '/_docs-assets/logo-180.png' },
     ],
     scripts: [

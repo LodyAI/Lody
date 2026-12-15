@@ -1,19 +1,28 @@
 import { SiteAnchor } from '@site/components/site-anchor';
-/**
- * Shared site footer — same structure as the homepage underwater footer:
- * copyright, support / terms / privacy / GitHub / X.
- * Product nav lives in SiteNav only.
- */
-
-import { X_HANDLE, X_HREF, XIcon } from './x-mark';
 import { GITHUB_REPO_URL } from '@site/lib/github';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
+
+import { GithubMark } from './github-mark';
+import { X_HANDLE, X_HREF, XIcon } from './x-mark';
+
+const DISCORD_HREF = 'https://discord.gg/E8mZtMu38s';
+
+// Official Discord brand mark (simple-icons). Lucide dropped brand glyphs, so we
+// inline the path and fill with currentColor to inherit the link color.
+function DiscordIcon() {
+  return (
+    <svg aria-hidden="true" fill="currentColor" focusable="false" viewBox="0 0 24 24">
+      <path d="M20.317 4.3698a19.7913 19.7913 0 0 0-4.8851-1.5152.0741.0741 0 0 0-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 0 0-.0785-.037 19.7363 19.7363 0 0 0-4.8852 1.515.0699.0699 0 0 0-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 0 0 .0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 0 0 .0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 0 0-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 0 1-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 0 1 .0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 0 1 .0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 0 1-.0066.1276 12.2986 12.2986 0 0 1-1.873.8914.0766.0766 0 0 0-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 0 0 .0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 0 0 .0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 0 0-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z" />
+    </svg>
+  );
+}
 
 export type SiteFooterLocale = SiteLocale;
 
 type SiteFooterCopy = {
   rights: string;
   footerNav: string;
+  webApp: string;
   support: string;
   terms: string;
   privacy: string;
@@ -23,6 +32,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   en: {
     rights: '© 2026 Lody',
     footerNav: 'Footer',
+    webApp: 'Open Web App',
     support: 'Support',
     terms: 'Terms',
     privacy: 'Privacy',
@@ -30,6 +40,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   zh: {
     rights: '© 2026 Lody',
     footerNav: '页脚',
+    webApp: '打开网页版',
     support: '支持',
     terms: '条款',
     privacy: '隐私',
@@ -37,6 +48,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   'zh-hant': {
     rights: '© 2026 Lody',
     footerNav: '頁尾',
+    webApp: '開啟網頁版',
     support: '支援',
     terms: '條款',
     privacy: '隱私',
@@ -44,6 +56,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   ja: {
     rights: '© 2026 Lody',
     footerNav: 'フッター',
+    webApp: 'Web アプリを開く',
     support: 'サポート',
     terms: '利用規約',
     privacy: 'プライバシー',
@@ -51,6 +64,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   ko: {
     rights: '© 2026 Lody',
     footerNav: '푸터',
+    webApp: '웹 앱 열기',
     support: '지원',
     terms: '이용약관',
     privacy: '개인정보처리방침',
@@ -58,6 +72,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   es: {
     rights: '© 2026 Lody',
     footerNav: 'Pie de página',
+    webApp: 'Abrir app web',
     support: 'Soporte',
     terms: 'Términos',
     privacy: 'Privacidad',
@@ -65,6 +80,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   fr: {
     rights: '© 2026 Lody',
     footerNav: 'Pied de page',
+    webApp: "Ouvrir l'app web",
     support: 'Assistance',
     terms: 'Conditions',
     privacy: 'Confidentialité',
@@ -72,6 +88,7 @@ const copy: Record<SiteLocale, SiteFooterCopy> = {
   ru: {
     rights: '© 2026 Lody',
     footerNav: 'Нижняя навигация',
+    webApp: 'В браузере',
     support: 'Поддержка',
     terms: 'Условия',
     privacy: 'Конфиденциальность',
@@ -86,21 +103,39 @@ export function SiteFooter({ locale }: { locale: SiteFooterLocale }) {
       <div className="underwater-footer__inner">
         <p className="underwater-footer__rights">{t.rights}</p>
         <nav className="underwater-footer__links" aria-label={t.footerNav}>
+          <SiteAnchor href="/login">{t.webApp}</SiteAnchor>
           <SiteAnchor href={localizeSitePath('/support', locale)}>{t.support}</SiteAnchor>
           <SiteAnchor href={localizeSitePath('/terms', locale)}>{t.terms}</SiteAnchor>
           <SiteAnchor href={localizeSitePath('/privacy', locale)}>{t.privacy}</SiteAnchor>
-          <SiteAnchor href={GITHUB_REPO_URL} rel="noreferrer" target="_blank">
-            GitHub
-          </SiteAnchor>
-          <SiteAnchor
-            className="site-footer__x"
-            href={X_HREF}
-            aria-label={`X @${X_HANDLE}`}
-            rel="noreferrer"
-            target="_blank"
-          >
-            <XIcon />@{X_HANDLE}
-          </SiteAnchor>
+          <span className="site-footer__community">
+            <SiteAnchor
+              className="site-footer__social"
+              href={GITHUB_REPO_URL}
+              rel="noreferrer"
+              target="_blank"
+            >
+              <GithubMark />
+              GitHub
+            </SiteAnchor>
+            <SiteAnchor
+              className="site-footer__social"
+              href={X_HREF}
+              aria-label={`X @${X_HANDLE}`}
+              rel="noreferrer"
+              target="_blank"
+            >
+              <XIcon />@{X_HANDLE}
+            </SiteAnchor>
+            <SiteAnchor
+              className="site-footer__social"
+              href={DISCORD_HREF}
+              rel="noreferrer"
+              target="_blank"
+            >
+              <DiscordIcon />
+              Discord
+            </SiteAnchor>
+          </span>
         </nav>
       </div>
     </footer>

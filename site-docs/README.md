@@ -31,9 +31,10 @@ builds to `site-docs/out/client`. Binding rules live in
 - `components/promo-banner.tsx` and `components/use-public-promo.ts` — narrow
   dismissible promotional strip below the fixed landing nav and shared client fetch
   for `/api/billing/public-promo`.
-- `components/landing-hero-download.tsx` renders the download and Web App links
-  in both places and the GitHub repository link in the hero. Unknown platforms
-  link to the localized download page.
+- `components/landing-hero-download.tsx` renders a single download action in
+  the hero and closing section. Unknown platforms open the localized download
+  page. GitHub stays in the top navigation. The footer links to the Web App,
+  X and Discord.
 - `components/article-content.tsx` imports the browser MDX collections during
   article loading. `components/docs-page.tsx` renders the docs layout. The
   homepage loads neither the MDX registry nor the docs layout.

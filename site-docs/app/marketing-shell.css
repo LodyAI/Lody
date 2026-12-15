@@ -199,7 +199,6 @@ html.dark .marketing-atmosphere {
   color: hsl(var(--landing-ink-muted));
 }
 
-.marketing-shell .site-nav__link:hover,
 .marketing-shell .site-nav__theme-toggle:hover {
   color: hsl(var(--landing-ink));
   background: transparent;

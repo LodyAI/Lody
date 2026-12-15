@@ -14,14 +14,12 @@ import {
   Users,
 } from 'lucide-react';
 import { useEffect, useRef, type CSSProperties, type ReactNode, type PointerEvent } from 'react';
-import { useHydrated } from '@tanstack/react-router';
-import { useTheme } from 'fumadocs-ui/provider/base';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
 import { LANDING_AGENTS, type LandingAgent } from './landing-agents.generated';
 import { LANDING_COPY, type FeatureCopy, type LandingCopy } from './landing-copy';
 import { LandingDownloads } from './landing-hero-download';
-import { CopyCommand, FeatureRail } from './landing-interactions';
+import { CopyCommand, FeatureRail, ThemedCapture } from './landing-interactions';
 import { LightRibbon } from './landing-ribbon';
 import { OptionalEnhancement } from './optional-enhancement';
 import { LandingPromoBanner } from './promo-banner';
@@ -49,6 +47,14 @@ function Workspace({ language, copy }: { language: ScreenshotLanguage; copy: Lan
                   srcSet="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'/%3E"
                 />
               )}
+              <source
+                media="(max-width: 620px)"
+                type="image/avif"
+                srcSet={`/landing/phone-sm-${key}.avif 688w, /landing/phone-${key}.avif 804w`}
+                sizes="(max-width: 444px) calc(85vw - 10px), 368px"
+                width={402}
+                height={874}
+              />
               <source
                 media="(max-width: 620px)"
                 srcSet={`/landing/phone-${key}.webp`}
@@ -91,38 +97,6 @@ function AgentMark({ agent }: { agent: LandingAgent }) {
       aria-hidden="true"
       dangerouslySetInnerHTML={{ __html: agent.svg }}
     />
-  );
-}
-
-function WorkflowCapture({
-  name,
-  language,
-  alt,
-}: {
-  name: 'machines' | 'annotation';
-  language: SiteLocale;
-  alt: string;
-}) {
-  const [width, height] = name === 'annotation' ? [486, 304] : [309, 273];
-  const base = `/landing/workflow/${name}-${language}`;
-  const props = {
-    className: 'landing-capture',
-    width,
-    height,
-    alt,
-    loading: 'lazy',
-    fetchPriority: 'low',
-    decoding: 'async',
-  } as const;
-  return (
-    <>
-      <img {...props} data-theme="dark" src={`${base}.webp`} />
-      <picture className="landing-capture-light">
-        {/* Without scripts the site stays dark and browsers ignore loading="lazy". */}
-        <source media="(scripting: none)" srcSet={`${base}.webp`} />
-        <img {...props} data-theme="light" src={`${base}-light.webp`} />
-      </picture>
-    </>
   );
 }
 
@@ -321,7 +295,7 @@ function Feature({
   );
 }
 
-function Handoff({ locale, capture }: { locale: SiteLocale; capture: string }) {
+function Handoff({ locale, language }: { locale: SiteLocale; language: ScreenshotLanguage }) {
   const t = LANDING_COPY[locale].team;
   return (
     <section id="team" className="landing-handoff">
@@ -333,24 +307,12 @@ function Handoff({ locale, capture }: { locale: SiteLocale; capture: string }) {
         <div>
           <div className="landing-handoff__scene">
             <div className="landing-review">
-              <img
-                src={`/landing/review-${capture}.webp`}
-                loading="lazy"
-                fetchPriority="low"
-                decoding="async"
-                width={370}
-                height={164}
-                alt=""
-              />
-              <img
+              <ThemedCapture base={`/landing/review-${language}`} width={370} height={164} />
+              <ThemedCapture
                 className="landing-review__reply"
-                src={`/landing/reply-${capture}.webp`}
+                base={`/landing/reply-${language}`}
                 width={352}
                 height={116}
-                loading="lazy"
-                fetchPriority="low"
-                decoding="async"
-                alt=""
               />
             </div>
           </div>
@@ -366,7 +328,13 @@ function Handoff({ locale, capture }: { locale: SiteLocale; capture: string }) {
         </div>
         <div>
           <div className="landing-handoff__scene">
-            <WorkflowCapture name="annotation" language={locale} alt={t.annotation} />
+            <ThemedCapture
+              className="landing-capture"
+              base={`/landing/workflow/annotation-${locale}`}
+              width={486}
+              height={304}
+              alt={t.annotation}
+            />
           </div>
           <h3>{t.preview.title}</h3>
           <p>{t.preview.body}</p>
@@ -489,8 +457,6 @@ function AgentWorkflow({ locale }: { locale: SiteLocale }) {
 export function LandingPage({ locale }: { locale: SiteLocale }) {
   const t = LANDING_COPY[locale];
   const language = locale === 'zh' || locale === 'zh-hant' ? locale : 'en';
-  const { resolvedTheme } = useTheme();
-  const capture = useHydrated() && resolvedTheme === 'light' ? `${language}-light` : language;
   return (
     <div className="landing-home" data-locale={locale}>
       <SiteAnchor className="landing-skip" href="#main-content">
@@ -540,25 +506,28 @@ export function LandingPage({ locale }: { locale: SiteLocale }) {
             copy={t.devices}
             href={localizeSitePath('/docs/encrypted-workspaces', locale)}
             command={
-              <>
-                <div className="landing-terminal">
-                  <CopyCommand
-                    label={t.copyCommand}
-                    confirmation={t.copied}
-                    command={`curl -fsSL ${import.meta.env.LODY_INSTALL_URL} | sh`}
-                  />
-                </div>
-                <p className="landing-encryption">{t.encryption}</p>
-              </>
+              <div className="landing-terminal">
+                <CopyCommand
+                  label={t.copyCommand}
+                  confirmation={t.copied}
+                  command={`curl -fsSL ${import.meta.env.LODY_INSTALL_URL} | sh`}
+                />
+              </div>
             }
           >
-            <WorkflowCapture name="machines" alt={t.devices.alt} language={language} />
+            <ThemedCapture
+              className="landing-capture"
+              base={`/landing/workflow/machines-${language}`}
+              width={309}
+              height={273}
+              alt={t.devices.alt}
+            />
           </Feature>
           <Feature copy={t.delegation} href={localizeSitePath('/docs/agent-collaboration', locale)}>
             <Dispatch locale={locale} />
           </Feature>
-          <FeatureRail copy={t.workflow} capture={capture} />
-          <Handoff locale={locale} capture={capture} />
+          <FeatureRail copy={t.workflow} language={language} />
+          <Handoff locale={locale} language={language} />
           <AgentWorkflow locale={locale} />
         </div>
         <section className="landing-close">

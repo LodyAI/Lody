@@ -2,7 +2,8 @@
 // Developer-only. Use a local product Storybook (optionally --notes) or
 // --ios <folder> with native captures, never during a site build.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, devices } from 'playwright-core';
@@ -26,6 +27,27 @@ function encode(input, name, options = ['-lossless', '-z', '7']) {
   console.log(name);
 }
 
+// Generate both density choices from the original simulator PNG, not from
+// the fallback WebP. This offline step runs alongside the iOS simulator.
+function encodePhone(input, suffix) {
+  const temp = mkdtempSync(join(tmpdir(), 'lody-phone-'));
+  try {
+    for (const [prefix, width] of [
+      ['phone-sm', 688],
+      ['phone', 804],
+    ]) {
+      const output = fileURLToPath(
+        new URL(`../public/landing/${prefix}-${suffix}.avif`, import.meta.url)
+      );
+      const resized = join(temp, 'phone.png');
+      execFileSync('sips', ['--resampleWidth', String(width), input, '--out', resized]);
+      execFileSync('avifenc', ['-s', '6', '-q', '65', '-y', '444', resized, output]);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
 // Native captures are independent of Storybook. Never substitute a web viewport
 // for either iPhone display, even on a machine without Xcode.
 if (source === '--ios') {
@@ -37,10 +59,12 @@ if (source === '--ios') {
       ['handset', 402],
     ]) {
       const name = `${screen}-${suffix}${variant}`;
-      const png = readFileSync(join(folder, name + '.png'));
+      const path = join(folder, name + '.png');
+      const png = readFileSync(path);
       if (png.readUInt32BE(16) !== 1206 || png.readUInt32BE(20) !== 2622) {
         throw new Error(`${name} must be a full iPhone 17 Pro capture`);
       }
+      if (screen === 'phone') encodePhone(path, suffix + variant);
       encode(png, name, ['-q', '93', '-m', '6', '-sharp_yuv', '-resize', String(width), '0']);
     }
   }

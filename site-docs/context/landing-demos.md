@@ -1,9 +1,9 @@
 # Homepage screenshots, illustrations and scrolling
 
-The static HTML shows the top of the App in the first viewport. Platform
-downloads and the Web App link work before hydration. The hero screenshots stay
-level while scrolling or moving the pointer and never request a motion sensor.
-The remote machine link jumps to the install command at `#connect`.
+The static HTML shows the top of the App in the first viewport. The localized
+download link and the Web App link in the footer work before hydration. The hero
+screenshots stay level while scrolling or moving the pointer and never request
+a motion sensor. The remote install command lives at `#connect`.
 Show the featured agents in settings order and the ACP runtime guide together in
 the subscription section below the workspace screenshot.
 
@@ -45,17 +45,19 @@ conversation showing the recovery tests as `phone-<locale>.png`, and the
 follow-up with the offline label selected in the native Questions sheet as
 `handset-<locale>.png`. Repeat in light mode with `-light` before `.png`.
 Use `en`, `zh` and `zh-hant` for all twelve PNGs. Other site languages use
-the English images.
+the English images. Run the native capture step on macOS with `sips`,
+`avifenc` (libavif 1.x) and `cwebp`. Browsers pick the 688 or 804 pixel AVIF
+according to screen width and pixel density, with the 804 pixel WebP as fallback.
 
 ```sh
 pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs --ios /path/to/native-pngs
 pnpm --filter @lody/site-docs exec node scripts/capture-landing.mjs --ios /path/to/native-pngs --light
 ```
 
-| WebP in `public/landing/` | Source                               | Reference dimensions          |
+| Files in `public/landing/` | Source                               | Reference dimensions          |
 | ------------------------- | ------------------------------------ | ----------------------------- |
 | `workspace-*`             | Desktop conversation                 | 1260 × 844 at 1× and 2×       |
-| `phone-*`                 | Native iOS conversation              | 402 × 874 at 2×               |
+| `phone-*`                 | Native iOS conversation              | 688 or 804 pixels wide        |
 | `handset-*`               | Native iOS question                  | 402 × 874 at 1×               |
 | `review-*` and `reply-*`  | File list and teammate reply         | 370 × 164 and 352 × 116 at 2× |
 | `today-*`                 | Today / With conversations / Landing | 466 × 250 at 2×               |
@@ -135,6 +137,7 @@ and survives a failed module load or lost rendering context.
    Move a mouse across both glass panels. The nearest edge lifts, then returns
    to rest on exit. Check touch scrolling, reduced motion and the static view
    without JavaScript. None should tilt or prompt for sensor access.
-4. Follow the remote machine link, copy the command and compare it with the
-   installer in the CLI documentation. Check the collaboration, encryption,
+4. Confirm the hero offers one download action and the Web App, X and Discord
+   links are in the footer. Copy the command from `#connect` and compare it
+   with the CLI installer. Check the collaboration, encryption,
    and sharing links. Open the Today card in the feature list.

@@ -18,7 +18,6 @@ export type PlatformDownloadLabels = {
   linux: string;
   ios: string;
   android: string;
-  browser: string;
 };
 
 export type PrimaryDownloadAction = {

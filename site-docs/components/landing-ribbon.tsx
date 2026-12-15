@@ -44,6 +44,7 @@ export function LightRibbon({ hero = false }: { hero?: boolean }) {
           width={1920}
           height={880}
           loading={hero ? 'eager' : 'lazy'}
+          fetchPriority={hero ? 'high' : 'low'}
           decoding="async"
         />
       </picture>

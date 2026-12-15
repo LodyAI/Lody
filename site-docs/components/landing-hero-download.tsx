@@ -1,9 +1,7 @@
-import { ArrowUpRight, Download, Terminal } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { useEffect, useState } from 'react';
-import { GITHUB_REPO_URL } from '@site/lib/github';
 import { SiteAnchor } from '@site/components/site-anchor';
 import { localizeSitePath, type SiteLocale } from '@site/src/site-pages/shared';
-import { GithubMark } from './github-mark';
 import { LANDING_COPY } from './landing-copy';
 import {
   DOWNLOAD_BASE,
@@ -46,27 +44,21 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
 
   return (
     <div className="landing-downloads">
-      <div className="landing-downloads__buttons">
-        <SiteAnchor
-          className="landing-button landing-button--primary"
-          href={primary.href}
-          title={hero ? undefined : primary.label}
-          download={primary.download}
-          {...(primary.external ? { target: '_blank', rel: 'noreferrer' } : {})}
-        >
-          <PlatformIcon platform={primary.key} />
-          {hero ? primary.label : t.download}
-        </SiteAnchor>
-        <SiteAnchor className="landing-button landing-button--web" href="/login">
-          {t.labels.browser}
-          <ArrowUpRight aria-hidden="true" size={17} />
-        </SiteAnchor>
-      </div>
+      <SiteAnchor
+        className="landing-button"
+        href={primary.href}
+        title={hero ? undefined : primary.label}
+        download={primary.download}
+        {...(primary.external ? { target: '_blank', rel: 'noreferrer' } : {})}
+      >
+        <PlatformIcon platform={primary.key} />
+        {hero ? primary.label : t.download}
+      </SiteAnchor>
       <div className="landing-downloads__more">
         {primary.key !== 'browser' && (
-          <SiteAnchor href={allPlatforms.href}>{t.allPlatforms}</SiteAnchor>
+          <SiteAnchor href={allPlatforms.href}>{t.otherPlatforms}</SiteAnchor>
         )}
-        {!hero && primary.key === 'mac-arm' && (
+        {primary.key === 'mac-arm' && (
           <>
             <span aria-hidden="true">·</span>
             <SiteAnchor href={`${DOWNLOAD_BASE}/Lody-latest-x64.dmg`} download>
@@ -74,26 +66,11 @@ export function LandingDownloads({ locale, hero = false }: { locale: SiteLocale;
             </SiteAnchor>
           </>
         )}
-        {primary.key !== 'browser' && <span aria-hidden="true">·</span>}
-        {hero ? (
+        {!hero && (
           <>
-            <a href="#connect">
-              <Terminal aria-hidden="true" size={14} />
-              {t.connect}
-            </a>
-            <SiteAnchor
-              className="landing-source"
-              href={GITHUB_REPO_URL}
-              title={t.source}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <GithubMark />
-              GitHub
-            </SiteAnchor>
+            {primary.key !== 'browser' && <span aria-hidden="true">·</span>}
+            <SiteAnchor href={localizeSitePath('/price', locale)}>{t.pricing}</SiteAnchor>
           </>
-        ) : (
-          <SiteAnchor href={localizeSitePath('/price', locale)}>{t.pricing}</SiteAnchor>
         )}
       </div>
     </div>
