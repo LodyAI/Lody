@@ -29,10 +29,7 @@ import { Tooltip } from '@lody/ui/tooltip';
 import { SessionSendProgressRing } from '@/components/sidebar-row-shared';
 import { QueuedImagePreview, type QueuedImageBlock } from './queued-image-preview';
 import { QUEUE_LINE, queuePreviewStyle, queueSurface } from './surface';
-import {
-  resolveQueuedItemPrimaryAction,
-  shouldShowQueuedItemSteer,
-} from './queued-message-steer';
+import { resolveQueuedItemPrimaryAction, shouldShowQueuedItemSteer } from './queued-message-steer';
 import { QueuedMessageDetails, type QueuedRunConfigSummary } from './queued-message-details';
 import { themeFontWeight, themeShadow, themeSpace } from '../../../style/theme-scale.stylex';
 
