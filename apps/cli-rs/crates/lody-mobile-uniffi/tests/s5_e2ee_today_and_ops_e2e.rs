@@ -142,6 +142,8 @@ struct MockConvexState {
     sharing_heads: BTreeMap<String, Value>,
     staged_groups: BTreeMap<String, Value>,
     called_paths: Vec<String>,
+    fail_content_streams_token: bool,
+    streams_gateway_url: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -543,6 +545,26 @@ async fn handle_convex_rpc(
                     "revision": 1,
                     "status": "EnvelopeStored",
                 }
+            })
+        }
+        "e2eeContent:contentStreamsToken" => {
+            if st.fail_content_streams_token {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "status": "error", "errorMessage": "offline simulated 503" })),
+                );
+            }
+            let gw = st
+                .streams_gateway_url
+                .clone()
+                .unwrap_or_else(|| "https://streams.invalid".to_string());
+            json!({
+                "token": "streams-tok-s5-1",
+                "attachmentToken": "att-tok-s5-1",
+                "bucketId": "lody-ec",
+                "gatewayBaseUrl": gw,
+                "expiresIn": 300,
+                "expiresAt": 4_102_444_800_000u64,
             })
         }
         other => json!({ "ok": true, "unhandledPath": other }),
@@ -2415,4 +2437,484 @@ async fn s5_collab_discovery_settings_schedules_and_code_collab_rpcs() {
     );
     runtime_no_rpc.stop().await.expect("stop no rpc");
     drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn e2ee_encrypted_workspace_today_persists_across_cold_restart_without_writer_not_bound() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let (addr, _srv, srv_handle) = rt.block_on(spawn_mock_convex());
+    let origin = format!("http://{addr}");
+    let data_dir = fresh_disk_dir("e2ee-today-persist");
+    let user = "owner-today-e2ee";
+    let date = "2026-12-16";
+
+    let ws_id = {
+        let client = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "srv-e2ee-today".to_string(),
+            base_data_dir: data_dir.to_string_lossy().to_string(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-e2ee-today".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin.clone(),
+            streams_sync_url: None,
+            user_id: Some(user.to_string()),
+        })
+        .expect("open e2ee today client 1");
+        client
+            .start_v2(
+                Box::new(StaticAuthBridge("tok-e2ee-today".to_string())),
+                Some(Box::new(MemoryKekBridge)),
+                None,
+                Box::new(RecordingEventsV2::default()),
+            )
+            .expect("start e2ee today 1");
+
+        let created: Value = serde_json::from_str(
+            &client
+                .runtime_call(
+                    "e2eeCreateWorkspace".to_string(),
+                    json!({
+                        "name": "Encrypted Today Vault",
+                        "recoveryPassword": "Today-Strong-Password-1!",
+                    })
+                    .to_string(),
+                )
+                .expect("e2eeCreateWorkspace"),
+        )
+        .expect("parse created");
+        let ws_id = created["workspaceId"].as_str().expect("ws_id").to_string();
+
+        let _opened = client
+            .today_open_page(ws_id.clone(), user.to_string(), date.to_string(), None)
+            .expect("today_open_page on unlocked E2EE workspace");
+
+        let inserted = client
+            .today_command(
+                ws_id.clone(),
+                user.to_string(),
+                date.to_string(),
+                MobileTodayCommand::InsertFirst {
+                    text: Some("Encrypted Today Persistence Check".to_string()),
+                    parent_id: None,
+                },
+            )
+            .expect("today_command write on encrypted workspace must NOT fail with WriterNotBound");
+        assert!(inserted.changed);
+        assert!(
+            inserted
+                .page
+                .visible
+                .iter()
+                .any(|row| row.text == "Encrypted Today Persistence Check")
+        );
+
+        let dates_1 = client
+            .today_list_dates(ws_id.clone(), user.to_string())
+            .expect("today_list_dates in encrypted workspace");
+        assert!(dates_1.dates.iter().any(|d| d == date));
+
+        client.stop().expect("stop e2ee today 1");
+        ws_id
+    };
+
+    // Cold restart client on SAME data_dir, unlock E2EE workspace, and read back persisted Today entry.
+    {
+        let client2 = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "srv-e2ee-today".to_string(),
+            base_data_dir: data_dir.to_string_lossy().to_string(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-e2ee-today".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin,
+            streams_sync_url: None,
+            user_id: Some(user.to_string()),
+        })
+        .expect("open e2ee today client 2");
+        client2
+            .start_v2(
+                Box::new(StaticAuthBridge("tok-e2ee-today".to_string())),
+                Some(Box::new(MemoryKekBridge)),
+                None,
+                Box::new(RecordingEventsV2::default()),
+            )
+            .expect("start e2ee today 2");
+
+        client2
+            .execute_json(
+                json!({
+                    "schemaVersion": 1,
+                    "command": {
+                        "domain": "e2ee",
+                        "workspace_id": ws_id,
+                        "action": "unlock",
+                        "payload": {}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("unlock E2EE workspace after cold restart");
+
+        let dates_2 = client2
+            .today_list_dates(ws_id.clone(), user.to_string())
+            .expect("today_list_dates after cold restart");
+        assert!(
+            dates_2.dates.iter().any(|d| d == date),
+            "persisted Today date missing from encrypted :meta Flock after cold restart: {:?}",
+            dates_2.dates
+        );
+
+        let reopened = client2
+            .today_open_page(ws_id, user.to_string(), date.to_string(), None)
+            .expect("reopen encrypted Today page without cache");
+        assert!(
+            reopened
+                .visible
+                .iter()
+                .any(|row| row.text == "Encrypted Today Persistence Check"),
+            "encrypted Today entry must persist across cold restart: {:?}",
+            reopened.visible
+        );
+
+        client2.stop().expect("stop e2ee today 2");
+    }
+
+    srv_handle.abort();
+    drop(std::fs::remove_dir_all(&data_dir));
+}
+
+#[test]
+fn workspace_read_only_allows_e2ee_unlock_and_sync_while_blocking_writes() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let (addr, srv, srv_handle) = rt.block_on(spawn_mock_convex());
+    let origin = format!("http://{addr}");
+    srv.state.lock().expect("state").streams_gateway_url = Some(format!("{origin}/streams"));
+    let data_dir = fresh_disk_dir("e2ee-viewer-ro");
+    let user = "viewer-user-1";
+
+    // Boot 1 (owner): create encrypted workspace so local device custody exists on disk.
+    let ws_id = {
+        let owner = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "srv-ro-test".to_string(),
+            base_data_dir: data_dir.to_string_lossy().to_string(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-ro".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin.clone(),
+            streams_sync_url: Some(format!("{origin}/streams")),
+            user_id: Some(user.to_string()),
+        })
+        .expect("open owner");
+        owner
+            .start_v2(
+                Box::new(StaticAuthBridge("tok-ro".to_string())),
+                Some(Box::new(MemoryKekBridge)),
+                None,
+                Box::new(RecordingEventsV2::default()),
+            )
+            .expect("start owner");
+        let created: Value = serde_json::from_str(
+            &owner
+                .runtime_call(
+                    "e2eeCreateWorkspace".to_string(),
+                    json!({ "name": "Viewer Vault", "recoveryPassword": "Viewer-Password-1!" })
+                        .to_string(),
+                )
+                .expect("create workspace"),
+        )
+        .expect("parse");
+        let ws = created["workspaceId"].as_str().expect("ws").to_string();
+        owner.stop().expect("stop owner");
+        ws
+    };
+
+    // Boot 2 (viewer / guest): set_workspace_read_only(true) with read_only_offline: false!
+    // Must allow E2EE unlock, contentStreamsToken / attachment token, and read RPCs,
+    // while rejecting workspace writes with Forbidden("workspace_read_only").
+    {
+        let viewer = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "srv-ro-test".to_string(),
+            base_data_dir: data_dir.to_string_lossy().to_string(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-ro".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin.clone(),
+            streams_sync_url: Some(format!("{origin}/streams")),
+            user_id: Some(user.to_string()),
+        })
+        .expect("open viewer");
+        viewer
+            .set_workspace_read_only(true)
+            .expect("set workspace_read_only");
+        assert!(viewer.workspace_read_only());
+
+        viewer
+            .start_v2(
+                Box::new(StaticAuthBridge("tok-ro".to_string())),
+                Some(Box::new(MemoryKekBridge)),
+                None,
+                Box::new(RecordingEventsV2::default()),
+            )
+            .expect("start viewer");
+
+        viewer
+            .execute_json(
+                json!({
+                    "schemaVersion": 1,
+                    "command": {
+                        "domain": "e2ee",
+                        "workspace_id": ws_id,
+                        "action": "unlock",
+                        "payload": {}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("viewer MUST be able to unlock E2EE workspace");
+
+        viewer
+            .execute_json(
+                json!({
+                    "schemaVersion": 1,
+                    "command": {
+                        "domain": "workspace",
+                        "workspace_id": ws_id,
+                        "action": "set_active",
+                        "payload": {}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("viewer set_active must mint content_grant and attach remote");
+
+        let att = viewer
+            .e2ee_attachment_token(ws_id.clone())
+            .expect("viewer can mint attachment token for downloads");
+        assert_eq!(att.token, "att-tok-s5-1");
+
+        let _opened = viewer
+            .today_open_page(
+                ws_id.clone(),
+                user.to_string(),
+                "2026-12-16".to_string(),
+                None,
+            )
+            .expect("viewer can open Today read-only");
+
+        let today_write_err = viewer
+            .today_command(
+                ws_id.clone(),
+                user.to_string(),
+                "2026-12-16".to_string(),
+                MobileTodayCommand::InsertFirst {
+                    text: Some("Should be blocked".to_string()),
+                    parent_id: None,
+                },
+            )
+            .expect_err("viewer Today write must be rejected");
+        assert!(
+            matches!(today_write_err, MobileClientError::Failed { ref code, .. } if code == "forbidden"),
+            "expected forbidden for viewer today_command, got {today_write_err:?}"
+        );
+
+        let create_err = viewer
+            .runtime_call(
+                "createSession".to_string(),
+                json!({ "workspaceId": ws_id, "title": "Blocked" }).to_string(),
+            )
+            .expect_err("viewer createSession must be rejected");
+        assert!(
+            matches!(create_err, MobileClientError::Failed { ref code, .. } if code == "forbidden"),
+            "expected forbidden for viewer createSession, got {create_err:?}"
+        );
+
+        viewer.stop().expect("stop viewer");
+    }
+
+    srv_handle.abort();
+    drop(std::fs::remove_dir_all(&data_dir));
+}
+
+#[test]
+fn offline_cold_start_unlocked_e2ee_workspace_opens_local_and_recovers_remote_on_reconnect() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio");
+    let (addr, srv, srv_handle) = rt.block_on(spawn_mock_convex());
+    let origin = format!("http://{addr}");
+    srv.state.lock().expect("state").streams_gateway_url = Some(format!("{origin}/streams"));
+    let data_dir = fresh_disk_dir("e2ee-offline-r18");
+    let user = "offline-user-1";
+    let date = "2026-12-16";
+
+    // Boot 1 (online): create encrypted workspace + seed Today entry.
+    let ws_id = {
+        let client1 = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "srv-r18".to_string(),
+            base_data_dir: data_dir.to_string_lossy().to_string(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-r18".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin.clone(),
+            streams_sync_url: Some(format!("{origin}/streams")),
+            user_id: Some(user.to_string()),
+        })
+        .expect("open r18 1");
+        client1
+            .start_v2(
+                Box::new(StaticAuthBridge("tok-r18".to_string())),
+                Some(Box::new(MemoryKekBridge)),
+                None,
+                Box::new(RecordingEventsV2::default()),
+            )
+            .expect("start r18 1");
+        let created: Value = serde_json::from_str(
+            &client1
+                .runtime_call(
+                    "e2eeCreateWorkspace".to_string(),
+                    json!({ "name": "Offline E2EE", "recoveryPassword": "Offline-Password-1!" })
+                        .to_string(),
+                )
+                .expect("create ws"),
+        )
+        .expect("parse");
+        let ws = created["workspaceId"].as_str().expect("ws").to_string();
+        client1
+            .today_open_page(ws.clone(), user.to_string(), date.to_string(), None)
+            .expect("open today 1");
+        client1
+            .today_command(
+                ws.clone(),
+                user.to_string(),
+                date.to_string(),
+                MobileTodayCommand::InsertFirst {
+                    text: Some("Offline readable local note".to_string()),
+                    parent_id: None,
+                },
+            )
+            .expect("insert today 1");
+        client1.stop().expect("stop 1");
+        ws
+    };
+
+    // Boot 2 (offline cold start): contentStreamsToken fails with 503 Unavailable,
+    // yet locally unlocked E2EE workspace MUST still open via set_active, serve local catalog/Today,
+    // and recover remote grant once network returns!
+    {
+        srv.state.lock().expect("state").fail_content_streams_token = true;
+        let client2 = open_mobile_lody_client_production(MobileProductionConfig {
+            server_id: "srv-r18".to_string(),
+            base_data_dir: data_dir.to_string_lossy().to_string(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+            instance_id: "inst-r18".to_string(),
+            control_api_url: origin.clone(),
+            auth_issuer_url: origin,
+            streams_sync_url: Some("http://127.0.0.1:9/streams".to_string()),
+            user_id: Some(user.to_string()),
+        })
+        .expect("open r18 2");
+        client2
+            .start_v2(
+                Box::new(StaticAuthBridge("tok-r18".to_string())),
+                Some(Box::new(MemoryKekBridge)),
+                None,
+                Box::new(RecordingEventsV2::default()),
+            )
+            .expect("start r18 2");
+
+        client2
+            .execute_json(
+                json!({
+                    "schemaVersion": 1,
+                    "command": {
+                        "domain": "e2ee",
+                        "workspace_id": ws_id,
+                        "action": "unlock",
+                        "payload": {}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("unlock locally while contentStreamsToken is unavailable");
+
+        // R18: set_active MUST NOT fail when content_grant hits transient network unavailability.
+        client2
+            .execute_json(
+                json!({
+                    "schemaVersion": 1,
+                    "command": {
+                        "domain": "workspace",
+                        "workspace_id": ws_id,
+                        "action": "set_active",
+                        "payload": {}
+                    }
+                })
+                .to_string(),
+            )
+            .expect("set_active succeeds offline with remote_ready=false");
+
+        let cat_res = client2
+            .runtime_call(
+                "requestCatalog".to_string(),
+                json!({ "workspaceId": ws_id }).to_string(),
+            )
+            .expect("local catalog stays readable when remote_ready=false");
+        assert_eq!(cat_res, "{}");
+
+        let today_page = client2
+            .today_open_page(ws_id.clone(), user.to_string(), date.to_string(), None)
+            .expect("local Today page stays readable offline");
+        assert!(
+            today_page
+                .visible
+                .iter()
+                .any(|row| row.text == "Offline readable local note")
+        );
+
+        // Network recovers: next requestCatalog promotes degraded remote and fetches content_grant!
+        let grant_calls_before = srv
+            .state
+            .lock()
+            .expect("state")
+            .called_paths
+            .iter()
+            .filter(|p| p.as_str() == "e2eeContent:contentStreamsToken")
+            .count();
+        srv.state.lock().expect("state").fail_content_streams_token = false;
+        client2
+            .runtime_call(
+                "requestCatalog".to_string(),
+                json!({ "workspaceId": ws_id }).to_string(),
+            )
+            .expect("requestCatalog promotes remote after network recovery");
+        let grant_calls_after = srv
+            .state
+            .lock()
+            .expect("state")
+            .called_paths
+            .iter()
+            .filter(|p| p.as_str() == "e2eeContent:contentStreamsToken")
+            .count();
+        assert!(
+            grant_calls_after > grant_calls_before,
+            "reconnect/refresh must re-fetch contentStreamsToken once network recovers"
+        );
+
+        client2.stop().expect("stop 2");
+    }
+
+    srv_handle.abort();
+    drop(std::fs::remove_dir_all(&data_dir));
 }

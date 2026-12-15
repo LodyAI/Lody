@@ -33,6 +33,7 @@ use loro_repo_client::{Namespace, NamespaceConfig, ReadMode, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::broadcast;
 
 /// Canonical remote ID used by `loro-repo-engine` and `lody-client`.
@@ -47,6 +48,8 @@ struct RuntimeState {
     start_config: Option<ClientStartConfig>,
     active_workspace: Option<WorkspaceId>,
     auth_registered_namespaces: BTreeSet<WorkspaceId>,
+    attached_remotes: BTreeSet<WorkspaceId>,
+    degraded_remote_workspaces: BTreeSet<WorkspaceId>,
     observers: BTreeMap<WorkspaceId, WorkspaceObserverHandles>,
     title_gen_cancels: BTreeMap<String, tokio::sync::watch::Sender<bool>>,
 }
@@ -69,6 +72,7 @@ pub struct LodyClientRuntime {
     projections: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceProjection>>>,
     catalog_sync: Arc<CatalogSyncHub>,
     session_sync: Arc<SessionSyncHub>,
+    workspace_read_only: AtomicBool,
     state: Mutex<RuntimeState>,
 }
 
@@ -123,6 +127,7 @@ impl LodyClientRuntime {
             projections: Arc::new(RwLock::new(BTreeMap::new())),
             catalog_sync,
             session_sync,
+            workspace_read_only: AtomicBool::new(false),
             state: Mutex::new(RuntimeState::default()),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
@@ -381,6 +386,14 @@ impl LodyClientRuntime {
                 })
             }
             other => {
+                if self.workspace_read_only()
+                    && is_read_only_blocked_runtime_call(other, &normalized_params)
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "workspace_read_only",
+                    ));
+                }
                 crate::runtime_s1::handle_runtime_call(
                     self,
                     effective_workspace,
@@ -447,6 +460,17 @@ impl LodyClientRuntime {
             .is_some_and(|c| c.read_only_offline)
     }
 
+    /// Updates whether the current workspace role is read-only (`viewer`/`guest`)
+    /// without disabling cloud Streams sync or E2EE unlock.
+    pub fn set_workspace_read_only(&self, read_only: bool) {
+        self.workspace_read_only.store(read_only, Ordering::Release);
+    }
+
+    /// Returns whether write operations are blocked by a read-only workspace role.
+    pub fn workspace_read_only(&self) -> bool {
+        self.workspace_read_only.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_workspace_e2ee(&self, workspace_id: &WorkspaceId) -> bool {
         matches!(
             self.e2ee_engine.workspace_security_mode(workspace_id),
@@ -475,15 +499,17 @@ impl LodyClientRuntime {
     ) -> PortResult<(WorkspaceId, Namespace, Arc<WorkspaceCatalogCoordinator>)> {
         if let Some(coord) = self.catalog_sync.get_workspace(workspace_id) {
             let ns = self.open_namespace(workspace_id).await?;
+            let ns = self.try_promote_degraded_remote(workspace_id, ns).await?;
             return Ok((workspace_id.clone(), ns, coord));
         }
         drop(self.attach_workspace(workspace_id, None).await?);
         let ns = self.open_namespace(workspace_id).await?;
         let remote_configured = {
             let guard = self.state.lock();
-            guard.start_config.as_ref().is_some_and(|cfg| {
+            let configured = guard.start_config.as_ref().is_some_and(|cfg| {
                 !cfg.read_only_offline && cfg.server_profile.streams_sync_url().is_some()
-            })
+            });
+            configured && !guard.degraded_remote_workspaces.contains(workspace_id)
         };
         let coord = self
             .catalog_sync
@@ -498,9 +524,10 @@ impl LodyClientRuntime {
         let (ws, ns, cat_coord) = self.ensure_s1_workspace(workspace_id).await?;
         let remote_configured = {
             let guard = self.state.lock();
-            guard.start_config.as_ref().is_some_and(|cfg| {
+            let configured = guard.start_config.as_ref().is_some_and(|cfg| {
                 !cfg.read_only_offline && cfg.server_profile.streams_sync_url().is_some()
-            })
+            });
+            configured && !guard.degraded_remote_workspaces.contains(&ws)
         };
         let sess_coord =
             self.session_sync
@@ -607,41 +634,65 @@ impl LodyClientRuntime {
         }
     }
 
-    fn namespace_config_for(&self, mode: &WorkspaceSecurityMode) -> NamespaceConfig {
-        let (read_only_offline, remote_id) = {
+    /// Returns the effective `NamespaceConfig.remote` ID for `workspace_id`,
+    /// omitting the remote until attached cleanly (or while degraded offline).
+    pub fn effective_remote_id_for(&self, workspace_id: &WorkspaceId) -> Option<String> {
+        let guard = self.state.lock();
+        let ro = guard
+            .start_config
+            .as_ref()
+            .is_some_and(|c| c.read_only_offline);
+        if ro
+            || !guard.attached_remotes.contains(workspace_id)
+            || guard.degraded_remote_workspaces.contains(workspace_id)
+        {
+            return None;
+        }
+        guard
+            .start_config
+            .as_ref()
+            .and_then(|c| c.server_profile.streams_sync_url())
+            .map(|_| DEFAULT_REMOTE_ID.to_string())
+    }
+
+    fn namespace_config_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        mode: &WorkspaceSecurityMode,
+    ) -> PortResult<NamespaceConfig> {
+        let (read_only_offline, degraded, remote_id) = {
             let guard = self.state.lock();
             let ro = guard
                 .start_config
                 .as_ref()
                 .is_some_and(|c| c.read_only_offline);
+            let degraded = guard.degraded_remote_workspaces.contains(workspace_id);
             let rid = guard
                 .start_config
                 .as_ref()
                 .and_then(|c| c.server_profile.streams_sync_url())
                 .map(|_| DEFAULT_REMOTE_ID.to_string());
-            (ro, rid)
+            (ro, degraded, rid)
         };
-        NamespaceConfig {
-            encryption: match mode {
-                WorkspaceSecurityMode::Encrypted { .. } => EncryptionPolicy::Encrypted,
-                WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Unknown => {
-                    EncryptionPolicy::Plaintext
-                }
+        namespace_config_for_mode(
+            workspace_id,
+            mode,
+            if read_only_offline || degraded {
+                None
+            } else {
+                remote_id
             },
-            writer: matches!(mode, WorkspaceSecurityMode::Encrypted { .. })
-                .then(|| crate::e2ee_runtime::DEFAULT_WRITER_ID.to_owned()),
-            remote_id: if read_only_offline { None } else { remote_id },
-            ..NamespaceConfig::default()
-        }
+        )
     }
 
     /// Opens a [`Namespace`] after passing the mandatory E2EE anti-downgrade gate,
     /// lazily registering the [`LodyAuthTokenProvider`] when online.
     pub(crate) async fn open_namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
         let mode = self.enforce_workspace_gate(workspace_id).await?;
-        let ns = self
-            .repo_client
-            .namespace(&workspace_id.0, self.namespace_config_for(&mode));
+        let ns = self.repo_client.namespace(
+            &workspace_id.0,
+            self.namespace_config_for(workspace_id, &mode)?,
+        );
 
         let should_register_auth = {
             let guard = self.state.lock();
@@ -695,7 +746,7 @@ impl LodyClientRuntime {
         security_mode: &WorkspaceSecurityMode,
         profile: &ServerProfile,
         configured_sync_url: &str,
-    ) -> PortResult<()> {
+    ) -> PortResult<bool> {
         let (encrypted, bucket, aad_domain) =
             Self::remote_security_config(workspace_id, security_mode)?;
         let host_token = match self
@@ -714,11 +765,23 @@ impl LodyClientRuntime {
             }
         };
         let minted = if let WorkspaceSecurityMode::Encrypted { genesis_hash } = security_mode {
-            let grant = self
+            match self
                 .e2ee_engine
                 .content_grant(workspace_id, genesis_hash)
-                .await?;
-            Ok((grant, host_token.as_deref()))
+                .await
+            {
+                Ok(grant) => Ok((grant, host_token.as_deref())),
+                Err(err) if err.kind == PortErrorKind::CapabilityUnavailable => Err(err),
+                Err(err) if is_transient_network_error(&err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace_id.0,
+                        error = %err,
+                        "encrypted content_grant failed due to network unavailability; keeping local workspace unlocked with remote_ready=false"
+                    );
+                    return Ok(false);
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             match host_token {
                 Some(ref host_tok) => self
@@ -769,7 +832,73 @@ impl LodyClientRuntime {
             aad_domain,
         })
         .await
-        .map_err(map_client_err)
+        .map_err(map_client_err)?;
+        Ok(true)
+    }
+
+    async fn try_promote_degraded_remote(
+        &self,
+        workspace_id: &WorkspaceId,
+        ns: Namespace,
+    ) -> PortResult<Namespace> {
+        let should_retry = self
+            .state
+            .lock()
+            .degraded_remote_workspaces
+            .contains(workspace_id);
+        if !should_retry {
+            return Ok(ns);
+        }
+        let remote_profile = {
+            let guard = self.state.lock();
+            guard.start_config.as_ref().and_then(|cfg| {
+                (!cfg.read_only_offline && cfg.server_profile.streams_sync_url().is_some())
+                    .then(|| cfg.server_profile.clone())
+            })
+        };
+        let Some(ref profile) = remote_profile else {
+            self.state
+                .lock()
+                .degraded_remote_workspaces
+                .remove(workspace_id);
+            return Ok(ns);
+        };
+        let Some(sync_url) = profile.streams_sync_url() else {
+            self.state
+                .lock()
+                .degraded_remote_workspaces
+                .remove(workspace_id);
+            return Ok(ns);
+        };
+        let security_mode = self.enforce_workspace_gate(workspace_id).await?;
+        let ready = self
+            .configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
+            .await?;
+        if ready {
+            {
+                let mut state = self.state.lock();
+                state.degraded_remote_workspaces.remove(workspace_id);
+                state.attached_remotes.insert(workspace_id.clone());
+            }
+            self.doc_bridge
+                .set_workspace_remote_degraded(workspace_id, false);
+            self.e2ee_engine.set_content_remote_ready(
+                workspace_id,
+                matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
+            );
+            let promoted_ns = self.open_namespace(workspace_id).await?;
+            let cat_coord =
+                self.catalog_sync
+                    .attach_workspace(workspace_id, promoted_ns.clone(), true);
+            drop(self.session_sync.ensure_workspace(
+                workspace_id,
+                promoted_ns.clone(),
+                Some(cat_coord),
+                true,
+            ));
+            return Ok(promoted_ns);
+        }
+        Ok(ns)
     }
 
     pub(crate) async fn attach_workspace(
@@ -789,14 +918,39 @@ impl LodyClientRuntime {
                     .then(|| cfg.server_profile.clone())
             })
         };
+        let mut remote_ready = false;
         if let Some(ref profile) = remote_profile
             && let Some(sync_url) = profile.streams_sync_url()
         {
-            self.configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
+            remote_ready = self
+                .configure_workspace_remote(workspace_id, &ns, &security_mode, profile, sync_url)
                 .await?;
         }
 
-        let remote_configured = remote_profile.is_some();
+        {
+            let mut state = self.state.lock();
+            if remote_profile.is_some() && !remote_ready {
+                state.attached_remotes.remove(workspace_id);
+                state
+                    .degraded_remote_workspaces
+                    .insert(workspace_id.clone());
+            } else {
+                state.degraded_remote_workspaces.remove(workspace_id);
+                if remote_profile.is_some() {
+                    state.attached_remotes.insert(workspace_id.clone());
+                } else {
+                    state.attached_remotes.remove(workspace_id);
+                }
+            }
+        }
+        let remote_configured = remote_profile.is_some() && remote_ready;
+        self.doc_bridge
+            .set_workspace_remote_degraded(workspace_id, remote_profile.is_some() && !remote_ready);
+        let ns = if remote_profile.is_some() && !remote_ready {
+            self.open_namespace(workspace_id).await?
+        } else {
+            ns
+        };
         self.e2ee_engine.set_content_remote_ready(
             workspace_id,
             remote_configured && matches!(security_mode, WorkspaceSecurityMode::Encrypted { .. }),
@@ -840,11 +994,15 @@ impl LodyClientRuntime {
             handles.abort_all();
         }
         state.auth_registered_namespaces.remove(workspace_id);
+        state.attached_remotes.remove(workspace_id);
+        state.degraded_remote_workspaces.remove(workspace_id);
         if state.active_workspace.as_ref() == Some(workspace_id) {
             state.active_workspace = None;
             self.doc_bridge.set_active_workspace(None);
         }
         drop(state);
+        self.doc_bridge
+            .set_workspace_remote_degraded(workspace_id, false);
         self.e2ee_engine
             .set_content_remote_ready(workspace_id, false);
         self.session_sync.detach_workspace(workspace_id);
@@ -945,6 +1103,8 @@ impl LodyClientPort for LodyClientRuntime {
                 handles.abort_all();
             }
             state.auth_registered_namespaces.clear();
+            state.attached_remotes.clear();
+            state.degraded_remote_workspaces.clear();
             state.started = true;
             state.foreground_active = true;
             state.active_workspace = config.initial_workspace_id.clone();
@@ -1020,6 +1180,8 @@ impl LodyClientPort for LodyClientRuntime {
             state.foreground_active = false;
             state.active_workspace = None;
             state.auth_registered_namespaces.clear();
+            state.attached_remotes.clear();
+            state.degraded_remote_workspaces.clear();
             for (_ws, mut handles) in std::mem::take(&mut state.observers) {
                 handles.abort_all();
             }
@@ -1041,6 +1203,12 @@ impl LodyClientPort for LodyClientRuntime {
     }
 
     async fn execute(&self, command: ClientCommand) -> PortResult<ClientReply> {
+        if self.workspace_read_only() && is_read_only_blocked_command(&command) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace_read_only",
+            ));
+        }
         commands::execute_command(self, command).await
     }
 
@@ -1063,6 +1231,140 @@ impl LodyClientPort for LodyClientRuntime {
 
     fn e2ee_engine(&self) -> Option<&dyn ClientE2eeEngine> {
         Some(self.e2ee_engine.as_ref())
+    }
+}
+
+pub(crate) fn namespace_config_for_mode(
+    workspace_id: &WorkspaceId,
+    mode: &WorkspaceSecurityMode,
+    remote_id: Option<String>,
+) -> PortResult<NamespaceConfig> {
+    let (encryption, writer) = match mode {
+        WorkspaceSecurityMode::Encrypted { .. } => (
+            EncryptionPolicy::Encrypted,
+            Some(crate::e2ee_runtime::DEFAULT_WRITER_ID.to_owned()),
+        ),
+        WorkspaceSecurityMode::Plaintext => (EncryptionPolicy::Plaintext, None),
+        WorkspaceSecurityMode::Unknown => {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!(
+                    "workspace '{}' security mode is unverified; access blocked",
+                    workspace_id.0
+                ),
+            ));
+        }
+    };
+    Ok(NamespaceConfig {
+        encryption,
+        writer,
+        remote_id,
+        ..NamespaceConfig::default()
+    })
+}
+
+pub(crate) fn namespace_config_for_engine(
+    e2ee_engine: Option<&Arc<dyn ClientE2eeEngine>>,
+    workspace_id: &WorkspaceId,
+    remote_id: Option<String>,
+    allow_unattached_plaintext: bool,
+) -> PortResult<NamespaceConfig> {
+    match e2ee_engine {
+        Some(engine) => {
+            let mode = engine.workspace_security_mode(workspace_id);
+            namespace_config_for_mode(workspace_id, &mode, remote_id)
+        }
+        None if allow_unattached_plaintext => Ok(NamespaceConfig {
+            encryption: EncryptionPolicy::Plaintext,
+            writer: None,
+            remote_id,
+            ..NamespaceConfig::default()
+        }),
+        None => Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!(
+                "workspace '{}' security mode is unverified (no E2EE engine); access blocked",
+                workspace_id.0
+            ),
+        )),
+    }
+}
+
+fn is_transient_network_error(err: &PortError) -> bool {
+    matches!(
+        err.kind,
+        PortErrorKind::Unavailable | PortErrorKind::Timeout
+    ) || err.disposition.is_retryable()
+}
+
+fn is_read_only_blocked_runtime_call(method: &str, params: &serde_json::Value) -> bool {
+    match method {
+        "renameSession"
+        | "archiveSession"
+        | "deleteSession"
+        | "pinSession"
+        | "markSessionRead"
+        | "markSessionUnread"
+        | "sendTurn"
+        | "manageMessageQueue"
+        | "retryPendingInput"
+        | "forgetPendingInput"
+        | "createSession"
+        | "createTab"
+        | "controlTurn"
+        | "respondPermission"
+        | "setCollaborationStopped"
+        | "forkSession"
+        | "editSession"
+        | "generateSessionTitle"
+        | "setParentConversation"
+        | "setSessionOwner"
+        | "setTabClosed"
+        | "scheduleCommand"
+        | "statusViewCommand"
+        | "unlinkPullRequest" => true,
+        "machineSettings" => {
+            params.get("action").and_then(serde_json::Value::as_str) != Some("list")
+        }
+        "projectSettings" => {
+            params.get("action").and_then(serde_json::Value::as_str) != Some("getWorktree")
+        }
+        "remoteSettings" => params.get("edit").is_some_and(|v| !v.is_null()),
+        "sessionSharing" => matches!(
+            params.get("action").and_then(serde_json::Value::as_str),
+            Some("publish" | "revoke")
+        ),
+        "sessionAutomation" => matches!(
+            params
+                .pointer("/command/action")
+                .or_else(|| params.get("action"))
+                .and_then(serde_json::Value::as_str),
+            Some("configure" | "cancel")
+        ),
+        _ => false,
+    }
+}
+
+fn is_read_only_blocked_command(command: &ClientCommand) -> bool {
+    match command {
+        ClientCommand::Session { action, .. } => {
+            !matches!(action.as_str(), "get" | "list" | "status" | "summary")
+        }
+        ClientCommand::History { action, .. } => {
+            !matches!(action.as_str(), "read" | "list" | "page" | "search")
+        }
+        ClientCommand::Schedule { action, .. } | ClientCommand::Automation { action, .. } => {
+            !matches!(action.as_str(), "list" | "get" | "status")
+        }
+        ClientCommand::Project { action, .. } | ClientCommand::Machine { action, .. } => {
+            !matches!(action.as_str(), "list" | "get" | "status")
+        }
+        ClientCommand::Extended {
+            namespace, action, ..
+        } => namespace == "message" && action != "list",
+        ClientCommand::Auth { .. }
+        | ClientCommand::Workspace { .. }
+        | ClientCommand::E2ee { .. } => false,
     }
 }
 

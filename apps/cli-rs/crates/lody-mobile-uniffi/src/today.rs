@@ -771,10 +771,12 @@ impl MobileTodayState {
         if let Some(ref meta) = self.repo_meta {
             meta.attach_e2ee_engine(e2ee_engine.clone());
             meta.attach_remote_id(remote_id.clone());
+            meta.attach_runtime(runtime);
         }
         if let Some(ref resolver) = self.title_resolver {
             resolver.attach_runtime(runtime);
         }
+        self.manager.attach_runtime(runtime);
         self.manager
             .attach_repo_client(repo_client, e2ee_engine, remote_id);
     }
@@ -915,6 +917,7 @@ impl MobileLodyClient {
         command: MobileTodayCommand,
     ) -> Result<MobileTodayCommandResult, MobileClientError> {
         self.ensure_ready()?;
+        self.require_writable()?;
         self.require_plaintext_today_workspace(&workspace_id)?;
         let result =
             self.today
@@ -958,6 +961,7 @@ impl MobileLodyClient {
         cached_snapshot_base64: Option<String>,
     ) -> Result<MobileTodayAppendSessionResult, MobileClientError> {
         self.ensure_ready()?;
+        self.require_writable()?;
         self.require_plaintext_today_workspace(&workspace_id)?;
         let result = if self.today.manager.has_repo_client() {
             let mgr = Arc::clone(&self.today.manager);

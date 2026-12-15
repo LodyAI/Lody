@@ -31,6 +31,7 @@ use loro_e2ee::{
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -75,6 +76,24 @@ fn is_three_segment_jwt(token: &str) -> bool {
         && !token.chars().any(char::is_whitespace)
 }
 
+fn parse_jwt_sub(jwt: &str) -> Option<String> {
+    if !is_three_segment_jwt(jwt) {
+        return None;
+    }
+    let mut parts = jwt.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let trimmed_b64 = payload_b64.trim_end_matches('=');
+    let raw_payload = URL_SAFE_NO_PAD.decode(trimmed_b64).ok()?;
+    let claims = serde_json::from_slice::<Value>(&raw_payload).ok()?;
+    claims
+        .get("sub")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn parse_jwt_refresh_deadline_ms(jwt: &str, now_ms: u64) -> u64 {
     let mut parts = jwt.split('.');
     let _header = parts.next();
@@ -112,9 +131,8 @@ fn parse_jwt_refresh_deadline_ms(jwt: &str, now_ms: u64) -> u64 {
 /// Shared Better Auth -> Convex JWT broker matching iOS `ConvexCloud.swift` semantics:
 /// - Caches exchanged Convex JWTs keyed by Better Auth credential until 60s before `exp`.
 /// - Passes through caller tokens that are already 3-segment JWTs.
-/// - Falls back to the caller credential with an explicit warning only when
-///   `GET <auth_issuer_url>/api/auth/convex/token` returns 404 (legacy mock servers).
-/// - Surfaces 401 and all non-404 failures explicitly (never swallows 401).
+/// - Surfaces 401, 404, and all non-2xx exchange failures explicitly (never falls back to
+///   sending raw Better Auth credentials as Convex JWTs).
 pub(crate) struct ConvexJwtBroker {
     profile: ServerProfile,
     clock: Arc<dyn ClockPort>,
@@ -259,12 +277,12 @@ impl ConvexJwtBroker {
             tracing::warn!(
                 url = %url,
                 status = 404,
-                "auth issuer does not expose /api/auth/convex/token; falling back to caller credential for legacy mock compatibility"
+                "auth issuer returned 404 for /api/auth/convex/token; refusing raw credential fallback"
             );
-            return Ok(ConvexTokenResolution {
-                token: trimmed.to_string(),
-                cacheable: false,
-            });
+            return Err(PortError::with_code(
+                ErrorCode::UpstreamUnavailable,
+                format!("convex token exchange endpoint not found (HTTP 404) at {url}"),
+            ));
         }
 
         if !status.is_success() {
@@ -344,6 +362,14 @@ fn port_err_to_backend_err(err: PortError) -> BackendError {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedAttachmentToken {
+    pub(crate) token: String,
+    pub(crate) expires_in_secs: Option<u64>,
+    pub(crate) bucket_id: String,
+    refresh_after_ms: u64,
+}
+
 /// Dynamic `lody-backend` adapter for mobile production clients.
 ///
 /// Queries [`ClientHostBridge::current_auth_token`] on every request so bearer
@@ -366,6 +392,7 @@ struct MobileConvexBackendState {
     fallback_user_id: Option<UserId>,
     jwt_broker: Arc<ConvexJwtBroker>,
     cached: RwLock<Option<(Option<String>, Arc<ConvexControlBackend>)>>,
+    attachment_tokens: RwLock<BTreeMap<String, CachedAttachmentToken>>,
     scm_provider_kind: ScmProviderKind,
 }
 
@@ -391,6 +418,7 @@ impl MobileConvexBackendState {
             fallback_user_id,
             jwt_broker,
             cached: RwLock::new(None),
+            attachment_tokens: RwLock::new(BTreeMap::new()),
             scm_provider_kind,
         })
     }
@@ -500,6 +528,23 @@ impl MobileConvexControlBackend {
 
     pub(crate) fn jwt_broker(&self) -> Arc<ConvexJwtBroker> {
         Arc::clone(&self.inner.jwt_broker)
+    }
+
+    pub(crate) fn cached_attachment_token(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<CachedAttachmentToken>> {
+        let now_ms = self.inner.clock.now_epoch_ms().as_u64();
+        let guard = self.inner.attachment_tokens.read().map_err(|_| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "attachment token cache lock poisoned",
+            )
+        })?;
+        Ok(guard
+            .get(&workspace_id.0)
+            .filter(|entry| entry.refresh_after_ms > now_ms)
+            .cloned())
     }
 }
 
@@ -611,21 +656,21 @@ impl AuthAndAccessPort for MobileConvexControlBackend {
         if self.inner.read_only_offline {
             return Ok(self.inner.fallback_user_id.clone());
         }
-        let raw_token = self.inner.current_token().await?;
-        if raw_token.is_none() {
+        let Some(raw_token) = self.inner.current_token().await? else {
             return Ok(self.inner.fallback_user_id.clone());
+        };
+        if let Some(sub) = parse_jwt_sub(&raw_token) {
+            return Ok(Some(UserId(sub)));
         }
-        match self
+        if let Some(ref uid) = self.inner.fallback_user_id {
+            return Ok(Some(uid.clone()));
+        }
+        let resolved = self
             .inner
-            .call_convex_with_retry(|backend| async move {
-                backend.auth_and_access().current_user_id().await
-            })
-            .await
-        {
-            Ok(Some(uid)) => Ok(Some(uid)),
-            Ok(None) => Ok(self.inner.fallback_user_id.clone()),
-            Err(err) => Err(err),
-        }
+            .jwt_broker
+            .resolve_convex_token(&raw_token)
+            .await?;
+        Ok(parse_jwt_sub(&resolved.token).map(UserId))
     }
 }
 
@@ -687,6 +732,37 @@ impl E2eeControlPort for MobileConvexControlBackend {
         if response["bucketId"].as_str() != Some("lody-ec") {
             return Err(invalid());
         }
+        let now_ms = self.inner.clock.now_epoch_ms().as_u64();
+        let expires_in_secs = response["expiresIn"].as_u64();
+        let expires_at_epoch_ms = response["expiresAt"]
+            .as_u64()
+            .or_else(|| {
+                expires_in_secs.map(|secs| now_ms.saturating_add(secs.saturating_mul(1_000)))
+            })
+            .ok_or_else(invalid)?;
+        if let Some(att_tok) = response["attachmentToken"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lead_ms = if expires_in_secs.is_some_and(|s| s > 60) {
+                30_000
+            } else {
+                0
+            };
+            let refresh_after_ms = expires_at_epoch_ms.saturating_sub(lead_ms);
+            if let Ok(mut guard) = self.inner.attachment_tokens.write() {
+                guard.insert(
+                    workspace_id.0.clone(),
+                    CachedAttachmentToken {
+                        token: att_tok.to_string(),
+                        expires_in_secs,
+                        bucket_id: "lody-ec".to_string(),
+                        refresh_after_ms,
+                    },
+                );
+            }
+        }
         Ok(StreamsSyncToken {
             token: response["token"].as_str().ok_or_else(invalid)?.to_owned(),
             sync_url: response["gatewayBaseUrl"]
@@ -694,7 +770,7 @@ impl E2eeControlPort for MobileConvexControlBackend {
                 .ok_or_else(invalid)?
                 .trim_end_matches('/')
                 .to_owned(),
-            expires_at_epoch_ms: response["expiresAt"].as_u64().ok_or_else(invalid)?,
+            expires_at_epoch_ms,
         })
     }
 
@@ -862,7 +938,17 @@ struct ConvexRpcEnvelope {
 }
 
 fn build_convex_rpc_url(profile: &ServerProfile, kind: &str) -> PortResult<String> {
-    let origin = profile.server_origin.trim_end_matches('/');
+    let base = profile
+        .discovery
+        .control_api_url
+        .trim()
+        .trim_end_matches('/');
+    if base.is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "server profile missing control_api_url",
+        ));
+    }
     let endpoint = match kind {
         "query" => "query",
         "mutation" => "mutation",
@@ -874,7 +960,17 @@ fn build_convex_rpc_url(profile: &ServerProfile, kind: &str) -> PortResult<Strin
             ));
         }
     };
-    Ok(format!("{origin}/api/{endpoint}"))
+    if let Ok(mut parsed) = reqwest::Url::parse(base) {
+        let path = parsed.path().trim_end_matches('/');
+        let next_path = if path == "/api" || path.ends_with("/api") {
+            format!("{path}/{endpoint}")
+        } else {
+            format!("{path}/api/{endpoint}")
+        };
+        parsed.set_path(&next_path);
+        return Ok(parsed.to_string());
+    }
+    Ok(format!("{base}/api/{endpoint}"))
 }
 
 fn classify_convex_envelope_error(
@@ -909,6 +1005,7 @@ fn classify_convex_envelope_error(
         (Some(StatusCode::FORBIDDEN), _) | (_, "FORBIDDEN") => PortErrorKind::Forbidden,
         (Some(StatusCode::NOT_FOUND), _) | (_, "NOT_FOUND") => PortErrorKind::NotFound,
         (Some(StatusCode::CONFLICT), _) | (_, "CONFLICT") => PortErrorKind::Conflict,
+        (Some(StatusCode::GONE), _) => PortErrorKind::Unavailable,
         (Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY), _)
         | (_, "INVALID_INPUT") => PortErrorKind::InvalidInput,
         (Some(StatusCode::TOO_MANY_REQUESTS), _) => {
@@ -940,6 +1037,7 @@ fn classify_non_success_convex_response(
         StatusCode::FORBIDDEN => PortError::new(PortErrorKind::Forbidden, detail),
         StatusCode::NOT_FOUND => PortError::new(PortErrorKind::NotFound, detail),
         StatusCode::CONFLICT => PortError::new(PortErrorKind::Conflict, detail),
+        StatusCode::GONE => PortError::new(PortErrorKind::Unavailable, detail),
         StatusCode::TOO_MANY_REQUESTS => PortError::retryable(detail, retry_after_ms),
         s if s.is_server_error() => PortError::retryable(detail, retry_after_ms),
         _ => PortError::new(PortErrorKind::InvalidInput, detail),

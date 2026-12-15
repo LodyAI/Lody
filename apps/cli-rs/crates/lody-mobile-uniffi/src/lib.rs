@@ -30,8 +30,8 @@ pub use today::{
 pub use types::{
     MobileCatalogEvent, MobileClientConfig, MobileClientError, MobileClientEvent,
     MobileClientEventKind, MobileClientEventKindV2, MobileClientEventV2, MobileClientStatus,
-    MobileDeviceInfo, MobileE2eeState, MobileE2eeStateV2, MobileExternalDocUpdate,
-    MobileMemoryTrimResult, MobileNotificationSubkey, MobileOpenedDoc,
+    MobileDeviceInfo, MobileE2eeAttachmentToken, MobileE2eeState, MobileE2eeStateV2,
+    MobileExternalDocUpdate, MobileMemoryTrimResult, MobileNotificationSubkey, MobileOpenedDoc,
     MobilePasskeyAssertionOutcome, MobilePasskeyRegistrationOutcome, MobilePendingPairing,
     MobileProductionConfig, MobileSessionEvent, MobileWorkspaceSecurityMode,
 };
@@ -61,7 +61,7 @@ use prod_backend::{MobileConvexControlBackend, build_production_e2ee_engine};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, RwLock};
 use std::time::Duration;
 use system_clock::SystemClock;
@@ -153,9 +153,12 @@ pub struct MobileLodyClient {
     server_id: ServerId,
     base_data_dir: PathBuf,
     read_only_offline: bool,
+    workspace_read_only: AtomicBool,
     system_clock: Arc<SystemClock>,
     clock: Arc<dyn ClockPort>,
     client_port: RwLock<Option<Arc<dyn LodyClientPort>>>,
+    client_runtime: RwLock<Option<Arc<LodyClientRuntime>>>,
+    mobile_backend: RwLock<Option<Arc<MobileConvexControlBackend>>>,
     repo_engine: RwLock<Option<Arc<RepoEngine>>>,
     production_plan: Option<ProductionStoragePlan>,
     tokio_runtime: tokio::runtime::Runtime,
@@ -217,9 +220,12 @@ pub fn create_mobile_lody_client(
         server_id,
         base_data_dir: PathBuf::from(config.base_data_dir),
         read_only_offline: config.read_only_offline,
+        workspace_read_only: AtomicBool::new(false),
         system_clock,
         clock,
         client_port: RwLock::new(None),
+        client_runtime: RwLock::new(None),
+        mobile_backend: RwLock::new(None),
         repo_engine: RwLock::new(None),
         production_plan: None,
         tokio_runtime,
@@ -281,11 +287,9 @@ pub fn open_mobile_lody_client_production(
         OpenDirOptions {
             lock_directory: true,
             protector: Some(protector),
-            default_streams_url: if config.read_only_offline {
-                None
-            } else {
-                config.streams_sync_url.clone()
-            },
+            // Remotes are explicitly configured per workspace by `LodyClientRuntime` after passing
+            // the E2EE anti-downgrade gate and minting a scoped content grant (`R18` safe).
+            default_streams_url: None,
         },
     )
     .map_err(|err| {
@@ -357,9 +361,12 @@ pub fn open_mobile_lody_client_production(
         server_id,
         base_data_dir: base_dir,
         read_only_offline: config.read_only_offline,
+        workspace_read_only: AtomicBool::new(false),
         system_clock,
         clock,
         client_port: RwLock::new(None),
+        client_runtime: RwLock::new(None),
+        mobile_backend: RwLock::new(None),
         repo_engine: RwLock::new(Some(repo_engine)),
         production_plan: Some(ProductionStoragePlan {
             profile,
@@ -751,6 +758,16 @@ impl MobileLodyClient {
         })
     }
 
+    pub(crate) fn require_writable(&self) -> Result<(), MobileClientError> {
+        if self.workspace_read_only.load(Ordering::Acquire) {
+            return Err(MobileClientError::new(
+                lody_ports::ErrorCode::Forbidden.as_str(),
+                "workspace_read_only",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_inbound_gate(
         &self,
         ws_id: &WorkspaceId,
@@ -944,7 +961,8 @@ impl MobileLodyClient {
                     } else {
                         Some(Arc::clone(&mobile_backend) as Arc<dyn lody_client::E2eeCloudRpcPort>)
                     };
-                let backend: Arc<dyn LodyControlBackend> = mobile_backend;
+                let backend: Arc<dyn LodyControlBackend> =
+                    Arc::clone(&mobile_backend) as Arc<dyn LodyControlBackend>;
                 let e2ee_engine: Arc<dyn ClientE2eeEngine> = build_production_e2ee_engine(
                     Arc::clone(&plan.repo_client),
                     Arc::clone(&backend),
@@ -963,6 +981,7 @@ impl MobileLodyClient {
                     Arc::clone(&e2ee_engine),
                     Arc::clone(&self.clock),
                 ));
+                runtime.set_workspace_read_only(self.workspace_read_only.load(Ordering::Acquire));
                 self.tokio_runtime
                     .block_on(runtime.start(ClientStartConfig {
                         server_profile: plan.profile.clone(),
@@ -985,6 +1004,20 @@ impl MobileLodyClient {
                     remote_id,
                     &runtime,
                 );
+                {
+                    let mut guard = self
+                        .mobile_backend
+                        .write()
+                        .map_err(|_| MobileClientError::internal("mobile backend lock poisoned"))?;
+                    *guard = Some(mobile_backend);
+                }
+                {
+                    let mut guard = self
+                        .client_runtime
+                        .write()
+                        .map_err(|_| MobileClientError::internal("client runtime lock poisoned"))?;
+                    *guard = Some(Arc::clone(&runtime));
+                }
                 let mut guard = self
                     .client_port
                     .write()
@@ -1292,6 +1325,12 @@ impl MobileLodyClient {
         }
         if let Some(port) = attached_port {
             self.tokio_runtime.block_on(port.stop())?;
+        }
+        if let Ok(mut guard) = self.client_runtime.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.mobile_backend.write() {
+            *guard = None;
         }
         self.today.close_all();
 
@@ -1825,6 +1864,7 @@ impl MobileLodyClient {
         update_bytes: Vec<u8>,
     ) -> Result<(), MobileClientError> {
         self.ensure_ready()?;
+        self.require_writable()?;
         let port = self.require_client_port()?;
         let (_ws_id, doc_id) = {
             let state = self
@@ -1909,6 +1949,92 @@ impl MobileLodyClient {
         };
         engine.verify_and_pin_mode(&ws_id, &WorkspaceSecurityMode::Plaintext)?;
         Ok(())
+    }
+
+    /// Updates whether the active workspace role is read-only (`viewer`/`guest`) without
+    /// disabling Streams sync or E2EE unlock/ledger verification.
+    pub fn set_workspace_read_only(&self, read_only: bool) -> Result<(), MobileClientError> {
+        self.workspace_read_only.store(read_only, Ordering::Release);
+        if let Ok(guard) = self.client_runtime.read()
+            && let Some(ref rt) = *guard
+        {
+            rt.set_workspace_read_only(read_only);
+        }
+        Ok(())
+    }
+
+    /// Returns whether write operations are gated by a read-only workspace role.
+    pub fn workspace_read_only(&self) -> bool {
+        self.workspace_read_only.load(Ordering::Acquire)
+    }
+
+    /// Mints or returns a cached scoped encrypted attachment token for `workspace_id`
+    /// via verified `content_grant` (`e2eeContent:contentStreamsToken`).
+    pub fn e2ee_attachment_token(
+        &self,
+        workspace_id: String,
+    ) -> Result<MobileE2eeAttachmentToken, MobileClientError> {
+        if workspace_id.trim().is_empty() {
+            return Err(MobileClientError::invalid_input(
+                "workspace_id must not be empty",
+            ));
+        }
+        self.ensure_ready()?;
+        let port = self.require_client_port()?;
+        let engine = port.e2ee_engine().ok_or_else(|| {
+            MobileClientError::unavailable("e2ee_engine is not available on attached client_port")
+        })?;
+        let backend = self
+            .mobile_backend
+            .read()
+            .map_err(|_| MobileClientError::internal("mobile backend lock poisoned"))?
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| {
+                MobileClientError::unavailable("production backend is not attached on this client")
+            })?;
+        let ws_id = WorkspaceId(workspace_id);
+        let genesis_hash = match engine.workspace_security_mode(&ws_id) {
+            WorkspaceSecurityMode::Encrypted { genesis_hash } => genesis_hash,
+            WorkspaceSecurityMode::Plaintext => {
+                return Err(MobileClientError::invalid_input(format!(
+                    "workspace '{}' is plaintext; e2ee attachment token not applicable",
+                    ws_id.0
+                )));
+            }
+            WorkspaceSecurityMode::Unknown => {
+                return Err(MobileClientError::new(
+                    lody_ports::ErrorCode::Forbidden.as_str(),
+                    format!(
+                        "workspace '{}' security mode is unverified; attachment token blocked",
+                        ws_id.0
+                    ),
+                ));
+            }
+        };
+
+        if let Some(cached) = backend.cached_attachment_token(&ws_id)? {
+            return Ok(MobileE2eeAttachmentToken {
+                token: cached.token,
+                expires_in_secs: cached.expires_in_secs,
+                bucket_id: cached.bucket_id,
+            });
+        }
+
+        drop(
+            self.tokio_runtime
+                .block_on(engine.content_grant(&ws_id, &genesis_hash))?,
+        );
+        let minted = backend.cached_attachment_token(&ws_id)?.ok_or_else(|| {
+            MobileClientError::unavailable(
+                "e2ee attachmentToken missing from contentStreamsToken reply",
+            )
+        })?;
+        Ok(MobileE2eeAttachmentToken {
+            token: minted.token,
+            expires_in_secs: minted.expires_in_secs,
+            bucket_id: minted.bucket_id,
+        })
     }
 }
 

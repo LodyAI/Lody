@@ -20,15 +20,12 @@ use crate::today::undo::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use lody_ports::{
-    ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
-};
+use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, WorkspaceId};
 use lody_telemetry::tracing;
 use loro::{ExportMode, LoroDoc, Subscription};
-use loro_repo_client::loro_repo_types::EncryptionPolicy;
-use loro_repo_client::{DocHandle, NamespaceConfig, Observed, RepoClient};
+use loro_repo_client::{DocHandle, Observed, RepoClient};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -217,6 +214,7 @@ pub struct TodayManager {
     linked: Mutex<TodayLinkedHistory<PageKey>>,
     listeners: Arc<Mutex<(u64, HashMap<u64, TodayEventCallback>)>>,
     repo_binding: Mutex<Option<TodayRepoBinding>>,
+    runtime: parking_lot::RwLock<Option<Weak<crate::runtime::LodyClientRuntime>>>,
 }
 
 impl TodayManager {
@@ -243,7 +241,13 @@ impl TodayManager {
             linked: Mutex::new(TodayLinkedHistory::new()),
             listeners: Arc::new(Mutex::new((1u64, HashMap::new()))),
             repo_binding: Mutex::new(None),
+            runtime: parking_lot::RwLock::new(None),
         }
+    }
+
+    /// Binds the owning [`LodyClientRuntime`] so Today reads defer remote attachment while offline.
+    pub fn attach_runtime(&self, runtime: &Arc<crate::runtime::LodyClientRuntime>) {
+        *self.runtime.write() = Some(Arc::downgrade(runtime));
     }
 
     /// Binds a [`RepoClient`] so Today pages persist and sync directly over `loro-repo-client`.
@@ -1275,20 +1279,21 @@ impl TodayManager {
             .as_ref()
             .ok_or_else(|| PortError::capability_unavailable("today_repo_client"))?;
         let ws = WorkspaceId(workspace_id.to_string());
-        let encryption = match binding
-            .e2ee_engine
+        let remote_id = self
+            .runtime
+            .read()
             .as_ref()
-            .map(|e| e.workspace_security_mode(&ws))
-        {
-            Some(WorkspaceSecurityMode::Encrypted { .. }) => EncryptionPolicy::Encrypted,
-            _ => EncryptionPolicy::Plaintext,
-        };
-        let config = NamespaceConfig {
-            encryption,
-            writer: None,
-            remote_id: binding.remote_id.clone(),
-            ..NamespaceConfig::default()
-        };
+            .and_then(Weak::upgrade)
+            .map_or_else(
+                || binding.remote_id.clone(),
+                |rt| rt.effective_remote_id_for(&ws),
+            );
+        let config = crate::runtime::namespace_config_for_engine(
+            binding.e2ee_engine.as_ref(),
+            &ws,
+            remote_id,
+            true,
+        )?;
         let handle = binding
             .repo_client
             .namespace(workspace_id, config)
