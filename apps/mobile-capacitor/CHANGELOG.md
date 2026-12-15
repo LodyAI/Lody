@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.122.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.121.0...lody-mobile-v0.122.0) (2026-12-15)
+
+
+### Features
+
+* **views:** extract pure @lody/views package and render live views in site-docs ([#4400](https://github.com/LodyAI/Lody/issues/4400)) ([6e56b65](https://github.com/LodyAI/Lody/commit/6e56b6597f3f18c4540df2f4ae8803f06cebc860))
+
+
+### Documentation
+
+* recommend the official installer over npx for machine installs ([#4171](https://github.com/LodyAI/Lody/issues/4171)) ([3996a74](https://github.com/LodyAI/Lody/commit/3996a74e2d05ac295f41ff3df2d870092f8a6aa3))
+
 ## [0.121.0](https://github.com/LodyAI/Lody/compare/lody-mobile-v0.120.0...lody-mobile-v0.121.0) (2026-12-12)
 
 
